@@ -1289,18 +1289,21 @@ struct SubscriptionChecks {
     let big = Data([10]) + varint(inner.count + filler) + inner
     let largeServer = try AssetFixtureServer { _, _ in .sparse(head: big, zeroGap: filler, tail: test) }
     defer { largeServer.stop() }
-    for (name, chunked, sites) in [("reduced", true, #""geosite:test""#), ("complete", false, #""geosite:test""#),
+    for (name, chunked, sites) in [("reduced", true, #""geosite:test""#), ("unused", true, ""),
+                                   ("complete", false, #""geosite:test""#),
                                    ("fallback", true, #""geosite:test","ext:geosite.dat:big""#)] {
       let routes = try RoutingStore(directory: directory.appendingPathComponent(name))
       routes.prepareRoutingAssets = { try await largeServer.prepare($0) }
       routes.publishManaged = { try routes.publish($0) }
       try routes.importProvider(#"{"Name":"Large geofile","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"\#(chunked)"}"#,
         subscriptionID: "source")
-      if name == "reduced" {
+      if name == "reduced" || name == "unused" {
         try await routes.prepareAssets(subscriptionID: "source")
         let revision = try routes.runtimeRevision(subscriptionID: "source")!.assetRevision!
         let runtime = try Data(contentsOf: directory.appendingPathComponent("\(name)/Assets/\(revision)/geosite.dat"))
-        try expect(runtime == test, "a geofile over 64 MB was not reduced to its used record")
+        let origSize = (try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("\(name)/Assets/\(revision)/geosite.original.dat").path)[.size] as? NSNumber)?.intValue ?? 0
+        try expect(runtime == (name == "reduced" ? test : Data()) && origSize > 64 * 1024 * 1024,
+          "a geofile over 64 MB was not reduced properly (\(name))")
         continue
       }
       do {
@@ -1407,7 +1410,7 @@ struct SubscriptionChecks {
     _ = try await routes.refreshGeofiles(id: id, force: true)
     let afterIdentical = try routes.runtimeRevision(subscriptionID: "source")!
     let identicalRuntime = try Data(contentsOf: directory.appendingPathComponent("Assets/\(afterIdentical.assetRevision!)/geosite.dat"))
-    try expect(identicalRuntime == originalRuntime && stateLock.withLock({ fetches }) == 2 && publications == 1,
+    try expect(afterIdentical == original && identicalRuntime == originalRuntime && stateLock.withLock({ fetches }) == 2 && publications == 1,
       "identical downloaded data changed the effective runtime assets")
     stateLock.withLock { data = site("TEST", "example.com") + site("UNUSED", "updated.example") }
     _ = try await routes.refreshGeofiles(id: id, force: true)
@@ -1448,8 +1451,13 @@ struct SubscriptionChecks {
     let bytes304 = try Data(contentsOf: directory.appendingPathComponent("conditional/Assets/\(after304.assetRevision!)/geosite.dat"))
     let updatedAt304 = ((conditional.snapshot()["profiles"] as! [[String: Any]])[0]["geofiles"] as! [[String: Any]])
       .first { $0["name"] as? String == "geosite" }?["updatedAt"] as? String
-    try expect(condLock.withLock({ sent }) == [nil, "\"v1\""] && bytes304 == storedBytes && updatedAt304 == firstUpdatedAt,
+    try expect(condLock.withLock({ sent }) == [nil, "\"v1\""] && after304 == stored && bytes304 == storedBytes && updatedAt304 == firstUpdatedAt,
       "a refresh did not send the stored validators or replaced the unchanged file")
+    conditionalClock.addTimeInterval(3600)
+    condLock.withLock { reply = .ok(stateLock.withLock({ data }), etag: "\"v1b\"") }
+    _ = try await conditional.refreshGeofiles(id: conditionalID, force: true)
+    let afterIdentical200 = try conditional.runtimeRevision(subscriptionID: "source")!
+    try expect(afterIdentical200 == stored, "byte-identical 200 refresh changed the asset revision")
     conditionalClock.addTimeInterval(3600)
     condLock.withLock { reply = .ok(site("TEST", "changed.example"), etag: "\"v2\"") }
     _ = try await conditional.refreshGeofiles(id: conditionalID, force: true)
@@ -1462,8 +1470,27 @@ struct SubscriptionChecks {
     condLock.withLock { reply = .notModified }
     _ = try await conditional.refreshGeofiles(id: conditionalID, force: true)
     let sentAll = condLock.withLock { sent }
-    try expect(sentAll.count == 4 && sentAll[3] == "\"v2\"", "the new validators were not stored: \(sentAll)")
+    try expect(sentAll.count == 5 && sentAll[3] == "\"v1b\"" && sentAll[4] == "\"v2\"", "the new validators were not stored: \(sentAll)")
     print("PASS geofile refresh downloads only a changed file")
+
+    // Single-file refresh must also fetch the other geofile when its URL changed while disconnected.
+    let ipA = field(1, field(1, Data("US".utf8)) + field(2, field(1, Data([198, 0, 2, 0])) + Data([0x10, 24])))
+    let ipB = field(1, field(1, Data("US".utf8)) + field(2, field(1, Data([203, 0, 113, 0])) + Data([0x10, 24])))
+    let splitServer = try AssetFixtureServer { path, _ in path.hasSuffix("/ip-a.dat") ? .ok(ipA) : path.hasSuffix("/ip-b.dat") ? .ok(ipB) : .ok(site("TEST", "example.com")) }
+    defer { splitServer.stop() }
+    let split = try RoutingStore(directory: directory.appendingPathComponent("single-file-url"))
+    split.prepareRoutingAssets = { try await splitServer.prepare($0) }
+    split.publishManaged = { try split.publish($0) }
+    let splitCfg: (String) -> String = { #"{"Name":"Split","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"ProxyIp":["geoip:US"],"Geoipurl":"\#($0)","Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"# }
+    try split.importProvider(splitCfg("https://fixture.invalid/ip-a.dat"), subscriptionID: "source")
+    try await split.prepareAssets(subscriptionID: "source")
+    let splitID = (split.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
+    _ = try split.update(id: splitID, content: splitCfg("https://fixture.invalid/ip-b.dat"))
+    _ = try await split.refreshGeofiles(id: splitID, force: true, file: "geosite")
+    let splitRev = try split.runtimeRevision(subscriptionID: "source")!.assetRevision!
+    try expect(try Data(contentsOf: directory.appendingPathComponent("single-file-url/Assets/\(splitRev)/geoip.original.dat")) == ipB,
+      "single-file refresh published superseded GeoIP URL data")
+    print("PASS single-file geofile refresh also fetches a superseded other geofile URL")
 
     // One failed refresh must not end automatic refreshes for the profile.
     let retried = try RoutingStore(directory: directory.appendingPathComponent("retried"))
@@ -1617,7 +1644,7 @@ struct SubscriptionChecks {
       try expect(missing == ["geosite:absent"], "wrong missing server codes \(missing)")
     }
     print("PASS reduced geodata keeps the codes the assigned servers' own rules name")
-    return 7
+    return 8
   }
 
   static func routingMigrationChecks(directory: URL) async throws -> Int {

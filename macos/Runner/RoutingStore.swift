@@ -811,7 +811,7 @@ final class RoutingStore {
       let others = otherSelectors(id)
       let collected = try Self.collectAssetSelectors(routes: previous.routeModel, servers: servers, others: others)
 
-      var previousHex = ""
+      var previousHex = "", seededLegacy = false
       if let legacyBase = previous.originalAssetRevision ?? previous.assetRevision {
         if Self.isHexAssetRevision(legacyBase) {
           previousHex = legacyBase
@@ -826,7 +826,7 @@ final class RoutingStore {
           guard catalog.profiles.first(where: { $0.id == id })?.publicationGeneration == previous.publicationGeneration else {
             throw CancellationError()
           }
-          if seeded { previousHex = seedRevision }
+          if seeded { previousHex = seedRevision; seededLegacy = true }
         }
       }
 
@@ -840,7 +840,7 @@ final class RoutingStore {
       let requestFile: String
       if force || !fresh || previous.geofileStatus == "failed" {
         requestRefresh = true
-        requestFile = file ?? ""
+        requestFile = file.flatMap { name in changedFiles.contains(where: { $0 != name }) ? nil : name } ?? ""
       } else if !changedFiles.isEmpty {
         requestRefresh = true
         requestFile = changedFiles.count == 1 ? changedFiles[0] : ""
@@ -851,6 +851,7 @@ final class RoutingStore {
       let request: [String: Any] = [
         "root": assetsURL.standardizedFileURL.path,
         "revision": reservedRevision,
+        "allowReuse": !seededLegacy && !previousHex.isEmpty,
         "previous": previousHex,
         "files": files,
         "selectors": collected.selectors,

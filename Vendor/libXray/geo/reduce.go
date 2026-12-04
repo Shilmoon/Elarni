@@ -176,7 +176,7 @@ func trim(ctx context.Context, name string, r io.Reader, size int64, w io.Writer
 			}
 		}
 	}
-	reducing := reduce && len(wanted) > 0
+	reducing := reduce
 	records := recordReader{in: bufio.NewReaderSize(r, 64<<10), left: size, maxRead: MaxFileBytes}
 	seen := map[string]bool{}
 	for count := 0; ; count++ {

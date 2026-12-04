@@ -379,7 +379,7 @@ func TestReduceFileTrimsAFileOverTheCoreLimitWithoutHoldingIt(t *testing.T) {
 	for _, fixture := range []struct {
 		selectors []string
 		reduce    bool
-	}{{[]string{"geosite:test"}, false}, {nil, true}, {[]string{"ext:geosite.dat:test"}, true}} {
+	}{{[]string{"geosite:test"}, false}, {[]string{"ext:geosite.dat:test"}, true}} {
 		target := filepath.Join(dir, "complete.dat")
 		if _, _, err := ReduceFile("geosite", source, target, fixture.selectors, nil, fixture.reduce); err == nil || err.Error() != "input_too_large" {
 			t.Fatalf("%v reduce=%v: %v, want input_too_large", fixture.selectors, fixture.reduce, err)
@@ -387,6 +387,12 @@ func TestReduceFileTrimsAFileOverTheCoreLimitWithoutHoldingIt(t *testing.T) {
 		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("a refused file was left behind")
 		}
+	}
+	unused := filepath.Join(dir, "unused.dat")
+	if status, _, err := ReduceFile("geosite", source, unused, nil, nil, true); err != nil || status != ReductionReady {
+		t.Fatalf("unused oversized file: status=%q err=%v", status, err)
+	} else if empty, err := os.ReadFile(unused); err != nil || len(empty) != 0 {
+		t.Fatalf("unused oversized file wrote %d bytes (err=%v)", len(empty), err)
 	}
 	missing := filepath.Join(dir, "missing.dat")
 	if _, _, err := ReduceFile("geosite", source, missing, []string{"geosite:test", "geosite:none"}, nil, true); !errors.As(err, new(MissingError)) {

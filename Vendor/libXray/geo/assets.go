@@ -41,10 +41,11 @@ type Validators struct {
 type Fetch func(ctx context.Context, name, url string, stored Validators, destination string) (downloaded bool, fresh Validators, err error)
 
 type PrepareRequest struct {
-	Revision  string            `json:"revision"` // optional caller-chosen 64-hex name; "" = random
-	Previous  string            `json:"previous"`
-	Files     map[string]string `json:"files"`
-	Selectors []string          `json:"selectors"`
+	Revision   string            `json:"revision"` // optional caller-chosen 64-hex name; "" = random
+	AllowReuse bool              `json:"allowReuse,omitempty"`
+	Previous   string            `json:"previous"`
+	Files      map[string]string `json:"files"`
+	Selectors  []string          `json:"selectors"`
 	// From Direct and Block rules and domestic DNS domains; see Reduce.
 	Optional []string `json:"optional"`
 	Reduce   bool     `json:"reduce"`
@@ -285,8 +286,8 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		return nil, errCanceled
 	}
 	reusePrevious := false
-	// Reuse previous only when the caller did not reserve an explicit revision name.
-	if request.Revision == "" && previousDir != "" {
+	// Reuse previous unless the caller pinned an explicit revision without opting into reuse.
+	if (request.Revision == "" || request.AllowReuse) && previousDir != "" {
 		var err error
 		if reusePrevious, err = sameAssetFiles(ctx, stage, previousDir); err != nil {
 			return nil, err
