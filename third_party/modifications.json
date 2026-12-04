@@ -385,6 +385,7 @@
         "Vendor/libXray/geo/assets_other.go",
         "Vendor/libXray/geo/assets_test.go",
         "Vendor/libXray/geo/assets_unix.go",
+        "Vendor/libXray/geo/assets_unix_test.go",
         "Vendor/libXray/geo/count.go",
         "Vendor/libXray/geo/reduce.go",
         "Vendor/libXray/geo/reduce_test.go",

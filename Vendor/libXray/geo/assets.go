@@ -20,6 +20,13 @@ import (
 var (
 	assetRevision      = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	legacyUUIDRevision = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+
+	errAssetsUnavailable = errors.New("assets_unavailable")
+
+	// Test seams for deterministic fault and race injection.
+	retireAfterOpenRoot func()
+	sameFileChunkHook   func()
+	syncFileHook        = func(file *os.File) error { return file.Sync() }
 )
 
 // Validators are the ETag and Last-Modified a server sent with a stored original.
@@ -203,8 +210,13 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		if ctx.Err() != nil {
 			return nil, errCanceled
 		}
-		if !downloaded && copyAssetFile(stored, original) != nil {
-			return nil, errors.New("assets_unavailable")
+		if !downloaded {
+			if err := copyAssetFile(ctx, stored, original); err != nil {
+				if errors.Is(err, errTooLarge) || errors.Is(err, errCanceled) {
+					return nil, err
+				}
+				return nil, errAssetsUnavailable
+			}
 		}
 		if ctx.Err() != nil {
 			return nil, errCanceled
@@ -261,7 +273,10 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		if name == "geoip" {
 			kind = "ip"
 		}
-		if CountGeoData(stage, name, kind) != nil {
+		if err := CountGeoData(stage, name, kind); err != nil {
+			if errors.Is(err, errAssetsUnavailable) {
+				return nil, errAssetsUnavailable
+			}
 			return nil, errInvalid
 		}
 		if ctx.Err() != nil {
@@ -288,7 +303,21 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		slices.Sort(missing)
 		return nil, missing
 	}
-	if previousDir != "" && request.Previous != revision && sameAssetFiles(stage, previousDir) {
+	if ctx.Err() != nil {
+		return nil, errCanceled
+	}
+	reusePrevious := false
+	// Reuse previous only when the caller did not reserve an explicit revision name.
+	if request.Revision == "" && previousDir != "" {
+		var err error
+		if reusePrevious, err = sameAssetFiles(ctx, stage, previousDir); err != nil {
+			return nil, err
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, errCanceled
+	}
+	if reusePrevious {
 		// Retain the immutable revision when downloading/reducing produced identical data.
 		revision = request.Previous
 		// Only the validators may have changed; the core never reads them.
@@ -298,11 +327,14 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			}
 		}
 		if syncDir(previousDir) != nil {
-			return nil, errors.New("assets_unavailable")
+			return nil, errAssetsUnavailable
 		}
 	} else {
 		if syncDir(stage) != nil || syncDir(root) != nil {
-			return nil, errors.New("assets_unavailable")
+			return nil, errAssetsUnavailable
+		}
+		if ctx.Err() != nil {
+			return nil, errCanceled
 		}
 		complete = true
 	}
@@ -357,22 +389,32 @@ func readAssetSource(path, url string) Validators {
 	return source.Validators
 }
 
-func sameAssetFiles(first, second string) bool {
+func sameAssetFiles(ctx context.Context, first, second string) (bool, error) {
 	for _, name := range []string{"geoip.dat", "geosite.dat", "geoip.original.dat", "geosite.original.dat"} {
+		if ctx.Err() != nil {
+			return false, errCanceled
+		}
 		_, errA := os.Lstat(filepath.Join(first, name))
 		_, errB := os.Lstat(filepath.Join(second, name))
 		if errors.Is(errA, os.ErrNotExist) && errors.Is(errB, os.ErrNotExist) {
 			continue
 		}
-		if !sameFile(filepath.Join(first, name), filepath.Join(second, name)) {
-			return false
+		same, err := sameFile(ctx, filepath.Join(first, name), filepath.Join(second, name))
+		if err != nil {
+			return false, err
+		}
+		if !same {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 // sameFile compares two files a chunk at a time; an original may be far larger than the core's limit.
-func sameFile(first, second string) bool {
+func sameFile(ctx context.Context, first, second string) (bool, error) {
+	if ctx.Err() != nil {
+		return false, errCanceled
+	}
 	a, errA := openNoFollow(first)
 	b, errB := openNoFollow(second)
 	if errA == nil {
@@ -382,40 +424,93 @@ func sameFile(first, second string) bool {
 		defer b.Close()
 	}
 	if errA != nil || errB != nil {
-		return false
+		return false, nil
 	}
 	infoA, errA := a.Stat()
 	infoB, errB := b.Stat()
 	if errA != nil || errB != nil || infoA.Size() != infoB.Size() {
-		return false
+		return false, nil
 	}
 	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
 	for {
+		if sameFileChunkHook != nil {
+			sameFileChunkHook()
+		}
+		if ctx.Err() != nil {
+			return false, errCanceled
+		}
 		n, errA := io.ReadFull(a, bufA)
 		m, errB := io.ReadFull(b, bufB)
 		if n != m || !bytes.Equal(bufA[:n], bufB[:m]) {
-			return false
+			return false, nil
 		}
 		if errA != nil || errB != nil {
 			// ReadFull reports a short last chunk as ErrUnexpectedEOF and none as EOF.
-			return errA == errB && (errA == io.EOF || errA == io.ErrUnexpectedEOF)
+			return errA == errB && (errA == io.EOF || errA == io.ErrUnexpectedEOF), nil
 		}
 	}
 }
 
-// copyAssetFile copies a stored original into a staged revision.
-func copyAssetFile(source, target string) error {
+// copyAssetFile copies a stored original into a staged revision, enforcing MaxSourceBytes.
+func copyAssetFile(ctx context.Context, source, target string) error {
+	if ctx.Err() != nil {
+		return errCanceled
+	}
 	in, err := openNoFollow(source)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() > MaxSourceBytes {
+		return errTooLarge
+	}
 	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(out, in)
-	return errors.Join(copyErr, out.Sync(), out.Close())
+	var written int64
+	buf := make([]byte, 64<<10)
+	limited := io.LimitReader(in, MaxSourceBytes+1)
+	var copyErr error
+	for {
+		if ctx.Err() != nil {
+			copyErr = errCanceled
+			break
+		}
+		n, readErr := limited.Read(buf)
+		if n > 0 {
+			written += int64(n)
+			if written > MaxSourceBytes {
+				copyErr = errTooLarge
+				break
+			}
+			if _, err := out.Write(buf[:n]); err != nil {
+				copyErr = err
+				break
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			copyErr = readErr
+			break
+		}
+	}
+	if copyErr != nil {
+		out.Close()
+		os.Remove(target)
+		return copyErr
+	}
+	if err := errors.Join(syncFileHook(out), out.Close()); err != nil {
+		os.Remove(target)
+		return err
+	}
+	return nil
 }
 
 func writeAssetFile(path string, data []byte) error {
@@ -424,11 +519,51 @@ func writeAssetFile(path string, data []byte) error {
 		return err
 	}
 	_, writeErr := file.Write(data)
-	return errors.Join(writeErr, file.Sync(), file.Close())
+	return errors.Join(writeErr, syncFileHook(file), file.Close())
+}
+
+func writeSyncedFile(path string, data []byte) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := file.Write(data)
+	return errors.Join(writeErr, syncFileHook(file), file.Close())
 }
 
 func isRetirableRevision(name string, legacyUUID bool) bool {
 	return assetRevision.MatchString(name) || legacyUUID && legacyUUIDRevision.MatchString(name)
+}
+
+func openValidatedRoot(root string) (*os.Root, error) {
+	if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root || strings.ContainsRune(root, 0) {
+		return nil, errors.New("invalid_assets")
+	}
+	lstatBefore, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, errAssetsUnavailable
+	}
+	if !lstatBefore.IsDir() || lstatBefore.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("invalid_assets")
+	}
+	dir, err := os.OpenRoot(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, errAssetsUnavailable
+	}
+	openedInfo, err := dir.Stat(".")
+	lstatAfter, err2 := os.Lstat(root)
+	if err != nil || err2 != nil || !lstatAfter.IsDir() || lstatAfter.Mode()&os.ModeSymlink != 0 ||
+		!os.SameFile(lstatBefore, openedInfo) || !os.SameFile(lstatAfter, openedInfo) {
+		dir.Close()
+		return nil, errors.New("invalid_assets")
+	}
+	return dir, nil
 }
 
 func Retire(root string, keep []string, legacyUUID bool) error {
@@ -442,28 +577,35 @@ func Retire(root string, keep []string, legacyUUID bool) error {
 		}
 		retained[revision] = true
 	}
-	if err := validateRoot(root, false); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(root)
+	dir, err := openValidatedRoot(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return errors.New("assets_unavailable")
+		return err
+	}
+	defer dir.Close()
+	if retireAfterOpenRoot != nil {
+		retireAfterOpenRoot()
+	}
+	handle, err := dir.Open(".")
+	if err != nil {
+		return errAssetsUnavailable
+	}
+	entries, err := handle.ReadDir(-1)
+	handle.Close()
+	if err != nil {
+		return errAssetsUnavailable
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !isRetirableRevision(entry.Name(), legacyUUID) || retained[entry.Name()] {
 			continue
 		}
-		path := filepath.Join(root, entry.Name())
-		if info, err := os.Lstat(path); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if info, err := dir.Lstat(entry.Name()); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		if os.RemoveAll(path) != nil {
-			return errors.New("assets_unavailable")
+		if err := dir.RemoveAll(entry.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errAssetsUnavailable
 		}
 	}
 	return nil

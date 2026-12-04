@@ -503,3 +503,115 @@ func TestRetireLegacyUUID(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareExplicitRevisionIsNotDiscardedOnIdenticalRefresh(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	fetch := bodies(func(string) ([]byte, error) { return original, nil })
+	req := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	first, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revB := strings.Repeat("2", 64)
+	req.Previous, req.Revision, req.Refresh = first.AssetRevision, revB, true
+	second, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil || second.AssetRevision != revB {
+		t.Fatalf("explicit revision discarded: %+v err=%v", second, err)
+	}
+	if second.Geofiles[0].Original != filepath.Join(root, revB, "geosite.original.dat") {
+		t.Fatalf("unexpected original path: %s", second.Geofiles[0].Original)
+	}
+	// A concurrent Retire keeping only the reserved revision B must leave B intact.
+	if err := Retire(root, []string{revB}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, first.AssetRevision)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("previous revision A was not retired")
+	}
+	for _, path := range []string{filepath.Join(root, revB, "geosite.dat"), second.Geofiles[0].Original} {
+		if data, err := os.ReadFile(path); err != nil || len(data) == 0 {
+			t.Fatalf("reserved revision file %s unreadable: %v", path, err)
+		}
+	}
+}
+
+func TestPrepareReuseRejectsOversizedStoredOriginalWithoutCopying(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	req := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	first, err := Prepare(context.Background(), root, req, bodies(func(string) ([]byte, error) { return original, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := filepath.Join(root, first.AssetRevision, "geosite.original.dat")
+	if err := os.Truncate(stored, MaxSourceBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	req.Previous, req.Refresh = first.AssetRevision, false
+	_, err = Prepare(context.Background(), root, req, bodies(func(string) ([]byte, error) { return nil, errors.New("should_not_fetch") }))
+	if err == nil || err.Error() != "input_too_large" {
+		t.Fatalf("oversized stored original: got %v, want input_too_large", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 1 {
+		t.Fatalf("oversized reuse left stage behind: %d entries", len(entries))
+	}
+}
+
+func TestPrepareCancellationDuringSameAssetFilesDoesNotPublish(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	url := "https://example.invalid/geosite.dat"
+	req := PrepareRequest{Files: map[string]string{"geosite": url}, Selectors: []string{"geosite:test"}, Reduce: true}
+	first, err := Prepare(context.Background(), root, req, func(_ context.Context, _, _ string, _ Validators, dst string) (bool, Validators, error) {
+		return true, Validators{ETag: `"v1"`}, os.WriteFile(dst, original, 0o600)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	prevHook := sameFileChunkHook
+	sameFileChunkHook = func() { cancel() }
+	t.Cleanup(func() { sameFileChunkHook = prevHook })
+
+	req.Previous, req.Refresh = first.AssetRevision, true
+	_, err = Prepare(ctx, root, req, func(_ context.Context, _, _ string, _ Validators, dst string) (bool, Validators, error) {
+		return true, Validators{ETag: `"v2"`}, os.WriteFile(dst, original, 0o600)
+	})
+	if err == nil || err.Error() != "canceled" {
+		t.Fatalf("cancel during sameAssetFiles: got %v, want canceled", err)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 1 {
+		t.Fatalf("canceled comparison left stage behind: %d entries", len(entries))
+	}
+	if v := readAssetSource(filepath.Join(root, first.AssetRevision, "geosite.source.json"), url); v.ETag != `"v1"` {
+		t.Fatalf("previous validators changed after cancel: %+v", v)
+	}
+}
+
+func TestPrepareSyncFailureOnCountJSONRemovesStage(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"))
+	syncedJSON := false
+	prevHook := syncFileHook
+	syncFileHook = func(file *os.File) error {
+		if strings.HasSuffix(file.Name(), "geosite.json") {
+			syncedJSON = true
+			return errors.New("injected_sync_error")
+		}
+		return file.Sync()
+	}
+	t.Cleanup(func() { syncFileHook = prevHook })
+
+	req := PrepareRequest{Files: map[string]string{"geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true}
+	if _, err := Prepare(context.Background(), root, req, bodies(func(string) ([]byte, error) { return original, nil })); err == nil || err.Error() != "assets_unavailable" {
+		t.Fatalf("count json sync failure: got %v, want assets_unavailable", err)
+	}
+	if !syncedJSON {
+		t.Fatal("geosite.json was not synced")
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 {
+		t.Fatalf("sync failure left stage behind: %d entries", len(entries))
+	}
+}
