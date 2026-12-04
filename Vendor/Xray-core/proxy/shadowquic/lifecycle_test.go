@@ -304,12 +304,182 @@ func TestCloseStopsAClientWhoseStartWasUnderWay(t *testing.T) {
 		defer close(closed)
 		c.Close()
 	}()
+	// Wait until Close has marked the outbound closed and is waiting for the in-flight start.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		c.mu.Lock()
+		isClosed := c.closed
+		c.mu.Unlock()
+		if isClosed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not start waiting for the in-flight start")
+		}
+	}
 	close(proceed)
 	<-closed
 	<-connected
 	if stub.Running() {
 		t.Fatal("a client started while the outbound closed still runs")
 	}
+}
+
+// A slow locateServer or replacement start runs outside c.mu so concurrent flows keep using the
+// running client and ending flows release without blocking.
+func TestSlowLookupAndReplacementDoNotBlockFlowsOrRelease(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+	first := &stubClient{port: port}
+	second := &stubClient{port: port}
+	var started atomic.Int32
+	startClient = func([]byte) (nativeClient, error) {
+		if started.Add(1) == 1 {
+			return first, nil
+		}
+		return second, nil
+	}
+	t.Cleanup(func() { startClient = startNative })
+
+	addr := netip.MustParseAddrPort("192.0.2.1:443")
+	lookupEntered, lookupProceed := make(chan struct{}), make(chan struct{})
+	var lookupCount atomic.Int32
+	locateServer = func(*Client, context.Context) (netip.AddrPort, binding, error) {
+		if lookupCount.Add(1) == 1 {
+			return addr, binding{index: 1}, nil
+		}
+		close(lookupEntered)
+		<-lookupProceed
+		return addr, binding{index: 2}, nil
+	}
+	t.Cleanup(func() { locateServer = (*Client).locate })
+
+	c := testClient(443)
+	t.Cleanup(func() { c.Close() })
+	up1, err := c.upstream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	internet.SocketPathChanged()
+	replaced := make(chan *upstream, 1)
+	go func() {
+		u, err := c.upstream(context.Background())
+		if err != nil {
+			t.Errorf("replacement upstream: %v", err)
+		}
+		replaced <- u
+	}()
+	<-lookupEntered
+	// While locateServer is blocked, another flow must get the running client immediately,
+	// and release() on up1 must complete without blocking on the slow lookup.
+	gotDone := make(chan *upstream, 1)
+	go func() {
+		u, err := c.upstream(context.Background())
+		if err != nil {
+			t.Errorf("concurrent upstream: %v", err)
+		}
+		gotDone <- u
+	}()
+	select {
+	case u := <-gotDone:
+		if u != up1 {
+			t.Fatalf("concurrent flow got %p, want running client %p", u, up1)
+		}
+		c.release(u)
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent flow blocked behind slow locateServer")
+	}
+	released := make(chan struct{})
+	go func() {
+		c.release(up1)
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("release blocked behind slow locateServer")
+	}
+	close(lookupProceed)
+	up2 := <-replaced
+	if up2 == nil || up2.native != second {
+		t.Fatalf("replacement did not switch to second client: %+v", up2)
+	}
+	c.release(up2)
+}
+
+// Rotating multi-A/AAAA DNS records for a domain server keep the running client when its current IP
+// is still in the resolved set, and replace it when the IP is no longer resolved.
+func TestRoundRobinDNSRotationKeepsRunningClient(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+	var starts atomic.Int32
+	startClient = func([]byte) (nativeClient, error) {
+		starts.Add(1)
+		return &stubClient{port: port}, nil
+	}
+	t.Cleanup(func() { startClient = startNative })
+
+	ip1 := netip.MustParseAddrPort("192.0.2.1:443")
+	ip2 := netip.MustParseAddrPort("192.0.2.2:443")
+	ip3 := netip.MustParseAddrPort("198.51.100.3:443")
+	path := usePath(t, ip1, binding{index: 1})
+	savedLookup := lookupServerAddrs
+	t.Cleanup(func() { lookupServerAddrs = savedLookup })
+	var resolved []netip.Addr
+	lookupServerAddrs = func(context.Context, string) ([]netip.Addr, error) {
+		return resolved, nil
+	}
+
+	c := testClient(443)
+	c.config.Address = xnet.NewIPOrDomain(xnet.DomainAddress("sq.example.com"))
+	t.Cleanup(func() { c.Close() })
+
+	up1, err := c.upstream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// DNS rotated to ip2, but ip1 is still in the record set -> keep up1.
+	resolved = []netip.Addr{ip2.Addr(), ip1.Addr()}
+	path.set(ip2, binding{index: 1}, nil)
+	internet.SocketPathChanged()
+	up2, err := c.upstream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up2 != up1 || starts.Load() != 1 {
+		t.Fatalf("DNS rotation needlessly started %d clients", starts.Load())
+	}
+	c.release(up2)
+
+	// Split DNS / new IP where ip1 is no longer in the record set -> start a new client.
+	resolved = []netip.Addr{ip3.Addr()}
+	path.set(ip3, binding{index: 1}, nil)
+	internet.SocketPathChanged()
+	up3, err := c.upstream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up3 == up1 || starts.Load() != 2 || up3.server != ip3 {
+		t.Fatalf("new resolved IP did not replace client: starts=%d server=%v", starts.Load(), up3.server)
+	}
+	c.release(up3)
+	c.release(up1)
 }
 
 // A loss that a check saw before a later change brought the interface back does not stop the client: the
