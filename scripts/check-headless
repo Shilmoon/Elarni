@@ -193,8 +193,15 @@ def check(bundle):
             # Only the disposable upstream dies. Neither host routing nor the
             # user's VPN is changed by this test.
             upstreams[0][1].close()
-            failure = command('probe', 'Primary fixture',
-                              f'http://127.0.0.1:{target.server_port}/check', success=False)
+            # Automation may start its own check once the upstream is gone; a probe then answers
+            # 'busy' until it ends.
+            deadline = time.monotonic() + 30
+            while True:
+                failure = command('probe', 'Primary fixture',
+                                  f'http://127.0.0.1:{target.server_port}/check', success=False)
+                if failure.get('error') != 'busy' or time.monotonic() > deadline: break
+                time.sleep(.5)
+            assert failure.get('error') != 'busy', f'probe stayed busy: {failure}'
             assert failure['diagnostics']['stage'] == 'target_request', failure
             assert set(failure['diagnostics']) <= {'stage', 'code', 'httpStatus', 'cleanupState'}
             passed.append('failed-probe-has-safe-diagnostics')
@@ -321,16 +328,30 @@ def check(bundle):
             os.kill(worker, signal.SIGKILL)
             wait_connected(worker); vpn_traffic()
             passed.append('worker-death-recovers-through-headless-controller')
+            # A plain session reads the physical path only once its server stops passing traffic
+            # (0.5.0); automation reads it every few seconds, and only it reconnects when the path
+            # comes back. Its check goes through the tunnel to the fixture.
+            def automation(enabled):
+                source, = {s['id'] for s in command('profiles')['subscriptions']
+                           for n in s['nodes'] if n['id'] == selected}
+                command('call', 'configureAutomation', '-', data=json.dumps({
+                    'schemaVersion': 1, 'enabled': enabled, 'policy': 'fixed',
+                    'subscriptionID': source if enabled else '', 'nodeIDs': [selected] if enabled else [],
+                    'targets': [{'id': 'fixture', 'url': f"http://{vpn['TARGET4']}:18081/fixture",
+                                 'expectedStatus': 200, 'expectedBody': vpn['BODY'].decode()}] if enabled else []}))
+            automation(True)
             vpn['run']('ip', 'link', 'set', 'rvclient', 'down')
-            deadline = time.monotonic() + 10
+            # The path is read every 5 s, after a health check under way ends.
+            deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 if command('status')['automation']['status'] == 'offline': break
                 time.sleep(.2)
-            else: raise AssertionError('Physical path loss was not observed')
+            else: raise AssertionError('Physical path loss was not observed: ' + json.dumps(command('status')))
             command('disconnect'); vpn['wait_clean']()
             vpn['run']('ip', 'link', 'set', 'rvclient', 'up')
             time.sleep(3)
             assert command('status')['state'] == 'disconnected', 'Path recovery undid manual Stop'
+            automation(False)
             passed.append('manual-stop-wins-over-physical-path-recovery')
             command('connect'); vpn_traffic()
             owner = owned_pid(bundle / 'elarni-cli', 'daemon')

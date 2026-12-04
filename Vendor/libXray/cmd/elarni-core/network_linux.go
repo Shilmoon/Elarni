@@ -30,6 +30,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"golang.org/x/sys/unix"
 )
@@ -487,6 +488,135 @@ func linuxFlushResolved() {
 	_, _ = resolvectl(2*time.Second, "flush-caches")
 }
 
+// forgetDNSFlows deletes the conntrack entries of this computer's UDP lookups to port 53 that
+// would not take the path the firewall gives a new lookup. The DNS redirect is a NAT rule, and NAT
+// is decided at a flow's first packet: a lookup from a socket that asked within the UDP timeout
+// keeps that one's path, and a socket that keeps asking keeps the entry alive. With the firewall
+// in place (claim: install, restore, a change of the other VPNs' devices) those are the lookups
+// not redirected to this network's listener: sent before the firewall, while it was missing, or
+// through a device that is no other VPN's any more (the dns_guard chain drops them meanwhile), or
+// redirected to an earlier tunnel's. A loopback resolver the redirect leaves alone keeps its own
+// translation. Once the firewall is gone (release, also when someone else deleted the table), the
+// lookups redirected to this network's listener, which is gone too, would get no answer.
+func (network linuxNetwork) forgetDNSFlows(claim bool, dns linuxDNS) error {
+	var err error
+	// An interrupted dump is incomplete, a delete can race the flow's own end: read again.
+	for attempt := 0; attempt < 3; attempt++ {
+		var local []*net.IPNet
+		if local, err = linuxLocalPrefixes(); err != nil {
+			continue
+		}
+		flows := linuxDNSFlows{
+			local:           local,
+			port:            uint16(network.DNSPort),
+			claim:           claim,
+			throughResolved: dns.throughResolved,
+			throughOtherVPN: linuxThroughOtherVPN(dns.others),
+		}
+		var failures []error
+		for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
+			if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, family, flows); err != nil {
+				failures = append(failures, err)
+			}
+		}
+		if err = errors.Join(failures...); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// forgetDNSFlowsOrWarn is forgetDNSFlows for a caller that goes on whatever happens: the kept
+// sockets' lookups get no answer then (the guard drops those of a claim), and the log says why.
+func (network linuxNetwork) forgetDNSFlowsOrWarn(claim bool, dns linuxDNS) {
+	if err := network.forgetDNSFlows(claim, dns); err != nil {
+		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+			Content: "DNS: lookups that kept an earlier path could not be reset: " + err.Error()})
+	}
+}
+
+// linuxLocalPrefixes are the addresses this computer sends from: the local routes of the kernel's
+// local table, one for each of its addresses, and any range it owns as a whole (an AnyIP route).
+func linuxLocalPrefixes() ([]*net.IPNet, error) {
+	var prefixes []*net.IPNet
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: unix.RT_TABLE_LOCAL, Type: unix.RTN_LOCAL},
+			netlink.RT_FILTER_TABLE|netlink.RT_FILTER_TYPE)
+		if err != nil {
+			return nil, err
+		}
+		for _, route := range routes {
+			if route.Dst != nil {
+				prefixes = append(prefixes, route.Dst)
+			}
+		}
+	}
+	return prefixes, nil
+}
+
+// linuxDNSFlows matches the flows forgetDNSFlows deletes. The redirect hooks output, so it sees
+// only lookups this computer sends, from one of its own addresses; it redirects them to its
+// listener on loopback.
+type linuxDNSFlows struct {
+	local                  []*net.IPNet
+	port                   uint16
+	claim, throughResolved bool
+	throughOtherVPN        func(src, dst net.IP) bool
+}
+
+func (flows linuxDNSFlows) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
+	forward, reverse := flow.Forward, flow.Reverse
+	if forward.Protocol != unix.IPPROTO_UDP || forward.DstPort != 53 || !slices.ContainsFunc(flows.local, func(prefix *net.IPNet) bool { return prefix.Contains(forward.SrcIP) }) {
+		return false
+	}
+	redirected := reverse.SrcIP.IsLoopback() && reverse.SrcPort == flows.port
+	if !flows.claim {
+		return redirected
+	}
+	if redirected || flows.answersItself(forward.DstIP) || flow.Mark == linuxExemptDNSFlow {
+		return false
+	}
+	if flows.throughOtherVPN != nil && flows.throughOtherVPN(forward.SrcIP, forward.DstIP) {
+		return false
+	}
+	return true
+}
+
+// linuxThroughOtherVPN reports whether a packet from src to dst currently routes out of one of the
+// other VPN interfaces still in others, so claim-mode conntrack cleanup spares in-flight lookups on
+// other VPNs while still clearing flows whose VPN device went away.
+func linuxThroughOtherVPN(others []string) func(src, dst net.IP) bool {
+	if len(others) == 0 {
+		return nil
+	}
+	indexes := map[int]bool{}
+	for _, name := range others {
+		if link, err := netlink.LinkByName(name); err == nil {
+			indexes[link.Attrs().Index] = true
+		}
+	}
+	if len(indexes) == 0 {
+		return nil
+	}
+	return func(src, dst net.IP) bool {
+		routes, err := netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{SrcAddr: src})
+		if err != nil || len(routes) == 0 {
+			routes, err = netlink.RouteGet(dst)
+		}
+		return err == nil && len(routes) > 0 && indexes[routes[0].LinkIndex]
+	}
+}
+
+// answersItself says whether the redirect leaves a lookup to the address alone, as the firewall's
+// loopback rules do.
+func (flows linuxDNSFlows) answersItself(address net.IP) bool {
+	if ipv4 := address.To4(); ipv4 != nil {
+		stub := ipv4[1] == 0 && ipv4[2] == 0 && (ipv4[3] == 53 || ipv4[3] == 54)
+		return ipv4[0] == 127 && (flows.throughResolved || !stub)
+	}
+	return address.Equal(net.IPv6loopback)
+}
+
 // readLinuxLinks reads the links for linuxOtherVPNLinks; false when the kernel's answer is not whole.
 func readLinuxLinks() ([]linuxLink, bool) {
 	links, err := netlink.LinkList()
@@ -544,6 +674,7 @@ func (network linuxNetwork) install(policy *share.WindowsRoutePolicy, dns linuxD
 	if err := nft(script); err != nil {
 		return err
 	}
+	network.forgetDNSFlowsOrWarn(true, dns)
 	for _, family := range network.families() {
 		for _, rule := range network.policyRules(family, routes, policy) {
 			if addRule(rule) != nil {
@@ -601,6 +732,10 @@ const (
 	linuxSeenFlow = 0x52560002
 	// linuxOlderFlow tags a TCP connection of this host that began before the firewall.
 	linuxOlderFlow = 0x52560003
+	// linuxExemptDNSFlow tags a local UDP port 53 lookup that the dns chain deliberately left
+	// unredirected (the core's marked lookups and systemd-resolved's upstream queries), so
+	// forgetDNSFlows in claim mode leaves its conntrack entry alone.
+	linuxExemptDNSFlow = 0x52560004
 )
 
 // otherVPNSet is the nftables set of the other VPNs' devices. It exists only without protected
@@ -690,41 +825,31 @@ func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound boo
 			fmt.Fprintf(&script, "add rule inet %s older ct mark %d meta mark 0 oifname %q %s saddr != %s %s saddr . tcp sport . %s daddr . tcp dport @%s meta mark set %d\n",
 				name, linuxOlderFlow, name, family.name, netip.MustParsePrefix(family.gateway).Masked(), family.name, family.name, family.set, network.Mark)
 		}
+		// Replies to kept IPv6 connections arrive on a physical link before any IPv6 rpfilter hook
+		// (firewalld's IPv6_rpfilter runs in prerouting at raw + 10 and checks fib saddr . mark . iif).
+		// Marking them with the core's mark here lets the fib lookup follow the main table instead of
+		// the policy rule into the tunnel, so strict IPv6 reverse-path filtering does not drop them.
+		fmt.Fprintf(&script, "add chain inet %s older_rp { type filter hook prerouting priority raw - 1; policy accept; }\n", name)
+		fmt.Fprintf(&script, "add rule inet %s older_rp iifname != { \"lo\", %q } meta mark 0 meta l4proto tcp tcp flags & syn == 0 ip6 daddr . tcp dport . ip6 saddr . tcp sport @older6 meta mark set %d comment \"elarni older_rp\"\n", name, name, network.Mark)
 	}
-	fmt.Fprintf(&script, "add chain inet %s dns { type nat hook output priority -100; policy accept; }\n", name)
-	fmt.Fprintf(&script, "add rule inet %s dns meta mark %d return comment \"elarni dns\"\n", name, network.Mark)
 	if len(protected) == 0 {
-		// A lookup that leaves through another VPN's device goes to that VPN's own resolver, which
-		// knows the names of its network: systemd-resolved's lookup of such a name, that VPN's own
-		// forwarding, a program that asks its resolver directly. The policy rules send only
-		// the addresses that VPN routes through its device.
 		fmt.Fprintf(&script, "add set inet %s %s { type ifname; }\n", name, otherVPNSet)
 		if len(dns.others) > 0 {
 			fmt.Fprintf(&script, "add element inet %s %s { %s }\n", name, otherVPNSet, otherVPNElements(dns.others))
 		}
-		fmt.Fprintf(&script, "add rule inet %s dns oifname @%s return\n", name, otherVPNSet)
 	}
-	if dns.throughResolved {
-		// A resolver on loopback answers itself: one the user runs (dnsmasq, dnscrypt-proxy,
-		// unbound) and systemd-resolved's stub. Its own plain lookups upstream are not exempt, so
-		// the rule below takes them. systemd-resolved sends them through the physical link itself,
-		// past the tunnel's routes; the redirect is what keeps them inside. The tunnel's own
-		// lookups do not pass through the stub any more (the worker's resolver).
-		fmt.Fprintf(&script, "add rule inet %s dns ip daddr 127.0.0.0/8 return\n", name)
-	} else {
-		// A systemd-resolved that validates strictly or encrypts cannot take the tunnel's DNS in
-		// place of its resolvers, or its state is not known. Marked bootstrap lookups use its
-		// stub, so its upstream requests stay physical, and ordinary applications are intercepted
-		// before reaching it.
-		if account, err := user.Lookup("systemd-resolve"); err == nil {
-			if uid, err := strconv.ParseUint(account.Uid, 10, 32); err == nil {
-				fmt.Fprintf(&script, "add rule inet %s dns meta skuid %d return\n", name, uid)
-			}
-		}
-		fmt.Fprintf(&script, "add rule inet %s dns ip daddr 127.0.0.0/8 ip daddr != { 127.0.0.53, 127.0.0.54 } return\n", name)
-	}
-	fmt.Fprintf(&script, "add rule inet %s dns ip6 daddr ::1 return\n", name)
+	fmt.Fprintf(&script, "add chain inet %s dns { type nat hook output priority -100; policy accept; }\n", name)
+	network.dnsExemptions(&script, "dns", len(protected) == 0, dns)
 	fmt.Fprintf(&script, "add rule inet %s dns meta l4proto { tcp, udp } th dport 53 redirect to :%d\n", name, network.DNSPort)
+	// NAT is decided at a flow's first packet, so a lookup from a socket that asked before (before
+	// the firewall, while it was missing, or through a device that is no other VPN's any more) is
+	// not redirected until forgetDNSFlows deletes its entry: it is dropped instead of leaving
+	// outside the tunnel. One into the tunnel is inside it already. TCP is left to the policy for
+	// connections older than the firewall.
+	fmt.Fprintf(&script, "add chain inet %s dns_guard { type filter hook output priority 0; policy accept; }\n", name)
+	network.dnsExemptions(&script, "dns_guard", len(protected) == 0, dns)
+	fmt.Fprintf(&script, "add rule inet %s dns_guard oifname %q return\n", name, name)
+	fmt.Fprintf(&script, "add rule inet %s dns_guard udp dport 53 ct direction original ct status & dnat == 0 drop\n", name)
 	if len(protected) != 0 {
 		fmt.Fprintf(&script, "add chain inet %s guard { type filter hook output priority 0; policy accept; }\n", name)
 		fmt.Fprintf(&script, "add rule inet %s guard meta mark %d return comment \"elarni guard\"\n", name, network.Mark)
@@ -760,6 +885,52 @@ func (network linuxNetwork) firewall(protected []netip.Prefix, answerInbound boo
 		}
 	}
 	return script.String()
+}
+
+// dnsExemptions are the lookups the DNS redirect leaves alone, as rules that end the chain for them:
+// the dns chain's and the same in dns_guard, which drops what the redirect should have taken. The
+// first carries the chain's marker. In the dns NAT chain, permanently exempt UDP:53 flows (the
+// core's own marked lookups and systemd-resolved's upstream queries) are tagged with
+// linuxExemptDNSFlow so claim-mode conntrack cleanup leaves them alone.
+func (network linuxNetwork) dnsExemptions(script *strings.Builder, chain string, followOthers bool, dns linuxDNS) {
+	name := network.Name
+	if chain == "dns" {
+		fmt.Fprintf(script, "add rule inet %s %s meta mark %d udp dport 53 ct mark set %d return comment \"elarni %s\"\n", name, chain, network.Mark, linuxExemptDNSFlow, chain)
+		fmt.Fprintf(script, "add rule inet %s %s meta mark %d return\n", name, chain, network.Mark)
+	} else {
+		fmt.Fprintf(script, "add rule inet %s %s meta mark %d return comment \"elarni %s\"\n", name, chain, network.Mark, chain)
+	}
+	if followOthers {
+		// A lookup that leaves through another VPN's device goes to that VPN's own resolver, which
+		// knows the names of its network: systemd-resolved's lookup of such a name, that VPN's own
+		// forwarding, a program that asks its resolver directly. The policy rules send only
+		// the addresses that VPN routes through its device. The set exists only without protected
+		// routes: with them nothing may leave outside the tunnel, a lookup included.
+		fmt.Fprintf(script, "add rule inet %s %s oifname @%s return\n", name, chain, otherVPNSet)
+	}
+	if dns.throughResolved {
+		// A resolver on loopback answers itself: one the user runs (dnsmasq, dnscrypt-proxy,
+		// unbound) and systemd-resolved's stub. Its own plain lookups upstream are not exempt, so
+		// the redirect takes them. systemd-resolved sends them through the physical link itself,
+		// past the tunnel's routes; the redirect is what keeps them inside. The tunnel's own
+		// lookups do not pass through the stub any more (the worker's resolver).
+		fmt.Fprintf(script, "add rule inet %s %s ip daddr 127.0.0.0/8 return\n", name, chain)
+	} else {
+		// A systemd-resolved that validates strictly or encrypts cannot take the tunnel's DNS in
+		// place of its resolvers, or its state is not known. Marked bootstrap lookups use its
+		// stub, so its upstream requests stay physical, and ordinary applications are intercepted
+		// before reaching it.
+		if account, err := user.Lookup("systemd-resolve"); err == nil {
+			if uid, err := strconv.ParseUint(account.Uid, 10, 32); err == nil {
+				if chain == "dns" {
+					fmt.Fprintf(script, "add rule inet %s %s meta skuid %d udp dport 53 ct mark set %d return\n", name, chain, uid, linuxExemptDNSFlow)
+				}
+				fmt.Fprintf(script, "add rule inet %s %s meta skuid %d return\n", name, chain, uid)
+			}
+		}
+		fmt.Fprintf(script, "add rule inet %s %s ip daddr 127.0.0.0/8 ip daddr != { 127.0.0.53, 127.0.0.54 } return\n", name, chain)
+	}
+	fmt.Fprintf(script, "add rule inet %s %s ip6 daddr ::1 return\n", name, chain)
 }
 
 // firewallMarkers are the comments of the one rule in each chain of a firewall script that marks
@@ -887,6 +1058,10 @@ func (network linuxNetwork) restoreFirewall(policy *share.WindowsRoutePolicy, dn
 		script += network.olderElements(older.connections)
 	}
 	detail, err := nftWithOutput(script)
+	if err == nil {
+		// Lookups sent while the table was missing went to the network's resolver.
+		network.forgetDNSFlowsOrWarn(true, dns)
+	}
 	if err != nil && detail != "" {
 		// nft repeats the rule it rejected, which can hold every guarded route.
 		if len(detail) > 512 {
@@ -912,6 +1087,8 @@ func (network linuxNetwork) cleanup() error {
 			linuxFlushResolved()
 		}
 	}
+	// Also when the table was gone before: whoever deleted it left the redirected lookups' entries.
+	network.forgetDNSFlowsOrWarn(false, linuxDNS{})
 
 	for _, family := range network.families() {
 		rules, err := netlink.RuleList(family)

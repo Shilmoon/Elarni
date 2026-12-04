@@ -1005,7 +1005,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// into it, as without a gate; so they do where a strict reverse-path filter would drop the kept
 	// ones' replies. This holds for the whole tunnel: a reload keeps the firewall. command.Network
 	// stays as the supervisor sent it, which a reload's network is compared with.
-	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxPhysicalName(network.Mark)) &&
+	network.KeepOlder = xray.HasPerAppGate(string(config)) && !linuxStrictReversePath(os.ReadFile, linuxKeptInterfaces(network.Mark, network.Name, network.Table)) &&
 		linuxResetsConnections()
 	if network.KeepOlder {
 		// Before the firewall goes in: those it keeps from the start.
@@ -1138,6 +1138,8 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				if !slices.Equal(others, dns.others) && nft(network.otherVPNUpdate(others)) == nil {
 					dns.others = others
 					log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
+					// A lookup that left through a device no VPN's any more kept that path.
+					network.forgetDNSFlowsOrWarn(true, dns)
 				}
 			}
 			if sleep.resumed() {
@@ -1178,29 +1180,81 @@ func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 	return path
 }
 
-// linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on the physical
-// interface iface: the kernel takes the higher of the values for all interfaces and for iface. A
-// kept connection's replies then fail the check, whose route points into the tunnel, and are
-// dropped: the connection hangs instead of reconnecting. A value it cannot read, or no interface,
-// counts as strict. read is os.ReadFile, which a test replaces.
-func linuxStrictReversePath(read func(string) ([]byte, error), iface string) bool {
-	// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
-	if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
-		return true
+// linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on any of the
+// interfaces kept IPv4 connections use: the kernel takes the higher of the values for all interfaces
+// and for the one a packet arrives on. A kept IPv4 connection's replies then fail the check, whose
+// route points into the tunnel, and are dropped: the connection hangs instead of reconnecting. With
+// no IPv4 interface (for example an IPv6-only host) there are no kept IPv4 connections, so IPv4
+// rp_filter cannot drop anything and this returns false. A link whose per-interface file is absent
+// (removed concurrently or without IPv4 setup) is skipped; any other unreadable value or invalid
+// name fails closed as strict. read is os.ReadFile, which a test replaces.
+func linuxStrictReversePath(read func(string) ([]byte, error), ifaces []string) bool {
+	if len(ifaces) == 0 {
+		return false
 	}
-	mode := 0
-	for _, name := range []string{"all", iface} {
+	value := func(name string) (int, error) {
 		text, err := read("/proc/sys/net/ipv4/conf/" + name + "/rp_filter")
 		if err != nil {
-			return true
+			return 0, err
 		}
-		value, err := strconv.Atoi(strings.TrimSpace(string(text)))
-		if err != nil {
-			return true
-		}
-		mode = max(mode, value)
+		return strconv.Atoi(strings.TrimSpace(string(text)))
 	}
-	return mode == 1
+	all, err := value("all")
+	if err != nil {
+		return true
+	}
+	for _, iface := range ifaces {
+		// No interface name is empty, "." or "..", or holds a slash; a VLAN's holds a dot.
+		if iface == "" || iface == "." || iface == ".." || strings.Contains(iface, "/") {
+			return true
+		}
+		mode, err := value(iface)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || max(all, mode) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// linuxKeptInterfaces names every up, non-loopback, non-tunnel interface that an IPv4 route uses
+// (in any table except local and the tunnel's own table), including the default marked IPv4 uplink
+// as well as interfaces with more specific routes. On an IPv6-only host with no IPv4 routes this
+// returns an empty slice; on a netlink error it returns a sentinel empty name so the caller fails
+// closed.
+func linuxKeptInterfaces(mark uint32, tunnel string, table int) []string {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return []string{""}
+	}
+	names := []string{}
+	if physical := linuxPhysicalName(mark); physical != "" && physical != tunnel {
+		names = append(names, physical)
+	}
+	add := func(index int) {
+		link, err := netlink.LinkByIndex(index)
+		if err != nil {
+			return
+		}
+		attributes := link.Attrs()
+		if attributes.Flags&net.FlagUp != 0 && attributes.Flags&net.FlagLoopback == 0 && attributes.Name != tunnel && !slices.Contains(names, attributes.Name) {
+			names = append(names, attributes.Name)
+		}
+	}
+	for _, route := range routes {
+		if route.Table == unix.RT_TABLE_LOCAL || route.Table == table {
+			continue
+		}
+		if route.LinkIndex > 0 {
+			add(route.LinkIndex)
+		}
+		for _, hop := range route.MultiPath {
+			add(hop.LinkIndex)
+		}
+	}
+	return names
 }
 
 // linuxPhysicalName is the name of the interface the kernel sends marked IPv4 sockets out of, or ""
