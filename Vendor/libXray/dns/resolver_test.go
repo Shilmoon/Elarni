@@ -23,7 +23,7 @@ import (
 // options: silent never answers over UDP, failure answers every name with that rcode (above 15
 // as an EDNS extended rcode), a and aaaa are the records of *.ok.test (no AAAA when zero),
 // release holds the UDP replies to queries of type held (any type when zero) until it closes;
-// listenTCP serves the same answers over TCP on the same port, or none (mute). firstAt is when
+// tcp serves the same answers over TCP on the same port, or none when tcpMute is set. firstAt is when
 // each "name type" was first asked. lame answers NOERROR without records, authority or recursion
 // (a lame referral); truncate answers NOERROR with TC set and no records.
 type fakeDNS struct {
@@ -40,6 +40,8 @@ type fakeDNS struct {
 	lame     bool
 	truncate bool
 	largeTCP bool
+	tcp      bool
+	tcpMute  bool
 }
 
 func startFakeDNS(t testing.TB, silent ...bool) *fakeDNS {
@@ -47,14 +49,44 @@ func startFakeDNS(t testing.TB, silent ...bool) *fakeDNS {
 }
 
 func startFakeDNSWith(t testing.TB, configure func(*fakeDNS)) *fakeDNS {
-	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &fakeDNS{conn: conn, queries: map[string]int{}, a: [4]byte{192, 0, 2, 1}, firstAt: map[string]time.Time{}}
+	server := &fakeDNS{queries: map[string]int{}, a: [4]byte{192, 0, 2, 1}, firstAt: map[string]time.Time{}}
 	configure(server)
+	var (
+		conn     net.PacketConn
+		listener net.Listener
+		err      error
+	)
+	if server.tcp {
+		// Retry until a loopback port is free on both UDP and TCP; parallel test
+		// packages can already hold the TCP side of an ephemeral UDP port.
+		for range 64 {
+			conn, err = net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener, err = net.Listen("tcp", conn.LocalAddr().String())
+			if err == nil {
+				break
+			}
+			_ = conn.Close()
+			conn = nil
+		}
+		if listener == nil {
+			t.Fatalf("bind matching UDP+TCP loopback port: %v", err)
+		}
+	} else {
+		conn, err = net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	server.conn = conn
 	t.Cleanup(func() { _ = conn.Close() })
 	go server.serve()
+	if listener != nil {
+		t.Cleanup(func() { _ = listener.Close() })
+		go server.serveTCP(listener)
+	}
 	return server
 }
 
@@ -169,39 +201,32 @@ func questionType(query []byte) dnsmessage.Type {
 	return question.Type
 }
 
-// listenTCP serves the same port over TCP; a mute server accepts and reads, and never answers.
-func (s *fakeDNS) listenTCP(t testing.TB, mute bool) {
-	listener, err := net.Listen("tcp", s.address())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				for {
-					var size [2]byte
-					if _, err := io.ReadFull(conn, size[:]); err != nil {
-						return
-					}
-					query := make([]byte, binary.BigEndian.Uint16(size[:]))
-					if _, err := io.ReadFull(conn, query); err != nil {
-						return
-					}
-					reply := s.reply(query, "tcp ")
-					if mute || reply == nil {
-						continue
-					}
-					_, _ = conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...))
-				}
-			}()
+// serveTCP serves the same port over TCP; a mute server accepts and reads, and never answers.
+func (s *fakeDNS) serveTCP(listener net.Listener) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
 		}
-	}()
+		go func() {
+			defer conn.Close()
+			for {
+				var size [2]byte
+				if _, err := io.ReadFull(conn, size[:]); err != nil {
+					return
+				}
+				query := make([]byte, binary.BigEndian.Uint16(size[:]))
+				if _, err := io.ReadFull(conn, query); err != nil {
+					return
+				}
+				reply := s.reply(query, "tcp ")
+				if s.tcpMute || reply == nil {
+					continue
+				}
+				_, _ = conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...))
+			}
+		}()
+	}
 }
 
 func aQuery(name string, id uint16) []byte {
@@ -345,10 +370,8 @@ func TestResolverRetryableAnswerAsksTheNextServer(t *testing.T) {
 // one that only took the connection.
 func TestResolverTCPFallsBackUntilAServerAnswers(t *testing.T) {
 	refused := startFakeDNS(t) // no TCP listener
-	mute := startFakeDNS(t)
-	mute.listenTCP(t, true)
-	healthy := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 3} })
-	healthy.listenTCP(t, false)
+	mute := startFakeDNSWith(t, func(s *fakeDNS) { s.tcp = true; s.tcpMute = true })
+	healthy := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 3}; s.tcp = true })
 	resolver, config, err := newConfigurableResolver(refused.address()+","+mute.address()+","+healthy.address(), nil, time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -605,8 +628,7 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 		t.Fatal("the truncating server is preferred")
 	}
 	// TCP blackholed (accepts, never replies): healthy UDP server still wins promptly.
-	blackholed := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
-	blackholed.listenTCP(t, true)
+	blackholed := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.tcp = true; s.tcpMute = true })
 	healthy2 := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 11} })
 	resolver, config, err = newConfigurableResolver(blackholed.address()+","+healthy2.address(), nil, time.Hour)
 	if err != nil {
@@ -619,8 +641,7 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 		t.Fatal("the TCP-blackholed truncating server is preferred")
 	}
 	// TCP working (<=1232 bytes) with silent fallback: TCP retry wins without waiting for the silent server.
-	tcpOK := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.a = [4]byte{198, 51, 100, 12} })
-	tcpOK.listenTCP(t, false)
+	tcpOK := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.a = [4]byte{198, 51, 100, 12}; s.tcp = true })
 	silent := startFakeDNS(t, true)
 	resolver, config, err = newConfigurableResolver(tcpOK.address()+","+silent.address(), nil, time.Hour)
 	if err != nil {
@@ -635,8 +656,7 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 	// TCP working (>1232 bytes) with silent fallback: completes cleanly over TCP in a single TCP exchange
 	// (the cached reply answers Go's follow-up streamConn without a duplicate TCP handshake), and a repeat
 	// lookup within TTL hits the cache without asking the server again.
-	large := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.largeTCP = true; s.a = [4]byte{198, 51, 100, 0} })
-	large.listenTCP(t, false)
+	large := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.largeTCP = true; s.a = [4]byte{198, 51, 100, 0}; s.tcp = true })
 	silent2 := startFakeDNS(t, true)
 	resolver, config, err = newConfigurableResolver(large.address()+","+silent2.address(), nil, time.Hour)
 	if err != nil {
@@ -662,10 +682,8 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 	}
 	// Truncated everywhere with TCP/53 blackholed: returns the truncated reply as soon as every UDP attempt ends,
 	// without waiting for the hanging TCP retries to time out.
-	black1 := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
-	black1.listenTCP(t, true)
-	black2 := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
-	black2.listenTCP(t, true)
+	black1 := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.tcp = true; s.tcpMute = true })
+	black2 := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.tcp = true; s.tcpMute = true })
 	_, config, err = newConfigurableResolver(black1.address()+","+black2.address(), nil, time.Hour)
 	if err != nil {
 		t.Fatal(err)

@@ -6,13 +6,19 @@ elarni_python=$(command -v python3 || command -v python)
 if [ -z "${ELARNI_CHECK_REPORT:-}" ]; then
   exec "$elarni_python" scripts/check_report.py -- sh "$root/scripts/check-ios" "$@"
 fi
-if [ "$#" -ne 1 ]; then
-  echo 'usage: scripts/check-ios SIMULATOR-UDID | --build' >&2
+unit_only=0
+if [ "$#" -eq 2 ] && [ "$1" = --unit ]; then
+  unit_only=1
+  target=$2
+elif [ "$#" -eq 1 ]; then
+  target=$1
+else
+  echo 'usage: scripts/check-ios [--unit] SIMULATOR-UDID | --build' >&2
   exit 2
 fi
 # Both xcodebuild runs below use the Debug configuration, so Rust uses its native-dev profile.
 CONFIGURATION=Debug sh scripts/build-ios-native iphonesimulator
-if [ "$1" = --build ]; then
+if [ "$unit_only" -eq 0 ] && [ "$target" = --build ]; then
   # What scripts/check-changed runs: the app, its extensions and both test targets compile; no simulator is used.
   xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni \
     -configuration Debug -destination 'generic/platform=iOS Simulator' \
@@ -23,19 +29,118 @@ if [ "$1" = --build ]; then
 fi
 mkdir -p .build/ios/checks
 run=$(mktemp -d "$root/.build/ios/checks/run-XXXXXX")
-xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni \
-  -configuration Debug -destination "platform=iOS Simulator,id=$1" \
-  -derivedDataPath .build/ios/DerivedData -resultBundlePath "$run/Tests.xcresult" \
-  -parallel-testing-enabled NO -collect-test-diagnostics never \
-  CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
-xcrun xcresulttool get test-results summary --path "$run/Tests.xcresult" > "$run/summary.json"
-"$elarni_python" - "$run/summary.json" <<'PY'
+test_status=0
+if [ "$unit_only" -eq 1 ]; then
+  xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni \
+    -configuration Debug -destination "platform=iOS Simulator,id=$target" \
+    -derivedDataPath .build/ios/DerivedData -resultBundlePath "$run/Tests.xcresult" \
+    -parallel-testing-enabled NO -collect-test-diagnostics never \
+    -test-timeouts-enabled YES -default-test-execution-time-allowance 30 -maximum-test-execution-time-allowance 60 \
+    -only-testing:ElarniTests \
+    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test || test_status=$?
+else
+  xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni \
+    -configuration Debug -destination "platform=iOS Simulator,id=$target" \
+    -derivedDataPath .build/ios/DerivedData -resultBundlePath "$run/Tests.xcresult" \
+    -parallel-testing-enabled NO -collect-test-diagnostics never \
+    -test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300 \
+    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test || test_status=$?
+fi
+if [ "$test_status" -ne 0 ]; then
+  if [ -d "$run/Tests.xcresult" ]; then
+    xcrun xcresulttool get test-results summary --path "$run/Tests.xcresult" > "$run/summary.json" 2>/dev/null || true
+    xcrun xcresulttool get test-results tests --path "$run/Tests.xcresult" > "$run/tests.json" 2>/dev/null || true
+    "$elarni_python" - "$run/summary.json" "$run/tests.json" <<'PY' || true
 import json, sys
 from pathlib import Path
-path = Path(sys.argv[1])
-data = json.loads(path.read_text())
-print(f"iOS: {data['passedTests']} passed, {data['failedTests']} failed, {data['skippedTests']} skipped")
-print(f"Results: {path.parent}")
-if data['result'] != 'Passed' or data['totalTestCount'] < 21 or data['failedTests'] or data['skippedTests']:
-    raise SystemExit('Incomplete iOS acceptance: expected the native and UI suites, without skips.')
+
+summary_path, tests_path = Path(sys.argv[1]), Path(sys.argv[2])
+summary = json.loads(summary_path.read_text()) if summary_path.is_file() and summary_path.stat().st_size else {}
+tests = json.loads(tests_path.read_text()) if tests_path.is_file() and tests_path.stat().st_size else {}
+if 'passedTests' in summary:
+    print(f"iOS: {summary.get('passedTests', 0)} passed, {summary.get('failedTests', 0)} failed, {summary.get('skippedTests', 0)} skipped")
+print(f"Results: {summary_path.parent}")
+
+printed = 0
+for item in summary.get('testFailures') or ():
+    target = item.get('targetName') or ''
+    test_id = item.get('testIdentifierString') or item.get('testName') or 'unknown'
+    label = f'{target}/{test_id}' if target and not test_id.startswith(target + '/') else test_id
+    message = ' '.join((item.get('failureText') or '').split()) or 'failed without message'
+    print(f'FAILED {label}: {message}')
+    printed += 1
+
+if not printed and tests:
+    def walk_failed(nodes, trail=()):
+        for node in nodes:
+            name = node.get('name', '')
+            ntype = node.get('nodeType', '')
+            if ntype == 'Test Case' and node.get('result') not in (None, 'Passed', 'Expected Failure'):
+                msgs = []
+                def collect(children):
+                    for child in children:
+                        if child.get('nodeType') == 'Failure Message':
+                            text = ' '.join(filter(None, [child.get('name', ''), child.get('details', '')]))
+                            if text:
+                                msgs.append(text)
+                        collect(child.get('children', ()))
+                collect(node.get('children', ()))
+                label = '/'.join((*trail, name)) if trail else name
+                detail = ' | '.join(msgs) if msgs else (node.get('details') or node.get('result') or 'failed')
+                print(f'FAILED {label}: {detail}')
+            else:
+                next_trail = (*trail, name.removesuffix('.xctest')) if ntype in ('Unit test bundle', 'UI test bundle', 'Test Suite') and name else trail
+                walk_failed(node.get('children', ()), next_trail)
+    walk_failed(tests.get('testNodes', ()))
+PY
+  fi
+  exit "$test_status"
+fi
+xcrun xcresulttool get test-results summary --path "$run/Tests.xcresult" > "$run/summary.json"
+xcrun xcresulttool get test-results tests --path "$run/Tests.xcresult" > "$run/tests.json"
+"$elarni_python" - "$run/summary.json" "$run/tests.json" "$unit_only" <<'PY'
+import json, sys
+from pathlib import Path
+
+summary_path, tests_path, unit_only = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == '1'
+data = json.loads(summary_path.read_text())
+tests = json.loads(tests_path.read_text())
+
+def count_cases(node):
+    if node.get('nodeType') == 'Test Case':
+        return (1, 1 if node.get('result') == 'Passed' else 0)
+    total = passed = 0
+    for child in node.get('children', ()):
+        t, p = count_cases(child)
+        total += t
+        passed += p
+    return total, passed
+
+bundles = {}
+def walk(nodes):
+    for node in nodes:
+        if node.get('nodeType') in ('Unit test bundle', 'UI test bundle'):
+            name = node.get('name', '').removesuffix('.xctest')
+            total, passed = count_cases(node)
+            prev_t, prev_p = bundles.get(name, (0, 0))
+            bundles[name] = (prev_t + total, prev_p + passed)
+        else:
+            walk(node.get('children', ()))
+
+walk(tests.get('testNodes', ()))
+bundle_summary = ', '.join(f'{name}={passed}/{total}' for name, (total, passed) in sorted(bundles.items()))
+print(f"iOS: {data['passedTests']} passed, {data['failedTests']} failed, {data['skippedTests']} skipped ({bundle_summary})")
+print(f"Results: {summary_path.parent}")
+
+expected_floors = {'ElarniTests': 90} if unit_only else {'ElarniTests': 90, 'ElarniUITests': 15}
+missing_or_short = []
+for target, minimum in expected_floors.items():
+    total, passed = bundles.get(target, (0, 0))
+    if passed < minimum or total != passed:
+        missing_or_short.append(f'{target} (passed {passed}/{total}, need >= {minimum})')
+
+if (data['result'] != 'Passed' or data['failedTests'] or data['skippedTests']
+        or data['passedTests'] != data['totalTestCount'] or missing_or_short):
+    detail = '; '.join(missing_or_short) if missing_or_short else 'failed or skipped tests'
+    raise SystemExit(f'Incomplete iOS acceptance: {detail}.')
 PY

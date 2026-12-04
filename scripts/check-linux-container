@@ -31,7 +31,7 @@ NAME = 'elarni-linux-container'
 # copies patchelf points at one another. Their exact source packages, which a release publishes beside it, are fetched
 # here with the libraries and kept in /usr/src/elarni-bundled-sources (BUNDLED_SOURCES_CACHE): the image keeps no
 # package lists, and a later update of the archive no longer offers the installed versions.
-DOCKERFILE = r"""FROM ubuntu:22.04
+DOCKERFILE = r"""FROM ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
 ENV DEBIAN_FRONTEND=noninteractive
 RUN sed -i 's/^# deb-src /deb-src /' /etc/apt/sources.list && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git xz-utils unzip zip jq python3 file dpkg-dev build-essential iputils-ping \
@@ -43,7 +43,14 @@ RUN sed -i 's/^# deb-src /deb-src /' /etc/apt/sources.list && apt-get update && 
  && sort -u /tmp/bundled-sources | xargs apt-get source --download-only -qq && rm /tmp/bundled-sources && cd / \
  && rm -rf /var/lib/apt/lists/* && ln -s /usr/bin/python3 /usr/local/bin/python \
  && git config --system --add safe.directory '*'
-RUN curl -fsSL https://mise.run | MISE_VERSION=v2026.9.8 MISE_INSTALL_PATH=/usr/local/bin/mise sh
+RUN arch=$(uname -m) && case "$arch" in \
+    x86_64) mise_arch=x64; mise_sha=ff182b17e78d2ae09b5ae3ff3c032eed061e6c2a6b2d4a03ce959d4d74c4b7dd ;; \
+    aarch64) mise_arch=arm64; mise_sha=8da9635aab9998df8b1c98d21898f38c8cf2b6dfdd0b6caade1a4c51e2057e1f ;; \
+    *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+  esac \
+ && curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/mise "https://github.com/jdx/mise/releases/download/v2026.9.8/mise-v2026.9.8-linux-${mise_arch}" \
+ && printf '%s  /tmp/mise\n' "$mise_sha" | sha256sum -c - \
+ && install -m 0755 /tmp/mise /usr/local/bin/mise && rm -f /tmp/mise
 """
 # The release volumes already hold the pinned toolchains; a fresh one downloads them once.
 VOLUMES = {
@@ -68,7 +75,19 @@ git checkout -q -f --detach "$ELARNI_COMMIT"
 git clean -fdq
 mise trust mise.toml > /dev/null
 mise install
-[ -x /root/.cargo/bin/rustup ] || curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y -q --no-modify-path --default-toolchain none --profile minimal
+if [ ! -x /root/.cargo/bin/rustup ]; then
+  arch=$(uname -m)
+  case "$arch" in
+    x86_64) rustup_target=x86_64-unknown-linux-gnu; rustup_sha=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;;
+    aarch64) rustup_target=aarch64-unknown-linux-gnu; rustup_sha=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;;
+    *) echo "unsupported arch: $arch" >&2; exit 1 ;;
+  esac
+  curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/1.29.3/${rustup_target}/rustup-init"
+  printf '%s  /tmp/rustup-init\n' "$rustup_sha" | sha256sum -c -
+  chmod 0755 /tmp/rustup-init
+  /tmp/rustup-init -y -q --no-modify-path --default-toolchain none --profile minimal
+  rm -f /tmp/rustup-init
+fi
 rustup show active-toolchain > /dev/null 2>&1 || rustup show > /dev/null
 flutter pub get > /dev/null
 touch /tmp/started

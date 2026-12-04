@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-TREES = {'rust': ('native', 'Vendor/tun2proxy'),
+TREES = {'rust': ('native', 'Vendor/tun2proxy', 'Vendor/shadowquic'),
          'go': ('Vendor/libXray', 'Vendor/Xray-core', 'Vendor/quic-go', 'Vendor/sagernet-quic-go', 'Vendor/wireguard-go')}
 FILES = {'rust': ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build-rust-macos.sh'),
          'go': ('go.work', 'go.work.sum', 'scripts/build-libxray-macos.sh')}

@@ -224,6 +224,21 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Rust tests and other development builds keep only line tables for debugging
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+- For contributors: hardened release publication, CI supply-chain pinning, and test gates —
+  `scripts/release_draft.py` cryptographically verifies `SHA256SUMS.sig` against the pinned Ed25519
+  public keys in `Vendor/libXray/update/update.go`, validates updater filenames and APK
+  `versionName`/`versionCode`, requires a pinned `ELARNI_APK_CERT_SHA256` fingerprint, and verifies
+  the detached `.intoto.jsonl` bundle structurally and via `gh attestation verify --bundle` for the
+  exact build attempt; `.github/workflows/release.yml` enforces `refs/heads/main` and non-skipped
+  success across every required platform and server-core check job; `scripts/check-linux-container`
+  pins `ubuntu:22.04` by digest and verifies `mise` and `rustup` downloads by SHA-256 instead of
+  piping `curl` to `sh`; upstream server-core compatibility checks run on ephemeral GitHub-hosted
+  runners with cached executables rehashed and `GITHUB_TOKEN`/`GH_TOKEN` stripped from execution
+  environments; CI runs `ElarniTests` (plus `ElarniUITests` on `main`, manual runs, and `ios/` PRs)
+  on iOS Simulator, scans `govulncheck` across `linux`, `windows`, and `darwin` via a host-built
+  scanner, expands Go and race suites (including `libXray/update`, `app/observatory`, and `quic-go`
+  `internal/ackhandler`), validates `third_party/modifications.json` (including `ipstack`) via
+  `scripts/modifications_test.py`, and tracks GitHub Actions updates in `.github/dependabot.yml`.
 
 ### Fixed
 
@@ -324,6 +339,17 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   restoration, empty/nested `dialerProxy` checks, editor mounted/busy guards, `UseChunkFiles` string
   serialization, domain FFI disposal, geodata 64-bit varint bounds, headless Linux sleep/route
   watchers, and cancellable Linux application listing.
+- For contributors: fixed CI, check-selection, and packaging verification bugs —
+  `scripts/check-changed` no longer drops `CMakeLists.txt`, `windows/*_LICENSE.txt`, packaged Linux
+  docs, root `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES`, or non-test helpers under `test/` as quiet
+  docs, and maps Apple localization edits to `flutter` and `native/` edits to `ios`;
+  `scripts/package-source` packages only `git ls-files --cached` tracked files and blocks private
+  key/secret material repo-wide; `scripts/check-android` keeps isolated reruns for `FLAKY` diagnosis
+  without turning suite failures green and emits shard counts only after execution;
+  `scripts/check_report.py` no longer hangs when a surviving grandchild holds stdout open;
+  `scripts/check-ios` sets Xcode test timeouts and verifies `ElarniTests`/`ElarniUITests` target
+  membership; and `scripts/build-android-native` checks exported symbols without silently falling
+  back on missing tools.
 - iOS: automatic recovery now builds the replacement plan first and recovers a kill-switch-protected
   tunnel (`Include all networks`) via live in-provider switch instead of disconnecting and dropping
   On Demand, while keeping full restart recovery for wedged providers when the kill switch is off.

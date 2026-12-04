@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import zipfile
 
-from release_support import ROOT, digest, prepare_output
+from release_support import ROOT, digest, prepare_output, root_owned
 
 
 def objects(text):
@@ -48,7 +48,7 @@ def main():
             with zipfile.ZipFile(source) as contents:
                 notices = sorted(entry.filename for entry in contents.infolist()
                                  if Path(entry.filename).name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE')))
-            package.add(source, arcname='go-modules/' + name, recursive=False)
+            package.add(source, arcname='go-modules/' + name, recursive=False, filter=root_owned)
             inventory.append({'module': item['Path'], 'version': item['Version'],
                               'sum': item['Sum'], 'goModSum': item['GoModSum'],
                               'archive': 'go-modules/' + name, 'sha256': digest(source),
@@ -57,7 +57,7 @@ def main():
         manifest.write_text(json.dumps({'schemaVersion': 1, 'modules': inventory,
             'localSource': 'Matching package-source archive includes all local workspace modules.',
             'scope': 'Shared Go runtime dependency graph; SDKs and test-only external server binaries excluded.'}, indent=2) + '\n')
-        package.add(manifest, arcname=manifest.name, recursive=False)
+        package.add(manifest, arcname=manifest.name, recursive=False, filter=root_owned)
     (args.output / 'SHA256SUMS').write_text(digest(archive) + '  ' + archive.name + '\n' +
                                         digest(manifest) + '  ' + manifest.name + '\n')
     print(f'Collected {len(inventory)} verified external Go module source archives: {archive}')

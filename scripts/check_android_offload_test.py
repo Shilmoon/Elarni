@@ -278,7 +278,7 @@ class Watching(unittest.TestCase):
         _, _, seen, _ = self.offloaded([FakeGitHub()], finishes_by_itself=True)
         command = seen['command']
         self.assertEqual(command[2:6], ['--host', HOST, '--', 'bash'])
-        self.assertTrue(command[1].endswith('scripts/check-linux-container'))
+        self.assertTrue(Path(command[1]).as_posix().endswith('scripts/check-linux-container'), command[1])
         self.assertEqual(command[-1], 'set -e; python scripts/prepare-android-linux --emulators; '
                                       'python scripts/check-android --avd Elarni_API_36_16K --case native')
         self.assertEqual(seen['memory'], '9g')

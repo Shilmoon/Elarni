@@ -265,7 +265,7 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
     except (RuntimeError, subprocess.TimeoutExpired) as error:
         failures.append(f'INCOMPLETE {class_name}: {error}')
         print(failures[-1], flush=True)
-        return
+        return 0
     measurements.extend(re.findall(r'elarni-measurement=(.*)', output))
     passed = re.search(r'OK \((\d+) tests?\)', output)
     ran = int(passed.group(1)) if passed else int((re.search(r'Tests run: (\d+)', output) or [0, 0])[1])
@@ -274,7 +274,7 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
     failed = failed_tests(output)
     if passed and not failed and (shard or ran == expected) and not re.search(r'FAILURES!!!|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[1234]', output):
         counts.append((class_name, ran))
-        return
+        return ran
     if not failed or (not shard and ran != expected) or re.search(r'INSTRUMENTATION_FAILED|Process crashed', output):
         # A crash or a count mismatch names no single test to rerun; a suite that ran too few tests stays incomplete
         # whatever its failed tests do alone.
@@ -297,6 +297,7 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
                 ok = False
             failures.append(f'FLAKY {test}: failed, then passed when rerun alone' if ok else f'FAILED {test}: failed again when rerun alone')
         print(failures[-1], flush=True)
+    return ran
 
 if args.case != 'native':
     run(*device, 'install', '-r', 'android/app/build/outputs/apk/debug/app-debug.apk')
@@ -314,8 +315,8 @@ if args.case != 'native':
         instrumentation('com.elarni.AndroidE2E', EXPECTED['com.elarni.AndroidE2E'] - 1,
                         options=() if args.test_method else ('-e', 'notClass', excluded), timeout=1500, sharded=True)
         if not args.test_method and first_shard:
-            instrumentation(leave, 1)
-            if shard_count > 1:
+            leave_ran = instrumentation(leave, 1)
+            if shard_count > 1 and leave_ran == 1:
                 print('elarni-ran com.elarni.AndroidE2E=1', flush=True)
             shell('am', 'force-stop', 'com.elarni.debug')
             instrumentation('com.elarni.AndroidRestartE2E', 1)
@@ -394,15 +395,12 @@ if args.case != 'native':
 for measurement in measurements:
     print('Measured: ' + measurement, flush=True)
 shard_note = f' (shard {shard_index + 1} of {shard_count})' if shard_count > 1 else ''
-# A test that failed in its suite and passed alone is reported, and scripts/flaky-report ranks it, but it does not fail
-# the run: 25 of the 41 failed CI runs of November 2026 held nothing else, and each was repeated whole (20 minutes).
-flaky = [failure for failure in failures if failure.startswith('FLAKY ')]
-if len(flaky) < len(failures):
+# Isolated reruns diagnose whether a suite failure is deterministic (FAILED) or order-dependent/flaky (FLAKY),
+# and scripts/flaky-report ranks FLAKY entries. Passing in isolation does not turn the suite green: any failure
+# in the suite fails the run so order-dependent regressions cannot be masked.
+if failures:
     print(f'Android acceptance failed on {name}{shard_note}:', flush=True)
     for failure in failures:
         print('  ' + failure, flush=True)
     raise SystemExit(1)
-print(f'Android acceptance passed on {name}{shard_note}: ' + ', '.join(f'{name}={count}' for name, count in counts) + '; no test skips' +
-      ('; failed, then passed when rerun alone:' if flaky else '.'), flush=True)
-for failure in flaky:
-    print('  ' + failure, flush=True)
+print(f'Android acceptance passed on {name}{shard_note}: ' + ', '.join(f'{name}={count}' for name, count in counts) + '; no test skips.', flush=True)
