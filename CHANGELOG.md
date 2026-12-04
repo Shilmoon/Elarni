@@ -6,6 +6,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: deleted retired Dart `lib/rule_check.dart` and legacy helpers in
+  `lib/routing_overview.dart` (`RoutingRules`, `ruleLabel`, `ruleText`, `ruleName`, `_brands`,
+  `resolverRoute` re-export, `overlapWords`, and the legacy `OverlapBadge(Overlap)` constructor).
+- For contributors: deleted retired Dart `lib/rule_check.dart` and legacy helpers in
+  `lib/routing_overview.dart` (`RoutingRules`, `ruleLabel`, `ruleText`, `ruleName`, `_brands`,
+  `resolverRoute` re-export, `overlapWords`, and the legacy `OverlapBadge(Overlap)` constructor).
 - For contributors: removed retired Dart unit tests (`test/rule_check_test.dart`,
   `test/geodata_test.dart`) whose coverage now lives in Rust `elarni-domain` (`routing_explain_tests.rs`,
   `geodata_tests.rs`) and `test/routing_explain_test.dart`.
