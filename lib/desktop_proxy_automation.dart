@@ -851,14 +851,19 @@ extension _ProxyAutomation on DesktopProxy {
             );
             _checkAutomation(epoch);
             _automation.observe(id, true, _russianEntry(id));
-            scores[id] = (result['latencyMs']! as int).toDouble();
-            _automation.measurements[id] = (
-              score: scores[id]!,
-              at: _now,
-              epoch: epoch,
-              reference: reference,
-            );
             _candidateFailures.remove(id);
+            // Warm-up-only replies omit `delays` because they include the handshake
+            // and are not comparable to post-warm-up request samples.
+            final delays = result['delays'];
+            if (delays is List && delays.isNotEmpty) {
+              scores[id] = (result['latencyMs']! as int).toDouble();
+              _automation.measurements[id] = (
+                score: scores[id]!,
+                at: _now,
+                epoch: epoch,
+                reference: reference,
+              );
+            }
           } on PlatformException catch (error) {
             _checkAutomation(epoch);
             // Waiting its turn took the time it needed: it is not a failure.

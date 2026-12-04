@@ -40,7 +40,7 @@ type ProbeDiagnostics struct {
 // samples, when not 0, measures as nodep.MeasureContext does and fills delays.
 func PingJSONWithPreparation(parent context.Context, configJSON string, timeout int, targetURL, proxyURL, method, mode, variant string, samples int, prepare func() (func(), error), expected ...*nodep.ExpectedResponse) (delay int64, delays []int64, diagnostic *ProbeDiagnostics, err error) {
 	delay = nodep.PingDelayError
-	diagnostic, err = runProbeCore(parent, configJSON, nodep.ProbeLimit(timeout, samples), targetURL, method, mode, variant, prepare, func(ctx context.Context) error {
+	diagnostic, err = runProbeCore(parent, configJSON, nodep.ProbeLimit(timeout, samples, mode), targetURL, method, mode, variant, prepare, func(ctx context.Context) error {
 		var measured error
 		delay, delays, measured = nodep.MeasureContext(ctx, timeout, targetURL, proxyURL, method, mode, samples, expected...)
 		return measured

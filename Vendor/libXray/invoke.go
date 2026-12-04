@@ -352,7 +352,7 @@ func invokeProbeOperation(method LibXrayMethod, payload json.RawMessage) string 
 			return encodeInvokeResponse(nil, errors.New("probe_admission_failed"))
 		}
 		// A sampled probe's requests keep the timeout each; prepare it with the same samples.
-		limit := nodep.ProbeLimit(request.Timeout, request.Samples)
+		limit := nodep.ProbeLimit(request.Timeout, request.Samples, request.Mode)
 		if request.Transfer {
 			limit = time.Duration(request.Timeout)*time.Second + transferStartMargin
 		}
@@ -407,7 +407,7 @@ func invokePing(payload json.RawMessage) string {
 		// The check keeps its whole limit; a temporary core starts within the margin.
 		limit += transferStartMargin
 	} else {
-		limit = nodep.ProbeLimit(request.Timeout, request.Samples)
+		limit = nodep.ProbeLimit(request.Timeout, request.Samples, request.Mode)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()

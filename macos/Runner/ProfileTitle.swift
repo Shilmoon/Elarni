@@ -83,16 +83,25 @@ func probeFingerprint(_ lane: String) -> String {
   SHA256.hash(data: Data(lane.lowercased().utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
-struct ProbeStartSpacing {
+/// Shared spacing ledger for probe starts so concurrent bulk tests and automation rounds never
+/// erase each other's starts or issue back-to-back handshakes on the same server/SNI lane.
+final class ProbeStartSpacing: @unchecked Sendable {
+  private let lock = NSLock()
   private var lastStart: [String: Double] = [:]
 
+  init() {}
+
   func earliestStart(_ keys: Set<String>) -> Double {
-    keys.compactMap { lastStart[$0] }.max().map { $0 + 0.5 } ?? -.infinity
+    lock.withLock {
+      keys.compactMap { lastStart[$0] }.max().map { $0 + 0.5 } ?? -.infinity
+    }
   }
 
-  mutating func started(_ keys: Set<String>, at now: Double) {
-    lastStart = lastStart.filter { now - $0.value < 0.5 }
-    for key in keys { lastStart[key] = now }
+  func started(_ keys: Set<String>, at now: Double) {
+    lock.withLock {
+      lastStart = lastStart.filter { now - $0.value < 0.5 }
+      for key in keys { lastStart[key] = max(lastStart[key] ?? -.infinity, now) }
+    }
   }
 }
 
@@ -100,7 +109,7 @@ struct ProbeStartSpacing {
 struct ProbeLanes<Item> {
   private var queue: [(keys: Set<String>, item: Item)]
   private var busy: [String: Int] = [:]
-  private(set) var starts: ProbeStartSpacing
+  let starts: ProbeStartSpacing
 
   init(_ items: [Item], starts: ProbeStartSpacing = ProbeStartSpacing(), keys: (Item) -> Set<String>) {
     self.queue = items.map { (keys($0), $0) }

@@ -95,23 +95,36 @@ func MeasureDelayContext(ctx context.Context, timeout int, url string, proxy str
 	gap := time.NewTimer(doubleModeGap)
 	select {
 	case <-gap.C:
-	case <-ctx.Done(): // the second request then fails at once, as it did before the wait
+	case <-ctx.Done():
+		gap.Stop()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return first, nil
+		}
+		return PingDelayError, ctx.Err()
 	}
 	gap.Stop()
 	second, secondErr := MeasureDelayContext(ctx, timeout, url, proxy, method, "default", expected...)
 	if secondErr != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return first, nil
+		}
 		return second, secondErr
 	}
-	if secondErr == nil && second < first {
+	if second < first {
 		return second, nil
 	}
 	return first, nil
 }
 
 // ProbeLimit is how long a probe of samples requests may take in all: a warm-up and each sample
-// keep timeout seconds each, as separate probes did. Without samples it is timeout.
-func ProbeLimit(timeout, samples int) time.Duration {
-	return time.Duration(timeout) * time.Second * time.Duration(max(samples, 0)+1)
+// keep timeout seconds each, as separate probes did. Without samples it is timeout, plus the
+// inter-dial gap when mode is "double".
+func ProbeLimit(timeout, samples int, mode ...string) time.Duration {
+	limit := time.Duration(timeout) * time.Second * time.Duration(max(samples, 0)+1)
+	if samples <= 0 && len(mode) > 0 && mode[0] == "double" {
+		limit += doubleModeGap
+	}
+	return limit
 }
 
 // MeasureContext measures url as MeasureDelayContext does in mode when samples is 0. Otherwise
@@ -183,7 +196,9 @@ func PingHTTPSamplesContext(ctx context.Context, c *http.Client, url string, tim
 		delays = append(delays, delay)
 	}
 	if len(delays) == 0 {
-		return warmup, []int64{warmup}, nil
+		// Warm-up includes connection and proxy handshakes, so it is not comparable to post-warm-up
+		// request samples; omit delays so callers do not mix it into persistent-connection scores.
+		return warmup, nil, nil
 	}
 	sorted := slices.Clone(delays)
 	slices.Sort(sorted)

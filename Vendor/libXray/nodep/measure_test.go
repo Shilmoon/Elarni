@@ -3,6 +3,7 @@ package nodep
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -78,6 +79,51 @@ func TestDoubleModeWaitsBeforeItsSecondDial(t *testing.T) {
 	}
 }
 
+// Double mode adds doubleModeGap to ProbeLimit so two requests that fit within timeout still pass,
+// and returns the first result if a tight caller context expires before the second request fits.
+func TestDoubleModeBudgetAndTightDeadlineFallback(t *testing.T) {
+	defer func(d time.Duration) { doubleModeGap = d }(doubleModeGap)
+	doubleModeGap = 150 * time.Millisecond
+	if got, want := ProbeLimit(1, 0, "double"), time.Second+doubleModeGap; got != want {
+		t.Fatalf("ProbeLimit(1, 0, double) = %v, want %v", got, want)
+	}
+	if got, want := ProbeLimit(1, 0, "default"), time.Second; got != want {
+		t.Fatalf("ProbeLimit(1, 0, default) = %v, want %v", got, want)
+	}
+	if got, want := ProbeLimit(1, 3, "double"), 4*time.Second; got != want {
+		t.Fatalf("ProbeLimit(1, 3, double) = %v, want %v", got, want)
+	}
+	// Two 460 ms requests plus a 150 ms gap take ~1.07 s: passes inside ProbeLimit(1, 0, "double").
+	target := newCountingTarget(t, 460*time.Millisecond, 460*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), ProbeLimit(1, 0, "double"))
+	defer cancel()
+	delay, err := MeasureDelayContext(ctx, 1, target.URL, "", "GET", "double", noContent)
+	if err != nil || delay < 400 {
+		t.Fatalf("double mode within ProbeLimit failed: delay=%d err=%v", delay, err)
+	}
+	if n := target.requests.Load(); n != 2 {
+		t.Fatalf("double mode within ProbeLimit sent %d requests, want 2", n)
+	}
+	// A tight context that expires during the second request returns the first measurement.
+	tightTarget := newCountingTarget(t, 50*time.Millisecond, 500*time.Millisecond)
+	tightCtx, tightCancel := context.WithTimeout(context.Background(), 280*time.Millisecond)
+	defer tightCancel()
+	firstOnly, err := MeasureDelayContext(tightCtx, 1, tightTarget.URL, "", "GET", "double", noContent)
+	if err != nil || firstOnly < 40 {
+		t.Fatalf("double mode with tight deadline failed instead of returning first result: delay=%d err=%v", firstOnly, err)
+	}
+	// Explicit cancellation during the gap still cancels the measurement.
+	cancelTarget := newCountingTarget(t)
+	cancelCtx, stop := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		stop()
+	}()
+	if _, err := MeasureDelayContext(cancelCtx, 5, cancelTarget.URL, "", "GET", "double", noContent); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled double mode returned %v, want context.Canceled", err)
+	}
+}
+
 // Samples are timed over one connection after a warm-up request, in order, and the delay is
 // their median: the lower middle one for an even count.
 func TestSamplesShareOneConnectionAndGiveTheirMedian(t *testing.T) {
@@ -127,8 +173,8 @@ func TestSamplesKeepTheFirstResultWhenTheServerClosesTheConnection(t *testing.T)
 	target := newCountingTarget(t)
 	target.Config.SetKeepAlivesEnabled(false)
 	delay, delays, err := MeasureContext(context.Background(), 5, target.URL, "", "GET", "default", 3, noContent)
-	if err != nil || !slices.Equal(delays, []int64{delay}) {
-		t.Fatalf("nonpersistent target gave %d, %v, %v", delay, delays, err)
+	if err != nil || delay < 0 || delays != nil {
+		t.Fatalf("nonpersistent target gave %d, %v, %v; want warm-up delay with nil delays", delay, delays, err)
 	}
 	if connections, requests := len(target.connections()), target.requests.Load(); connections != 1 || requests != 1 {
 		t.Fatalf("nonpersistent target saw %d connections and %d requests, want 1 of each", connections, requests)

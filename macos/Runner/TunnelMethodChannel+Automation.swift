@@ -759,7 +759,7 @@ extension TunnelMethodChannel {
   @MainActor
   private func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
     let store = try subscriptionStore()
-    var starts = ProbeStartSpacing()
+    let starts = ProbeStartSpacing()
     func spaceProbe(_ node: String, keys: Set<String>? = nil, deadline: Double, budget: Double) async throws {
       let keys = keys ?? store.persistedPacingKeys(nodeID: node)
         ?? (try? store.outbound(nodeID: node)).map { probeKeys(outbound: $0) }
@@ -850,6 +850,7 @@ extension TunnelMethodChannel {
       return port
     }
     var scores: [String: Double] = [:]
+    var warmupOnlyPassed = false
     // The first server the deadline left unmeasured opens the next round.
     var unmeasured: String?
     for node in nodes {
@@ -888,10 +889,15 @@ extension TunnelMethodChannel {
           "expectedStatus": target.expectedStatus, "expectedBody": target.expectedBody,
         ])
         try requireAutomationContext(candidate)
-        guard !result.delays.isEmpty else { throw AutomationFailure.endpointFailure }
         automation.observe(node: node, passed: true, russianEntry: russianEntry(node))
-        automation.record(node: node, reference: candidate.reference, samples: result.delays, now: self.automationNow())
-        scores[node] = automation.score(node: node, reference: candidate.reference, now: self.automationNow())
+        // Warm-up-only replies omit `delays` (they include handshakes) and are not comparable to
+        // post-warm-up request samples, so do not feed them into persistent-connection scores.
+        if !result.delays.isEmpty {
+          automation.record(node: node, reference: candidate.reference, samples: result.delays, now: self.automationNow())
+          scores[node] = automation.score(node: node, reference: candidate.reference, now: self.automationNow())
+        } else {
+          warmupOnlyPassed = true
+        }
       } catch is CancellationError { throw CancellationError() }
       catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
       // Waiting its turn took the time it needed: it is not a failure.
@@ -909,6 +915,7 @@ extension TunnelMethodChannel {
     guard var chosen = automation.choose(policy: automationConfiguration.policy,
       order: automationConfiguration.nodeIDs, current: current.nodeID, scores: scores,
       healthy: healthy, now: self.automationNow()) else {
+      if healthy && scores.isEmpty && warmupOnlyPassed { return }
       if !nodes.isEmpty && nodes.allSatisfy({ automationCandidateFailures[$0] == AutomationFailure.missingCredentials.rawValue }) {
         throw AutomationFailure.missingCredentials
       }

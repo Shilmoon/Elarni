@@ -53,7 +53,7 @@ final class IOSAppModel {
   @ObservationIgnored private var maintenance: Task<Void, Never>?
   @ObservationIgnored private var trafficTask: Task<Void, Never>?
   @ObservationIgnored private var probeTask: Task<Void, Never>?
-  @ObservationIgnored private var probeStarts = ProbeStartSpacing()
+  @ObservationIgnored private let probeStarts = ProbeStartSpacing()
   @ObservationIgnored private var foreground = false
   @ObservationIgnored private var recovery = AutomationPolicy()
   @ObservationIgnored private let pathMonitor = NWPathMonitor()
@@ -1077,7 +1077,6 @@ final class IOSAppModel {
         }
         try await withThrowingTaskGroup(of: BulkProbeEvent.self) { group in
           var lanes = ProbeLanes(eligible, starts: self.probeStarts) { $0.probeKeys }
-          defer { self.probeStarts = lanes.starts }
           var keys: [String: Set<String>] = [:]
           var running = 0
           var waiting = false
@@ -1103,7 +1102,6 @@ final class IOSAppModel {
             while running < 32, let (key, node) = lanes.next(at: now) {
               keys[node.id] = key; running += 1; enqueue(node)
             }
-            self.probeStarts = lanes.starts
             if running < 32, !waiting, let next = lanes.nextStart() {
               waiting = true
               group.addTask {
@@ -1409,6 +1407,7 @@ final class IOSAppModel {
     defer { testingIDs = [] }
     // The first server the deadline left unmeasured opens the next round.
     var unmeasured: String?
+    var warmupScores: [String: Double] = [:]
     for id in round {
       try Task.checkCancellation()
       guard foreground, epoch == recovery.epoch else { throw CancellationError() }
@@ -1425,8 +1424,11 @@ final class IOSAppModel {
         let result = try await measure(node, mode: "activeProxy", target: target, samples: AutomationPolicy.roundSamples, deadline: deadline)
         try Task.checkCancellation()
         guard foreground, epoch == recovery.epoch else { throw CancellationError() }
-        guard !result.delays.isEmpty else { throw AutomationFailure.endpointFailure }
-        recovery.record(node: id, reference: try store.configurationRevision(nodeID: id), samples: result.delays, now: ProcessInfo.processInfo.systemUptime)
+        if !result.delays.isEmpty {
+          recovery.record(node: id, reference: try store.configurationRevision(nodeID: id), samples: result.delays, now: ProcessInfo.processInfo.systemUptime)
+        } else {
+          warmupScores[id] = Double(result.delay)
+        }
         probes[id] = ProbeResult(milliseconds: result.delay, status: "Passed", revision: node.revision, date: Date(), mode: "activeProxy")
       } catch is CancellationError { throw CancellationError() }
       // Waiting its turn took the time it needed: it is not a failure.
@@ -1441,6 +1443,9 @@ final class IOSAppModel {
     for id in round {
       scores[id] = recovery.score(node: id, reference: try store.configurationRevision(nodeID: id), now: ProcessInfo.processInfo.systemUptime)
     }
+    // Keep warm-up-only replies out of persistent-connection scores; fall back to warm-up-only
+    // comparison only when no server produced post-warm-up samples.
+    if scores.isEmpty { scores = warmupScores }
     guard var chosen = recovery.choose(policy: .lowestLatency, order: config.nodeIDs, current: current, scores: scores, healthy: false, now: ProcessInfo.processInfo.systemUptime) else {
       throw AutomationFailure.exhaustedCandidates
     }

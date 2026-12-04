@@ -174,6 +174,17 @@ struct SubscriptionChecks {
       var batch2 = ProbeLanes(["b"], starts: batch1.starts) { _ in ["shared"] }
       try expect(batch2.next(at: 10.05) == nil && batch2.nextStart() == 10.5, "second batch ignored the prior batch's start time")
       try expect(batch2.next(at: 10.5)?.item == "b", "second batch did not start after 500 ms")
+      // ProbeStartSpacing is a shared reference: concurrent external starts are visible immediately
+      // to an active ProbeLanes and are never erased when ProbeLanes starts another lane.
+      let sharedStarts = ProbeStartSpacing()
+      var concurrent = ProbeLanes(["x", "y"], starts: sharedStarts) { [$0 == "x" ? "laneA" : "laneB"] }
+      sharedStarts.started(["laneA"], at: 20.2)
+      try expect(concurrent.next(at: 20.4)?.item == "y", "unrelated laneB did not start while laneA was spaced")
+      try expect(concurrent.next(at: 20.69) == nil && concurrent.nextStart() == 20.7,
+                 "active ProbeLanes ignored concurrent start recorded on shared ProbeStartSpacing")
+      try expect(sharedStarts.earliestStart(["laneA"]) == 20.7,
+                 "ProbeLanes advancing another lane erased concurrent laneA start")
+      try expect(concurrent.next(at: 20.7)?.item == "x", "laneA did not start once shared spacing elapsed")
     }
     try check("an undecodable base64 profile title is not shown") {
       try expect(decodedProfileTitle("base64:%%%") == nil, "the raw base64 header became the provider name")

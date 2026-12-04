@@ -118,6 +118,7 @@ extension _ProxyProbes on DesktopProxy {
     try {
       int latency;
       Object? exit, verdict, transferBytes;
+      List<int>? delays;
       if (protocol == 'tcp' || protocol == 'icmp') {
         final (:endpoint, :mapping) = await _probeTarget(catalog, id);
         if (protocol == 'tcp' && endpoint['supportsTcpProbe'] != true) {
@@ -244,6 +245,10 @@ extension _ProxyProbes on DesktopProxy {
         exit = response['exit'];
         verdict = response['verdict'];
         transferBytes = response['transferBytes'];
+        final rawDelays = response['delays'];
+        if (rawDelays is List) {
+          delays = rawDelays.whereType<num>().map((v) => v.toInt()).toList();
+        }
         if (transfer && verdict is! String) throw desktopError('ping_failed');
       }
       _checkGeneration(generation);
@@ -258,6 +263,7 @@ extension _ProxyProbes on DesktopProxy {
         'exit': ?exit,
         'verdict': ?verdict,
         'transferBytes': ?transferBytes,
+        if (delays != null && delays.isNotEmpty) 'delays': delays,
       };
     } on Object catch (error) {
       if (error is PlatformException &&
