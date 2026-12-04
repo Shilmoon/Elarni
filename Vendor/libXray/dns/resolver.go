@@ -144,14 +144,28 @@ func (c *resolverConfig) exchange(ctx context.Context, stream bool, address stri
 		if upstreams.retired.Err() != nil {
 			continue
 		}
-		if !stream {
+		if stream {
+			if reply := upstreams.cache.lookupTCP(key); reply != nil {
+				if upstreams.retired.Err() != nil {
+					continue
+				}
+				binary.BigEndian.PutUint16(reply, id)
+				return reply, nil
+			}
+		} else {
 			reply, repeat := upstreams.cache.lookup(key, address)
 			if upstreams.retired.Err() != nil {
 				continue
 			}
 			if reply != nil {
-				binary.BigEndian.PutUint16(reply, id)
-				return reply, nil
+				if len(reply) > maxUDPReply {
+					if stub := truncatedStub(query, id); stub != nil {
+						return stub, nil
+					}
+				} else {
+					binary.BigEndian.PutUint16(reply, id)
+					return reply, nil
+				}
 			}
 			if repeat {
 				return nil, context.DeadlineExceeded
@@ -183,7 +197,7 @@ func (c *resolverConfig) exchange(ctx context.Context, stream bool, address stri
 			// Also when a server's failure is returned after the whole budget: Go's next
 			// nameserver would only repeat it.
 			upstreams.cache.timedOut(key, address)
-		} else if !stream && reply != nil && !retryableAnswer(reply) {
+		} else if reply != nil && !retryableAnswer(reply) {
 			upstreams.cache.store(key, id, reply)
 		}
 		if reply != nil {
@@ -252,16 +266,40 @@ func truncatedReply(reply []byte) bool {
 	return err == nil && header.Truncated
 }
 
+// truncatedStub builds a minimal truncated response echoing query's question so Go's resolver
+// switches to streamConn (which serves the cached oversized TCP reply without another lookup).
+func truncatedStub(query []byte, id uint16) []byte {
+	var parser dnsmessage.Parser
+	if _, err := parser.Start(query); err != nil {
+		return nil
+	}
+	q, err := parser.Question()
+	if err != nil {
+		return nil
+	}
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, Response: true, Truncated: true, RecursionAvailable: true})
+	_ = builder.StartQuestions()
+	_ = builder.Question(q)
+	stub, err := builder.Finish()
+	if err != nil {
+		return nil
+	}
+	return stub
+}
+
 // exchangeUDP asks the preferred server, then each next one when the one asked last failed or
 // took its stagger, and returns the first answer, whose server is preferred from then on. A
 // server that could not answer is a failed attempt; its reply is returned only when no server
 // answers, with context.DeadlineExceeded when the budget ran out meanwhile. A truncated UDP
-// reply does not promote its server or stop the remaining UDP attempts: it starts the next UDP
-// server and retries that server over TCP in parallel, so a network that blocks TCP/53 still
-// gets another server's full UDP answer while a working TCP retry still wins without waiting
-// for a silent fallback. If TCP returns more than maxUDPReply bytes (which Go's UDP read buffer
-// cannot hold), the server is promoted and the truncated UDP reply is returned so Go fetches
-// the full message over TCP at once. It returns once every query it started has ended.
+// reply does not promote its server or stop the remaining UDP attempts: while other UDP servers
+// remain untried or in flight, it starts the next UDP server and runs a bounded TCP retry in
+// parallel so a working TCP server still wins without waiting for a silent fallback, while a
+// network that blocks TCP/53 still gets another server's full UDP answer. Once every UDP attempt
+// has ended, any truncated reply is returned at once without waiting on hanging TCP retries. If
+// TCP returns more than maxUDPReply bytes (which Go's UDP read buffer cannot hold), the server
+// is promoted, the full reply is stashed in the cache for Go's immediate stream exchange (so it
+// makes no second TCP query), and the truncated UDP reply is returned. It returns once every
+// query it started has ended.
 func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer, stagger time.Duration, query []byte, key question, id uint16) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	var queries sync.WaitGroup
@@ -285,18 +323,20 @@ func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer,
 		})
 	}
 	launch(0)
-	started, pending := 1, 1
+	started, udpPending := 1, 1
 	timer := time.NewTimer(staggerDelay(stagger, remaining(ctx), len(u.servers)))
 	defer timer.Stop()
 	var failed, truncated []byte
 	var lastErr error
-	for pending > 0 || started < len(u.servers) {
+	for udpPending > 0 || started < len(u.servers) {
 		var next bool
 		select {
 		case <-ctx.Done():
 			return firstOf(truncated, failed), ctx.Err()
 		case res := <-results:
-			pending--
+			if !res.tcp {
+				udpPending--
+			}
 			switch {
 			case res.err != nil:
 				lastErr = res.err
@@ -304,24 +344,29 @@ func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer,
 				failed, lastErr = firstOf(failed, res.reply), errRetryableAnswer
 			case truncatedReply(res.reply):
 				truncated, lastErr = firstOf(truncated, res.reply), errRetryableAnswer
-				if !res.tcp {
+				if !res.tcp && (udpPending > 0 || started < len(u.servers)) {
 					idx, trunc := res.index, res.reply
-					pending++
-					queries.Go(func() {
-						reply, err := queryTCP(ctx, dialer, u.servers[idx], query, key, id)
-						results <- result{index: idx, offset: -1, reply: reply, err: err, tcp: true, truncated: trunc}
-					})
+					if tcpBudget := remaining(ctx) / 2; tcpBudget > 0 {
+						queries.Go(func() {
+							tcpCtx, tcpCancel := context.WithTimeout(ctx, tcpBudget)
+							defer tcpCancel()
+							reply, err := queryTCP(tcpCtx, dialer, u.servers[idx], query, key, id)
+							results <- result{index: idx, offset: -1, reply: reply, err: err, tcp: true, truncated: trunc}
+						})
+					}
 				}
 			default:
 				u.preferred.Store(int32(res.index))
 				if res.tcp && len(res.reply) > maxUDPReply {
+					u.cache.stashTCP(key, res.reply)
+					u.cache.store(key, id, res.reply)
 					return res.truncated, nil
 				}
 				return res.reply, nil
 			}
-			// The attempt started last failed: the next server is asked now, not after an older
+			// The UDP attempt started last failed: the next server is asked now, not after an older
 			// one that has not answered yet.
-			next = pending == 0 || res.offset == started-1
+			next = !res.tcp && (udpPending == 0 || res.offset == started-1)
 		case <-timer.C:
 			next = true
 		}
@@ -330,7 +375,7 @@ func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer,
 		}
 		launch(started)
 		started++
-		pending++
+		udpPending++
 		if started < len(u.servers) {
 			timer.Reset(staggerDelay(stagger, remaining(ctx), len(u.servers)-started+1))
 		}

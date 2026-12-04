@@ -1066,8 +1066,9 @@ class Repository(private val app: ElarniApplication) {
             } == true
         }
         val physical = engine.physical()
-        // The core's own lookups follow the identified default physical network (bootstrap alone inside a self-only VPN).
-        engine.updateResolver(catalog.settings)
+        // The core's own lookups follow the identified default physical network (bootstrap alone inside a self-only VPN),
+        // keeping the bootstrap server the running core started with.
+        engine.updateResolver()
         val signature = "${physical?.networkHandle ?: 0}:" + networks.map { it.networkHandle }.sorted().joinToString(",")
         val available = networks.isNotEmpty()
         val path = automation.path

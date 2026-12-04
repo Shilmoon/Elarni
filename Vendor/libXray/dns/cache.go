@@ -46,12 +46,17 @@ type timeout struct {
 type answerCache struct {
 	mu       sync.Mutex
 	answers  map[question]cachedAnswer
+	stashed  map[question]cachedAnswer
 	timeouts map[question]timeout
 	swept    time.Time
 }
 
 func newAnswerCache() *answerCache {
-	return &answerCache{answers: map[question]cachedAnswer{}, timeouts: map[question]timeout{}}
+	return &answerCache{
+		answers:  map[question]cachedAnswer{},
+		stashed:  map[question]cachedAnswer{},
+		timeouts: map[question]timeout{},
+	}
 }
 
 // lookup returns a copy of the cached reply, or whether another of Go's servers would only repeat
@@ -68,6 +73,45 @@ func (c *answerCache) lookup(q question, address string) ([]byte, bool) {
 	}
 	last, ok := c.timeouts[q]
 	return nil, ok && last.address != address && t.Sub(last.at) < retryWindow
+}
+
+// stashTCP holds one oversized (>maxUDPReply) TCP reply fetched during a UDP exchange for Go's
+// immediate follow-up stream exchange, even when the reply has TTL 0.
+func (c *answerCache) stashTCP(q question, reply []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := now()
+	if len(c.stashed) >= cacheEntries {
+		for key, item := range c.stashed {
+			if !t.Before(item.expires) {
+				delete(c.stashed, key)
+			}
+		}
+		if len(c.stashed) >= cacheEntries {
+			return
+		}
+	}
+	c.stashed[q] = cachedAnswer{reply: slices.Clone(reply), expires: t.Add(retryWindow)}
+}
+
+// lookupTCP returns a copy of a stashed one-shot TCP reply or a live cached answer for q.
+func (c *answerCache) lookupTCP(q question) []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := now()
+	if item, ok := c.stashed[q]; ok {
+		delete(c.stashed, q)
+		if t.Before(item.expires) {
+			return slices.Clone(item.reply)
+		}
+	}
+	if answer, ok := c.answers[q]; ok {
+		if t.Before(answer.expires) {
+			return slices.Clone(answer.reply)
+		}
+		delete(c.answers, q)
+	}
+	return nil
 }
 
 func (c *answerCache) store(q question, id uint16, reply []byte) {

@@ -87,11 +87,9 @@ internal class ResolverState<N>(
         resolverFollows(installed, network, candidate)
     }
 
-    /** Re-applies the installed resolver for the current identified physical network (repository pass). A list the core
-     *  refuses keeps the one it has. */
-    fun update(bootstrap: InetAddress, useDefault: Boolean) = synchronized(resolverLock) {
-        if (installed) runCatching { reapply(currentNetwork(), bootstrap, useDefault) }
-    }
+    /** Re-applies the installed resolver for the current identified physical network (repository pass), keeping the
+     *  bootstrap server and order installed at start. A list the core refuses keeps the one it has. */
+    fun update() = networkChanged()
 
     /** The default network moved or went: re-applies the installed resolver immediately with its last bootstrap server,
      *  outside the repository's and runtime locks. */

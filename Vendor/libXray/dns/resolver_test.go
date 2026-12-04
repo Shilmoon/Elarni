@@ -271,10 +271,10 @@ func lookupA(t *testing.T, resolver *net.Resolver, timeout time.Duration, name s
 }
 
 func TestResolverFallbackAndNetworkReset(t *testing.T) {
-	first := startFakeDNS(t, true)
+	first := startFakeDNSWith(t, func(s *fakeDNS) { s.failure = dnsmessage.RCodeServerFailure })
 	second := startFakeDNS(t)
 	replacement := startFakeDNS(t)
-	resolver, config, err := newConfigurableResolver(first.address()+","+second.address(), nil, 25*time.Millisecond)
+	resolver, config, err := newConfigurableResolver(first.address()+","+second.address(), nil, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,7 +631,9 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 	if config.current.Load().preferred.Load() != 0 {
 		t.Fatal("the TCP-answering server was not preferred")
 	}
-	// TCP working (>1232 bytes) with silent fallback: completes cleanly over TCP without waiting for silent server.
+	// TCP working (>1232 bytes) with silent fallback: completes cleanly over TCP in a single TCP exchange
+	// (the cached reply answers Go's follow-up streamConn without a duplicate TCP handshake), and a repeat
+	// lookup within TTL hits the cache without asking the server again.
 	large := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true; s.largeTCP = true; s.a = [4]byte{198, 51, 100, 0} })
 	large.listenTCP(t, false)
 	silent2 := startFakeDNS(t, true)
@@ -648,17 +650,34 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 	if config.current.Load().preferred.Load() != 0 {
 		t.Fatal("the large-TCP server was not preferred")
 	}
-	// Truncated everywhere: the truncated reply, so that Go asks again over TCP.
-	only := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
-	_, config, err = newConfigurableResolver(only.address(), nil, time.Hour)
+	if got := large.count("tcp huge.ok.test.", dnsmessage.TypeA); got != 1 {
+		t.Fatalf("large TCP lookup asked TCP %d times, want 1", got)
+	}
+	if addrs2, err := resolver.LookupNetIP(ctx, "ip4", "huge.ok.test."); err != nil || len(addrs2) != 90 {
+		t.Fatalf("cached large TCP lookup gave %d addrs (%v), want 90", len(addrs2), err)
+	}
+	if got := large.count("tcp huge.ok.test.", dnsmessage.TypeA); got != 1 {
+		t.Fatalf("cached large TCP lookup asked TCP %d times, want 1", got)
+	}
+	// Truncated everywhere with TCP/53 blackholed: returns the truncated reply as soon as every UDP attempt ends,
+	// without waiting for the hanging TCP retries to time out.
+	black1 := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
+	black1.listenTCP(t, true)
+	black2 := startFakeDNSWith(t, func(s *fakeDNS) { s.truncate = true })
+	black2.listenTCP(t, true)
+	_, config, err = newConfigurableResolver(black1.address()+","+black2.address(), nil, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	reply, err := config.exchange(ctx, false, "", aQuery("big.ok.test.", 15), question{"big.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 15)
+	started := time.Now()
+	reply, err := config.exchange(ctx, false, "", aQuery("alltrunc.ok.test.", 15), question{"alltrunc.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 15)
 	if err != nil || len(reply) < 3 || reply[2]&0x02 == 0 {
 		t.Fatalf("got %v %x, want the truncated reply", err, reply)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("all-truncated blackholed TCP exchange waited %v, want immediate return once UDP ended", elapsed)
 	}
 }
 

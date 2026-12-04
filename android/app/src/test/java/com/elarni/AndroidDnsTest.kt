@@ -169,7 +169,7 @@ class AndroidDnsTest {
         // Before install: all callbacks are no-ops.
         state.networkChanged()
         assertFalse(state.linkChanged(7L))
-        state.update(bootstrap, useDefault = true)
+        state.update()
         assertTrue(applied.isEmpty())
 
         state.install(bootstrap, useDefault = true)
@@ -195,8 +195,26 @@ class AndroidDnsTest {
         assertFalse(state.linkChanged(7L))
         active = 8L
         state.networkChanged()
-        state.update(bootstrap, useDefault = true)
+        state.update()
         assertEquals(2, applied.size)
+    }
+
+    // Repository passes reuse the bootstrap server and order installed when the core started, never live edits.
+    @Test fun updateReusesInstalledBootstrapAndOrder() {
+        val bootstrap = address(9)
+        var active: Long? = 1L
+        val links = mutableMapOf(
+            1L to ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null),
+            2L to ResolverLink(listOf(address(2)), privateDnsActive = false, privateDnsServer = null),
+        )
+        val applied = mutableListOf<String>()
+        val state = ResolverState(currentNetwork = { active }, readLink = { links[it] }, apply = applied::add, clear = {})
+
+        state.install(bootstrap, useDefault = false)
+        assertEquals(listOf("192.0.2.9:53,192.0.2.1:53"), applied)
+        active = 2L
+        state.update()
+        assertEquals(listOf("192.0.2.9:53,192.0.2.1:53", "192.0.2.9:53,192.0.2.2:53"), applied)
     }
 
     // Inside the app's own VPN (self-only), no physical network is reliably identified (currentNetwork returns null):

@@ -147,19 +147,18 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** The strict Private DNS provider of the identified physical network the running core's resolver follows, which apps
      *  ask instead of the tunnel's DNS; null otherwise. Read by the repository's publish. */
     val privateDnsHost: String? get() = resolver.privateDnsHost
+    /** The configured bootstrap DNS address and whether it is the default ([Settings.DEFAULT_BOOTSTRAP_DNS], 1.1.1.1),
+     *  which is always asked after the network's DNS servers; any other address is asked before them. */
     private fun bootstrap(settings: JSONObject): Pair<InetAddress, Boolean> {
-        val configured = settings.getString("bootstrapDNS")
-        return Settings.numericAddress(configured) to (configured == Settings.DEFAULT_BOOTSTRAP_DNS)
+        val address = Settings.numericAddress(settings.getString("bootstrapDNS"))
+        return address to (address.hostAddress == Settings.DEFAULT_BOOTSTRAP_DNS)
     }
     /** Whether the installed resolver currently follows [network]. */
     fun followsResolver(network: Network) = resolver.follows(network)
     /** The physical network or its DNS servers changed: the running core's lookups follow the current identified physical
-     *  network, without a restart. A core that does not run takes the network as it starts. A list the core refuses keeps
-     *  the one it has. */
-    fun updateResolver(settings: JSONObject) {
-        val (server, useDefault) = bootstrap(settings)
-        resolver.update(server, useDefault)
-    }
+     *  network with the bootstrap settings it started with, without a restart. A core that does not run takes the network
+     *  as it starts. A list the core refuses keeps the one it has. */
+    fun updateResolver() = resolver.update()
     /** The default network moved or went: re-apply the installed resolver now, outside the repository's and runtime locks,
      *  so lookups do not keep asking or reading the cache of the old network while another task holds those locks. */
     fun resolverNetworkChanged() = resolver.networkChanged()
