@@ -730,10 +730,20 @@ final class TunnelMethodChannel {
           result(Self.flutterError("save_failed"))
         } catch SubscriptionError.incompatibleProfile(let message) {
           result(FlutterError(code: "unsupported_profile", message: message, details: nil))
+        } catch SubscriptionError.noSupportedNodes {
+          result(FlutterError(code: "unsupported_profile", message: "No supported server configuration was found.", details: nil))
         } catch SubscriptionError.unencryptedServer {
           result(FlutterError(code: "unencrypted_server", message: "This server has no encryption: no TLS, REALITY or VLESS encryption. Elarni accepts such a server only on a private network.", details: nil))
         } catch SubscriptionError.invalidFeed {
           result(FlutterError(code: "invalid_profile", message: "The input is not a valid client profile or subscription.", details: nil))
+        } catch SubscriptionError.hwidRequired {
+          result(Self.flutterError("hwid_required"))
+        } catch SubscriptionError.hwidLimit {
+          result(Self.flutterError("hwid_limit"))
+        } catch SubscriptionError.feedTooLarge {
+          result(Self.flutterError("input_too_large"))
+        } catch SubscriptionError.invalidURL {
+          result(Self.flutterError("invalid_url"))
         } catch RunnerTunnelError.invalidState {
           result(Self.flutterError("connection_failed"))
         } catch RunnerTunnelError.notPrepared {

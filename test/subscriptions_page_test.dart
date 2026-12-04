@@ -231,6 +231,38 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final size in const [Size(1200, 900), Size(500, 800)]) {
+    testWidgets(
+      'the search field is as tall as the buttons beside it in $size',
+      (tester) async {
+        await openPage(tester, size: size);
+        final search = tester.getSize(
+          find.byKey(const PageStorageKey('subscription-search:daily')),
+        );
+        for (final key in const [
+          Key('subscription-favorites'),
+          Key('subscription-sort'),
+          ValueKey('subscription-ping-all:daily'),
+        ]) {
+          expect(
+            tester.getSize(find.byKey(key)).height,
+            search.height,
+            reason: '$key',
+          );
+        }
+        // Home's search sits beside its own test button; a narrow Home shows
+        // the selected server only.
+        if (size.width < 700) return;
+        await tester.tap(find.byKey(const Key('nav-home')));
+        await tester.pumpAndSettle();
+        expect(
+          tester.getSize(find.byKey(const Key('node-search'))).height,
+          tester.getSize(find.byKey(const Key('ping-all'))).height,
+        );
+      },
+    );
+  }
+
   testWidgets('the order menu names the order and sorts the table', (
     tester,
   ) async {
@@ -296,19 +328,24 @@ void main() {
     await menu(tester, 'daily', 'Routing profile');
     expect(inView(routing), isTrue);
 
-    // Details are closed until asked for; the menu opens and shows them.
+    // Details are closed until asked for; the menu opens their panel over
+    // the page.
     await tester.drag(
       find.byKey(const ValueKey('subscriptions-list')),
       const Offset(0, 900),
     );
     await tester.pumpAndSettle();
-    final details = find.byKey(
-      const PageStorageKey('subscription-details:daily'),
-    );
     expect(find.text('Refreshes'), findsNothing);
     await menu(tester, 'daily', 'Details');
-    expect(tester.widget<ExpansionTile>(details).controller!.isExpanded, true);
-    expect(inView(find.text('Refreshes')), isTrue);
+    final panel = find.byKey(
+      const ValueKey('subscription-details-panel:daily'),
+    );
+    expect(panel, findsOneWidget);
+    final window = Offset.zero & const Size(1200, 520);
+    final refreshes = tester.getRect(
+      find.descendant(of: panel, matching: find.text('Refreshes')),
+    );
+    expect(window.contains(refreshes.bottomRight), isTrue);
     expect(tester.takeException(), isNull);
   });
 

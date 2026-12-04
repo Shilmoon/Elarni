@@ -166,6 +166,7 @@
   "notDownloadedYet": "Not downloaded yet",
   "refreshingLastReported": "Refreshing · Last reported information",
   "refreshFailedLastReported": "Refresh failed · Last reported information",
+  "accountDisabledByProvider": "Account disabled by provider",
   "remainingSemantics": "{label} remaining: {value}",
   "@remainingSemantics": {
     "placeholders": {
@@ -1126,7 +1127,6 @@
       }
     }
   },
-  "accountDisabled": "Account disabled",
   "rename": "Rename",
   "shareLinksFormat": "Share links",
   "originalSubscription": "Original subscription",
@@ -1305,15 +1305,53 @@
   "providerRouting": "Provider routing",
   "providerRoutingDisabled": "Disabled",
   "expires": "Expires",
-  "quota": "Quota",
-  "dataUsed": "Data used",
   "online": "Online",
   "offline": "Offline",
   "providerStatus": "Provider status",
-  "detailAccount": "Account",
-  "accountDisabledValue": "Disabled",
-  "detailInformation": "Information",
-  "lastReportedProviderInfo": "Last reported provider information",
+  "updatedAgo": "Updated {when}",
+  "@updatedAgo": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "ofTotal": "of {total}",
+  "@ofTotal": {
+    "placeholders": {
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "amountUsed": "{amount} used",
+  "@amountUsed": {
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "expiredDate": "Expired {date}",
+  "@expiredDate": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "valuesFrom": "These values are from {when}.",
+  "@valuesFrom": {
+    "placeholders": {
+      "when": {
+        "type": "String"
+      }
+    }
+  },
+  "detailsDns": "DNS",
+  "detailsPlan": "Plan",
+  "detailsNotices": "Notices",
+  "detailsUpdatesDevice": "Updates and this device",
   "statusReady": "Ready",
   "statusDeviceLimit": "Provider device limit reached",
   "statusDeviceRequired": "Provider requires device registration",
@@ -1404,6 +1442,22 @@
       }
     }
   },
+  "hoursAgo": "{hours}h ago",
+  "@hoursAgo": {
+    "placeholders": {
+      "hours": {
+        "type": "int"
+      }
+    }
+  },
+  "daysAgo": "{days}d ago",
+  "@daysAgo": {
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
   "stale": "stale",
   "connectedAt": "Connected {when}",
   "@connectedAt": {
@@ -1431,7 +1485,6 @@
       }
     }
   },
-  "exhausted": "Exhausted",
   "profileCount": "{count, plural, =1{1 profile} other{{count} profiles}}",
   "@profileCount": {
     "placeholders": {
@@ -1571,6 +1624,14 @@
   },
   "failureDeviceLimitText": "{provider} reached this subscription’s device limit. Remove a device in your account with the provider, or contact the provider.",
   "@failureDeviceLimitText": {
+    "placeholders": {
+      "provider": {
+        "type": "String"
+      }
+    }
+  },
+  "failureDeviceRequiredText": "{provider} requires device registration. Open your account with the provider, or contact the provider.",
+  "@failureDeviceRequiredText": {
     "placeholders": {
       "provider": {
         "type": "String"

@@ -14,8 +14,20 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   formatting characters, such as those inside some emoji.
 - macOS and iOS: a server whose saved settings went missing from the Keychain no longer stops its
   subscription from refreshing; the refresh keeps the server and saves its settings again.
+- macOS: manual subscription refreshes and imports now report device-limit, device-registration,
+  unsupported-feed, oversized-feed and invalid-URL errors accurately instead of a generic operation
+  failure.
 
 ### Changed
+
+- On the desktop Subscriptions page, a line under the subscription's name shows what the provider
+  reports: data used of the allowance with a bar, days left or the expiry date, and when the
+  subscription last updated, in amber when the data or time runs low and in red when it has run
+  out. **Details** opens a side panel with the plan (including live online/disabled status for
+  3x-ui subscriptions), the provider's notices, the refresh interval and the device ID. The
+  details used to be plain rows under the server table, closed until opened. The server search is
+  now as tall as the buttons beside it, on Home too, and the provider's message, the routing
+  profile row and the Latency heading line up with the server table's edges.
 
 - For contributors: the core reads what a subscription's provider says beside its servers
   (traffic, expiry, title, refresh hours, announcements, links, routing) when the app passes the

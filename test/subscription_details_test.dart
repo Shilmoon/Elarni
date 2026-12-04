@@ -55,6 +55,7 @@ Future<void> _openSubscription(
 SubscriptionSnapshot _group({
   List<SubscriptionNode> nodes = const [_node],
   Map<String, Object?> metadata = const {},
+  double? fetched,
 }) => SubscriptionSnapshot(
   selectedNodeId: nodes.isEmpty ? null : 'a',
   subscriptions: [
@@ -64,6 +65,7 @@ SubscriptionSnapshot _group({
       status: 'ready',
       nodes: nodes,
       metadata: metadata,
+      lastSuccessfulFetch: fetched,
     ),
   ],
 );
@@ -80,7 +82,7 @@ void main() {
           );
         await _openSubscription(tester, control);
         await tester.tap(
-          find.byKey(const PageStorageKey('subscription-details:acme')),
+          find.byKey(const ValueKey('subscription-details:acme')),
         );
         await tester.pumpAndSettle();
         expect(find.text('Servers not added'), findsOneWidget);
@@ -100,9 +102,7 @@ void main() {
     final control = FakeTunnelControl()
       ..snapshot = _group(metadata: {'skippedServers': 0, 'skippedKinds': ''});
     await _openSubscription(tester, control);
-    await tester.tap(
-      find.byKey(const PageStorageKey('subscription-details:acme')),
-    );
+    await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
     await tester.pumpAndSettle();
     expect(find.text('Servers not added'), findsNothing);
   });
@@ -175,7 +175,7 @@ void main() {
   testWidgets(
     'subscription details label what the provider set and reset only that device ID',
     (tester) async {
-      // The details are under the server table: room for both and the refresh button.
+      // Room for the whole panel.
       await tester.binding.setSurfaceSize(const Size(900, 1400));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final copied = <String>[];
@@ -209,9 +209,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('nav-subscriptions')));
       await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const PageStorageKey('subscription-details:acme')),
-      );
+      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
       await tester.pumpAndSettle();
 
       expect(find.text('Every 12 h'), findsOneWidget);
@@ -266,7 +264,12 @@ void main() {
       await tester.tap(find.widgetWithText(TextButton, 'Cancel').last);
       await tester.pumpAndSettle();
       control.snapshot = _subscriptions(options: const {'refreshHours': '3'});
+      // The panel is modal: the page's refresh button is under its scrim.
+      await tester.tap(find.byKey(const Key('subscription-details-close')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('refresh-subscription:acme')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
       await tester.pumpAndSettle();
       expect(find.text('Every 3 h'), findsOneWidget);
       expect(find.text('Your override'), findsOneWidget);
@@ -279,7 +282,7 @@ void main() {
   testWidgets(
     'the device ID shown is the one the next download sends, and a failed lookup is asked again',
     (tester) async {
-      // The details are under the server table: room for both and the refresh button.
+      // Room for the whole panel.
       await tester.binding.setSurfaceSize(const Size(900, 1400));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final copied = <String>[];
@@ -296,13 +299,18 @@ void main() {
         ..snapshot = _subscriptions(fetched: 1000)
         ..deviceIDFails = true;
       await _openSubscription(tester, control);
-      await tester.tap(
-        find.byKey(const PageStorageKey('subscription-details:acme')),
-      );
+      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
       await tester.pumpAndSettle();
+      // The panel is modal: close it, refresh from the page, open it again.
       Future<void> refresh() async {
+        await tester.tap(find.byKey(const Key('subscription-details-close')));
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey('refresh-subscription:acme')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('subscription-details:acme')),
         );
         await tester.pumpAndSettle();
       }
@@ -310,7 +318,7 @@ void main() {
       expect(find.text('3f9a12c8…c21e'), findsNothing);
       expect(
         tester
-            .widget<TextButton>(
+            .widget<OutlinedButton>(
               find.byKey(const ValueKey('copy-device-id:acme')),
             )
             .onPressed,
@@ -373,37 +381,107 @@ void main() {
         ],
       );
     await _openSubscription(tester, control);
-    final tile = find.byKey(const PageStorageKey('subscription-details:acme'));
-    Future<void> toggle() async {
-      // The header: an open tile's middle is its rows.
-      await tester.tap(
-        find.descendant(of: tile, matching: find.text('Details')).first,
-      );
+    // Neither the picker summary nor the strip reads stored enabled/online or
+    // asks the provider before Details opens.
+    expect(control.accountInfoLookups, isEmpty);
+    expect(find.text('Online'), findsNothing);
+    expect(find.text('Account disabled'), findsNothing);
+    expect(find.text('Account disabled by provider'), findsNothing);
+
+    Future<void> open() async {
+      await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
       await tester.pumpAndSettle();
     }
 
-    await toggle();
+    Future<void> close() async {
+      await tester.tap(find.byKey(const Key('subscription-details-close')));
+      await tester.pumpAndSettle();
+    }
+
+    await open();
     expect(control.accountInfoLookups, ['acme']);
     expect(find.text('Provider status'), findsNothing);
-    expect(find.text('Disabled'), findsNothing);
-    // A page drawn again asks nothing.
-    await tester.tap(find.byKey(const ValueKey('refresh-subscription:acme')));
-    await tester.pumpAndSettle();
-    expect(control.accountInfoLookups, hasLength(1));
+    expect(find.text('Account disabled by provider'), findsNothing);
+    expect(find.text('Online'), findsNothing);
 
-    await toggle();
+    // Closing and reopening asks again and shows the live disabled/offline reply.
+    await close();
     control.accountInfo = {'enabled': false, 'online': false};
-    await toggle();
+    await open();
     expect(control.accountInfoLookups, hasLength(2));
-    expect(find.text('Disabled'), findsOneWidget);
-    expect(find.text('Offline'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: _panel,
+        matching: find.text('Account disabled by provider'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: _panel, matching: find.text('Provider status')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: _panel, matching: find.text('Offline')),
+      findsOneWidget,
+    );
 
-    await toggle();
-    control.accountInfoFails = true;
-    await toggle();
+    // An online, enabled account shows Online and no disabled notice.
+    await close();
+    control.accountInfo = {'enabled': true, 'online': true};
+    await open();
     expect(control.accountInfoLookups, hasLength(3));
+    expect(find.text('Account disabled by provider'), findsNothing);
+    expect(
+      find.descendant(of: _panel, matching: find.text('Online')),
+      findsOneWidget,
+    );
+
+    // A failed lookup shows nothing and leaves no error behind.
+    await close();
+    control.accountInfoFails = true;
+    await open();
+    expect(control.accountInfoLookups, hasLength(4));
     expect(find.text('Provider status'), findsNothing);
+    expect(find.text('Account disabled by provider'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a local subscription never asks for live account info', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..snapshot = const SubscriptionSnapshot(
+        selectedNodeId: 'a',
+        subscriptions: [
+          SubscriptionGroup(
+            id: 'local',
+            name: 'Local servers',
+            status: 'ready',
+            nodes: [_node],
+            isLocal: true,
+            metadata: {'skippedServers': 1, 'skippedKinds': 'ssh'},
+          ),
+        ],
+      )
+      ..accountInfo = {'enabled': false, 'online': true};
+    await _openSubscription(tester, control);
+    await tester.tap(find.byKey(const ValueKey('subscription-details:local')));
+    await tester.pumpAndSettle();
+    expect(control.accountInfoLookups, isEmpty);
+    expect(find.text('Provider status'), findsNothing);
+    expect(find.text('Account disabled by provider'), findsNothing);
+    expect(find.text('Servers not added'), findsOneWidget);
+  });
+
+  test('hwid_required names device registration in the app language', () {
+    expect(
+      subscriptionFailureText('hwid_required', 'Acme VPN'),
+      (
+        'Provider requires device registration',
+        'Acme VPN requires device registration. Open your account with the '
+            'provider, or contact the provider.',
+      ),
+    );
   });
 
   // A provider without a 3x-ui account page answers `?format=info` with its
@@ -485,9 +563,7 @@ void main() {
         },
       );
     await _openSubscription(tester, control);
-    await tester.tap(
-      find.byKey(const PageStorageKey('subscription-details:acme')),
-    );
+    await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
     await tester.pumpAndSettle();
     expect(find.text('Unsupported provider directives'), findsOneWidget);
     expect(
@@ -511,4 +587,298 @@ void main() {
       'Для этих серверов Elarni использует собственный DNS.',
     );
   });
+
+  // What a provider reports is at the top of the page, above a server table
+  // that can be long; the panel holds the rest.
+  testWidgets(
+    'the strip under the picker shows the provider figures before Details opens',
+    (tester) async {
+      final now = DateTime.now().millisecondsSinceEpoch / 1000;
+      final control = FakeTunnelControl()
+        ..snapshot = _group(
+          metadata: {
+            'total': 100 * _gib,
+            'upload': 10 * _gib,
+            'download': 27.4 * _gib,
+            'expire': now + 44 * Duration.secondsPerDay - 600,
+          },
+          fetched: now - 2 * Duration.secondsPerHour - 60,
+        );
+      await _openSubscription(tester, control);
+      final strip = find.byKey(const ValueKey('subscription-strip:acme'));
+      Finder inStrip(String text) =>
+          find.descendant(of: strip, matching: find.text(text));
+      expect(inStrip('37.4 GiB of 100 GiB'), findsOneWidget);
+      expect(inStrip('44 days left'), findsOneWidget);
+      expect(inStrip('Updated 2h ago'), findsOneWidget);
+      expect(
+        tester
+            .widget<LinearProgressIndicator>(
+              find.byKey(const Key('subscription-strip-progress')),
+            )
+            .value,
+        closeTo(.374, .001),
+      );
+      expect(_panel, findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('the strip marks a used-up, expired subscription', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    final expired = now.subtract(const Duration(days: 4));
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', //
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    final day =
+        '${expired.day} ${months[expired.month - 1]}'
+        '${expired.year == now.year ? '' : ' ${expired.year}'}';
+    final control = FakeTunnelControl()
+      ..snapshot = _group(
+        metadata: {
+          'total': 100 * _gib,
+          'upload': 60 * _gib,
+          'download': 41 * _gib,
+          'expire': expired.millisecondsSinceEpoch / 1000,
+        },
+      );
+    await _openSubscription(tester, control);
+    final strip = find.byKey(const ValueKey('subscription-strip:acme'));
+    final error = Theme.of(tester.element(strip)).colorScheme.error;
+    for (final text in ['Data exhausted', 'Expired $day']) {
+      final label = find.descendant(of: strip, matching: find.text(text));
+      expect(label, findsOneWidget, reason: text);
+      expect(tester.widget<Text>(label).style?.color, error, reason: text);
+    }
+  });
+
+  testWidgets('a subscription expired hours ago shows hours rather than 0d ago', (
+    tester,
+  ) async {
+    final expired = DateTime.now().subtract(
+      const Duration(hours: 2, minutes: 5),
+    );
+    final control = FakeTunnelControl()
+      ..snapshot = _group(
+        metadata: {'expire': expired.millisecondsSinceEpoch / 1000},
+      );
+    await _openSubscription(tester, control);
+    await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: _panel, matching: find.text('2h ago')),
+      findsOneWidget,
+    );
+    expect(find.text('0d ago'), findsNothing);
+  });
+
+  testWidgets('a local subscription with nothing reported has no strip', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..snapshot = const SubscriptionSnapshot(
+        selectedNodeId: 'a',
+        subscriptions: [
+          SubscriptionGroup(
+            id: 'acme',
+            name: 'My servers',
+            status: 'ready',
+            nodes: [_node],
+            isLocal: true,
+          ),
+        ],
+      );
+    await _openSubscription(tester, control);
+    expect(find.byKey(const ValueKey('subscription-strip:acme')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('subscription-details:acme')),
+      findsNothing,
+    );
+  });
+
+  testWidgets(
+    'Details opens a side panel that the close button, Escape and the scrim close',
+    (tester) async {
+      final control = FakeTunnelControl()
+        ..snapshot = _group(
+          metadata: {'skippedServers': 2, 'skippedKinds': 'ssh'},
+        );
+      await _openSubscription(tester, control);
+      Future<void> open() async {
+        await tester.tap(
+          find.byKey(const ValueKey('subscription-details:acme')),
+        );
+        await tester.pumpAndSettle();
+        expect(_panel, findsOneWidget);
+        expect(
+          find.descendant(of: _panel, matching: find.text('Refreshes')),
+          findsOneWidget,
+        );
+      }
+
+      // The button counts what the panel has to say.
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('subscription-details:acme')),
+          matching: find.text('1'),
+        ),
+        findsOneWidget,
+      );
+      await open();
+      await tester.tap(find.byKey(const Key('subscription-details-close')));
+      await tester.pumpAndSettle();
+      expect(_panel, findsNothing);
+
+      // The panel is modal: Tab moves among its own controls only.
+      await open();
+      for (var press = 0; press < 8; press++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pump();
+        final focused = FocusManager.instance.primaryFocus!.context!;
+        expect(
+          find
+              .descendant(of: _panel, matching: find.byWidget(focused.widget))
+              .evaluate()
+              .isNotEmpty,
+          isTrue,
+          reason: 'Tab $press left the panel for ${focused.widget}',
+        );
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(_panel, findsNothing);
+
+      // A click beside the panel closes it and reaches nothing under it.
+      await open();
+      await tester.tapAt(
+        tester.getCenter(find.byKey(const Key('subscription-picker'))),
+      );
+      await tester.pumpAndSettle();
+      expect(_panel, findsNothing);
+      expect(find.byType(MenuItemButton), findsNothing);
+
+      // The subscription menu opens it too.
+      await tester.tap(find.byKey(const ValueKey('subscription-actions:acme')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(PopupMenuItem<String>, 'Details'));
+      await tester.pumpAndSettle();
+      expect(_panel, findsOneWidget);
+
+      // Another page does not keep it open.
+      await tester.tap(find.byKey(const Key('nav-home')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav-subscriptions')));
+      await tester.pumpAndSettle();
+      expect(_panel, findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  // Seen in the app: the Details label, the provider message, the routing row
+  // and the latency heading stood off the edges of the table, and the panel's
+  // values floated between its labels and its edge.
+  testWidgets('the page and the panel line up with their edges', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1400, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final control = FakeTunnelControl()
+      ..snapshot = _group(
+        metadata: {
+          'upload': 0,
+          'download': 5 * _gib,
+          'total': 0,
+          'expire': 0,
+          'updateIntervalHours': 12,
+          'announcement': 'Maintenance tonight.',
+        },
+        fetched: DateTime.now().millisecondsSinceEpoch / 1000 - 3600,
+      )
+      ..accountInfo = {'enabled': true, 'online': true};
+    await _openSubscription(tester, control);
+    final table = tester.getRect(
+      find.byKey(const ValueKey('subscription:acme')),
+    );
+    Rect text(String label, {Finder? within}) => tester.getRect(
+      within == null
+          ? find.text(label)
+          : find.descendant(of: within, matching: find.text(label)),
+    );
+
+    expect(
+      text(
+        'Details',
+        within: find.byKey(const ValueKey('subscription-details:acme')),
+      ).right,
+      moreOrLessEquals(table.right),
+    );
+    final notice = find.byKey(const ValueKey('provider-notice:acme'));
+    expect(tester.getRect(notice).left, moreOrLessEquals(table.left));
+    expect(tester.getRect(notice).right, moreOrLessEquals(table.right));
+    expect(
+      tester
+          // The leading icon; the chevron comes after it.
+          .getRect(
+            find.descendant(of: notice, matching: find.byType(Icon)).first,
+          )
+          .left,
+      moreOrLessEquals(text('Server').left),
+    );
+    expect(text('Routing profile').left, moreOrLessEquals(table.left));
+    expect(
+      tester
+          .getRect(find.byKey(const ValueKey('subscription-routing:acme')))
+          .right,
+      moreOrLessEquals(table.right),
+    );
+    expect(
+      text('Latency').right,
+      moreOrLessEquals(
+        tester
+            .getRect(
+              find.descendant(
+                of: find.byKey(const ValueKey('ping:a')),
+                matching: find.byType(Text),
+              ),
+            )
+            .right,
+      ),
+    );
+
+    await tester.tap(find.byKey(const ValueKey('subscription-details:acme')));
+    await tester.pumpAndSettle();
+    final edge = tester.getRect(_panel).right - 20;
+    for (final (label, within) in [
+      ('No expiry', null),
+      ('1h ago', null),
+      ('Change', find.byKey(const ValueKey('change-refresh:acme'))),
+      ('Reset', find.byKey(const ValueKey('reset-device-id:acme'))),
+    ]) {
+      expect(
+        text(label, within: within ?? _panel).right,
+        moreOrLessEquals(edge),
+        reason: label,
+      );
+    }
+    for (final label in [
+      'Expires',
+      'Provider status',
+      'Updated',
+      'Refreshes',
+      'Device ID',
+    ]) {
+      expect(
+        text(label, within: _panel).left,
+        moreOrLessEquals(text('Data', within: _panel).left),
+        reason: label,
+      );
+    }
+    expect(tester.takeException(), isNull);
+  });
 }
+
+const _gib = 1073741824;
+final _panel = find.byKey(const ValueKey('subscription-details-panel:acme'));

@@ -469,6 +469,9 @@ class AppLocalizationsRu extends AppLocalizations {
       'Обновление не удалось · Последние полученные данные';
 
   @override
+  String get accountDisabledByProvider => 'Аккаунт отключён провайдером';
+
+  @override
   String remainingSemantics(Object label, Object value) {
     return '$label, осталось: $value';
   }
@@ -2237,9 +2240,6 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
-  String get accountDisabled => 'Аккаунт отключён';
-
-  @override
   String get rename => 'Переименовать';
 
   @override
@@ -2601,12 +2601,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get expires => 'Истекает';
 
   @override
-  String get quota => 'Лимит';
-
-  @override
-  String get dataUsed => 'Использовано трафика';
-
-  @override
   String get online => 'В сети';
 
   @override
@@ -2616,17 +2610,41 @@ class AppLocalizationsRu extends AppLocalizations {
   String get providerStatus => 'Состояние провайдера';
 
   @override
-  String get detailAccount => 'Аккаунт';
+  String updatedAgo(String when) {
+    return 'Обновлено $when';
+  }
 
   @override
-  String get accountDisabledValue => 'Отключён';
+  String ofTotal(String total) {
+    return 'из $total';
+  }
 
   @override
-  String get detailInformation => 'Сведения';
+  String amountUsed(String amount) {
+    return 'Использовано $amount';
+  }
 
   @override
-  String get lastReportedProviderInfo =>
-      'Последние полученные от провайдера сведения';
+  String expiredDate(String date) {
+    return 'Истекла $date';
+  }
+
+  @override
+  String valuesFrom(String when) {
+    return 'Эти данные получены $when.';
+  }
+
+  @override
+  String get detailsDns => 'DNS';
+
+  @override
+  String get detailsPlan => 'Тариф';
+
+  @override
+  String get detailsNotices => 'Уведомления';
+
+  @override
+  String get detailsUpdatesDevice => 'Обновления и это устройство';
 
   @override
   String get statusReady => 'Готова';
@@ -2758,6 +2776,16 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String hoursAgo(int hours) {
+    return '$hours ч назад';
+  }
+
+  @override
+  String daysAgo(int days) {
+    return '$days дн. назад';
+  }
+
+  @override
   String get stale => 'устарело';
 
   @override
@@ -2781,9 +2809,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String expiresOn(String date) {
     return 'истекает $date';
   }
-
-  @override
-  String get exhausted => 'Исчерпан';
 
   @override
   String profileCount(int count) {
@@ -2939,6 +2964,11 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String failureDeviceLimitText(String provider) {
     return 'У подписки провайдера «$provider» достигнут лимит устройств. Удалите устройство в личном кабинете провайдера или свяжитесь с провайдером.';
+  }
+
+  @override
+  String failureDeviceRequiredText(String provider) {
+    return 'Провайдер «$provider» требует регистрации устройства. Откройте личный кабинет провайдера или свяжитесь с провайдером.';
   }
 
   @override

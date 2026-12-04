@@ -139,13 +139,13 @@ void main() {
       await _audit(tester, failures, '$size Subscriptions');
       await _tapText(tester, 'Fixture');
       await _audit(tester, failures, '$size subscription servers');
-      final details = find.byKey(
-        const PageStorageKey('subscription-details:group'),
-      );
+      final details = find.byKey(const ValueKey('subscription-details:group'));
       await tester.ensureVisible(details);
       await tester.tap(details);
       await tester.pumpAndSettle();
       await _audit(tester, failures, '$size subscription details');
+      await tester.tap(find.byKey(const Key('subscription-details-close')));
+      await tester.pumpAndSettle();
 
       await openRouting(tester);
       await _audit(tester, failures, '$size Routing');

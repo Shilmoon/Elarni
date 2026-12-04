@@ -842,6 +842,12 @@ abstract class AppLocalizations {
   /// **'Refresh failed · Last reported information'**
   String get refreshFailedLastReported;
 
+  /// No description provided for @accountDisabledByProvider.
+  ///
+  /// In en, this message translates to:
+  /// **'Account disabled by provider'**
+  String get accountDisabledByProvider;
+
   /// No description provided for @remainingSemantics.
   ///
   /// In en, this message translates to:
@@ -3782,12 +3788,6 @@ abstract class AppLocalizations {
   /// **'Refresh {name}'**
   String refreshNamed(Object name);
 
-  /// No description provided for @accountDisabled.
-  ///
-  /// In en, this message translates to:
-  /// **'Account disabled'**
-  String get accountDisabled;
-
   /// No description provided for @rename.
   ///
   /// In en, this message translates to:
@@ -4418,18 +4418,6 @@ abstract class AppLocalizations {
   /// **'Expires'**
   String get expires;
 
-  /// No description provided for @quota.
-  ///
-  /// In en, this message translates to:
-  /// **'Quota'**
-  String get quota;
-
-  /// No description provided for @dataUsed.
-  ///
-  /// In en, this message translates to:
-  /// **'Data used'**
-  String get dataUsed;
-
   /// No description provided for @online.
   ///
   /// In en, this message translates to:
@@ -4448,29 +4436,59 @@ abstract class AppLocalizations {
   /// **'Provider status'**
   String get providerStatus;
 
-  /// No description provided for @detailAccount.
+  /// No description provided for @updatedAgo.
   ///
   /// In en, this message translates to:
-  /// **'Account'**
-  String get detailAccount;
+  /// **'Updated {when}'**
+  String updatedAgo(String when);
 
-  /// No description provided for @accountDisabledValue.
+  /// No description provided for @ofTotal.
   ///
   /// In en, this message translates to:
-  /// **'Disabled'**
-  String get accountDisabledValue;
+  /// **'of {total}'**
+  String ofTotal(String total);
 
-  /// No description provided for @detailInformation.
+  /// No description provided for @amountUsed.
   ///
   /// In en, this message translates to:
-  /// **'Information'**
-  String get detailInformation;
+  /// **'{amount} used'**
+  String amountUsed(String amount);
 
-  /// No description provided for @lastReportedProviderInfo.
+  /// No description provided for @expiredDate.
   ///
   /// In en, this message translates to:
-  /// **'Last reported provider information'**
-  String get lastReportedProviderInfo;
+  /// **'Expired {date}'**
+  String expiredDate(String date);
+
+  /// No description provided for @valuesFrom.
+  ///
+  /// In en, this message translates to:
+  /// **'These values are from {when}.'**
+  String valuesFrom(String when);
+
+  /// No description provided for @detailsDns.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS'**
+  String get detailsDns;
+
+  /// No description provided for @detailsPlan.
+  ///
+  /// In en, this message translates to:
+  /// **'Plan'**
+  String get detailsPlan;
+
+  /// No description provided for @detailsNotices.
+  ///
+  /// In en, this message translates to:
+  /// **'Notices'**
+  String get detailsNotices;
+
+  /// No description provided for @detailsUpdatesDevice.
+  ///
+  /// In en, this message translates to:
+  /// **'Updates and this device'**
+  String get detailsUpdatesDevice;
 
   /// No description provided for @statusReady.
   ///
@@ -4676,6 +4694,18 @@ abstract class AppLocalizations {
   /// **'{minutes}m ago'**
   String minutesAgo(int minutes);
 
+  /// No description provided for @hoursAgo.
+  ///
+  /// In en, this message translates to:
+  /// **'{hours}h ago'**
+  String hoursAgo(int hours);
+
+  /// No description provided for @daysAgo.
+  ///
+  /// In en, this message translates to:
+  /// **'{days}d ago'**
+  String daysAgo(int days);
+
   /// No description provided for @stale.
   ///
   /// In en, this message translates to:
@@ -4711,12 +4741,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'expires {date}'**
   String expiresOn(String date);
-
-  /// No description provided for @exhausted.
-  ///
-  /// In en, this message translates to:
-  /// **'Exhausted'**
-  String get exhausted;
 
   /// No description provided for @profileCount.
   ///
@@ -4933,6 +4957,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'{provider} reached this subscription’s device limit. Remove a device in your account with the provider, or contact the provider.'**
   String failureDeviceLimitText(String provider);
+
+  /// No description provided for @failureDeviceRequiredText.
+  ///
+  /// In en, this message translates to:
+  /// **'{provider} requires device registration. Open your account with the provider, or contact the provider.'**
+  String failureDeviceRequiredText(String provider);
 
   /// No description provided for @reductionStatus.
   ///
