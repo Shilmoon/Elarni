@@ -227,6 +227,22 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: external `elarni://connect`, `open`, and `toggle` links now ask for confirmation before
+  connecting, `com.elarni.OPEN_CONNECT` requires Elarni's own internal token, and Connect validates
+  storage and server selection before calling `VpnService.prepare` so an invalid selection never
+  displaces another active VPN.
+- Android: custom `excludedRoutes` (such as `fc00::/7` or `198.18.0.0/15`) can no longer carve
+  tunnel DNS or FakeDNS ranges out of VPN routes; Android Lockdown ("Block connections without
+  VPN") also rebuilds local discovery routes when per-app routing is off; and cold-start sticky
+  service restarts in Local-Proxy mode no longer abort with `vpn_revoked` beside another VPN.
+- Android: fixed wake-from-sleep reconnect stalling in `failed`/`retrying` when auto-reconnect and
+  failover are off, serialized `ElarniVpnService.finish()` on the Main Thread with originating
+  `startId` ownership, isolated connection-critical DNS lookups from bulk server probes, rethrew
+  coroutine cancellation in background ticks, handled `keptAfter`/`ResourceReview` and service
+  cleanup on terminal restart failures, deferred `automation.stop()` in `apply()` until persistence
+  succeeds, persisted managed lists and retired old routing assets after restarts, preserved
+  `storage_locked` in `EncryptedStore.save()`, and expired pre-Connect subscription approvals on
+  Connect.
 - Server names from a provider lose control characters and text-direction overrides, and line
   breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named
   after its protocol, transport and security ("VLESS · tcp · reality") on every platform, instead

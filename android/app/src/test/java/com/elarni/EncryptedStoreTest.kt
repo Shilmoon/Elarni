@@ -66,6 +66,14 @@ class EncryptedStoreTest {
             assertEquals("A failing Keystore or read is not a damaged file: $failure", "storage_unavailable", EncryptedStore.openFailure(failure))
     }
 
+    @Test fun savePreservesStorageLockedAndExplicitAppFailures() {
+        assertEquals("storage_locked", EncryptedStore.saveFailure(AppFailure("storage_locked")))
+        assertEquals("input_too_large", EncryptedStore.saveFailure(AppFailure("input_too_large")))
+        assertEquals("storage_locked", EncryptedStore.saveFailure(android.security.keystore.KeyPermanentlyInvalidatedException()))
+        for (failure in listOf(java.security.KeyStoreException("keystore2 busy"), java.io.IOException("disk full"), IllegalStateException("no service")))
+            assertEquals("storage_unavailable", EncryptedStore.saveFailure(failure))
+    }
+
     @Test fun aDamagedHeaderReadsAsCorruptWithoutAskingForTheKey() {
         val sealed = EncryptedStore.seal(plain, aad, key)
         for (bytes in listOf(sealed.copyOf(32), byteArrayOf(), "RVAD2".toByteArray() + sealed.copyOfRange(5, sealed.size))) {

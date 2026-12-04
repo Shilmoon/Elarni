@@ -14,9 +14,12 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.io.File
 
 /** Called only by the repository actor. Native asset readers and the core share one owner. */
@@ -118,7 +121,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun noListedAppInstalled(settings: JSONObject) = Catalog.noListedAppInstalled(settings, app.packageName, ::uid)
     /** Whether a listed app was installed, removed or reinstalled since the running tunnel started. */
     fun listedAppsChanged() = running && listedUids?.let { it != it.keys.associateWith(::uid) } == true
-    private val dns = Executors.newFixedThreadPool(32)
+    private val dnsPools = DnsPools()
     private val connectivity get() = app.getSystemService(ConnectivityManager::class.java)
     @Volatile private var bestPhysical: Network? = null
     /** Records Android's best-matching non-VPN internet network (API 31+ registerBestMatchingNetworkCallback). */
@@ -185,20 +188,22 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun resolverLinkChanged(network: Network): Boolean = resolver.linkChanged(network)
     fun attach(owner: ElarniVpnService) { service = owner }
     fun detach(owner: ElarniVpnService) { if (service === owner) service = null }
-    /** [answers]: names looked up before, by [lookUp]; another name is looked up now. */
-    fun addresses(endpoint: JSONObject, settings: JSONObject, mapping: JSONObject, answers: Map<String, Result<List<InetAddress>>> = emptyMap()): List<InetAddress> {
+    /** [answers]: names looked up before, by [lookUp]; another name is looked up now. [bulk] routes probe lookups
+     *  onto the separate bulk pool so a slow server-test batch cannot starve tunnel startup or handover DNS. */
+    fun addresses(endpoint: JSONObject, settings: JSONObject, mapping: JSONObject, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), bulk: Boolean = false): List<InetAddress> {
         if (mapping.optBoolean("blocked")) throw AppFailure("connection_failed")
         val host = mapping.string("alias", endpoint.getString("host"))
         val hints = if (mapping.has("addresses")) mapping.strings("addresses") else endpoint.strings("addresses")
         val values = if (hints.isNotEmpty()) hints.map(Settings::numericAddress) else {
-            runCatching { Settings.numericAddress(host) }.getOrNull()?.let(::listOf) ?: (answers[host] ?: lookUp(listOf(host)).await().getValue(host)).getOrThrow()
+            runCatching { Settings.numericAddress(host) }.getOrNull()?.let(::listOf) ?: (answers[host] ?: lookUp(listOf(host), bulk = bulk).await().getValue(host)).getOrThrow()
         }
         return select(values, preference(settings), endpoint.string("domainStrategy")).ifEmpty { throw AppFailure("connection_failed") }
     }
     /** Sends a DNS query for each of [names] on [network], by default the physical network now; the answers come with
-     *  [Lookups.await], which needs no lock. */
-    fun lookUp(names: Collection<String>, network: Network? = physical()): Lookups =
-        Lookups(names.distinct().associateWith { host -> dns.submit<List<InetAddress>> { (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList() } })
+     *  [Lookups.await], which needs no lock. Connection-critical callers keep [bulk] false so bulk probes cannot
+     *  starve startup, handover, or start-retry lookups on dead Wi-Fi. */
+    fun lookUp(names: Collection<String>, network: Network? = physical(), bulk: Boolean = false): Lookups =
+        dnsPools.lookUp(names, bulk) { host -> (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList() }
     /** The names a start of server [id] looks up in DNS: not one its host mapping blocks or gives addresses, nor an address. */
     fun names(catalog: Catalog, id: String): List<String> {
         // A start of the selected server takes the servers its core may move to as well.
@@ -238,14 +243,14 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         return if (preference.isEmpty()) catalog.settings else catalog.settings.copy().put("profilePreferredIP", preference)
     }
     /** [answers]: as for [addresses]. */
-    fun prepare(catalog: Catalog, id: String, inboundAuth: JSONObject? = null, answers: Map<String, Result<List<InetAddress>>> = emptyMap()): JSONObject =
-        prepareTunnel(catalog, id, inboundAuth, answers, emptyList()).config
+    fun prepare(catalog: Catalog, id: String, inboundAuth: JSONObject? = null, answers: Map<String, Result<List<InetAddress>>> = emptyMap(), bulk: Boolean = false): JSONObject =
+        prepareTunnel(catalog, id, inboundAuth, answers, emptyList(), bulk).config
     /** A config with its addresses, what its core is asked to change servers by (null with no server to move to),
      *  and what the start applied for each server endpoint. */
     private class Prepared(val config: JSONObject, val core: CorePlan?, val endpoints: EndpointTable)
     /** [backups]: the servers the core may move to by itself ([Catalog.coreBackups]). The tunnel starts without one whose
      *  name has no address, as a closed outbound, and not without its own server. */
-    private fun prepareTunnel(catalog: Catalog, id: String, inboundAuth: JSONObject?, answers: Map<String, Result<List<InetAddress>>>, backups: List<String>): Prepared {
+    private fun prepareTunnel(catalog: Catalog, id: String, inboundAuth: JSONObject?, answers: Map<String, Result<List<InetAddress>>>, backups: List<String>, bulk: Boolean = false): Prepared {
         val (config, failover) = catalog.compileTunnel(id, backups, app, inboundAuth)
         val endpoints = physicalEndpoints(config)
         val resolved = JSONObject(); val unavailable = JSONArray()
@@ -259,7 +264,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         fun reachedAs(endpoint: JSONObject) = (owners[Automation.endpointOutbound(config, endpoint)] ?: id).let { owner -> reached.getOrPut(owner) { nodeSettings(catalog, owner) } }
         // The names nobody looked up are asked together: one after another, each would wait 5 s for a DNS that does not answer.
         val resolvable = endpoints.filter { it.getString("addressPath") !in failedMappings }
-        val known = lookupNames(resolvable, mappings).filter { it !in answers }.let { if (it.isEmpty()) answers else answers + lookUp(it).await() }
+        val known = lookupNames(resolvable, mappings).filter { it !in answers }.let { if (it.isEmpty()) answers else answers + lookUp(it, bulk = bulk).await() }
         // Where the backups' outbounds are in the config ("/outbounds/<index>/…"): a name of theirs without an answer does not
         // make a failed start one the network coming up may mend.
         val standIns = owners.keys.let { tags ->
@@ -280,7 +285,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 closed = "noAddress"
             } else {
                 try {
-                    selected = addresses(endpoint, reachedSetting, mapping, known).first()
+                    selected = addresses(endpoint, reachedSetting, mapping, known, bulk = bulk).first()
                     resolved.put(path, selected.hostAddress)
                 } catch (error: Exception) {
                     unavailable.put(path)
@@ -428,7 +433,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         if (method == "tcp" || method == "icmp") {
             val (endpoint, mapping) = probeTarget(catalog, id, epoch)
             if (method == "tcp" && !endpoint.optBoolean("supportsTcpProbe")) throw AppFailure("unsupported_ping_method")
-            val address = addresses(endpoint, nodeSettings(catalog, id), mapping).first()
+            val address = addresses(endpoint, nodeSettings(catalog, id), mapping, bulk = true).first()
             if (method == "tcp") {
                 val start = System.nanoTime()
                 Socket().use { socket -> physical()?.bindSocket(socket); socket.connect(InetSocketAddress(address, endpoint.getInt("port")), timeout * 1000) }
@@ -461,7 +466,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     probe.data.put("settings", probe.settings.put("socksPort", port).put("httpInboundEnabled", false).put("xrayTunEnabled", false).put("perAppMode", "off").put("allowLAN", false).put("inboundAuthEnabled", false))
                     // Other apps, including ones the VPN excludes, must not borrow this listener.
                     val auth = sessionCredentials()
-                    request.put("configJSON", prepare(probe, id, auth).toString()).put("proxy", "socks5://${auth.getString("username")}:${auth.getString("password")}@127.0.0.1:$port")
+                    request.put("configJSON", prepare(probe, id, auth, bulk = true).toString()).put("proxy", "socks5://${auth.getString("username")}:${auth.getString("password")}@127.0.0.1:$port")
                         .put("androidAssetDirectory", assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: ""))
                 }
                 if (deadline != null && clock() + timeout > deadline) throw AppFailure("deadline")
@@ -508,6 +513,26 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** [request] through the running core's listener at [proxy]. */
     private fun throughRunningCore(request: JSONObject, proxy: String) = request.put("proxy", proxy)
         .put("configJSON", obj("inbounds" to JSONArray(), "outbounds" to JSONArray(listOf(obj("protocol" to "freedom")))).toString())
+}
+
+/** Separates connection-critical DNS lookups (startup, handover, start-retry) from bulk probe lookups so
+ *  uninterruptible native `getAllByName()` calls on a dead network during a 32-worker server-test batch
+ *  cannot starve tunnel startup or path moves. */
+internal class DnsPools(
+    private val critical: ExecutorService = Executors.newFixedThreadPool(16, namedDaemon("elarni-dns-critical")),
+    private val probe: ExecutorService = Executors.newFixedThreadPool(32, namedDaemon("elarni-dns-probe")),
+) {
+    fun lookUp(names: Collection<String>, bulk: Boolean, resolve: (String) -> List<InetAddress>): Lookups {
+        val pool = if (bulk) probe else critical
+        return Lookups(names.distinct().associateWith { host -> pool.submit<List<InetAddress>> { resolve(host) } })
+    }
+    fun shutdownNow() { critical.shutdownNow(); probe.shutdownNow() }
+    companion object {
+        private fun namedDaemon(prefix: String): ThreadFactory {
+            val count = AtomicInteger()
+            return ThreadFactory { task -> Thread(task, "$prefix-${count.incrementAndGet()}").apply { isDaemon = true } }
+        }
+    }
 }
 
 /** DNS queries a start sent for its server's names ([Engine.lookUp]). Waiting for them needs no lock, so a start that waits

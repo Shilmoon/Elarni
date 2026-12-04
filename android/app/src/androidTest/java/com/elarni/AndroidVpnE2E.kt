@@ -731,7 +731,7 @@ class AndroidVpnE2E {
                         assertEquals(notice, repo.state.value.issues.first().getString("code"))
                     }
                     // The monitor's 2 s tick decides again on the same reading: no second rebuild and no second notice.
-                    assertNull("The rebuilt tunnel fits the reading", Repository.lockdownSwitch(repo.engine.running, service.splitsApps, service.splitDropped, service.readLockdown()))
+                    assertNull("The rebuilt tunnel fits the reading", Repository.lockdownSwitch(repo.engine.running, service.splitsApps, service.splitDropped, service.readLockdown(), service.keepDiscovery))
                     repeat(3) { runBlocking { repo.tick() } }
                     assertEquals("The tunnel is not built again for the same reading", rebuilt, tunnel())
                     assertEquals("No second notice for the same switch", events + 1, repo.state.value.event)

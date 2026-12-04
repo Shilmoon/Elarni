@@ -38,6 +38,7 @@ class InteractionModel : ViewModel() {
     var incoming by mutableStateOf<String?>(null)
     // ACTION_VIEW links come from web pages and other apps; AppUI confirms them.
     var linkImport by mutableStateOf<String?>(null)
+    var linkConnect by mutableStateOf(false)
     var linkStop by mutableStateOf(false)
     var restore by mutableStateOf<String?>(null)
     var fileAction = "import"
@@ -176,17 +177,17 @@ class MainActivity : ComponentActivity() {
     private fun receive(intent: Intent) {
         // Recents reopens a task with the Intent that first opened it, which asks for nothing new.
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-        if (intent.action == "com.elarni.OPEN_CONNECT") { connect(); return }
+        if (intent.action == ACTION_OPEN_CONNECT) {
+            val token = runCatching { intent.getStringExtra(EXTRA_CONNECT_TOKEN) }.getOrNull()
+            if (isInternalConnect(internalConnectToken(this), intent.action, token)) connect()
+            return
+        }
         if (intent.action == Intent.ACTION_VIEW) intent.dataString?.let { link ->
-            val uri = runCatching { java.net.URI(link) }.getOrNull()
-            val action = if (link == link.trim() && uri != null && uri.scheme?.lowercase() in listOf("elarni", "incy", "happ") &&
-                uri.rawUserInfo == null && uri.port == -1 && uri.rawQuery == null && uri.rawFragment == null && uri.rawPath in listOf("", "/")) uri.host?.lowercase() else null
-            when (action) {
-                "connect", "open" -> connect()
-                "disconnect", "close" -> interaction.linkStop = true
-                "toggle" -> if (repository.state.value.connection in listOf("connected", "connecting", "paused")) interaction.linkStop = true else connect()
-                "status" -> interaction.notice = tr(R.string.connection, repository.state.value.connection)
-                else -> interaction.linkImport = link
+            when (classifyViewLink(link, repository.state.value.connection)) {
+                ViewLinkAction.CONNECT -> interaction.linkConnect = true
+                ViewLinkAction.DISCONNECT -> interaction.linkStop = true
+                ViewLinkAction.STATUS -> interaction.notice = tr(R.string.connection, repository.state.value.connection)
+                ViewLinkAction.IMPORT -> interaction.linkImport = link
             }
         }
         if (intent.action == Intent.ACTION_SEND) {
@@ -202,7 +203,10 @@ class MainActivity : ComponentActivity() {
             repository.awaitReady()
             withContext(Dispatchers.Main) {
                 if (!repository.isCurrentRequest(generation)) return@withContext
-                val vpn = repository.state.value.catalog.mapObject("settings").optBoolean("xrayTunEnabled", true)
+                val catalog = Catalog(repository.state.value.catalog)
+                val problem = connectPreflightError(repository.catalogError, catalog)
+                if (problem != null) { repository.report(AppFailure(problem)); return@withContext }
+                val vpn = catalog.settings.optBoolean("xrayTunEnabled", true)
                 val consent = if (vpn) VpnService.prepare(this@MainActivity) else null
                 if (consent != null) {
                     interaction.consentGeneration = generation

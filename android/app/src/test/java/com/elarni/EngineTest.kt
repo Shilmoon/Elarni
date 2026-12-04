@@ -3,7 +3,13 @@ package com.elarni
 import com.elarni.Engine.Companion.Transport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class EngineTest {
     private data class Path(val name: String, val validated: Boolean, val transport: Transport)
@@ -61,5 +67,42 @@ class EngineTest {
             Engine.choosePhysical(active = null, best = null, fallback = { null }))
         assertEquals("Physical activeNetwork always wins",
             unvalidatedWifi, Engine.choosePhysical(active = unvalidatedWifi, best = validatedCellular, fallback = rankedFallback))
+    }
+
+    // Saturating the bulk probe DNS pool (e.g. uninterruptible getAllByName calls on dead Wi-Fi)
+    // must not starve connection-critical startup, handover, or StartRetry lookups.
+    @Test fun criticalDnsPoolIsIsolatedFromSaturatedBulkProbePool() {
+        val pools = DnsPools(
+            critical = Executors.newFixedThreadPool(2),
+            probe = Executors.newFixedThreadPool(2),
+        )
+        val entered = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        try {
+            // Pin every worker in the probe pool.
+            pools.lookUp(listOf("dead-1.invalid", "dead-2.invalid"), bulk = true) {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                listOf(InetAddress.getByName("192.0.2.1"))
+            }
+            assertTrue("Both probe workers must be pinned", entered.await(2, TimeUnit.SECONDS))
+
+            // A third bulk probe lookup starves and times out behind the pinned probe pool.
+            val bulkResult = pools.lookUp(listOf("dead-3.invalid"), bulk = true) {
+                listOf(InetAddress.getByName("192.0.2.2"))
+            }.await(timeoutMs = 100)
+            assertTrue("Queued bulk lookup times out when probe pool is saturated",
+                bulkResult.getValue("dead-3.invalid").exceptionOrNull() is TimeoutException)
+
+            // Meanwhile a connection-critical lookup succeeds immediately on its isolated pool.
+            val criticalResult = pools.lookUp(listOf("tunnel.example"), bulk = false) {
+                listOf(InetAddress.getByName("198.51.100.10"))
+            }.await(timeoutMs = 1000)
+            assertEquals(listOf(InetAddress.getByName("198.51.100.10")),
+                criticalResult.getValue("tunnel.example").getOrThrow())
+        } finally {
+            release.countDown()
+            pools.shutdownNow()
+        }
     }
 }
