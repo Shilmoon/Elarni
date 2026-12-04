@@ -1,13 +1,14 @@
 use std::{
-    future,
     io::{self, ErrorKind},
     os::fd::RawFd,
     path::Path,
-    task::{Poll, ready},
 };
 
 use sendfd::SendWithFd;
-use tokio::{io::AsyncReadExt, net::UnixStream};
+use tokio::{
+    io::{AsyncReadExt, Interest},
+    net::UnixStream,
+};
 
 /// protect socket from loop back on Android
 pub async fn protect_socket<P: AsRef<Path>>(path: P, fd: RawFd) -> io::Result<()> {
@@ -38,15 +39,12 @@ pub async fn protect_socket_with_retry<P: AsRef<Path>>(path: P, fd: RawFd) -> io
 
 /// Send data with file descriptors
 pub async fn send_with_fd(stream: &UnixStream, buf: &[u8], fds: &[RawFd]) -> io::Result<usize> {
-    future::poll_fn(|cx| {
-        loop {
-            ready!(stream.poll_write_ready(cx))?;
+    loop {
+        stream.writable().await?;
 
-            match stream.send_with_fd(buf, fds) {
-                Err(ref err) if err.kind() == ErrorKind::WouldBlock => {}
-                x => return Poll::Ready(x),
-            }
+        match stream.try_io(Interest::WRITABLE, || stream.send_with_fd(buf, fds)) {
+            Err(ref err) if err.kind() == ErrorKind::WouldBlock => continue,
+            res => return res,
         }
-    })
-    .await
+    }
 }

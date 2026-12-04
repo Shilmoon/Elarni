@@ -1689,6 +1689,8 @@ for line in sys.stdin:
       await backend.control.disconnect();
       await backend.dispose();
       expect(await owner.exitCode.timeout(const Duration(seconds: 10)), 0);
+      // The failed restoration runVPN answered directly (no tunnel started), so
+      // cleanup sends no spurious stopVPN before the next connect reuses the session.
       expect(await events.readAsLines(), [
         'runVPN',
         'stopVPN',
@@ -1697,7 +1699,6 @@ for line in sys.stdin:
         'runVPN',
         'stopVPN',
         'runVPN',
-        'stopVPN',
         'runVPN',
         'stopVPN',
       ]);

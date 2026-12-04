@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	xnet "github.com/xtls/xray-core/common/net"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -685,7 +686,14 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 // through it that comes later fails at once without asking a server.
 func TestResolverResetEndsItsExchangesAndLaterLookups(t *testing.T) {
 	silent := startFakeDNS(t, true)
-	t.Cleanup(resetDNS)
+	failFallback := func(context.Context, string, string) (net.Conn, error) {
+		return nil, errResolverClosed
+	}
+	fallbackDialOverride.Store(&failFallback)
+	t.Cleanup(func() {
+		resetDNS()
+		fallbackDialOverride.Store(nil)
+	})
 	if err := setDNS(silent.address(), nil, time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -797,6 +805,318 @@ func TestResolverDialsWhileTheGlobalResolverIsSwapped(t *testing.T) {
 	}
 	close(done)
 	<-swapped
+}
+
+// Elarni (2.3): concurrent live lookups through net.DefaultResolver and xnet.DefaultResolver while
+// setDNS updates the server list and resetDNS clears it must be completely race-free (-race).
+func TestConcurrentDefaultResolverReadsAndSwapsAreRaceFree(t *testing.T) {
+	first := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 11} })
+	second := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 12} })
+	failFallback := func(context.Context, string, string) (net.Conn, error) {
+		return nil, errResolverClosed
+	}
+	fallbackDialOverride.Store(&failFallback)
+	t.Cleanup(func() {
+		resetDNS()
+		fallbackDialOverride.Store(nil)
+	})
+	if err := setDNS(first.address(), nil, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	swapped := make(chan struct{})
+	go func() {
+		defer close(swapped)
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			target := first.address()
+			if i%2 == 1 {
+				target = second.address()
+			}
+			if err := setDNS(target, nil, time.Millisecond); err != nil {
+				panic(err)
+			}
+			if i%5 == 4 {
+				resetDNS()
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				if (id+i)%2 == 0 {
+					_, _ = net.DefaultResolver.LookupIPAddr(ctx, fmt.Sprintf("live-%d-%d.ok.test.", id, i))
+				} else {
+					_, _ = xnet.DefaultResolver.LookupNetIP(ctx, "ip4", fmt.Sprintf("live-%d-%d.ok.test.", id, i))
+				}
+				cancel()
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(done)
+	<-swapped
+}
+
+// Elarni (2.3): after resetDNS on Android, lookups through the permanent wrapper resolve cleanly
+// via streamConn -> resolveViaFallback without framing mismatches, and forgetInFlightLookups
+// confirms Go's singleflight table was located and cleared.
+func TestAndroidFallbackResolvesAfterResetDNSAndClearsSingleflight(t *testing.T) {
+	vpnDNS := startFakeDNSWith(t, func(s *fakeDNS) {
+		s.a = [4]byte{198, 51, 100, 21}
+		s.aaaa = [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 21}
+	})
+	osDNS := startFakeDNSWith(t, func(s *fakeDNS) {
+		s.a = [4]byte{198, 51, 100, 22}
+		s.aaaa = [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 22}
+	})
+	osResolver, err := newResolver(osDNS.address(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevAndroid := useAndroidFallback.Swap(true)
+	androidFallbackResolver.Store(osResolver)
+	t.Cleanup(func() {
+		resetDNS()
+		androidFallbackResolver.Store(nil)
+		useAndroidFallback.Store(prevAndroid)
+	})
+
+	if err := setDNS(vpnDNS.address(), nil, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if !forgetInFlightLookups(installed) {
+		t.Fatal("forgetInFlightLookups failed to locate/clear net.Resolver.lookupGroup")
+	}
+
+	resetDNS()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, "after-reset.ok.test")
+	if err != nil {
+		t.Fatalf("post-reset Android fallback lookup failed: %v", err)
+	}
+	want := map[string]bool{
+		net.IP(osDNS.a[:]).String():    true,
+		net.IP(osDNS.aaaa[:]).String(): true,
+	}
+	if len(addrs) != 2 || !want[addrs[0].IP.String()] || !want[addrs[1].IP.String()] {
+		t.Fatalf("post-reset Android fallback got %v, want %v", addrs, want)
+	}
+	if vpnDNS.count("after-reset.ok.test.", dnsmessage.TypeA) != 0 {
+		t.Fatal("post-reset lookup hit the stopped VPN resolver")
+	}
+}
+
+// Elarni (2.3): after resetDNS on Android, resolveViaFallback answers non-A/AAAA record types
+// (TXT, SRV, MX, NS, CNAME, PTR) through the original resolver and maps not-found errors to
+// NXDOMAIN so v4-only lookups don't retry AAAA and missing names preserve IsNotFound=true.
+func TestAndroidFallbackHandlesRecordTypesAndNotFoundWithoutRetry(t *testing.T) {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	var mu sync.Mutex
+	counts := map[string]int{}
+	countKey := func(name string, qtype dnsmessage.Type) string {
+		return fmt.Sprintf("%s|%d", strings.ToLower(name), qtype)
+	}
+	getCount := func(name string, qtype dnsmessage.Type) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return counts[countKey(name, qtype)]
+	}
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var parser dnsmessage.Parser
+			hdr, err := parser.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			q, err := parser.Question()
+			if err != nil {
+				continue
+			}
+			qname := strings.ToLower(q.Name.String())
+			mu.Lock()
+			counts[countKey(qname, q.Type)]++
+			mu.Unlock()
+
+			rcode := dnsmessage.RCodeSuccess
+			if qname == "missing.fallback.test." {
+				rcode = dnsmessage.RCodeNameError
+			}
+			b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+				ID:                 hdr.ID,
+				Response:           true,
+				RecursionAvailable: true,
+				RCode:              rcode,
+			})
+			_ = b.StartQuestions()
+			_ = b.Question(q)
+			_ = b.StartAnswers()
+			rh := dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: dnsmessage.ClassINET, TTL: 60}
+			if rcode == dnsmessage.RCodeSuccess {
+				switch {
+				case qname == "v4only.fallback.test." && q.Type == dnsmessage.TypeA:
+					_ = b.AResource(rh, dnsmessage.AResource{A: [4]byte{198, 51, 100, 44}})
+				case qname == "v4only.fallback.test." && q.Type == dnsmessage.TypeAAAA:
+					// Empty NOERROR (v4-only name has no AAAA).
+				case qname == "txt.fallback.test." && q.Type == dnsmessage.TypeTXT:
+					_ = b.TXTResource(rh, dnsmessage.TXTResource{TXT: []string{"hello-fallback", strings.Repeat("x", 200)}})
+				case qname == "_svc._tcp.fallback.test." && q.Type == dnsmessage.TypeSRV:
+					_ = b.SRVResource(rh, dnsmessage.SRVResource{
+						Priority: 10,
+						Weight:   5,
+						Port:     8443,
+						Target:   dnsmessage.MustNewName("srv.fallback.test."),
+					})
+				case qname == "mx.fallback.test." && q.Type == dnsmessage.TypeMX:
+					_ = b.MXResource(rh, dnsmessage.MXResource{Pref: 20, MX: dnsmessage.MustNewName("mail.fallback.test.")})
+				case qname == "ns.fallback.test." && q.Type == dnsmessage.TypeNS:
+					_ = b.NSResource(rh, dnsmessage.NSResource{NS: dnsmessage.MustNewName("ns1.fallback.test.")})
+				case qname == "alias.fallback.test." && q.Type == dnsmessage.TypeCNAME:
+					_ = b.CNAMEResource(rh, dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName("target.fallback.test.")})
+				case qname == "44.100.51.198.in-addr.arpa." && q.Type == dnsmessage.TypePTR:
+					_ = b.PTRResource(rh, dnsmessage.PTRResource{PTR: dnsmessage.MustNewName("v4ptr.fallback.test.")})
+				case qname == "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa." && q.Type == dnsmessage.TypePTR:
+					_ = b.PTRResource(rh, dnsmessage.PTRResource{PTR: dnsmessage.MustNewName("v6ptr.fallback.test.")})
+				}
+			}
+			reply, err := b.Finish()
+			if err == nil {
+				_, _ = conn.WriteTo(reply, addr)
+			}
+		}
+	}()
+
+	osResolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "udp", conn.LocalAddr().String())
+		},
+	}
+	vpnDNS := startFakeDNS(t)
+	prevAndroid := useAndroidFallback.Swap(true)
+	androidFallbackResolver.Store(osResolver)
+	t.Cleanup(func() {
+		resetDNS()
+		androidFallbackResolver.Store(nil)
+		useAndroidFallback.Store(prevAndroid)
+	})
+
+	if err := setDNS(vpnDNS.address(), nil, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	resetDNS()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// 1. v4-only host returns IPv4 without retrying AAAA across servers/attempts.
+	hosts, err := net.DefaultResolver.LookupHost(ctx, "v4only.fallback.test")
+	if err != nil || len(hosts) != 1 || hosts[0] != "198.51.100.44" {
+		t.Fatalf("v4only LookupHost = %v (%v), want [198.51.100.44]", hosts, err)
+	}
+	if aaaaCalls := getCount("v4only.fallback.test.", dnsmessage.TypeAAAA); aaaaCalls != 1 {
+		t.Fatalf("v4only AAAA queried fallback %d times, want 1 (no retries)", aaaaCalls)
+	}
+
+	// 2. Nonexistent host returns IsNotFound=true without retrying.
+	_, err = net.DefaultResolver.LookupHost(ctx, "missing.fallback.test")
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+		t.Fatalf("missing LookupHost err = %v, want *net.DNSError with IsNotFound=true", err)
+	}
+	if missA := getCount("missing.fallback.test.", dnsmessage.TypeA); missA != 1 {
+		t.Fatalf("missing A queried fallback %d times, want 1 (no retries)", missA)
+	}
+
+	// 3. TXT, SRV, MX, NS, CNAME, PTR (IPv4 + IPv6).
+	txts, err := net.DefaultResolver.LookupTXT(ctx, "txt.fallback.test")
+	if err != nil || len(txts) != 1 || txts[0] != "hello-fallback"+strings.Repeat("x", 200) {
+		t.Fatalf("LookupTXT = %v (%v)", txts, err)
+	}
+	_, srvs, err := net.DefaultResolver.LookupSRV(ctx, "svc", "tcp", "fallback.test")
+	if err != nil || len(srvs) != 1 || srvs[0].Target != "srv.fallback.test." || srvs[0].Port != 8443 || srvs[0].Priority != 10 || srvs[0].Weight != 5 {
+		t.Fatalf("LookupSRV = %+v (%v)", srvs, err)
+	}
+	mxs, err := net.DefaultResolver.LookupMX(ctx, "mx.fallback.test")
+	if err != nil || len(mxs) != 1 || mxs[0].Host != "mail.fallback.test." || mxs[0].Pref != 20 {
+		t.Fatalf("LookupMX = %+v (%v)", mxs, err)
+	}
+	nss, err := net.DefaultResolver.LookupNS(ctx, "ns.fallback.test")
+	if err != nil || len(nss) != 1 || nss[0].Host != "ns1.fallback.test." {
+		t.Fatalf("LookupNS = %+v (%v)", nss, err)
+	}
+	cname, err := net.DefaultResolver.LookupCNAME(ctx, "alias.fallback.test")
+	if err != nil || cname != "target.fallback.test." {
+		t.Fatalf("LookupCNAME = %q (%v), want target.fallback.test.", cname, err)
+	}
+	ptrs4, err := net.DefaultResolver.LookupAddr(ctx, "198.51.100.44")
+	if err != nil || len(ptrs4) != 1 || ptrs4[0] != "v4ptr.fallback.test." {
+		t.Fatalf("LookupAddr IPv4 = %v (%v)", ptrs4, err)
+	}
+	ptrs6, err := net.DefaultResolver.LookupAddr(ctx, "2001:db8::1")
+	if err != nil || len(ptrs6) != 1 || ptrs6[0] != "v6ptr.fallback.test." {
+		t.Fatalf("LookupAddr IPv6 = %v (%v)", ptrs6, err)
+	}
+}
+
+// Elarni (2.3): when the original fallbackResolver has no reachable pure-Go nameserver (matching
+// stock Android's absent /etc/resolv.conf for TXT/SRV/MX/NS), resolveViaFallback returns the
+// transport error with IsNotFound=false rather than misclassifying it as NXDOMAIN.
+func TestAndroidFallbackUnreachableNonCgoResolverPreservesTransportError(t *testing.T) {
+	refusedResolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return nil, errors.New("connection refused")
+		},
+	}
+	vpnDNS := startFakeDNS(t)
+	prevAndroid := useAndroidFallback.Swap(true)
+	androidFallbackResolver.Store(refusedResolver)
+	t.Cleanup(func() {
+		resetDNS()
+		androidFallbackResolver.Store(nil)
+		useAndroidFallback.Store(prevAndroid)
+	})
+
+	if err := setDNS(vpnDNS.address(), nil, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	resetDNS()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := net.DefaultResolver.LookupTXT(ctx, "txt.fallback.test")
+	if err == nil {
+		t.Fatal("expected transport error from unreachable fallback resolver")
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		t.Fatalf("unreachable fallback resolver error misclassified as IsNotFound: %v", err)
+	}
 }
 
 func answer(id uint16, question dnsmessage.Question, name string) []byte {

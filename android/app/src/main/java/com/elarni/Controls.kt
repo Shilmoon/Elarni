@@ -25,10 +25,70 @@ import org.json.JSONObject
 const val ACTION_CONNECT = "com.elarni.action.CONNECT"
 const val ACTION_DISCONNECT = "com.elarni.action.DISCONNECT"
 const val ACTION_TOGGLE = "com.elarni.action.TOGGLE"
+const val ACTION_OPEN_CONNECT = "com.elarni.OPEN_CONNECT"
+const val EXTRA_CONNECT_TOKEN = "com.elarni.CONNECT_TOKEN"
 /** The string extra on those broadcasts: the control key from Settings › General. */
 const val EXTRA_KEY = "key"
 private val active = listOf("connected", "connecting", "paused")
 private const val PENDING = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+private val internalTokenLock = Any()
+@Volatile private var cachedInternalToken: String? = null
+
+/** Private per-install token shared only with this app's own components (widget, tile, shortcut)
+ *  so external apps cannot trigger [ACTION_OPEN_CONNECT] on the exported [MainActivity]. */
+fun internalConnectToken(context: Context): String {
+    cachedInternalToken?.let { return it }
+    return synchronized(internalTokenLock) {
+        cachedInternalToken?.let { return@synchronized it }
+        val prefs = context.applicationContext.getSharedPreferences("internal", Context.MODE_PRIVATE)
+        val token = prefs.getString("openConnectToken", null)?.takeIf { it.isNotEmpty() }
+            ?: RemoteControl.newKey().also { prefs.edit().putString("openConnectToken", it).apply() }
+        cachedInternalToken = token
+        token
+    }
+}
+
+/** Whether an [ACTION_OPEN_CONNECT] intent carries this app's private [expected] token. */
+fun isInternalConnect(expected: String, action: String?, token: String?): Boolean =
+    action == ACTION_OPEN_CONNECT && RemoteControl.authorized(expected, token)
+
+enum class OpenConnectOutcome { CONNECT, CONFIRM, IGNORE }
+
+/** How [MainActivity] handles an [ACTION_OPEN_CONNECT] intent: internal callers carrying this install's
+ *  token connect directly; intents missing or mismatching the token (including pre-upgrade widget
+ *  PendingIntents or external callers) fall back to the confirmation dialog rather than dropping silently. */
+fun openConnectOutcome(expected: String, action: String?, token: String?): OpenConnectOutcome = when {
+    action != ACTION_OPEN_CONNECT -> OpenConnectOutcome.IGNORE
+    isInternalConnect(expected, action, token) -> OpenConnectOutcome.CONNECT
+    else -> OpenConnectOutcome.CONFIRM
+}
+
+enum class ViewLinkAction { CONNECT, DISCONNECT, STATUS, IMPORT }
+
+/** Classifies an exported `ACTION_VIEW` URI for confirmation or status display in [MainActivity]. */
+fun classifyViewLink(link: String, connection: String): ViewLinkAction {
+    val uri = runCatching { java.net.URI(link) }.getOrNull()
+    val action = if (link == link.trim() && uri != null && uri.scheme?.lowercase() in listOf("elarni", "incy", "happ") &&
+        uri.rawUserInfo == null && uri.port == -1 && uri.rawQuery == null && uri.rawFragment == null && uri.rawPath in listOf("", "/")) uri.host?.lowercase() else null
+    return when (action) {
+        "connect", "open" -> ViewLinkAction.CONNECT
+        "disconnect", "close" -> ViewLinkAction.DISCONNECT
+        "toggle" -> if (connection in active) ViewLinkAction.DISCONNECT else ViewLinkAction.CONNECT
+        "status" -> ViewLinkAction.STATUS
+        else -> ViewLinkAction.IMPORT
+    }
+}
+
+/** Validates storage and server selection before [VpnService.prepare], so an invalid or empty
+ *  selection never displaces another active VPN. Returns the error code or null when ready. */
+fun connectPreflightError(storageFailure: String?, catalog: Catalog): String? {
+    if (storageFailure != null) return storageFailure
+    val selected = catalog.selected
+    if (selected.isEmpty()) return "no_selection"
+    val node = catalog.nodeOrNull(selected) ?: return "no_selection"
+    if (node.string("format") != "xrayProfile") return "unsupported_profile"
+    return null
+}
 
 // VpnService.prepare would take the VPN from another app whenever this one holds consent; read the consent itself.
 fun vpnConsented(context: Context) = runCatching { context.getSystemService(android.app.AppOpsManager::class.java)
@@ -40,7 +100,10 @@ fun statusLabel(connection: String, liveness: String?) = when (connection) {
     "connecting" -> tr(R.string.connecting_2); "paused" -> tr(R.string.paused)
     "disconnecting" -> tr(R.string.disconnecting_2); "failed" -> tr(R.string.failed); else -> tr(R.string.disconnected)
 }
-fun openConnect(context: Context): Intent = Intent(context, MainActivity::class.java).setAction("com.elarni.OPEN_CONNECT").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+fun openConnect(context: Context): Intent = Intent(context, MainActivity::class.java)
+    .setAction(ACTION_OPEN_CONNECT)
+    .putExtra(EXTRA_CONNECT_TOKEN, internalConnectToken(context))
+    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
 /** Connects, disconnects or toggles; false when connecting needs the app: a server to choose or VPN consent. */
 suspend fun ElarniApplication.control(action: String): Boolean {

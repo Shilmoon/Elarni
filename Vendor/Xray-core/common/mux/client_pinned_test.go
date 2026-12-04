@@ -8,6 +8,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
@@ -46,6 +47,11 @@ func TestAMuxWorkerDialsByWhatTheFlowItWasMadeForIsPinnedTo(t *testing.T) {
 	site := net.TCPDestination(net.DomainAddress("site.test"), 443)
 	flow := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: site}})
 	flow = dns.ContextWithFlowClient(routing.ContextWithPinned(flow, state), client)
+	featuresCalled := false
+	flow = internet.ContextWithSystemDialerFeatures(flow, func() (dns.Client, outbound.Manager) {
+		featuresCalled = true
+		return client, nil
+	})
 	flow, end := context.WithCancel(flow)
 	defer end()
 	reader, _ := pipe.New(pipe.WithoutSizeLimit())
@@ -65,6 +71,14 @@ func TestAMuxWorkerDialsByWhatTheFlowItWasMadeForIsPinnedTo(t *testing.T) {
 	if got := routing.PinnedFromContext(worker); got != any(state) {
 		t.Fatalf("the worker's connection is pinned to %v, want what its flow is pinned to", got)
 	}
+	if features := internet.SystemDialerFeatures(worker); features == nil {
+		t.Fatal("the worker's connection dropped SystemDialerFeatures from its flow")
+	} else {
+		gotDNS, _ := features()
+		if !featuresCalled || gotDNS != dns.Client(client) {
+			t.Fatalf("SystemDialerFeatures returned %v (called=%t), want flow client", gotDNS, featuresCalled)
+		}
+	}
 	if target := session.OutboundsFromContext(worker); len(target) != 1 || target[0].Target.Address.String() != "v1.mux.cool" {
 		t.Fatalf("the worker's connection is one to %v, want the mux address", target)
 	}
@@ -74,5 +88,46 @@ func TestAMuxWorkerDialsByWhatTheFlowItWasMadeForIsPinnedTo(t *testing.T) {
 	case <-worker.Done():
 		t.Fatal("the worker's connection ended with the flow it was made for")
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// Elarni (1.14b): pickInternal swaps the available worker to the tail of p.workers and must return
+// that available worker rather than the worker swapped into idx.
+func TestIncrementalWorkerPickerReturnsAvailableWorkerAfterSwap(t *testing.T) {
+	makeWorker := func() *ClientWorker {
+		r, w := pipe.New(pipe.WithoutSizeLimit())
+		worker, err := NewClientWorker(transport.Link{Reader: r, Writer: w}, ClientStrategy{MaxConcurrency: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = worker.Close()
+			_ = w.Close()
+		})
+		return worker
+	}
+
+	available := makeWorker()
+	full := makeWorker()
+	full.sessionManager.Retire()
+	if available.IsFull() {
+		t.Fatal("expected available worker not to be full")
+	}
+	if !full.IsFull() {
+		t.Fatal("expected retired worker to report full")
+	}
+
+	picker := &IncrementalWorkerPicker{
+		workers: []*ClientWorker{available, full},
+	}
+	got, created, err := picker.pickInternal(context.Background())
+	if err != nil {
+		t.Fatalf("pickInternal failed: %v", err)
+	}
+	if created {
+		t.Fatal("pickInternal unexpectedly created a new worker")
+	}
+	if got != available {
+		t.Fatalf("pickInternal returned wrong worker (full=%t), want available worker", got.IsFull())
 	}
 }

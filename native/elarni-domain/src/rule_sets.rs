@@ -40,8 +40,7 @@ pub(crate) const RULE_SETS_KEY: &str = "elarniRuleSets";
 /// - `choosesAmongServers`: its profile's rules choose among its servers;
 /// - `limit`: the list is full;
 /// - `tags`: its profile takes a tag prefix of Elarni's own outbounds;
-/// - `observatory`, `script`: one of the two tunnels has an observatory, or a routing or DNS
-///   script, which is one per core;
+/// - `observatory`: one of the two tunnels has an observatory, which is one per core;
 /// - `fakeDns`: only one of the two uses FakeDNS, or their pools differ;
 /// - `settings`: the tunnels differ outside routing, DNS and outbounds (listeners, policy);
 /// - `geofiles`: its rules read geodata, and its files are not known to be the tunnel's;
@@ -610,9 +609,6 @@ fn one_per_core(tunnel: &Value, its: &Value) -> Option<&'static str> {
     for config in [tunnel, its] {
         if has(config, "observatory") || has(config, "burstObservatory") {
             return Some("observatory");
-        }
-        if has(&config["routing"], "script") || has(&config["dns"], "script") {
-            return Some("script");
         }
     }
     // The pool's addresses follow the query strategy, and an address handed out under one rule

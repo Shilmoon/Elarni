@@ -18,7 +18,12 @@ import (
 // therefore copied once, behind that prompt, into an admin-only directory named
 // by its digest; every later prompt starts only that copy.
 
-type helperFile struct{ name, source, digest string }
+type helperFile struct {
+	name   string
+	source string
+	digest string
+	reader io.ReadSeeker // When set, copied from this open handle instead of reopening source by path.
+}
 
 // shadowquicSHA256 is the digest of the ShadowQUIC client program built with this core
 // (-ldflags "-X main.shadowquicSHA256=<hex>", as the app builds do). The helper copies
@@ -26,17 +31,24 @@ type helperFile struct{ name, source, digest string }
 // ShadowQUIC in its helper.
 var shadowquicSHA256 string
 
+func readerDigest(reader io.ReadSeeker) (string, error) {
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	digest := sha256.New()
+	if _, err := io.Copy(digest, reader); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
 func fileDigest(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
-	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(digest.Sum(nil)), nil
+	return readerDigest(file)
 }
 
 // helperDirectory is where the build with this digest is installed.
@@ -67,7 +79,15 @@ func installHelper(root, digest string, files []helperFile) error {
 		}
 		defer os.RemoveAll(staging)
 		for _, file := range files {
-			copied, err := copyHelperFile(file.source, filepath.Join(staging, file.name))
+			var (
+				copied string
+				err    error
+			)
+			if file.reader != nil {
+				copied, err = copyHelperReader(file.reader, filepath.Join(staging, file.name))
+			} else {
+				copied, err = copyHelperFile(file.source, filepath.Join(staging, file.name))
+			}
 			if err != nil {
 				return err
 			}
@@ -113,6 +133,13 @@ func copyHelperFile(source, destination string) (string, error) {
 		return "", err
 	}
 	defer input.Close()
+	return copyHelperReader(input, destination)
+}
+
+func copyHelperReader(input io.ReadSeeker, destination string) (string, error) {
+	if _, err := input.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
 	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
 	if err != nil {
 		return "", err

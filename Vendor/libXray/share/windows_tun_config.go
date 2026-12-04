@@ -71,7 +71,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		return nil, invalid
 	}
 	allowed := map[string]bool{"log": true, "inbounds": true, "outbounds": true, "dns": true, "routing": true,
-		"policy": true, "stats": true, "observatory": true, "burstObservatory": true, "reverse": true, "fakeDns": true, "fakedns": true,
+		"policy": true, "stats": true, "observatory": true, "burstObservatory": true, "fakeDns": true, "fakedns": true,
 		// The rule sets of the backup servers (xray/rule_sets.go): checked with the rest below,
 		// and given what the tunnel's own sections are given.
 		"elarniRuleSets": true}
@@ -117,11 +117,11 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 				text, _ := child.(string)
 				// Xray decodes keys case-insensitively, so this boundary must too.
 				switch jsonKey(key) {
-				case "masterkeylog", "certificatefile", "keyfile":
+				case "masterkeylog", "certificatefile", "keyfile", "script":
 					if child != nil && child != "" {
 						return false
 					}
-				case "webhook":
+				case "webhook", "reverse":
 					if child != nil {
 						return false
 					}

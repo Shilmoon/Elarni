@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"math"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -35,6 +36,9 @@ type XmuxClient struct {
 	busyUntil   atomic.Int64
 
 	realtime bool // carries UDP flows only
+
+	closeOnce sync.Once
+	onClose   func()
 }
 
 // warm reports whether the connection is up, or dialed ahead and waiting, where the
@@ -93,8 +97,17 @@ func (c *XmuxClient) release() {
 // close the XmuxConn if it is not used and has no running requests
 func (c *XmuxClient) maybeClose() {
 	if c.NotUsed.Load() && c.Running.Load() <= 0 && c.holds.Load() <= 0 {
-		common.Close(c.XmuxConn)
+		c.closeNow()
 	}
+}
+
+func (c *XmuxClient) closeNow() {
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+		common.Close(c.XmuxConn)
+	})
 }
 
 type XmuxManager struct {
@@ -103,6 +116,10 @@ type XmuxManager struct {
 	connections int32
 	newConnFunc func() XmuxConn
 	xmuxClients []*XmuxClient
+	// Elarni (1.5): retired/rotated clients still draining active sessions stay tracked here
+	// until they close so releaseDialers closes them immediately on core Stop.
+	retiredMu sync.Mutex
+	retired   map[*XmuxClient]struct{}
 
 	// sessionLimit caps the sessions per connection when the transport has a stream
 	// limit that waiting requests would run into (HTTP/3); 0 means none.
@@ -122,11 +139,43 @@ func NewXmuxManager(xmuxConfig *XmuxConfig, newConnFunc func() XmuxConn) *XmuxMa
 	}
 }
 
+func (m *XmuxManager) trackRetired(c *XmuxClient) {
+	m.retiredMu.Lock()
+	if m.retired == nil {
+		m.retired = make(map[*XmuxClient]struct{})
+	}
+	m.retired[c] = struct{}{}
+	m.retiredMu.Unlock()
+}
+
+func (m *XmuxManager) untrackRetired(c *XmuxClient) {
+	m.retiredMu.Lock()
+	delete(m.retired, c)
+	m.retiredMu.Unlock()
+}
+
+func (m *XmuxManager) takeRetired() []*XmuxClient {
+	m.retiredMu.Lock()
+	defer m.retiredMu.Unlock()
+	if len(m.retired) == 0 {
+		return nil
+	}
+	clients := make([]*XmuxClient, 0, len(m.retired))
+	for c := range m.retired {
+		clients = append(clients, c)
+	}
+	clear(m.retired)
+	return clients
+}
+
 func (m *XmuxManager) newXmuxClient(realtime bool) *XmuxClient {
 	xmuxClient := &XmuxClient{
 		XmuxConn:  m.newConnFunc(),
 		leftUsage: -1,
 		realtime:  realtime,
+	}
+	xmuxClient.onClose = func() {
+		m.untrackRetired(xmuxClient)
 	}
 	if x := m.xmuxConfig.GetNormalizedCMaxReuseTimes().rand(); x > 0 {
 		xmuxClient.leftUsage = x - 1
@@ -189,6 +238,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) (_ *XmuxCl
 				", LeftRequests = ", xmuxClient.LeftRequests.Load(),
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
 			xmuxClient.NotUsed.Store(true)
+			m.trackRetired(xmuxClient)
 			removed = append(removed, xmuxClient)
 			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
 		} else {
@@ -295,6 +345,7 @@ func (m *XmuxManager) retire() []*XmuxClient {
 	retired := m.xmuxClients
 	for _, xmuxClient := range retired {
 		xmuxClient.NotUsed.Store(true)
+		m.trackRetired(xmuxClient)
 	}
 	m.xmuxClients = nil
 	return retired

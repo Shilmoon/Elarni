@@ -88,10 +88,10 @@ impl IpStackStream {
         }
     }
 
-    pub(crate) fn stream_sender(&self) -> Result<crate::PacketSender, std::io::Error> {
+    pub(crate) fn stream_sender(&self) -> Result<crate::SessionSender, std::io::Error> {
         match self {
-            IpStackStream::Tcp(tcp) => Ok(tcp.stream_sender()),
-            IpStackStream::Udp(udp) => Ok(udp.stream_sender()),
+            IpStackStream::Tcp(tcp) => Ok(crate::SessionSender::Tcp(tcp.stream_sender())),
+            IpStackStream::Udp(udp) => Ok(crate::SessionSender::Udp(udp.stream_sender())),
             _ => Err(std::io::Error::other("Unknown transport stream does not have a sender")),
         }
     }

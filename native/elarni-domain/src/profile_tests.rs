@@ -5082,3 +5082,68 @@ fn failover_servers_stay_out_of_the_debug_text() {
     );
     assert!(!text.contains("b.example.com"), "{text}");
 }
+
+#[test]
+fn compile_profile_rejects_lua_scripts() {
+    let base_outbound = node("proxy", "198.51.100.1");
+    let cases = [
+        (
+            "dns.script",
+            json!({"dns": {"script": "probe.lua"}, "outbounds": [base_outbound]}),
+        ),
+        (
+            "dns.Script",
+            json!({"dns": {"Script": "probe.lua"}, "outbounds": [base_outbound]}),
+        ),
+        (
+            "dns.unicode_script",
+            json!({"dns": {"\u{017f}cript": "probe.lua"}, "outbounds": [base_outbound]}),
+        ),
+        (
+            "routing.script",
+            json!({"routing": {"script": "probe.lua"}, "outbounds": [base_outbound]}),
+        ),
+        (
+            "finalmask.udp.settings.script",
+            json!({"outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "198.51.100.1", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+                "streamSettings": {"finalmask": {"udp": [{"type": "noise", "settings": {"script": "probe.lua"}}]}}
+            }]}),
+        ),
+    ];
+    for (name, profile) in cases {
+        assert!(
+            compile_profile(
+                profile,
+                None,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+                None,
+            )
+            .is_err(),
+            "{name} should be rejected"
+        );
+    }
+    // Empty or null script fields remain valid.
+    let benign = json!({
+        "dns": {"script": ""},
+        "routing": {"script": null},
+        "outbounds": [base_outbound]
+    });
+    assert!(
+        compile_profile(
+            benign,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .is_ok()
+    );
+}

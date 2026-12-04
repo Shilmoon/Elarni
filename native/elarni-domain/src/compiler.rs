@@ -395,6 +395,7 @@ const CHECKED_KEYS: &[&str] = &[
     "routing",
     "ruleTag",
     "rules",
+    "script",
     "security",
     "selector",
     "sendThrough",
@@ -433,7 +434,11 @@ pub(crate) fn reject_ambiguous_keys(value: &Value) -> Result<(), CompileError> {
                 let miscased = CHECKED_KEYS
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(key) && name != key);
-                if (!key.is_ascii() && folded.is_ascii()) || miscased || !seen.insert(folded) {
+                if (!key.is_ascii() && folded.is_ascii())
+                    || miscased
+                    || !seen.insert(folded.clone())
+                    || (folded == "script" && !child.is_null() && child != "")
+                {
                     return Err(CompileError::InvalidOutbound);
                 }
                 reject_ambiguous_keys(child)?;

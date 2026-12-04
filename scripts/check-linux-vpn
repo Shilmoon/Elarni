@@ -125,7 +125,7 @@ def dns_packet(kind, name='fixture.elarni.test'):
 
 
 def peer_main(core, protocol='vless'):
-    counts = {'directHTTP': 0, 'proxyHTTP': 0, 'directUDP': 0, 'proxyUDP': 0, 'physicalDNS': 0, 'profileDNS': 0}
+    counts = {'directHTTP': 0, 'proxyHTTP': 0, 'directUDP': 0, 'proxyUDP': 0, 'physicalDNS': 0, 'profileDNS': 0, 'directProbe': 0, 'proxyProbe': 0}
     # Who asked for what a test marks: the page /seen/<mark> and the name seen-<mark>.<domain>, by
     # the address each request came from.
     seen = {}
@@ -199,11 +199,51 @@ def peer_main(core, protocol='vless'):
         if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         server.bind((address, port))
         threading.Thread(target=dns, args=(server, profile), daemon=True).start()
+    def probe_relay(server):
+        def pipe(src, dst):
+            try:
+                while data := src.recv(65536):
+                    dst.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try: dst.shutdown(socket.SHUT_WR)
+                except OSError: pass
+        def handle(client, peer):
+            direct = peer[0] in (CLIENT4, CLIENT6)
+            counts['directProbe' if direct else 'proxyProbe'] += 1
+            try:
+                remote = socket.create_connection(('127.0.0.1', 18083), timeout=5)
+            except OSError:
+                client.close()
+                return
+            t1 = threading.Thread(target=pipe, args=(client, remote), daemon=True)
+            t2 = threading.Thread(target=pipe, args=(remote, client), daemon=True)
+            t1.start(); t2.start()
+            t1.join(); t2.join()
+            client.close(); remote.close()
+        while True:
+            try:
+                client, peer = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=handle, args=(client, peer), daemon=True).start()
+    for family, address in ((socket.AF_INET, TARGET4), (socket.AF_INET6, TARGET6)):
+        server = socket.socket(family, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        server.bind((address, 18083))
+        server.listen(64)
+        threading.Thread(target=probe_relay, args=(server,), daemon=True).start()
     upstream = Core(core)
     upstream.request('runXrayFromJson', {'configJSON': json.dumps({
         'log': {'loglevel': 'debug' if os.environ.get('ELARNI_TRACE') == '1' else 'none'},
-        'inbounds': [{'listen': PEER4, 'port': 18080, 'protocol': 'vless',
-                      'settings': {'decryption': 'none', 'clients': [{'id': USER_ID}]}}],
+        'inbounds': [
+            {'listen': PEER4, 'port': 18080, 'protocol': 'vless',
+             'settings': {'decryption': 'none', 'clients': [{'id': USER_ID}]}},
+            {'listen': '127.0.0.1', 'port': 18083, 'protocol': 'shadowsocks',
+             'settings': {'method': 'aes-256-gcm', 'password': 'elarni-probe-fixture-password', 'network': 'tcp'}},
+        ],
         'outbounds': [{'protocol': 'freedom', 'settings': FIXTURE_FREEDOM}],
     })})
     try:
@@ -643,29 +683,38 @@ def isolated_main(core, selected, protocol='vless'):
                     assert result['delay']>=0
                     probe.close()
             if case=='physical-probes':
-                probe_config={'log':{'loglevel':'none'},'inbounds':[{'protocol':'http','listen':'127.0.0.1','port':18091}],
-                              'outbounds':[{'protocol':'freedom','settings':FIXTURE_FREEDOM}]}
+                def ss_probe_config(address, port=18091):
+                    return {'log':{'loglevel':'none'},'inbounds':[{'protocol':'http','listen':'127.0.0.1','port':port}],
+                            'outbounds':[{'protocol':'shadowsocks','settings':{'servers':[
+                                {'address':address,'port':18083,'method':'aes-256-gcm','password':'elarni-probe-fixture-password'}]}}]}
                 before=counts()
                 for address in (TARGET4,TARGET6,'fixture.elarni.test'):
                     print(case+': probing '+address,flush=True)
                     probe=Core(core);owners.append(probe)
-                    authority='['+address+']' if ':' in address else address
-                    result=probe.request('ping',{'configJSON':json.dumps(probe_config),'proxy':'http://127.0.0.1:18091',
-                        'url':'http://'+authority+':18081/fixture','method':'GET','mode':'default','timeout':3,
+                    result=probe.request('ping',{'configJSON':json.dumps(ss_probe_config(address)),'proxy':'http://127.0.0.1:18091',
+                        'url':'http://'+TARGET4+':18081/fixture','method':'GET','mode':'default','timeout':3,
                         'expectedStatus':200,'expectedBody':BODY.decode()})
                     assert result['delay']>=0
                     probe.close()
                 after=counts()
-                assert after['directHTTP']==before['directHTTP']+3 and after['proxyHTTP']==before['proxyHTTP'], 'Physical HTTP probe traversed VPN'
+                assert after['directProbe']==before['directProbe']+3 and after['proxyProbe']==before['proxyProbe'], 'Physical HTTP probe traversed VPN'
                 assert after['physicalDNS']>before['physicalDNS'], 'Physical probe did not use the OS resolver'
                 assert resource_state()['links']==[ready['adapter']], 'Probe changed active tunnel'
+                # Root probe socket refuses direct-exit freedom outbounds and privileged (< 1024) ports.
+                for bad_config, bad_proxy in (
+                    ({'log':{'loglevel':'none'},'inbounds':[{'protocol':'http','listen':'127.0.0.1','port':18091}],
+                      'outbounds':[{'protocol':'freedom','settings':FIXTURE_FREEDOM}]}, 'http://127.0.0.1:18091'),
+                    (ss_probe_config(TARGET4, port=80), 'http://127.0.0.1:80'),
+                ):
+                    probe=Core(core);owners.append(probe)
+                    probe.request('ping',{'configJSON':json.dumps(bad_config),'proxy':bad_proxy,
+                        'url':f'http://{TARGET4}:18081/fixture','method':'GET','mode':'default','timeout':3},success=False)
+                    probe.close()
                 def parallel_probe(index):
                     probe=Core(core)
                     try:
                         port=18100+index
-                        config=copy.deepcopy(probe_config)
-                        config['inbounds'][0]['port']=port
-                        return probe.request('ping',{'configJSON':json.dumps(config),
+                        return probe.request('ping',{'configJSON':json.dumps(ss_probe_config(TARGET4, port=port)),
                             'proxy':f'http://127.0.0.1:{port}','url':f'http://{TARGET4}:18081/parallel',
                             'method':'GET','mode':'default','timeout':10,
                             'expectedStatus':200,'expectedBody':BODY.decode()})

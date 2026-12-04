@@ -89,7 +89,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 	case "otherVPNs":
 		return map[string]any{"vpns": otherVPNs()}, nil, true
 	case "clearVPNGuard":
-		data, err := clearVPNGuard()
+		data, err := clearVPNGuard(payload)
 		return data, err, true
 	case "staleVPNGuard":
 		return map[string]any{"stale": staleGuard()}, nil, true

@@ -53,7 +53,15 @@ Local TCP repairs (`src/stream/tcp.rs`, `src/stream/tcb.rs`, tests in
   is acknowledged and ends the pending read; before, TIME_WAIT left that read
   asleep until the idle timeout (600 s in tun2proxy). Our FIN is resent in
   FIN_WAIT_1 as in LAST_ACK, and both states leave only on the ACK of that FIN.
+  FIN_WAIT_1 now processes payload before checking FIN, requires `incoming_ack == seq`
+  and in-order `incoming_seq + len == ack` before advancing to FIN_WAIT_2 / TIME_WAIT
+  (or LAST_ACK on simultaneous close), and handles piggybacked DATA+FIN.
   CLOSE_WAIT acknowledges a resent client FIN.
+- Segments without ACK (after RST and SYN-retransmit handling) and segments classified
+  as `PacketType::Invalid` are discarded before updating duplicate-ACK counts or
+  pruning the in-flight retransmit queue.
+- Each `IpStackUdpStream` uses a bounded 64-packet receive channel (`try_send` tail-drop
+  on overflow) so a stalled UDP consumer cannot grow per-flow memory without bound.
 - A read takes every queued segment that fits, not one, so the proxy writes an
   upload in up to 8 KiB instead of one system call per segment. Per-packet log
   lines format their sequence numbers only when the line is logged.

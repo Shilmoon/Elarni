@@ -2188,30 +2188,30 @@ func TestLinuxIgnoresWindowsIconWorkaroundWithoutMutatingSettings(t *testing.T) 
 }
 
 func TestLinuxProbeCannotCreateTunnelOrUsePrivilegedFiles(t *testing.T) {
-	httpFixture := `{"log":{"loglevel":"none"},"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":18091}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["198.18.77.2/32","2001:db8:77::2/128","192.0.2.2/32"]}]}}]}`
-	httpConfig, err := linuxProbeConfig(httpFixture)
+	httpFixture := `{"log":{"loglevel":"none"},"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":18091}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{}}]}`
+	httpConfig, httpProxy, err := linuxProbeConfig(httpFixture, "http://127.0.0.1:18091")
 	if err != nil {
 		t.Fatal("HTTP probe graph: ", err)
 	}
 	var httpGraph struct{ Inbounds []struct{ Protocol string } }
-	if json.Unmarshal([]byte(httpConfig), &httpGraph) != nil || len(httpGraph.Inbounds) != 1 || httpGraph.Inbounds[0].Protocol != "http" {
-		t.Fatal("HTTP probe gained a validation-only listener")
+	if json.Unmarshal([]byte(httpConfig), &httpGraph) != nil || len(httpGraph.Inbounds) != 1 || httpGraph.Inbounds[0].Protocol != "http" || httpProxy == "http://127.0.0.1:18091" {
+		t.Fatal("HTTP probe gained a validation-only listener or kept unauthenticated proxy")
 	}
-	fixture := `{"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}`
-	encoded, err := linuxProbeConfig(fixture)
+	fixture := `{"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{}},{"tag":"direct","protocol":"freedom"}]}`
+	encoded, socksProxy, err := linuxProbeConfig(fixture, "socks5://127.0.0.1:10890")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var config struct{ Inbounds []struct{ Protocol string } }
-	if json.Unmarshal([]byte(encoded), &config) != nil || len(config.Inbounds) != 1 || config.Inbounds[0].Protocol != "socks" {
-		t.Fatal("probe acquired extra listeners")
+	if json.Unmarshal([]byte(encoded), &config) != nil || len(config.Inbounds) != 1 || config.Inbounds[0].Protocol != "socks" || socksProxy == "socks5://127.0.0.1:10890" {
+		t.Fatal("probe acquired extra listeners or kept unauthenticated proxy")
 	}
 	for _, raw := range []string{
 		linuxConfigFixture,
-		`{"inbounds":[{"protocol":"socks","listen":"0.0.0.0","port":10890}],"outbounds":[{"protocol":"freedom"}]}`,
+		`{"inbounds":[{"protocol":"socks","listen":"0.0.0.0","port":10890}],"outbounds":[{"protocol":"vless"}]}`,
 		`{"inbounds":[{"protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[{"protocol":"vless","streamSettings":{"tlsSettings":{"certificates":[{"keyFile":"/root/private"}]}}}]}`,
 	} {
-		if _, err := linuxProbeConfig(raw); err == nil {
+		if _, _, err := linuxProbeConfig(raw, "socks5://127.0.0.1:10890"); err == nil {
 			t.Fatal("unsafe probe accepted")
 		}
 	}

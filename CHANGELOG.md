@@ -249,6 +249,88 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   the finished FIFO without saturating, cleanup cancels pending path settle timers and clears stale
   plan digest and compiled manifest caches (while keeping manifests cached across live switches),
   and native JSON compilation releases temporary Foundation objects promptly via `autoreleasepool`.
+- Untrusted profiles and elevated tunnel configurations now reject Xray Lua `script` fields across
+  both Go and Rust validators, and the elevated desktop tunnel validator now rejects top-level and
+  VLESS `reverse` fields.
+- Windows: the elevated helper installer now opens the live mapped executable image once via
+  `K32GetMappedFileNameW` (`FILE_SHARE_READ`) and verifies its NTFS file identity (volume serial
+  and file index), hashing and copying from that single handle to prevent portable-bundle
+  rename-and-replace TOCTOU without failing on 8.3 short-name paths.
+- Linux: root physical probes (`probe.sock` / `--linux-probe`) now reject privileged loopback ports
+  (`< 1024`), direct-exit primary outbounds (`freedom`), and mismatched proxy targets, strip
+  `observatory`/`burstObservatory` and unreferenced secondary outbounds while forcing traffic to
+  the primary proxy, and inject child-private ephemeral credentials so same-UID processes cannot
+  reuse a marked probe listener.
+- macOS and iOS: `libXray.Invoke` and `CGoInvoke` now recover panics on the calling goroutine and
+  return a structured `internal_error` response instead of aborting the host process.
+- Subscription fetches without a proxy no longer send `.local` or single-label LAN hostnames to
+  the public DNS-over-TLS fallback (`1.1.1.1:853`) when FakeDNS returns a placeholder.
+- Linux: cancelling or quitting while a replacement tunnel is starting no longer strands the
+  previous kill-switch network; when releasing (`Block traffic without VPN` off), both networks
+  are cleaned up, and when keeping the kill switch, only the half-started replacement is cleaned
+  up so the previous record stays single-owner (leaving both on disk for Repair only if cleanup
+  itself fails). If a replacement tunnel starts cleanly but removing the previous network fails,
+  the healthy new kill switch stays intact instead of being torn down.
+- Windows and Linux: quitting while `runVPN` or `reloadVPN` is in flight with `Block traffic
+  without VPN` enabled now waits briefly for the reply to send `stopVPN {release: true}` over the
+  live session. If a hung in-flight session had to be reaped, quit attempts a non-interactive
+  fallback `clearVPNGuard` within the shared quit release budget (clearing silently via the
+  installed Windows VPN service or root on Linux without popping a consent prompt; when
+  interactive consent is required, the app still exits cleanly and Repair clears the guard on the
+  next launch). The desktop quit `close()` deadline is raised to 15 s (exceeding the 10 s helper
+  exit grace) while keeping the 8 s `beforeQuit` timeout separate.
+- Windows and Linux: a failed `runVPN` before installing a guard (such as `vpn_guard_busy` or
+  `elevation_denied`) no longer marks the kill-switch guard as kept or held, and sleep-triggered
+  disconnects serialize through `_disconnecting` without overwriting post-wake status back to
+  `sleeping`.
+- Windows: `sendVPNStart` now bounds both pipe writes (15 s) and startup replies (95 s) with
+  awake-time deadlines, and physical route and DNS enumeration exclude both the active TUN
+  adapter by its `InterfaceLUID` (even if renamed) and any `elarni-` capture adapter.
+- Android: external `elarni://connect`, `open`, and `toggle` links now ask for confirmation before
+  connecting, `com.elarni.OPEN_CONNECT` requires Elarni's own internal token (falling back to
+  confirmation for pre-upgrade widgets or untrusted callers), and Connect validates storage and
+  server selection before calling `VpnService.prepare` so an invalid selection never displaces
+  another active VPN.
+- Android: custom `excludedRoutes` (such as `fc00::/7` or `198.18.0.0/15`) can no longer carve
+  tunnel DNS or FakeDNS ranges out of VPN routes; Android Lockdown ("Block connections without
+  VPN") also rebuilds local discovery routes when per-app routing is off (reporting per-app notices
+  only when per-app splits changed); and cold-start sticky service restarts in Local-Proxy mode no
+  longer abort with `vpn_revoked` beside another VPN.
+- Android: fixed wake-from-sleep reconnect stalling in `failed`/`retrying` when auto-reconnect and
+  failover are off, serialized `ElarniVpnService.finish()` on the Main Thread with originating
+  `startId` ownership, isolated 32-worker connection-critical DNS lookups from bulk server probes,
+  propagated only real coroutine cancellation in background ticks, handled `keptAfter`/`ResourceReview`
+  and service cleanup on terminal restart failures (reporting exhausted retry failures once),
+  deferred `automation.stop()` in `apply()` until persistence succeeds, persisted managed lists and
+  retired old routing assets after restarts, preserved `storage_locked` in `EncryptedStore.save()`,
+  and cleared only snapshot-bound resource approvals on Connect while keeping subscription approvals
+  open.
+- Scoped split-DNS forwarding in the core now keys cached upstreams by both routing state and
+  resolver address, tracks per-query ID expiry so dropped UDP answers do not pin entries busy, and
+  retires evicted upstreams gracefully when the 4-entry pool is full so in-flight answers drain
+  instead of dropping or silently falling back to the default public resolver. All platforms.
+- HTTP/2 outbound proxy connections are now isolated per outbound client instead of shared across
+  a process-wide map, evict broken connections on connection-level `CONNECT` errors (preserving
+  healthy connections across per-stream `RST_STREAM` errors), retire cleanly on network path
+  changes and client close, and close the socket when TLS negotiates an unsupported ALPN protocol.
+  All platforms.
+- Core transport and lifecycle hardening: XHTTP HTTP/1.1 upload connections close the underlying
+  socket on terminal write failure when idle; mux worker selection returns the swapped available
+  worker and propagates system dialer features; ShadowQUIC bounds `locate` and `keepsServer`
+  lookups to a client-owned cancellable context so `Close()` does not stall; TUN full-cone UDP
+  re-checks stale confirmation state under lock before evicting a confirmed flow; retired gRPC and
+  XHTTP/3 clients and pending HTTP/3 dials are tracked and closed on core stop; and Android's
+  process DNS installer uses one immutable wrapper resolver to eliminate `DefaultResolver` data
+  races while preserving post-swap singleflight isolation. All platforms.
+- Packet bridge and ShadowQUIC native safety: `ipstack` validates TCP `ACK` flags and sequence
+  bounds before mutating duplicate-ACK or in-flight retransmit state, handles piggybacked
+  `DATA+FIN` and simultaneous close in `FIN_WAIT_1`, and bounds per-flow UDP queues to 64
+  tail-dropping datagrams while `tun2proxy` grows UDP relay buffers dynamically instead of
+  reserving 64 KiB per flow; `elarni-packet-bridge` wraps all C FFI entry points in
+  `catch_unwind`, enforces `mtu <= max_packet_bytes`, and uses atomic transitions in `stop_bridge`
+  to preserve sticky `Failed` state; and ShadowQUIC synchronizes dynamic-load symbol reads,
+  closes failed `dlopen` handles, and drops the stop signal before runtime shutdown on startup
+  error. All platforms.
 - Server names from a provider lose control characters and text-direction overrides, and line
   breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named
   after its protocol, transport and security ("VLESS · tcp · reality") on every platform, instead

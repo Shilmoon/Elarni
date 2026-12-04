@@ -2133,3 +2133,31 @@ fn a_dns_session_ends_once_every_query_is_answered() {
         "the DNS session still counts"
     );
 }
+
+// Elarni (3.4): create_bridge rejects mtu > max_packet_bytes.
+#[test]
+fn mtu_exceeding_max_packet_bytes_is_rejected() {
+    let bridge = elarni_packet_bridge_new(10809, 1500, 1, 1, 8, 1400);
+    assert!(
+        bridge.is_null(),
+        "bridge accepted mtu (1500) > max_packet_bytes (1400)"
+    );
+    let exact = elarni_packet_bridge_new(10809, 1400, 1, 1, 8, 1400);
+    assert!(!exact.is_null(), "bridge rejected mtu == max_packet_bytes");
+    unsafe { elarni_packet_bridge_free(exact) };
+}
+
+// Elarni (3.4): stop_bridge uses atomic transitions that preserve a sticky Failed state.
+#[test]
+fn stop_bridge_preserves_sticky_failed_state() {
+    let bridge = started_boxed_bridge(10809);
+    bridge
+        .state
+        .store(ElarniPacketState::Failed as u8, Ordering::Release);
+    assert_eq!(stop_bridge(&bridge), ElarniPacketStatus::Ok);
+    assert_eq!(
+        bridge_state(&bridge),
+        ElarniPacketState::Failed,
+        "stop_bridge overwrote sticky Failed state"
+    );
+}

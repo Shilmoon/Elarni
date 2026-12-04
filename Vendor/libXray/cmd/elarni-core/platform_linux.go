@@ -107,7 +107,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 	case "staleVPNGuard":
 		return map[string]any{"stale": linuxGuardLeft()}, nil, true
 	case "clearVPNGuard":
-		data, err := clearVPNGuard()
+		data, err := clearVPNGuard(payload)
 		return data, err, true
 	case "pingICMP":
 		data, err := linuxICMP(payload)

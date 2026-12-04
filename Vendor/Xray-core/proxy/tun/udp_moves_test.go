@@ -398,3 +398,217 @@ func TestAfterAMoveANameOfASocketIsLookedUpByTheDNSInUse(t *testing.T) {
 		t.Fatalf("the datagram reached the address the DNS of the rules left gives %d times, that of the DNS in use %d times", gotOwn.Load(), gotOthers.Load())
 	}
 }
+
+// Elarni (1.3): if peer B samples stale==true before alike() returns false, and peer A confirms
+// the flow for that move concurrently, peer B must re-check stale under handler.Lock() and NOT
+// evict the freshly confirmed flow from udpConns[c.key].
+func TestSettleRechecksStaleUnderLockBeforeEvictingConfirmedFlow(t *testing.T) {
+	src := net.UDPDestination(net.ParseAddress("198.51.100.10"), 50000)
+	firstDst := net.UDPDestination(net.ParseAddress("203.0.113.1"), 443)
+	peerA := net.UDPDestination(net.ParseAddress("203.0.113.2"), 443)
+	peerB := net.UDPDestination(net.ParseAddress("203.0.113.3"), 443)
+
+	peerBInAlike := make(chan struct{})
+	releasePeerB := make(chan struct{})
+
+	h := &udpConnectionHandler{
+		udpConns:         make(map[udpFlowKey]*udpConn),
+		handleConnection: func(_ net.Conn, _ net.Destination) {},
+		inUse: func() (context.Context, uint64) {
+			return context.Background(), 2
+		},
+		moves: func() uint64 { return 2 },
+		alike: func(_ context.Context, _ *routing_session.FlowRoute, dst net.Destination) bool {
+			if dst == peerB {
+				close(peerBInAlike)
+				<-releasePeerB
+				return false
+			}
+			return true
+		},
+	}
+
+	key := udpFlowKey{src, net.Destination{}}
+	c := &udpConn{
+		handler: h,
+		key:     key,
+		src:     src,
+		dst:     firstDst,
+		route:   &routing_session.FlowRoute{},
+		queue:   newPacketQueue(16),
+	}
+	c.confirmed.Store(1)
+	h.udpConns[key] = c
+
+	names := c.loadNames()
+	bA := buf.New()
+	bA.WriteString("a")
+	bB := buf.New()
+	bB.WriteString("b")
+	names.Lock()
+	names.waiting[udpPeer{peerA.Address, peerA.Port}] = []*buf.Buffer{bA}
+	names.waiting[udpPeer{peerB.Address, peerB.Port}] = []*buf.Buffer{bB}
+	names.Unlock()
+
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		c.settle(names, peerB, false)
+	}()
+
+	<-peerBInAlike
+	// Peer A settles and confirms c for move=2 while peer B is blocked in alike().
+	c.settle(names, peerA, false)
+	if got := c.confirmed.Load(); got != 2 {
+		t.Fatalf("expected peer A to confirm move 2, got %d", got)
+	}
+
+	// Release peer B: it must see c is already confirmed under h.Lock() and NOT evict c.
+	close(releasePeerB)
+	<-doneB
+
+	h.Lock()
+	primary := h.udpConns[key]
+	isolated := h.udpConns[udpFlowKey{src, peerB}]
+	h.Unlock()
+
+	if primary != c {
+		t.Fatal("confirmed primary flow was evicted by concurrent peer B")
+	}
+	if isolated == nil || isolated == c {
+		t.Fatal("non-matching peer B was not placed on an isolated per-destination flow")
+	}
+	c.queue.close()
+	isolated.queue.close()
+}
+
+// Elarni (1.3): concurrent confirmation and eviction serialize under handler.Lock(), so across
+// arbitrary interleavings c is NEVER both confirmed for move and evicted from udpConns[c.key].
+func TestSettleConfirmAndEvictNeverLeaveConfirmedFlowEvicted(t *testing.T) {
+	src := net.UDPDestination(net.ParseAddress("198.51.100.11"), 50001)
+	firstDst := net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
+	peerA := net.UDPDestination(net.ParseAddress("203.0.113.11"), 443)
+	peerB := net.UDPDestination(net.ParseAddress("203.0.113.12"), 443)
+
+	for range 100 {
+		h := &udpConnectionHandler{
+			udpConns:         make(map[udpFlowKey]*udpConn),
+			handleConnection: func(_ net.Conn, _ net.Destination) {},
+			inUse:            func() (context.Context, uint64) { return context.Background(), 2 },
+			moves:            func() uint64 { return 2 },
+			alike: func(_ context.Context, _ *routing_session.FlowRoute, dst net.Destination) bool {
+				return dst == peerA
+			},
+		}
+		key := udpFlowKey{src, net.Destination{}}
+		c := &udpConn{
+			handler: h,
+			key:     key,
+			src:     src,
+			dst:     firstDst,
+			route:   &routing_session.FlowRoute{},
+			queue:   newPacketQueue(16),
+		}
+		c.confirmed.Store(1)
+		h.udpConns[key] = c
+
+		names := c.loadNames()
+		bA, bB := buf.New(), buf.New()
+		bA.WriteString("a")
+		bB.WriteString("b")
+		names.Lock()
+		names.waiting[udpPeer{peerA.Address, peerA.Port}] = []*buf.Buffer{bA}
+		names.waiting[udpPeer{peerB.Address, peerB.Port}] = []*buf.Buffer{bB}
+		names.Unlock()
+
+		start := make(chan struct{})
+		doneA, doneB := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(doneA)
+			<-start
+			c.settle(names, peerA, false)
+		}()
+		go func() {
+			defer close(doneB)
+			<-start
+			c.settle(names, peerB, false)
+		}()
+		close(start)
+		<-doneA
+		<-doneB
+
+		h.Lock()
+		primary := h.udpConns[key]
+		confirmed := c.confirmed.Load()
+		for _, conn := range h.udpConns {
+			conn.queue.close()
+		}
+		c.queue.close()
+		h.Unlock()
+
+		if confirmed == 2 && primary != c {
+			t.Fatal("race: flow c was confirmed for move 2 AND evicted from udpConns[c.key]")
+		}
+		if confirmed != 2 && primary == c {
+			t.Fatal("race: neither confirmation nor eviction took effect on stale flow c")
+		}
+	}
+}
+
+// Elarni (1.3): a peer that sampled stale=false for move 2 (taking the checkPeers path)
+// must not flip stale=true and evict c after another peer confirms c for move 3.
+func TestSettleNonStalePeerDoesNotEvictFlowConfirmedForNewerMove(t *testing.T) {
+	src := net.UDPDestination(net.ParseAddress("198.51.100.12"), 50002)
+	firstDst := net.UDPDestination(net.ParseAddress("203.0.113.20"), 443)
+	peerY := net.UDPDestination(net.ParseAddress("203.0.113.21"), 443)
+
+	var c *udpConn
+	h := &udpConnectionHandler{
+		udpConns:         make(map[udpFlowKey]*udpConn),
+		handleConnection: func(_ net.Conn, _ net.Destination) {},
+		checkPeers:       true,
+		inUse:            func() (context.Context, uint64) { return context.Background(), 2 },
+		moves:            func() uint64 { return 3 },
+		alike: func(_ context.Context, _ *routing_session.FlowRoute, _ net.Destination) bool {
+			// While peer Y is checking alike() for move 2, the tunnel advances to move 3
+			// and peer X confirms c for move 3 before Y takes the table lock.
+			c.confirm(3)
+			return false
+		},
+	}
+	key := udpFlowKey{src, net.Destination{}}
+	c = &udpConn{
+		handler: h,
+		key:     key,
+		src:     src,
+		dst:     firstDst,
+		route:   &routing_session.FlowRoute{},
+		queue:   newPacketQueue(16),
+	}
+	c.confirmed.Store(2)
+	h.udpConns[key] = c
+
+	names := c.loadNames()
+	bY := buf.New()
+	bY.WriteString("y")
+	names.Lock()
+	names.waiting[udpPeer{peerY.Address, peerY.Port}] = []*buf.Buffer{bY}
+	names.Unlock()
+
+	c.settle(names, peerY, false)
+
+	h.Lock()
+	primary := h.udpConns[key]
+	isolated := h.udpConns[udpFlowKey{src, peerY}]
+	for _, conn := range h.udpConns {
+		conn.queue.close()
+	}
+	h.Unlock()
+
+	if primary != c {
+		t.Fatal("non-stale move-2 peer evicted primary flow c that was confirmed for move 3")
+	}
+	if isolated == nil || isolated == c {
+		t.Fatal("non-matching peer Y did not get an isolated per-destination flow")
+	}
+}

@@ -719,17 +719,13 @@ async fn tcp_main_logic_loop(
             continue;
         }
 
-        tcb.update_duplicate_ack_count(incoming_ack);
-
-        tcb.update_inflight_packet_queue(incoming_ack);
-
-        if !retransmit_timed_out(&up_packet_sender, network_tuple, &mut tcb)? {
-            wake(&write_notify);
-            wake(&read_notify);
-            break;
+        // Elarni (3.1): RFC 9293 §3.10.7.4 — ignore segments without ACK (after RST/SYN handling)
+        // and reject invalid ACKs before mutating duplicate-ACK or in-flight retransmit state.
+        if flags & ACK == 0 {
+            continue;
         }
 
-        let pkt_type = tcb.check_pkt_type(tcp_header, &payload);
+        let mut pkt_type = tcb.check_pkt_type(tcp_header, &payload);
 
         let (state, seq, ack) = { (tcb.get_state(), tcb.get_seq(), tcb.get_ack()) };
         let (l_info, len, more) = (Local(seq, ack), payload.len(), !stream_receiver.is_empty());
@@ -739,6 +735,23 @@ async fn tcp_main_logic_loop(
         );
         if pkt_type == PacketType::Invalid {
             continue;
+        }
+
+        tcb.update_duplicate_ack_count(incoming_ack);
+        if pkt_type == PacketType::WindowUpdate
+            && tcb.get_send_window() == tcb.scale_window(incoming_win)
+            && tcb.get_seq() != incoming_ack
+            && tcb.is_duplicate_ack_count_exceeded()
+        {
+            pkt_type = PacketType::RetransmissionRequest;
+        }
+
+        tcb.update_inflight_packet_queue(incoming_ack);
+
+        if !retransmit_timed_out(&up_packet_sender, network_tuple, &mut tcb)? {
+            wake(&write_notify);
+            wake(&read_notify);
+            break;
         }
 
         match state {
@@ -801,37 +814,47 @@ async fn tcp_main_logic_loop(
                 log::trace!("{network_tuple} {state:?}: Received final ACK, transitioned to {new_state:?}");
             }
             TcpState::FinWait1 => {
-                if flags & (ACK | FIN) == (ACK | FIN) && len == 0 {
-                    // If the received packet is an ACK with FIN, we need to send an ACK and change state to TimeWait directly, not to FinWait2
+                if pkt_type == PacketType::KeepAlive {
+                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
+                } else if len > 0 {
+                    // if the other side is still sending data, we need to deal with it like PacketStatus::NewPacket
+                    tcb.add_unordered_packet(incoming_seq, payload);
+                    extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify, len, more)?;
+                    wake(&write_notify);
+                }
+                let fin_acked = incoming_ack == tcb.get_seq();
+                // Elarni (3.3): validate both incoming_ack (for our FIN) and incoming_seq + len (for
+                // the peer's FIN, including piggybacked DATA+FIN) before transitioning out of FIN_WAIT_1.
+                if flags & FIN == FIN && tcb.get_ack() == incoming_seq + len as u32 {
                     tcb.increase_ack();
                     write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
-                    tcb.change_state(TcpState::TimeWait);
-
-                    tokio::spawn(task_wait_to_close(
-                        tcb_clone.clone(),
-                        exit_notifier.clone(),
-                        network_tuple,
-                        config.two_msl,
-                    ));
                     wake(&read_notify);
+                    if fin_acked {
+                        tcb.change_state(TcpState::TimeWait);
+                        tokio::spawn(task_wait_to_close(
+                            tcb_clone.clone(),
+                            exit_notifier.clone(),
+                            network_tuple,
+                            config.two_msl,
+                        ));
+                    } else {
+                        tcb.change_state(TcpState::LastAck);
+                        tokio::spawn(task_resend_fin(
+                            tcb_clone.clone(),
+                            exit_notifier.clone(),
+                            network_tuple,
+                            up_packet_sender.clone(),
+                            TcpState::LastAck,
+                            config.last_ack_timeout,
+                            config.last_ack_max_retries,
+                        ));
+                    }
                     let new_state = tcb.get_state();
-                    log::trace!("{network_tuple} {state:?}: Final ACK|FIN received too early, transitioned to {new_state:?} directly");
-                } else if flags & ACK == ACK {
-                    // Elarni: only the ACK of our FIN ends FIN_WAIT_1; task_resend_fin resends it until then.
-                    if incoming_ack == tcb.get_seq() {
-                        tcb.change_state(TcpState::FinWait2);
-                    }
-                    if len > 0 {
-                        // if the other side is still sending data, we need to deal with it like PacketStatus::NewPacket
-                        tcb.add_unordered_packet(incoming_seq, payload);
-                        extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify, len, more)?;
-                        write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
-                    }
+                    log::trace!("{network_tuple} {state:?}: Received FIN, transitioned to {new_state:?}");
+                } else if fin_acked {
+                    tcb.change_state(TcpState::FinWait2);
                     let new_state = tcb.get_state();
                     log::trace!("{network_tuple} {state:?}: Received ACK, transitioned to {new_state:?}");
-                } else {
-                    // unnormal case, we do nothing here
-                    log::trace!("{network_tuple} {state:?}: Some unnormal case, we do nothing here");
                 }
             }
             TcpState::FinWait2 => {

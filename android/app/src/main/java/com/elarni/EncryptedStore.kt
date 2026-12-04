@@ -47,7 +47,7 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
                 output.write(sealed)
                 file.finishWrite(output)
             } catch (error: Exception) { file.failWrite(output); throw error }
-        } catch (_: Exception) { throw AppFailure("storage_unavailable") }
+        } catch (error: Exception) { throw if (error is AppFailure) error else AppFailure(saveFailure(error)) }
     }
     companion object {
         /** The key [find] returns, or null once it is gone for good. Android 11's Keystore reports a key it could not reach as missing
@@ -63,6 +63,14 @@ class EncryptedStore(private val context: Context, name: String = "catalog") {
             // The tag does not match the file, or it opened to something that is not a catalog.
             is javax.crypto.AEADBadTagException, is org.json.JSONException -> "storage_corrupt"
             // Android invalidated the key itself; as for a key that is gone, nothing brings it back.
+            is android.security.keystore.KeyPermanentlyInvalidatedException -> "storage_locked"
+            else -> "storage_unavailable"
+        }
+        /** The code of a catalog save that failed with [error]: preserves explicit [AppFailure] codes
+         *  (such as `storage_locked` when the existing file's key is gone) and invalidated keys instead
+         *  of collapsing them into transient `storage_unavailable`. */
+        fun saveFailure(error: Exception): String = when (error) {
+            is AppFailure -> error.code
             is android.security.keystore.KeyPermanentlyInvalidatedException -> "storage_locked"
             else -> "storage_unavailable"
         }

@@ -142,7 +142,7 @@ func (p *IncrementalWorkerPicker) pickInternal(flow context.Context) (*ClientWor
 		if n > 1 && idx != n-1 {
 			p.workers[n-1], p.workers[idx] = p.workers[idx], p.workers[n-1]
 		}
-		return p.workers[idx], false, nil
+		return p.workers[n-1], false, nil
 	}
 
 	p.cleanup()
@@ -227,6 +227,9 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 		}
 		if client := dns.FlowClient(flow, nil); client != nil {
 			ctx = dns.ContextWithFlowClient(ctx, client)
+		}
+		if features := internet.SystemDialerFeatures(flow); features != nil {
+			ctx = internet.ContextWithSystemDialerFeatures(ctx, features)
 		}
 		ctx, cancel := context.WithCancel(ctx)
 

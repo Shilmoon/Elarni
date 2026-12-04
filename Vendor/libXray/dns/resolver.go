@@ -104,25 +104,26 @@ func newConfigurableResolver(addresses string, protect protectSocket, stagger ti
 	return config.newResolver(), config, nil
 }
 
-// newResolver gives a resolver that asks this configuration's current list. Go coalesces
-// lookups of one name per net.Resolver, so each list installed gets its own ([setDNS]).
+// newResolver gives a resolver that asks this configuration's current list.
 func (c *resolverConfig) newResolver() *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			if c.closed.Load() {
-				return nil, errResolverClosed
-			}
-			// Android may report a loopback resolver to Go. Always use the DNS
-			// endpoints selected by the VPN configuration instead.
-			if network == "udp" {
-				return &cachedConn{config: c, ctx: ctx, address: address}, nil
-			}
-			return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
-				return c.exchange(ctx, true, "", query, key, id)
-			}}, nil
-		},
+		Dial:     c.dial,
 	}
+}
+
+func (c *resolverConfig) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	if c.closed.Load() {
+		return nil, errResolverClosed
+	}
+	// Android may report a loopback resolver to Go. Always use the DNS
+	// endpoints selected by the VPN configuration instead.
+	if network == "udp" {
+		return &cachedConn{config: c, ctx: ctx, address: address}, nil
+	}
+	return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
+		return c.exchange(ctx, true, "", query, key, id)
+	}}, nil
 }
 
 // exchange asks the current list for the reply to query, over TCP for a stream. A list that a
@@ -383,6 +384,9 @@ func (u *resolverUpstreams) exchangeUDP(ctx context.Context, dialer *net.Dialer,
 	if reply := firstOf(truncated, failed); reply != nil {
 		return reply, nil
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	return nil, lastErr
 }
 
@@ -450,6 +454,9 @@ func queryUDP(ctx context.Context, dialer *net.Dialer, address string, query []b
 	for {
 		n, err := conn.Read(reply)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		if _, matched := replyTTL(key, id, reply[:n]); matched {

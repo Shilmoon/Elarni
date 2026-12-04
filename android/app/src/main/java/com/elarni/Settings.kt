@@ -438,10 +438,10 @@ data class Cidr(val address: BigInteger, val bits: Int, val width: Int) {
     companion object {
         /** LAN discovery (multicast, the limited broadcast) reaches no device through the tunnel, so it stays on the physical network. */
         val discovery = listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8")
-        fun parse(text: String): Cidr {
+        fun parse(text: String, resolve: (String) -> InetAddress = Settings::numericAddress): Cidr {
             val pair = text.trim().split('/')
             if (pair.size != 2) throw AppFailure("invalid_settings")
-            val address = Settings.numericAddress(pair[0]).address
+            val address = resolve(pair[0]).address
             val width = address.size * 8
             val bits = pair[1].toIntOrNull() ?: throw AppFailure("invalid_settings")
             if (bits !in 0..width) throw AppFailure("invalid_settings")
@@ -454,9 +454,9 @@ data class Cidr(val address: BigInteger, val bits: Int, val width: Int) {
          */
         val required = listOf("198.51.100.252/30", "198.18.0.0/15", "fdfe:dcba:9876::/126", "fc00::/18")
         // keepDiscovery: Android's Block connections without VPN (lockdown) keeps everything inside the tunnel.
-        fun routes(settings: JSONObject, keepDiscovery: Boolean = false): List<Cidr> {
-            val listed = (if (settings.optBoolean("includeAllNetworks")) listOf("0.0.0.0/0", "::/0") else settings.strings("includedRoutes")).map(::parse)
-            val excluded = (settings.strings("excludedRoutes") + if (keepDiscovery) emptyList() else discovery).map(::parse)
+        fun routes(settings: JSONObject, keepDiscovery: Boolean = false, resolve: (String) -> InetAddress = Settings::numericAddress): List<Cidr> {
+            val listed = (if (settings.optBoolean("includeAllNetworks")) listOf("0.0.0.0/0", "::/0") else settings.strings("includedRoutes")).map { parse(it, resolve) }
+            val excluded = (settings.strings("excludedRoutes") + if (keepDiscovery) emptyList() else discovery).map { parse(it, resolve) }
             fun left(from: List<Cidr>): List<Cidr> {
                 var routes = from
                 excluded.forEach { exclude ->
@@ -466,12 +466,16 @@ data class Cidr(val address: BigInteger, val bits: Int, val width: Int) {
                 // VpnService rejects loopback and IPv4-mapped prefixes, and no traffic reaches the VPN through them.
                 return routes.filterNot { route -> route.inet().let { it.isLoopbackAddress || route.width == 128 && it is Inet4Address } }
             }
+            val remaining = left(listed)
             // A list whose every route is excluded is refused: what is added below would start a tunnel that carries none of it.
-            if (left(listed).isEmpty()) throw AppFailure("invalid_settings")
-            // The IPv6 ranges join a list that routes IPv6.
-            return left(listed + required.map(::parse).filter { needed ->
-                (needed.width == 32 || listed.any { it.width == 128 }) && listed.none { needed.subtract(it).isEmpty() }
-            }).distinct()
+            if (remaining.isEmpty()) throw AppFailure("invalid_settings")
+            // Preserve the tunnel's own DNS and FakeDNS ranges after subtracting excludedRoutes so exclusions like
+            // fc00::/7 or 198.18.0.0/15 cannot carve them out; IPv6 ranges join only when IPv6 traffic is routed.
+            val routesIPv6 = remaining.any { it.width == 128 }
+            val needed = required.map { parse(it, resolve) }
+                .filter { it.width == 32 || routesIPv6 }
+                .flatMap { range -> remaining.fold(listOf(range)) { acc, existing -> acc.flatMap { it.subtract(existing) } } }
+            return (remaining + needed).distinct()
         }
     }
 }

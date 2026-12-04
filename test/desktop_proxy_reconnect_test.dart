@@ -337,6 +337,401 @@ void main() {
       );
     },
   );
+
+  // Regression (4.9a): runVPN failing before installing a guard (vpn_guard_busy,
+  // elevation_denied) must not send a spurious stopVPN {hold: true} or falsely
+  // mark _guardKept/_guardHeld = true.
+  for (final failureCode in ['vpn_guard_busy', 'elevation_denied']) {
+    test(
+      'failed runVPN with $failureCode does not falsely mark a guard kept or held',
+      () async {
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final socksPort = probe.port;
+        await probe.close();
+
+        final catalog = DesktopCatalog(
+          DesktopCatalog.empty(),
+          (_, _) async => {},
+          (_, _) => {},
+        );
+        catalog.putSource({
+          'id': 'source',
+          'name': 'Provider',
+          'format': 'source',
+          'status': 'ready',
+          'nodes': [
+            {
+              'id': 'node-a',
+              'name': 'Node A',
+              'format': 'xrayProfile',
+              'configurationRevision': 'rev-a',
+              'config': {'protocol': 'vless'},
+            },
+          ],
+        });
+        catalog.data['selectedNodeId'] = 'node-a';
+        catalog.data['settings'] = catalog.settings
+            .copyWith(
+              xrayTunEnabled: true,
+              blockWithoutVPN: true,
+              socksPort: socksPort,
+              httpInboundEnabled: false,
+            )
+            .toMap();
+        var committed = copyCatalog(catalog.data);
+        var revision = 1;
+        var runFailed = false;
+        final methods = <String>[];
+
+        final compiledConfig = {
+          'inbounds': [
+            {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
+            {
+              'tag': 'socks-in',
+              'protocol': 'socks',
+              'listen': '127.0.0.1',
+              'port': socksPort,
+            },
+          ],
+          'outbounds': [
+            {
+              'tag': 'proxy',
+              'protocol': 'socks',
+              'settings': {
+                'servers': [
+                  {'address': '127.0.0.1', 'port': 1080},
+                ],
+              },
+            },
+          ],
+        };
+
+        final proxy = DesktopProxy(
+          corePath: 'unused-core',
+          domainPath: 'unused-domain',
+          replyTimeout: const Duration(seconds: 2),
+          helperExitGrace: const Duration(milliseconds: 100),
+          catalogIO: (method, payload) async {
+            if (method == 'loadCatalog') {
+              return {
+                'revision': '$revision',
+                'catalog': {'version': 1, 'committed': copyCatalog(committed)},
+              };
+            }
+            if (method == 'saveCatalog') {
+              committed = copyCatalog(
+                catalogMap(catalogMap(payload['catalog'])['committed']),
+              );
+              revision++;
+              return {'revision': '$revision'};
+            }
+            if (method == 'staleVPNGuard') {
+              // Report stale=false during connect pre-check, true after failure
+              // to prove disconnect does not falsely try clearVPNGuard.
+              return {'stale': runFailed};
+            }
+            return {'revision': '$revision'};
+          },
+          platformIO: (_, _) async => {},
+          domainIO: (operation, payload) async {
+            if (operation == 'compileTunnel' || operation == 'compileProfile') {
+              return {'configUtf8': jsonEncode(compiledConfig)};
+            }
+            if (operation == 'profileEndpoints') {
+              return {'endpoints': <Object?>[]};
+            }
+            if (operation == 'digests') {
+              final ids = (payload['nodeIds'] as List).cast<String>();
+              return {for (final id in ids) id: '$id-off'};
+            }
+            if (operation == 'prepareConfig') {
+              return {'config': payload['config']};
+            }
+            return {};
+          },
+          startProcess: (_) async => _FakeSessionProcess(
+            (request) async {
+              final method = request['method'] as String;
+              if (const {'runVPN', 'reloadVPN', 'stopVPN', 'clearVPNGuard'}
+                  .contains(method)) {
+                methods.add(method);
+              }
+              if (method == 'runVPN') {
+                runFailed = true;
+                return {'success': false, 'error': failureCode};
+              }
+              return {'success': true, 'data': {}};
+            },
+            // vpn_guard_busy keeps the elevated session alive; elevation_denied exits.
+            keepOpen: (request) =>
+                failureCode == 'vpn_guard_busy' &&
+                const {'runVPN', 'stopVPN'}.contains(request['method']),
+          ),
+        );
+        addTearDown(proxy.dispose);
+
+        await expectLater(
+          proxy.request('connect'),
+          throwsA(
+            isA<PlatformException>().having((e) => e.code, 'code', failureCode),
+          ),
+        );
+        expect(methods, ['runVPN']);
+
+        // Because no guard was kept or held, Disconnect sends neither stopVPN nor clearVPNGuard.
+        await proxy.request('disconnect');
+        expect(methods, ['runVPN']);
+      },
+    );
+  }
+
+  // Regression (4.8): handleSleep(true) must serialize disconnectOnSleep through
+  // _disconnecting and must not overwrite post-wake status back to 'sleeping'.
+  test(
+    'handleSleep(true) serializes through _disconnecting and preserves post-wake status',
+    () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final socksPort = probe.port;
+      await probe.close();
+      ServerSocket? socksServer;
+
+      final catalog = DesktopCatalog(
+        DesktopCatalog.empty(),
+        (_, _) async => {},
+        (_, _) => {},
+      );
+      catalog.putSource({
+        'id': 'source',
+        'name': 'Provider',
+        'format': 'source',
+        'status': 'ready',
+        'nodes': [
+          {
+            'id': 'node-a',
+            'name': 'Node A',
+            'format': 'xrayProfile',
+            'configurationRevision': 'rev-a',
+            'config': {'protocol': 'vless'},
+          },
+        ],
+      });
+      catalog.data['selectedNodeId'] = 'node-a';
+      catalog.data['settings'] = catalog.settings
+          .copyWith(
+            xrayTunEnabled: true,
+            disconnectOnSleep: true,
+            socksPort: socksPort,
+            httpInboundEnabled: false,
+          )
+          .toMap();
+      var committed = copyCatalog(catalog.data);
+      var revision = 1;
+
+      final compiledConfig = {
+        'inbounds': [
+          {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
+          {
+            'tag': 'socks-in',
+            'protocol': 'socks',
+            'listen': '127.0.0.1',
+            'port': socksPort,
+          },
+        ],
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'protocol': 'socks',
+            'settings': {
+              'servers': [
+                {'address': '127.0.0.1', 'port': 1080},
+              ],
+            },
+          },
+        ],
+      };
+
+      var stopEntered = Completer<void>();
+      var releaseStop = Completer<void>();
+
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        replyTimeout: const Duration(seconds: 2),
+        helperExitGrace: const Duration(milliseconds: 200),
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {
+              'revision': '$revision',
+              'catalog': {'version': 1, 'committed': copyCatalog(committed)},
+            };
+          }
+          if (method == 'saveCatalog') {
+            committed = copyCatalog(
+              catalogMap(catalogMap(payload['catalog'])['committed']),
+            );
+            revision++;
+            return {'revision': '$revision'};
+          }
+          if (method == 'staleVPNGuard') return {'stale': false};
+          return {'revision': '$revision'};
+        },
+        platformIO: (_, _) async => {},
+        domainIO: (operation, payload) async {
+          if (operation == 'compileTunnel' || operation == 'compileProfile') {
+            return {'configUtf8': jsonEncode(compiledConfig)};
+          }
+          if (operation == 'profileEndpoints') {
+            return {'endpoints': <Object?>[]};
+          }
+          if (operation == 'digests') {
+            final ids = (payload['nodeIds'] as List).cast<String>();
+            return {for (final id in ids) id: '$id-off'};
+          }
+          if (operation == 'prepareConfig') {
+            return {'config': payload['config']};
+          }
+          return {};
+        },
+        startProcess: (_) async => _FakeSessionProcess(
+          (request) async {
+            final method = request['method'] as String;
+            if (method == 'runVPN') {
+              socksServer ??= await ServerSocket.bind(
+                InternetAddress.loopbackIPv4,
+                socksPort,
+              );
+              return {'success': true, 'data': {}};
+            }
+            if (method == 'stopVPN') {
+              if (!stopEntered.isCompleted) stopEntered.complete();
+              await releaseStop.future;
+              await socksServer?.close();
+              socksServer = null;
+              return {'success': true, 'data': {}};
+            }
+            return {'success': true, 'data': {}};
+          },
+          keepOpen: (request) =>
+              const {'runVPN', 'stopVPN'}.contains(request['method']),
+        ),
+      );
+      addTearDown(() async {
+        if (!releaseStop.isCompleted) releaseStop.complete();
+        await proxy.dispose();
+        await socksServer?.close();
+      });
+
+      await proxy.request('connect');
+      expect(committed['connectionIntent'], isTrue);
+
+      // Start sleep disconnect, pause inside stopVPN.
+      final sleeping = proxy.handleSleep(true);
+      await stopEntered.future;
+
+      // While sleep is disconnecting, concurrent mutations must see busy.
+      await expectLater(
+        proxy.request('updateTunnelSettings', {
+          ...catalog.settings.toMap(),
+          'socksPort': socksPort,
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'busy')),
+      );
+
+      // Fast wake arrives before sleep's disconnect finishes.
+      await proxy.handleSleep(false);
+      releaseStop.complete();
+      await sleeping;
+
+      final status = await proxy.request('automationStatus');
+      expect(status['sleeping'], isFalse);
+      expect(status['status'], isNot('sleeping'));
+      // Sleep disconnect preserves connectionIntent so wake can reconnect.
+      expect(committed['connectionIntent'], isTrue);
+
+      // Now verify manual disconnect chaining behind an in-flight sleep disconnect
+      // still clears connectionIntent.
+      stopEntered = Completer<void>();
+      releaseStop = Completer<void>();
+      await proxy.request('connect');
+      final sleepingAgain = proxy.handleSleep(true);
+      await stopEntered.future;
+      final manualStop = proxy.request('disconnect');
+      releaseStop.complete();
+      await sleepingAgain;
+      expect(await manualStop, {'state': 'disconnected'});
+      expect(committed['connectionIntent'], isFalse);
+    },
+  );
+}
+
+class _FakeSessionProcess implements Process {
+  _FakeSessionProcess(this._handle, {required this.keepOpen}) {
+    final buffer = StringBuffer();
+    _stdinController.stream.listen(
+      (chunk) {
+        buffer.write(utf8.decode(chunk));
+        while (true) {
+          final text = buffer.toString();
+          final newline = text.indexOf('\n');
+          if (newline < 0) break;
+          final line = text.substring(0, newline).trim();
+          buffer
+            ..clear()
+            ..write(text.substring(newline + 1));
+          if (line.isEmpty) continue;
+          final request = jsonDecode(line) as Map<String, Object?>;
+          unawaited(_dispatch(request));
+        }
+      },
+      onDone: () {
+        if (!_stdoutController.isClosed) _stdoutController.close();
+        if (!_stderrController.isClosed) _stderrController.close();
+        if (!_exit.isCompleted) _exit.complete(0);
+      },
+    );
+  }
+
+  Future<void> _dispatch(Map<String, Object?> request) async {
+    final reply = await _handle(request);
+    if (_stdoutController.isClosed) return;
+    _stdoutController.add(utf8.encode('${jsonEncode(reply)}\n'));
+    if (!keepOpen(request)) {
+      await _stdoutController.close();
+      await _stderrController.close();
+      if (!_exit.isCompleted) _exit.complete(0);
+    }
+  }
+
+  final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
+  final bool Function(Map<String, Object?>) keepOpen;
+  final _stdinController = StreamController<List<int>>();
+  final _stdoutController = StreamController<List<int>>();
+  final _stderrController = StreamController<List<int>>();
+  final _exit = Completer<int>();
+  late final IOSink _stdin = IOSink(_stdinController.sink);
+
+  @override
+  IOSink get stdin => _stdin;
+
+  @override
+  Stream<List<int>> get stdout => _stdoutController.stream;
+
+  @override
+  Stream<List<int>> get stderr => _stderrController.stream;
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  int get pid => 1;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_stdoutController.isClosed) _stdoutController.close();
+    if (!_stderrController.isClosed) _stderrController.close();
+    if (!_exit.isCompleted) _exit.complete(0);
+    return true;
+  }
 }
 
 class _FakeCoreProcess implements Process {

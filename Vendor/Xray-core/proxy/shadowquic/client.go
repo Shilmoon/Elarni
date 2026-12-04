@@ -54,6 +54,22 @@ const startRetry = 2 * time.Second
 // lock, and each flow would wait for one that fails.
 var lookupRetry = startRetry
 
+// lookupTimeout bounds server resolution in locate and keepsServer so a hanging OS resolver
+// cannot stall Client.Close() or keep path replacement wedged indefinitely (Elarni).
+var lookupTimeout = 10 * time.Second
+
+type valuesContext struct {
+	context.Context
+	values context.Context
+}
+
+func (c valuesContext) Value(key any) any {
+	if v := c.Context.Value(key); v != nil {
+		return v
+	}
+	return c.values.Value(key)
+}
+
 type Client struct {
 	config   *ClientConfig
 	policy   policy.Manager
@@ -73,9 +89,11 @@ type Client struct {
 	// starting is non-nil while a goroutine performs a cold start (current == nil) outside c.mu.
 	starting chan struct{}
 	// inFlight tracks active start/replace calls so Close waits for any started client to be stopped.
-	inFlight sync.WaitGroup
-	unwatch  func()
-	closed   bool
+	inFlight    sync.WaitGroup
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	unwatch     func()
+	closed      bool
 	// moved is set when the sockets of the core may now take another path to the server. It stays set until
 	// a lookup read that path (Elarni).
 	moved atomic.Bool
@@ -130,7 +148,13 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		return nil, errors.New("invalid ShadowQUIC client configuration")
 	}
 	v := core.MustFromContext(ctx)
-	c := &Client{config: config, policy: v.GetFeature(policy.ManagerType()).(policy.Manager)}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	c := &Client{
+		config:      config,
+		policy:      v.GetFeature(policy.ManagerType()).(policy.Manager),
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+	}
 	if h := session.FullHandlerFromContext(ctx); h != nil && h.Tag() != "" {
 		sm := v.GetFeature(stats.ManagerType()).(stats.Manager)
 		c.up = sm.GetCounter("outbound>>>" + h.Tag() + ">>>traffic>>>uplink")
@@ -333,13 +357,35 @@ func (c *Client) pick(ctx context.Context) (up *upstream, old *upstream, err err
 	}
 }
 
+func (c *Client) ownedContext() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closeCtx == nil {
+		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
+		if c.closed {
+			c.closeCancel()
+		}
+	}
+	return c.closeCtx
+}
+
+func (c *Client) lookupContext(flow context.Context) (context.Context, context.CancelFunc) {
+	base := c.ownedContext()
+	if flow != nil {
+		base = valuesContext{Context: base, values: flow}
+	}
+	return context.WithTimeout(base, lookupTimeout)
+}
+
 // replaceAfterMove checks whether the server's path actually moved and starts a replacement client,
 // all outside c.mu so running flows, release(), and stopLost() are never blocked.
 func (c *Client) replaceAfterMove(ctx context.Context, cur *upstream) (up *upstream, old *upstream, err error) {
 	defer c.inFlight.Done()
 	// The client's socket follows the routes unless it is bound to an interface that is no longer the
 	// one to use, or the server's resolved address moved away from the one it connects to.
-	now, nowBound, locErr := locateServer(c, ctx)
+	locCtx, locCancel := c.lookupContext(ctx)
+	now, nowBound, locErr := locateServer(c, locCtx)
+	locCancel()
 	if locErr != nil {
 		c.mu.Lock()
 		c.replacing = false
@@ -423,7 +469,9 @@ func (c *Client) startCold(ctx context.Context, wait chan struct{}, old *upstrea
 		close(wait)
 		c.inFlight.Done()
 	}()
-	server, bound, err := locateServer(c, ctx)
+	locCtx, locCancel := c.lookupContext(ctx)
+	server, bound, err := locateServer(c, locCtx)
+	locCancel()
 	if err != nil {
 		err = errors.New("failed to resolve the ShadowQUIC server").Base(err)
 	}
@@ -464,7 +512,9 @@ func (c *Client) keepsServer(ctx context.Context, current, next netip.AddrPort) 
 	if !addr.Family().IsDomain() {
 		return false
 	}
-	ips, err := lookupServerAddrs(context.WithoutCancel(ctx), addr.Domain())
+	lookupCtx, cancel := c.lookupContext(ctx)
+	defer cancel()
+	ips, err := lookupServerAddrs(lookupCtx, addr.Domain())
 	if err != nil {
 		return false
 	}
@@ -596,8 +646,10 @@ func (c *Client) start(server netip.AddrPort, binding binding) (*upstream, error
 // locate resolves the server the way the core's own sockets do and reads, from a socket
 // the core would use for it, what keeps that socket out of the tunnel.
 func (c *Client) locate(ctx context.Context) (netip.AddrPort, binding, error) {
+	lookupCtx, cancel := c.lookupContext(ctx)
+	defer cancel()
 	destination := xnet.UDPDestination(c.config.Address.AsAddress(), xnet.Port(c.config.Port))
-	conn, err := internet.DialSystem(context.WithoutCancel(ctx), destination, nil)
+	conn, err := internet.DialSystem(lookupCtx, destination, nil)
 	if err != nil {
 		return netip.AddrPort{}, binding{}, err
 	}
@@ -642,6 +694,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	cancel := c.closeCancel
 	all := slices.Clone(c.draining)
 	if c.current != nil {
 		all = append(all, c.current)
@@ -650,6 +703,9 @@ func (c *Client) Close() error {
 	unwatch := c.unwatch
 	c.unwatch = nil
 	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if unwatch != nil {
 		unwatch()
 	}

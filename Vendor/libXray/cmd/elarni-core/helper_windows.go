@@ -29,16 +29,137 @@ func windowsHelperRoot() (string, error) {
 // shadowquicProgram is the ShadowQUIC client the core starts from its own folder.
 const shadowquicProgram = "elarni-shadowquic.exe"
 
+func currentProcessImagePath(flags uint32) (string, error) {
+	buffer := make([]uint16, 32768)
+	length := uint32(len(buffer))
+	if err := windows.QueryFullProcessImageName(windows.CurrentProcess(), flags, &buffer[0], &length); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(buffer[:length]), nil
+}
+
+// currentMappedImageNTPath queries the live FILE_OBJECT backing the current process's
+// mapped executable section (K32GetMappedFileNameW -> NtQueryVirtualMemory) rather than
+// cached launch-time process metadata, so renaming the running binary is observed.
+func currentMappedImageNTPath() (string, error) {
+	var module windows.Handle
+	if err := windows.GetModuleHandleEx(windows.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, nil, &module); err != nil {
+		return "", err
+	}
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("K32GetMappedFileNameW")
+	buffer := make([]uint16, 32768)
+	length, _, callErr := proc.Call(
+		uintptr(windows.CurrentProcess()),
+		uintptr(module),
+		uintptr(unsafe.Pointer(&buffer[0])),
+		uintptr(len(buffer)),
+	)
+	if length == 0 || int(length) >= len(buffer) {
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return "", callErr
+		}
+		return "", errors.New("helper_image_mismatch")
+	}
+	return windows.UTF16ToString(buffer[:length]), nil
+}
+
+func openWindowsNTPath(ntPath string, access, share uint32) (windows.Handle, error) {
+	if !strings.HasPrefix(ntPath, `\`) {
+		return 0, errors.New("helper_image_mismatch")
+	}
+	utf16Path, err := windows.UTF16PtrFromString(`\\?\GLOBALROOT` + ntPath)
+	if err != nil {
+		return 0, err
+	}
+	return windows.CreateFile(
+		utf16Path,
+		access,
+		share,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+}
+
+func sameWindowsFile(a, b windows.ByHandleFileInformation) bool {
+	return a.VolumeSerialNumber == b.VolumeSerialNumber &&
+		a.FileIndexHigh == b.FileIndexHigh &&
+		a.FileIndexLow == b.FileIndexLow
+}
+
+func windowsHandleDOSPath(handle windows.Handle) (string, error) {
+	buffer := make([]uint16, 32768)
+	length, err := windows.GetFinalPathNameByHandle(handle, &buffer[0], uint32(len(buffer)), 0)
+	if err != nil || length == 0 || int(length) >= len(buffer) {
+		return "", errors.New("helper_image_mismatch")
+	}
+	path := windows.UTF16ToString(buffer[:length])
+	if rest, ok := strings.CutPrefix(path, `\\?\UNC\`); ok {
+		return `\\` + rest, nil
+	}
+	return strings.TrimPrefix(path, `\\?\`), nil
+}
+
+// openRunningWindowsImage opens the current process's live mapped executable once with
+// FILE_SHARE_READ only (locking it against rename, delete, or overwrite while held) and
+// verifies its NTFS file identity (volume serial + file index) against a fresh lookup of
+// the mapped image section. Comparing file IDs avoids 8.3 short-name mismatches while
+// rejecting a portable-bundle rename-and-replace swap.
+func openRunningWindowsImage() (*os.File, string, error) {
+	mappedNT, err := currentMappedImageNTPath()
+	if err != nil {
+		return nil, "", err
+	}
+	handle, err := openWindowsNTPath(mappedNT, windows.GENERIC_READ, windows.FILE_SHARE_READ)
+	if err != nil {
+		return nil, "", err
+	}
+	file := os.NewFile(uintptr(handle), mappedNT)
+	var openInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &openInfo); err != nil {
+		file.Close()
+		return nil, "", errors.New("helper_image_mismatch")
+	}
+	liveNT, err := currentMappedImageNTPath()
+	if err != nil {
+		file.Close()
+		return nil, "", errors.New("helper_image_mismatch")
+	}
+	verifyHandle, err := openWindowsNTPath(
+		liveNT,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+	)
+	if err != nil {
+		file.Close()
+		return nil, "", errors.New("helper_image_mismatch")
+	}
+	var liveInfo windows.ByHandleFileInformation
+	infoErr := windows.GetFileInformationByHandle(verifyHandle, &liveInfo)
+	_ = windows.CloseHandle(verifyHandle)
+	if infoErr != nil || !sameWindowsFile(openInfo, liveInfo) {
+		file.Close()
+		return nil, "", errors.New("helper_image_mismatch")
+	}
+	win32Path, err := windowsHandleDOSPath(handle)
+	if err != nil {
+		file.Close()
+		return nil, "", err
+	}
+	return file, win32Path, nil
+}
+
 // windowsHelperFiles are the files of this build's protected copy, each with the digest
 // its copy must have.
 func windowsHelperFiles(executable, digest string) []helperFile {
 	bundle := filepath.Dir(executable)
 	files := []helperFile{
-		{"elarni-core.exe", executable, digest},
-		{"wintun.dll", filepath.Join(bundle, "wintun.dll"), wintunSHA256[runtime.GOARCH]},
+		{name: "elarni-core.exe", source: executable, digest: digest},
+		{name: "wintun.dll", source: filepath.Join(bundle, "wintun.dll"), digest: wintunSHA256[runtime.GOARCH]},
 	}
 	if shadowquicSHA256 != "" {
-		files = append(files, helperFile{shadowquicProgram, filepath.Join(bundle, shadowquicProgram), shadowquicSHA256})
+		files = append(files, helperFile{name: shadowquicProgram, source: filepath.Join(bundle, shadowquicProgram), digest: shadowquicSHA256})
 	}
 	return files
 }
@@ -55,15 +176,16 @@ func windowsHelperInstalled(directory string) bool {
 // windowsHelper returns this build's protected copy, installing it first behind
 // its own consent prompt when the build is new to this machine.
 func windowsHelper() (string, error) {
-	executable, err := os.Executable()
+	image, executable, err := openRunningWindowsImage()
+	if err != nil {
+		return "", errors.New("native_unavailable")
+	}
+	digest, err := readerDigest(image)
+	image.Close()
 	if err != nil {
 		return "", errors.New("native_unavailable")
 	}
 	root, err := windowsHelperRoot()
-	if err != nil {
-		return "", errors.New("native_unavailable")
-	}
-	digest, err := fileDigest(executable)
 	if err != nil {
 		return "", errors.New("native_unavailable")
 	}
@@ -81,15 +203,16 @@ func windowsHelper() (string, error) {
 
 // installWindowsHelper runs elevated from the bundle being installed.
 func installWindowsHelper() error {
-	executable, err := os.Executable()
+	image, executable, err := openRunningWindowsImage()
 	if err != nil {
 		return err
 	}
+	defer image.Close()
 	root, err := protectHelperRoot()
 	if err != nil {
 		return err
 	}
-	digest, err := fileDigest(executable)
+	digest, err := readerDigest(image)
 	if err != nil {
 		return err
 	}
@@ -102,7 +225,9 @@ func installWindowsHelper() error {
 			stopVPNService(service)
 		}
 	}
-	if err := installHelper(root, digest, windowsHelperFiles(executable, digest)); err != nil {
+	files := windowsHelperFiles(executable, digest)
+	files[0].reader = image
+	if err := installHelper(root, digest, files); err != nil {
 		return err
 	}
 	helper := filepath.Join(helperDirectory(root, digest), "elarni-core.exe")
@@ -122,7 +247,7 @@ func uninstallWindowsHelper() error {
 		return err
 	}
 	// The app goes first: it would answer its helper's end with a reconnect.
-	if executable, err := os.Executable(); err == nil {
+	if executable, err := currentProcessImagePath(0); err == nil {
 		stopApp(filepath.Dir(executable))
 	}
 	// The service runs from root; deleted first, it no longer holds the folder.
