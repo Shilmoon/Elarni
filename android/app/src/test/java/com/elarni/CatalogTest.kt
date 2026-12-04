@@ -133,8 +133,10 @@ class CatalogTest {
 
     // profileEndpoints, as the Rust domain answers it: one endpoint per client outbound (physical when nothing but a
     // direct outbound dials it) and one per WireGuard peer.
-    private fun endpoint(index: Int, host: String, physical: Boolean = true) =
-        obj("host" to host, "port" to 443, "addressPath" to "/outbounds/$index/settings/address", "physical" to physical)
+    private fun endpoint(index: Int, host: String, physical: Boolean = true, streamPath: String? = "/outbounds/$index/streamSettings", addresses: List<String> = emptyList()) =
+        obj("host" to host, "port" to 443, "addressPath" to "/outbounds/$index/settings/address", "physical" to physical, "addresses" to JSONArray(addresses)).apply {
+            if (streamPath != null) put("streamPath", streamPath)
+        }
     private fun keys(outbounds: List<JSONObject>, vararg endpoints: JSONObject) =
         Catalog.probeKeys(obj("config" to obj("outbounds" to JSONArray(outbounds)))) { endpoints.toList() }
 
@@ -148,7 +150,7 @@ class CatalogTest {
         assertEquals("A plain server sends no SNI", setOf("1.2.3.4"), keys(listOf(outbound("none")), endpoint(0, "1.2.3.4")))
         assertEquals("ShadowQUIC keeps its name in its own settings", setOf("cover.example", "1.2.3.4"), keys(listOf(obj(
             "protocol" to "shadowquic", "settings" to obj("address" to "1.2.3.4", "port" to 443, "serverName" to "Cover.Example"))),
-            endpoint(0, "1.2.3.4")))
+            endpoint(0, "1.2.3.4", streamPath = null)))
         assertEquals("A profile the domain rejects has no lanes", emptySet<String>(),
             Catalog.probeKeys(obj("config" to obj("outbounds" to JSONArray()))) { throw AppFailure("invalid_input") })
     }
@@ -164,7 +166,23 @@ class CatalogTest {
         val wireguard = obj("protocol" to "wireguard", "settings" to obj("address" to JSONArray(listOf("10.0.0.2/32")),
             "peers" to JSONArray(listOf(obj("endpoint" to "[2001:DB8::1]:51820"), obj("endpoint" to "Peer.Example:443")))))
         assertEquals("Each peer, never the interface address", setOf("2001:db8::1", "peer.example"),
-            keys(listOf(wireguard), endpoint(0, "2001:DB8::1"), endpoint(0, "Peer.Example")))
+            keys(listOf(wireguard), endpoint(0, "2001:DB8::1", streamPath = null), endpoint(0, "Peer.Example", streamPath = null)))
+    }
+
+    @Test fun probeKeysReadXhttpDownloadStreamAndStaticAddresses() {
+        val xhttp = obj("protocol" to "vless", "settings" to obj("address" to "up.example", "port" to 443),
+            "streamSettings" to obj("network" to "xhttp", "security" to "reality", "realitySettings" to obj("serverName" to "Up-SNI.example"),
+                "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj(
+                    "address" to "down.example", "port" to 443, "security" to "tls",
+                    "tlsSettings" to obj("serverName" to "Down-SNI.example"))))))
+        assertEquals(
+            setOf("up.example", "up-sni.example", "192.0.2.10", "2001:db8::10", "down.example", "down-sni.example", "192.0.2.20"),
+            keys(
+                listOf(xhttp),
+                endpoint(0, "up.example", streamPath = "/outbounds/0/streamSettings", addresses = listOf("192.0.2.10", "2001:DB8::10")),
+                endpoint(0, "down.example", streamPath = "/outbounds/0/streamSettings/xhttpSettings/extra/downloadSettings", addresses = listOf("192.0.2.20")),
+            ),
+        )
     }
 
     @Test fun perAppModesKeepAppsThatNeedNoTunnelOutOfIt() {

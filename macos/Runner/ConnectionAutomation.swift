@@ -184,6 +184,10 @@ struct AutomationPolicy {
   /// How long a probe of `samples` requests may take: its warm-up and each sample keep `timeout` seconds
   /// each, as separate probes did.
   static func probeSeconds(timeout: Int, samples: Int) -> Double { Double(timeout * (max(samples, 0) + 1)) }
+  /// Whether a probe of `timeout` and `samples` still fits before `deadline` at `now`.
+  static func probeFits(now: Double, deadline: Double?, timeout: Int, samples: Int) -> Bool {
+    deadline.map { now + probeSeconds(timeout: timeout, samples: samples) < $0 } ?? true
+  }
 
   struct Episode: Codable {
     var schemaVersion = 1

@@ -1,5 +1,9 @@
 package com.elarni
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import org.json.JSONObject
+
 private const val PROBE_GAP_MS = 500L
 
 internal class ProbeStarts {
@@ -12,6 +16,58 @@ internal class ProbeStarts {
         starts.entries.removeAll { now - it.value >= PROBE_GAP_MS }
         keys.forEach { starts[it] = now }
     }
+}
+
+internal data class ProbeAttempt<T>(val value: T?, val cut: Boolean)
+
+/**
+ * Runs [probe] across [targets] until one yields a non-null result, spacing starts on [keys] via [starts].
+ * With [deadline] (in [clock] seconds), a target whose [budget] seconds do not fit after spacing (or whose [probe]
+ * throws `AppFailure("deadline")` after preparation) stops the attempt with `cut = true` rather than failing.
+ */
+internal suspend fun <T> spacedProbeAttempt(
+    targets: List<JSONObject>,
+    keys: Set<String>,
+    starts: ProbeStarts,
+    nowMs: () -> Long,
+    deadline: Double? = null,
+    budget: Int = 5,
+    clock: () -> Double = Automation::clock,
+    wait: suspend (Long) -> Unit = { delay(it) },
+    checkActive: () -> Unit = {},
+    probe: (JSONObject) -> T,
+): ProbeAttempt<T> {
+    var cut = false
+    for (target in targets) {
+        checkActive()
+        val gap = starts.delay(keys, nowMs())
+        if (deadline != null && clock() + gap / 1000.0 + budget > deadline) {
+            cut = true
+            break
+        }
+        if (gap > 0) wait(gap)
+        checkActive()
+        if (deadline != null && clock() + budget > deadline) {
+            cut = true
+            break
+        }
+        starts.started(keys, nowMs())
+        val value = try {
+            probe(target)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: AppFailure) {
+            if (failure.code == "deadline") {
+                cut = true
+                break
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+        if (value != null) return ProbeAttempt(value, cut = false)
+    }
+    return ProbeAttempt(null, cut = cut)
 }
 
 internal class ProbeLanes(private val queue: MutableMap<String, Set<String>>, private val starts: ProbeStarts) {

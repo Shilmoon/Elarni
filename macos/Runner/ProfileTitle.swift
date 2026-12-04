@@ -32,26 +32,48 @@ func probeKeys(outbound data: Data) -> Set<String> {
 /// The plain lanes of `endpoints` as profileEndpoints returns them for `outbounds`.
 func probeLanes(outbounds: [[String: Any]], endpoints: [[String: Any]]) -> Set<String> {
   var lanes = Set<String>()
+  let root: [String: Any] = ["outbounds": outbounds]
   for endpoint in endpoints {
     guard endpoint["physical"] as? Bool == true, let host = endpoint["host"] as? String, !host.isEmpty else { continue }
     lanes.insert(host.lowercased())
+    for address in endpoint["addresses"] as? [String] ?? [] where !address.isEmpty {
+      lanes.insert(address.lowercased())
+    }
+    let stream = (endpoint["streamPath"] as? String).flatMap { $0.isEmpty ? nil : jsonPointer(root, path: $0) as? [String: Any] }
     let path = (endpoint["addressPath"] as? String ?? "").split(separator: "/")
-    if path.count > 2, path[0] == "outbounds", let index = Int(path[1]), outbounds.indices.contains(index),
-       let name = probeName(outbound: outbounds[index], host: host) {
+    let outbound = (path.count > 2 && path[0] == "outbounds")
+      ? Int(path[1]).flatMap { outbounds.indices.contains($0) ? outbounds[$0] : nil }
+      : nil
+    if let name = probeName(outbound: outbound, stream: stream, host: host) {
       lanes.insert(name)
     }
   }
   return lanes
 }
 
-/// The SNI a handshake to `host` sends: TLS without a name sends the address; ShadowQUIC keeps its name in its
-/// own settings.
-private func probeName(outbound: [String: Any], host: String) -> String? {
-  let stream = outbound["streamSettings"] as? [String: Any]
-  let settings = outbound["settings"] as? [String: Any]
+private func jsonPointer(_ root: Any, path: String) -> Any? {
+  guard path.hasPrefix("/") else { return nil }
+  var current: Any = root
+  for raw in path.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
+    let token = raw.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
+    if let object = current as? [String: Any], let next = object[token] {
+      current = next
+    } else if let array = current as? [Any], let index = Int(token), array.indices.contains(index) {
+      current = array[index]
+    } else {
+      return nil
+    }
+  }
+  return current
+}
+
+/// The SNI a handshake on `stream` to `host` sends: TLS without a name sends the address; ShadowQUIC keeps its
+/// name in its own settings.
+private func probeName(outbound: [String: Any]?, stream: [String: Any]?, host: String) -> String? {
+  let settings = outbound?["settings"] as? [String: Any]
   let named = ["realitySettings", "tlsSettings"].lazy
     .compactMap { (stream?[$0] as? [String: Any])?["serverName"] as? String }.first { !$0.isEmpty }
-  let own = outbound["protocol"] as? String == "shadowquic" ? settings?["serverName"] as? String : nil
+  let own = outbound?["protocol"] as? String == "shadowquic" ? settings?["serverName"] as? String : nil
   let address = ["tls", "reality"].contains(stream?["security"] as? String ?? "") ? host : nil
   return (named ?? own.flatMap { $0.isEmpty ? nil : $0 } ?? address)?.lowercased()
 }
@@ -78,10 +100,11 @@ struct ProbeStartSpacing {
 struct ProbeLanes<Item> {
   private var queue: [(keys: Set<String>, item: Item)]
   private var busy: [String: Int] = [:]
-  private var starts = ProbeStartSpacing()
+  private(set) var starts: ProbeStartSpacing
 
-  init(_ items: [Item], keys: (Item) -> Set<String>) {
-    queue = items.map { (keys($0), $0) }
+  init(_ items: [Item], starts: ProbeStartSpacing = ProbeStartSpacing(), keys: (Item) -> Set<String>) {
+    self.queue = items.map { (keys($0), $0) }
+    self.starts = starts
   }
 
   mutating func next(at now: Double) -> (keys: Set<String>, item: Item)? {

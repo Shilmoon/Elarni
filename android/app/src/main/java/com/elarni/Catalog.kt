@@ -718,8 +718,9 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         /**
          * The lanes a probe of [node] uses: the hosts the device dials (the physical endpoints profileEndpoints names: a
-         * chain's first hop, each WireGuard peer, never an interface address) and the SNI their handshakes send. TSPU
-         * counts handshakes per SNI and per server, so tests that share a lane start at least 500 ms apart, two at a time.
+         * chain's first hop, each WireGuard peer, any static dns.hosts IP, never an interface address) and the SNI each
+         * endpoint's stream sends. TSPU counts handshakes per SNI and per server, so tests that share a lane start at
+         * least 500 ms apart, two at a time.
          */
         fun probeKeys(node: JSONObject, endpoints: (JSONObject) -> List<JSONObject> = { config ->
             Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints")
@@ -732,17 +733,35 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 for (endpoint in found) {
                     val host = endpoint.optString("host").takeIf { endpoint.optBoolean("physical") && it.isNotEmpty() } ?: continue
                     add(host.lowercase())
+                    for (address in endpoint.strings("addresses")) {
+                        if (address.isNotEmpty()) add(address.lowercase())
+                    }
+                    val stream = endpoint.string("streamPath").takeIf { it.isNotEmpty() }?.let { jsonPointer(config, it) as? JSONObject }
                     val index = Regex("^/outbounds/(\\d+)/").find(endpoint.optString("addressPath"))?.groupValues?.get(1)?.toIntOrNull()
-                    index?.let { outbounds?.optJSONObject(it) }?.let { probeName(it, host) }?.let(::add)
+                    val outbound = index?.let { outbounds?.optJSONObject(it) }
+                    probeName(outbound, stream, host)?.let(::add)
                 }
             }
         }
-        // The SNI a handshake to [host] sends: TLS without a name sends the address; ShadowQUIC keeps its name in its own
-        // settings.
-        private fun probeName(outbound: JSONObject, host: String): String? {
-            val stream = outbound.optJSONObject("streamSettings"); val settings = outbound.optJSONObject("settings")
+        private fun jsonPointer(root: Any?, path: String): Any? {
+            if (!path.startsWith("/")) return null
+            var current: Any? = root
+            for (raw in path.substring(1).split("/")) {
+                val token = raw.replace("~1", "/").replace("~0", "~")
+                current = when (current) {
+                    is JSONObject -> current.opt(token)
+                    is JSONArray -> token.toIntOrNull()?.takeIf { it in 0 until current.length() }?.let { current.opt(it) }
+                    else -> return null
+                }
+            }
+            return current
+        }
+        // The SNI a handshake on [stream] to [host] sends: TLS without a name sends the address; ShadowQUIC keeps its
+        // name in its own settings.
+        private fun probeName(outbound: JSONObject?, stream: JSONObject?, host: String): String? {
+            val settings = outbound?.optJSONObject("settings")
             return (listOf("realitySettings", "tlsSettings").firstNotNullOfOrNull { stream?.optJSONObject(it)?.optString("serverName")?.ifEmpty { null } }
-                ?: settings?.optString("serverName")?.ifEmpty { null }?.takeIf { outbound.optString("protocol") == "shadowquic" }
+                ?: settings?.optString("serverName")?.ifEmpty { null }?.takeIf { outbound?.optString("protocol") == "shadowquic" }
                 ?: host.takeIf { stream?.optString("security") in listOf("tls", "reality") })?.lowercase()
         }
         /** A subscription response's provider headers, added to [metadata] and [links]. */

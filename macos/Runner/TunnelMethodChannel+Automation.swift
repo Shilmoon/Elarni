@@ -761,7 +761,7 @@ extension TunnelMethodChannel {
     let store = try subscriptionStore()
     var starts = ProbeStartSpacing()
     func spaceProbe(_ node: String, deadline: Double, budget: Double) async throws {
-      let keys = (try? store.outbound(nodeID: node)).map { probeKeys(outbound: $0) } ?? []
+      let keys = store.pacingKeys(nodeID: node)
       let start = max(automationNow(), starts.earliestStart(keys))
       guard start + budget <= deadline else { throw AutomationFailure.deadline }
       if start > automationNow() { try await automationSleep(max(0, start - automationNow())) }

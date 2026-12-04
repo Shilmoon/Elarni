@@ -435,6 +435,9 @@ struct CoreChecks {
       try expect(AutomationPolicy.roundSamples == 3, "round sample count")
       try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 0) == 5, "a single probe's time")
       try expect(AutomationPolicy.probeSeconds(timeout: 5, samples: 3) == 20, "a sampled probe got one timeout for all its requests")
+      try expect(AutomationPolicy.probeFits(now: 39.5, deadline: 60, timeout: 5, samples: 3), "a probe with slack did not fit")
+      try expect(!AutomationPolicy.probeFits(now: 40.0, deadline: 60, timeout: 5, samples: 3), "a probe past the deadline still fit")
+      try expect(AutomationPolicy.probeFits(now: 100, deadline: nil, timeout: 5, samples: 3), "an unbounded probe did not fit")
     }
 
     try check("a round cut short starts the next one at its first unmeasured server") {

@@ -142,6 +142,24 @@ struct SubscriptionChecks {
       try expect(keys(["protocol": "wireguard", "settings": ["address": ["10.0.0.2/32"], "secretKey": "x",
         "peers": [["endpoint": "[2001:DB8::1]:51820", "publicKey": "y"], ["endpoint": "Peer.Example:443", "publicKey": "z"]]]]) ==
         hashed("2001:db8::1", "peer.example"), "WireGuard's lanes are not its peers")
+      // XHTTP download reads SNI from its own streamPath, and static dns.hosts IPs join the lane set.
+      try expect(keys([
+        "dns": ["hosts": ["up.example": "192.0.2.10", "down.example": ["192.0.2.20", "2001:DB8::20"]]],
+        "outbounds": [[
+          "protocol": "vless",
+          "settings": ["address": "up.example", "port": 443],
+          "streamSettings": [
+            "network": "xhttp",
+            "security": "reality",
+            "realitySettings": ["serverName": "Up-SNI.example"],
+            "xhttpSettings": ["extra": ["downloadSettings": [
+              "address": "down.example", "port": 443,
+              "security": "tls", "tlsSettings": ["serverName": "Down-SNI.example"],
+            ]]],
+          ],
+        ]],
+      ]) == hashed("up.example", "up-sni.example", "192.0.2.10", "down.example", "down-sni.example", "192.0.2.20", "2001:db8::20"),
+        "XHTTP download streamPath SNI or static dns.hosts addresses were missing from probe keys")
       var lanes = ProbeLanes(Array(0..<8)) { [$0 < 6 ? "shared" : "other", "sni\($0)"] }
       let first = lanes.next(at: 0)
       try expect(first?.item == 0 && lanes.next(at: 0)?.item == 6, "unrelated addresses did not start together")
@@ -150,6 +168,12 @@ struct SubscriptionChecks {
       try expect(lanes.next(at: 1) == nil, "three probes shared one address")
       lanes.finish(first!.keys)
       try expect(lanes.next(at: 1)?.item == 2 && lanes.next(at: 1) == nil, "a finished probe did not free its address")
+      // Retaining ProbeStartSpacing across batches spaces back-to-back single-server tests.
+      var batch1 = ProbeLanes(["a"]) { _ in ["shared"] }
+      try expect(batch1.next(at: 10.0)?.item == "a", "first batch did not start")
+      var batch2 = ProbeLanes(["b"], starts: batch1.starts) { _ in ["shared"] }
+      try expect(batch2.next(at: 10.05) == nil && batch2.nextStart() == 10.5, "second batch ignored the prior batch's start time")
+      try expect(batch2.next(at: 10.5)?.item == "b", "second batch did not start after 500 ms")
     }
     try check("an undecodable base64 profile title is not shown") {
       try expect(decodedProfileTitle("base64:%%%") == nil, "the raw base64 header became the provider name")
@@ -1399,12 +1423,14 @@ struct SubscriptionChecks {
     }
     try expect(result.warning == nil && publications == 1, "initial refresh fixture did not publish")
     let nodeID = node(store)["id"] as! String
-    // The snapshot reads no Keychain item and names the lanes native scheduling uses, hashed alike.
+    // The snapshot and store.pacingKeys read no Keychain item and name the lanes native scheduling uses, hashed alike.
     secrets.reads = 0
     let snapshotKeys = Set(node(store)["probeKeys"] as? [String] ?? [])
-    try expect(secrets.reads == 0, "the snapshot read \(secrets.reads) Keychain items for probe keys")
+    let storedKeys = store.pacingKeys(nodeID: nodeID)
+    try expect(secrets.reads == 0, "the snapshot or store.pacingKeys read \(secrets.reads) Keychain items for probe keys")
     try expect(snapshotKeys == [probeFingerprint("example.com"), probeFingerprint("192.0.2.1")],
       "the snapshot does not name the server's SNI and address")
+    try expect(storedKeys == snapshotKeys, "store.pacingKeys differs from snapshot probeKeys")
     try expect(snapshotKeys == probeKeys(outbound: try store.outbound(nodeID: nodeID)),
       "the snapshot's probe keys differ from the native ones")
     try store.commitSelection(nodeID: nodeID)

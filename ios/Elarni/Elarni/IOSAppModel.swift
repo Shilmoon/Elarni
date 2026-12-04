@@ -53,6 +53,7 @@ final class IOSAppModel {
   @ObservationIgnored private var maintenance: Task<Void, Never>?
   @ObservationIgnored private var trafficTask: Task<Void, Never>?
   @ObservationIgnored private var probeTask: Task<Void, Never>?
+  @ObservationIgnored private var probeStarts = ProbeStartSpacing()
   @ObservationIgnored private var foreground = false
   @ObservationIgnored private var recovery = AutomationPolicy()
   @ObservationIgnored private let pathMonitor = NWPathMonitor()
@@ -1075,7 +1076,8 @@ final class IOSAppModel {
           case laneReady
         }
         try await withThrowingTaskGroup(of: BulkProbeEvent.self) { group in
-          var lanes = ProbeLanes(eligible) { $0.probeKeys }
+          var lanes = ProbeLanes(eligible, starts: self.probeStarts) { $0.probeKeys }
+          defer { self.probeStarts = lanes.starts }
           var keys: [String: Set<String>] = [:]
           var running = 0
           var waiting = false
@@ -1096,11 +1098,12 @@ final class IOSAppModel {
               return .result(node.id, result)
             }
           }
-          func fill() {
+          @MainActor func fill() {
             let now = ProcessInfo.processInfo.systemUptime
             while running < 32, let (key, node) = lanes.next(at: now) {
               keys[node.id] = key; running += 1; enqueue(node)
             }
+            self.probeStarts = lanes.starts
             if running < 32, !waiting, let next = lanes.nextStart() {
               waiting = true
               group.addTask {
@@ -1217,7 +1220,7 @@ final class IOSAppModel {
   }
 
   private func measure(_ node: ServerNode, mode: String, target: AutomationConfiguration.Target? = nil, expectedPlan: Data? = nil,
-                       trace: Bool = false, samples: Int? = nil) async throws -> (delay: Int, exit: [String: Any]?, delays: [Double]) {
+                       trace: Bool = false, samples: Int? = nil, deadline: Double? = nil) async throws -> (delay: Int, exit: [String: Any]?, delays: [Double]) {
     let store = try catalog()
     let revision = try store.configurationRevision(nodeID: node.id)
     let intentRevision = commands.revision
@@ -1245,7 +1248,7 @@ final class IOSAppModel {
         "timeout": target == nil ? preferences.probeTimeout : 5]
       if trace { payload["trace"] = true }
       if let samples { payload["samples"] = samples }
-      let reply = try await coreReply(node, payload: payload, mode: mode, expectedPlan: expectedPlan, store: store, config: config)
+      let reply = try await coreReply(node, payload: payload, mode: mode, expectedPlan: expectedPlan, store: store, config: config, deadline: deadline)
       delay = reply["delay"] as? Int ?? 0
       exit = reply["exit"] as? [String: Any]
       delays = (reply["delays"] as? [NSNumber] ?? []).map(\.doubleValue)
@@ -1259,8 +1262,15 @@ final class IOSAppModel {
   /// The core's reply to a ping `payload` for `node`: through the tunnel's packet path while it runs the
   /// selected server (or `expectedPlan`), else through a probe core.
   private func coreReply(_ node: ServerNode, payload: [String: Any], mode: String, expectedPlan: Data?,
-                         store: SubscriptionStore, config: [String: Any]) async throws -> [String: Any] {
+                         store: SubscriptionStore, config: [String: Any], deadline: Double? = nil) async throws -> [String: Any] {
     var payload = payload
+    let timeout = payload["timeout"] as? Int ?? 5
+    let samples = payload["samples"] as? Int ?? 0
+    func checkDeadline() throws {
+      guard AutomationPolicy.probeFits(now: ProcessInfo.processInfo.systemUptime, deadline: deadline, timeout: timeout, samples: samples) else {
+        throw AutomationFailure.deadline
+      }
+    }
     if vpn.connected {
       guard expectedPlan != nil || selectedID == node.id, let plan = expectedPlan ?? vpn.savedPlan else { throw IOSAppError.busy }
       let savedPlan = vpn.savedPlan
@@ -1271,6 +1281,7 @@ final class IOSAppModel {
             let instance = before["instanceID"] as? String, let generation = before["generation"] as? UInt64,
             before["resourceRecoveryRequired"] as? Bool != true else { throw AutomationFailure.providerFailure }
       payload["packetPath"] = true
+      try checkDeadline()
       let outcome: Result<[String: Any], Error>
       do { outcome = .success(try await nativeProbeReply(payload)) } catch { outcome = .failure(error) }
       try Task.checkCancellation()
@@ -1287,6 +1298,7 @@ final class IOSAppModel {
       if let assets = context.assetDirectory { compiled["env"] = ["xray.location.asset": assets] }
       payload["configJSON"] = try prettyJSON(compiled)
       payload["proxy"] = "socks5://127.0.0.1:\(port)"
+      try checkDeadline()
       return try await nativeProbeReply(payload)
     }
   }
@@ -1392,7 +1404,6 @@ final class IOSAppModel {
     let epoch = recovery.epoch
     let deadline = ProcessInfo.processInfo.systemUptime + 60
     let round = recovery.round(nodes: config.nodeIDs, current: current, now: ProcessInfo.processInfo.systemUptime)
-    var starts = ProbeStartSpacing()
     // The probe's warm-up and samples keep their timeout each; one that cannot end by the deadline does not start.
     let budget = AutomationPolicy.probeSeconds(timeout: 5, samples: AutomationPolicy.roundSamples)
     defer { testingIDs = [] }
@@ -1406,12 +1417,12 @@ final class IOSAppModel {
       recoveryStatus = String(localized: "Comparing allowed servers")
       testingIDs = [id]
       do {
-        let start = max(ProcessInfo.processInfo.systemUptime, starts.earliestStart(node.probeKeys))
+        let start = max(ProcessInfo.processInfo.systemUptime, probeStarts.earliestStart(node.probeKeys))
         guard start + budget < deadline else { throw AutomationFailure.deadline }
         try await Task.sleep(for: .seconds(max(0, start - ProcessInfo.processInfo.systemUptime)))
         guard foreground, epoch == recovery.epoch else { throw CancellationError() }
-        starts.started(node.probeKeys, at: ProcessInfo.processInfo.systemUptime)
-        let result = try await measure(node, mode: "activeProxy", target: target, samples: AutomationPolicy.roundSamples)
+        probeStarts.started(node.probeKeys, at: ProcessInfo.processInfo.systemUptime)
+        let result = try await measure(node, mode: "activeProxy", target: target, samples: AutomationPolicy.roundSamples, deadline: deadline)
         try Task.checkCancellation()
         guard foreground, epoch == recovery.epoch else { throw CancellationError() }
         guard !result.delays.isEmpty else { throw AutomationFailure.endpointFailure }
@@ -1573,14 +1584,13 @@ final class IOSAppModel {
         let confirmedFailure = self.recovery.failedHealth(failure)
         if retry || confirmedFailure || failure == .providerFailure {
           if config.policy != .fixed && confirmedFailure {
-            var starts = ProbeStartSpacing()
             for id in self.recovery.recoveryCandidates(policy: config.policy, order: self.recoveryOrder(current: node.id), current: node.id, now: now) {
               guard let candidate = self.nodes.first(where: { $0.id == id }) else { continue }
-              let start = max(ProcessInfo.processInfo.systemUptime, starts.earliestStart(candidate.probeKeys))
+              let start = max(ProcessInfo.processInfo.systemUptime, self.probeStarts.earliestStart(candidate.probeKeys))
               if start + 10 >= deadline { break }
               do {
                 try await Task.sleep(for: .seconds(max(0, start - ProcessInfo.processInfo.systemUptime)))
-                starts.started(candidate.probeKeys, at: ProcessInfo.processInfo.systemUptime)
+                self.probeStarts.started(candidate.probeKeys, at: ProcessInfo.processInfo.systemUptime)
                 try self.requireRecoveryPolicy(candidate)
                 try await self.replaceAutomatically(candidate)
                 self.recovery.switched(now: ProcessInfo.processInfo.systemUptime)

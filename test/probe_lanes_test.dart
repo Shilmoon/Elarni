@@ -4,11 +4,20 @@ import 'package:elarni/desktop_catalog.dart';
 // profileEndpoints, as the Rust domain answers it for these fixtures: each
 // client outbound's endpoint, physical when nothing but a direct outbound
 // dials it, and one endpoint per WireGuard peer.
-CatalogMap endpoint(int index, String host, {bool physical = true}) => {
+CatalogMap endpoint(
+  int index,
+  String host, {
+  bool physical = true,
+  String? streamPath,
+  bool hasStream = true,
+  List<String> addresses = const [],
+}) => {
   'host': host,
   'port': 443,
   'addressPath': '/outbounds/$index/settings/address',
+  'streamPath': streamPath ?? (hasStream ? '/outbounds/$index/streamSettings' : null),
   'physical': physical,
+  'addresses': addresses,
 };
 
 void main() {
@@ -65,10 +74,60 @@ void main() {
     ];
     expect(
       DesktopCatalog.probeLanesOf(wireguard, [
-        endpoint(0, '2001:DB8::1'),
-        endpoint(0, 'Peer.Example'),
+        endpoint(0, '2001:DB8::1', hasStream: false),
+        endpoint(0, 'Peer.Example', hasStream: false),
       ]),
       {'2001:db8::1', 'peer.example'},
+    );
+  });
+
+  test('probe lanes read each XHTTP download streamPath and static addresses', () {
+    final xhttp = [
+      {
+        'protocol': 'vless',
+        'settings': {'address': 'up.example', 'port': 443},
+        'streamSettings': {
+          'network': 'xhttp',
+          'security': 'reality',
+          'realitySettings': {'serverName': 'Up-SNI.example'},
+          'xhttpSettings': {
+            'extra': {
+              'downloadSettings': {
+                'address': 'down.example',
+                'port': 443,
+                'security': 'tls',
+                'tlsSettings': {'serverName': 'Down-SNI.example'},
+              },
+            },
+          },
+        },
+      },
+    ];
+    expect(
+      DesktopCatalog.probeLanesOf(xhttp, [
+        endpoint(
+          0,
+          'up.example',
+          streamPath: '/outbounds/0/streamSettings',
+          addresses: ['192.0.2.10', '2001:DB8::10'],
+        ),
+        endpoint(
+          0,
+          'down.example',
+          streamPath:
+              '/outbounds/0/streamSettings/xhttpSettings/extra/downloadSettings',
+          addresses: ['192.0.2.20'],
+        ),
+      ]),
+      {
+        'up.example',
+        'up-sni.example',
+        '192.0.2.10',
+        '2001:db8::10',
+        'down.example',
+        'down-sni.example',
+        '192.0.2.20',
+      },
     );
   });
 

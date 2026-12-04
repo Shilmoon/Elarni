@@ -335,7 +335,7 @@ class Repository(private val app: ElarniApplication) {
     // "connected" means only that the core runs. Checks the server once after Connect, then each
     // interval while traffic leaves or the last check failed, and says whether it probed. A server that
     // passed traffic and then failed two checks in a row gets a new core, as on desktop; failover has its own path.
-    private fun liveness(catalog: Catalog, generation: Long): Boolean {
+    private suspend fun liveness(catalog: Catalog, generation: Long): Boolean {
         val last = livenessAt
         if (last != null) {
             if (Automation.clock() - last < Automation.livenessInterval) return false
@@ -343,7 +343,10 @@ class Repository(private val app: ElarniApplication) {
         }
         val configured = catalog.data.optJSONObject("automation")?.objects("targets").orEmpty()
         val targets = configured.ifEmpty { Automation.livenessTargets.let { all -> (0 until all.length()).map(all::getJSONObject) } }
-        val ok = targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
+        val keys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
+        val ok = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+            engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
+        }.value != null
         check(generation)
         if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation)
         return true
@@ -1196,8 +1199,12 @@ class Repository(private val app: ElarniApplication) {
                     automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) {
                     // A server whose transfers stalled twice in a row fails the check whatever its small probes do.
                     val stalled = transfer.confirmed
-                    // As on desktop and macOS, one passing target keeps the server.
-                    healthy = !stalled && targets.any { target -> runCatching { engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5)) }.isSuccess }
+                    // As on desktop and macOS, one passing target keeps the server; route through probeStarts so an
+                    // immediately following round probe waits out the 500 ms gap on the selected server's lanes.
+                    val selectedKeys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
+                    healthy = !stalled && spacedProbeAttempt(targets, selectedKeys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+                        engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
+                    }.value != null
                     check(generation)
                     if (!stalled) checked(healthy)
                     val russian = config.strings("russianEntryNodeIDs").toSet()
@@ -1220,18 +1227,13 @@ class Repository(private val app: ElarniApplication) {
                             // tried only when the first fails, as each costs a handshake. Starts toward one SNI or server
                             // address are at least 500 ms apart, and a probe starts only when its 5 s fit the round.
                             val keys = catalog.nodeOrNull(id)?.let { Catalog.probeKeys(it) }.orEmpty()
-                            var cut = false
-                            val score = targets.firstNotNullOfOrNull { target ->
-                                check(generation)
-                                val gap = probeStarts.delay(keys, android.os.SystemClock.elapsedRealtime())
-                                if (cut || Automation.clock() + gap / 1000.0 + 5 > deadline) { cut = true; return@firstNotNullOfOrNull null }
-                                if (gap > 0) delay(gap)
-                                check(generation)
-                                probeStarts.started(keys, android.os.SystemClock.elapsedRealtime())
-                                runCatching { engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5)).getDouble("latencyMs") }.getOrNull()
+                            val attempt = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() },
+                                deadline = deadline, budget = 5, checkActive = { check(generation) }) { target ->
+                                engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5), deadline = deadline).getDouble("latencyMs")
                             }
                             // One the deadline left unmeasured is no failure: the next round starts with it.
-                            if (cut && score == null) { unmeasured = unmeasured ?: id; continue }
+                            if (attempt.cut && attempt.value == null) { unmeasured = unmeasured ?: id; continue }
+                            val score = attempt.value
                             automation.observe(id, score != null, id in russian)
                             if (score == null) automation.cooldown[id] = time + 60 else scores[id] = score
                         }

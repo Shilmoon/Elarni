@@ -781,6 +781,13 @@ final class SubscriptionStore {
     return node.ipPreference
   }
 
+  /// The server's persisted hashed pacing lanes, with no Keychain read; empty when absent or Telegram.
+  func pacingKeys(nodeID: String) -> Set<String> {
+    guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }),
+          node.format != "telegram" else { return [] }
+    return Set(node.pacingKeys)
+  }
+
   func beginSelectionPublication() throws {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
@@ -1920,7 +1927,7 @@ final class SubscriptionStore {
           "lastSuccessAt": node.lastSuccessAt?.timeIntervalSince1970 ?? NSNull(),
           "lastSuccessCurrent": node.lastSuccessRevision != nil && node.lastSuccessRevision == revision,
           // Computed where the server's profile was at hand; older records name only their SNI.
-          "probeKeys": node.probeKeys ?? node.probeKey.map { [probeFingerprint($0)] } ?? [],
+          "probeKeys": node.pacingKeys,
         ] as [String: Any]
       },
     ]
@@ -2244,6 +2251,7 @@ private struct SubscriptionNode: Codable {
   /// Its place in the feed it came from, the order the next refresh pairs in; nil until a refresh.
   var feedIndex: Int? = nil
   var displayName: String { manualName ?? name }
+  var pacingKeys: [String] { probeKeys ?? probeKey.map { [probeFingerprint($0)] } ?? [] }
 }
 
 struct ProfileGroupSelection: Codable {

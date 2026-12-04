@@ -1060,6 +1060,9 @@ void main() {
               {
                 'host': settings['address'] ?? server!['address'],
                 'addressPath': '/outbounds/0/settings/address',
+                'streamPath': outbound['streamSettings'] is Map
+                    ? '/outbounds/0/streamSettings'
+                    : null,
                 'physical': true,
               },
             ],
