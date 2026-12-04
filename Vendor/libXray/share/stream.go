@@ -81,7 +81,7 @@ func (proxy xrayShareLink) parseSecurityFromURL(link *url.URL, streamSettings *c
 	realitySettings.Mldsa65Verify = query.Get("pqv")
 	realitySettings.SpiderX = query.Get("spx")
 
-	if security := query.Get("security"); security == "" {
+	if security := strings.ToLower(strings.TrimSpace(query.Get("security"))); security == "" {
 		streamSettings.Security = "none"
 	} else {
 		streamSettings.Security = security

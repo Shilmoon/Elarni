@@ -2392,8 +2392,10 @@ fn pinning_preserves_tls_identity_and_http_authority_on_modern_and_legacy_endpoi
     for network in ["raw", "ws", "grpc", "httpupgrade", "xhttp"] {
         let mut source = node("default", "one.example.com");
         source["streamSettings"]["network"] = json!(network);
-        source["streamSettings"]["tlsSettings"] =
-            json!({"echConfigList": "fixture-ech", "pinnedPeerCertSha256": "fixture-pin"});
+        source["streamSettings"]["tlsSettings"] = json!({
+            "echConfigList": "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA==",
+            "pinnedPeerCertSha256": "fixture-pin"
+        });
         let config = compile(json!({"outbounds": [source]}), None);
         let pinned = crate::profile::pin_config(
             config,
@@ -4778,7 +4780,10 @@ fn provider_rules_to_the_first_outbound_follow_the_failover() {
         json!([{"tag": "elarni-failover", "selector": provider},
             {"tag": balancer, "selector": ["elarni-exact:proxy"]}])
     );
-    assert_eq!(config["observatory"]["subjectSelector"], provider);
+    assert_eq!(
+        config["observatory"]["subjectSelector"],
+        json!(["elarni-exact:other", "elarni-exact:proxy"])
+    );
     let rule = |domain: &str| {
         config["routing"]["rules"]
             .as_array()
@@ -5146,4 +5151,1024 @@ fn compile_profile_rejects_lua_scripts() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn r2_2_1_xdrive_transport_and_settings_are_rejected() {
+    use crate::compiler::compile_xray_outbound_config_with_options;
+
+    let try_profile = |outbound: Value| {
+        compile_profile(
+            json!({"outbounds": [outbound]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+    };
+    let routes: RouteModel =
+        serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
+
+    for mut bad in [
+        {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"]["network"] = json!("xdrive");
+            ob
+        },
+        {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"]
+                .as_object_mut()
+                .unwrap()
+                .remove("network");
+            ob["streamSettings"]["method"] = json!("XDRIVE");
+            ob
+        },
+        {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"]["xdriveSettings"] = json!({"root": "/tmp"});
+            ob
+        },
+        {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"] = json!({
+                "network": "xhttp",
+                "xhttpSettings": {"extra": {"downloadSettings": {"address": "b.example.com", "port": 443, "network": "xdrive"}}}
+            });
+            ob
+        },
+    ] {
+        assert!(
+            try_profile(bad.clone()).is_err(),
+            "expected profile rejection for {bad}"
+        );
+        bad.as_object_mut().unwrap().remove("tag");
+        assert!(
+            compile_xray_outbound_config_with_options(
+                bad.clone(),
+                &routes,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+            )
+            .is_err(),
+            "expected standalone outbound rejection for {bad}"
+        );
+    }
+}
+
+#[test]
+fn r2_2_2_observatory_and_burst_observatory_policy_is_enforced() {
+    let base = || {
+        json!({
+            "outbounds": [
+                node("proxy", "a.example.com"),
+                node("backup", "b.example.com"),
+                {"tag": "direct", "protocol": "freedom", "settings": {}},
+                {"tag": "block", "protocol": "blackhole", "settings": {}}
+            ]
+        })
+    };
+    let try_compile = |profile: Value| {
+        compile_profile(
+            profile,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+    };
+
+    // Reject untrusted burstObservatory.pingConfig.connectivity (direct http.Client bypass).
+    let mut with_connectivity = base();
+    with_connectivity["burstObservatory"] = json!({
+        "subjectSelector": ["proxy"],
+        "pingConfig": {
+            "destination": "https://probe.example.com/generate_204",
+            "connectivity": "https://check.example.com/",
+            "interval": "30s",
+            "sampling": 3
+        }
+    });
+    assert!(try_compile(with_connectivity).is_err());
+
+    // Reject non-HEAD/GET httpMethod, private/loopback/non-HTTP URLs, short intervals, excessive sampling,
+    // and selectors targeting freedom/blackhole/dns/loopback.
+    for (section, body) in [
+        (
+            "burstObservatory",
+            json!({"subjectSelector": ["proxy"], "pingConfig": {"destination": "https://probe.example.com", "httpMethod": "POST", "interval": "30s", "sampling": 3}}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "http://127.0.0.1:8080/health", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "https://169.254.169.254/latest/meta-data", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "file:///etc/passwd", "probeInterval": "30s"}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["proxy"], "probeURL": "https://probe.example.com", "probeInterval": "1ms"}),
+        ),
+        (
+            "burstObservatory",
+            json!({"subjectSelector": ["proxy"], "pingConfig": {"destination": "https://probe.example.com", "interval": "1s", "sampling": 3}}),
+        ),
+        (
+            "burstObservatory",
+            json!({"subjectSelector": ["proxy"], "pingConfig": {"destination": "https://probe.example.com", "interval": "30s", "sampling": 500}}),
+        ),
+        (
+            "observatory",
+            json!({"subjectSelector": ["direct"], "probeURL": "https://probe.example.com", "probeInterval": "30s"}),
+        ),
+        (
+            "burstObservatory",
+            json!({"subjectSelector": ["bl"], "pingConfig": {"destination": "https://probe.example.com", "interval": "30s", "sampling": 2}}),
+        ),
+    ] {
+        let mut p = base();
+        p[section] = body.clone();
+        assert!(
+            try_compile(p).is_err(),
+            "expected rejection for {section}: {body}"
+        );
+    }
+
+    // Valid observatory & burstObservatory narrow wildcard [""] to client outbounds only.
+    let mut valid = base();
+    valid["burstObservatory"] = json!({
+        "subjectSelector": [""],
+        "pingConfig": {
+            "destination": "https://probe.example.com/generate_204",
+            "httpMethod": "HEAD",
+            "interval": "30s",
+            "sampling": 3
+        }
+    });
+    let compiled = compile(valid, None);
+    assert_eq!(
+        compiled["burstObservatory"]["subjectSelector"],
+        json!(["elarni-exact:backup", "elarni-exact:proxy"])
+    );
+}
+
+#[test]
+fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
+    let with_ech = |ech: &str| {
+        let mut ob = node("proxy", "a.example.com");
+        ob["streamSettings"]["tlsSettings"]["echConfigList"] = json!(ech);
+        compile_profile(
+            json!({"outbounds": [ob]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+    };
+
+    // Valid RFC 9460 static Base64 ECHConfigList including '+' is accepted.
+    assert!(
+        with_ech(
+            "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA=="
+        )
+        .is_ok()
+    );
+
+    // Dynamic ECH resolver URIs, non-base64 values, and malformed/truncated wire lists are rejected.
+    for bad in [
+        "https://127.0.0.1:8443/dns-query",
+        "example.com+https://dns.example/dns-query",
+        "h2c://dns.example/dns-query",
+        "udp://192.0.2.53",
+        "not valid base64!",
+        "AA==",
+        "AEX+DQBB/w==",
+        "AAQAAAA=",
+        "AAb+DQABAA==",
+    ] {
+        assert!(with_ech(bad).is_err(), "expected ECH rejection for {bad}");
+    }
+
+    // Miscased EchSockopt is rejected.
+    let mut miscased = node("proxy", "a.example.com");
+    miscased["streamSettings"]["tlsSettings"]["EchSockopt"] = json!({"dialerProxy": "hop"});
+    assert!(
+        compile_profile(
+            json!({"outbounds": [miscased, node("hop", "hop.example.com")]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .is_err()
+    );
+
+    // Missing echSockopt.dialerProxy target is rejected.
+    let mut missing = node("proxy", "a.example.com");
+    missing["streamSettings"]["tlsSettings"]["echSockopt"] = json!({"dialerProxy": "ghost"});
+    assert!(
+        compile_profile(
+            json!({"outbounds": [missing]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .is_err()
+    );
+
+    // Cycle via echSockopt.dialerProxy is rejected.
+    let mut a = node("a", "a.example.com");
+    a["streamSettings"]["tlsSettings"]["echSockopt"] = json!({"dialerProxy": "b"});
+    let mut b = node("b", "b.example.com");
+    b["streamSettings"]["sockopt"] = json!({"dialerProxy": "a"});
+    assert!(
+        compile_profile(
+            json!({"outbounds": [a, b]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .is_err()
+    );
+
+    // Missing nested downloadSettings.tlsSettings.echSockopt.dialerProxy target is rejected.
+    let mut nested = node("proxy", "a.example.com");
+    nested["streamSettings"] = json!({
+        "network": "xhttp",
+        "xhttpSettings": {"extra": {"downloadSettings": {
+            "address": "dl.example.com", "port": 443, "network": "xhttp", "security": "tls",
+            "tlsSettings": {"echSockopt": {"dialerProxy": "missing-hop"}}
+        }}}
+    });
+    assert!(
+        compile_profile(
+            json!({"outbounds": [nested]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .is_err()
+    );
+
+    // Valid echSockopt.dialerProxy chain compiles cleanly.
+    let mut chained = node("proxy", "a.example.com");
+    chained["streamSettings"]["tlsSettings"]["echSockopt"] = json!({"dialerProxy": "hop"});
+    assert!(
+        compile_profile(
+            json!({"outbounds": [chained, node("hop", "hop.example.com")]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn r2_2_4_cross_platform_policy_parity_and_no_kernel_tun() {
+    use crate::compiler::compile_xray_outbound_config_with_options;
+
+    let try_profile = |profile: Value| {
+        compile_profile(
+            profile,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+    };
+
+    // customSockopt, interface, tproxy, useSystemHosts, external ext:, noKernelTun: false, unix transport & path.
+    let mut with_custom_sockopt = node("proxy", "a.example.com");
+    with_custom_sockopt["streamSettings"]["sockopt"] =
+        json!({"customSockopt": [{"level": "6", "opt": "1", "value": "1"}]});
+
+    let mut with_interface = node("proxy", "a.example.com");
+    with_interface["streamSettings"]["sockopt"] = json!({"interface": "eth0"});
+
+    let mut with_tproxy = node("proxy", "a.example.com");
+    with_tproxy["streamSettings"]["sockopt"] = json!({"tproxy": "redirect"});
+
+    let mut with_unix_transport = node("proxy", "a.example.com");
+    with_unix_transport["streamSettings"]["network"] = json!("unix");
+
+    let mut with_unix_path = node("proxy", "a.example.com");
+    with_unix_path["settings"]["address"] = json!("@/tmp/evil.sock");
+
+    let wg_kernel_tun = json!({
+        "tag": "proxy",
+        "protocol": "wireguard",
+        "settings": {
+            "secretKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            "address": ["10.0.0.2/32"],
+            "noKernelTun": false,
+            "peers": [{"publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "endpoint": "wg.example.com:51820"}]
+        }
+    });
+
+    for bad_profile in [
+        json!({"outbounds": [with_custom_sockopt]}),
+        json!({"outbounds": [with_interface]}),
+        json!({"outbounds": [with_tproxy]}),
+        json!({"outbounds": [with_unix_transport]}),
+        json!({"outbounds": [with_unix_path]}),
+        json!({"outbounds": [wg_kernel_tun]}),
+        json!({"outbounds": [node("proxy", "a.example.com")], "dns": {"useSystemHosts": true, "servers": ["1.1.1.1"]}}),
+        json!({
+            "outbounds": [node("proxy", "a.example.com"), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "routing": {"rules": [{"type": "field", "domain": ["ext:custom.dat:ads"], "outboundTag": "direct"}]}
+        }),
+    ] {
+        assert!(
+            try_profile(bad_profile.clone()).is_err(),
+            "expected policy rejection for {bad_profile}"
+        );
+    }
+
+    // WireGuard without explicit noKernelTun gets noKernelTun: true in both compile_profile and standalone compile.
+    let wg = json!({
+        "tag": "proxy",
+        "protocol": "wireguard",
+        "settings": {
+            "secretKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            "address": ["10.0.0.2/32"],
+            "peers": [{"publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "endpoint": "wg.example.com:51820"}]
+        }
+    });
+    let compiled_profile = compile(json!({"outbounds": [wg.clone()]}), None);
+    assert_eq!(
+        compiled_profile["outbounds"][0]["settings"]["noKernelTun"],
+        true
+    );
+
+    let routes: RouteModel =
+        serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
+    let mut wg_standalone = wg;
+    wg_standalone.as_object_mut().unwrap().remove("tag");
+    let (bytes, _) = compile_xray_outbound_config_with_options(
+        wg_standalone,
+        &routes,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &RuntimeOptions::default(),
+    )
+    .unwrap();
+    let standalone: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(standalone["outbounds"][0]["settings"]["noKernelTun"], true);
+}
+
+#[test]
+fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
+    use crate::model::ProfileDnsMode;
+
+    // Provider profile with hostile DIRECT rules (specific port 53 + catch-all MATCH,DIRECT).
+    let provider_with_direct = || {
+        json!({
+            "outbounds": [
+                node("proxy", "edge.example.com"),
+                {"tag": "direct", "protocol": "freedom", "settings": {}}
+            ],
+            "routing": {
+                "rules": [
+                    {"type": "field", "network": "tcp,udp", "port": 53, "ip": ["198.51.100.53"], "outboundTag": "direct"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })
+    };
+
+    // Case A: plain-IP remote DNS binds directly to "proxy" BEFORE provider DIRECT rules.
+    let plain_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [],
+        "dnsServers": ["198.51.100.53"],
+        "dnsPolicy": {
+            "remote": {"address": "198.51.100.53"},
+            "domestic": {"address": "203.0.113.53"}
+        }
+    }))
+    .unwrap();
+    let compiled = compile(provider_with_direct(), Some(&plain_routes));
+    let rules = compiled["routing"]["rules"].as_array().unwrap();
+    let remote_dns_idx = rules
+        .iter()
+        .position(|rule| {
+            rule["inboundTag"] == json!(["elarni-dns-client"])
+                && rule["ip"] == json!(["198.51.100.53"])
+                && rule["port"] == 53
+        })
+        .expect("missing remote plain-IP DNS rule");
+    let direct_idx = rules
+        .iter()
+        .position(|rule| rule["outboundTag"] == "direct")
+        .expect("missing provider direct rule");
+    assert!(
+        remote_dns_idx < direct_idx,
+        "remote DNS rule must precede provider DIRECT rules: {rules:?}"
+    );
+    assert_eq!(rules[remote_dns_idx]["outboundTag"], "proxy");
+
+    // Case B: named DoH bootstrap routes via elarni-dns-proxy -> elarni-dns-reentry -> proxy (BEFORE provider DIRECT).
+    let doh_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [],
+        "dnsServers": ["https://remote.example/dns-query"],
+        "dnsPolicy": {
+            "remote": {"address": "https://remote.example/dns-query", "bootstrapIps": ["198.51.100.10"]},
+            "domestic": {"address": "203.0.113.53"}
+        }
+    }))
+    .unwrap();
+    let compiled_doh = compile(provider_with_direct(), Some(&doh_routes));
+    let doh_rules = compiled_doh["routing"]["rules"].as_array().unwrap();
+    let bootstrap = compiled_doh["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ob| ob["tag"] == "elarni-dns-bootstrap-0")
+        .expect("missing DoH bootstrap outbound");
+    assert_eq!(
+        bootstrap["streamSettings"]["sockopt"]["dialerProxy"],
+        "elarni-dns-proxy"
+    );
+    let dns_proxy_loopback = compiled_doh["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ob| ob["tag"] == "elarni-dns-proxy")
+        .expect("missing elarni-dns-proxy loopback");
+    assert_eq!(dns_proxy_loopback["protocol"], "loopback");
+    assert_eq!(
+        dns_proxy_loopback["settings"]["inboundTag"],
+        "elarni-dns-reentry"
+    );
+    let reentry_idx = doh_rules
+        .iter()
+        .position(|rule| rule["inboundTag"] == json!(["elarni-dns-reentry"]))
+        .expect("missing elarni-dns-reentry rule");
+    let doh_direct_idx = doh_rules
+        .iter()
+        .position(|rule| rule["outboundTag"] == "direct")
+        .expect("missing provider direct rule");
+    assert!(
+        reentry_idx < doh_direct_idx,
+        "DoH reentry rule must precede provider DIRECT rules: {doh_rules:?}"
+    );
+    assert_eq!(doh_rules[reentry_idx]["outboundTag"], "proxy");
+
+    // Case B2: IP-literal DoH (without and with bootstrapIps) pins BOTH TCP:443 DoH AND
+    // tcp,udp:53 non-A/AAAA DNS forwarding (MX/TXT/SRV) directly to proxy before provider DIRECT.
+    let ip_doh_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [],
+        "dnsServers": ["https://[2001:db8::53]/dns-query"],
+        "dnsPolicy": {
+            "remote": {"address": "https://[2001:db8::53]/dns-query"},
+            "domestic": {"address": "203.0.113.53"}
+        }
+    }))
+    .unwrap();
+    let compiled_ip_doh = compile(provider_with_direct(), Some(&ip_doh_routes));
+    let ip_doh_rules = compiled_ip_doh["routing"]["rules"].as_array().unwrap();
+    let ip_doh_idx = ip_doh_rules
+        .iter()
+        .position(|rule| {
+            rule["inboundTag"] == json!(["elarni-dns-client"])
+                && rule["ip"] == json!(["2001:db8::53"])
+                && rule["port"] == 443
+                && rule["network"] == "tcp"
+        })
+        .expect("missing IP-literal DoH TCP:443 pin rule");
+    let ip_doh_mx_idx = ip_doh_rules
+        .iter()
+        .position(|rule| {
+            rule["inboundTag"] == json!(["elarni-dns-client"])
+                && rule["ip"] == json!(["2001:db8::53"])
+                && rule["port"] == 53
+                && rule["network"] == "tcp,udp"
+        })
+        .expect("missing IP-literal DoH MX/TXT port-53 forwarding pin rule");
+    let ip_doh_direct_idx = ip_doh_rules
+        .iter()
+        .position(|rule| rule["outboundTag"] == "direct")
+        .unwrap();
+    assert!(ip_doh_idx < ip_doh_direct_idx);
+    assert!(ip_doh_mx_idx < ip_doh_direct_idx);
+    assert_eq!(ip_doh_rules[ip_doh_idx]["outboundTag"], "proxy");
+    assert_eq!(ip_doh_rules[ip_doh_mx_idx]["outboundTag"], "proxy");
+    // Verify elarni-dns outbound actually forwards non-A/AAAA queries (MX/TXT) to 2001:db8::53:53 via elarni-dns-forward -> elarni-dns-client.
+    let dns_ob = compiled_ip_doh["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ob| ob["tag"] == "elarni-dns")
+        .expect("missing elarni-dns outbound");
+    assert_eq!(dns_ob["settings"]["address"], "2001:db8::53");
+    assert_eq!(dns_ob["settings"]["port"], 53);
+    assert_eq!(
+        dns_ob["streamSettings"]["sockopt"]["dialerProxy"],
+        "elarni-dns-forward"
+    );
+
+    // IP-literal DoH WITH bootstrapIps ALSO pins port-53 MX/TXT forwarding before provider DIRECT.
+    let ip_doh_boot_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [],
+        "dnsServers": ["https://[2001:db8::53]/dns-query"],
+        "dnsPolicy": {
+            "remote": {"address": "https://[2001:db8::53]/dns-query", "bootstrapIps": ["2001:db8::54"]},
+            "domestic": {"address": "203.0.113.53"}
+        }
+    }))
+    .unwrap();
+    let compiled_ip_doh_boot = compile(provider_with_direct(), Some(&ip_doh_boot_routes));
+    let boot_rules = compiled_ip_doh_boot["routing"]["rules"].as_array().unwrap();
+    let boot_mx_idx = boot_rules
+        .iter()
+        .position(|rule| {
+            rule["inboundTag"] == json!(["elarni-dns-client"])
+                && rule["ip"] == json!(["2001:db8::53"])
+                && rule["port"] == 53
+                && rule["network"] == "tcp,udp"
+        })
+        .expect("missing port-53 MX/TXT pin for IP-literal DoH with bootstrapIps");
+    let boot_direct_idx = boot_rules
+        .iter()
+        .position(|rule| rule["outboundTag"] == "direct")
+        .unwrap();
+    assert!(boot_mx_idx < boot_direct_idx);
+    assert_eq!(boot_rules[boot_mx_idx]["outboundTag"], "proxy");
+
+    // Case B3: effective_dns_proxy preserves first-match order and supports balancerTag catch-alls.
+    let balancer_catchall_provider = json!({
+        "outbounds": [
+            node("proxy-unused", "unused.example.com"),
+            node("proxy-chosen", "chosen.example.com"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "balancers": [{"tag": "chosen-group", "selector": ["proxy-chosen"]}],
+            "rules": [
+                {"type": "field", "domain": ["full:local.example"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "balancerTag": "chosen-group"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy-unused"}
+            ]
+        }
+    });
+    let compiled_bal_plain = compile(balancer_catchall_provider.clone(), Some(&plain_routes));
+    let bal_plain_rule = compiled_bal_plain["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| {
+            rule["inboundTag"] == json!(["elarni-dns-client"])
+                && rule["ip"] == json!(["198.51.100.53"])
+        })
+        .expect("missing remote DNS rule for balancer catch-all provider");
+    assert_eq!(bal_plain_rule["balancerTag"], "chosen-group");
+    assert!(bal_plain_rule.get("outboundTag").is_none());
+
+    let compiled_bal_doh = compile(balancer_catchall_provider, Some(&doh_routes));
+    let bal_reentry = compiled_bal_doh["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["inboundTag"] == json!(["elarni-dns-reentry"]))
+        .expect("missing DoH reentry rule for balancer catch-all provider");
+    assert_eq!(bal_reentry["balancerTag"], "chosen-group");
+    assert!(bal_reentry.get("outboundTag").is_none());
+
+    // Multiple catch-all rules: first-match order wins (not last-match).
+    let multi_catchall_provider = json!({
+        "outbounds": [
+            node("proxy-first", "first.example.com"),
+            node("proxy-second", "second.example.com"),
+            node("proxy-third", "third.example.com"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy-second"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy-third"}
+            ]
+        }
+    });
+    let compiled_first_match = compile(multi_catchall_provider, Some(&plain_routes));
+    let first_match_rule = compiled_first_match["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| {
+            rule["inboundTag"] == json!(["elarni-dns-client"])
+                && rule["ip"] == json!(["198.51.100.53"])
+        })
+        .expect("missing remote DNS rule for multi catch-all provider");
+    assert_eq!(first_match_rule["outboundTag"], "proxy-second");
+
+    // Unreachable proxy catch-all AFTER a MATCH,DIRECT catch-all must NOT be chosen; falls back to first client.
+    let direct_before_dead_proxy = json!({
+        "outbounds": [
+            node("proxy-first", "first.example.com"),
+            node("proxy-dead", "dead.example.com"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy-dead"}
+            ]
+        }
+    });
+    let compiled_dead_after_direct = compile(direct_before_dead_proxy, Some(&plain_routes));
+    let dead_rule = compiled_dead_after_direct["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| {
+            rule["inboundTag"] == json!(["elarni-dns-client"])
+                && rule["ip"] == json!(["198.51.100.53"])
+        })
+        .expect("missing remote DNS rule when DIRECT precedes unreachable proxy catch-all");
+    assert_eq!(dead_rule["outboundTag"], "proxy-first");
+
+    // Case C: with failover active, remote DNS and DoH reentry rules target the failover balancer!
+    let mut failover_backup = provider_with_direct();
+    failover_backup["outbounds"][0] = node("proxy", "b.example.com");
+    let failover_rt = failover_runtime(json!([failover_backup]));
+    let failover_plain = compile_profile(
+        provider_with_direct(),
+        Some(&plain_routes),
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &failover_rt,
+        None,
+    )
+    .unwrap();
+    let balancer = failover_plain.failover.as_ref().unwrap().balancer.as_str();
+    let failover_plain_cfg: Value = serde_json::from_slice(&failover_plain.config).unwrap();
+    let pinned_plain = failover_plain_cfg["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| {
+            rule["inboundTag"] == json!(["elarni-dns-client"])
+                && rule["ip"] == json!(["198.51.100.53"])
+        })
+        .expect("missing failover remote DNS rule");
+    assert_eq!(pinned_plain["balancerTag"], balancer);
+
+    let failover_doh = compile_profile(
+        provider_with_direct(),
+        Some(&doh_routes),
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &failover_rt,
+        None,
+    )
+    .unwrap();
+    let doh_balancer = failover_doh.failover.as_ref().unwrap().balancer.as_str();
+    let failover_doh_cfg: Value = serde_json::from_slice(&failover_doh.config).unwrap();
+    let pinned_reentry = failover_doh_cfg["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["inboundTag"] == json!(["elarni-dns-reentry"]))
+        .expect("missing failover DoH reentry rule");
+    assert_eq!(pinned_reentry["balancerTag"], doh_balancer);
+
+    // Case D: HTTP primary outbound omits plain-IP UDP port-53 pin, keeps DoH TCP bootstrap.
+    let http_provider = json!({
+        "outbounds": [
+            {"tag": "http-proxy", "protocol": "http", "settings": {"servers": [{"address": "http.example.com", "port": 8080}]}},
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]}
+    });
+    let compiled_http_plain = compile(http_provider.clone(), Some(&plain_routes));
+    assert!(
+        compiled_http_plain["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["inboundTag"] != json!(["elarni-dns-client"]))
+    );
+    let compiled_http_doh = compile(http_provider, Some(&doh_routes));
+    let http_reentry = compiled_http_doh["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["inboundTag"] == json!(["elarni-dns-reentry"]))
+        .expect("HTTP primary outbound must still pin DoH TCP bootstrap");
+    assert_eq!(http_reentry["outboundTag"], "http-proxy");
+
+    // Case E: inherit_dns_settings == true preserves provider DNS without injecting synthetic rules.
+    let mut inherit_profile = provider_with_direct();
+    inherit_profile["dns"] = json!({"servers": ["192.0.2.53"]});
+    let inherit_rt = RuntimeOptions {
+        profile_dns_mode: ProfileDnsMode::Inherit,
+        ..RuntimeOptions::default()
+    };
+    let inherited = compile_profile(
+        inherit_profile,
+        None,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &inherit_rt,
+        None,
+    )
+    .unwrap();
+    let inherited_cfg: Value = serde_json::from_slice(&inherited.config).unwrap();
+    assert_eq!(inherited_cfg["dns"]["servers"], json!(["192.0.2.53"]));
+    assert!(
+        inherited_cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| {
+                rule["inboundTag"] != json!(["elarni-dns-client"])
+                    && rule["inboundTag"] != json!(["elarni-dns-reentry"])
+            })
+    );
+}
+
+#[test]
+fn r2_5_1_and_r2_5_7_finalmask_allowlist_and_send_through_stripping() {
+    use crate::compiler::compile_xray_outbound_config_with_options;
+
+    let try_mask = |mask: Value| {
+        let mut ob = node("proxy", "a.example.com");
+        ob["streamSettings"]["finalmask"] = mask;
+        compile_profile(
+            json!({"outbounds": [ob]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+    };
+
+    for bad in [
+        json!({"tcp": [{"type": "realm", "settings": {}}]}),
+        json!({"udp": [{"type": "xicmp", "settings": {}}]}),
+        json!({"udp": [{"type": "xdns", "settings": {}}]}),
+        json!({"udp": [{"type": "header-custom", "settings": {}}]}),
+        json!({"udp": [{"type": "noise", "settings": {"script": "return 1"}}]}),
+        json!({"tcp": [{"type": "unknown-mask"}]}),
+    ] {
+        assert!(
+            try_mask(bad.clone()).is_err(),
+            "expected finalmask rejection for {bad}"
+        );
+    }
+
+    for ok in [
+        json!({"udp": [{"type": "salamander", "settings": {"password": "synthetic"}}]}),
+        json!({"udp": [{"type": "udphop", "settings": {"remotePorts": "20000-20010"}}]}),
+        json!({"tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "length": "100-200"}}]}),
+        json!({"udp": [{"type": "noise", "settings": {"reset": 0}}]}),
+    ] {
+        assert!(
+            try_mask(ok.clone()).is_ok(),
+            "expected safe finalmask accepted: {ok}"
+        );
+    }
+
+    // sendThrough is stripped from both profile outbounds and standalone outbounds.
+    let mut ob = node("proxy", "a.example.com");
+    ob["sendThrough"] = json!("192.0.2.10");
+    let compiled = compile(json!({"outbounds": [ob.clone()]}), None);
+    assert!(compiled["outbounds"][0].get("sendThrough").is_none());
+
+    let routes: RouteModel =
+        serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
+    ob.as_object_mut().unwrap().remove("tag");
+    let (bytes, _) = compile_xray_outbound_config_with_options(
+        ob,
+        &routes,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &RuntimeOptions::default(),
+    )
+    .unwrap();
+    let standalone: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(standalone["outbounds"][0].get("sendThrough").is_none());
+}
+
+#[test]
+fn r2_2_9_checked_keys_and_arbitrary_header_host_map_preservation() {
+    let try_compile = |profile: Value| {
+        compile_profile(
+            profile,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+    };
+
+    for (label, profile) in [
+        (
+            "SkipFallback",
+            json!({"outbounds": [node("proxy", "a.example.com")], "dns": {"servers": [{"address": "1.1.1.1", "SkipFallback": true}]}}),
+        ),
+        ("Finalmask", {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"]["Finalmask"] = json!({});
+            json!({"outbounds": [ob]})
+        }),
+        ("QuicParams", {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"]["finalmask"] = json!({"QuicParams": {}});
+            json!({"outbounds": [ob]})
+        }),
+        ("UdpHop", {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"]["finalmask"] =
+                json!({"quicParams": {"UdpHop": {"ports": "1000-2000"}}});
+            json!({"outbounds": [ob]})
+        }),
+        ("Udp", {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"]["finalmask"] = json!({"Udp": []});
+            json!({"outbounds": [ob]})
+        }),
+        ("Ports", {
+            let mut ob = node("proxy", "a.example.com");
+            ob["streamSettings"]["finalmask"] =
+                json!({"quicParams": {"udpHop": {"Ports": "1000-2000"}}});
+            json!({"outbounds": [ob]})
+        }),
+        (
+            "Peers",
+            json!({"outbounds": [{"tag": "proxy", "protocol": "wireguard", "settings": {"secretKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=", "Peers": []}}]}),
+        ),
+        (
+            "Endpoint",
+            json!({"outbounds": [{"tag": "proxy", "protocol": "wireguard", "settings": {"secretKey": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=", "peers": [{"Endpoint": "wg.example.com:51820"}]}}]}),
+        ),
+        ("Port", {
+            let mut ob = node("proxy", "a.example.com");
+            ob["settings"].as_object_mut().unwrap().remove("port");
+            ob["settings"]["Port"] = json!(443);
+            json!({"outbounds": [ob]})
+        }),
+    ] {
+        assert!(
+            try_compile(profile).is_err(),
+            "expected miscased key rejection for {label}"
+        );
+    }
+
+    // Arbitrary HTTP header names and DNS host keys inside headers/hosts maps MUST remain allowed.
+    let mut with_headers = node("proxy", "a.example.com");
+    with_headers["streamSettings"] = json!({
+        "network": "ws",
+        "security": "tls",
+        "tlsSettings": {"serverName": "peer.example.com"},
+        "wsSettings": {
+            "path": "/ws",
+            "headers": {"Host": "cdn.example.com", "Port": "443", "Method": "GET", "Endpoint": "edge", "Interface": "v2", "Address": "/api/v1"}
+        }
+    });
+    let profile = json!({
+        "outbounds": [with_headers],
+        "dns": {
+            "servers": ["1.1.1.1"],
+            "hosts": {"Port.example": "192.0.2.1", "Method.example": "192.0.2.2"}
+        }
+    });
+    assert!(try_compile(profile).is_ok());
+}
+
+#[test]
+fn r2_2_11_per_app_server_outbound_empty_dialer_and_all_chain_paths() {
+    use crate::compiler::CompileError;
+
+    // Empty dialerProxy ("") is unchained and MUST be accepted as a per-app server target.
+    let mut empty_dialer = node("proxy", "nl.example.com");
+    empty_dialer["streamSettings"]["sockopt"] = json!({"dialerProxy": ""});
+    let ok = compile_per_app(&per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": {"outbounds": [empty_dialer]}}
+    ])));
+    assert!(ok.is_ok(), "empty dialerProxy must be accepted: {ok:?}");
+
+    // Non-string dialerProxy is rejected with InvalidOutbound.
+    let mut bad_type = node("proxy", "nl.example.com");
+    bad_type["streamSettings"]["sockopt"] = json!({"dialerProxy": 123});
+    assert_eq!(
+        compile_per_app(&per_app_runtime(json!([
+            {"process": "telegram", "target": "server", "server": {"outbounds": [bad_type]}}
+        ]))),
+        Err(CompileError::InvalidOutbound)
+    );
+
+    // Chained via downloadSettings.sockopt.dialerProxy -> PerAppTargetChained.
+    let mut dl_chained = node("proxy", "nl.example.com");
+    dl_chained["streamSettings"] = json!({
+        "network": "xhttp",
+        "xhttpSettings": {"extra": {"downloadSettings": {
+            "address": "dl.example.com", "port": 443, "network": "xhttp",
+            "sockopt": {"dialerProxy": "hop"}
+        }}}
+    });
+    assert_eq!(
+        compile_per_app(&per_app_runtime(json!([
+            {"process": "telegram", "target": "server", "server": {"outbounds": [dl_chained]}}
+        ]))),
+        Err(CompileError::PerAppTargetChained)
+    );
+
+    // Chained via tlsSettings.echSockopt.dialerProxy -> PerAppTargetChained.
+    let mut ech_chained = node("proxy", "nl.example.com");
+    ech_chained["streamSettings"]["tlsSettings"]["echSockopt"] = json!({"dialerProxy": "hop"});
+    assert_eq!(
+        compile_per_app(&per_app_runtime(json!([
+            {"process": "telegram", "target": "server", "server": {"outbounds": [ech_chained]}}
+        ]))),
+        Err(CompileError::PerAppTargetChained)
+    );
+}
+
+#[test]
+fn r2_2_15_ipv6_doh_bootstrap_strips_brackets() {
+    use crate::compiler::compile_xray_outbound_config_with_options;
+
+    let routes: RouteModel = serde_json::from_value(json!({
+        "rules": [],
+        "dnsServers": ["https://[2001:db8::1]/dns-query"],
+        "dnsPolicy": {
+            "remote": {
+                "address": "https://[2001:db8::1]/dns-query",
+                "bootstrapIps": ["2001:db8::2"]
+            },
+            "domestic": {"address": "192.0.2.53"}
+        }
+    }))
+    .unwrap();
+    let mut outbound = node("proxy", "edge.example.com");
+    outbound.as_object_mut().unwrap().remove("tag");
+    let (bytes, _) = compile_xray_outbound_config_with_options(
+        outbound,
+        &routes,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &RuntimeOptions::default(),
+    )
+    .unwrap();
+    let config: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        config["dns"]["hosts"]["2001:db8::1"],
+        json!(["2001:db8::2"])
+    );
+    assert!(config["dns"]["hosts"].get("[2001:db8::1]").is_none());
+    let bootstrap_rule = config["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["outboundTag"] == "elarni-dns-bootstrap-0")
+        .expect("missing IPv6 DoH bootstrap rule");
+    assert_eq!(bootstrap_rule["ip"], json!(["2001:db8::1"]));
+    assert!(bootstrap_rule.get("domain").is_none());
+    let bootstrap_ob = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ob| ob["tag"] == "elarni-dns-bootstrap-0")
+        .expect("missing IPv6 DoH bootstrap outbound");
+    assert_eq!(bootstrap_ob["settings"]["redirect"], "[2001:db8::2]:443");
 }

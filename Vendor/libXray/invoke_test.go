@@ -632,3 +632,44 @@ func TestInvokeRecoversFromPanicWithStructuredError(t *testing.T) {
 		t.Fatalf("panic value and stack were not logged: %q", logged)
 	}
 }
+
+func TestR2StartupProbeAndReloadRejectDuplicateJSONKeysAndRawPolicyViolations(t *testing.T) {
+	// Start a minimal valid core so ReloadRouting exercises the live reload boundary too.
+	validConfig := `{"log":{"loglevel":"none"},"outbounds":[{"tag":"direct","protocol":"freedom","settings":{}}]}`
+	if err := xray.RunXrayFromJSON(validConfig); err != nil {
+		t.Fatalf("RunXrayFromJSON valid config failed: %v", err)
+	}
+	defer func() { _ = xray.StopXray() }()
+
+	badConfigs := map[string]string{
+		"duplicate streamSettings":      `{"log":{"loglevel":"none"},"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"},"streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificateFile":"/etc/passwd"}]}},"streamSettings":{"security":"tls","tlsSettings":{"serverName":"example.com"}}}]}`,
+		"duplicate tlsSettings":         `{"log":{"loglevel":"none"},"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"},"streamSettings":{"security":"tls","tlsSettings":{"masterKeyLog":"/tmp/keys.log"},"tlsSettings":{"serverName":"example.com"}}}]}`,
+		"observatory wildcard":          `{"log":{"loglevel":"none"},"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}},{"tag":"direct","protocol":"freedom","settings":{}}],"observatory":{"subjectSelector":[""],"probeURL":"https://probe.example.com"}}`,
+		"wireguard missing noKernelTun": `{"log":{"loglevel":"none"},"outbounds":[{"tag":"proxy","protocol":"wireguard","settings":{"secretKey":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=","address":["10.0.0.2/32"],"peers":[{"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","endpoint":"127.0.0.1:51820"}]}}]}`,
+	}
+	for name, raw := range badConfigs {
+		t.Run(name, func(t *testing.T) {
+			if instance, err := xray.StartXrayFromJSON(raw); err == nil {
+				_ = instance.Close()
+				t.Fatalf("StartXrayFromJSON unexpectedly accepted %s", name)
+			}
+			if err := xray.ReloadRouting(raw); err == nil {
+				t.Fatalf("ReloadRouting unexpectedly accepted %s", name)
+			}
+			if _, _, _, err := xray.PingJSONWithPreparation(
+				context.Background(),
+				raw,
+				2,
+				"https://example.com",
+				"socks5://127.0.0.1:1080",
+				"HEAD",
+				"",
+				"",
+				1,
+				nil,
+			); err == nil {
+				t.Fatalf("PingJSONWithPreparation unexpectedly accepted %s", name)
+			}
+		})
+	}
+}

@@ -2,6 +2,7 @@ package share
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -140,9 +141,20 @@ type ClashProxyXhttpOptsDownloadSettings struct {
 }
 
 func tryToParseClashYaml(text string) (*conf.Config, error) {
-	var clash ClashYaml
-	if err := yaml.Unmarshal([]byte(text), &clash); err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(text), &doc); err != nil {
 		return nil, err
+	}
+	budget := maxClashExpandedNodes
+	if !clashNodesWithin(&doc, &budget) {
+		return nil, fmt.Errorf("invalid Clash profile: aliases expand too far")
+	}
+	var clash ClashYaml
+	if err := doc.Decode(&clash); err != nil {
+		return nil, err
+	}
+	if len(clash.Proxies) > maxImportedProfiles {
+		return nil, fmt.Errorf("expected 1 to 1024 client profiles")
 	}
 	config := clash.toXrayConfig()
 	if len(config.OutboundConfigs) == 0 {
@@ -240,7 +252,11 @@ func (proxy ClashProxy) shadowsocksOutbound() (*conf.OutboundDetourConfig, error
 		if host == "" {
 			host = "bing.com"
 		}
-		stream, err := simpleObfsStream([]string{"obfs=" + proxy.PluginOpts.Mode, "obfs-host=" + host})
+		opts := []string{"obfs=" + proxy.PluginOpts.Mode, "obfs-host=" + host}
+		if proxy.PluginOpts.Path != "" {
+			opts = append(opts, "obfs-uri="+proxy.PluginOpts.Path)
+		}
+		stream, err := simpleObfsStream(opts)
 		if err != nil {
 			return nil, err
 		}
@@ -505,19 +521,29 @@ var clashRate = regexp.MustCompile(`^(\d+)\s*([KMGT]?)([Bb])ps$`)
 // ignores any other form.
 func clashBandwidth(rate string) string {
 	if n, err := strconv.Atoi(rate); err == nil {
+		if n <= 0 {
+			return ""
+		}
 		rate = strconv.Itoa(n) + " Mbps"
 	}
 	m := clashRate.FindStringSubmatch(rate)
 	if m == nil {
 		return ""
 	}
-	bits, _ := strconv.ParseUint(m[1], 10, 64)
-	bits *= map[string]uint64{"": 1, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}[m[2]]
-	if m[3] == "B" {
-		bits *= 8
-	}
-	if bits == 0 {
+	bits, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil || bits == 0 {
 		return ""
+	}
+	mult := map[string]uint64{"": 1, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}[m[2]]
+	if bits > math.MaxUint64/mult {
+		return ""
+	}
+	bits *= mult
+	if m[3] == "B" {
+		if bits > math.MaxUint64/8 {
+			return ""
+		}
+		bits *= 8
 	}
 	return strconv.FormatUint(bits, 10)
 }
@@ -666,11 +692,15 @@ func parseInt32RangeString(s string) (*conf.Int32Range, error) {
 	if err != nil {
 		return nil, err
 	}
+	if left < math.MinInt32 || left > math.MaxInt32 || right < math.MinInt32 || right > math.MaxInt32 {
+		return nil, fmt.Errorf("range out of int32 bounds: %s", s)
+	}
+	lo, hi := int32(min(left, right)), int32(max(left, right))
 	return &conf.Int32Range{
 		Left:  int32(left),
 		Right: int32(right),
-		From:  int32(left),
-		To:    int32(right),
+		From:  lo,
+		To:    hi,
 	}, nil
 }
 
