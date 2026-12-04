@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -219,6 +220,20 @@ void main() {
       expect(os.current, {'user': 'pac'});
       expect(await backup.exists(), isFalse);
     });
+
+    test(
+      'explicit release bypasses the 30-second failure throttle immediately',
+      () async {
+        await session.sync(10891);
+        os.readFailure = const OSError('gsettings failed');
+        expect(await session.sync(null), 'system_proxy_restore_failed');
+        os.readFailure = null;
+        now = const Duration(seconds: 1);
+        expect(await session.release(), isNull);
+        expect(os.current, {'user': 'pac'});
+        expect(await backup.exists(), isFalse);
+      },
+    );
 
     test(
       'a setting another program changed is read back every 30 seconds, set again and reported once',
@@ -639,6 +654,92 @@ void main() {
         run: (command, args) async => ProcessResult(0, 1, '', 'no schema'),
       );
       await expectLater(linux.point(10891, const []), throwsA(isA<OSError>()));
+    });
+
+    test(
+      'Plasma restores GNOME and KDE independently and retains backup on partial failure',
+      () async {
+        var failKdeWrite = false;
+        Future<ProcessResult> guardedRun(
+          String command,
+          List<String> args,
+        ) async {
+          if (failKdeWrite && command.startsWith('kwriteconfig')) {
+            return ProcessResult(0, 1, '', 'kwriteconfig failed');
+          }
+          return run(command, args);
+        }
+
+        final plasma = LinuxSystemProxy(
+          const {'XDG_CURRENT_DESKTOP': 'KDE', 'KDE_SESSION_VERSION': '6'},
+          run: guardedRun,
+        );
+        final plasmaBackup = File('${temporary.path}/plasma-proxy.json');
+        final plasmaSession = SystemProxySession(plasma, plasmaBackup);
+
+        // User starts with distinct GNOME and KDE settings.
+        gsettings['org.gnome.system.proxy mode'] = "'none'";
+        kioslaverc['ProxyType'] = '0';
+        kioslaverc['httpProxy'] = '';
+        expect(await plasmaSession.sync(10891), isNull);
+        expect(gsettings['org.gnome.system.proxy mode'], "'manual'");
+        expect(kioslaverc['ProxyType'], '1');
+        expect(kioslaverc['httpProxy'], 'http://127.0.0.1:10891');
+
+        // Case 1: User manually changed GNOME while KDE still points at Elarni.
+        // Restore must still restore KDE without clobbering user's new GNOME setting.
+        gsettings['org.gnome.system.proxy mode'] = "'auto'";
+        expect(plasma.pointsAt(await plasma.read(), 10891), isTrue);
+        expect(await plasmaSession.release(), isNull);
+        expect(gsettings['org.gnome.system.proxy mode'], "'auto'");
+        expect(kioslaverc['ProxyType'], '0');
+        expect(kioslaverc['httpProxy'], '');
+        expect(await plasmaBackup.exists(), isFalse);
+
+        // Case 2: User manually changed KDE while GNOME still points at Elarni.
+        // Restore must restore GNOME without clobbering user's new KDE setting.
+        gsettings['org.gnome.system.proxy mode'] = "'none'";
+        kioslaverc['ProxyType'] = '0';
+        expect(await plasmaSession.sync(10891), isNull);
+        kioslaverc['ProxyType'] = '2';
+        kioslaverc['httpProxy'] = 'http://corp.proxy:8080';
+        expect(await plasmaSession.release(), isNull);
+        expect(gsettings['org.gnome.system.proxy mode'], "'none'");
+        expect(kioslaverc['ProxyType'], '2');
+        expect(kioslaverc['httpProxy'], 'http://corp.proxy:8080');
+        expect(await plasmaBackup.exists(), isFalse);
+
+        // Case 3: GNOME restores, KDE fails -> backup is retained and retry restores KDE.
+        kioslaverc['ProxyType'] = '0';
+        kioslaverc['httpProxy'] = '';
+        expect(await plasmaSession.sync(10891), isNull);
+        failKdeWrite = true;
+        expect(
+          await plasmaSession.release(),
+          'system_proxy_restore_failed',
+        );
+        expect(gsettings['org.gnome.system.proxy mode'], "'none'");
+        expect(kioslaverc['httpProxy'], 'http://127.0.0.1:10891');
+        expect(await plasmaBackup.exists(), isTrue);
+
+        // User edits GNOME before retry; retry restores KDE and spares GNOME.
+        failKdeWrite = false;
+        gsettings['org.gnome.system.proxy mode'] = "'auto'";
+        expect(await plasmaSession.release(), isNull);
+        expect(gsettings['org.gnome.system.proxy mode'], "'auto'");
+        expect(kioslaverc['ProxyType'], '0');
+        expect(kioslaverc['httpProxy'], '');
+        expect(await plasmaBackup.exists(), isFalse);
+      },
+    );
+
+    test('a hung command times out instead of blocking teardown', () async {
+      final linux = LinuxSystemProxy(
+        const {},
+        run: (command, args) => Completer<ProcessResult>().future,
+        timeout: const Duration(milliseconds: 50),
+      );
+      await expectLater(linux.read(), throwsA(isA<OSError>()));
     });
   });
 

@@ -177,6 +177,75 @@ void main() {
     expect(asked, ['importClient', 'importClient']);
   });
 
+  test(
+    'external connect, open and toggle links require confirmation and decline in headless mode',
+    () async {
+      final asked = <String>[];
+      final ioCalls = <String>[];
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        catalogIO: (method, _) async {
+          ioCalls.add(method);
+          throw PlatformException(code: 'storage_busy');
+        },
+        platformIO: (_, _) async => {},
+        confirmLink: (prompt) async {
+          asked.add(prompt);
+          return false;
+        },
+      );
+      addTearDown(proxy.dispose);
+      await proxy.handleLinks([
+        'elarni://connect',
+        'elarni://open',
+        'elarni://toggle',
+      ]);
+      expect(asked, ['connect', 'connect', 'connect']);
+      expect(ioCalls, isEmpty);
+
+      // Headless (confirmLink: null) declines external connect/open/toggle links.
+      final headlessCalls = <String>[];
+      final headless = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        unattended: true,
+        catalogIO: (method, _) async {
+          headlessCalls.add(method);
+          throw PlatformException(code: 'storage_busy');
+        },
+        platformIO: (_, _) async => {},
+      );
+      addTearDown(headless.dispose);
+      await headless.handleLinks([
+        'elarni://connect',
+        'elarni://open',
+        'elarni://toggle',
+      ]);
+      expect(headlessCalls, isEmpty);
+
+      // Disposing while the connect confirmation dialog is open aborts cleanly.
+      final gate = Completer<bool>();
+      final disposedCalls = <String>[];
+      final dying = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        catalogIO: (method, _) async {
+          disposedCalls.add(method);
+          throw PlatformException(code: 'storage_busy');
+        },
+        platformIO: (_, _) async => {},
+        confirmLink: (_) => gate.future,
+      );
+      final pending = dying.handleLinks(['elarni://connect']);
+      await pumpEventQueue();
+      await dying.dispose();
+      gate.complete(true);
+      await pending;
+      expect(disposedCalls, isEmpty);
+    },
+  );
+
   // The proxy setting and its backup belong to the instance that holds the
   // catalog; a second one is refused before it may "recover" them.
   test('a refused second instance leaves the system proxy alone', () async {

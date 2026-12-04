@@ -81,6 +81,34 @@ void main() {
   });
 
   test(
+    'a proxy release that hangs or throws still runs close and lets the app exit',
+    () async {
+      final hungCalls = <String>[];
+      final hungResponse = await quitDesktop(
+        () {
+          hungCalls.add('release');
+          return Completer<void>().future;
+        },
+        () async => hungCalls.add('close'),
+        timeout: const Duration(milliseconds: 20),
+      );
+      expect(hungCalls, ['release', 'close']);
+      expect(hungResponse, AppExitResponse.exit);
+
+      final failCalls = <String>[];
+      final failResponse = await quitDesktop(
+        () async {
+          failCalls.add('release');
+          throw StateError('gsettings hung');
+        },
+        () async => failCalls.add('close'),
+      );
+      expect(failCalls, ['release', 'close']);
+      expect(failResponse, AppExitResponse.exit);
+    },
+  );
+
+  test(
     'a quit asks the window first, and only then gives the proxy back',
     () async {
       final calls = <String>[];

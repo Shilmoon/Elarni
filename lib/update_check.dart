@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -54,11 +55,18 @@ List<UpdateAsset> parseUpdateAssets(String body) {
 }
 
 bool isHttpsURL(String value) {
+  if (value.isEmpty || value.length > 2048) return false;
+  for (var i = 0; i < value.length; i++) {
+    final code = value.codeUnitAt(i);
+    if (code <= 0x20 || code == 0x7f || code == 0x22 || code == 0x27) {
+      return false;
+    }
+  }
   final uri = Uri.tryParse(value);
-  return value.length <= 2048 &&
-      uri != null &&
+  return uri != null &&
       uri.isScheme('https') &&
-      uri.host.isNotEmpty;
+      uri.host.isNotEmpty &&
+      uri.userInfo.isEmpty;
 }
 
 /// Dotted numbers, an optional leading v and an ignored `+build`; anything
@@ -91,32 +99,58 @@ Future<String> Function(Uri url) updateFeedFetch = fetchUpdateFeed;
 
 /// A plain GET that carries no device ID. It takes the system's route, so it
 /// goes through the tunnel while the VPN is on.
-Future<String> fetchUpdateFeed(Uri url) async {
-  final client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 10)
+Future<String> fetchUpdateFeed(
+  Uri url, {
+  Duration timeout = const Duration(seconds: 30),
+  HttpClient Function()? clientFactory,
+}) async {
+  final client = (clientFactory ?? HttpClient.new)()
+    ..connectionTimeout = timeout < const Duration(seconds: 10)
+        ? timeout
+        : const Duration(seconds: 10)
     ..userAgent = 'Elarni';
+  final elapsed = Stopwatch()..start();
+  var timedOut = false;
+  final killer = Timer(timeout, () {
+    timedOut = true;
+    client.close(force: true);
+  });
+  Duration remaining() {
+    final left = timeout - elapsed.elapsed;
+    if (left <= Duration.zero) {
+      timedOut = true;
+      client.close(force: true);
+      throw TimeoutException('The update feed timed out.', timeout);
+    }
+    return left < const Duration(seconds: 10)
+        ? left
+        : const Duration(seconds: 10);
+  }
+
   try {
     var target = url;
     for (var redirects = 0; redirects <= 5; redirects++) {
       if (!isHttpsURL(target.toString()))
         throw const FormatException('The update feed must use https.');
-      final request = await client.getUrl(target)
+      final request = await client.getUrl(target).timeout(remaining())
         ..followRedirects = false;
-      final response = await request.close().timeout(
-        const Duration(seconds: 10),
-      );
+      final response = await request.close().timeout(remaining());
       final location = response.headers.value(HttpHeaders.locationHeader);
       if (response.isRedirect && location != null) {
-        await response.drain<void>();
+        // Cancel without draining an unbounded redirect body.
+        await response.listen((_) {}).cancel().timeout(remaining());
         target = target.resolve(location);
         continue;
       }
       if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>();
         throw HttpException('HTTP ${response.statusCode}', uri: target);
       }
       final body = BytesBuilder(copy: false);
-      await for (final chunk in response.timeout(const Duration(seconds: 10))) {
+      await for (final chunk in response.timeout(remaining())) {
+        if (elapsed.elapsed >= timeout) {
+          timedOut = true;
+          throw TimeoutException('The update feed timed out.', timeout);
+        }
         body.add(chunk);
         // A GitHub release reply with its asset list runs past 64 KB.
         if (body.length > 1024 * 1024)
@@ -125,7 +159,13 @@ Future<String> fetchUpdateFeed(Uri url) async {
       return utf8.decode(body.takeBytes());
     }
     throw HttpException('Too many redirects', uri: url);
+  } on Object {
+    if (timedOut) {
+      throw TimeoutException('The update feed timed out.', timeout);
+    }
+    rethrow;
   } finally {
+    killer.cancel();
     client.close(force: true);
   }
 }

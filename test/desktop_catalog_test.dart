@@ -641,18 +641,19 @@ void main() {
       );
     });
 
-    test('of the device itself follows the backup\'s IDs as before, '
-        'comparing no configurations', () {
+    test('of the device itself follows visible backup IDs without comparing '
+        'configurations, and never maps per-app targets onto hidden nodes', () {
       final catalog = catalogOf(
         [
           source(
             'mine',
-            [node('device-a', 'a.example')],
+            [node('device-a', 'a.example'), node('device-b', 'b.example')],
             [node('device-h', 'h.example')],
           ),
         ],
         {
           'telegram.exe': 'node:device-a',
+          'browser.exe': 'node:device-b',
           'game.exe': 'node:device-h',
           'mail.exe': 'direct',
         },
@@ -662,11 +663,133 @@ void main() {
       catalog.restoreBackup(backup);
       expect(catalog.settings.perAppTargets, {
         'telegram.exe': 'node:${restoredID(catalog, 'device-a')}',
-        'game.exe': 'node:${restoredID(catalog, 'device-h')}',
+        'browser.exe': 'node:${restoredID(catalog, 'device-b')}',
+        // Even though device-h kept the same backup ID in hiddenNodes,
+        // per-app targets must never point at a hidden node.
+        'game.exe': 'routing',
         'mail.exe': 'direct',
       });
+      expect(catalog.missingPerAppTargets(catalog.settings), isEmpty);
+      expect(
+        catalog.perAppTargets(catalog.settings).map((t) => [t['process'], t['target']]),
+        [
+          ['telegram.exe', 'server'],
+          ['browser.exe', 'server'],
+          ['game.exe', 'routing'],
+          ['mail.exe', 'direct'],
+        ],
+      );
+      // Visible same-device nodes match by direct ID without identity fallback;
+      // only the hidden target fell through to check whether a visible copy existed.
+      final visibleOnly = catalogOf(
+        [
+          source('mine', [
+            node('device-a', 'a.example'),
+            node('device-b', 'b.example'),
+          ]),
+        ],
+        {'telegram.exe': 'node:device-a', 'browser.exe': 'node:device-b'},
+      );
+      final visibleBackup = visibleOnly.backup().document;
+      identities = 0;
+      visibleOnly.restoreBackup(visibleBackup);
       expect(identities, 0);
     });
+
+    test(
+      'chainedPerAppTargets ignores empty dialerProxy and detects echSockopt and downloadSettings chaining',
+      () {
+        final targets = <CatalogMap>[
+          {
+            'process': 'empty.exe',
+            'target': 'server',
+            'server': {
+              'outbounds': [
+                {
+                  'streamSettings': {
+                    'sockopt': {'dialerProxy': ''},
+                  },
+                },
+              ],
+            },
+          },
+          {
+            'process': 'direct-chain.exe',
+            'target': 'server',
+            'server': {
+              'outbounds': [
+                {
+                  'streamSettings': {
+                    'sockopt': {'dialerProxy': 'relay'},
+                  },
+                },
+              ],
+            },
+          },
+          {
+            'process': 'ech-chain.exe',
+            'target': 'server',
+            'server': {
+              'outbounds': [
+                {
+                  'streamSettings': {
+                    'tlsSettings': {
+                      'echSockopt': {'dialerProxy': 'relay'},
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          {
+            'process': 'xhttp-chain.exe',
+            'target': 'server',
+            'server': {
+              'outbounds': [
+                {
+                  'streamSettings': {
+                    'network': 'xhttp',
+                    'xhttpSettings': {
+                      'extra': {
+                        'downloadSettings': {
+                          'sockopt': {'dialerProxy': 'relay'},
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          {
+            'process': 'xhttp-penetrate.exe',
+            'target': 'server',
+            'server': {
+              'outbounds': [
+                {
+                  'streamSettings': {
+                    'network': 'xhttp',
+                    'sockopt': {'penetrate': true},
+                    'xhttpSettings': {
+                      'extra': {
+                        'downloadSettings': {
+                          'sockopt': {'dialerProxy': 'relay'},
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        ];
+        expect(DesktopCatalog.chainedPerAppTargets(targets), [
+          'direct-chain.exe',
+          'ech-chain.exe',
+          'xhttp-chain.exe',
+        ]);
+      },
+    );
 
     // A rule left on a server that is not there failed every Connect; with no
     // target at all, Bypass would send its app around the VPN.

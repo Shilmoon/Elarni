@@ -277,6 +277,7 @@
   "usageTime": "Time",
   "usageData": "Data",
   "desktopStatusNotUpdated": "Desktop status could not be updated.",
+  "linkAsksConnect": "A link asks Elarni to connect.",
   "linkAsksDisconnect": "A link asks Elarni to disconnect.",
   "linkImportsRoutingProfile": "A link wants to import a routing profile.",
   "linkImportsClientProfile": "A link wants to import a client profile.",

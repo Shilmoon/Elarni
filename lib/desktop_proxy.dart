@@ -390,11 +390,6 @@ final class DesktopProxy {
           final stop =
               action == ConnectionAction.disconnect ||
               action == ConnectionAction.toggle && _automation.intent;
-          if (stop && await _confirmLink?.call('disconnect') != true) continue;
-          if (!stop) {
-            await _operation?.future;
-            if (_disposed || generation != _linkStopGeneration) continue;
-          }
           if (!stop &&
               {
                 'connected',
@@ -403,6 +398,20 @@ final class DesktopProxy {
                 'reasserting',
               }.contains(_state))
             continue;
+          if (await _confirmLink?.call(stop ? 'disconnect' : 'connect') != true)
+            continue;
+          if (_disposed) return;
+          if (!stop) {
+            await _operation?.future;
+            if (_disposed || generation != _linkStopGeneration) continue;
+            if ({
+              'connected',
+              'connecting',
+              'reconnecting',
+              'reasserting',
+            }.contains(_state))
+              continue;
+          }
           await _invoke(stop ? 'disconnect' : 'connect', {});
           continue;
         }
@@ -412,7 +421,9 @@ final class DesktopProxy {
             ) !=
             true)
           continue;
+        if (_disposed) return;
         await _operation?.future;
+        if (_disposed) return;
         await _invoke(routing ? 'importRouting' : 'importClientProfiles', {
           'content': value,
         });
@@ -1060,7 +1071,7 @@ final class DesktopProxy {
   /// long, and the OS proxy must not outlive its listener.
   Future<void> releaseSystemProxy() async {
     _proxyReleased = true;
-    await _syncSystemProxy();
+    await _syncSystemProxy(force: true);
   }
 
   // The OS proxy follows a running System proxy session, restarts included:
@@ -1072,7 +1083,7 @@ final class DesktopProxy {
   // session is down against the user's wish. Apps that follow the setting
   // then get no connection instead of a direct one, until a reconnect, a
   // disconnect or a quit.
-  Future<void> _syncSystemProxy() async {
+  Future<void> _syncSystemProxy({bool force = false}) async {
     final settings = _catalog?.settings;
     final wanted =
         !_disposed &&
@@ -1092,6 +1103,7 @@ final class DesktopProxy {
         };
     final code = await _systemProxy?.sync(
       _proxyPort = wanted ? settings.httpPort : null,
+      force: force,
     );
     if (code != null) _listener?.call(code);
   }
@@ -1129,7 +1141,7 @@ final class DesktopProxy {
     if (_disposed) return;
     // Commands are refused from here on; only this stop still reaches the helper.
     _disposed = true;
-    await _syncSystemProxy();
+    await _syncSystemProxy(force: true);
     _timer?.cancel();
     _initRetry?.cancel();
     _automationTimer?.cancel();

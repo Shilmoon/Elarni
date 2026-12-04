@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -25,8 +26,11 @@ import (
 // broker. It runs from the protected helper copy and serves only brokers of
 // the same build, so what the helper trusts is unchanged.
 const (
-	vpnServiceName = "ElarniVPN"
-	vpnServicePipe = `\\.\pipe\Elarni-VPN-Service`
+	vpnServiceName    = "ElarniVPN"
+	vpnServicePipe    = `\\.\pipe\Elarni-VPN-Service`
+	maxServiceWorkers = 8
+	vpnChildAccess    = windows.SYNCHRONIZE | windows.PROCESS_TERMINATE | windows.PROCESS_QUERY_LIMITED_INFORMATION
+	updateChildAccess = windows.SYNCHRONIZE | windows.PROCESS_QUERY_LIMITED_INFORMATION
 )
 
 var errVPNServiceUnavailable = errors.New("vpn_service_unavailable")
@@ -47,19 +51,102 @@ type vpnServiceHooks struct {
 	own    string // this build's digest
 	start  func(pipe string, broker uint32) (windows.Handle, error)
 	clear  func() error
-	update func(directory string) (windows.Handle, error)
+	update func(directory string, caller uint32) (windows.Handle, error)
 }
 
 // replyWithChild gives the broker a handle to the helper the service started for it.
-func replyWithChild(client, child windows.Handle) (serviceReply, windows.Handle) {
+func replyWithChild(client, child windows.Handle, access uint32) (serviceReply, windows.Handle) {
 	var target windows.Handle
-	if err := windows.DuplicateHandle(windows.CurrentProcess(), child, client, &target,
-		windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, 0); err != nil {
+	if err := windows.DuplicateHandle(windows.CurrentProcess(), child, client, &target, access, false, 0); err != nil {
 		windows.TerminateProcess(child, 1)
 		windows.CloseHandle(child)
 		return serviceReply{Error: "vpn_service_failed"}, 0
 	}
 	return serviceReply{Handle: uint64(target)}, child
+}
+
+type serviceChildSlot struct {
+	pending bool
+	handle  windows.Handle
+}
+
+// serviceLimiter enforces per-SID active VPN child and global active update child caps.
+type serviceLimiter struct {
+	mu     sync.Mutex
+	vpn    map[string]*serviceChildSlot
+	update serviceChildSlot
+}
+
+func newServiceLimiter() *serviceLimiter {
+	return &serviceLimiter{vpn: map[string]*serviceChildSlot{}}
+}
+
+func (l *serviceLimiter) reserveVPN(sid string) (func(windows.Handle) error, func(), bool) {
+	l.mu.Lock()
+	slot := l.vpn[sid]
+	if slot == nil {
+		slot = &serviceChildSlot{}
+		l.vpn[sid] = slot
+	}
+	l.mu.Unlock()
+	return l.reserve(slot)
+}
+
+func (l *serviceLimiter) reserveUpdate() (func(windows.Handle) error, func(), bool) {
+	return l.reserve(&l.update)
+}
+
+func (l *serviceLimiter) reserve(slot *serviceChildSlot) (func(windows.Handle) error, func(), bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if slot.pending {
+		return nil, nil, false
+	}
+	if slot.handle != 0 {
+		state, err := windows.WaitForSingleObject(slot.handle, 0)
+		if err == nil && state == uint32(windows.WAIT_TIMEOUT) {
+			return nil, nil, false
+		}
+		windows.CloseHandle(slot.handle)
+		slot.handle = 0
+	}
+	slot.pending = true
+	commit := func(child windows.Handle) error {
+		var watch windows.Handle
+		if err := windows.DuplicateHandle(windows.CurrentProcess(), child, windows.CurrentProcess(), &watch, windows.SYNCHRONIZE, false, 0); err != nil {
+			return err
+		}
+		l.mu.Lock()
+		slot.pending = false
+		slot.handle = watch
+		l.mu.Unlock()
+		return nil
+	}
+	release := func() {
+		l.mu.Lock()
+		slot.pending = false
+		if slot.handle != 0 {
+			windows.CloseHandle(slot.handle)
+			slot.handle = 0
+		}
+		l.mu.Unlock()
+	}
+	return commit, release, true
+}
+
+func (l *serviceLimiter) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, slot := range l.vpn {
+		if slot.handle != 0 {
+			windows.CloseHandle(slot.handle)
+			slot.handle = 0
+		}
+	}
+	if l.update.handle != 0 {
+		windows.CloseHandle(l.update.handle)
+		l.update.handle = 0
+	}
 }
 
 // canonicalUserSID admits only account SIDs (local, domain and Entra ID ones);
@@ -148,19 +235,64 @@ func serveVPNService(name string, users []string, hooks vpnServiceHooks, stop wi
 		return err
 	}
 	defer windows.CloseHandle(event)
+	limiter := newServiceLimiter()
+	defer limiter.close()
+	workers := make(chan struct{}, maxServiceWorkers)
+	var wg sync.WaitGroup
+	var pipesMu sync.Mutex
+	activePipes := map[*os.File]struct{}{}
+	stopping := false
+	trackPipe := func(pipe *os.File) (func(), bool) {
+		pipesMu.Lock()
+		defer pipesMu.Unlock()
+		if stopping {
+			return nil, false
+		}
+		activePipes[pipe] = struct{}{}
+		return func() {
+			pipesMu.Lock()
+			delete(activePipes, pipe)
+			pipesMu.Unlock()
+		}, true
+	}
+	shutdownWorkers := func() {
+		pipesMu.Lock()
+		stopping = true
+		for pipe := range activePipes {
+			windows.CancelIoEx(windows.Handle(pipe.Fd()), nil)
+			windows.DisconnectNamedPipe(windows.Handle(pipe.Fd()))
+			_ = pipe.Close()
+		}
+		pipesMu.Unlock()
+		wg.Wait()
+	}
 	ready()
 	for {
 		connected, err := awaitServiceClient(handle, event, stop)
 		if !connected {
 			windows.CloseHandle(handle)
+			shutdownWorkers()
 			return err
 		}
 		next, err := create(0)
 		if err != nil {
 			windows.CloseHandle(handle)
+			shutdownWorkers()
 			return err
 		}
-		answerServiceClient(handle, users, hooks)
+		select {
+		case workers <- struct{}{}:
+			wg.Add(1)
+			go func(clientHandle windows.Handle) {
+				defer func() {
+					<-workers
+					wg.Done()
+				}()
+				answerServiceClient(clientHandle, users, hooks, limiter, trackPipe)
+			}(handle)
+		default:
+			windows.CloseHandle(handle)
+		}
 		handle = next
 	}
 }
@@ -190,10 +322,17 @@ func awaitServiceClient(handle, event, stop windows.Handle) (bool, error) {
 	return false, err
 }
 
-func answerServiceClient(handle windows.Handle, users []string, hooks vpnServiceHooks) {
+func answerServiceClient(handle windows.Handle, users []string, hooks vpnServiceHooks, limiter *serviceLimiter, track func(*os.File) (func(), bool)) {
 	pipe := os.NewFile(uintptr(handle), "elarni-vpn-service")
 	defer pipe.Close()
-	// A stalled broker holds up the next one only briefly.
+	if track != nil {
+		untrack, ok := track(pipe)
+		if !ok {
+			return
+		}
+		defer untrack()
+	}
+	// A stalled broker holds up its worker slot only briefly.
 	if pipe.SetDeadline(time.Now().Add(5*time.Second)) != nil {
 		return
 	}
@@ -201,7 +340,7 @@ func answerServiceClient(handle windows.Handle, users []string, hooks vpnService
 	if readFrame(pipe, &request) != nil {
 		return
 	}
-	reply, child := answerServiceRequest(handle, users, hooks, request)
+	reply, child, rollback := answerServiceRequest(handle, users, hooks, limiter, request)
 	if child != 0 {
 		defer windows.CloseHandle(child)
 	}
@@ -209,75 +348,114 @@ func answerServiceClient(handle windows.Handle, users []string, hooks vpnService
 		if child != 0 {
 			windows.TerminateProcess(child, 1)
 		}
+		if rollback != nil {
+			rollback()
+		}
 		return
 	}
 	// The broker closes its end once it has read the reply.
 	pipe.Read(make([]byte, 1))
 }
 
-// answerServiceRequest also returns the started helper, which the caller ends
-// if the reply cannot be delivered.
-func answerServiceRequest(handle windows.Handle, users []string, hooks vpnServiceHooks, request serviceRequest) (serviceReply, windows.Handle) {
+// answerServiceRequest also returns the started helper and a rollback hook, which the
+// caller invokes if the reply cannot be delivered.
+func answerServiceRequest(handle windows.Handle, users []string, hooks vpnServiceHooks, limiter *serviceLimiter, request serviceRequest) (serviceReply, windows.Handle, func()) {
 	rejected := serviceReply{Error: "vpn_service_rejected"}
 	var pid uint32
 	if windows.GetNamedPipeClientProcessId(handle, &pid) != nil {
-		return rejected, 0
+		return rejected, 0, nil
 	}
 	client, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_DUP_HANDLE, false, pid)
 	if err != nil {
-		return rejected, 0
+		return rejected, 0, nil
 	}
 	defer windows.CloseHandle(client)
 	var token windows.Token
 	if windows.OpenProcessToken(client, windows.TOKEN_QUERY, &token) != nil {
-		return rejected, 0
+		return rejected, 0, nil
 	}
 	user, err := token.GetTokenUser()
 	token.Close()
-	if err != nil || !slices.Contains(users, user.User.Sid.String()) {
-		return rejected, 0
+	if err != nil {
+		return rejected, 0, nil
+	}
+	sid := user.User.Sid.String()
+	if !slices.Contains(users, sid) {
+		return rejected, 0, nil
 	}
 	image := make([]uint16, 32768)
 	length := uint32(len(image))
 	if windows.QueryFullProcessImageName(client, 0, &image[0], &length) != nil {
-		return rejected, 0
+		return rejected, 0, nil
 	}
 	digest, err := fileDigest(windows.UTF16ToString(image[:length]))
 	if err != nil {
-		return rejected, 0
+		return rejected, 0, nil
 	}
 	// Another build's broker asks for consent; its helper install re-points the service.
 	if digest != hooks.own {
-		return serviceReply{Error: "vpn_service_outdated"}, 0
+		return serviceReply{Error: "vpn_service_outdated"}, 0, nil
 	}
 	switch request.Action {
 	case "clearGuard":
 		if hooks.clear() != nil {
-			return serviceReply{Error: "vpn_service_failed"}, 0
+			return serviceReply{Error: "vpn_service_failed"}, 0, nil
 		}
-		return serviceReply{}, 0
+		return serviceReply{}, 0, nil
 	case "start":
 		// The helper's arguments are only this pipe name and the broker's PID.
 		if !strings.HasPrefix(request.Pipe, vpnPipePrefix) || !assetRevision.MatchString(strings.TrimPrefix(request.Pipe, vpnPipePrefix)) {
-			return rejected, 0
+			return rejected, 0, nil
+		}
+		commit, release, ok := limiter.reserveVPN(sid)
+		if !ok {
+			return serviceReply{Error: "vpn_service_busy"}, 0, nil
 		}
 		child, err := hooks.start(request.Pipe, pid)
 		if err != nil {
-			return serviceReply{Error: "vpn_service_failed"}, 0
+			release()
+			return serviceReply{Error: "vpn_service_failed"}, 0, nil
 		}
-		return replyWithChild(client, child)
+		reply, child := replyWithChild(client, child, vpnChildAccess)
+		if child == 0 {
+			release()
+			return reply, 0, nil
+		}
+		if err := commit(child); err != nil {
+			windows.TerminateProcess(child, 1)
+			windows.CloseHandle(child)
+			release()
+			return serviceReply{Error: "vpn_service_failed"}, 0, nil
+		}
+		return reply, child, release
 	case "update":
 		// The helper trusts nothing in the directory but the release key's signature.
 		if hooks.update == nil || !updateArgument(request.Directory) {
-			return rejected, 0
+			return rejected, 0, nil
 		}
-		child, err := hooks.update(request.Directory)
+		commit, release, ok := limiter.reserveUpdate()
+		if !ok {
+			return serviceReply{Error: "vpn_service_busy"}, 0, nil
+		}
+		child, err := hooks.update(request.Directory, pid)
 		if err != nil {
-			return serviceReply{Error: "vpn_service_failed"}, 0
+			release()
+			return serviceReply{Error: "vpn_service_failed"}, 0, nil
 		}
-		return replyWithChild(client, child)
+		reply, child := replyWithChild(client, child, updateChildAccess)
+		if child == 0 {
+			release()
+			return reply, 0, nil
+		}
+		if err := commit(child); err != nil {
+			windows.TerminateProcess(child, 1)
+			windows.CloseHandle(child)
+			release()
+			return serviceReply{Error: "vpn_service_failed"}, 0, nil
+		}
+		return reply, child, release
 	}
-	return rejected, 0
+	return rejected, 0, nil
 }
 
 // startVPNChild runs this helper for the broker, as the elevated prompt would.

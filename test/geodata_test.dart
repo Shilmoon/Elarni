@@ -367,4 +367,42 @@ void main() {
       );
     }
   });
+
+  test('rejects 64-bit varint overflow, invalid terminal byte, and negative SiteMatch', () {
+    // Length-delimited field with length = 0x7fffffffffffffff (would wrap start + length negative).
+    final maxSignedLength = Uint8List.fromList([
+      (2 << 3) | 2, // field 2, wire type 2 (delimited)
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+    ]);
+    expect(
+      () => decodeGeoList(maxSignedLength, ListKind.sites),
+      throwsA(isA<FormatException>()),
+    );
+
+    // 10th varint byte > 0x01 overflows 64 bits.
+    final badTerminal = Uint8List.fromList([
+      (2 << 3) | 2,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+    ]);
+    expect(
+      () => decodeGeoList(badTerminal, ListKind.sites),
+      throwsA(isA<FormatException>()),
+    );
+
+    // Negative SiteMatch enum (-1 encoded as 10-byte two's-complement varint)
+    // must be skipped rather than throwing RangeError.
+    final domainEntry = <int>[
+      (1 << 3) | 0, // field 1 (type), varint
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, // -1
+      (2 << 3) | 2, // field 2 (value), length-delimited
+      7, ...'a.local'.codeUnits,
+    ];
+    final negativeEnum = Uint8List.fromList([
+      (2 << 3) | 2,
+      domainEntry.length,
+      ...domainEntry,
+    ]);
+    final decoded = decodeGeoList(negativeEnum, ListKind.sites);
+    expect(decoded.matchesName('a.local'), isFalse);
+  });
 }

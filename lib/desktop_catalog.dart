@@ -335,6 +335,7 @@ final class DesktopCatalog {
     for (final source in catalogList(backup['subscriptions'])) {
       final id = sourceIDs[source['id']! as String] = desktopID();
       // Hidden servers restore with the rest, then leave the list below.
+      final shownCount = catalogList(source['nodes']).length;
       final hiddenCount = catalogList(source['hiddenNodes'] ?? []).length;
       final rawNodes = [
         ...catalogList(source['nodes']),
@@ -345,7 +346,9 @@ final class DesktopCatalog {
           : freshNodes({'profiles': rawNodes});
       for (var index = 0; index < nodes.length; index++) {
         final raw = rawNodes[index], node = nodes[index];
-        nodeIDs[raw['id']! as String] = node['id']! as String;
+        if (index < shownCount) {
+          nodeIDs[raw['id']! as String] = node['id']! as String;
+        }
         node
           ..remove('providerName')
           ..['favorite'] = raw['favorite'] == true;
@@ -556,9 +559,30 @@ final class DesktopCatalog {
         ? outbounds.first
         : null;
     final stream = outbound is Map ? outbound['streamSettings'] : null;
-    final sockopt = stream is Map ? stream['sockopt'] : null;
-    // Any value but null, as the compiler judges it.
-    return sockopt is Map && sockopt['dialerProxy'] != null;
+    if (stream is! Map) return false;
+    bool hasDialer(Object? sockopt) =>
+        sockopt is Map &&
+        sockopt['dialerProxy'] is String &&
+        (sockopt['dialerProxy']! as String).isNotEmpty;
+    final sockopt = stream['sockopt'];
+    if (hasDialer(sockopt)) return true;
+    final tls = stream['tlsSettings'];
+    if (tls is Map && hasDialer(tls['echSockopt'])) return true;
+    if (sockopt is Map && sockopt['penetrate'] == true) return false;
+    final rawNetwork = (stream['method'] ?? stream['network']) as Object?;
+    final network = rawNetwork is String ? rawNetwork.toLowerCase() : 'raw';
+    if (network != 'xhttp' && network != 'splithttp') return false;
+    final transport = stream['xhttpSettings'] is Map
+        ? stream['xhttpSettings']! as Map
+        : stream['splithttpSettings'] is Map
+        ? stream['splithttpSettings']! as Map
+        : null;
+    if (transport == null) return false;
+    final container = transport['extra'] is Map
+        ? transport['extra']! as Map
+        : transport;
+    final download = container['downloadSettings'];
+    return download is Map && hasDialer(download['sockopt']);
   }
 
   /// The per-app rules whose server [before] had and this catalog lacks.

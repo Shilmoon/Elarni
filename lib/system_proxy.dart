@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -89,8 +90,14 @@ final class SystemProxySession {
   /// Moves the OS setting to [port], or back to the user's when null. Returns
   /// a code for the window to word: a failure, or another program's change
   /// to a setting pointed here. A target that failed is tried again after
-  /// 30 seconds, without a second report, or at once when the target changes.
-  Future<String?> sync(int? port) => _queue = _queue.then((_) => _sync(port));
+  /// 30 seconds, without a second report, or at once when the target changes
+  /// or [force] is true (explicit disconnect, quit or dispose).
+  Future<String?> sync(int? port, {bool force = false}) =>
+      _queue = _queue.then((_) => _sync(port, force: force));
+
+  /// Immediately attempts to restore the user's proxy setting, bypassing the
+  /// 30-second failure throttle.
+  Future<String?> release() => sync(null, force: true);
 
   /// Restores a setting that a crashed run left pointing at its listener. A
   /// backup that cannot be read restores nothing and would refuse every later
@@ -121,14 +128,15 @@ final class SystemProxySession {
     }
   }
 
-  Future<String?> _sync(int? port) async {
+  Future<String?> _sync(int? port, {bool force = false}) async {
     final now = _clock();
     // Only the session that failed waits, and only for a while; the next one
-    // tries again at once.
+    // or an explicit teardown tries again at once.
     final retry = port == _failed;
-    if (retry && now - _failedAt < _recheck) return null;
+    if (!force && retry && now - _failedAt < _recheck) return null;
     _failed = _none;
-    if (port == _port && !retry) return port == null ? null : _check(port, now);
+    if (port == _port && !retry && !force)
+      return port == null ? null : _check(port, now);
     try {
       await _restore();
     } on Object {
@@ -229,8 +237,14 @@ final class SystemProxySession {
       if (dropUnreadable) await _backup.delete();
       rethrow;
     }
-    // A setting the user changed since stays theirs.
-    if (_os.pointsAt(await _os.read(), port)) await _os.write(previous);
+    // A setting the user changed since stays theirs. On Linux Plasma, GNOME
+    // and KDE kioslaverc are checked and restored independently so a change or
+    // failure in one backend neither strands nor clobbers the other.
+    if (_os case final LinuxSystemProxy linux) {
+      await linux.restoreIfPointingAt(port, previous);
+    } else if (_os.pointsAt(await _os.read(), port)) {
+      await _os.write(previous);
+    }
     await _backup.delete();
   }
 
@@ -449,9 +463,12 @@ final class LinuxSystemProxy implements SystemProxy {
   LinuxSystemProxy(
     this._env, {
     Future<ProcessResult> Function(String, List<String>)? run,
-  }) : _run = run ?? Process.run;
+    Duration timeout = const Duration(seconds: 5),
+  }) : _run = run,
+       _timeout = timeout;
   final Map<String, String> _env;
-  final Future<ProcessResult> Function(String, List<String>) _run;
+  final Future<ProcessResult> Function(String, List<String>)? _run;
+  final Duration _timeout;
 
   static final _gnome = [
     ('org.gnome.system.proxy', 'mode'),
@@ -473,31 +490,59 @@ final class LinuxSystemProxy implements SystemProxy {
       (_env['XDG_CURRENT_DESKTOP'] ?? '').toUpperCase().contains('KDE');
   String get _kdeVersion => _env['KDE_SESSION_VERSION'] == '5' ? '5' : '6';
 
+  Future<ProcessResult> _runBounded(String command, List<String> args) async {
+    if (_run case final run?) {
+      try {
+        return await run(command, args).timeout(_timeout);
+      } on TimeoutException {
+        throw OSError('$command timed out');
+      }
+    }
+    final process = await Process.start(command, args);
+    final stdoutFuture = utf8.decoder.bind(process.stdout).join();
+    final stderrFuture = utf8.decoder.bind(process.stderr).join();
+    try {
+      final code = await process.exitCode.timeout(_timeout);
+      final out = await stdoutFuture.timeout(_timeout);
+      final err = await stderrFuture.timeout(_timeout);
+      return ProcessResult(process.pid, code, out, err);
+    } on TimeoutException {
+      process.kill(ProcessSignal.sigkill);
+      unawaited(stdoutFuture.catchError((Object _) => ''));
+      unawaited(stderrFuture.catchError((Object _) => ''));
+      unawaited(process.exitCode.catchError((Object _) => -1));
+      throw OSError('$command timed out');
+    }
+  }
+
   Future<String> _out(String command, List<String> args) async {
-    final result = await _run(command, args);
+    final result = await _runBounded(command, args);
     if (result.exitCode != 0) throw OSError('$command failed');
     return (result.stdout as String).trim();
   }
 
+  Future<Map<String, String>> _readGnome() async => {
+    for (final (schema, key) in _gnome)
+      '$schema $key': await _out('gsettings', ['get', schema, key]),
+  };
+
+  Future<Map<String, String>> _readKde() async => {
+    for (final key in _kde)
+      key: await _out('kreadconfig$_kdeVersion', [
+        '--file',
+        'kioslaverc',
+        '--group',
+        'Proxy Settings',
+        '--key',
+        key,
+      ]),
+  };
+
   // gsettings prints and accepts GVariant text, so values go back unparsed.
   @override
   Future<ProxySettings> read() async => {
-    'gnome': {
-      for (final (schema, key) in _gnome)
-        '$schema $key': await _out('gsettings', ['get', schema, key]),
-    },
-    if (_plasma)
-      'kde': {
-        for (final key in _kde)
-          key: await _out('kreadconfig$_kdeVersion', [
-            '--file',
-            'kioslaverc',
-            '--group',
-            'Proxy Settings',
-            '--key',
-            key,
-          ]),
-      },
+    'gnome': await _readGnome(),
+    if (_plasma) 'kde': await _readKde(),
   };
 
   Future<void> _gnomeWrite(Map<String, String> values) async {
@@ -567,18 +612,65 @@ final class LinuxSystemProxy implements SystemProxy {
 
   @override
   Future<void> write(ProxySettings settings) async {
-    await _gnomeWrite((settings['gnome'] as Map).cast());
-    if (settings['kde'] case final Map kde when _plasma)
-      await _kdeWrite(kde.cast());
+    Object? failure;
+    if (settings['gnome'] case final Map gnome) {
+      try {
+        await _gnomeWrite(gnome.cast());
+      } on Object catch (error) {
+        failure ??= error;
+      }
+    }
+    if (settings['kde'] case final Map kde when _plasma) {
+      try {
+        await _kdeWrite(kde.cast());
+      } on Object catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure != null) throw failure;
+  }
+
+  static bool _gnomePointsAt(Object? values, int port) =>
+      values is Map &&
+      values['org.gnome.system.proxy mode'] == "'manual'" &&
+      values['org.gnome.system.proxy.http host'] == "'127.0.0.1'" &&
+      values['org.gnome.system.proxy.http port'] == '$port';
+
+  static bool _kdePointsAt(Object? values, int port) =>
+      values is Map &&
+      values['ProxyType'] == '1' &&
+      values['httpProxy'] == 'http://127.0.0.1:$port';
+
+  /// Restores GNOME and (on Plasma) KDE independently: each backend is only
+  /// overwritten if it still points at [port]. If either backend fails, the
+  /// other is still attempted and the error is rethrown so the backup stays.
+  Future<void> restoreIfPointingAt(int port, ProxySettings previous) async {
+    Object? failure;
+    if (previous['gnome'] case final Map gnome) {
+      try {
+        if (_gnomePointsAt(await _readGnome(), port)) {
+          await _gnomeWrite(gnome.cast());
+        }
+      } on Object catch (error) {
+        failure ??= error;
+      }
+    }
+    if (previous['kde'] case final Map kde when _plasma) {
+      try {
+        if (_kdePointsAt(await _readKde(), port)) {
+          await _kdeWrite(kde.cast());
+        }
+      } on Object catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure != null) throw failure;
   }
 
   @override
-  bool pointsAt(ProxySettings settings, int port) {
-    final gnome = (settings['gnome'] as Map).cast<String, String>();
-    return gnome['org.gnome.system.proxy mode'] == "'manual'" &&
-        gnome['org.gnome.system.proxy.http host'] == "'127.0.0.1'" &&
-        gnome['org.gnome.system.proxy.http port'] == '$port';
-  }
+  bool pointsAt(ProxySettings settings, int port) =>
+      _gnomePointsAt(settings['gnome'], port) ||
+      (_plasma && _kdePointsAt(settings['kde'], port));
 
   // read takes only the keys that point writes, so each of them counts.
   @override

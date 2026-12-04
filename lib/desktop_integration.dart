@@ -92,6 +92,10 @@ final class DesktopIntegration extends ChangeNotifier {
   /// Asked before an update that ends this process starts, as a quit asks:
   /// false keeps the app, and the release waits for the user.
   Future<bool> Function()? beforeQuit;
+
+  /// Optional UI check for automatic startup installs: false while the window
+  /// is busy or connecting, so a silent startup update never cuts a tunnel.
+  bool Function()? canAutoInstall;
   UpdateStage updateStage = UpdateStage.none;
   String? updateVersion;
 
@@ -569,10 +573,32 @@ final class DesktopIntegration extends ChangeNotifier {
     }
   }
 
+  // Whether a non-user silent startup install may end this process: the tunnel
+  // must be idle (disconnected or prepared) with no connect or reconnect queued.
+  Future<bool> _canInstallAtStart() async {
+    final control = updateControl;
+    if (_closed ||
+        control == null ||
+        reconnectAfterUpdate ||
+        _connectPending ||
+        canAutoInstall?.call() == false)
+      return false;
+    try {
+      final state = await control.state();
+      if (_closed ||
+          reconnectAfterUpdate ||
+          _connectPending ||
+          canAutoInstall?.call() == false)
+        return false;
+      return state == 'disconnected' || state == 'prepared';
+    } on Object {
+      return false;
+    }
+  }
+
   Future<void> _installAtStart(String version) async {
-    // Saved first: an installer that dies must not make every start exit.
-    if (await _store(updateAttempted: version))
-      await _install(reconnect: false, user: false);
+    if (!await _canInstallAtStart()) return;
+    await _install(reconnect: false, user: false, markAttempted: version);
   }
 
   // Starts the automatic download when everything allows it. A version put
@@ -649,7 +675,11 @@ final class DesktopIntegration extends ChangeNotifier {
   Future<void> installUpdate({required bool reconnect}) =>
       _install(reconnect: reconnect, user: true);
 
-  Future<void> _install({required bool reconnect, required bool user}) async {
+  Future<void> _install({
+    required bool reconnect,
+    required bool user,
+    String? markAttempted,
+  }) async {
     final control = updateControl, found = availableUpdate;
     if (_closed || control == null) return;
     if (updateStage == UpdateStage.none &&
@@ -660,6 +690,8 @@ final class DesktopIntegration extends ChangeNotifier {
         updateStage != UpdateStage.ready ||
         !user && updateVersion == dismissedUpdate)
       return;
+    final silentStart = !user && updateSupport?.kind != 'appimage';
+    if (silentStart && !await _canInstallAtStart()) return;
     // Asked after the download, so nothing is edited between the answer and
     // the install. Only the automatic AppImage swap keeps this process.
     if ((user || updateSupport?.kind != 'appimage') && !await _quitAllowed()) {
@@ -667,6 +699,16 @@ final class DesktopIntegration extends ChangeNotifier {
       return;
     }
     if (_closed || updateStage != UpdateStage.ready) return;
+    if (silentStart && !await _canInstallAtStart()) return;
+    if (markAttempted != null) {
+      // Saved before the installer runs: an installer that dies must not make
+      // every start exit.
+      if (!await _store(updateAttempted: markAttempted)) return;
+      if (_closed ||
+          updateStage != UpdateStage.ready ||
+          (silentStart && !await _canInstallAtStart()))
+        return;
+    }
     updateStage = UpdateStage.installing;
     notifyListeners();
     if (reconnect) await _store(reconnectAfterUpdate: true);

@@ -364,11 +364,11 @@ extension _ProxyCatalog on DesktopProxy {
     ).toString();
   }
 
-  // While the VPN runs, the system resolver can be its FakeDNS, whose
-  // 198.18.0.0/15 answers a download rejects as private; through the listener
-  // it resolves inside the tunnel, as on Android.
+  // While connected in either TUN or local/system-proxy mode, route update
+  // and routing asset downloads through the running core's local SOCKS
+  // listener so they use the active tunnel and avoid FakeDNS private answers.
   String? _tunnelFetchProxy() =>
-      _state == 'connected' && _catalog!.settings.xrayTunEnabled
+      _state == 'connected' && _catalog != null
       ? _listenerProxy(_catalog!)
       : null;
 

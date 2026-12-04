@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -23,8 +24,14 @@ import (
 // testGuardName keeps these tests off the name this host's connected VPN holds.
 func testGuardName(t *testing.T) *uint16 {
 	previous := guardOwnerName
+	previousDir := guardOwnerDir
+	dir := t.TempDir()
 	guardOwnerName = `Global\Elarni-VPN-DNS-Guard-` + t.Name()
-	t.Cleanup(func() { guardOwnerName = previous })
+	guardOwnerDir = func() (string, error) { return dir, nil }
+	t.Cleanup(func() {
+		guardOwnerName = previous
+		guardOwnerDir = previousDir
+	})
 	name, _ := windows.UTF16PtrFromString(guardOwnerName)
 	return name
 }
@@ -58,7 +65,8 @@ func TestStaleGuardClearSparesALiveHelper(t *testing.T) {
 }
 
 // Any unelevated program can create the guard's name; it must not block
-// Connect, or make Repair keep a crashed helper's DNS block.
+// Connect, must not disable liveGuard() or let Repair wipe live WFP filters
+// while a helper holds the claim, and must let Repair clear once the helper ends.
 func TestSquattedGuardNameBlocksNothing(t *testing.T) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -79,20 +87,114 @@ func TestSquattedGuardNameBlocksNothing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer windows.CloseHandle(handle)
+			closedSquat := false
+			defer func() {
+				if !closedSquat {
+					windows.CloseHandle(handle)
+				}
+			}()
 			if liveGuard() {
 				t.Fatal("a squatted name passed for a live helper")
 			}
 			owner, err := claimGuard()
+			if errors.Is(err, windows.ERROR_INVALID_OWNER) {
+				t.Skip("only an elevated helper can own the DNS guard")
+			}
 			if err != nil {
 				t.Fatal("a squatted name blocked Connect:", err)
 			}
-			windows.CloseHandle(owner)
+			if owner == 0 {
+				t.Fatal("claimGuard returned a zero handle under squat")
+			}
+			if !liveGuard() {
+				windows.CloseHandle(owner)
+				t.Fatal("liveGuard was false while elevated claim was held under squat")
+			}
+			if _, secondErr := claimGuard(); !errors.Is(secondErr, windows.ERROR_ALREADY_EXISTS) {
+				windows.CloseHandle(owner)
+				t.Fatalf("second claimGuard under squat returned %v, want ERROR_ALREADY_EXISTS", secondErr)
+			}
 			released := 0
-			if clearStaleGuard(func() error { released++; return nil }) != nil || released != 1 {
-				t.Fatal("a squatted name kept a crashed helper's DNS block")
+			release := func() error { released++; return nil }
+			if err := clearStaleGuard(release); err != nil || released != 0 {
+				windows.CloseHandle(owner)
+				t.Fatalf("clearStaleGuard wiped a live guard under squat: err=%v released=%d", err, released)
+			}
+			// Releasing the squatted primary name while the fallback claim is still held
+			// must not let clearStaleGuard claim the primary and wipe the live guard.
+			windows.CloseHandle(handle)
+			closedSquat = true
+			if !liveGuard() {
+				windows.CloseHandle(owner)
+				t.Fatal("liveGuard became false after squatter released primary name")
+			}
+			if err := clearStaleGuard(release); err != nil || released != 0 {
+				windows.CloseHandle(owner)
+				t.Fatalf("clearStaleGuard wiped a live guard after squatter released primary: err=%v released=%d", err, released)
+			}
+			windows.CloseHandle(owner)
+			if liveGuard() {
+				t.Fatal("liveGuard remained true after closing the guard owner handle")
+			}
+			if err := clearStaleGuard(release); err != nil || released != 1 {
+				t.Fatalf("a crashed helper's guard was not cleared after owner closed: err=%v released=%d", err, released)
 			}
 		})
+	}
+}
+
+func TestGuardFilterConditionsRequireElevatedUserForProgramPermits(t *testing.T) {
+	sd, userBlob, err := guardPermitUserBlob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sd.String(); got != guardPermitUserSDDL {
+		t.Fatalf("user SD SDDL = %q, want %q", got, guardPermitUserSDDL)
+	}
+	if userBlob.Size != sd.Length() || userBlob.Data == nil {
+		t.Fatalf("invalid userBlob: size=%d sd.Length=%d data=%v", userBlob.Size, sd.Length(), userBlob.Data)
+	}
+	var app1, app2 wfpBlob
+	outside := []*wfpBlob{&app1, &app2}
+	luid := uint64(42)
+	others := []uint64{99}
+	cases := [][]guardFilter{
+		guardFilters(len(outside), len(others), nil),
+		guardFilters(len(outside), 0, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("2001:db8::/32")}),
+	}
+	programFilters := 0
+	for _, filters := range cases {
+		for _, filter := range filters {
+			var v4 [2]uint32
+			var v6 wfpV6AddrMask
+			var pin runtime.Pinner
+			conditions := guardFilterConditions(filter, &luid, others, outside, &userBlob, &v4, &v6, &pin)
+			var sawApp, sawUser bool
+			for _, cond := range conditions {
+				if cond.Field == wfpCondApplication {
+					sawApp = true
+				}
+				if cond.Field == wfpCondUserID {
+					sawUser = true
+					if cond.Match != fwpMatchEqual || cond.Value.Type != fwpSecurityDescriptorType || cond.Value.Value != uintptr(unsafe.Pointer(&userBlob)) {
+						pin.Unpin()
+						t.Fatalf("unexpected ALE_USER_ID condition %+v for filter %+v", cond, filter)
+					}
+				}
+			}
+			pin.Unpin()
+			if filter.program > 0 {
+				programFilters++
+				if !sawApp || !sawUser {
+					t.Fatalf("program permit filter %+v missing app (%v) or ALE_USER_ID (%v)", filter, sawApp, sawUser)
+				}
+			} else if sawUser {
+				t.Fatalf("non-program filter %+v unexpectedly carried ALE_USER_ID", filter)
+			}
+		}
+	}
+	if programFilters == 0 {
+		t.Fatal("expected at least one program permit filter")
 	}
 }
 

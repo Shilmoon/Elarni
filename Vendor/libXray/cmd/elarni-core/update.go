@@ -34,7 +34,7 @@ func updateDirectory() (string, error) {
 
 // updateArgument admits a directory that is safe to pass on a command line.
 func updateArgument(directory string) bool {
-	return filepath.IsAbs(directory) && len(directory) <= 1024 && !strings.ContainsAny(directory, "\"\r\n\x00")
+	return update.ValidLocalDirectory(directory)
 }
 
 func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
@@ -94,8 +94,12 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 
 // stageUpdate is how an installer copies and verifies its caller's download (update.Stage).
 func stageUpdate(kind update.Kind) func(source, target string) (string, error) {
+	return stageUpdateWith(kind, nil)
+}
+
+func stageUpdateWith(kind update.Kind, asCaller func(func() error) error) func(source, target string) (string, error) {
 	return func(source, target string) (string, error) {
-		path, _, err := update.Stage(source, target, kind, share.AppVersion())
+		path, _, err := update.StageWith(source, target, kind, share.AppVersion(), asCaller)
 		return path, err
 	}
 }

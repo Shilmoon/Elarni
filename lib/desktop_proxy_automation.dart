@@ -118,9 +118,8 @@ extension _ProxyAutomation on DesktopProxy {
       // read on a change and otherwise every 12th interval (a minute).
       final path = await _physicalPath();
       if (path == _wifiPath && ++_wifiSkips < 12) return;
+      if (_operation != null || _disconnecting != null) return;
       final reading = await _wifiNetwork();
-      _wifiPath = path;
-      _wifiSkips = 0;
       final settings = _catalog?.settings;
       if (settings == null || !settings.connectOnUntrustedWiFi) return;
       _wifiStatus = !reading.denied
@@ -134,18 +133,28 @@ extension _ProxyAutomation on DesktopProxy {
       // Another address change counts as a new join, which errs toward
       // connecting.
       final key = reading.denied ? '\u0000${_stablePath(path)}' : reading.name;
-      // A busy controller leaves the join for the next reading.
-      if (_wifi?.name == key && _wifi != null ||
-          _operation != null ||
-          _disconnecting != null)
-        return;
-      _wifi = (name: key);
+      // A busy controller leaves the join and _wifiPath for the next reading.
+      if (_operation != null || _disconnecting != null) return;
+      _wifiPath = path;
+      _wifiSkips = 0;
+      if (_wifi?.name == key && _wifi != null) return;
       if (key == null ||
           !reading.denied && settings.trustedWiFiNetworks.contains(key) ||
           _catalog!.selected == null ||
-          {'connected', 'connecting'}.contains(_state))
+          {'connected', 'connecting'}.contains(_state)) {
+        _wifi = (name: key);
         return;
-      await _invoke('connect', {});
+      }
+      try {
+        await _invoke('connect', {});
+        _wifi = (name: key);
+      } on PlatformException catch (error) {
+        if (error.code == 'busy') {
+          _wifiPath = null;
+          return;
+        }
+        _wifi = (name: key);
+      }
     } on Object {
       // A failed Connect shows as the connection's own error.
     } finally {

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -608,8 +609,19 @@ func platformMain() (bool, int) {
 		}
 		return true, 0
 	}
-	if len(os.Args) == 3 && os.Args[1] == "--install-update" {
-		if !windows.GetCurrentProcessToken().IsElevated() || installStagedUpdate(os.Args[2]) != nil {
+	if (len(os.Args) == 3 || len(os.Args) == 4) && os.Args[1] == "--install-update" {
+		if !windows.GetCurrentProcessToken().IsElevated() {
+			return true, 1
+		}
+		var caller uint32
+		if len(os.Args) == 4 {
+			pid, err := strconv.ParseUint(os.Args[3], 10, 32)
+			if err != nil || pid == 0 {
+				return true, 1
+			}
+			caller = uint32(pid)
+		}
+		if installStagedUpdate(os.Args[2], caller) != nil {
 			return true, 1
 		}
 		return true, 0
@@ -1117,7 +1129,20 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	// Windows keeps a connection on the network it was opened on: one opened before this tunnel
 	// would run outside it for as long as it lives, and a listed app that was already running
 	// would skip per-app routing until it reconnects.
-	go moveOpenedConnections(routedInto(iface.InterfaceLUID), nil, nil, nil)
+	tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
+	var moveWG sync.WaitGroup
+	defer func() {
+		cancelTunnel()
+		moveWG.Wait()
+	}()
+	startMove := func(since *xray.PerAppGate) {
+		moveWG.Add(1)
+		go func() {
+			defer moveWG.Done()
+			moveOpenedConnections(tunnelCtx, routedInto(iface.InterfaceLUID), nil, nil, since)
+		}()
+	}
+	startMove(nil)
 	sleep := newResumeClock(windowsSuspended)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -1140,7 +1165,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 				} else {
 					// As at the start, for the apps the change put into the tunnel: they have
 					// connections outside it. The other apps' are left as they are.
-					go moveOpenedConnections(routedInto(iface.InterfaceLUID), nil, nil, xray.ReplacedPerAppGate())
+					startMove(xray.ReplacedPerAppGate())
 				}
 				if writeFrame(pipe, reply) != nil {
 					return 1, true, true

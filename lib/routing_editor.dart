@@ -1004,7 +1004,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               ),
               value: _enabled('UseChunkFiles'),
               onChanged: (value) =>
-                  setState(() => _profile['UseChunkFiles'] = value),
+                  setState(() => _profile['UseChunkFiles'] = value.toString()),
             ),
           ],
         ),

@@ -573,6 +573,70 @@ void main() {
     );
 
     test(
+      'silent startup install runs when prepared and skips when tunnel is active or connecting',
+      () async {
+        // Prepared (selected idle server) still installs silently at startup.
+        control.phase = 'prepared';
+        control.updateStatusValue = {
+          'kind': 'msi',
+          'silent': true,
+          'ready': '0.7.0',
+        };
+        await start();
+        expect(control.installRelaunches, [true]);
+        expect(quits, [false]);
+
+        // Active/connecting states must never be cut by a silent startup install.
+        for (final busyPhase in [
+          'connecting',
+          'connected',
+          'reconnecting',
+          'reasserting',
+        ]) {
+          stored = [jsonEncode({'updateFeedURL': feedURL})];
+          quits.clear();
+          control = FakeTunnelControl()
+            ..phase = busyPhase
+            ..updateStatusValue = {
+              'kind': 'msi',
+              'silent': true,
+              'ready': '0.7.0',
+            };
+          final desktop = await start();
+          expect(
+            control.installRelaunches,
+            isEmpty,
+            reason: 'must not cut $busyPhase tunnel',
+          );
+          expect(quits, isEmpty, reason: 'must not quit during $busyPhase');
+          expect(desktop.updateStage, UpdateStage.ready);
+          expect(saved()['updateAttempted'], isNot('0.7.0'));
+        }
+
+        // Becoming busy during beforeQuit aborts the silent install on recheck.
+        stored = [jsonEncode({'updateFeedURL': feedURL})];
+        quits.clear();
+        control = FakeTunnelControl()
+          ..phase = 'prepared'
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          };
+        final desktop = await start(
+          beforeQuit: () async {
+            control.phase = 'connecting';
+            return true;
+          },
+        );
+        expect(control.installRelaunches, isEmpty);
+        expect(quits, isEmpty);
+        expect(desktop.updateStage, UpdateStage.ready);
+        expect(saved()['updateAttempted'], isNot('0.7.0'));
+      },
+    );
+
+    test(
       'a package that needs approval, or a tried one, waits for Install',
       () async {
         for (final (status, attempted) in [
@@ -1227,6 +1291,120 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       },
     );
+    test('isHttpsURL rejects userinfo, whitespace, control characters, and quotes', () {
+      expect(isHttpsURL('https://example.com/release.json'), isTrue);
+      for (final bad in [
+        'https://user:pass@example.com/release.json',
+        'https://user@example.com/release.json',
+        'https://example.com/a b',
+        'https://example.com/a\nb',
+        'https://example.com/a\rb',
+        'https://example.com/a\tb',
+        'https://example.com/a"b',
+        "https://example.com/a'b",
+        'https://example.com/a\x00b',
+        'http://example.com/release.json',
+      ]) {
+        expect(isHttpsURL(bad), isFalse, reason: bad);
+      }
+    });
+
+    test(
+      'fetchUpdateFeed enforces total deadline, force-closes on timeout, and skips draining redirect/error bodies',
+      () async {
+        // 1. Slow trickling/hanging body hits total timeout and calls close(force: true).
+        var forceClosed = false;
+        final hangController = StreamController<List<int>>();
+        addTearDown(hangController.close);
+        final started = DateTime.now();
+        await expectLater(
+          fetchUpdateFeed(
+            Uri.parse('https://releases.example/feed.json'),
+            timeout: const Duration(milliseconds: 100),
+            clientFactory: () => _FakeHttpClient(
+              onGet: (_) async => _FakeHttpRequest(
+                _FakeHttpResponse(
+                  statusCode: HttpStatus.ok,
+                  stream: hangController.stream,
+                ),
+              ),
+              onClose: ({required bool force}) {
+                forceClosed = forceClosed || force;
+                if (!hangController.isClosed) {
+                  hangController.addError(const SocketException('closed'));
+                }
+              },
+            ),
+          ),
+          throwsA(isA<TimeoutException>()),
+        );
+        expect(forceClosed, isTrue);
+        expect(
+          DateTime.now().difference(started),
+          lessThan(const Duration(seconds: 2)),
+        );
+
+        // 2. Redirect with an endless body cancels without draining and follows Location.
+        var redirectCancelled = false;
+        final endlessRedirect = StreamController<List<int>>(
+          onCancel: () => redirectCancelled = true,
+        );
+        addTearDown(endlessRedirect.close);
+        final body = await fetchUpdateFeed(
+          Uri.parse('https://releases.example/latest'),
+          timeout: const Duration(seconds: 2),
+          clientFactory: () => _FakeHttpClient(
+            onGet: (uri) async {
+              if (uri.path == '/latest') {
+                return _FakeHttpRequest(
+                  _FakeHttpResponse(
+                    statusCode: HttpStatus.found,
+                    location: 'https://releases.example/final.json',
+                    stream: endlessRedirect.stream,
+                  ),
+                );
+              }
+              return _FakeHttpRequest(
+                _FakeHttpResponse(
+                  statusCode: HttpStatus.ok,
+                  stream: Stream.value(utf8.encode('{"version":"0.7.0"}')),
+                ),
+              );
+            },
+            onClose: ({required bool force}) {},
+          ),
+        );
+        expect(redirectCancelled, isTrue);
+        expect(body, '{"version":"0.7.0"}');
+
+        // 3. Error response with an endless body throws HttpException without draining.
+        var errorClosed = false;
+        var errorListened = false;
+        final endlessError = StreamController<List<int>>.broadcast(
+          onListen: () => errorListened = true,
+        );
+        addTearDown(endlessError.close);
+        await expectLater(
+          fetchUpdateFeed(
+            Uri.parse('https://releases.example/error'),
+            timeout: const Duration(seconds: 2),
+            clientFactory: () => _FakeHttpClient(
+              onGet: (_) async => _FakeHttpRequest(
+                _FakeHttpResponse(
+                  statusCode: HttpStatus.internalServerError,
+                  stream: endlessError.stream,
+                ),
+              ),
+              onClose: ({required bool force}) =>
+                  errorClosed = errorClosed || force,
+            ),
+          ),
+          throwsA(isA<HttpException>()),
+        );
+        expect(errorClosed, isTrue);
+        expect(errorListened, isFalse);
+      },
+    );
   });
 }
 
@@ -1272,6 +1450,74 @@ final class _Requests implements IOSink {
   Future<void> flush() async {}
   @override
   Future<void> close() async {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FakeHttpClient implements HttpClient {
+  _FakeHttpClient({required this.onGet, required this.onClose});
+  final Future<HttpClientRequest> Function(Uri) onGet;
+  final void Function({required bool force}) onClose;
+  @override
+  Duration? connectionTimeout;
+  @override
+  String? userAgent;
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => onGet(url);
+  @override
+  void close({bool force = false}) => onClose(force: force);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FakeHttpRequest implements HttpClientRequest {
+  _FakeHttpRequest(this._response);
+  final HttpClientResponse _response;
+  @override
+  bool followRedirects = true;
+  @override
+  Future<HttpClientResponse> close() async => _response;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FakeHttpHeaders implements HttpHeaders {
+  _FakeHttpHeaders(this._location);
+  final String? _location;
+  @override
+  String? value(String name) =>
+      name.toLowerCase() == HttpHeaders.locationHeader ? _location : null;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FakeHttpResponse extends Stream<List<int>>
+    implements HttpClientResponse {
+  _FakeHttpResponse({
+    required this.statusCode,
+    required Stream<List<int>> stream,
+    String? location,
+  }) : _stream = stream,
+       headers = _FakeHttpHeaders(location);
+  final Stream<List<int>> _stream;
+  @override
+  final int statusCode;
+  @override
+  final HttpHeaders headers;
+  @override
+  bool get isRedirect => statusCode >= 300 && statusCode < 400;
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => _stream.listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
