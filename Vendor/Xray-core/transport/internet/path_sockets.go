@@ -188,10 +188,12 @@ func (s *pathSocket) open() *stdnet.TCPConn {
 	return conn
 }
 
-func (s *pathSocket) forget() {
+func (s *pathSocket) forget() bool {
 	pathSockets.Lock()
+	_, ok := pathSockets.all[s]
 	delete(pathSockets.all, s)
 	pathSockets.Unlock()
+	return ok
 }
 
 // localAddresses tells which local addresses still carry traffic.
@@ -369,8 +371,9 @@ func checkPathSockets(sockets []*pathSocket) {
 			continue
 		}
 		if addresses.gone(s.local) {
-			s.cut(conn)
-			cut++
+			if s.cut(conn) {
+				cut++
+			}
 			continue
 		}
 		key := probeKey{remote: s.remote.String(), sockopt: s.sockopt}
@@ -416,13 +419,16 @@ func checkPathSockets(sockets []*pathSocket) {
 
 // cut ends a socket whose path is gone. Its session learns first, so the app gets a reset rather than the
 // FIN the end of the outbound would give it; the close is abortive also when the session makes it.
-func (s *pathSocket) cut(conn *stdnet.TCPConn) {
-	s.forget()
+func (s *pathSocket) cut(conn *stdnet.TCPConn) bool {
+	if !s.forget() {
+		return false
+	}
 	conn.SetLinger(0) // nothing will acknowledge a FIN: the system need not keep the socket for it
 	if s.lost != nil {
 		s.lost()
 	}
 	conn.Close()
+	return true
 }
 
 // checkDeadPeer arms the dead-peer check of kind, or renews the one that runs, and reports whether it did.

@@ -154,12 +154,18 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		if inbound.CanSpliceCopy == 2 {
 			inbound.CanSpliceCopy = 1
 		}
-		if err := dispatcher.DispatchLink(
+		w := proxy.NewReplyWriter(conn) // Elarni: an interrupted reply ends with a RST, a finished one with a FIN
+		err := dispatcher.DispatchLink(
 			ctx, dest, &transport.Link{
 				Reader: reader,
-				Writer: proxy.NewReplyWriter(conn), // Elarni: an interrupted reply ends with a RST, a finished one with a FIN
+				Writer: w,
 			},
-		); err != nil {
+		)
+		// Elarni: when the reply ended cleanly (FIN already sent via CloseWrite), briefly drain
+		// unread upload bytes so the worker's conn.Close() does not emit a kernel RST before the
+		// peer (tun2proxy) reads the FIN.
+		proxy.DrainFinishedReply(w, conn)
+		if err != nil {
 			return errors.New("failed to dispatch request").Base(err)
 		}
 		return nil

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"sync/atomic"
+	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -18,6 +19,27 @@ func NewReplyWriter(conn net.Conn) buf.Writer {
 	return &replyWriter{Writer: buf.NewWriter(conn), conn: conn}
 }
 
+// replyLingerTimeout bounds how long a connection whose reply finished cleanly drains unread
+// upload bytes so the subsequent Close() does not send a kernel RST before the peer reads the FIN.
+var replyLingerTimeout = 100 * time.Millisecond
+
+// DrainFinishedReply briefly drains unread upload bytes when w ended cleanly (FIN already sent via
+// CloseWrite), so the inbound worker's subsequent conn.Close() does not emit a kernel RST before the
+// peer reads the FIN.
+func DrainFinishedReply(w buf.Writer, conn net.Conn) {
+	rw, ok := w.(*replyWriter)
+	if !ok || !rw.ended.Load() || replyLingerTimeout <= 0 {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(replyLingerTimeout))
+	var discard [4096]byte
+	for {
+		if _, err := conn.Read(discard[:]); err != nil {
+			return
+		}
+	}
+}
+
 type replyWriter struct {
 	buf.Writer
 	conn  net.Conn
@@ -26,7 +48,11 @@ type replyWriter struct {
 
 func (w *replyWriter) Close() error {
 	w.ended.Store(true)
-	return common.Close(w.Writer)
+	err := common.Close(w.Writer)
+	if tcp, ok := stat.TryUnwrapStatsConn(w.conn).(interface{ CloseWrite() error }); ok {
+		_ = tcp.CloseWrite()
+	}
+	return err
 }
 
 func (w *replyWriter) Interrupt() {
