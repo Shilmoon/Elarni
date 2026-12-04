@@ -732,6 +732,25 @@ struct CoreChecks {
       try expect(clock.wake(at: start + .seconds(700)) == nil, "a second wake counted the earlier sleep again")
       clock.sleep(at: start + .seconds(800))
       try expect(clock.wake(at: start + .seconds(830)) == .seconds(30), "a later sleep was not timed on its own")
+      // Brief background wakes during one lock accumulate sleep instead of resetting to zero,
+      // and telling the core (reset) starts a fresh count for subsequent sleep.
+      var split = ProviderSleepClock()
+      split.sleep(at: start)
+      try expect(split.wake(at: start + .seconds(240)) == .seconds(240), "first piece")
+      split.sleep(at: start + .seconds(245)) // 5 s brief wake
+      try expect(split.wake(at: start + .seconds(485)) == .seconds(480), "second piece did not accumulate")
+      split.sleep(at: start + .seconds(490)) // 5 s brief wake
+      let third = split.wake(at: start + .seconds(670))
+      try expect(third == .seconds(660) && ProviderPathCheck.movedOnWake(mac: false, asleep: third),
+                 "brief background wakes prevented reaching longSleep")
+      // Once the core is told, the next pieces start from zero and still trigger after 10 min of further sleep.
+      split.reset()
+      split.sleep(at: start + .seconds(680))
+      try expect(split.wake(at: start + .seconds(980)) == .seconds(300), "sleep after reset did not start fresh")
+      split.sleep(at: start + .seconds(985))
+      let afterReset = split.wake(at: start + .seconds(1285))
+      try expect(afterReset == .seconds(600) && ProviderPathCheck.movedOnWake(mac: false, asleep: afterReset),
+                 "further sleep after a background-wake tell did not trigger at unlock")
     }
     try check("transfer checks run after connect, again soon after a first stall, and confirm two stalls in a row") {
       var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)

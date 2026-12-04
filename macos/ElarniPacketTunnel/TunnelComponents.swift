@@ -199,19 +199,37 @@ struct ProviderPathCheck {
   }
 }
 
-/// How long the provider slept: from the first sleep() since the last wake() to the wake. ContinuousClock keeps
-/// counting while the device sleeps.
+/// How long the provider has spent asleep since the core was last told or the last non-brief wake.
+/// ContinuousClock keeps counting while the device sleeps. Brief background wakes shorter than `briefWake`
+/// do not reset the accumulated sleep time, so a long sleep split into short pieces still reaches `longSleep`.
 struct ProviderSleepClock {
+  /// An awake gap shorter than this counts as a brief background wake inside one sleep.
+  static let briefWake = Duration.seconds(60)
   private var started: ContinuousClock.Instant?
+  private var lastWake: ContinuousClock.Instant?
+  private var accumulated: Duration = .zero
 
   mutating func sleep(at now: ContinuousClock.Instant) {
-    started = started ?? now
+    guard started == nil else { return }
+    if let lastWake, lastWake.duration(to: now) >= Self.briefWake {
+      accumulated = .zero
+    }
+    started = now
   }
 
-  /// nil for a wake without a sleep before it.
+  /// Cumulative sleep duration ending at this wake, or nil for a wake without a sleep before it.
   mutating func wake(at now: ContinuousClock.Instant) -> Duration? {
-    defer { started = nil }
-    return started.map { $0.duration(to: now) }
+    guard let begin = started else { return nil }
+    started = nil
+    lastWake = now
+    accumulated += begin.duration(to: now)
+    return accumulated
+  }
+
+  /// Clears accumulated sleep once the core has been told about the path or restarted.
+  mutating func reset() {
+    accumulated = .zero
+    lastWake = nil
   }
 }
 

@@ -1099,6 +1099,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         self.backendLock.withLock {
           self.activeConfiguration = nil
           self.pathTracker.reset()
+          self.sleepClock = ProviderSleepClock()
           self.coreStalled = false
           self.stallRestarts = 0
           self.sessionCredentials?.clear()
@@ -1118,6 +1119,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private func noteCorePath(_ token: ProviderPathTracker.Token, clearStalled: Bool = true) {
     backendLock.withLock {
       pathTracker.noteCore(token)
+      sleepClock.reset()
       if clearStalled { coreStalled = false }
     }
   }
