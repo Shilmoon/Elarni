@@ -227,7 +227,8 @@ final class SubscriptionStore {
       backfillServerRouting()
     }
     let context = previewContext()
-    let subscriptions = catalog.subscriptions.map { subscriptionMap($0, context: context) }
+    let locations = parsedLocations(for: catalog.subscriptions.flatMap { $0.nodes.map(\.displayName) })
+    let subscriptions = catalog.subscriptions.map { subscriptionMap($0, context: context, locations: locations) }
     if revisions.count > 2 * catalog.subscriptions.reduce(0, { $0 + $1.nodes.count }) + 64 {
       let nodes = Set(catalog.subscriptions.flatMap { $0.nodes.map(\.id) })
       revisions = revisions.filter { nodes.contains($0.key) }
@@ -2116,7 +2117,35 @@ final class SubscriptionStore {
     return "Subscription \(number)"
   }
 
-  private func subscriptionMap(_ record: SubscriptionRecord, context: String) -> [String: Any] {
+  private var locationCache: [String: [String: Any]] = [:]
+
+  /// Batch-parses distinct uncached server names in one domain call for snapshot consumers.
+  private func parsedLocations(for names: [String]) -> [String: [String: Any]] {
+    var seen = Set<String>()
+    let unique = names.filter { seen.insert($0).inserted }
+    let missing = unique.filter { locationCache[$0] == nil }
+    for start in stride(from: 0, to: missing.count, by: 4096) {
+      let batch = Array(missing[start..<min(start + 4096, missing.count)])
+      guard let reply = try? RoutingDomainDecoder.request("serverLocation", payload: ["names": batch]),
+            let entries = reply["locations"] as? [[String: Any]],
+            entries.count == batch.count else { break }
+      if locationCache.count + batch.count > 4096 { locationCache.removeAll() }
+      for (name, entry) in zip(batch, entries) {
+        locationCache[name] = [
+          "code": entry["code"] ?? NSNull(),
+          "russianEntry": entry["russianEntry"] as? Bool ?? false,
+          "displayName": entry["displayName"] ?? NSNull(),
+        ]
+      }
+    }
+    var result: [String: [String: Any]] = [:]
+    for name in unique {
+      if let entry = locationCache[name] { result[name] = entry }
+    }
+    return result
+  }
+
+  private func subscriptionMap(_ record: SubscriptionRecord, context: String, locations: [String: [String: Any]]) -> [String: Any] {
     let scope = try? revisionScope(subscriptionID: record.id, context: context)
     let current = now()
     let next = record.isLocal == true ? nil : ((try? scheduleReply("next", record, at: current))?["at"] as? Double)
@@ -2157,6 +2186,7 @@ final class SubscriptionStore {
           "lastSuccessCurrent": node.lastSuccessRevision != nil && node.lastSuccessRevision == revision,
           // Computed where the server's profile was at hand; older records name only their SNI.
           "probeKeys": node.pacingKeys,
+          "location": locations[node.displayName] ?? NSNull(),
         ] as [String: Any]
       },
     ]

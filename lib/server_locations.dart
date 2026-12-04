@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:l10n_countries/l10n_countries.dart';
 
 import 'strings.dart';
+import 'tunnel_channel.dart' show ParsedServerLocation;
 
 /// A provider's location label, not a measured or geolocated server position.
 final class ServerLocation {
@@ -88,25 +89,48 @@ final class ServerLocation {
     r'^(?:\[|\()?([A-Z]{2,3})(?=$|[\s\]\)\-_|•])',
   );
 
-  // Rows ask on every rebuild, and the name pattern is large.
-  static final _fromNameCache = <String, ServerLocation?>{};
+  /// Records a domain-parsed location for [name] so UI lookups never re-parse.
+  static void remember(String name, ParsedServerLocation parsed) =>
+      ParsedServerLocation.remember(name, parsed);
+
+  /// Clears cached locations (for tests verifying fresh parses or overrides).
+  @visibleForTesting
+  static void clearCache() => ParsedServerLocation.clearCache();
 
   /// An ISO country code, such as the exit country a trace reports.
   static ServerLocation? fromCode(String code) => _locations[code];
 
   static ServerLocation? fromName(String name) {
-    // shortcut: drops the whole cache at a cap, enough for provider lists.
-    if (_fromNameCache.length >= 8192) _fromNameCache.clear();
-    return _fromNameCache.putIfAbsent(name, () => _parseName(name));
+    final code = _parsed(name).code;
+    return code == null ? null : _locations[code];
   }
 
   /// A Russian label anywhere, a chain's entry included.
-  static bool russianEntry(String name) => _codes(name).contains('RU');
+  static bool russianEntry(String name) => _parsed(name).russianEntry;
 
-  static ServerLocation? _parseName(String name) {
+  static ParsedServerLocation _parsed(String name) {
+    if (ParsedServerLocation.lookup(name) case final cached?) return cached;
+    final parsed = _parseFallback(name);
+    ParsedServerLocation.remember(name, parsed);
+    return parsed;
+  }
+
+  static ParsedServerLocation _parseFallback(String name) {
     final codes = _codes(name);
     // Conflicting country labels can describe chains; do not invent an exit.
-    return codes.length == 1 ? _locations[codes.single] : null;
+    final code = codes.length == 1 ? codes.single : null;
+    final String? display;
+    if (code == null) {
+      display = name;
+    } else {
+      final stripped = name.replaceAll(_flagPattern, '').trim();
+      display = stripped.isEmpty ? null : stripped;
+    }
+    return ParsedServerLocation(
+      code: code,
+      russianEntry: codes.contains('RU'),
+      displayName: display,
+    );
   }
 
   static Set<String> _codes(String name) {
@@ -135,9 +159,10 @@ final class ServerLocation {
   }
 
   static String displayName(String name) {
-    if (fromName(name) == null) return name;
-    final label = name.replaceAll(_flagPattern, '').trim();
-    return label.isEmpty ? fromName(name)!.name : label;
+    final parsed = _parsed(name);
+    if (parsed.displayName case final label?) return label;
+    if (parsed.code case final code?) return _locations[code]?.name ?? name;
+    return name;
   }
 }
 

@@ -174,6 +174,12 @@ final class ElarniTests: XCTestCase {
     for name in ["CF | Fast", "New Jersey 01", "Jersey City", "New Mexico", "Amsterdam", "Netherlands / Germany"] {
       XCTAssertNil(ServerLocation.fromName(name), name)
     }
+    ServerLocation.preload(["🇳🇱 Amsterdam 01", "🇪🇺", "🇷🇺 → 🇩🇪"])
+    XCTAssertEqual(ServerLocation.displayName("🇳🇱 Amsterdam 01"), "Amsterdam 01")
+    XCTAssertEqual(ServerLocation.displayName("🇪🇺"), ServerLocation.fromCode("EU")?.name)
+    XCTAssertEqual(ServerLocation.displayName("🇷🇺 → 🇩🇪"), "🇷🇺 → 🇩🇪")
+    XCTAssertTrue(ServerLocation.russianEntry("🇷🇺 → 🇩🇪"))
+    XCTAssertFalse(ServerLocation.russianEntry("🇳🇱 Amsterdam 01"))
   }
 
   func testApplicationKeychainRoundTrip() throws {

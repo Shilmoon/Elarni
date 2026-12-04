@@ -180,6 +180,7 @@ struct ExitResult {
     builds += 1
     func score(_ node: ServerNode) -> Int { guard let p = probes[node.id], p.current(for: node), let ms = p.milliseconds else { return .max }; return ms }
     let ordered = subscriptions.filter { key.pinned.contains($0.id) } + subscriptions.filter { !key.pinned.contains($0.id) }
+    ServerLocation.preload(ordered.flatMap(\.nodes).map(\.name))
     let positions = Dictionary(ordered.flatMap(\.nodes).enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
     func sorted(_ nodes: [ServerNode]) -> [ServerNode] {
       nodes.sorted { a, b in
