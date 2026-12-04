@@ -248,9 +248,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   tail-dropping datagrams while `tun2proxy` grows UDP relay buffers dynamically instead of
   reserving 64 KiB per flow; `elarni-packet-bridge` wraps all C FFI entry points in
   `catch_unwind`, enforces `mtu <= max_packet_bytes`, and uses atomic transitions in `stop_bridge`
-  to preserve sticky `Failed` state; ShadowQUIC synchronizes dynamic-load symbol reads and closes
-  failed `dlopen` handles, drops the stop signal before runtime shutdown on startup error, and
-  uses Tokio `try_io` in Android `protect_socket` to avoid `WouldBlock` busy loops. All platforms.
+  to preserve sticky `Failed` state; and ShadowQUIC synchronizes dynamic-load symbol reads,
+  closes failed `dlopen` handles, and drops the stop signal before runtime shutdown on startup
+  error. All platforms.
 - Server names from a provider lose control characters and text-direction overrides, and line
   breaks and tabs in them become spaces. A server without a name, or with one over 256 characters, is named
   after its protocol, transport and security ("VLESS · tcp · reality") on every platform, instead

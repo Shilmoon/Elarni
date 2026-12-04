@@ -686,7 +686,14 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 // through it that comes later fails at once without asking a server.
 func TestResolverResetEndsItsExchangesAndLaterLookups(t *testing.T) {
 	silent := startFakeDNS(t, true)
-	t.Cleanup(resetDNS)
+	failFallback := func(context.Context, string, string) (net.Conn, error) {
+		return nil, errResolverClosed
+	}
+	fallbackDialOverride.Store(&failFallback)
+	t.Cleanup(func() {
+		resetDNS()
+		fallbackDialOverride.Store(nil)
+	})
 	if err := setDNS(silent.address(), nil, time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -805,7 +812,14 @@ func TestResolverDialsWhileTheGlobalResolverIsSwapped(t *testing.T) {
 func TestConcurrentDefaultResolverReadsAndSwapsAreRaceFree(t *testing.T) {
 	first := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 11} })
 	second := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 12} })
-	t.Cleanup(resetDNS)
+	failFallback := func(context.Context, string, string) (net.Conn, error) {
+		return nil, errResolverClosed
+	}
+	fallbackDialOverride.Store(&failFallback)
+	t.Cleanup(func() {
+		resetDNS()
+		fallbackDialOverride.Store(nil)
+	})
 	if err := setDNS(first.address(), nil, time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
@@ -852,6 +866,58 @@ func TestConcurrentDefaultResolverReadsAndSwapsAreRaceFree(t *testing.T) {
 	wg.Wait()
 	close(done)
 	<-swapped
+}
+
+// Elarni (2.3): after resetDNS on Android, lookups through the permanent wrapper resolve cleanly
+// via streamConn -> resolveViaFallback without framing mismatches, and forgetInFlightLookups
+// confirms Go's singleflight table was located and cleared.
+func TestAndroidFallbackResolvesAfterResetDNSAndClearsSingleflight(t *testing.T) {
+	vpnDNS := startFakeDNSWith(t, func(s *fakeDNS) {
+		s.a = [4]byte{198, 51, 100, 21}
+		s.aaaa = [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 21}
+	})
+	osDNS := startFakeDNSWith(t, func(s *fakeDNS) {
+		s.a = [4]byte{198, 51, 100, 22}
+		s.aaaa = [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 22}
+	})
+	osResolver, err := newResolver(osDNS.address(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevAndroid := useAndroidFallback.Swap(true)
+	androidFallbackResolver.Store(osResolver)
+	t.Cleanup(func() {
+		resetDNS()
+		androidFallbackResolver.Store(nil)
+		useAndroidFallback.Store(prevAndroid)
+	})
+
+	if err := setDNS(vpnDNS.address(), nil, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if !forgetInFlightLookups(installed) {
+		t.Fatal("forgetInFlightLookups failed to locate/clear net.Resolver.lookupGroup")
+	}
+
+	resetDNS()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, "after-reset.ok.test")
+	if err != nil {
+		t.Fatalf("post-reset Android fallback lookup failed: %v", err)
+	}
+	want := map[string]bool{
+		net.IP(osDNS.a[:]).String():    true,
+		net.IP(osDNS.aaaa[:]).String(): true,
+	}
+	if len(addrs) != 2 || !want[addrs[0].IP.String()] || !want[addrs[1].IP.String()] {
+		t.Fatalf("post-reset Android fallback got %v, want %v", addrs, want)
+	}
+	if vpnDNS.count("after-reset.ok.test.", dnsmessage.TypeA) != 0 {
+		t.Fatal("post-reset lookup hit the stopped VPN resolver")
+	}
 }
 
 func answer(id uint16, question dnsmessage.Question, name string) []byte {

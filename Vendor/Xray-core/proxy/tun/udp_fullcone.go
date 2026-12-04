@@ -432,7 +432,14 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 		return
 	}
 	if stale {
-		c.confirm(move)
+		// Elarni (1.3): serialize confirmation with eviction under c.handler.Lock() so a
+		// concurrent non-matching peer cannot evict c after it is confirmed for move, and
+		// confirm only while c is still the socket's primary flow.
+		c.handler.Lock()
+		if c.handler.udpConns[c.key] == c {
+			c.confirm(move)
+		}
+		c.handler.Unlock()
 	}
 	if !isFake {
 		names.Lock()

@@ -509,3 +509,52 @@ func TestScopedUpstreamPoolFullEvictsInsteadOfFallingBackToDefault(t *testing.T)
 	}
 	defaultServer.silent(t)
 }
+
+// Elarni: scopedUpstreams eviction prefers stale-pin entries and idle entries over active
+// current-pin entries so in-flight answers on the active tunnel are preserved.
+func TestScopedUpstreamEvictionPrefersStalePinThenIdle(t *testing.T) {
+	pool := &scopedUpstreams{}
+	defer pool.closeAll()
+
+	makeEntry := func(inFlight int32) *scopedUpstream {
+		u := &scopedUpstream{
+			conn: &outboundConn{connReady: make(chan struct{}, 1)},
+			send: make(chan scopedQuery, scopedSendQueueSize),
+		}
+		u.inFlight.Store(inFlight)
+		return u
+	}
+
+	oldPin := &moved{set: "", move: 1}
+	curPin := &moved{set: "other", move: 2}
+	s1 := net.UDPDestination(net.ParseAddress("192.0.2.1"), 53)
+	s2 := net.UDPDestination(net.ParseAddress("192.0.2.2"), 53)
+	s3 := net.UDPDestination(net.ParseAddress("192.0.2.3"), 53)
+	s4 := net.UDPDestination(net.ParseAddress("192.0.2.4"), 53)
+	s5 := net.UDPDestination(net.ParseAddress("192.0.2.5"), 53)
+	s6 := net.UDPDestination(net.ParseAddress("192.0.2.6"), 53)
+
+	// Fill 4 slots: oldest is current-pin active, second is current-pin idle, third is stale-pin active, fourth is current-pin active.
+	u1, _ := pool.get(scopedKey{pinned: curPin, server: s1}, func() *scopedUpstream { return makeEntry(1) })
+	u2, _ := pool.get(scopedKey{pinned: curPin, server: s2}, func() *scopedUpstream { return makeEntry(0) })
+	u3, _ := pool.get(scopedKey{pinned: oldPin, server: s3}, func() *scopedUpstream { return makeEntry(1) })
+	u4, _ := pool.get(scopedKey{pinned: curPin, server: s4}, func() *scopedUpstream { return makeEntry(1) })
+
+	// Adding a 5th entry for curPin must evict u3 (stale pin), NOT u1 (oldest LRU) or u2 (idle current pin).
+	_, _ = pool.get(scopedKey{pinned: curPin, server: s5}, func() *scopedUpstream { return makeEntry(1) })
+	if !u3.closed {
+		t.Fatal("expected stale-pin entry u3 to be evicted first")
+	}
+	if u1.closed || u2.closed || u4.closed {
+		t.Fatal("evicted a current-pin entry while a stale-pin entry existed")
+	}
+
+	// Now all 4 entries belong to curPin, with only u2 idle. Adding a 6th entry must evict u2 (idle), NOT u1 (oldest active).
+	_, _ = pool.get(scopedKey{pinned: curPin, server: s6}, func() *scopedUpstream { return makeEntry(1) })
+	if !u2.closed {
+		t.Fatal("expected idle current-pin entry u2 to be evicted before active entries")
+	}
+	if u1.closed || u4.closed {
+		t.Fatal("evicted an active current-pin entry while an idle entry existed")
+	}
+}

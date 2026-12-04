@@ -481,3 +481,76 @@ func TestSettleRechecksStaleUnderLockBeforeEvictingConfirmedFlow(t *testing.T) {
 	c.queue.close()
 	isolated.queue.close()
 }
+
+// Elarni (1.3): concurrent confirmation and eviction serialize under handler.Lock(), so across
+// arbitrary interleavings c is NEVER both confirmed for move and evicted from udpConns[c.key].
+func TestSettleConfirmAndEvictNeverLeaveConfirmedFlowEvicted(t *testing.T) {
+	src := net.UDPDestination(net.ParseAddress("198.51.100.11"), 50001)
+	firstDst := net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
+	peerA := net.UDPDestination(net.ParseAddress("203.0.113.11"), 443)
+	peerB := net.UDPDestination(net.ParseAddress("203.0.113.12"), 443)
+
+	for range 100 {
+		h := &udpConnectionHandler{
+			udpConns:         make(map[udpFlowKey]*udpConn),
+			handleConnection: func(_ net.Conn, _ net.Destination) {},
+			inUse:            func() (context.Context, uint64) { return context.Background(), 2 },
+			moves:            func() uint64 { return 2 },
+			alike: func(_ context.Context, _ *routing_session.FlowRoute, dst net.Destination) bool {
+				return dst == peerA
+			},
+		}
+		key := udpFlowKey{src, net.Destination{}}
+		c := &udpConn{
+			handler: h,
+			key:     key,
+			src:     src,
+			dst:     firstDst,
+			route:   &routing_session.FlowRoute{},
+			queue:   newPacketQueue(16),
+		}
+		c.confirmed.Store(1)
+		h.udpConns[key] = c
+
+		names := c.loadNames()
+		bA, bB := buf.New(), buf.New()
+		bA.WriteString("a")
+		bB.WriteString("b")
+		names.Lock()
+		names.waiting[udpPeer{peerA.Address, peerA.Port}] = []*buf.Buffer{bA}
+		names.waiting[udpPeer{peerB.Address, peerB.Port}] = []*buf.Buffer{bB}
+		names.Unlock()
+
+		start := make(chan struct{})
+		doneA, doneB := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(doneA)
+			<-start
+			c.settle(names, peerA, false)
+		}()
+		go func() {
+			defer close(doneB)
+			<-start
+			c.settle(names, peerB, false)
+		}()
+		close(start)
+		<-doneA
+		<-doneB
+
+		h.Lock()
+		primary := h.udpConns[key]
+		confirmed := c.confirmed.Load()
+		for _, conn := range h.udpConns {
+			conn.queue.close()
+		}
+		c.queue.close()
+		h.Unlock()
+
+		if confirmed == 2 && primary != c {
+			t.Fatal("race: flow c was confirmed for move 2 AND evicted from udpConns[c.key]")
+		}
+		if confirmed != 2 && primary == c {
+			t.Fatal("race: neither confirmation nor eviction took effect on stale flow c")
+		}
+	}
+}

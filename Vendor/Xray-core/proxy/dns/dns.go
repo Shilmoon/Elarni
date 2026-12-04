@@ -303,9 +303,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		for q := range u.send {
 			if err := u.writer.WriteMessage(q.msg); err != nil {
 				// The writer released q.msg. The link goes on, and the next query for server dials again.
+				u.doneQuery()
 				errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", q.domain, " to ", key.server)
 				scoped.drop(key, u)
 				for rest := range u.send {
+					u.doneQuery()
 					rest.msg.Release()
 				}
 				return
@@ -325,6 +327,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			if err != nil {
 				return
 			}
+			u.doneQuery()
 			timer.Update()
 			if truncateForUDP {
 				limit := 512
@@ -754,13 +757,27 @@ type scopedQuery struct {
 // scopedUpstream carries a link's queries for the names that the DNS client's domain rules give a
 // server other than the default upstream's (Elarni).
 type scopedUpstream struct {
-	conn   *outboundConn
-	reader dns_proto.MessageReader
-	writer dns_proto.MessageWriter
-	mu     sync.Mutex
-	closed bool
-	send   chan scopedQuery
-	limits map[uint16]int
+	conn     *outboundConn
+	reader   dns_proto.MessageReader
+	writer   dns_proto.MessageWriter
+	mu       sync.Mutex
+	closed   bool
+	send     chan scopedQuery
+	limits   map[uint16]int
+	inFlight atomic.Int32
+}
+
+func (u *scopedUpstream) doneQuery() {
+	for {
+		cur := u.inFlight.Load()
+		if cur <= 0 || u.inFlight.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
+func (u *scopedUpstream) idle() bool {
+	return u.inFlight.Load() <= 0 && len(u.send) == 0
 }
 
 func (u *scopedUpstream) enqueue(q scopedQuery) bool {
@@ -777,6 +794,7 @@ func (u *scopedUpstream) enqueue(q scopedQuery) bool {
 	}
 	select {
 	case u.send <- q:
+		u.inFlight.Add(1)
 		return true
 	default:
 		q.msg.Release()
@@ -876,9 +894,38 @@ func (s *scopedUpstreams) removeOrderLocked(key scopedKey) {
 	}
 }
 
+// pickEvictionVictimLocked chooses the best scoped upstream to evict from s.order (LRU order):
+// prefer stale-pin idle entries, then any stale-pin entry, then an idle current-pin entry, and
+// finally the least-recently-used current-pin entry.
+func (s *scopedUpstreams) pickEvictionVictimLocked(currentPin any) int {
+	staleAny := -1
+	idleCurrent := -1
+	for i, k := range s.order {
+		u := s.byServer[k]
+		idle := u == nil || u.idle()
+		if k.pinned != currentPin {
+			if idle {
+				return i
+			}
+			if staleAny < 0 {
+				staleAny = i
+			}
+		} else if idle && idleCurrent < 0 {
+			idleCurrent = i
+		}
+	}
+	if staleAny >= 0 {
+		return staleAny
+	}
+	if idleCurrent >= 0 {
+		return idleCurrent
+	}
+	return 0
+}
+
 // get returns the upstream for key, made with create when there is none yet; if the pool is at
-// maxScopedUpstreams, it evicts and closes the least-recently-used entry instead of returning nil.
-// Returns nil only when the link has ended.
+// maxScopedUpstreams, it evicts and closes an older entry (preferring stale-pin and idle entries)
+// instead of returning nil. Returns nil only when the link has ended.
 func (s *scopedUpstreams) get(key scopedKey, create func() *scopedUpstream) (u *scopedUpstream, made bool) {
 	s.access.Lock()
 	if s.closed {
@@ -892,10 +939,11 @@ func (s *scopedUpstreams) get(key scopedKey, create func() *scopedUpstream) (u *
 	}
 	var evicted *scopedUpstream
 	if len(s.byServer) >= maxScopedUpstreams && len(s.order) > 0 {
-		oldest := s.order[0]
-		s.order = s.order[1:]
-		evicted = s.byServer[oldest]
-		delete(s.byServer, oldest)
+		victimIdx := s.pickEvictionVictimLocked(key.pinned)
+		victimKey := s.order[victimIdx]
+		s.order = append(s.order[:victimIdx], s.order[victimIdx+1:]...)
+		evicted = s.byServer[victimKey]
+		delete(s.byServer, victimKey)
 	}
 	if s.byServer == nil {
 		s.byServer = map[scopedKey]*scopedUpstream{}

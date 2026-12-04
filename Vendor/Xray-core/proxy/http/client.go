@@ -396,7 +396,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		return rawConn, nil
 	}
 
-	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, closeRaw bool) (net.Conn, error) {
+	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, closeRaw bool) (net.Conn, bool, error) {
 		pr, pw := io.Pipe()
 		reqWithCtx := req.WithContext(ctx)
 		reqWithCtx.Body = pr
@@ -418,7 +418,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			if closeRaw {
 				rawConn.Close()
 			}
-			return nil, err
+			return nil, true, err
 		}
 
 		wg.Wait()
@@ -427,7 +427,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			if closeRaw {
 				rawConn.Close()
 			}
-			return nil, pErr
+			return nil, true, pErr
 		}
 
 		if resp.StatusCode != http.StatusOK {
@@ -435,9 +435,9 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			if closeRaw {
 				rawConn.Close()
 			}
-			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
+			return nil, false, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
-		return newHTTP2Conn(rawConn, pw, resp.Body, closeRaw), nil
+		return newHTTP2Conn(rawConn, pw, resp.Body, closeRaw), false, nil
 	}
 
 	probe := session.IsProbe(ctx)
@@ -449,9 +449,11 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		if cachedConnFound {
 			rc, cc := cachedConn.rawConn, cachedConn.h2Conn
 			if cc.CanTakeNewRequest() {
-				proxyConn, err := connectHTTP2(rc, cc, false)
+				proxyConn, transportErr, err := connectHTTP2(rc, cc, false)
 				if err != nil {
-					c.evictH2Conn(dest, cc)
+					if (transportErr && ctx.Err() == nil) || !cc.CanTakeNewRequest() {
+						c.evictH2Conn(dest, cc)
+					}
 					return nil, err
 				}
 
@@ -496,7 +498,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			return nil, err
 		}
 
-		proxyConn, err := connectHTTP2(rawConn, h2clientConn, probe)
+		proxyConn, _, err := connectHTTP2(rawConn, h2clientConn, probe)
 		if err != nil {
 			rawConn.Close()
 			return nil, err

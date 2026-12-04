@@ -307,19 +307,46 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 		t.Fatalf("expected clientA to reuse cached H2 conn, dials=%d", dialerA.dials.Load())
 	}
 
-	// 2. A connectHTTP2 failure on a cached connection evicts it so the retry dials fresh.
+	// 2a. A non-200 HTTP status (e.g., 502) or caller context cancellation must NOT evict the
+	// healthy cached H2 connection.
 	failFirst.Store(true)
 	if c, err := clientA.setUpHTTPTunnel(context.Background(), dest, "fail.test:443", nil, dialerA, nil, nil); err == nil {
 		_ = c.Close()
 		t.Fatal("expected fail.test CONNECT to fail")
 	}
-	connA3, err := clientA.setUpHTTPTunnel(context.Background(), dest, "fail.test:443", nil, dialerA, nil, nil)
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if c, err := clientA.setUpHTTPTunnel(canceledCtx, dest, "canceled.test:443", nil, dialerA, nil, nil); err == nil {
+		_ = c.Close()
+		t.Fatal("expected canceled CONNECT to fail")
+	}
+	connA2b, err := clientA.setUpHTTPTunnel(context.Background(), dest, "fail.test:443", nil, dialerA, nil, nil)
 	if err != nil {
-		t.Fatalf("clientA retry after eviction failed: %v", err)
+		t.Fatalf("clientA follow-up after 502/cancel failed: %v", err)
+	}
+	defer connA2b.Close()
+	if dialerA.dials.Load() != 1 {
+		t.Fatalf("non-200 status or caller cancel evicted healthy cached H2 conn: dials=%d, want 1", dialerA.dials.Load())
+	}
+
+	// 2b. Dropping/breaking the underlying cached connection causes connectHTTP2 to fail with a
+	// transport error, evicts the dead entry, and forces the next call to dial a fresh H2 conn.
+	clientA.cachedH2Mutex.Lock()
+	deadRaw := clientA.cachedH2Conns[dest].rawConn
+	clientA.cachedH2Mutex.Unlock()
+	_ = deadRaw.Close()
+	// Either this call fails on the dead conn and evicts it (then the next call dials fresh), or
+	// CanTakeNewRequest() already noticed the closed conn and dialed fresh immediately.
+	if c, err := clientA.setUpHTTPTunnel(context.Background(), dest, "after-drop.test:443", nil, dialerA, nil, nil); err == nil {
+		_ = c.Close()
+	}
+	connA3, err := clientA.setUpHTTPTunnel(context.Background(), dest, "after-drop-ok.test:443", nil, dialerA, nil, nil)
+	if err != nil {
+		t.Fatalf("clientA retry after dead H2 eviction failed: %v", err)
 	}
 	defer connA3.Close()
 	if dialerA.dials.Load() != 2 {
-		t.Fatalf("expected eviction to force a fresh dial (2), got dials=%d", dialerA.dials.Load())
+		t.Fatalf("expected dead-connection eviction to force a fresh dial (2), got dials=%d", dialerA.dials.Load())
 	}
 
 	// 3. SocketPathChanged retires cached H2 connections so subsequent requests dial fresh.

@@ -3,10 +3,10 @@ package dns
 import (
 	"context"
 	"encoding/binary"
-	"io"
 	"net"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,13 +17,20 @@ import (
 )
 
 var (
-	resolverMu       sync.Mutex
-	installOnce      sync.Once
-	installed        *net.Resolver
-	fallbackResolver *net.Resolver
-	fallbackDialer   *net.Dialer
-	activeConfig     atomic.Pointer[resolverConfig]
+	resolverMu              sync.Mutex
+	installOnce             sync.Once
+	installed               *net.Resolver
+	fallbackResolver        *net.Resolver
+	fallbackDialer          *net.Dialer
+	activeConfig            atomic.Pointer[resolverConfig]
+	useAndroidFallback      atomic.Bool
+	fallbackDialOverride    atomic.Pointer[func(ctx context.Context, network, address string) (net.Conn, error)]
+	androidFallbackResolver atomic.Pointer[net.Resolver]
 )
+
+func init() {
+	useAndroidFallback.Store(runtime.GOOS == "android")
+}
 
 func installWrapperOnce() {
 	installOnce.Do(func() {
@@ -43,16 +50,22 @@ func dispatchDial(ctx context.Context, network, address string) (net.Conn, error
 	if cfg := activeConfig.Load(); cfg != nil {
 		return cfg.dial(ctx, network, address)
 	}
+	if override := fallbackDialOverride.Load(); override != nil {
+		return (*override)(ctx, network, address)
+	}
+	if useAndroidFallback.Load() {
+		r := androidFallbackResolver.Load()
+		if r == nil {
+			r = fallbackResolver
+		}
+		// streamConn does not implement net.PacketConn, so Go's pure-Go resolver frames both
+		// "udp" and "tcp" exchanges with the 2-byte RFC 1035/7766 length prefix streamConn expects.
+		return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
+			return resolveViaFallback(ctx, r, query, key, id)
+		}}, nil
+	}
 	if fallbackResolver != nil && fallbackResolver.Dial != nil {
 		return fallbackResolver.Dial(ctx, network, address)
-	}
-	if runtime.GOOS == "android" {
-		if network == "udp" {
-			return &systemFallbackConn{ctx: ctx, resolver: fallbackResolver}, nil
-		}
-		return &streamConn{ctx: ctx, exchange: func(ctx context.Context, query []byte, key question, id uint16) ([]byte, error) {
-			return resolveViaFallback(ctx, fallbackResolver, query, key, id)
-		}}, nil
 	}
 	return fallbackDialer.DialContext(ctx, network, address)
 }
@@ -94,80 +107,38 @@ func resetDNS() {
 }
 
 // forgetInFlightLookups resets Go's per-Resolver singleflight table under its mutex so a lookup
-// started after a network swap cannot coalesce into one begun on the previous network.
-func forgetInFlightLookups(r *net.Resolver) {
+// started after a network swap cannot coalesce into one begun on the previous network. Returns
+// true when lookupGroup.m was located and cleared.
+//
+// Caveat: clearing lookupGroup.m causes net.Resolver's ForgetUnshared to return true for any
+// already-forgotten in-flight key; if two identical lookups were coalesced before a swap and the
+// originating caller's context cancels first, the pre-swap lookup cancels for the remaining
+// pre-swap waiter instead of staying alive.
+func forgetInFlightLookups(r *net.Resolver) bool {
 	if r == nil {
-		return
+		return false
 	}
 	group := reflect.ValueOf(r).Elem().FieldByName("lookupGroup")
 	if !group.IsValid() || group.Kind() != reflect.Struct {
-		return
+		return false
 	}
 	muField := group.FieldByName("mu")
 	mField := group.FieldByName("m")
 	if !muField.IsValid() || !mField.IsValid() || mField.Kind() != reflect.Map {
-		return
+		return false
 	}
 	if !muField.CanAddr() || !mField.CanAddr() {
-		return
+		return false
 	}
 	mu, ok := reflect.NewAt(muField.Type(), unsafe.Pointer(muField.UnsafeAddr())).Interface().(*sync.Mutex)
 	if !ok {
-		return
+		return false
 	}
 	mu.Lock()
 	reflect.NewAt(mField.Type(), unsafe.Pointer(mField.UnsafeAddr())).Elem().SetZero()
 	mu.Unlock()
+	return true
 }
-
-// systemFallbackConn lets Android fall back to Bionic (cgo) resolution after resetDNS while
-// keeping net.DefaultResolver pointed at the single immutable wrapper.
-type systemFallbackConn struct {
-	ctx      context.Context
-	resolver *net.Resolver
-	mu       sync.Mutex
-	reply    []byte
-	err      error
-}
-
-func (c *systemFallbackConn) Write(p []byte) (int, error) {
-	key, id, ok := parseQuery(p)
-	if !ok {
-		c.mu.Lock()
-		c.err = errUnparsedQuery
-		c.mu.Unlock()
-		return 0, errUnparsedQuery
-	}
-	reply, err := resolveViaFallback(c.ctx, c.resolver, p, key, id)
-	c.mu.Lock()
-	c.reply, c.err = reply, err
-	c.mu.Unlock()
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
-
-func (c *systemFallbackConn) Read(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.err != nil {
-		return 0, c.err
-	}
-	if len(c.reply) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, c.reply)
-	c.reply = c.reply[n:]
-	return n, nil
-}
-
-func (c *systemFallbackConn) Close() error                       { return nil }
-func (c *systemFallbackConn) LocalAddr() net.Addr                { return &net.UDPAddr{} }
-func (c *systemFallbackConn) RemoteAddr() net.Addr               { return &net.UDPAddr{} }
-func (c *systemFallbackConn) SetDeadline(_ time.Time) error      { return nil }
-func (c *systemFallbackConn) SetReadDeadline(_ time.Time) error  { return nil }
-func (c *systemFallbackConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 func resolveViaFallback(ctx context.Context, r *net.Resolver, _ []byte, key question, id uint16) ([]byte, error) {
 	if r == nil {
@@ -182,7 +153,8 @@ func resolveViaFallback(ctx context.Context, r *net.Resolver, _ []byte, key ques
 	default:
 		return nil, errResolverClosed
 	}
-	ips, err := r.LookupNetIP(ctx, network, key.name)
+	host := strings.TrimSuffix(key.name, ".")
+	ips, err := r.LookupNetIP(ctx, network, host)
 	if err != nil {
 		return nil, err
 	}
