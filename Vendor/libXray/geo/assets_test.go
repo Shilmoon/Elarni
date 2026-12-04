@@ -657,3 +657,240 @@ func TestPrepareRebuildsWhenPreviousCountJSONIsMissingOrTruncated(t *testing.T) 
 		t.Fatalf("rebuilt geosite.json after truncation: %q err=%v", got, err)
 	}
 }
+
+func TestReusedOriginalSharesInode(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"), testSiteEntry("OTHER", "other.example"))
+	request := PrepareRequest{
+		Files:     map[string]string{"geosite": "https://example.invalid/geosite.dat"},
+		Selectors: []string{"geosite:test"},
+		Reduce:    true,
+	}
+	first, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return original, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstOrig := filepath.Join(root, first.AssetRevision, "geosite.original.dat")
+	firstInfo, err := os.Stat(firstOrig)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Editing selectors produces a new revision whose original hard-links the previous one.
+	request.Previous = first.AssetRevision
+	request.Selectors = []string{"geosite:other"}
+	second, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) {
+		return nil, errors.New("should_not_fetch")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.AssetRevision == first.AssetRevision || second.Geofiles[0].Downloaded {
+		t.Fatalf("expected new revision reusing original, got %+v", second)
+	}
+	secondOrig := filepath.Join(root, second.AssetRevision, "geosite.original.dat")
+	secondInfo, err := os.Stat(secondOrig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(firstInfo, secondInfo) {
+		t.Fatal("reused original does not share an inode with previous original")
+	}
+
+	// sameFile must short-circuit via os.SameFile without reading a single chunk.
+	chunksRead := 0
+	prevChunkHook := sameFileChunkHook
+	sameFileChunkHook = func() { chunksRead++ }
+	t.Cleanup(func() { sameFileChunkHook = prevChunkHook })
+	same, err := sameFile(context.Background(), firstOrig, secondOrig)
+	if err != nil || !same {
+		t.Fatalf("sameFile for hard-linked originals: same=%v err=%v", same, err)
+	}
+	if chunksRead != 0 {
+		t.Fatalf("sameFile read %d chunks for hard-linked originals, want 0", chunksRead)
+	}
+	sameFileChunkHook = prevChunkHook
+
+	// Re-preparing with identical selectors hits sameFile's SameFile shortcut and keeps the revision.
+	request.Previous = second.AssetRevision
+	retained, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) {
+		return nil, errors.New("should_not_fetch")
+	}))
+	if err != nil || retained.AssetRevision != second.AssetRevision {
+		t.Fatalf("retained prepare: %+v %v", retained, err)
+	}
+
+	// Retiring the previous revision unlinks its entry while leaving the new revision's original intact.
+	if err := Retire(root, []string{second.AssetRevision}, false); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(secondOrig); err != nil || !bytes.Equal(body, original) {
+		t.Fatalf("new revision original damaged after retiring previous: err=%v", err)
+	}
+}
+
+func TestReusedOriginalFallsBackToCopyWhenLinkFails(t *testing.T) {
+	root := t.TempDir()
+	original := testSite(testSiteEntry("TEST", "example.com"), testSiteEntry("OTHER", "other.example"))
+	request := PrepareRequest{
+		Files:     map[string]string{"geosite": "https://example.invalid/geosite.dat"},
+		Selectors: []string{"geosite:test"},
+		Reduce:    true,
+	}
+	first, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) { return original, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstOrig := filepath.Join(root, first.AssetRevision, "geosite.original.dat")
+	firstInfo, err := os.Stat(firstOrig)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevLink := linkAssetFile
+	linkCalls := 0
+	linkAssetFile = func(string, string) error {
+		linkCalls++
+		return errors.New("cross-device link")
+	}
+	t.Cleanup(func() { linkAssetFile = prevLink })
+
+	request.Previous = first.AssetRevision
+	request.Selectors = []string{"geosite:other"}
+	second, err := Prepare(context.Background(), root, request, bodies(func(string) ([]byte, error) {
+		return nil, errors.New("should_not_fetch")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linkCalls != 1 {
+		t.Fatalf("linkCalls = %d, want 1", linkCalls)
+	}
+	if second.AssetRevision == first.AssetRevision || second.Geofiles[0].Downloaded {
+		t.Fatalf("expected new revision from copy fallback, got %+v", second)
+	}
+	secondOrig := filepath.Join(root, second.AssetRevision, "geosite.original.dat")
+	secondInfo, err := os.Stat(secondOrig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(firstInfo, secondInfo) {
+		t.Fatal("fallback copy unexpectedly shares an inode")
+	}
+	if body, err := os.ReadFile(secondOrig); err != nil || !bytes.Equal(body, original) {
+		t.Fatalf("fallback copy content mismatch: err=%v", err)
+	}
+	if second.Geofiles[0].OriginalSha256 != first.Geofiles[0].OriginalSha256 {
+		t.Fatalf("sha256 mismatch: %s vs %s", second.Geofiles[0].OriginalSha256, first.Geofiles[0].OriginalSha256)
+	}
+	same, err := sameFile(context.Background(), firstOrig, secondOrig)
+	if err != nil || !same {
+		t.Fatalf("sameFile for identical copied originals: same=%v err=%v", same, err)
+	}
+}
+
+func TestPreviousOriginalSurvivesFailedStageRemoval(t *testing.T) {
+	root := t.TempDir()
+	ipBytes := testIP("PRIVATE", []byte{10, 0, 0, 0}, 8)
+	first, err := Prepare(context.Background(), root, PrepareRequest{
+		Files:     map[string]string{"geoip": "https://example.invalid/geoip.dat"},
+		Selectors: []string{"geoip:private"},
+		Reduce:    true,
+	}, bodies(func(string) ([]byte, error) { return ipBytes, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevOrig := filepath.Join(root, first.AssetRevision, "geoip.original.dat")
+	prevDat := filepath.Join(root, first.AssetRevision, "geoip.dat")
+	beforeInfo, err := os.Stat(prevOrig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeDat, err := os.ReadFile(prevDat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage links geoip.original.dat, then fails while fetching geosite, triggering os.RemoveAll(stage).
+	var stageDir string
+	linkedInStage := false
+	_, err = Prepare(context.Background(), root, PrepareRequest{
+		Previous: first.AssetRevision,
+		Files: map[string]string{
+			"geoip":   "https://example.invalid/geoip.dat",
+			"geosite": "https://example.invalid/geosite.dat",
+		},
+		Selectors: []string{"geoip:private", "geosite:test"},
+		Reduce:    true,
+	}, func(_ context.Context, name, _ string, _ Validators, destination string) (bool, Validators, error) {
+		if name != "geosite" {
+			t.Fatalf("unexpected fetch for %s", name)
+		}
+		stageDir = filepath.Dir(destination)
+		stageOrigInfo, statErr := os.Stat(filepath.Join(stageDir, "geoip.original.dat"))
+		if statErr != nil {
+			t.Fatalf("expected linked original in stage: %v", statErr)
+		}
+		linkedInStage = os.SameFile(beforeInfo, stageOrigInfo)
+		return false, Validators{}, errors.New("fetch_failed")
+	})
+	if err == nil || err.Error() != "fetch_failed" {
+		t.Fatalf("got %v, want fetch_failed", err)
+	}
+	if !linkedInStage {
+		t.Fatal("stage original was not hard-linked to previous original before failure")
+	}
+	if _, err := os.Stat(stageDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed stage %s was not removed: %v", stageDir, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+		t.Fatalf("expected only previous revision in root, got %d entries (err=%v)", len(entries), err)
+	}
+	afterInfo, err := os.Stat(prevOrig)
+	if err != nil || !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatalf("previous original inode changed or missing after stage removal: err=%v", err)
+	}
+	if body, err := os.ReadFile(prevOrig); err != nil || !bytes.Equal(body, ipBytes) {
+		t.Fatalf("previous original contents damaged after stage removal: err=%v", err)
+	}
+	if body, err := os.ReadFile(prevDat); err != nil || !bytes.Equal(body, beforeDat) {
+		t.Fatalf("previous reduced file damaged after stage removal: err=%v", err)
+	}
+}
+
+func TestCopyAssetFileRejectsLinkTargetMismatch(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.dat")
+	other := filepath.Join(dir, "other.dat")
+	if err := os.WriteFile(source, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prevLink := linkAssetFile
+	t.Cleanup(func() { linkAssetFile = prevLink })
+
+	// Simulate a TOCTOU swap where link resolves to a different file.
+	linkAssetFile = func(_, dst string) error { return os.Link(other, dst) }
+	target := filepath.Join(dir, "target-other.dat")
+	if err := copyAssetFile(context.Background(), source, target); err == nil || err.Error() != "invalid_assets" {
+		t.Fatalf("mismatched link target: got %v, want invalid_assets", err)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("mismatched link target was not cleaned up: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		// Simulate Linux link(2) duplicating a swapped symlink into target.
+		linkAssetFile = func(_, dst string) error { return os.Symlink(other, dst) }
+		symTarget := filepath.Join(dir, "target-symlink.dat")
+		if err := copyAssetFile(context.Background(), source, symTarget); err == nil || err.Error() != "invalid_assets" {
+			t.Fatalf("symlink link target: got %v, want invalid_assets", err)
+		}
+		if _, err := os.Lstat(symTarget); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("symlink link target was not cleaned up: %v", err)
+		}
+	}
+}

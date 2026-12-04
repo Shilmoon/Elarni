@@ -6,6 +6,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Reusing a stored geofile original across routing asset revisions now hard-links the file into the
+  staged revision (falling back to a synced copy when the filesystem does not allow hard links) and
+  short-circuits `sameFile` when both paths share an inode, avoiding copying and re-reading large
+  originals on rule edits.
 - For contributors: geodata asset preparation and retirement now live in `Vendor/libXray/geo`
   and are exposed through `libXray` `invoke` (`prepareRoutingAssets` and `retireRoutingAssets`),
   with root containment, symlink refusal, pre-allocation record bounds, cancellation checks and

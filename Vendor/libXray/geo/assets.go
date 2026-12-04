@@ -27,6 +27,7 @@ var (
 	retireAfterOpenRoot func()
 	sameFileChunkHook   func()
 	syncFileHook        = func(file *os.File) error { return file.Sync() }
+	linkAssetFile       = os.Link
 )
 
 // Validators are the ETag and Last-Modified a server sent with a stored original.
@@ -187,7 +188,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		}
 		if !downloaded {
 			if err := copyAssetFile(ctx, stored, original); err != nil {
-				if errors.Is(err, errTooLarge) || errors.Is(err, errCanceled) {
+				if errors.Is(err, errTooLarge) || errors.Is(err, errCanceled) || err.Error() == "invalid_assets" {
 					return nil, err
 				}
 				return nil, errAssetsUnavailable
@@ -202,7 +203,9 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		if err != nil && !downloaded && !errors.As(err, &lacks) && !errors.Is(err, errTooLarge) && !errors.Is(err, errCanceled) && err.Error() != "assets_unavailable" {
 			// The stored copy is damaged. Its validators would only tell that the server's file has not
 			// changed, so it is downloaded in full.
-			os.Remove(original)
+			if err := os.Remove(original); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, errAssetsUnavailable
+			}
 			os.Remove(target)
 			if fetch == nil {
 				return nil, errors.New("assets_unavailable")
@@ -403,7 +406,13 @@ func sameFile(ctx context.Context, first, second string) (bool, error) {
 	}
 	infoA, errA := a.Stat()
 	infoB, errB := b.Stat()
-	if errA != nil || errB != nil || infoA.Size() != infoB.Size() {
+	if errA != nil || errB != nil {
+		return false, nil
+	}
+	if os.SameFile(infoA, infoB) {
+		return true, nil
+	}
+	if infoA.Size() != infoB.Size() {
 		return false, nil
 	}
 	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
@@ -426,7 +435,8 @@ func sameFile(ctx context.Context, first, second string) (bool, error) {
 	}
 }
 
-// copyAssetFile copies a stored original into a staged revision, enforcing MaxSourceBytes.
+// copyAssetFile stages a stored original into a new revision by hard-linking it when the
+// filesystem allows, falling back to a synced byte copy otherwise, while enforcing MaxSourceBytes.
 func copyAssetFile(ctx context.Context, source, target string) error {
 	if ctx.Err() != nil {
 		return errCanceled
@@ -440,8 +450,25 @@ func copyAssetFile(ctx context.Context, source, target string) error {
 	if err != nil {
 		return err
 	}
+	if !info.Mode().IsRegular() {
+		return errors.New("invalid_assets")
+	}
 	if info.Size() > MaxSourceBytes {
 		return errTooLarge
+	}
+	if err := linkAssetFile(source, target); err == nil {
+		linked, openErr := openNoFollow(target)
+		if openErr != nil {
+			os.Remove(target)
+			return errors.New("invalid_assets")
+		}
+		linkedInfo, statErr := linked.Stat()
+		linked.Close()
+		if statErr != nil || !linkedInfo.Mode().IsRegular() || !os.SameFile(info, linkedInfo) {
+			os.Remove(target)
+			return errors.New("invalid_assets")
+		}
+		return nil
 	}
 	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
