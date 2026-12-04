@@ -194,6 +194,24 @@ bool FlutterWindow::OnCreate() {
             std::move(result));
         return;
       }
+      if (call.method_name() == "routingApplicationIcons") {
+        const auto* arguments = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
+        const auto* ids = arguments && arguments->contains(EncodableValue("ids"))
+            ? std::get_if<flutter::EncodableList>(&arguments->at(EncodableValue("ids"))) : nullptr;
+        routing_applications_->Icons(ids && ids->size() <= 64 ? *ids : flutter::EncodableList{}, std::move(result));
+        return;
+      }
+      if (call.method_name() == "routingApplicationRule") {
+        const auto* arguments = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr;
+        const auto* path = arguments && arguments->contains(EncodableValue("path"))
+            ? std::get_if<std::string>(&arguments->at(EncodableValue("path"))) : nullptr;
+        if (!path || path->empty() || path->size() > 1024 || path->find('\0') != std::string::npos) {
+          result->Success();
+          return;
+        }
+        routing_applications_->Rule(std::wstring(winrt::to_hstring(*path)), std::move(result));
+        return;
+      }
       if (call.method_name() == "pickRoutingApplications") {
         Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
         auto status = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));

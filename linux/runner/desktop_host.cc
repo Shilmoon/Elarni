@@ -633,6 +633,34 @@ void list_applications(FlMethodCall* call, FlValue* args) {
   });
   g_object_unref(task);
 }
+// The rule the app list gives one program's path when it is another, such as its folder of versions,
+// or null: "Add to list" saves it. Read on a worker, as the list is: it may list a folder.
+struct ApplicationRuleJob {
+  FlMethodCall* call;
+  std::string path, suggested;
+};
+void application_rule_reply(FlMethodCall* call, const char* path) {
+  auto* job = new ApplicationRuleJob{FL_METHOD_CALL(g_object_ref(call)), path};
+  GTask* task = g_task_new(nullptr, nullptr, [](GObject*, GAsyncResult*, gpointer data) {
+    auto* job = static_cast<ApplicationRuleJob*>(data);
+    if (job->suggested.empty() || job->suggested == job->path) {
+      success(job->call);
+    } else {
+      g_autoptr(FlValue) value = fl_value_new_string(job->suggested.c_str());
+      success(job->call, value);
+    }
+    g_object_unref(job->call);
+    delete job;
+  }, job);
+  g_task_set_task_data(task, job, nullptr);
+  g_task_run_in_thread(task, [](GTask* task, gpointer, gpointer data, GCancellable*) {
+    auto* job = static_cast<ApplicationRuleJob*>(data);
+    std::string name;
+    job->suggested = application_rule(job->path, name);
+    g_task_return_boolean(task, TRUE);
+  });
+  g_object_unref(task);
+}
 void picker(DesktopHost* host, FlMethodCall* call, bool apps) {
   auto* args = fl_method_call_get_args(call);
   bool save_backup = strcmp(fl_method_call_get_name(call), "saveBackup") == 0;
@@ -729,6 +757,10 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   auto* args = fl_method_call_get_args(call);
   if (method == "routingApplications") {
     list_applications(call, args);
+  } else if (method == "routingApplicationRule") {
+    const char* path = text_field(args, "path", 1024);
+    if (!path || !g_path_is_absolute(path) || !g_utf8_validate(path, -1, nullptr)) success(call);
+    else application_rule_reply(call, path);
   } else if (method == "pickRoutingApplications") picker(host, call, true);
   else if (method == "getPreferences") {
     std::string path = config_path("Elarni/preferences.json");

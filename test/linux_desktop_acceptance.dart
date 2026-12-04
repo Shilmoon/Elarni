@@ -90,6 +90,34 @@ Future<void> exercise() async {
         ),
     'Linux executable inventory',
   );
+  final versionsDir = Directory('${fixture.path}/claude/versions')
+    ..createSync(recursive: true);
+  File('${versionsDir.path}/2.1.300').writeAsStringSync('fixture');
+  File('${versionsDir.path}/2.1.314').writeAsStringSync('fixture');
+  final suggestedRule = await desktop.invokeMethod<String>(
+    'routingApplicationRule',
+    {'path': '${versionsDir.path}/2.1.200'},
+  );
+  check(
+    suggestedRule == '${versionsDir.path}/',
+    'Linux routingApplicationRule versioned suggestion: $suggestedRule',
+  );
+  final nonVersionedRule = await desktop.invokeMethod<String>(
+    'routingApplicationRule',
+    {'path': '${fixture.path}/Fixture App'},
+  );
+  check(
+    nonVersionedRule == null,
+    'Linux routingApplicationRule non-versioned suggestion: $nonVersionedRule',
+  );
+  final relativeRule = await desktop.invokeMethod<String>(
+    'routingApplicationRule',
+    {'path': 'relative/2.1.200'},
+  );
+  check(
+    relativeRule == null,
+    'Linux routingApplicationRule relative path: $relativeRule',
+  );
   passed.add('applications');
   final info = (await native('systemInfo'))! as Map;
   check(

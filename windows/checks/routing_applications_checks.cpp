@@ -1,9 +1,12 @@
 // Native boundary checks: no Flutter engine, registry registration, or VPN.
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <atomic>
 #include <cstdio>
 #include <exception>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <flutter/method_result_functions.h>
@@ -11,24 +14,101 @@
 
 static std::atomic<int> icon_calls{0};
 static std::atomic<DWORD> icon_thread{0};
-static std::atomic<bool> pause_next_icon{false};
-static HANDLE icon_entered, icon_release;
-static DWORD_PTR CheckedFileInfo(LPCWSTR, DWORD, SHFILEINFOW*, UINT, UINT) {
-  ++icon_calls;
+static std::atomic<bool> pause_next_icon{false}, pause_next_list{false};
+// Pauses the icon read with this number (icon_calls after it starts), once.
+static std::atomic<int> pause_icon_call{0};
+static HANDLE icon_entered, icon_release, list_entered, list_release;
+// The system's application icon stands in for every file's: no file or share is ever opened.
+static DWORD_PTR CheckedFileInfo(LPCWSTR, DWORD, SHFILEINFOW* info, UINT, UINT) {
+  const int call = ++icon_calls;
   icon_thread = GetCurrentThreadId();
-  if (pause_next_icon.exchange(false)) {
+  int numbered = call;
+  if (pause_next_icon.exchange(false) || pause_icon_call.compare_exchange_strong(numbered, 0)) {
     SetEvent(icon_entered);
     WaitForSingleObject(icon_release, 10000);
   }
-  return 0;  // No file or share is ever opened by this fixture.
+  info->hIcon = CopyIcon(LoadIconW(nullptr, IDI_APPLICATION));
+  return info->hIcon ? 1 : 0;
+}
+// The list reads the running programs once; a check can hold it there.
+static HANDLE WINAPI CheckedSnapshot(DWORD flags, DWORD process) {
+  if (pause_next_list.exchange(false)) {
+    SetEvent(list_entered);
+    WaitForSingleObject(list_release, 10000);
+  }
+  return CreateToolhelp32Snapshot(flags, process);
 }
 #define SHGetFileInfoW CheckedFileInfo
+#define CreateToolhelp32Snapshot CheckedSnapshot
 #include "../runner/routing_applications.cpp"
+#undef CreateToolhelp32Snapshot
 #undef SHGetFileInfoW
 
 void Require(bool value, const char* message) {
   if (!value) throw std::runtime_error(message);
 }
+
+// Runs the window thread's messages until done is set or the time is up.
+void PumpUntil(const bool& done, ULONGLONG milliseconds = 10000) {
+  const auto deadline = GetTickCount64() + milliseconds;
+  while (!done && GetTickCount64() < deadline) {
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&message); DispatchMessageW(&message);
+    }
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+  }
+}
+
+// Runs the window thread's messages until the object is gone or the time is up.
+template <class T>
+bool PumpUntilGone(const std::weak_ptr<T>& object, ULONGLONG milliseconds = 10000) {
+  const auto deadline = GetTickCount64() + milliseconds;
+  while (!object.expired() && GetTickCount64() < deadline) {
+    bool never = false;
+    PumpUntil(never, 10);
+  }
+  return object.expired();
+}
+
+// The ids an icon reply lists as not read in time.
+std::set<int64_t> Unread(const flutter::EncodableValue& value) {
+  std::set<int64_t> ids;
+  const auto* map = std::get_if<flutter::EncodableMap>(&value);
+  const auto found = map ? map->find(flutter::EncodableValue(kRoutingIconsUnread)) : flutter::EncodableMap::const_iterator{};
+  if (!map || found == map->end()) return ids;
+  for (const auto& id : std::get<flutter::EncodableList>(found->second)) ids.insert(std::get<int64_t>(id));
+  return ids;
+}
+
+// The icons an icon reply carries, by id.
+std::set<int64_t> IconIds(const flutter::EncodableValue& value) {
+  std::set<int64_t> ids;
+  if (const auto* map = std::get_if<flutter::EncodableMap>(&value)) {
+    for (const auto& [key, png] : *map) {
+      if (const auto* id = std::get_if<int64_t>(&key); id && std::get_if<std::vector<uint8_t>>(&png)) ids.insert(*id);
+    }
+  }
+  return ids;
+}
+
+// A method result that keeps what it got.
+struct Reply {
+  bool complete = false, failed = false;
+  DWORD thread = 0;
+  std::string error;
+  flutter::EncodableValue value;
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> Result() {
+    return std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
+      [this](const flutter::EncodableValue* got) {
+        thread = GetCurrentThreadId(); if (got) value = *got; complete = true;
+      },
+      [this](const std::string& code, const std::string&, const flutter::EncodableValue*) {
+        thread = GetCurrentThreadId(); error = code; failed = complete = true;
+      },
+      [this] { failed = complete = true; });
+  }
+};
 
 bool MakeShortcut(const std::wstring& shortcut, const std::wstring& target) {
   Microsoft::WRL::ComPtr<IShellLinkW> link;
@@ -51,7 +131,8 @@ int main() {
                             L"\\\\?\\UNC\\server.invalid\\share\\app.exe", L"\\\\.\\pipe\\fixture",
                             L"Z:\\remote\\app.exe", L"C:\\local\\app.exe"}) {
       const auto app = RoutingApplication(path);
-      Require(!app.contains(EncodableValue("iconPng")), "imported path requested file metadata");
+      Require(!app.contains(EncodableValue("iconPng")) && !app.contains(EncodableValue(kRoutingIconSource)),
+          "imported path requested file metadata");
       Require(!std::get<std::string>(app.at(EncodableValue("process"))).empty(), "routing string lost");
     }
     Require(icon_calls == 0, "imported paths reached shell metadata");
@@ -146,6 +227,14 @@ int main() {
     for (size_t index = 0; index < std::size(version_files); ++index) version_rules[index] = ExecutableRule(version_files[index]);
     // A rule saved for a version that an update already removed.
     const auto stale = UpdateProofRule(claude + L"\\2.1.300\\0f1e2d3c4b5a\\claude.exe");
+    // "Add to list" of a connection asks for one program's rule, off the window thread.
+    auto rules_lookup = std::make_shared<RoutingApplicationLookup>();
+    Reply versioned, exact;
+    rules_lookup->Rule(version_files[1], versioned.Result());
+    rules_lookup->Rule(version_files[3], exact.Result());
+    PumpUntil(versioned.complete);
+    PumpUntil(exact.complete);
+    rules_lookup->Stop();
     for (const auto& file : version_files) DeleteFileW(file.c_str());
     for (auto folder = std::rbegin(version_folders); folder != std::rend(version_folders); ++folder) RemoveDirectoryW(folder->c_str());
     Require(created, "could not create the versioned fixture");
@@ -160,6 +249,12 @@ int main() {
     Require(version_rules[3] == version_expected[3], "a version folder beside other folders widened the rule");
     Require(stale == claude + L"\\", "a rule saved for a removed version was not offered the folder of versions");
     std::puts("PASS apps in version folders, such as Claude Code, match every version");
+    const auto* offered = std::get_if<std::string>(&versioned.value);
+    Require(versioned.complete && !versioned.failed && versioned.thread == foreground && offered &&
+            *offered == RoutingUTF8((claude + L"\\").c_str()) &&
+            exact.complete && !exact.failed && exact.value.IsNull(),
+        "one program's rule was not offered on the window thread");
+    std::puts("PASS one program's path gets the rule the app list gives it, without the list");
 
     // svchost runs most services; each is listed by its own rule, named by its display name. The
     // RPC service runs on every Windows.
@@ -233,58 +328,147 @@ int main() {
     std::printf("PASS installed Microsoft Store apps are listed by package family (%zu here)\n", packaged);
 
     auto lookup = std::make_shared<RoutingApplicationLookup>();
-    bool complete = false, failed = false, running_marked = false, service_marked = false;
-    DWORD reply_thread = 0;
-    std::string reply_error;
-    auto reply = std::make_unique<flutter::MethodResultFunctions<EncodableValue>>(
-      [&](const EncodableValue* value) {
-        reply_thread = GetCurrentThreadId();
-        failed = reply_thread != foreground || value == nullptr;
-        // A program found only running is marked, as this check's own program is; a service never is.
-        const auto* list = value ? std::get_if<flutter::EncodableList>(value) : nullptr;
-        if (list) for (const auto& app : *list) {
-          const auto* map = std::get_if<flutter::EncodableMap>(&app);
-          if (!map) continue;
-          const auto process = map->find(EncodableValue("process"));
-          const auto running = map->find(EncodableValue("running"));
-          const auto* name = process == map->end() ? nullptr : std::get_if<std::string>(&process->second);
-          const auto* flag = running == map->end() ? nullptr : std::get_if<bool>(&running->second);
-          if (!flag || !*flag) continue;
-          running_marked = true;
-          service_marked = service_marked || (name && name->rfind("service:", 0) == 0);
-        }
-        complete = true;
-      }, [&](const std::string& code, const std::string&, const EncodableValue*) {
-        reply_thread = GetCurrentThreadId(); reply_error = code; failed = complete = true;
-      },
-      [&] { failed = complete = true; });
-    lookup->Load({}, std::move(reply));
-    Require(!complete, "metadata call blocked for completion on the window thread");
-    const auto deadline = GetTickCount64() + 10000;
-    while (!complete && GetTickCount64() < deadline) {
-      MSG message{};
-      while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&message); DispatchMessageW(&message);
-      }
-      MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
-    }
-    if (!complete || failed) std::fprintf(stderr,
+    wchar_t self_path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+    const auto self_rule = RoutingUTF8(ExecutableRule(self_path).c_str());
+    Reply listed;
+    lookup->Load({EncodableValue("C:\\local\\saved.exe"), EncodableValue("\\\\server.invalid\\share\\saved.exe")},
+        listed.Result());
+    Require(!listed.complete, "metadata call blocked for completion on the window thread");
+    PumpUntil(listed.complete);
+    if (!listed.complete || listed.failed) std::fprintf(stderr,
         "Lookup completion=%d failed=%d reply_thread=%lu foreground=%lu error=%s icon_calls=%d\n",
-        complete, failed, reply_thread, foreground, reply_error.c_str(), icon_calls.load());
-    Require(complete && !failed, "lookup did not reply on its original window thread");
-    Require(icon_calls > 0 && icon_thread != foreground, "running icons were not checked on a worker");
-    lookup->Stop();
-    std::puts("PASS metadata work is asynchronous and completion returns to the window thread");
+        listed.complete, listed.failed, listed.thread, foreground, listed.error.c_str(), icon_calls.load());
+    Require(listed.complete && !listed.failed && listed.thread == foreground,
+        "lookup did not reply on its original window thread");
+    Require(icon_calls == 0, "the list read icons before it replied");
+    std::puts("PASS metadata work is asynchronous, completion returns to the window thread, and the list reads no icon");
+    bool running_marked = false, service_marked = false, saved_icons = false;
+    int64_t self_icon = -1, other_icon = -1;
+    std::string other_process;
+    for (const auto& app : std::get<flutter::EncodableList>(listed.value)) {
+      const auto& map = std::get<flutter::EncodableMap>(app);
+      const auto& process = std::get<std::string>(map.at(EncodableValue("process")));
+      const auto running = map.find(EncodableValue("running"));
+      const auto icon = map.find(EncodableValue("iconId"));
+      // Store apps keep their logos in the list.
+      Require(!map.contains(EncodableValue(kRoutingIconSource)) &&
+              (!map.contains(EncodableValue("iconPng")) || process.find("WindowsApps") != std::string::npos),
+          "a listed program carried its icon or its icon's file");
+      if (running != map.end() && std::get<bool>(running->second)) {
+        running_marked = true;
+        service_marked = service_marked || process.rfind("service:", 0) == 0;
+      }
+      saved_icons = saved_icons || (process.find("saved.exe") != std::string::npos && icon != map.end());
+      if (icon == map.end()) continue;
+      const auto id = std::get<int64_t>(icon->second);
+      if (_stricmp(process.c_str(), self_rule.c_str()) == 0) self_icon = id;
+      else if (other_icon < 0) { other_icon = id; other_process = process; }
+    }
     Require(running_marked, "no program found only running was marked as running");
     Require(!service_marked, "a service was marked as running");
     std::puts("PASS programs found only running are marked, services are not");
+    Require(!saved_icons, "a saved rule was given an icon");
+    Require(self_icon > 0 && other_icon > 0, "listed programs got no icon ids");
 
+    // Icons come by the list's ids, read on a thread of their own, and are kept for the next ask.
+    Reply icons;
+    lookup->Icons({EncodableValue(self_icon), EncodableValue(int64_t{1} << 40)}, icons.Result());
+    PumpUntil(icons.complete);
+    const auto* pngs = std::get_if<flutter::EncodableMap>(&icons.value);
+    const auto self_png = pngs ? pngs->find(EncodableValue(self_icon)) : flutter::EncodableMap::const_iterator{};
+    const auto* png = pngs && self_png != pngs->end() ? std::get_if<std::vector<uint8_t>>(&self_png->second) : nullptr;
+    Require(icons.complete && !icons.failed && icons.thread == foreground && pngs && pngs->size() == 1 && png &&
+            png->size() > 8 && (*png)[0] == 0x89 && (*png)[1] == 'P',
+        "an icon id of the list did not get its PNG on the window thread");
+    Require(icon_calls == 1 && icon_thread != foreground, "the icon was not read once, off the window thread");
+    Reply again;
+    lookup->Icons({EncodableValue(static_cast<int32_t>(self_icon))}, again.Result());
+    PumpUntil(again.complete);
+    const auto* kept = std::get_if<flutter::EncodableMap>(&again.value);
+    Require(again.complete && kept && kept->size() == 1 && icon_calls == 1, "a read icon was read again");
+    std::puts("PASS icons are read on their own thread by the list's ids, once");
+
+    // A list is not held back by an icon being read, and gets ids for the same files.
     icon_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     icon_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    Require(icon_entered && icon_release, "fixture events unavailable");
+    list_entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    list_release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Require(icon_entered && icon_release && list_entered && list_release, "fixture events unavailable");
     pause_next_icon = true;
+    Reply slow, second;
+    lookup->Icons({EncodableValue(other_icon)}, slow.Result());
+    Require(WaitForSingleObject(icon_entered, 10000) == WAIT_OBJECT_0, "the icon reader did not reach pause");
+    lookup->Load({}, second.Result());
+    PumpUntil(second.complete);
+    Require(second.complete && !second.failed && !slow.complete, "a list waited for an icon");
+    SetEvent(icon_release);
+    PumpUntil(slow.complete);
+    const auto* slow_pngs = std::get_if<flutter::EncodableMap>(&slow.value);
+    // The previous list's ids still get their icons while the new list travels.
+    Reply previous;
+    lookup->Icons({EncodableValue(self_icon)}, previous.Result());
+    PumpUntil(previous.complete);
+    const auto* previous_pngs = std::get_if<flutter::EncodableMap>(&previous.value);
+    Require(slow.complete && slow_pngs && slow_pngs->size() == 1 && previous_pngs && previous_pngs->size() == 1,
+        "an icon of the previous list was lost");
+    std::puts("PASS a list is not held back by an icon being read");
+    ResetEvent(icon_entered); ResetEvent(icon_release);
+
+    // A request that waits longer than its limit gets the icons read by then and the ids not begun;
+    // the reader skips the rest of it, and a request that expired in the queue is never read.
+    // A short limit stands in for the 15 seconds.
+    {
+      auto hasty = std::make_shared<RoutingApplicationLookup>(std::chrono::milliseconds{1000});
+      Reply hasty_list;
+      hasty->Load({}, hasty_list.Result());
+      PumpUntil(hasty_list.complete);
+      std::vector<int64_t> ids;
+      for (const auto& app : std::get<flutter::EncodableList>(hasty_list.value)) {
+        const auto& map = std::get<flutter::EncodableMap>(app);
+        const auto icon = map.find(EncodableValue("iconId"));
+        if (icon != map.end() && ids.size() < 3) ids.push_back(std::get<int64_t>(icon->second));
+      }
+      Require(ids.size() == 3, "the list has fewer than three programs with icons");
+      const int before = icon_calls;
+      pause_icon_call = before + 2;
+      Reply partial, queued;
+      hasty->Icons({EncodableValue(ids[0]), EncodableValue(ids[1]), EncodableValue(ids[2])}, partial.Result());
+      Require(WaitForSingleObject(icon_entered, 10000) == WAIT_OBJECT_0, "the second icon did not reach pause");
+      hasty->Icons({EncodableValue(ids[2])}, queued.Result());
+      PumpUntil(partial.complete, 5000);
+      PumpUntil(queued.complete, 5000);
+      // The first icon was read; the second was begun and is left out; the third was not begun.
+      const bool early = partial.complete && IconIds(partial.value) == std::set<int64_t>{ids[0]} &&
+          Unread(partial.value) == std::set<int64_t>{ids[2]};
+      const bool waited = queued.complete && IconIds(queued.value).empty() &&
+          Unread(queued.value) == std::set<int64_t>{ids[2]};
+      // Even while the hung icon handler has NOT returned yet, a fresh reader reads later icons
+      // and reuses the shared cache for the icon already read.
+      Reply unstranded, after;
+      hasty->Icons({EncodableValue(ids[2])}, unstranded.Result());
+      PumpUntil(unstranded.complete);
+      hasty->Icons({EncodableValue(ids[0])}, after.Result());
+      PumpUntil(after.complete);
+      const int read = icon_calls - before;
+      SetEvent(icon_release);
+      hasty->Stop();
+      Require(early, "a request past its limit did not get the icon read by then and the ids not begun");
+      Require(waited, "a request that expired in the queue did not list its ids as not begun");
+      Require(unstranded.complete && IconIds(unstranded.value) == std::set<int64_t>{ids[2]} && Unread(unstranded.value).empty(),
+          "a hung icon handler stranded later icons");
+      Require(after.complete && IconIds(after.value) == std::set<int64_t>{ids[0]} && Unread(after.value).empty(),
+          "a read icon did not come from the cache after a timeout");
+      Require(read == 3, "the reader read an abandoned request or re-read a cached icon");
+      std::puts("PASS a request past its limit retires a hung reader, unstranding later icons while keeping cached ones");
+    }
+    ResetEvent(icon_entered); ResetEvent(icon_release);
+
+    pause_next_list = true;
     auto closing = std::make_shared<RoutingApplicationLookup>();
-    bool replied_after_close = false, released = false, busy_replied = false;
+    bool released = false, busy_replied = false, failed = false;
+    int late_replies = 0;
+    std::string late_code;
     struct Receipt {
       bool& released;
       explicit Receipt(bool& value) : released(value) {}
@@ -292,12 +476,12 @@ int main() {
     };
     auto receipt = std::make_shared<Receipt>(released);
     auto late = std::make_unique<flutter::MethodResultFunctions<EncodableValue>>(
-      [&, receipt](const EncodableValue*) { replied_after_close = true; },
-      [&, receipt](const std::string&, const std::string&, const EncodableValue*) { replied_after_close = true; },
-      [&, receipt] { replied_after_close = true; });
+      [&, receipt](const EncodableValue*) { ++late_replies; },
+      [&, receipt](const std::string& code, const std::string&, const EncodableValue*) { ++late_replies; late_code = code; },
+      [&, receipt] { ++late_replies; });
     receipt.reset();
     closing->Load({}, std::move(late));
-    Require(WaitForSingleObject(icon_entered, 10000) == WAIT_OBJECT_0, "worker did not reach pause");
+    Require(WaitForSingleObject(list_entered, 10000) == WAIT_OBJECT_0, "worker did not reach pause");
     auto duplicate = std::make_unique<flutter::MethodResultFunctions<EncodableValue>>(
       [&](const EncodableValue*) { failed = true; },
       [&](const std::string& code, const std::string&, const EncodableValue*) { busy_replied = code == "busy"; },
@@ -305,20 +489,61 @@ int main() {
     closing->Load({}, std::move(duplicate));
     Require(busy_replied && !failed, "overlapping lookup was not bounded");
     std::puts("PASS overlapping metadata requests do not start unbounded workers");
+    // One program's rule does not wait for a list being read.
+    Reply held_rule;
+    closing->Rule(L"\\\\server.invalid\\share\\app.exe", held_rule.Result());
+    PumpUntil(held_rule.complete);
+    Require(held_rule.complete && !held_rule.failed && held_rule.value.IsNull(), "a program's rule waited for the list");
+    std::puts("PASS a program's rule is answered while a list is read");
+    // Closing answers the open request at once, while the engine can take it, and never again.
     closing->Stop();
+    const bool answered = late_replies == 1 && late_code == "closed" && released;
+    const std::weak_ptr<RoutingApplicationLookup> closed = closing;
     closing.reset();
-    SetEvent(icon_release);
-    const auto close_deadline = GetTickCount64() + 10000;
-    while (!released && GetTickCount64() < close_deadline) {
-      MSG message{};
-      while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&message); DispatchMessageW(&message);
+    SetEvent(list_release);
+    // The list's work has ended: it held the lookup until then.
+    Require(PumpUntilGone(closed), "the list's work did not end after the window closed");
+    Require(answered && late_replies == 1, "closing the window did not answer an open list request exactly once");
+    std::puts("PASS closing the window answers an open list request once and releases worker ownership");
+
+    // Closing the window while an icon is read answers that request too, once.
+    bool icon_released = false;
+    int icon_replies = 0;
+    std::string icon_code;
+    auto icon_receipt = std::make_shared<Receipt>(icon_released);
+    auto late_icon = std::make_unique<flutter::MethodResultFunctions<EncodableValue>>(
+      [&, icon_receipt](const EncodableValue*) { ++icon_replies; },
+      [&, icon_receipt](const std::string& code, const std::string&, const EncodableValue*) { ++icon_replies; icon_code = code; },
+      [&, icon_receipt] { ++icon_replies; });
+    icon_receipt.reset();
+    Reply third;
+    lookup->Load({}, third.Result());
+    PumpUntil(third.complete);
+    int64_t unread = -1;
+    for (const auto& app : std::get<flutter::EncodableList>(third.value)) {
+      const auto& map = std::get<flutter::EncodableMap>(app);
+      const auto icon = map.find(EncodableValue("iconId"));
+      if (icon == map.end()) continue;
+      const auto& process = std::get<std::string>(map.at(EncodableValue("process")));
+      // A file not read yet: neither this program nor the one read above.
+      if (_stricmp(process.c_str(), self_rule.c_str()) != 0 && process != other_process) {
+        unread = std::get<int64_t>(icon->second);
       }
-      MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
     }
-    Require(released && !replied_after_close, "late lookup replied after window shutdown");
-    CloseHandle(icon_entered); CloseHandle(icon_release);
-    std::puts("PASS closing the window suppresses late replies and releases worker ownership");
+    pause_next_icon = true;
+    const int before = icon_calls;
+    lookup->Icons({EncodableValue(unread)}, std::move(late_icon));
+    const bool paused = WaitForSingleObject(icon_entered, 10000) == WAIT_OBJECT_0;
+    lookup->Stop();
+    const bool icon_answered = icon_replies == 1 && icon_code == "closed" && icon_released;
+    const std::weak_ptr<RoutingApplicationLookup> closed_icons = lookup;
+    lookup.reset();
+    SetEvent(icon_release);
+    Require(PumpUntilGone(closed_icons), "the icon request did not end after the window closed");
+    Require(unread > 0 && paused && icon_calls == before + 1, "the icon reader did not reach pause");
+    Require(icon_answered && icon_replies == 1, "closing the window did not answer an open icon request exactly once");
+    for (auto* event : {icon_entered, icon_release, list_entered, list_release}) CloseHandle(event);
+    std::puts("PASS closing the window while an icon is read answers that request once");
 
     // An export name near the 255-character limit leaves no room to suffix the temporary file's name.
     wchar_t temp[MAX_PATH]{};
@@ -364,7 +589,7 @@ int main() {
         !IsHiddenStart({"--minimized"}),
         "a start other than the login entry's hides the window");
     std::puts("PASS launch at login starts hidden in the tray only from its own Run value");
-    std::puts("16 native routing metadata checks passed");
+    std::puts("22 native routing metadata checks passed");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL %s\n", error.what()); return 1;
   } catch (...) { std::fputs("FAIL native routing metadata check\n", stderr); return 1; }

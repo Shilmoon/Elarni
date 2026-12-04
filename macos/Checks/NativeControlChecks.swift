@@ -228,7 +228,7 @@ struct NativeControlChecks {
     await record { try await coreLogCheck(defaults: defaults) }
     await record { try await nodeConfigCheck(defaults: defaults) }
     await record { try await shareLinksCheck(defaults: defaults) }
-    await record { try versionsFolderCheck() }
+    await record { try await versionsFolderCheck() }
 
     // Call the actual socket probe without measureICMP, which requires an OS
     // VPN manager. Loopback exposes address-family selection without a tunnel.
@@ -252,7 +252,7 @@ struct NativeControlChecks {
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
   // version folder with each update. Its rule is the folder of versions, when that holds nothing else.
-  static func versionsFolderCheck() throws {
+  static func versionsFolderCheck() async throws {
     let manager = FileManager.default
     let base = manager.temporaryDirectory.appendingPathComponent("elarni-versions-\(UUID())")
     defer { try? manager.removeItem(at: base) }
@@ -288,6 +288,21 @@ struct NativeControlChecks {
           RoutingApplicationRule.suggestion(forSaved: claude.path + "/") == nil,
           RoutingApplicationRule.suggestion(forSaved: apps[2].path + "/") == nil
     else { throw Failure(message: "a saved rule for one version was not offered its folder of versions") }
+    // Exercise the actual com.elarni/desktop routingApplicationRule channel handler end-to-end.
+    let desktopMessenger = ControlMessenger()
+    let window = MainFlutterWindow()
+    window.installDesktopChannel(messenger: desktopMessenger)
+    let channelSuggested = try await desktopMessenger.callAny("routingApplicationRule",
+      arguments: ["path": claude.path + "/2.1.300/0f1e2d3c4b5a/claude.app/"]) as? String
+    let channelExact = try await desktopMessenger.callAny("routingApplicationRule",
+      arguments: ["path": claude.path + "/"])
+    let channelRelative = try await desktopMessenger.callAny("routingApplicationRule",
+      arguments: ["path": "relative/2.1.300/claude.app"])
+    let channelMissingKey = try await desktopMessenger.callAny("routingApplicationRule",
+      arguments: ["wrong": claude.path + "/2.1.300/0f1e2d3c4b5a/claude.app/"])
+    guard channelSuggested == claude.path + "/",
+          channelExact == nil, channelRelative == nil, channelMissingKey == nil
+    else { throw Failure(message: "routingApplicationRule channel handler returned unexpected result: \(String(describing: channelSuggested))") }
     print("PASS apps in version folders, such as Claude Code, match every version")
   }
 
@@ -2545,6 +2560,21 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
     return 1
   }
   func cleanUpConnection(_ connection: FlutterBinaryMessengerConnection) { handler = nil }
+
+  @MainActor
+  func callAny(_ method: String, arguments: [String: Any] = [:]) async throws -> Any? {
+    let codec = FlutterStandardMethodCodec.sharedInstance()
+    let response: Data? = await withCheckedContinuation { continuation in
+      handler?(codec.encode(FlutterMethodCall(methodName: method, arguments: arguments))) {
+        continuation.resume(returning: $0)
+      }
+    }
+    guard let response else { throw NativeControlChecks.Failure(message: "missing \(method) reply") }
+    let value = codec.decodeEnvelope(response)
+    lastError = value as? FlutterError
+    if let error = value as? FlutterError { throw NativeControlChecks.Failure(message: "\(method): \(error.code)") }
+    return value is NSNull ? nil : value
+  }
 
   @MainActor
   func call(_ method: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {
