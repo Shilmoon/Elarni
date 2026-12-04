@@ -172,5 +172,24 @@ class WindowsShards(unittest.TestCase):
             self.assertIsNone(shards(memory), memory)
 
 
+class SupplyChainPinning(unittest.TestCase):
+    """The release build container and Windows VM provisioning must pin digests and avoid curl | sh."""
+
+    def test_dockerfile_and_prepare_pin_base_image_and_verify_bootstrap_binaries(self):
+        script = load_script()
+        self.assertRegex(script.DOCKERFILE, r'^FROM ubuntu:22\.04@sha256:[0-9a-f]{64}\b')
+        for snippet in (script.DOCKERFILE, script.PREPARE):
+            self.assertNotRegex(snippet, r'\|\s*(?:ba)?sh\b')
+            self.assertNotIn('mise.run', snippet)
+            self.assertNotIn('sh.rustup.rs', snippet)
+            self.assertIn("--proto '=https' --tlsv1.2", snippet)
+            self.assertIn('sha256sum -c -', snippet)
+
+    def test_windows_vm_provisioning_never_passes_null_checksums(self):
+        provision = (SCRIPTS / 'windows-ci-vm' / 'provision.ps1').read_text(encoding='utf-8')
+        self.assertNotIn('$null', provision)
+        self.assertIn('[Parameter(Mandatory)]', provision)
+
+
 if __name__ == '__main__':
     unittest.main()

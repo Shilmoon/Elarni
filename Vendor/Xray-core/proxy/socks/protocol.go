@@ -461,6 +461,13 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func ClientHandshake(request *protocol.RequestHeader, reader io.Reader, writer io.Writer) (*protocol.RequestHeader, error) {
+	return ClientHandshakeWithUDPClient(request, reader, writer, nil)
+}
+
+// ClientHandshakeWithUDPClient performs a SOCKS5 client handshake. When request.Command is UDP
+// and udpClient is non-nil (address + bound port), it communicates that client UDP endpoint in
+// the UDP ASSOCIATE request (RFC 1928 §4) so the server can lock the relay to that source port.
+func ClientHandshakeWithUDPClient(request *protocol.RequestHeader, reader io.Reader, writer io.Writer, udpClient *net.Destination) (*protocol.RequestHeader, error) {
 	authByte := byte(authNotRequired)
 	if request.User != nil {
 		authByte = byte(authPassword)
@@ -515,7 +522,13 @@ func ClientHandshake(request *protocol.RequestHeader, reader io.Reader, writer i
 	}
 	common.Must2(b.Write([]byte{socks5Version, command, 0x00 /* reserved */}))
 	if request.Command == protocol.RequestCommandUDP {
-		common.Must2(b.Write([]byte{1, 0, 0, 0, 0, 0, 0 /* RFC 1928 */}))
+		if udpClient != nil && udpClient.Address != nil && udpClient.Port != 0 {
+			if err := addrParser.WriteAddressPort(b, udpClient.Address, udpClient.Port); err != nil {
+				return nil, err
+			}
+		} else {
+			common.Must2(b.Write([]byte{1, 0, 0, 0, 0, 0, 0 /* RFC 1928 */}))
+		}
 	} else {
 		if err := addrParser.WriteAddressPort(b, request.Address, request.Port); err != nil {
 			return nil, err

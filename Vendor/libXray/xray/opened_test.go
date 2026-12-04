@@ -15,10 +15,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
 )
 
 // An opened-before test starts copies of the test binary, other programs, which hold a
@@ -330,7 +332,12 @@ func TestTheMoverListsOutsideOnlyWhatItLeavesThere(t *testing.T) {
 	direct := holdConnection(t, binary, filepath.Join(dir, "direct"+suffix), listener, accepted)
 	lost := holdConnection(t, binary, filepath.Join(dir, "lost"+suffix), listener, accepted)
 	server := holdConnection(t, binary, filepath.Join(dir, "server"+suffix), listener, accepted)
-	own := holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+	var own *heldConnection
+	if runtime.GOOS == "linux" {
+		own = holdThrough(t, self, listener.Addr().String(), accepted)
+	} else {
+		own = holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+	}
 	// The program's end of each held connection.
 	end := func(held *heldConnection) xnet.TCPConnection {
 		return xnet.TCPConnection{Local: held.server.RemoteAddr().(*net.TCPAddr).AddrPort(), Remote: held.server.LocalAddr().(*net.TCPAddr).AddrPort()}
@@ -578,7 +585,13 @@ func TestMoveOpenedConnectionsResetsWhatTheTunnelNowTakes(t *testing.T) {
 			app := holdConnection(t, binary, filepath.Join(dir, "app"+suffix), listener, accepted)
 			direct := holdConnection(t, binary, filepath.Join(dir, "direct"+suffix), listener, accepted)
 			// Another process of this program, as the app's own core is to its elevated helper.
-			own := holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+			// On Linux pkexec runs the same binary path; a copied basename in another directory must not be exempted.
+			var own *heldConnection
+			if runtime.GOOS == "linux" {
+				own = holdThrough(t, self, listener.Addr().String(), accepted)
+			} else {
+				own = holdConnection(t, binary, filepath.Join(dir, "own", filepath.Base(self)), listener, accepted)
+			}
 			config := map[string]any{
 				"inbounds": []any{map[string]any{"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
 					"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9}}},
@@ -736,5 +749,171 @@ func TestOutsideTunnelKeepsLocalNetworks(t *testing.T) {
 		if got := outsideTunnel(connection, tunnel, true); got != c.routed {
 			t.Errorf("%s -> %s, the routes decide: %v, want %v", c.local, c.remote, got, c.routed)
 		}
+	}
+}
+
+func TestIsOwnExecutableLinuxRequiresCanonicalFullPath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("canonical full-path check applies on Linux")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isOwnExecutable(self, self) {
+		t.Fatal("own executable path was not recognized")
+	}
+	spoofed := filepath.Join(t.TempDir(), filepath.Base(self))
+	if isOwnExecutable(spoofed, self) {
+		t.Fatalf("spoofed path %q with matching basename was wrongly treated as own executable %q", spoofed, self)
+	}
+}
+
+func TestConcurrentMoveOpenedAndOpenedOutsideNoRace(t *testing.T) {
+	config := map[string]any{
+		"inbounds": []any{map[string]any{
+			"tag": "elarni-tun", "listen": "127.0.0.1", "port": 0, "protocol": "dokodemo-door",
+			"settings": map[string]any{"network": "tcp", "address": "127.0.0.1", "port": 9},
+		}},
+		"outbounds": []any{
+			map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
+		},
+		"routing": map[string]any{"rules": []any{}},
+	}
+	raw, _ := json.Marshal(config)
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	defer StopXray()
+
+	never := func(netip.Addr) bool { return false }
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				_, _ = MoveOpenedConnections(nil, never)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 5 {
+				_ = OpenedOutside(nil)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestMoveOpenedConnectionsAbortsOnMidPassReplacementReloadAndStaleGeneration(t *testing.T) {
+	origList := listProcesses
+	origConns := establishedTCPConnections
+	origReset := resetTCPConnection
+	origListening := listeningHere
+	t.Cleanup(func() {
+		listProcesses = origList
+		establishedTCPConnections = origConns
+		resetTCPConnection = origReset
+		listeningHere = origListening
+		coreServerMu.Lock()
+		coreServer, tunnelRules, tunnelRest, keptOpened = nil, nil, false, nil
+		coreServerMu.Unlock()
+	})
+
+	listeningHere = nil
+	conn1 := xnet.TCPConnection{
+		PID:    1001,
+		Local:  netip.MustParseAddrPort("192.168.1.20:51001"),
+		Remote: netip.MustParseAddrPort("203.0.114.1:443"),
+	}
+	conn2 := xnet.TCPConnection{
+		PID:    1001,
+		Local:  netip.MustParseAddrPort("192.168.1.20:51002"),
+		Remote: netip.MustParseAddrPort("203.0.114.2:443"),
+	}
+	listProcesses = func() ([]xnet.Process, error) {
+		return []xnet.Process{{PID: 1001, Name: "target-app", Path: "/usr/bin/target-app"}}, nil
+	}
+	establishedTCPConnections = func() ([]xnet.TCPConnection, error) {
+		return []xnet.TCPConnection{conn1, conn2}, nil
+	}
+
+	server1 := &core.Instance{}
+	server2 := &core.Instance{}
+	rules := []perAppRule{{processes: []string{"target-app"}, tunnel: true}}
+
+	coreServerMu.Lock()
+	coreServer = server1
+	tunnelRules = rules
+	tunnelRest = false
+	keptOpened = map[xnet.TCPConnection]bool{}
+	coreServerMu.Unlock()
+
+	gen1 := CurrentTunnelGeneration()
+	if !gen1.Active() {
+		t.Fatal("expected gen1 to be active")
+	}
+
+	// 1. Mid-pass server replacement during reset of conn1:
+	// conn2 must NOT be reset or cut, returned outside must be nil, and server2's keptOpened must not be touched.
+	var resetCalls []xnet.TCPConnection
+	var cutCalls int
+	resetTCPConnection = func(c xnet.TCPConnection) error {
+		resetCalls = append(resetCalls, c)
+		// Simulate tunnel replacement right after conn1 begins resetting.
+		coreServerMu.Lock()
+		coreServer = server2
+		keptOpened = map[xnet.TCPConnection]bool{}
+		coreServerMu.Unlock()
+		return os.ErrPermission
+	}
+	cut := func(netip.Addr) bool {
+		cutCalls++
+		return true
+	}
+
+	_, _, outside := MoveOpenedConnectionsForGeneration(gen1, nil, func(netip.Addr) bool { return true }, cut, nil)
+	if len(resetCalls) != 1 || resetCalls[0] != conn1 {
+		t.Fatalf("resetCalls = %+v, want only conn1 before replacement abort", resetCalls)
+	}
+	if cutCalls != 0 {
+		t.Fatalf("cut called %d times after server replacement, want 0", cutCalls)
+	}
+	if outside != nil {
+		t.Fatalf("outside = %+v, want nil when pass aborts on stale generation", outside)
+	}
+	coreServerMu.Lock()
+	leakedKept := len(keptOpened)
+	coreServerMu.Unlock()
+	if leakedKept != 0 {
+		t.Fatalf("replacement tunnel keptOpened polluted with %d entries", leakedKept)
+	}
+
+	// 2. Stale settle pass using gen1 after server2 is active must do zero resets/cuts and return outside == nil.
+	resetCalls = nil
+	cutCalls = 0
+	reset, kept, outside := MoveOpenedConnectionsForGeneration(gen1, nil, func(netip.Addr) bool { return true }, cut, nil)
+	if reset != 0 || kept != 0 || outside != nil || len(resetCalls) != 0 || cutCalls != 0 {
+		t.Fatalf("stale generation settle pass acted: reset=%d kept=%d outside=%v resets=%d cuts=%d",
+			reset, kept, outside, len(resetCalls), cutCalls)
+	}
+
+	// 3. Reloading per-app gate on the same server invalidates the previous generation mid-pass.
+	gen2 := CurrentTunnelGeneration()
+	resetCalls = nil
+	resetTCPConnection = func(c xnet.TCPConnection) error {
+		resetCalls = append(resetCalls, c)
+		coreServerMu.Lock()
+		tunnelRules = []perAppRule{{processes: []string{"other-app"}, tunnel: true}}
+		coreServerMu.Unlock()
+		return nil
+	}
+	_, _, outside = MoveOpenedConnectionsForGeneration(gen2, nil, func(netip.Addr) bool { return true }, cut, nil)
+	if len(resetCalls) != 1 {
+		t.Fatalf("expected gate reload to abort after 1st reset, got %d resets", len(resetCalls))
+	}
+	if outside != nil {
+		t.Fatalf("expected nil outside after mid-pass gate reload, got %+v", outside)
 	}
 }

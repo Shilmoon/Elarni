@@ -5,13 +5,17 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"github.com/xtls/libxray/xray"
+	"os"
 	"runtime"
+
+	"github.com/xtls/libxray/xray"
 )
 
 func deviceVersion() string { return runtime.GOOS }
 
 func recordingDirectories() []string { return []string{userRecordingDirectory()} }
+
+func processElevated() bool { return os.Geteuid() == 0 }
 
 func platformMain() (bool, int) { return false, 0 }
 func platformRunning() bool     { return false }

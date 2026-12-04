@@ -88,11 +88,26 @@ type HealthView struct {
 	Used  time.Time
 }
 
-func moment(nanoseconds int64) time.Time {
-	if nanoseconds == 0 {
+var healthEpoch = time.Now()
+
+const healthBase int64 = 1 << 60
+
+func healthNow() int64 {
+	return healthBase + int64(time.Since(healthEpoch))
+}
+
+func healthTicks(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return healthBase + int64(t.Sub(healthEpoch))
+}
+
+func moment(ticks int64) time.Time {
+	if ticks == 0 {
 		return time.Time{}
 	}
-	return time.Unix(0, nanoseconds)
+	return healthEpoch.Add(time.Duration(ticks - healthBase))
 }
 
 // View reads the account. A wait that began at or before after is left out: the caller has seen
@@ -100,10 +115,10 @@ func moment(nanoseconds int64) time.Time {
 func (h *Health) View(after time.Time) HealthView {
 	var seen, asked int64
 	if !after.IsZero() {
-		seen = after.UnixNano()
+		seen = healthTicks(after)
 	}
 	oldest := func(began int64) {
-		if began > seen && (asked == 0 || began < asked) {
+		if began != 0 && began > seen && (asked == 0 || began < asked) {
 			asked = began
 		}
 	}
@@ -117,7 +132,7 @@ func (h *Health) View(after time.Time) HealthView {
 		}
 	}
 	view := HealthView{DialFailures: h.failures, FailedAt: moment(h.failedAt)}
-	if left := h.gaveUp.Load(); left != nil && left.asked > seen {
+	if left := h.gaveUp.Load(); left != nil && left.asked != 0 && left.asked > seen {
 		view.Left, view.LeftFor = moment(left.asked), time.Duration(left.waited)
 	}
 	h.mu.Unlock()
@@ -128,12 +143,22 @@ func (h *Health) View(after time.Time) HealthView {
 // CloseStalled closes the open connections that wait for an answer since before since and, with
 // idle set, those that received nothing since. It returns how many.
 func (h *Health) CloseStalled(since time.Time, idle bool) int {
-	cutoff := since.UnixNano()
+	return h.closeStalledCutoff(healthTicks(since), idle)
+}
+
+// CloseStalledOlderThan closes open connections waiting or idle longer than olderThan relative
+// to now, keeping the comparison on the monotonic clock even when now-olderThan precedes boot.
+func (h *Health) CloseStalledOlderThan(now time.Time, olderThan time.Duration, idle bool) int {
+	return h.closeStalledCutoff(healthTicks(now)-int64(olderThan), idle)
+}
+
+func (h *Health) closeStalledCutoff(cutoff int64, idle bool) int {
 	var stalled []*watched
 	h.mu.Lock()
 	for connection := range h.open {
 		waiting := connection.waiting.Load()
-		if waiting != 0 && waiting < cutoff || idle && connection.heard.Load() < cutoff {
+		heard := connection.heard.Load()
+		if waiting != 0 && waiting < cutoff || idle && heard != 0 && heard < cutoff {
 			stalled = append(stalled, connection)
 		}
 	}
@@ -148,7 +173,7 @@ func (h *Health) CloseStalled(since time.Time, idle bool) int {
 
 // left notes a wait that was given up, under mu.
 func (h *Health) left(began int64) {
-	if waited, longest := time.Now().UnixNano()-began, h.gaveUp.Load(); longest == nil || waited > longest.waited {
+	if waited, longest := healthNow()-began, h.gaveUp.Load(); longest == nil || waited > longest.waited {
 		h.gaveUp.Store(&givenUp{asked: began, waited: waited})
 	}
 }
@@ -165,7 +190,7 @@ func (h *Health) dialBegan(probe bool) uint64 {
 		h.dialing = map[uint64]int64{}
 	}
 	h.next++
-	h.dialing[h.next] = time.Now().UnixNano()
+	h.dialing[h.next] = healthNow()
 	return h.next
 }
 
@@ -185,7 +210,7 @@ func (h *Health) dialEnded(dial uint64, said, connected bool) {
 		h.failures, h.failedAt = 0, 0
 	default:
 		if h.failures == 0 {
-			h.failedAt = time.Now().UnixNano()
+			h.failedAt = healthNow()
 		}
 		h.failures++
 	}
@@ -197,7 +222,7 @@ func (h *Health) dialEnded(dial uint64, said, connected bool) {
 // a stalled outbound handshake (such as an HTTP CONNECT that never replies).
 func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, probe bool) stat.Connection {
 	state := &watched{health: h, connection: connection, probe: probe}
-	state.heard.Store(time.Now().UnixNano())
+	state.heard.Store(healthNow())
 	var release func() bool
 	if probe {
 		release = context.AfterFunc(ctx, func() { _ = connection.Close() })
@@ -265,7 +290,7 @@ func (c heardCounter) Set(value int64) int64 {
 
 func (c heardCounter) Add(bytes int64) int64 {
 	if bytes > 0 {
-		now, health := time.Now().UnixNano(), c.connection.health
+		now, health := healthNow(), c.connection.health
 		c.connection.heard.Store(now)
 		c.connection.waiting.Store(0)
 		health.heard.Store(now)
@@ -315,6 +340,6 @@ func (c askedCounter) Add(bytes int64) int64 {
 // sent whole in them, and the server owes an answer to it as to any other.
 func (c askedCounter) Uncounted(bytes int64) {
 	if bytes > 0 && c.connection.waiting.Load() == 0 {
-		c.connection.waiting.CompareAndSwap(0, time.Now().UnixNano())
+		c.connection.waiting.CompareAndSwap(0, healthNow())
 	}
 }

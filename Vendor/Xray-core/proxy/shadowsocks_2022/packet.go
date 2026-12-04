@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	mrand "math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -417,6 +418,7 @@ type ClientUDPSession struct {
 	clientSessionID  uint64
 	nextPacketID     atomic.Uint64
 	clientBodyCipher cipher.AEAD
+	sessionMu        sync.Mutex
 	current          atomic.Pointer[serverSessionState]
 	old              atomic.Pointer[serverSessionState]
 }
@@ -446,25 +448,25 @@ func (c *UDPCodec) NewClientSession() (*ClientUDPSession, error) {
 	}, nil
 }
 
-func (s *ClientUDPSession) getServerSession(sessionID uint64, now int64) (*serverSessionState, error) {
+func (s *ClientUDPSession) lookupOrPrepareServerSession(sessionID uint64, now int64) (*serverSessionState, bool, error) {
+	// Pre-authentication lookup MUST be side-effect free (never evicting s.old or touching replay state).
 	cur := s.current.Load()
 	if cur != nil && cur.sessionID == sessionID {
-		return cur, nil
+		return cur, false, nil
 	}
 
 	old := s.old.Load()
 	if old != nil && old.sessionID == sessionID {
 		if now-old.lastSeen.Load() > 60 {
-			s.old.CompareAndSwap(old, nil)
-			return nil, errors.New("old server session expired")
+			return nil, false, errors.New("old server session expired")
 		}
-		return old, nil
+		return old, false, nil
 	}
 
 	// New server session:
 	// Spec §3.2.4: reject newer server sessions when the last packet received from the old session is less than 1 minute old.
 	if old != nil && now-old.lastSeen.Load() < 60 {
-		return nil, errors.New("newer server session rejected: old session is less than 1 minute old")
+		return nil, false, errors.New("newer server session rejected: old session is less than 1 minute old")
 	}
 
 	var bodyAead cipher.AEAD
@@ -475,24 +477,63 @@ func (s *ClientUDPSession) getServerSession(sessionID uint64, now int64) (*serve
 		var err error
 		bodyAead, err = s.codec.method.NewAEAD(bodyKey)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
-	newState := &serverSessionState{
+	return &serverSessionState{
 		sessionID: sessionID,
 		cipher:    bodyAead,
-	}
-	newState.lastSeen.Store(now)
+	}, true, nil
+}
 
+func (s *ClientUDPSession) commitServerSession(candidate *serverSessionState, isNew bool, packetID uint64, now int64) error {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+
+	cur := s.current.Load()
+	if cur != nil && cur.sessionID == candidate.sessionID {
+		if !cur.check(packetID) {
+			return ErrPacketIdNotUnique
+		}
+		cur.add(packetID)
+		cur.lastSeen.Store(now)
+		return nil
+	}
+
+	old := s.old.Load()
+	if old != nil && old.sessionID == candidate.sessionID {
+		if now-old.lastSeen.Load() > 60 {
+			s.old.CompareAndSwap(old, nil)
+			return errors.New("old server session expired")
+		}
+		if !old.check(packetID) {
+			return ErrPacketIdNotUnique
+		}
+		old.add(packetID)
+		old.lastSeen.Store(now)
+		return nil
+	}
+
+	// If lookup matched an existing session that has since been rotated out by newer sessions,
+	// do not re-promote the detached session over newer ones.
+	if !isNew {
+		return errors.New("server session rotated out before commit")
+	}
+
+	if old != nil && now-old.lastSeen.Load() < 60 {
+		return errors.New("newer server session rejected: old session is less than 1 minute old")
+	}
+
+	candidate.add(packetID)
+	candidate.lastSeen.Store(now)
 	if cur == nil {
-		s.current.CompareAndSwap(nil, newState)
-		return s.current.Load(), nil
+		s.current.Store(candidate)
+	} else {
+		s.old.Store(cur)
+		s.current.Store(candidate)
 	}
-
-	s.old.Store(cur)
-	s.current.Store(newState)
-	return newState, nil
+	return nil
 }
 
 func (s *ClientUDPSession) ClientSessionID() uint64 {
@@ -638,12 +679,17 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		packetID := binary.BigEndian.Uint64(plain[8:16])
 
 		now := time.Now().Unix()
-		st, err := s.getServerSession(sessionID, now)
+		st, isNew, err := s.lookupOrPrepareServerSession(sessionID, now)
 		if err != nil {
 			return DecodedUDPPacket{}, err
 		}
-		if !st.check(packetID) {
-			return DecodedUDPPacket{}, ErrPacketIdNotUnique
+		if !isNew {
+			s.sessionMu.Lock()
+			ok := st.check(packetID)
+			s.sessionMu.Unlock()
+			if !ok {
+				return DecodedUDPPacket{}, ErrPacketIdNotUnique
+			}
 		}
 
 		decoded, err := parsePlainUDPPacket(sessionID, packetID, plain[16:])
@@ -658,8 +704,9 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 			return DecodedUDPPacket{}, errors.New("client session ID mismatch")
 		}
 
-		st.add(packetID)
-		st.lastSeen.Store(now)
+		if err := s.commitServerSession(st, isNew, packetID, now); err != nil {
+			return DecodedUDPPacket{}, err
+		}
 
 		return decoded, nil
 	}
@@ -671,12 +718,17 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 	packetID := binary.BigEndian.Uint64(rawHeader[8:16])
 
 	now := time.Now().Unix()
-	st, err := s.getServerSession(sessionID, now)
+	st, isNew, err := s.lookupOrPrepareServerSession(sessionID, now)
 	if err != nil {
 		return DecodedUDPPacket{}, err
 	}
-	if !st.check(packetID) {
-		return DecodedUDPPacket{}, ErrPacketIdNotUnique
+	if !isNew {
+		s.sessionMu.Lock()
+		ok := st.check(packetID)
+		s.sessionMu.Unlock()
+		if !ok {
+			return DecodedUDPPacket{}, ErrPacketIdNotUnique
+		}
 	}
 	bodyAead := st.cipher
 
@@ -699,8 +751,9 @@ func (s *ClientUDPSession) DecodePacket(data []byte) (DecodedUDPPacket, error) {
 		return DecodedUDPPacket{}, errors.New("client session ID mismatch")
 	}
 
-	st.add(packetID)
-	st.lastSeen.Store(now)
+	if err := s.commitServerSession(st, isNew, packetID, now); err != nil {
+		return DecodedUDPPacket{}, err
+	}
 
 	return decoded, nil
 }

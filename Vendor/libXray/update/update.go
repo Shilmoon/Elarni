@@ -214,20 +214,31 @@ const maxPackage = 512 * 1024 * 1024
 // directory target, which only the installer can, and verifies the copies. It returns the
 // copied package's path. A refused download leaves no target.
 func Stage(source, target string, kind Kind, current string) (string, Package, error) {
+	return StageWith(source, target, kind, current, nil)
+}
+
+// StageWith behaves like Stage, running source directory and source file opens inside
+// asCaller when non-nil (for example to impersonate the calling user on Windows).
+func StageWith(source, target string, kind Kind, current string, asCaller func(func() error) error) (string, Package, error) {
 	// Mkdir fails on an existing target, so nothing another program put there is trusted.
 	if err := os.Mkdir(target, 0o700); err != nil {
 		return "", Package{}, errInvalid
 	}
-	path, found, err := stage(source, target, kind, current)
+	path, found, err := stage(source, target, kind, current, asCaller)
 	if err != nil {
 		os.RemoveAll(target)
 	}
 	return path, found, err
 }
 
-func stage(source, target string, kind Kind, current string) (string, Package, error) {
+func stage(source, target string, kind Kind, current string, asCaller func(func() error) error) (string, Package, error) {
+	dir, err := openSourceDir(source, asCaller)
+	if err != nil {
+		return "", Package{}, err
+	}
+	defer dir.Close()
 	for _, name := range []string{SumsName, SignatureName} {
-		if err := copyRegular(filepath.Join(source, name), filepath.Join(target, name), 64*1024); err != nil {
+		if err := copyRegular(dir, name, filepath.Join(target, name), 64*1024, asCaller); err != nil {
 			return "", Package{}, err
 		}
 	}
@@ -236,28 +247,20 @@ func stage(source, target string, kind Kind, current string) (string, Package, e
 		return "", Package{}, err
 	}
 	path := filepath.Join(target, found.Name)
-	if err := copyRegular(filepath.Join(source, found.Name), path, maxPackage); err != nil {
+	if err := copyRegular(dir, found.Name, path, maxPackage, asCaller); err != nil {
 		return "", Package{}, err
 	}
 	return path, found, found.CheckFile(path)
 }
 
-// copyRegular copies a regular file of at most limit bytes; a link, device or pipe is refused.
-func copyRegular(source, destination string, limit int64) error {
-	if info, err := os.Lstat(source); err != nil || !info.Mode().IsRegular() {
-		if err != nil && os.IsNotExist(err) {
-			return errMissing
-		}
-		return errInvalid
-	}
-	input, err := os.Open(source)
+// copyRegular copies a regular file of at most limit bytes from an already-validated
+// source directory; a link, device or pipe is refused without following or blocking.
+func copyRegular(dir *sourceDir, name, destination string, limit int64, asCaller func(func() error) error) error {
+	input, err := dir.openRegular(name, limit, asCaller)
 	if err != nil {
-		return errInvalid
+		return err
 	}
 	defer input.Close()
-	if info, err := input.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > limit {
-		return errInvalid
-	}
 	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return errInvalid

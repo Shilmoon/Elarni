@@ -573,6 +573,70 @@ void main() {
     );
 
     test(
+      'silent startup install runs when prepared and skips when tunnel is active or connecting',
+      () async {
+        // Prepared (selected idle server) still installs silently at startup.
+        control.phase = 'prepared';
+        control.updateStatusValue = {
+          'kind': 'msi',
+          'silent': true,
+          'ready': '0.7.0',
+        };
+        await start();
+        expect(control.installRelaunches, [true]);
+        expect(quits, [false]);
+
+        // Active/connecting states must never be cut by a silent startup install.
+        for (final busyPhase in [
+          'connecting',
+          'connected',
+          'reconnecting',
+          'reasserting',
+        ]) {
+          stored = [jsonEncode({'updateFeedURL': feedURL})];
+          quits.clear();
+          control = FakeTunnelControl()
+            ..phase = busyPhase
+            ..updateStatusValue = {
+              'kind': 'msi',
+              'silent': true,
+              'ready': '0.7.0',
+            };
+          final desktop = await start();
+          expect(
+            control.installRelaunches,
+            isEmpty,
+            reason: 'must not cut $busyPhase tunnel',
+          );
+          expect(quits, isEmpty, reason: 'must not quit during $busyPhase');
+          expect(desktop.updateStage, UpdateStage.ready);
+          expect(saved()['updateAttempted'], isNot('0.7.0'));
+        }
+
+        // Becoming busy during beforeQuit aborts the silent install on recheck.
+        stored = [jsonEncode({'updateFeedURL': feedURL})];
+        quits.clear();
+        control = FakeTunnelControl()
+          ..phase = 'prepared'
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          };
+        final desktop = await start(
+          beforeQuit: () async {
+            control.phase = 'connecting';
+            return true;
+          },
+        );
+        expect(control.installRelaunches, isEmpty);
+        expect(quits, isEmpty);
+        expect(desktop.updateStage, UpdateStage.ready);
+        expect(saved()['updateAttempted'], isNot('0.7.0'));
+      },
+    );
+
+    test(
       'a package that needs approval, or a tried one, waits for Install',
       () async {
         for (final (status, attempted) in [
@@ -1227,6 +1291,366 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       },
     );
+    test('isHttpsURL rejects userinfo, whitespace, control characters, and quotes', () {
+      expect(isHttpsURL('https://example.com/release.json'), isTrue);
+      for (final bad in [
+        'https://user:pass@example.com/release.json',
+        'https://user@example.com/release.json',
+        'https://example.com/a b',
+        'https://example.com/a\nb',
+        'https://example.com/a\rb',
+        'https://example.com/a\tb',
+        'https://example.com/a"b',
+        "https://example.com/a'b",
+        'https://example.com/a\x00b',
+        'http://example.com/release.json',
+      ]) {
+        expect(isHttpsURL(bad), isFalse, reason: bad);
+      }
+    });
+
+    test(
+      'fetchUpdateFeed enforces total deadline, force-closes on timeout, and skips draining redirect/error bodies',
+      () async {
+        // 1. Slow trickling/hanging body hits total timeout and calls close(force: true).
+        var forceClosed = false;
+        final hangController = StreamController<List<int>>();
+        addTearDown(hangController.close);
+        final started = DateTime.now();
+        await expectLater(
+          fetchUpdateFeed(
+            Uri.parse('https://releases.example/feed.json'),
+            timeout: const Duration(milliseconds: 100),
+            clientFactory: () => _FakeHttpClient(
+              onGet: (_) async => _FakeHttpRequest(
+                _FakeHttpResponse(
+                  statusCode: HttpStatus.ok,
+                  stream: hangController.stream,
+                ),
+              ),
+              onClose: ({required bool force}) {
+                forceClosed = forceClosed || force;
+                if (!hangController.isClosed) {
+                  hangController.addError(const SocketException('closed'));
+                }
+              },
+            ),
+          ),
+          throwsA(isA<TimeoutException>()),
+        );
+        expect(forceClosed, isTrue);
+        expect(
+          DateTime.now().difference(started),
+          lessThan(const Duration(seconds: 2)),
+        );
+
+        // 2. Redirect with an endless body cancels without draining and follows Location.
+        var redirectCancelled = false;
+        final endlessRedirect = StreamController<List<int>>(
+          onCancel: () => redirectCancelled = true,
+        );
+        addTearDown(endlessRedirect.close);
+        final body = await fetchUpdateFeed(
+          Uri.parse('https://releases.example/latest'),
+          timeout: const Duration(seconds: 2),
+          clientFactory: () => _FakeHttpClient(
+            onGet: (uri) async {
+              if (uri.path == '/latest') {
+                return _FakeHttpRequest(
+                  _FakeHttpResponse(
+                    statusCode: HttpStatus.found,
+                    location: 'https://releases.example/final.json',
+                    stream: endlessRedirect.stream,
+                  ),
+                );
+              }
+              return _FakeHttpRequest(
+                _FakeHttpResponse(
+                  statusCode: HttpStatus.ok,
+                  stream: Stream.value(utf8.encode('{"version":"0.7.0"}')),
+                ),
+              );
+            },
+            onClose: ({required bool force}) {},
+          ),
+        );
+        expect(redirectCancelled, isTrue);
+        expect(body, '{"version":"0.7.0"}');
+
+        // 3. Error response with an endless body throws HttpException without draining.
+        var errorClosed = false;
+        var errorListened = false;
+        final endlessError = StreamController<List<int>>.broadcast(
+          onListen: () => errorListened = true,
+        );
+        addTearDown(endlessError.close);
+        await expectLater(
+          fetchUpdateFeed(
+            Uri.parse('https://releases.example/error'),
+            timeout: const Duration(seconds: 2),
+            clientFactory: () => _FakeHttpClient(
+              onGet: (_) async => _FakeHttpRequest(
+                _FakeHttpResponse(
+                  statusCode: HttpStatus.internalServerError,
+                  stream: endlessError.stream,
+                ),
+              ),
+              onClose: ({required bool force}) =>
+                  errorClosed = errorClosed || force,
+            ),
+          ),
+          throwsA(isA<HttpException>()),
+        );
+        expect(errorClosed, isTrue);
+        expect(errorListened, isFalse);
+      },
+    );
+
+    test(
+      'fetchUpdateFeed routes initial request and redirects through http and socks5 proxies',
+      () async {
+        // 1. HTTP proxy applies to both initial URL and redirect target with credentials.
+        final observedProxy = <String>[];
+        final observedCreds = <String>[];
+        late _FakeHttpClient fakeClient;
+        final body = await fetchUpdateFeed(
+          Uri.parse('https://releases.example/latest'),
+          proxy: 'http://alice:s%3Aecret@127.0.0.1:10891',
+          timeout: const Duration(seconds: 2),
+          clientFactory: () => fakeClient = _FakeHttpClient(
+            onGet: (uri) async {
+              observedProxy.add('${fakeClient.findProxy?.call(uri)} -> $uri');
+              if (uri.path == '/latest') {
+                return _FakeHttpRequest(
+                  _FakeHttpResponse(
+                    statusCode: HttpStatus.found,
+                    location: 'https://mirror.example/feed.json',
+                    stream: const Stream.empty(),
+                  ),
+                );
+              }
+              return _FakeHttpRequest(
+                _FakeHttpResponse(
+                  statusCode: HttpStatus.ok,
+                  stream: Stream.value(utf8.encode('{"version":"0.8.0"}')),
+                ),
+              );
+            },
+            onClose: ({required bool force}) {},
+            onProxyCredentials: (host, port, realm) {
+              observedCreds.add('$host:$port:$realm');
+            },
+          ),
+        );
+        expect(body, '{"version":"0.8.0"}');
+        expect(observedProxy, [
+          'PROXY 127.0.0.1:10891 -> https://releases.example/latest',
+          'PROXY 127.0.0.1:10891 -> https://mirror.example/feed.json',
+        ]);
+        expect(observedCreds, ['127.0.0.1:10891:']);
+
+        // 2. Real loopback SOCKS5 listener receives CONNECT (domain ATYP 0x03) + auth + TLS ClientHello
+        //    for an unresolvable .invalid hostname (proving no direct DNS/TCP occurred).
+        final socks = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(socks.close);
+        final seenTarget = Completer<String>();
+        final seenAuth = Completer<String>();
+        final sawClientHello = Completer<bool>();
+        unawaited(() async {
+          final client = await socks.first;
+          final iterator = StreamIterator<List<int>>(client);
+          try {
+            final buf = <int>[];
+            Future<List<int>> readN(int n) async {
+              while (buf.length < n) {
+                if (!await iterator.moveNext()) {
+                  throw StateError('SOCKS5 client closed early');
+                }
+                buf.addAll(iterator.current);
+              }
+              final out = buf.sublist(0, n);
+              buf.removeRange(0, n);
+              return out;
+            }
+
+            // Greeting: VER=5, NMETHODS=2, METHODS=[0, 2]
+            final greetHead = await readN(2);
+            expect(greetHead[0], 0x05);
+            final methods = await readN(greetHead[1]);
+            expect(methods, contains(0x02));
+            client.add(const [0x05, 0x02]);
+
+            // RFC 1929 user/pass auth
+            final authVer = await readN(2);
+            expect(authVer[0], 0x01);
+            final user = utf8.decode(await readN(authVer[1]));
+            final passLen = (await readN(1))[0];
+            final pass = utf8.decode(await readN(passLen));
+            seenAuth.complete('$user:$pass');
+            client.add(const [0x01, 0x00]);
+
+            // CONNECT request: VER=5, CMD=1, RSV=0, ATYP=3 (domain)
+            final reqHead = await readN(4);
+            expect(reqHead, [0x05, 0x01, 0x00, 0x03]);
+            final hostLen = (await readN(1))[0];
+            final host = utf8.decode(await readN(hostLen));
+            final portBytes = await readN(2);
+            final port = (portBytes[0] << 8) | portBytes[1];
+            seenTarget.complete('$host:$port');
+            client.add(const [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
+
+            // TLS ClientHello starts with record type 0x16, version 0x03.
+            final tlsHead = await readN(2);
+            sawClientHello.complete(tlsHead[0] == 0x16 && tlsHead[1] == 0x03);
+          } finally {
+            await iterator.cancel();
+            client.destroy();
+          }
+        }());
+
+        await expectLater(
+          HttpOverrides.runWithHttpOverrides(
+            () => fetchUpdateFeed(
+              Uri.parse('https://feed.invalid/latest'),
+              proxy: 'socks5://alice:secret@127.0.0.1:${socks.port}',
+              timeout: const Duration(seconds: 3),
+            ),
+            _RealHttpOverrides(),
+          ),
+          throwsA(isA<Object>()),
+        );
+        expect(await seenAuth.future, 'alice:secret');
+        expect(await seenTarget.future, 'feed.invalid:443');
+        expect(await sawClientHello.future, isTrue);
+      },
+    );
+
+    test(
+      'DesktopIntegration.checkForUpdate forwards updateControl.fetchProxy and serializes silent install with Connect',
+      () async {
+        final savedPrefs = <Map<String, Object?>>[];
+        final feedProxies = <String?>[];
+        final control = FakeTunnelControl()
+          ..fetchProxyValue = 'socks5://127.0.0.1:10890'
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.8.0',
+          };
+        final desktop = DesktopIntegration()..updateControl = control;
+        addTearDown(() {
+          desktop.dispose();
+          updateFeedFetchWithProxy = null;
+          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null);
+        });
+        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+          call,
+        ) async {
+          if (call.method == 'getPreferences') {
+            return jsonEncode({'updateFeedURL': 'https://updates.example/feed'});
+          }
+          if (call.method == 'setPreferences') {
+            savedPrefs.add(
+              Map<String, Object?>.from(
+                jsonDecode((call.arguments as Map)['json'] as String) as Map,
+              ),
+            );
+          }
+          return null;
+        });
+        updateFeedFetchWithProxy = (url, {proxy}) async {
+          feedProxies.add(proxy);
+          return '{"version":"0.8.0","url":"https://updates.example/0.8.0"}';
+        };
+
+        // 1. Refuse reservation (simulating Connect awaiting persistence while
+        //    state still reads disconnected): must NOT save updateAttempted or install.
+        control.onReserveIdleUpdate = () async => false;
+        await desktop.load();
+        desktop.appVersion = '0.7.0';
+        await pumpEventQueue();
+        expect(feedProxies, ['socks5://127.0.0.1:10890']);
+        expect(control.reserveIdleUpdateCalls, 1);
+        expect(control.installRelaunches, isEmpty);
+        expect(
+          savedPrefs.where((p) => p['updateAttempted'] == '0.8.0'),
+          isEmpty,
+        );
+
+        // 2. When idle reservation succeeds, updateAttempted is saved AFTER
+        //    acquiring reservation and installUpdate runs.
+        final events = <String>[];
+        control.onReserveIdleUpdate = () async {
+          events.add('reserve');
+          return true;
+        };
+        control.onInstallUpdate = () async {
+          events.add('install');
+        };
+        messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+          call,
+        ) async {
+          if (call.method == 'getPreferences') {
+            return jsonEncode({'updateFeedURL': 'https://updates.example/feed'});
+          }
+          if (call.method == 'setPreferences') {
+            final decoded = Map<String, Object?>.from(
+              jsonDecode((call.arguments as Map)['json'] as String) as Map,
+            );
+            if (decoded['updateAttempted'] == '0.8.0') {
+              events.add('store_attempted');
+            }
+            savedPrefs.add(decoded);
+          }
+          return null;
+        });
+        final desktop2 = DesktopIntegration()
+          ..updateControl = control
+          ..onQuit = ({required bool restart}) async {
+            events.add('quit:$restart');
+          };
+        addTearDown(desktop2.dispose);
+        await desktop2.load();
+        desktop2.appVersion = '0.7.0';
+        await pumpEventQueue();
+        expect(events, ['reserve', 'store_attempted', 'install', 'quit:false']);
+      },
+    );
+
+    test(
+      'fetchUpdateFeed cancels timeout timer and closes client when proxy scheme is unsupported',
+      () async {
+        final createdTimers = <Timer>[];
+        await runZoned(
+          () async {
+            await expectLater(
+              fetchUpdateFeed(
+                Uri.parse('https://updates.example/feed'),
+                proxy: 'ftp://127.0.0.1:8080',
+                timeout: const Duration(seconds: 30),
+              ),
+              throwsA(isA<FormatException>()),
+            );
+          },
+          zoneSpecification: ZoneSpecification(
+            createTimer: (self, parent, zone, duration, f) {
+              final timer = parent.createTimer(zone, duration, f);
+              createdTimers.add(timer);
+              return timer;
+            },
+          ),
+        );
+        expect(createdTimers, isNotEmpty);
+        for (final timer in createdTimers) {
+          expect(
+            timer.isActive,
+            isFalse,
+            reason:
+                'timeout killer timer must be cancelled in finally on invalid proxy',
+          );
+        }
+      },
+    );
   });
 }
 
@@ -1272,6 +1696,99 @@ final class _Requests implements IOSink {
   Future<void> flush() async {}
   @override
   Future<void> close() async {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _RealHttpOverrides extends HttpOverrides {}
+
+final class _FakeHttpClient implements HttpClient {
+  _FakeHttpClient({
+    required this.onGet,
+    required this.onClose,
+    this.onProxyCredentials,
+  });
+  final Future<HttpClientRequest> Function(Uri) onGet;
+  final void Function({required bool force}) onClose;
+  final void Function(String host, int port, String realm)? onProxyCredentials;
+  @override
+  Duration? connectionTimeout;
+  @override
+  String? userAgent;
+  @override
+  String Function(Uri url)? findProxy;
+  @override
+  void addProxyCredentials(
+    String host,
+    int port,
+    String realm,
+    HttpClientCredentials credentials,
+  ) => onProxyCredentials?.call(host, port, realm);
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) {
+    // Exercise findProxy on every request and redirect hop.
+    if (findProxy != null) {
+      final route = findProxy!(url);
+      if (route != 'DIRECT' && !route.startsWith('PROXY ')) {
+        throw StateError('Unexpected proxy directive: $route');
+      }
+    }
+    return onGet(url);
+  }
+  @override
+  void close({bool force = false}) => onClose(force: force);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FakeHttpRequest implements HttpClientRequest {
+  _FakeHttpRequest(this._response);
+  final HttpClientResponse _response;
+  @override
+  bool followRedirects = true;
+  @override
+  Future<HttpClientResponse> close() async => _response;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FakeHttpHeaders implements HttpHeaders {
+  _FakeHttpHeaders(this._location);
+  final String? _location;
+  @override
+  String? value(String name) =>
+      name.toLowerCase() == HttpHeaders.locationHeader ? _location : null;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final class _FakeHttpResponse extends Stream<List<int>>
+    implements HttpClientResponse {
+  _FakeHttpResponse({
+    required this.statusCode,
+    required Stream<List<int>> stream,
+    String? location,
+  }) : _stream = stream,
+       headers = _FakeHttpHeaders(location);
+  final Stream<List<int>> _stream;
+  @override
+  final int statusCode;
+  @override
+  final HttpHeaders headers;
+  @override
+  bool get isRedirect => statusCode >= 300 && statusCode < 400;
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => _stream.listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

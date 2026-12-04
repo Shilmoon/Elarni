@@ -1171,6 +1171,7 @@ extension _HomePages on _ElarniHomeState {
           l10n.replaceEditsQuestion(profile.name),
           l10n.reset,
         )) {
+          if (!mounted) return;
           _runRouting(() => control.resetRoutingProfile(profile.id));
         }
       case ProfileAction.delete:
@@ -1179,6 +1180,7 @@ extension _HomePages on _ElarniHomeState {
           l10n.deleteProfileAndRulesQuestion(profile.name),
           l10n.delete,
         )) {
+          if (!mounted) return;
           _runRouting(() => control.deleteRoutingProfile(profile.id));
         }
     }

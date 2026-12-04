@@ -945,6 +945,7 @@ extension _HomeController on _ElarniHomeState {
     // The caller keeps _busy set across this save and what follows it.
     bool held = false,
   }) async {
+    if (!mounted || (!held && _busy)) return false;
     if (!_settingsLoaded) {
       // The change was made on defaults; show the stored settings instead.
       await _refreshSettings(quiet: refused != null);

@@ -320,6 +320,22 @@ func (c *VLessOutboundConfig) Build() (proto.Message, error) {
 				}
 			}
 
+			if account.Testpre > 16 {
+				return nil, errors.New(`VLESS users: "testpre" cannot exceed 16`)
+			}
+			if len(account.Testseed) > 0 {
+				if len(account.Testseed) < 4 {
+					// Vision falls back to defaults when fewer than 4 entries are supplied,
+					// but reject invalid/excessive values at build time.
+					return nil, errors.New(`VLESS users: "testseed" must have 4 elements`)
+				}
+				if len(account.Testseed) > 4 || account.Testseed[1] == 0 || account.Testseed[3] == 0 ||
+					account.Testseed[2] < account.Testseed[0] ||
+					account.Testseed[0] > 8192 || account.Testseed[1] > 8192 || account.Testseed[2] > 8192 || account.Testseed[3] > 8192 {
+					return nil, errors.New(`VLESS users: invalid "testseed"`)
+				}
+			}
+
 			u, err := uuid.ParseString(account.Id)
 			if err != nil {
 				return nil, err

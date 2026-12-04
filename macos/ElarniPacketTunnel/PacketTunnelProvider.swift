@@ -45,6 +45,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   // Counts the switches that stopped the core. A path restart keeps the plan, its digest and the lifecycle
   // generation, so only this tells a core from the one that ran before it (adopt).
   private var coreStops: UInt64 = 0
+#if os(macOS)
+  // Tracks every in-flight post-start / post-switch moveOpenedConnections task so stop/switch
+  // can cancel and quiesce all of them before the next tunnel starts.
+  private var moveOpenedTasks: [UUID: Task<Void, Never>] = [:]
+#endif
 #if DEBUG
   private let debugFaults = ProviderDebugFaults(save: ProviderDebugFaults.save)
   private var debugSaveStop: (ProviderDebugFaults.StopReceipt) throws -> Void = ProviderDebugFaults.saveStop
@@ -89,6 +94,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       completionHandler(ProviderError.invalidState)
       return
     }
+#if os(iOS)
+    ConnectionWidgetStatus.publish(state: .connecting)
+#endif
     startPathMonitor()
     let attempt = ProviderBoundaryEvidence.reset()
     guard runtime.setAttempt(attempt, generation: generation) else {
@@ -120,6 +128,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     DiagnosticLog.record("provider_stop", ["reason": Int64(reason.rawValue)])
     CoreLog.persist()
 #if os(iOS)
+    ConnectionWidgetStatus.publish(state: .disconnected)
     if reason == .userInitiated { IOSOnDemandRestart.userStopped(); IOSConnectionAlerts.userStopped() }
     // Alert after cleanup has joined the monitor, so a late refresh cannot re-arm it.
     let cause = Self.unexpectedStopCause(reason)
@@ -301,8 +310,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if os(iOS)
         let current = self.lifecycle.state
         if current == .protectedFailure(generation) || current == .quarantinedFailClosed(generation) {
+          ConnectionWidgetStatus.publish(state: .connecting)
           self.alerts.failed(generation)
         } else if code == "switched" {
+          ConnectionWidgetStatus.publish(state: .connected)
           self.alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
         }
 #endif
@@ -402,6 +413,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 #if os(iOS)
     alerts.wake()
+    if case .running = lifecycle.state {
+      ConnectionWidgetStatus.heartbeat(state: .connected)
+    }
 #endif
     DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
 #if os(macOS)
@@ -533,8 +547,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if os(iOS)
     let current = lifecycle.state
     if current == .protectedFailure(generation) || current == .quarantinedFailClosed(generation) {
+      ConnectionWidgetStatus.publish(state: .connecting)
       alerts.failed(generation)
     } else if code == "switched" {
+      ConnectionWidgetStatus.publish(state: .connected)
       alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
     }
 #endif
@@ -717,6 +733,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       ProviderBoundaryEvidence.success(.providerLifecycle, attempt: attempt)
       runtime.startupFinished(generation)
 #if os(iOS)
+      ConnectionWidgetStatus.publish(state: .connected)
       alerts.connected(generation, now: ProcessInfo.processInfo.systemUptime)
       // On Demand has undone a stop from the iOS VPN switch; only the app can turn it off.
       if IOSOnDemandRestart.restarted() { IOSOnDemandRestart.notify() }
@@ -724,7 +741,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       completionHandler(nil)
 #if os(macOS)
       // Listed apps that were running keep their open connections outside the tunnel.
-      Task { [xray] in await xray.moveOpenedConnections() }
+      scheduleMoveOpenedConnections(generation: generation)
 #endif
     } catch {
       runtime.startupFinished(generation)
@@ -883,7 +900,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
 #if os(macOS)
       // A new core starts a new connections list.
-      Task { [xray] in await xray.moveOpenedConnections() }
+      scheduleMoveOpenedConnections(generation: generation)
 #endif
       return "switched"
     } catch {
@@ -946,10 +963,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     // A check still running when this core's monitor ends says nothing about the next core.
     var transferTask: Task<Void, Never>?
     defer { transferTask?.cancel() }
+#if os(iOS)
+    var lastWidgetHeartbeat: TimeInterval = 0
+#endif
     while !Task.isCancelled {
       try? await wait()
       guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
       let now = ProcessInfo.processInfo.systemUptime
+#if os(iOS)
+      if now - lastWidgetHeartbeat >= ConnectionWidgetStatus.heartbeatInterval {
+        lastWidgetHeartbeat = now
+        switch lifecycle.state {
+        case .running(generation):
+          ConnectionWidgetStatus.heartbeat(state: .connected, nowUptime: now)
+        case .protectedFailure(generation), .quarantinedFailClosed(generation):
+          ConnectionWidgetStatus.heartbeat(state: .connecting, nowUptime: now)
+        default:
+          break
+        }
+      }
+#endif
       var probed = false
       if tracker.due(at: now), !backendLock.withLock({ sleeping }),
          tracker.needsProbe(uplink: await xray.metrics()["uplinkBytes"] ?? 0, at: now) {
@@ -1041,6 +1074,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           ProviderBoundaryEvidence.finalFailure(attempt: attempt)
           reasserting = true
 #if os(iOS)
+          ConnectionWidgetStatus.publish(state: .connecting)
           alerts.failed(generation)
 #endif
 #if DEBUG
@@ -1067,6 +1101,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     guard found == .running(generation) else { return }
     reasserting = true
 #if os(iOS)
+    ConnectionWidgetStatus.publish(state: .connecting)
     alerts.failed(generation)
 #endif
   }
@@ -1136,8 +1171,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
       },
       stopXray: {
+#if os(macOS)
+        let pendingMoveTasks = self.backendLock.withLock { () -> [Task<Void, Never>] in
+          let tasks = Array(self.moveOpenedTasks.values)
+          self.moveOpenedTasks.removeAll()
+          return tasks
+        }
+        for task in pendingMoveTasks { task.cancel() }
+#endif
         do {
           try await self.xray.stop()
+#if os(macOS)
+          for task in pendingMoveTasks { await task.value }
+#endif
           return true
         } catch {
           if let attempt = detached.attempt {
@@ -1187,9 +1233,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           self.stallRestarts = 0
           self.sessionCredentials?.clear()
           self.sessionCredentials = nil
+#if os(macOS)
+          for task in self.moveOpenedTasks.values { task.cancel() }
+          self.moveOpenedTasks.removeAll()
+#endif
         }
         self.xray.clearPreparedCache()
         self.switchCancellation.reset()
+#if os(iOS)
+        ConnectionWidgetStatus.publish(state: .disconnected)
+#endif
 #if DEBUG
         self.debugFaults.finish(ownersRemain ? "cleanupFailed" : (startupError == nil ? "stopped" : "startupFailed"),
                                generation: generation.rawValue, requestID: debugRequestID)
@@ -1199,6 +1252,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
     )
   }
+
+#if os(macOS)
+  private func scheduleMoveOpenedConnections(generation: ProviderLifecycleGeneration) {
+    let id = UUID()
+    let xray = self.xray
+    let task = Task { [weak self] in
+      defer {
+        self?.backendLock.withLock { _ = self?.moveOpenedTasks.removeValue(forKey: id) }
+      }
+      guard let self, !Task.isCancelled, self.lifecycle.isActive(generation) else { return }
+      await xray.moveOpenedConnections { [weak self] in
+        guard let self else { return false }
+        return self.lifecycle.isActive(generation)
+      }
+    }
+    backendLock.withLock { moveOpenedTasks[id] = task }
+  }
+#endif
 
   /// The core just opened its connections on `token`, or was told about it.
   private func noteCorePath(_ token: ProviderPathTracker.Token, clearStalled: Bool = true) {

@@ -302,7 +302,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (migrated.isEmpty()) listOf("raw", "json", "clash").forEach { key -> formatLinks.string(key).takeIf(String::isNotEmpty)?.let { links.put(key, it) } }
         else source.put("url", migrated).put("shareLink", migrated)
         if (targetFormat == "source" && imported.string("fallbackURL").isNotEmpty()) source.put("fallbackURL", imported.getString("fallbackURL"))
-        val title = provider.string("title").ifEmpty { null } ?: source.string("importedName", source.string("providerName", URI(feed.getString("url")).host))
+        val fallbackHost = runCatching { URI(feed.getString("url")).host }.getOrNull()?.takeIf(String::isNotEmpty) ?: feed.getString("url")
+        val title = provider.string("title").ifEmpty { null } ?: source.string("importedName", source.string("providerName", fallbackHost))
         source.put("providerName", title).put("name", source.string("manualName", title))
             .put("nodes", JSONArray(merged.nodes)).put("hiddenNodes", JSONArray(merged.hidden)).put("metadata", metadata).put("links", links)
             .put("riskCodes", JSONArray())
@@ -676,18 +677,17 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
      *  Applying it compiles it, and a changed configuration is a new revision, whose tests and last success are not yet known. */
     fun replaceNodeConfig(id: String, text: String) {
         val node = node(id)
-        if (node.optBoolean("hideURL") || sourceFor(id).mapObject("metadata").optBoolean("hideURL")) throw AppFailure("sharing_disabled")
-        if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
+        configRefusal(id)?.let { throw AppFailure(it) }
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
         val profile = Native.call("importClientProfiles", obj("text" to text)).objects("profiles").singleOrNull()
         val config = profile?.takeIf { it.string("format") == "xrayProfile" }?.optJSONObject("config") ?: throw AppFailure("unsupported_profile")
         if (canonical(config) != canonical(node.getJSONObject("config"))) node.put("config", config).put("configurationRevision", newId())
     }
     /** A profile with several outbounds has no share link; it is shared from its own page. */
-    // Nor do the protocols libXray share/generate_share.go writes no link for, such as WireGuard and HTTP. For a server
+    // Nor do the protocols libXray share/generate_share.go writes no link for, such as WireGuard. For a server
     // whose link would lose settings, the converter returns no link either, but its JSON, which [shareLinks] refuses.
     fun linkable(node: JSONObject) = node.string("format") == "telegram" || node.mapObject("config").objects("outbounds").singleOrNull()
-        ?.string("protocol") in setOf("vless", "vmess", "trojan", "shadowsocks", "socks", "hysteria", "tuic", "shadowquic")
+        ?.string("protocol") in setOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic")
     /** Servers of a local group, which has no subscription link, as share links in group order. */
     fun shareLinks(ids: List<String>): JSONObject {
         if (ids.isEmpty()) throw AppFailure("invalid_input")

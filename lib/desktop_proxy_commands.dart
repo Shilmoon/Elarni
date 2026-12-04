@@ -31,6 +31,23 @@ extension _ProxyCommands on DesktopProxy {
     bool automatic = false,
   }) async {
     if (_disposed) throw desktopError('cancelled');
+    if (method == 'connect') {
+      if (_updateReserved) throw desktopError('busy');
+      _pendingConnects++;
+    }
+    try {
+      return await _invokeGuarded(method, arguments, automatic: automatic);
+    } finally {
+      if (method == 'connect') _pendingConnects--;
+    }
+  }
+
+  Future<CatalogMap> _invokeGuarded(
+    String method,
+    CatalogMap? arguments, {
+    bool automatic = false,
+  }) async {
+    if (_disposed) throw desktopError('cancelled');
     // The user's stop (the window, the tray, links, the CLI) lifts Block
     // traffic without VPN, also the kill switch a lost tunnel kept.
     if (method == 'disconnect') return _stop(release: true);
@@ -42,6 +59,33 @@ extension _ProxyCommands on DesktopProxy {
     }
     // Updates replace the app, not the catalog. The core checks each file.
     if (method == 'updateStatus') return _native('updateStatus', {});
+    if (method == 'fetchProxy') {
+      final proxy = _tunnelFetchProxy();
+      return <String, Object?>{if (proxy != null) 'proxy': proxy};
+    }
+    if (method == 'reserveIdleUpdate') {
+      if (_catalog == null && !_storageLost) {
+        try {
+          await _initialize();
+        } on Object {
+          // A broken catalog has no active connection blocking startup install.
+        }
+      }
+      if (_disposed) throw desktopError('cancelled');
+      final idle =
+          !_updateReserved &&
+          _pendingConnects == 0 &&
+          _operation == null &&
+          _disconnecting == null &&
+          !_automation.intent &&
+          (_state == 'disconnected' || _state == 'prepared');
+      if (idle) _updateReserved = true;
+      return <String, Object?>{'reserved': idle};
+    }
+    if (method == 'releaseIdleUpdate') {
+      _updateReserved = false;
+      return <String, Object?>{};
+    }
     // Why the catalog cannot be read: asking never starts a load, it only
     // waits for the one in flight.
     if (method == 'storageStatus') {
@@ -61,9 +105,16 @@ extension _ProxyCommands on DesktopProxy {
       }, timeout: const Duration(minutes: 35));
     }
     if (method == 'installUpdate') {
-      return _native('installUpdate', {
-        'relaunch': arguments?['relaunch'] == true,
-      }, timeout: const Duration(minutes: 20));
+      try {
+        final reply = await _native('installUpdate', {
+          'relaunch': arguments?['relaunch'] == true,
+        }, timeout: const Duration(minutes: 20));
+        if (reply['exit'] != true) _updateReserved = false;
+        return reply;
+      } on Object {
+        _updateReserved = false;
+        rethrow;
+      }
     }
     if (method == 'checkProcessRules') {
       // Rule checks read this computer's programs, not the catalog.
@@ -114,16 +165,19 @@ extension _ProxyCommands on DesktopProxy {
       case 'inboundCredentials':
         return catalogMap(_catalog!.data['inboundCredentials'] ?? {});
       case 'connect':
+        if (_updateReserved) throw desktopError('busy');
         if (!automatic) {
           final generation = await _interruptManualProbes();
           // A scheduled refresh can hold the controller while it reads
           // disconnected; queue behind it instead of failing busy.
           while (_operation != null) await _operation!.future;
           _checkGeneration(generation);
+          if (_updateReserved) throw desktopError('busy');
           _automation.intent = true;
           _automation.rearm(_now);
           await _persistAutomation();
         }
+        if (_updateReserved) throw desktopError('busy');
         try {
           return await _connectPreparingLostAssets();
         } on PlatformException catch (error) {

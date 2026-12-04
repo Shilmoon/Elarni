@@ -132,6 +132,11 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 	return errNotTLS
 }
 
+const (
+	maxTLSRecordLen = 16384 // RFC 8446 section 5.1 maximum TLSPlaintext fragment length
+	maxSniffSize    = 32767
+)
+
 func SniffTLS(b []byte) (*SniffHeader, error) {
 	// Elarni: reject from the first bytes rather than wait for a whole record header.
 	if len(b) > 0 && b[0] != 0x16 /* TLS Handshake */ {
@@ -144,6 +149,9 @@ func SniffTLS(b []byte) (*SniffHeader, error) {
 		return nil, common.ErrNoClue
 	}
 	headerLen := int(binary.BigEndian.Uint16(b[3:5]))
+	if headerLen > maxTLSRecordLen || 5+headerLen > maxSniffSize {
+		return nil, errNotTLS
+	}
 	if 5+headerLen > len(b) {
 		// Elarni: a ClientHello with post-quantum key shares spans several segments on a small MSS.
 		// A handshake record that starts as one is waited for until the sniffing deadline, not for

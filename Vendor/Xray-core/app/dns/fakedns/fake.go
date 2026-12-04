@@ -42,7 +42,7 @@ func (*Holder) Type() interface{} {
 }
 
 func (fkdns *Holder) Start() error {
-	if fkdns.config != nil && fkdns.config.IpPool != "" && fkdns.config.LruSize != 0 {
+	if fkdns.config != nil && fkdns.config.IpPool != "" && fkdns.config.LruSize > 0 {
 		return fkdns.initializeFromConfig()
 	}
 	return errors.New("invalid fakeDNS setting")
@@ -79,13 +79,17 @@ func (fkdns *Holder) initialize(ipPoolCidr string, lruSize int) error {
 	var ipRange *net.IPNet
 	var err error
 
+	if lruSize <= 0 {
+		return errors.New("invalid FakeDNS LRU size: ", lruSize)
+	}
+
 	if _, ipRange, err = net.ParseCIDR(ipPoolCidr); err != nil {
 		return errors.New("Unable to parse CIDR for Fake DNS IP assignment").Base(err)
 	}
 
 	ones, bits := ipRange.Mask.Size()
 	rooms := bits - ones
-	if math.Log2(float64(lruSize)) >= float64(rooms) {
+	if rooms <= 0 || math.Log2(float64(lruSize)) >= float64(rooms) {
 		return errors.New("LRU size is bigger than subnet size")
 	}
 	fkdns.domainToIP = cache.NewLru(lruSize)
@@ -106,11 +110,17 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 	if rooms < 64 {
 		currentTimeMillis %= (uint64(1) << rooms)
 	}
+	ipWidth := bits / 8
 	bigIntIP := big.NewInt(0).SetBytes(fkdns.ipRange.IP)
 	bigIntIP = bigIntIP.Add(bigIntIP, new(big.Int).SetUint64(currentTimeMillis))
+	ipBytes := make([]byte, ipWidth)
 	var ip net.Address
 	for {
-		ip = net.IPAddress(bigIntIP.Bytes())
+		if bigIntIP.BitLen() > bits {
+			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
+		}
+		bigIntIP.FillBytes(ipBytes)
+		ip = net.IPAddress(ipBytes)
 
 		// if we run for a long time, we may go back to beginning and start seeing the IP in use
 		if _, ok := fkdns.domainToIP.PeekKeyFromValue(ip); !ok {
@@ -118,7 +128,12 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 		}
 
 		bigIntIP = bigIntIP.Add(bigIntIP, big.NewInt(1))
-		if !fkdns.ipRange.Contains(bigIntIP.Bytes()) {
+		if bigIntIP.BitLen() > bits {
+			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
+			continue
+		}
+		bigIntIP.FillBytes(ipBytes)
+		if !fkdns.ipRange.Contains(net.IP(ipBytes)) {
 			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
 		}
 	}

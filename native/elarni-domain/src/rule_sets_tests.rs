@@ -1230,10 +1230,11 @@ fn a_member_is_resolved_by_the_hosts_of_its_own_rule_set() {
         outbound(&prepared, "proxy")["settings"]["address"],
         "10.0.0.1"
     );
-    assert_eq!(
-        prepared["elarniRuleSets"],
-        compiled.config["elarniRuleSets"]
-    );
+    // The failed member's empty rule set is cleaned out of elarniRuleSets while the surviving
+    // member's rule set and top-level routing stand.
+    let sets = prepared["elarniRuleSets"]["sets"].as_array().unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0], compiled.config["elarniRuleSets"]["sets"][1]);
     assert_eq!(prepared["routing"], compiled.config["routing"]);
 }
 
@@ -1944,4 +1945,123 @@ fn multi_peer_outbound_beyond_64_peers_checks_all_dns_mappings() {
     );
     assert_eq!(compiled.left_out, json!([]));
     assert_eq!(compiled.members().len(), 1);
+}
+
+#[test]
+fn r2_2_3_and_r2_2_15_ech_sockopt_rename_and_prepare_config_cleans_rule_sets() {
+    // R2-2.3 (part 1): candidate whose first outbound chains via tlsSettings.echSockopt.dialerProxy
+    // is recognized as chained by standing_outbound (left out as noClient, never broken).
+    let mut chained_first = node("proxy", "chained.example.com");
+    chained_first["streamSettings"]["tlsSettings"]["echSockopt"] =
+        json!({"dialerProxy": "ech-hop"});
+    let chained_candidate = json!({
+        "outbounds": [chained_first, node("ech-hop", "hop.example.com")]
+    });
+    let rejected = compile_with(
+        json!({"outbounds": [node("proxy", "main.example.com")]}),
+        None,
+        json!({"failoverCandidates": [{"server": chained_candidate}]}),
+        None,
+    );
+    assert_eq!(
+        rejected.left_out,
+        json!([{"candidate": 0, "reason": "noClient"}])
+    );
+
+    // R2-2.3 (part 2): candidate with a non-client helper outbound chaining via
+    // tlsSettings.echSockopt.dialerProxy gets its dependency placed and renamed end-to-end.
+    let aux = json!({
+        "tag": "aux",
+        "protocol": "freedom",
+        "settings": {"domainStrategy": "UseIPv4"},
+        "streamSettings": {"tlsSettings": {"echSockopt": {"dialerProxy": "ech-hop"}}}
+    });
+    let ech_hop = json!({
+        "tag": "ech-hop",
+        "protocol": "freedom",
+        "settings": {"domainStrategy": "UseIPv6"}
+    });
+    let candidate = json!({
+        "outbounds": [node("proxy", "cand.example.com"), aux, ech_hop],
+        "routing": {
+            "rules": [{"type": "field", "domain": ["full:alt.example"], "outboundTag": "aux"}]
+        }
+    });
+    let compiled = compile_with(
+        json!({"outbounds": [node("proxy", "main.example.com")]}),
+        None,
+        json!({"failoverCandidates": [{"server": candidate}]}),
+        None,
+    );
+    assert_eq!(compiled.left_out, json!([]));
+    let set_rule = compiled.config["elarniRuleSets"]["sets"][0]["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["domain"] == json!(["full:alt.example"]))
+        .expect("missing aux rule in candidate rule set");
+    let aux_tag = set_rule["outboundTag"].as_str().unwrap();
+    let aux_outbound = outbound(&compiled.config, aux_tag);
+    let renamed_hop = aux_outbound["streamSettings"]["tlsSettings"]["echSockopt"]["dialerProxy"]
+        .as_str()
+        .expect("missing renamed echSockopt.dialerProxy");
+    assert_ne!(renamed_hop, "ech-hop");
+    assert!(
+        compiled.config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ob| ob["tag"] == renamed_hop),
+        "renamed echSockopt hop {renamed_hop} must exist in compiled outbounds"
+    );
+
+    // R2-2.15: prepare_config removes failed members from surviving multi-member sets,
+    // updates the set's balancer selector to a surviving member, and strips failed start.
+    let shared_routes = json!({
+        "rules": [{"action": "direct", "domains": ["full:local.example"], "ips": []}],
+        "dnsServers": ["192.0.2.53"]
+    });
+    let two_in_one_set = compile_with(
+        json!({"outbounds": [node("proxy", "main.example.com")]}),
+        None,
+        json!({
+            "failoverCandidates": [
+                {"server": node("c1", "c1.example.com"), "routes": shared_routes.clone()},
+                {"server": node("c2", "c2.example.com"), "routes": shared_routes}
+            ]
+        }),
+        None,
+    );
+    let tags = two_in_one_set.tags();
+    assert_eq!(tags.len(), 2);
+    let mut cfg = two_in_one_set.config.clone();
+    let set_name = cfg["elarniRuleSets"]["sets"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Simulate a saved start pointing at the member that fails to resolve.
+    cfg["elarniRuleSets"]["start"] = json!({"member": tags[0], "set": set_name});
+    let prepared = prepare_config(
+        cfg,
+        &BTreeMap::from([
+            ("main.example.com".into(), "192.0.2.1".into()),
+            ("c2.example.com".into(), "192.0.2.2".into()),
+        ]),
+        &BTreeSet::from(["c1.example.com".into()]),
+        true,
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let sets = prepared["elarniRuleSets"]["sets"].as_array().unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0]["members"], json!([tags[1]]));
+    assert_eq!(
+        sets[0]["routing"]["balancers"][0]["selector"],
+        json!([format!("elarni-exact:{}", tags[1])])
+    );
+    assert!(
+        prepared["elarniRuleSets"].get("start").is_none(),
+        "stale start pointing to failed member must be removed: {}",
+        prepared["elarniRuleSets"]
+    );
 }

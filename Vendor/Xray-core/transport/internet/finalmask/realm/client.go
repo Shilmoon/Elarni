@@ -214,6 +214,9 @@ func (c *realmConnClient) Close() error {
 	// Sadly, closing the core does not first close the sockets created for outbound connections
 	c.cancel()
 	c.wg.Wait()
+	if c.PacketConn != nil {
+		return c.PacketConn.Close()
+	}
 	return nil
 }
 

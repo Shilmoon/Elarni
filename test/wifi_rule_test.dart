@@ -100,6 +100,86 @@ void main() {
     await until(() => intents.last);
   });
 
+  test(
+    'joining untrusted Wi-Fi while busy retries on the next tick instead of skipping 12 ticks',
+    () async {
+      final saveGate = Completer<void>();
+      final saveEntered = Completer<void>();
+      var blockSave = true;
+      final catalog = DesktopCatalog(
+        DesktopCatalog.empty(),
+        (_, _) async => {},
+        (_, _) => {},
+      );
+      catalog.putSource({
+        'id': 'source',
+        'name': 'source',
+        'format': 'source',
+        'status': 'ready',
+        'nodes': [
+          {'id': 'node', 'name': 'node', 'format': 'xrayProfile', 'config': {}},
+        ],
+      });
+      catalog.data['selectedNodeId'] = 'node';
+      catalog.data['connectionIntent'] = true;
+      catalog.data['settings'] = const TunnelSettings(
+        connectOnUntrustedWiFi: true,
+        trustedWiFiNetworks: ['Home'],
+      ).toMap();
+      final intents = <bool>[];
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        startProcess: noCore,
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {
+              'revision': '1',
+              'catalog': {'version': 1, 'committed': copyCatalog(catalog.data)},
+            };
+          }
+          if (method == 'saveCatalog') {
+            if (blockSave) {
+              blockSave = false;
+              saveEntered.complete();
+              await saveGate.future;
+            }
+            intents.add(
+              catalogMap(
+                    catalogMap(payload['catalog'])['committed'],
+                  )['connectionIntent'] ==
+                  true,
+            );
+          }
+          return {'revision': '2'};
+        },
+        platformIO: (_, _) async => {},
+        wifiNetwork: () async => (name: 'Cafe', denied: false),
+        // 200ms interval: 12 skipped ticks would take 2.4s; retrying on the
+        // very next tick completes well under 1s.
+        wifiInterval: const Duration(milliseconds: 200),
+      );
+      addTearDown(proxy.dispose);
+      await proxy.request('state');
+      // Hold _disconnecting/_operation busy across the first Wi-Fi tick on the
+      // new network (when _wifiPath is still null).
+      final stopOp = proxy.request('disconnect');
+      await saveEntered.future;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(intents, isNot(contains(true)));
+      // Release the busy operation: _wifiPath was not cached while busy, so
+      // the very next tick connects without waiting 12 intervals.
+      final releasedAt = DateTime.now();
+      saveGate.complete();
+      await stopOp;
+      await until(() => intents.isNotEmpty && intents.last);
+      expect(
+        DateTime.now().difference(releasedAt),
+        lessThan(const Duration(milliseconds: 1200)),
+      );
+    },
+  );
+
   test('the rule is off unless the user turns it on', () async {
     var reads = 0;
     final (proxy: _, :intents) = await start(() {

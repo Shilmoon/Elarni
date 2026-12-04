@@ -29,12 +29,39 @@ func updateDirectory() (string, error) {
 	if err != nil {
 		return "", errors.New("update_unavailable")
 	}
-	return filepath.Join(root, "Elarni", "update"), nil
+	return resolveUpdateDirectory(filepath.Join(root, "Elarni", "update")), nil
+}
+
+// resolveUpdateDirectory resolves the longest existing prefix of directory as
+// the calling user before elevation so user-owned cache symlinks or Windows
+// junctions (e.g. ~/.cache -> /data/cache or a redirected LocalAppData folder)
+// reach the elevated installer as canonical local paths while keeping the
+// privileged walk strict against symlinks and reparse points.
+func resolveUpdateDirectory(directory string) string {
+	clean := filepath.Clean(directory)
+	var suffix []string
+	current := clean
+	for {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			parts := make([]string, 0, len(suffix)+1)
+			parts = append(parts, resolved)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return clean
+		}
+		suffix = append(suffix, filepath.Base(current))
+		current = parent
+	}
 }
 
 // updateArgument admits a directory that is safe to pass on a command line.
 func updateArgument(directory string) bool {
-	return filepath.IsAbs(directory) && len(directory) <= 1024 && !strings.ContainsAny(directory, "\"\r\n\x00")
+	return update.ValidLocalDirectory(directory)
 }
 
 func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
@@ -94,8 +121,12 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 
 // stageUpdate is how an installer copies and verifies its caller's download (update.Stage).
 func stageUpdate(kind update.Kind) func(source, target string) (string, error) {
+	return stageUpdateWith(kind, nil)
+}
+
+func stageUpdateWith(kind update.Kind, asCaller func(func() error) error) func(source, target string) (string, error) {
 	return func(source, target string) (string, error) {
-		path, _, err := update.Stage(source, target, kind, share.AppVersion())
+		path, _, err := update.StageWith(source, target, kind, share.AppVersion(), asCaller)
 		return path, err
 	}
 }

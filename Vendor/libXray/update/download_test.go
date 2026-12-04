@@ -165,3 +165,50 @@ func TestDownloadKeepsNothingOfAnOlderReleaseItCannotReplace(t *testing.T) {
 		t.Fatalf("left %v", got)
 	}
 }
+
+func TestDownloadPreservesStagedReleaseOnTransientFetchError(t *testing.T) {
+	private := testKey(t)
+	directory := filepath.Join(t.TempDir(), "update")
+	server, assets := newSite(private, "0.7.0", []byte("package 0.7.0"))
+	want, err := Download(context.Background(), Request{Assets: assets, Kind: Deb, Directory: directory}, "0.6.1", server.fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Transient SHA256SUMS fetch failure preserves the verified 0.7.0 stage.
+	transient := errors.New("subscription_unavailable")
+	if _, err := Download(context.Background(), Request{Assets: assets, Kind: Deb, Directory: directory}, "0.6.1",
+		func(_ context.Context, _ string, _ int64, _ string) ([]byte, error) { return nil, transient }); !errors.Is(err, transient) {
+		t.Fatalf("sums error: got %v", err)
+	}
+	if staged, err := Staged(directory, Deb, "0.6.1"); err != nil || staged != want {
+		t.Fatalf("staged lost after sums fetch error: %+v, %v", staged, err)
+	}
+
+	// Transient SHA256SUMS.sig fetch failure preserves the verified 0.7.0 stage.
+	if _, err := Download(context.Background(), Request{Assets: assets, Kind: Deb, Directory: directory}, "0.6.1",
+		func(ctx context.Context, address string, limit int64, destination string) ([]byte, error) {
+			if address == "https://releases.test/"+SignatureName {
+				return nil, transient
+			}
+			return server.fetch(ctx, address, limit, destination)
+		}); !errors.Is(err, transient) {
+		t.Fatalf("sig error: got %v", err)
+	}
+	if staged, err := Staged(directory, Deb, "0.6.1"); err != nil || staged != want {
+		t.Fatalf("staged lost after signature fetch error: %+v, %v", staged, err)
+	}
+
+	// Transient package fetch failure for a newer release preserves the already-verified 0.7.0 stage.
+	newerServer, newerAssets := newSite(private, "0.7.1", []byte("package 0.7.1"))
+	delete(newerServer.files, "https://releases.test/elarni_0.7.1-20_amd64.deb")
+	if _, err := Download(context.Background(), Request{Assets: newerAssets, Kind: Deb, Directory: directory}, "0.6.1", newerServer.fetch); errorText(err) != "subscription_unavailable" {
+		t.Fatalf("newer package fetch error: got %v", err)
+	}
+	if staged, err := Staged(directory, Deb, "0.6.1"); err != nil || staged != want {
+		t.Fatalf("staged lost after newer package fetch error: %+v, %v", staged, err)
+	}
+	if got := entries(t, directory); len(got) != 3 {
+		t.Fatalf("unexpected leftovers after failed replacement: %v", got)
+	}
+}

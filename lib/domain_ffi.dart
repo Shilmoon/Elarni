@@ -31,6 +31,7 @@ final class ElarniDomainFfi {
 
   final ElarniNativeBindings _bindings;
   final Pointer<ElarniHandle> _handle;
+  bool _disposed = false;
 
   static ElarniDomainFfi openLibrary(String path) =>
       _open(DynamicLibrary.open(path));
@@ -50,48 +51,55 @@ final class ElarniDomainFfi {
   }
 
   Map<String, Object?> request(Map<String, Object?> envelope) {
+    if (_disposed) {
+      throw StateError('ElarniDomainFfi has been disposed.');
+    }
     final request = JsonUtf8Encoder().convert(envelope);
     // Matches MAX_REQUEST_BYTES in native/elarni-domain/src/ffi.rs.
     if (request.length > 64 * 1024 * 1024) {
       throw const FormatException('Native request exceeds 64 MiB.');
     }
-    final requestPointer = calloc<Uint8>(request.length);
-    final outputPointer = calloc<ElarniBuffer>();
-    try {
-      requestPointer.asTypedList(request.length).setAll(0, request);
-      final status = _bindings.elarni_request(
-        _handle,
-        requestPointer,
-        request.length,
-        outputPointer,
-      );
-      final output = outputPointer.ref;
-      final response = output.data == nullptr
-          ? const <String, Object?>{}
-          : jsonDecode(
-                  utf8.decode(
-                    output.data.asTypedList(output.len),
-                    allowMalformed: false,
-                  ),
-                )
-                as Map<String, Object?>;
-      if (status != 0) {
-        final message =
-            response['error']?.toString() ?? 'Native request failed.';
-        if (status == ELARNI_STATUS_PER_APP_TARGET_CHAINED) {
-          throw PerAppTargetChained(message);
+    return using((arena) {
+      final requestPointer = arena<Uint8>(request.length);
+      final outputPointer = arena<ElarniBuffer>();
+      try {
+        requestPointer.asTypedList(request.length).setAll(0, request);
+        final status = _bindings.elarni_request(
+          _handle,
+          requestPointer,
+          request.length,
+          outputPointer,
+        );
+        final output = outputPointer.ref;
+        final response = output.data == nullptr
+            ? const <String, Object?>{}
+            : jsonDecode(
+                    utf8.decode(
+                      output.data.asTypedList(output.len),
+                      allowMalformed: false,
+                    ),
+                  )
+                  as Map<String, Object?>;
+        if (status != 0) {
+          final message =
+              response['error']?.toString() ?? 'Native request failed.';
+          if (status == ELARNI_STATUS_PER_APP_TARGET_CHAINED) {
+            throw PerAppTargetChained(message);
+          }
+          throw ElarniDomainFailure(status, message);
         }
-        throw ElarniDomainFailure(status, message);
+        return response;
+      } finally {
+        if (outputPointer.ref.data != nullptr) {
+          _bindings.elarni_buffer_free(outputPointer.ref);
+        }
       }
-      return response;
-    } finally {
-      if (outputPointer.ref.data != nullptr) {
-        _bindings.elarni_buffer_free(outputPointer.ref);
-      }
-      calloc.free(outputPointer);
-      calloc.free(requestPointer);
-    }
+    });
   }
 
-  void dispose() => _bindings.elarni_handle_free(_handle);
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _bindings.elarni_handle_free(_handle);
+  }
 }

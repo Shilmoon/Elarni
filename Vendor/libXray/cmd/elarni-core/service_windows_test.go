@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 // serviceFixture serves a private pipe name the way the ElarniVPN service serves
 // its own, with a starter that runs a harmless process instead of the helper.
 type serviceFixture struct {
+	mu      sync.Mutex
 	name    string
 	starts  []string
 	updates []string
@@ -39,29 +42,39 @@ func startServiceFixture(t *testing.T, users []string, own string) *serviceFixtu
 	if err != nil {
 		t.Fatal(err)
 	}
+	spawnChild := func() (windows.Handle, error) {
+		command := exec.Command(self, "-test.run=^$")
+		if err := command.Start(); err != nil {
+			return 0, err
+		}
+		t.Cleanup(func() { _ = command.Wait() })
+		return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(command.Process.Pid))
+	}
 	hooks := vpnServiceHooks{
 		own: own,
 		start: func(pipe string, broker uint32) (windows.Handle, error) {
+			fixture.mu.Lock()
 			fixture.starts = append(fixture.starts, pipe)
+			fixture.mu.Unlock()
 			if broker != windows.GetCurrentProcessId() {
 				t.Errorf("the helper was started for process %d", broker)
 			}
-			command := exec.Command(self, "-test.run=^$")
-			if err := command.Start(); err != nil {
-				return 0, err
-			}
-			t.Cleanup(func() { _ = command.Wait() })
-			return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(command.Process.Pid))
+			return spawnChild()
 		},
-		clear: func() error { fixture.cleared++; return nil },
-		update: func(directory string) (windows.Handle, error) {
+		clear: func() error {
+			fixture.mu.Lock()
+			fixture.cleared++
+			fixture.mu.Unlock()
+			return nil
+		},
+		update: func(directory string, caller uint32) (windows.Handle, error) {
+			fixture.mu.Lock()
 			fixture.updates = append(fixture.updates, directory)
-			command := exec.Command(self, "-test.run=^$")
-			if err := command.Start(); err != nil {
-				return 0, err
+			fixture.mu.Unlock()
+			if caller != windows.GetCurrentProcessId() {
+				t.Errorf("the updater was started for process %d", caller)
 			}
-			t.Cleanup(func() { _ = command.Wait() })
-			return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(command.Process.Pid))
+			return spawnChild()
 		},
 	}
 	ready := make(chan struct{})
@@ -195,13 +208,163 @@ func TestVPNServiceStartsTheUpdateInstallerForAnAllowedAccount(t *testing.T) {
 	if strings.Join(fixture.updates, ",") != directory {
 		t.Fatalf("installed from %q", fixture.updates)
 	}
-	for _, refused := range []string{"", "relative", directory + `" /qn`, directory + "\n"} {
+	for _, refused := range []string{
+		"",
+		"relative",
+		directory + `" /qn`,
+		directory + "\n",
+		`\\attacker\share\update`,
+		`\\.\pipe\Elarni`,
+		`\\?\` + directory,
+		`\??\` + directory,
+		directory + `\..\other`,
+	} {
 		if _, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "update", Directory: refused}); err == nil {
 			t.Fatalf("directory %q was accepted", refused)
 		}
 	}
 	if len(fixture.updates) != 1 || len(fixture.starts) != 0 {
 		t.Fatal("a rejected request started something:", fixture.updates, fixture.starts)
+	}
+}
+
+func TestVPNServiceUpdateHandleDeniesTerminateAndCapsConcurrency(t *testing.T) {
+	if os.Getenv("ELARNI_SERVICE_CHILD_WAIT") == "1" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
+	var random [8]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		t.Fatal(err)
+	}
+	fixture := &serviceFixture{name: `\\.\pipe\Elarni-VPN-Service-test-` + hex.EncodeToString(random[:])}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdins []io.WriteCloser
+	var stdinsMu sync.Mutex
+	spawnWaiting := func() (windows.Handle, error) {
+		cmd := exec.Command(self, "-test.run=^TestVPNServiceUpdateHandleDeniesTerminateAndCapsConcurrency$")
+		cmd.Env = append(os.Environ(), "ELARNI_SERVICE_CHILD_WAIT=1")
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return 0, err
+		}
+		if err := cmd.Start(); err != nil {
+			stdin.Close()
+			return 0, err
+		}
+		stdinsMu.Lock()
+		stdins = append(stdins, stdin)
+		stdinsMu.Unlock()
+		t.Cleanup(func() {
+			_ = stdin.Close()
+			_ = cmd.Wait()
+		})
+		return windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(cmd.Process.Pid))
+	}
+	hooks := vpnServiceHooks{
+		own: ownDigest(t),
+		start: func(pipe string, _ uint32) (windows.Handle, error) {
+			fixture.mu.Lock()
+			fixture.starts = append(fixture.starts, pipe)
+			fixture.mu.Unlock()
+			return spawnWaiting()
+		},
+		clear: func() error {
+			fixture.mu.Lock()
+			fixture.cleared++
+			fixture.mu.Unlock()
+			return nil
+		},
+		update: func(directory string, _ uint32) (windows.Handle, error) {
+			fixture.mu.Lock()
+			fixture.updates = append(fixture.updates, directory)
+			fixture.mu.Unlock()
+			return spawnWaiting()
+		},
+	}
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- serveVPNService(fixture.name, []string{currentUserSID(t)}, hooks, stop, func() { close(ready) })
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		windows.SetEvent(stop)
+		<-done
+		windows.CloseHandle(stop)
+	})
+
+	// 1. Update handle must NOT grant PROCESS_TERMINATE, and at most 1 global update child runs at once.
+	dir := t.TempDir()
+	reply, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "update", Directory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updHandle := windows.Handle(reply.Handle)
+	defer windows.CloseHandle(updHandle)
+	if termErr := windows.TerminateProcess(updHandle, 1); !errors.Is(termErr, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("update handle allowed TerminateProcess: %v", termErr)
+	}
+	if _, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "update", Directory: dir}); err == nil || err.Error() != "vpn_service_busy" {
+		t.Fatalf("concurrent update request was not capped: %v", err)
+	}
+	// Release the first update child and verify a subsequent update can run.
+	stdinsMu.Lock()
+	_ = stdins[0].Close()
+	stdinsMu.Unlock()
+	if state, err := windows.WaitForSingleObject(updHandle, 10_000); err != nil || state != windows.WAIT_OBJECT_0 {
+		t.Fatalf("update child did not exit: %v %v", state, err)
+	}
+
+	// 2. Per-SID VPN child cap: second start while first is alive returns vpn_service_busy.
+	vpnReply, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "start", Pipe: testVPNPipe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vpnHandle := windows.Handle(vpnReply.Handle)
+	defer windows.CloseHandle(vpnHandle)
+	if _, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "start", Pipe: testVPNPipe}); err == nil || err.Error() != "vpn_service_busy" {
+		t.Fatalf("second VPN child for same SID was not capped: %v", err)
+	}
+	stdinsMu.Lock()
+	_ = stdins[1].Close()
+	stdinsMu.Unlock()
+	if state, err := windows.WaitForSingleObject(vpnHandle, 10_000); err != nil || state != windows.WAIT_OBJECT_0 {
+		t.Fatalf("VPN child did not exit: %v %v", state, err)
+	}
+}
+
+func TestVPNServiceAcceptLoopNotBlockedByStalledClient(t *testing.T) {
+	fixture := startServiceFixture(t, []string{currentUserSID(t)}, ownDigest(t))
+	path, err := windows.UTF16PtrFromString(fixture.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Connect a client that sends nothing (stalls on readFrame).
+	stalled, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(stalled)
+
+	started := time.Now()
+	if _, err := askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "clearGuard"}); err != nil {
+		t.Fatalf("legitimate request failed while another client stalled: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("legitimate request was delayed %v by stalled client", elapsed)
 	}
 }
 
@@ -274,5 +437,183 @@ func TestVPNServiceUserChangesKeepCanonicalSIDs(t *testing.T) {
 		if _, err := windows.SecurityDescriptorFromString(sddl); err != nil || !strings.Contains(sddl, "S-1-5-21-1-2-3-1001") {
 			t.Fatalf("security descriptor %q: %v", sddl, err)
 		}
+	}
+}
+
+func TestServiceLimiterStaleRollbackDoesNotEraseReusedSlot(t *testing.T) {
+	limiter := newServiceLimiter()
+	defer limiter.close()
+
+	// Unsignaled event simulates a running child (WaitForSingleObject == WAIT_TIMEOUT);
+	// signaling it simulates child exit (WAIT_OBJECT_0).
+	child1, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child1)
+	child2, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child2)
+
+	commit1, release1, ok := limiter.reserveUpdate()
+	if !ok {
+		t.Fatal("first reservation failed")
+	}
+	if err := commit1(child1); err != nil {
+		t.Fatal(err)
+	}
+	// Child 1 exits before request 1 discovers writeFrame failed.
+	if err := windows.SetEvent(child1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Request 2 reuses the slot for a live replacement child.
+	commit2, release2, ok := limiter.reserveUpdate()
+	if !ok {
+		t.Fatal("second reservation failed after child1 exited")
+	}
+	if err := commit2(child2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Request 1's late rollback must NOT close child2's watch handle or clear the slot.
+	release1()
+	if _, _, ok := limiter.reserveUpdate(); ok {
+		t.Fatal("stale rollback cleared an active replacement reservation")
+	}
+
+	// Once child2 exits (or release2 runs), the slot becomes available again.
+	release2()
+	_, release3, ok := limiter.reserveUpdate()
+	if !ok {
+		t.Fatal("slot remained stuck after replacement released")
+	}
+	release3()
+}
+
+func TestElevatePropagatesVPNServiceBusyWithoutUACFallback(t *testing.T) {
+	runAsCalls := 0
+	_, err := elevateWith(
+		testVPNPipe,
+		func(serviceRequest) (serviceReply, error) {
+			return serviceReply{}, errors.New("vpn_service_busy")
+		},
+		func() error {
+			t.Fatal("installHelper should not run on vpn_service_busy")
+			return nil
+		},
+		func(string) (windows.Handle, error) {
+			runAsCalls++
+			return 1, nil
+		},
+	)
+	if err == nil || err.Error() != "vpn_service_busy" {
+		t.Fatalf("got %v, want vpn_service_busy", err)
+	}
+	if runAsCalls != 0 {
+		t.Fatalf("runAs called %d times on vpn_service_busy, want 0", runAsCalls)
+	}
+
+	// When the service is unavailable, broker falls back to UAC as expected.
+	handle, err := elevateWith(
+		testVPNPipe,
+		func(serviceRequest) (serviceReply, error) {
+			return serviceReply{}, errVPNServiceUnavailable
+		},
+		func() error { return nil },
+		func(string) (windows.Handle, error) {
+			runAsCalls++
+			return 42, nil
+		},
+	)
+	if err != nil || handle != 42 || runAsCalls != 1 {
+		t.Fatalf("fallback failed: handle=%v err=%v runAsCalls=%d", handle, err, runAsCalls)
+	}
+}
+
+func TestServiceLimiterWaitsBrieflyForExitingVPNChild(t *testing.T) {
+	limiter := newServiceLimiter()
+	limiter.vpnExitWait = 300 * time.Millisecond
+	defer limiter.close()
+
+	child1, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child1)
+	child2, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child2)
+
+	const sid = "S-1-5-21-1-2-3-1001"
+	commit1, release1, ok := limiter.reserveVPN(sid)
+	if !ok {
+		t.Fatal("first VPN reservation failed")
+	}
+	if err := commit1(child1); err != nil {
+		release1()
+		t.Fatal(err)
+	}
+
+	// Child 1 finishes teardown shortly after reconnect starts: reserveVPN must wait and succeed.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = windows.SetEvent(child1)
+	}()
+	commit2, release2, ok := limiter.reserveVPN(sid)
+	if !ok {
+		t.Fatal("reserveVPN returned busy while previous child exited within grace window")
+	}
+	if err := commit2(child2); err != nil {
+		release2()
+		t.Fatal(err)
+	}
+
+	// Child 2 stays alive past the grace window: reserveVPN must reject with busy cleanly.
+	started := time.Now()
+	if _, _, ok := limiter.reserveVPN(sid); ok {
+		t.Fatal("reserveVPN admitted a concurrent live VPN child")
+	}
+	if elapsed := time.Since(started); elapsed < 200*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("reserveVPN waited %v for live child, expected ~300ms", elapsed)
+	}
+	release2()
+}
+
+func TestVPNServiceWorkerPoolOverflowRepliesBusy(t *testing.T) {
+	fixture := startServiceFixture(t, []string{currentUserSID(t)}, ownDigest(t))
+	path, err := windows.UTF16PtrFromString(fixture.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalled := make([]windows.Handle, 0, maxServiceWorkers)
+	defer func() {
+		for _, h := range stalled {
+			windows.CloseHandle(h)
+		}
+	}()
+	for i := 0; i < maxServiceWorkers; i++ {
+		var h windows.Handle
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			h, err = windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+				windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS, 0)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, windows.ERROR_PIPE_BUSY) || time.Now().After(deadline) {
+				t.Fatalf("stalled client %d failed to connect: %v", i, err)
+			}
+		}
+		stalled = append(stalled, h)
+	}
+	// Allow the accept loop to dispatch all 8 stalled connections into workers.
+	time.Sleep(50 * time.Millisecond)
+	_, err = askServicePipe(fixture.name, windows.GetCurrentProcessId(), serviceRequest{Action: "start", Pipe: testVPNPipe})
+	if err == nil || err.Error() != "vpn_service_busy" {
+		t.Fatalf("overflow request returned %v, want vpn_service_busy", err)
 	}
 }

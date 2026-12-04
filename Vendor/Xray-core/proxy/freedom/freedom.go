@@ -268,9 +268,14 @@ func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Wr
 		_ = buf.Copy(input, buf.Discard)
 		close(done)
 	}()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(delay):
+	case <-ctx.Done():
+		common.Interrupt(input)
+		common.Interrupt(output)
+	case <-timer.C:
 		common.Interrupt(input)
 		common.Interrupt(output)
 		rule.log(ctx, "closed blackholed connection to blocked target: ", *dest)
@@ -339,36 +344,38 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				errors.LogInfo(ctx, "dialing to static host ", dialDest)
 			}
 		}
-		if destination.Address.Family().IsDomain() {
+		if dialDest.Address.Family().IsDomain() {
 			if defaultRule != nil || len(h.finalRules) > 0 {
 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
-					ips, err := internet.LookupForIPContext(ctx, destination.Address.Domain(), strategy, outGateway)
+					ips, err := internet.LookupForIPContext(ctx, dialDest.Address.Domain(), strategy, outGateway)
 					if err != nil { // non-force may still dial with system DNS
-						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
+						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", dialDest.Address.Domain())
 						if strategy.ForceIP() {
 							return retry.Again(err) // retry
 						}
 					}
 					for _, ip := range ips {
 						if addr := net.IPAddress(ip); addr != nil {
-							if rule := h.matchFinalRule(destination.Network, addr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-								blockedDest = &destination
-								blockedDest.Address = addr
+							if rule := h.matchFinalRule(dialDest.Network, addr, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+								d := dialDest
+								d.Address = addr
+								blockedDest = &d
 								blockedRule = rule
 								return nil
 							}
 						}
 					}
 				} else {
-					addrs, err := net.DefaultResolver.LookupIPAddr(ctx, destination.Address.Domain())
+					addrs, err := net.DefaultResolver.LookupIPAddr(ctx, dialDest.Address.Domain())
 					if err != nil { // dialer may retry DNS
-						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
+						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", dialDest.Address.Domain())
 					}
 					for _, addr := range addrs {
 						if ipAddr := net.IPAddress(addr.IP); ipAddr != nil {
-							if rule := h.matchFinalRule(destination.Network, ipAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-								blockedDest = &destination
-								blockedDest.Address = ipAddr
+							if rule := h.matchFinalRule(dialDest.Network, ipAddr, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+								d := dialDest
+								d.Address = ipAddr
+								blockedDest = &d
 								blockedRule = rule
 								return nil
 							}
@@ -377,8 +384,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				}
 			}
 		} else {
-			if rule := h.matchFinalRule(destination.Network, destination.Address, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-				blockedDest = &destination
+			if rule := h.matchFinalRule(dialDest.Network, dialDest.Address, dialDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+				d := dialDest
+				blockedDest = &d
 				blockedRule = rule
 				return nil
 			}
@@ -423,8 +431,16 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	if h.config.ProxyProtocol > 0 && h.config.ProxyProtocol <= 2 {
+		if inbound == nil || !inbound.Source.IsValid() {
+			conn.Close()
+			return errors.New("PROXY protocol requires inbound source metadata")
+		}
 		version := byte(h.config.ProxyProtocol)
 		srcAddr := inbound.Source.RawNetAddr()
+		if srcAddr == nil {
+			conn.Close()
+			return errors.New("PROXY protocol requires valid inbound source address")
+		}
 		dstAddr := conn.RemoteAddr()
 		header := proxyproto.HeaderProxyFromAddrs(version, srcAddr, dstAddr)
 		if _, err = header.WriteTo(conn); err != nil {
@@ -466,7 +482,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				writer = buf.NewWriter(conn)
 			}
 		} else {
-			writer = NewPacketWriter(conn, h, defaultRule, UDPOverride, destination, outGateway)
+			writer = NewPacketWriter(ctx, conn, h, defaultRule, UDPOverride, destination, outGateway)
 			if h.config.Noises != nil {
 				errors.LogDebug(ctx, "NOISE", h.config.Noises)
 				writer = &NoisePacketWriter{
@@ -605,7 +621,7 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 // DialDest means the dial target used in the dialer when creating conn
-func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address) buf.Writer {
+func NewPacketWriter(ctx context.Context, conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address) buf.Writer {
 	iConn := conn
 	statConn, ok := iConn.(*stat.CounterConnection)
 	if ok {
@@ -623,6 +639,7 @@ func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverr
 			resolvedUDPAddr.Store(DialDest.Address.Domain(), net.DestinationFromAddr(conn.RemoteAddr()).Address)
 		}
 		return &PacketWriter{
+			ctx:               ctx,
 			PacketConnWrapper: c,
 			Counter:           counter,
 			Handler:           h,
@@ -636,6 +653,7 @@ func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *FinalRule, UDPOverr
 }
 
 type PacketWriter struct {
+	ctx context.Context
 	*net.PacketConnWrapper
 	stats.Counter
 	*Handler
@@ -648,6 +666,13 @@ type PacketWriter struct {
 	// So, cache and keep the resolve result
 	ResolvedUDPAddr *utils.TypedSyncMap[string, net.Address]
 	OutGateway      net.Address
+}
+
+func (w *PacketWriter) lookupCtx() context.Context {
+	if w.ctx != nil {
+		return w.ctx
+	}
+	return w.Handler.ctx
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -671,8 +696,9 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					b.UDP.Address = ip
 				} else {
 					shouldUseSystemResolver := true
+					lookupCtx := w.lookupCtx()
 					if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
-						ips, err := internet.LookupForIPContext(w.Handler.ctx, b.UDP.Address.Domain(), strategy, w.OutGateway)
+						ips, err := internet.LookupForIPContext(lookupCtx, b.UDP.Address.Domain(), strategy, w.OutGateway)
 						if err != nil {
 							// drop packet if resolve failed when forceIP
 							if strategy.ForceIP() {
@@ -685,7 +711,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 						}
 					}
 					if shouldUseSystemResolver {
-						ip = hostsAddress(w.Handler.ctx, b.UDP.Address.Domain())
+						ip = hostsAddress(lookupCtx, b.UDP.Address.Domain())
 						shouldUseSystemResolver = ip == nil
 					}
 					if shouldUseSystemResolver {
@@ -773,13 +799,18 @@ func (w *NoisePacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			if err != nil {
 				return err
 			}
+			if len(noise) == 0 {
+				continue
+			}
 			err = w.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(noise)})
 			if err != nil {
 				return err
 			}
 
 			if n.DelayMin != 0 || n.DelayMax != 0 {
-				time.Sleep(time.Duration(crypto.RandBetween(int64(n.DelayMin), int64(n.DelayMax))) * time.Millisecond)
+				if d := crypto.RandBetween(int64(n.DelayMin), int64(n.DelayMax)); d > 0 {
+					time.Sleep(time.Duration(d) * time.Millisecond)
+				}
 			}
 		}
 
@@ -805,15 +836,21 @@ func (f *FragmentWriter) Write(b []byte) (int, error) {
 			return f.writer.Write(b)
 		}
 		data := b[5:recordLen]
+		if len(data) == 0 {
+			return f.writer.Write(b)
+		}
 		buff := make([]byte, 2048)
 		var hello []byte
 		maxSplit := crypto.RandBetween(int64(f.fragment.MaxSplitMin), int64(f.fragment.MaxSplitMax))
 		var splitNum int64
 		for from := 0; ; {
-			to := from + int(crypto.RandBetween(int64(f.fragment.LengthMin), int64(f.fragment.LengthMax)))
+			step := int(crypto.RandBetween(int64(f.fragment.LengthMin), int64(f.fragment.LengthMax)))
 			splitNum++
-			if to > len(data) || (maxSplit > 0 && splitNum >= maxSplit) {
+			var to int
+			if step <= 0 || from+step > len(data) || (maxSplit > 0 && splitNum >= maxSplit) {
 				to = len(data)
+			} else {
+				to = from + step
 			}
 			l := to - from
 			if 5+l > len(buff) {
@@ -824,11 +861,13 @@ func (f *FragmentWriter) Write(b []byte) (int, error) {
 			from = to
 			buff[3] = byte(l >> 8)
 			buff[4] = byte(l)
-			if f.fragment.IntervalMax == 0 { // combine fragmented tlshello if interval is 0
+			if f.fragment.IntervalMax <= 0 { // combine fragmented tlshello if interval is 0
 				hello = append(hello, buff[:5+l]...)
 			} else {
 				_, err := f.writer.Write(buff[:5+l])
-				time.Sleep(time.Duration(crypto.RandBetween(int64(f.fragment.IntervalMin), int64(f.fragment.IntervalMax))) * time.Millisecond)
+				if d := crypto.RandBetween(int64(f.fragment.IntervalMin), int64(f.fragment.IntervalMax)); d > 0 {
+					time.Sleep(time.Duration(d) * time.Millisecond)
+				}
 				if err != nil {
 					return 0, err
 				}
@@ -851,30 +890,43 @@ func (f *FragmentWriter) Write(b []byte) (int, error) {
 		}
 	}
 
-	if f.fragment.PacketsFrom != 0 && (f.count < f.fragment.PacketsFrom || f.count > f.fragment.PacketsTo) {
+	if len(b) == 0 || (f.fragment.PacketsFrom != 0 && (f.count < f.fragment.PacketsFrom || f.count > f.fragment.PacketsTo)) {
 		return f.writer.Write(b)
 	}
 	maxSplit := crypto.RandBetween(int64(f.fragment.MaxSplitMin), int64(f.fragment.MaxSplitMax))
 	var splitNum int64
 	for from := 0; ; {
-		to := from + int(crypto.RandBetween(int64(f.fragment.LengthMin), int64(f.fragment.LengthMax)))
+		step := int(crypto.RandBetween(int64(f.fragment.LengthMin), int64(f.fragment.LengthMax)))
 		splitNum++
-		if to > len(b) || (maxSplit > 0 && splitNum >= maxSplit) {
+		var to int
+		if step <= 0 || from+step > len(b) || (maxSplit > 0 && splitNum >= maxSplit) {
 			to = len(b)
+		} else {
+			to = from + step
 		}
 		n, err := f.writer.Write(b[from:to])
 		from += n
 		if err != nil {
 			return from, err
 		}
-		time.Sleep(time.Duration(crypto.RandBetween(int64(f.fragment.IntervalMin), int64(f.fragment.IntervalMax))) * time.Millisecond)
+		if d := crypto.RandBetween(int64(f.fragment.IntervalMin), int64(f.fragment.IntervalMax)); d > 0 {
+			time.Sleep(time.Duration(d) * time.Millisecond)
+		}
 		if from >= len(b) {
 			return from, nil
 		}
 	}
 }
 
+const maxFreedomNoiseBytes = 65535
+
 func GenerateRandomBytes(n int64) ([]byte, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	if n > maxFreedomNoiseBytes {
+		n = maxFreedomNoiseBytes
+	}
 	b := make([]byte, n)
 	_, err := rand.Read(b)
 	// Note that err == nil only if we read len(b) bytes.
