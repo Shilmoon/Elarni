@@ -1188,6 +1188,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           self.sessionCredentials?.clear()
           self.sessionCredentials = nil
         }
+        self.xray.clearPreparedCache()
         self.switchCancellation.reset()
 #if DEBUG
         self.debugFaults.finish(ownersRemain ? "cleanupFailed" : (startupError == nil ? "stopped" : "startupFailed"),

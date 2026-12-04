@@ -1930,22 +1930,27 @@ final class IOSAppModel {
         if retry, !(self.healthFailureUnverified.contains(node.id) && self.vpn.connected && !failed),
            !stalled || self.recovery.restartForStall(server: self.stallServer(node)) {
           try await self.changingTunnel { [self] in
-            // Build the replacement plan before any switch or teardown, and never drop a
-            // kill-switch-protected tunnel automatically: recover via live in-provider switch.
+            // Build the replacement plan before any switch or teardown.
             let plan = try await makePlan(nodeID: node.id)
             try Task.checkCancellation()
-            do {
-              try await vpn.replacePlan(plan, settings: settings, automatic: true, allowBridgeRestart: {
-                self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart()
-              })
-            } catch IOSAppError.bridgeLost {
-              throw AutomationFailure.providerFailure
-            } catch AutomationFailure.unsupportedPolicy where vpn.active && !vpn.allowsAutomaticProviderRestart(settings: settings) {
-              throw AutomationFailure.providerFailure
-            }
-            try Task.checkCancellation()
-            if vpn.savedPlan != plan {
-              try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
+            if !vpn.allowsAutomaticProviderRestart(settings: settings) {
+              // Never drop a kill-switch-protected tunnel automatically: recover via live in-provider switch.
+              do {
+                try await vpn.replacePlan(plan, settings: settings, automatic: true, allowBridgeRestart: { false })
+              } catch IOSAppError.bridgeLost {
+                throw AutomationFailure.providerFailure
+              } catch AutomationFailure.unsupportedPolicy where vpn.active {
+                throw AutomationFailure.providerFailure
+              }
+              try Task.checkCancellation()
+              if vpn.savedPlan != plan {
+                try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
+              }
+            } else {
+              // Without the kill switch, full restart recovers wedged, timed-out, or quarantined providers too.
+              if vpn.active { try await vpn.disconnect() }
+              try Task.checkCancellation()
+              try await vpn.connect(plan, settings: settings)
             }
           }
         }

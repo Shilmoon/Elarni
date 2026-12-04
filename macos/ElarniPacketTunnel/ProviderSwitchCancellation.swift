@@ -18,8 +18,25 @@ final class ProviderSwitchCancellation: @unchecked Sendable {
 
   var currentEpoch: UInt64 { lock.withLock { epoch } }
 
+  private func recordFinished(_ id: UUID) {
+    if finishedSet.insert(id).inserted {
+      finishedOrder.append(id)
+      if finishedOrder.count > Self.maxFinished {
+        let evicted = finishedOrder.removeFirst()
+        finishedSet.remove(evicted)
+      }
+    }
+  }
+
   func admit(_ id: UUID) -> Bool {
     lock.withLock {
+      // A pre-admission cancel matched by its arriving switch moves out of `cancelled` into the
+      // bounded finished FIFO so replays stay rejected without consuming a cancellation slot forever.
+      // Never remove `id` while it is the currently active switch, or `isCancelled(id)` would flip false.
+      if active != id, cancelled.remove(id) != nil {
+        recordFinished(id)
+        return false
+      }
       guard active == nil,
             cancelled.count < Self.maxCancelled,
             !cancelled.contains(id),
@@ -50,13 +67,7 @@ final class ProviderSwitchCancellation: @unchecked Sendable {
       // while >64 cancelled or timed-out switches in one long provider session never permanently
       // saturate `cancelled` or quarantine the tunnel.
       cancelled.remove(id)
-      if finishedSet.insert(id).inserted {
-        finishedOrder.append(id)
-        if finishedOrder.count > Self.maxFinished {
-          let evicted = finishedOrder.removeFirst()
-          finishedSet.remove(evicted)
-        }
-      }
+      recordFinished(id)
     }
   }
 

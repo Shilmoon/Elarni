@@ -569,8 +569,21 @@ struct CoreChecks {
       try expect(cancellations.admit(active), "fresh switch rejected")
       try expect(!cancellations.admit(UUID()), "parallel switch admitted")
       try expect(cancellations.cancel(active) && cancellations.isCancelled(active), "active cancellation lost")
+      // Duplicate admit of the currently active cancelled switch must NOT clear its cancellation flag.
+      try expect(!cancellations.admit(active) && cancellations.isCancelled(active),
+                 "duplicate admit cleared active cancellation flag")
       cancellations.finish(active)
       try expect(!cancellations.admit(active), "duplicate revived finished cancellation")
+      // >64 pre-admission cancels whose arriving switches are rejected must move into the finished FIFO
+      // and never saturate `cancelled`.
+      for _ in 0..<70 {
+        let preCancelled = UUID()
+        try expect(!cancellations.cancel(preCancelled), "pre-admission cancel became active")
+        try expect(!cancellations.admit(preCancelled), "pre-cancelled switch admitted")
+        try expect(!cancellations.admit(preCancelled), "replayed pre-cancelled switch admitted")
+        try expect(!cancellations.cancel(preCancelled), "late cancel on rejected pre-cancelled switch became active")
+      }
+      try expect(!cancellations.saturated, "matched pre-admission cancels saturated cache")
       // >64 cancelled-while-active switches in one session must never saturate `cancelled`.
       for _ in 0..<70 {
         let cancelledWhileActive = UUID()
@@ -581,8 +594,8 @@ struct CoreChecks {
         try expect(!cancellations.admit(cancelledWhileActive), "finished cancelled switch revived")
       }
       try expect(!cancellations.saturated, "cancelled-while-active switches saturated cache")
-      // 63 more unmatched pre-admission cancels (plus `early`) reach the 64-slot saturation bound.
-      for _ in 0..<63 { _ = cancellations.cancel(UUID()) }
+      // 64 truly unmatched pre-admission cancels (switches never arrive) reach the 64-slot saturation bound.
+      for _ in 0..<64 { _ = cancellations.cancel(UUID()) }
       try expect(cancellations.saturated && !cancellations.admit(UUID()), "saturated cancellation cache forgot identity")
       let epochBefore = cancellations.currentEpoch
       cancellations.reset()
@@ -620,6 +633,14 @@ struct CoreChecks {
       try expect(!secondYielded, "later path restart inherited stale yielded flag")
       try expect(tracker.delayAfterRefresh(code: "cancelled", stalled: false, yielded: secondYielded) != nil,
                  "non-yielded cancelled path restart silently halted retries")
+
+      // Overlapping path restart B starting before yielded restart A finishes must not erase A's yield.
+      let overlapA = restarts.begin(generation)
+      try expect(restarts.yield() == generation, "overlap restart A did not yield")
+      let overlapB = restarts.begin(generation)
+      try expect(restarts.finish(overlapA), "beginning overlap B erased A's pending yield")
+      try expect(restarts.active?.id == overlapB, "finishing A cleared active overlap B")
+      try expect(!restarts.finish(overlapB), "non-yielded overlap B inherited A's yield")
 
       let thirdID = restarts.begin(generation)
       try expect(restarts.yield() == generation, "later path restart on same generation could not yield")

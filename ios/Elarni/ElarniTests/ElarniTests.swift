@@ -1507,7 +1507,28 @@ final class ElarniTests: XCTestCase {
       XCTFail("manual connect with failStart succeeded")
     } catch {}
     XCTAssertFalse(tunnel.isOnDemandEnabled, "manual connect failure did not clean up On Demand")
+    // 6. Without the kill switch, automatic recovery falls back to full disconnect + connect
+    // so a wedged or quarantined provider recovers on the first retry instead of failing live switches.
+    var openSettings = originalSettings
+    openSettings.includeAllNetworks = false
+    try await model.saveSettings(openSettings)
+    tunnel.setPlan(plan2)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = false
+    tunnel.session.fixtureStatus = .connected
+    tunnel.session.providerState = "connected"
+    tunnel.session.reply = "quarantined"
     tunnel.session.failStart = false
+    model.vpn.allowSimulatorConnect = true
+    try await model.vpn.refreshProvider()
+    let stopsBeforeOpenRetry = tunnel.session.stops
+    let startsBeforeOpenRetry = tunnel.session.starts
+    let switchesBeforeOpenRetry = tunnel.session.switches
+    model.recovery.rearm(now: ProcessInfo.processInfo.systemUptime)
+    _ = model.recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime - 60, jitter: 0)
+    await model.recoverIfNeeded()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeOpenRetry + 1, "non-kill-switch recovery did not disconnect wedged/quarantined provider")
+    XCTAssertEqual(tunnel.session.starts, startsBeforeOpenRetry + 1, "non-kill-switch recovery did not reconnect provider")
+    XCTAssertEqual(tunnel.session.switches, switchesBeforeOpenRetry, "non-kill-switch recovery needlessly attempted live switch instead of full restart")
     model.vpn.allowSimulatorConnect = false
   }
 
@@ -1606,7 +1627,8 @@ final class ElarniTests: XCTestCase {
     second.removed = { profiles.removeAll { $0 === second } }
     model.vpn.loadPreferences = { profiles }
 
-    // Duplicate profiles fail normal load() and leave vpn.manager == nil.
+    // Duplicate profiles fail normal load() and leave vpn.manager == nil when none is active,
+    // and persist() refuses to save a third profile until repair clears duplicates.
     do {
       try await model.vpn.load()
       XCTFail("load() succeeded with duplicate managers")
@@ -1614,6 +1636,34 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(error as? IOSAppError, .providerUnavailable)
     }
     XCTAssertNil(model.vpn.manager)
+    do {
+      try await model.vpn.persist(plan, settings: model.settings, allowOnDemand: true)
+      XCTFail("persist() saved a third profile while duplicate managers existed")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .providerUnavailable)
+    }
+
+    // When a manager is already active/connected, Refresh status (load()) must NOT wipe manager
+    // to nil or report Disconnected, and persist() still blocks creating a third profile.
+    first.session.fixtureStatus = .connected
+    model.vpn.manager = first
+    do {
+      try await model.vpn.load()
+      XCTFail("load() succeeded with active duplicate manager")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .providerUnavailable)
+    }
+    XCTAssertTrue(model.vpn.manager === first, "load() discarded active manager on duplicate profiles")
+    XCTAssertTrue(model.vpn.active, "status misreported active duplicate tunnel as Disconnected")
+    do {
+      try await model.vpn.persist(plan, settings: model.settings, allowOnDemand: true)
+      XCTFail("persist() proceeded while duplicate managers existed")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .providerUnavailable)
+    }
+    first.session.fixtureStatus = .disconnected
+    _ = try? await model.vpn.load()
+    XCTAssertFalse(model.vpn.active)
 
     // repair() still enumerates and removes all duplicate profiles.
     try await model.repair()

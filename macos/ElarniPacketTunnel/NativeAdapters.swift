@@ -570,6 +570,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       manifest = (endpoints, found.mappings, fresh.standInHosts, found.preferences, found.failed)
       if let inputs {
         lock.withLock { self.manifest = (inputs, manifest.endpoints, manifest.mappings, manifest.standInHosts, manifest.preferences, manifest.failed) }
+      } else {
+        lock.withLock { self.manifest = nil }
       }
     }
     var addresses = Set<String>()
@@ -758,6 +760,11 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     lock.withLock {
       running = false
       started = nil
+    }
+  }
+
+  func clearPreparedCache() {
+    lock.withLock {
       manifest = nil
     }
   }

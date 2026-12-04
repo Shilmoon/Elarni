@@ -59,8 +59,21 @@ extension TunnelMethodChannel {
       if previous.httpInboundEnabled { occupied.insert(previous.httpPort) }
       try settings.checkListenerPorts(excluding: occupied)
     }
-    if reconnect, selected != nil { providerRestartDepth += 1 }
-    defer { if reconnect, selected != nil { providerRestartDepth -= 1 } }
+    if reconnect, selected != nil {
+      // Cancel any in-flight health check and drop stale core failover before stopping the tunnel,
+      // then suppress spurious recovery while intentionally stopped and reschedule once back up.
+      coreFailover = nil
+      invalidateAutomation()
+      providerRestartDepth += 1
+    }
+    defer {
+      if reconnect, selected != nil {
+        providerRestartDepth -= 1
+        coreFailover = nil
+        invalidateAutomation()
+        if providerRestartDepth == 0 { scheduleAutomation(immediate: true) }
+      }
+    }
     if reconnect, let selected { try await stopForRestart(selected) }
     if settings.connectOnUntrustedWiFi && !previous.connectOnUntrustedWiFi { commands.armUntrustedWiFi() }
     do {

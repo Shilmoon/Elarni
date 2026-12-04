@@ -545,23 +545,29 @@ struct NativeControlChecks {
       throw Failure(message: "updateTunnelSettings stopped tunnel before rejecting occupied new listener port")
     }
 
-    // 3. Intentional settings restart increments providerRestartDepth so handleProviderStatusChange
-    // does not invalidate automation or clear coreFailover during the stop.
+    // 3. Intentional settings restart invalidates automation and clears stale coreFailover before stopping,
+    // keeps providerRestartDepth raised during the stop so handleProviderStatusChange suppresses spurious
+    // recovery, and invalidates/clears/reschedules once the restart completes.
     var depthDuringStop = -1
-    var epochUnchangedDuringStop = false
-    var failoverPreservedDuringStop = false
+    var failoverClearedDuringStop = false
+    var epochAdvancedBeforeStop = false
+    var epochUnchangedByHandlerDuringStop = false
+    let epochBeforeSettings = controller.automation.epoch
     controller.coreFailover = ["active": "fixture", "exhausted": false]
     manager.fixtureSession.onStop = {
       depthDuringStop = controller.providerRestartDepth
+      epochAdvancedBeforeStop = controller.automation.epoch > epochBeforeSettings
       let epochBeforeHandler = controller.automation.epoch
       controller.handleProviderStatusChange(manager.connection)
-      epochUnchangedDuringStop = controller.automation.epoch == epochBeforeHandler
-      failoverPreservedDuringStop = controller.coreFailover != nil
+      epochUnchangedByHandlerDuringStop = controller.automation.epoch == epochBeforeHandler
+      failoverClearedDuringStop = controller.coreFailover == nil
     }
     _ = try await messenger.call("updateTunnelSettings", arguments: ["muxEnabled": true])
     guard depthDuringStop > 0, controller.providerRestartDepth == 0,
-          epochUnchangedDuringStop, failoverPreservedDuringStop else {
-      throw Failure(message: "apply(settings:) did not guard intentional stop with providerRestartDepth (depth=\(depthDuringStop), final=\(controller.providerRestartDepth))")
+          epochAdvancedBeforeStop, epochUnchangedByHandlerDuringStop,
+          failoverClearedDuringStop, controller.coreFailover == nil,
+          controller.automation.epoch > epochBeforeSettings + 1 else {
+      throw Failure(message: "apply(settings:) restart automation/failover handling broken (depth=\(depthDuringStop), final=\(controller.providerRestartDepth), epochBefore=\(epochBeforeSettings), epochAfter=\(controller.automation.epoch))")
     }
     print("PASS ICMP enforces kill switch, occupied new ports fail before stop, and settings restart tracks providerRestartDepth")
   }
@@ -601,6 +607,43 @@ struct NativeControlChecks {
       _ = try controller.makePlan(secretRef: secretRef, settings: huge)
       throw Failure(message: "makePlan emitted payload exceeding 64 KiB envelope cap")
     } catch RunnerTunnelError.invalidSettings {}
+
+    // Verify makePlan(settings:) passes overrideSettings into coreFailover (both recoverySettingsHold
+    // and profilePreferredIP) so pre-stop checks build the exact failover plan that apply(settings:) uses.
+    let sub2 = try store.registerProfiles("socks://127.0.0.1:1080#Primary%20F\nsocks://127.0.0.1:1081#Backup%20F")
+    _ = try await store.refresh(id: sub2)
+    let sub2Nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first { $0["id"] as? String == sub2 }?["nodes"] as? [[String: Any]]) ?? []
+    let primaryID = sub2Nodes.first?["id"] as? String ?? ""
+    let backupID = sub2Nodes.last?["id"] as? String ?? ""
+    guard !primaryID.isEmpty, !backupID.isEmpty, primaryID != backupID else {
+      throw Failure(message: "missing failover fixture nodes")
+    }
+    let primaryRef = try store.outboundRef(nodeID: primaryID)
+    var restricted = AppTunnelSettings.defaults
+    restricted.includeAllNetworks = true
+    restricted.xrayTunEnabled = false
+    restricted.excludedRoutes = ["10.0.0.0/8"]
+    restricted.profilePreferredIP = "ipv4"
+    try controller.settingsStore.save(restricted)
+    controller.automationConfiguration = AutomationConfiguration(
+      enabled: true, policy: .orderedFallback, subscriptionID: sub2,
+      nodeIDs: [primaryID, backupID],
+      targets: [AutomationConfiguration.Target(id: "t1", url: "https://probe.invalid/204", expectedStatus: 204, expectedBody: "")]
+    )
+    let currentPlanObj = try JSONSerialization.jsonObject(with: try controller.makePlan(secretRef: primaryRef)) as? [String: Any]
+    guard currentPlanObj?["failover"] == nil else {
+      throw Failure(message: "expected no failover block when current settings have excludedRoutes")
+    }
+    var enabling = restricted
+    enabling.excludedRoutes = []
+    enabling.profilePreferredIP = "ipv6"
+    let overridePlanObj = try JSONSerialization.jsonObject(with: try controller.makePlan(secretRef: primaryRef, settings: enabling)) as? [String: Any]
+    let overrideFailover = overridePlanObj?["failover"] as? [String: Any]
+    let overrideMembers = overrideFailover?["members"] as? [[String: Any]]
+    guard overrideFailover != nil, overrideMembers?.first?["preferredIP"] as? String == "ipv6" else {
+      throw Failure(message: "makePlan(settings:) did not apply override settings to coreFailover: \(String(describing: overrideFailover))")
+    }
     print("PASS oversized per-app settings and TunnelPlan payloads over 64 KiB are rejected before save/connect")
   }
 

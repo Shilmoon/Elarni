@@ -831,9 +831,12 @@ extension TunnelMethodChannel {
   /// check.
   /// `edited`: for recovery as the user is changing it, whose order is taken as given.
   func coreFailover(nodeID: String, routingRevision: RuntimeRoutingRevision?, store: SubscriptionStore,
-                    automation: AutomationConfiguration, edited: Bool) -> [String: Any]? {
+                    automation: AutomationConfiguration, edited: Bool,
+                    settings overrideSettings: AppTunnelSettings? = nil) -> [String: Any]? {
+    let effectiveSettings = overrideSettings ?? settingsStore.current
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
-          let subscription = try? store.subscriptionID(nodeID: nodeID), recoverySettingsHold else { return nil }
+          let subscription = try? store.subscriptionID(nodeID: nodeID),
+          recoverySettingsHold(for: effectiveSettings) else { return nil }
     // A subscription's servers share its rules; a profile that cannot be read gives its servers no tunnel.
     var rules: [String: [String: Any]?] = [:]
     func ruled(_ source: String) -> [String: Any]? {
@@ -849,7 +852,7 @@ extension TunnelMethodChannel {
       rules[source] = member
       return member
     }
-    let inherited = settingsStore.current.profilePreferredIP
+    let inherited = effectiveSettings.profilePreferredIP
     var members: [String: [String: Any]] = [:]
     let eligible = store.backups(for: nodeID, among: automation.nodeIDs).filter { server in
       guard var member = ruled(server.subscriptionID) else { return false }
@@ -919,7 +922,8 @@ extension TunnelMethodChannel {
     }
     if format == "xrayProfile", let failover = coreFailover(nodeID: nodeID, routingRevision: routingRevision, store: store,
          automation: automation ?? automationConfiguration,
-         edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false) {
+         edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false,
+         settings: baseSettings) {
       plan["failover"] = failover
     }
     let data = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])

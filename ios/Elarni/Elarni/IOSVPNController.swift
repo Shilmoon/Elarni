@@ -13,6 +13,9 @@ final class IOSVPNController {
   private(set) var noTrafficSince: Date?
   // Settable so unit tests can install a fixture tunnel; the simulator has no VPN.
   var manager: NETunnelProviderManager?
+  /// Latched when `load()` finds duplicate app-owned profiles so `persist()` refuses to save a
+  /// third profile until `removePlan()` (repair) clears the duplicates.
+  private(set) var duplicateManagers = false
 #if targetEnvironment(simulator)
   /// Test-only opt-in to exercise full connect/restart flows against an injected fixture manager.
   var allowSimulatorConnect = false
@@ -99,10 +102,17 @@ final class IOSVPNController {
     }
     let matches = try await ownedManagers()
     guard matches.count <= 1 else {
-      manager = nil
+      duplicateManagers = true
+      // Keep the previously loaded manager (or adopt an active duplicate if none is active) so
+      // status never misreports a connected tunnel as Disconnected while repair is pending.
+      if let activeMatch = matches.first(where: { Self.isActive($0.connection.status) }),
+         manager.map({ !Self.isActive($0.connection.status) }) ?? true {
+        manager = activeMatch
+      }
       updateStatus()
       throw IOSAppError.providerUnavailable
     }
+    duplicateManagers = false
     manager = matches.first
     // Covers a configuration saved before this note existed, and On Demand changed in iOS Settings.
     IOSOnDemandRestart.setArmed(manager?.isOnDemandEnabled == true)
@@ -124,6 +134,12 @@ final class IOSVPNController {
 
   func persist(_ data: Data, settings: IOSTunnelSettings, allowOnDemand: Bool) async throws {
     try Task.checkCancellation()
+    if duplicateManagers {
+      let matches = try await ownedManagers()
+      guard matches.count <= 1 else { throw IOSAppError.providerUnavailable }
+      duplicateManagers = false
+      if manager == nil { manager = matches.first }
+    }
     let selected = manager ?? NETunnelProviderManager()
     let previous = (configuration: selected.protocolConfiguration, rules: selected.onDemandRules,
                     onDemand: selected.isOnDemandEnabled, enabled: selected.isEnabled)
@@ -280,6 +296,7 @@ final class IOSVPNController {
     self.manager = nil
     updateStatus()
     let remaining = try await ownedManagers()
+    duplicateManagers = remaining.count > 1
     guard remaining.isEmpty else { throw firstError ?? IOSAppError.providerUnavailable }
   }
 

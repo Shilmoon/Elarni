@@ -11,6 +11,7 @@ protocol XrayCore: AnyObject, Sendable {
   ) async throws -> PreparedXray
   func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws
   func stop() async throws
+  func clearPreparedCache()
   func runningState() async -> CoreRunningState
   func metrics() async -> [String: UInt64]
   // A request through the running core's routing, the way app traffic goes.
@@ -39,6 +40,7 @@ enum CoreRunningState: Equatable, Sendable {
 
 extension XrayCore {
   func isRunning() async -> Bool { await runningState() == .running }
+  func clearPreparedCache() {}
 }
 
 /// What the provider's monitor does with a core that no longer reports itself running. The running generation
@@ -501,35 +503,31 @@ struct ProviderPathRestartState {
 
   private var nextID: UInt64 = 0
   private(set) var active: Active?
-  private var yieldedID: UInt64?
+  private var yieldedIDs: Set<UInt64> = []
 
   mutating func begin(_ generation: ProviderLifecycleGeneration) -> UInt64 {
     nextID &+= 1
     let id = nextID
     active = Active(id: id, generation: generation)
-    yieldedID = nil
     return id
   }
 
   /// Marks the currently active path restart as yielded to a user switch; returns its generation
   /// once per restart so concurrent switches do not double-yield the same restart.
   mutating func yield() -> ProviderLifecycleGeneration? {
-    guard let current = active, yieldedID != current.id else { return nil }
-    yieldedID = current.id
+    guard let current = active, yieldedIDs.insert(current.id).inserted else { return nil }
     return current.generation
   }
 
   /// Completes path restart `id` and returns whether a user switch made it yield.
   mutating func finish(_ id: UInt64) -> Bool {
-    let yielded = yieldedID == id
     if active?.id == id { active = nil }
-    if yieldedID == id { yieldedID = nil }
-    return yielded
+    return yieldedIDs.remove(id) != nil
   }
 
   mutating func reset() {
     active = nil
-    yieldedID = nil
+    yieldedIDs.removeAll()
   }
 }
 
