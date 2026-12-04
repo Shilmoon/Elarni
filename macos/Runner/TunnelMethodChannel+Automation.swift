@@ -524,9 +524,9 @@ extension TunnelMethodChannel {
     }
   }
 
-  private typealias NativeProbeResult = (delay: Double, delays: [Double], diagnostics: [String: Any])
+  typealias NativeProbeResult = (delay: Double, delays: [Double], diagnostics: [String: Any])
 
-  nonisolated private static func automaticNativeProbe(_ payload: [String: Any]) async throws -> NativeProbeResult {
+  nonisolated static func automaticNativeProbe(_ payload: [String: Any]) async throws -> NativeProbeResult {
     let id = UUID().uuidString.lowercased()
     // A sampled probe's warm-up and samples keep the timeout each; the operation gets their sum.
     var prepare: [String: Any] = ["operationId": id, "timeout": 5]
@@ -885,7 +885,7 @@ extension TunnelMethodChannel {
   }
 
   @MainActor
-  private func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
+  func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
     let store = try subscriptionStore()
     let starts = ProbeStartSpacing()
     func spaceProbe(_ node: String, keys: Set<String>? = nil, deadline: Double, budget: Double) async throws {
@@ -1011,7 +1011,7 @@ extension TunnelMethodChannel {
         try await spaceProbe(node, keys: prepared.keys, deadline: deadline, budget: budget)
         try requireAutomationContext(candidate)
         let target = automationConfiguration.targets[0]
-        let result = try await Self.automaticNativeProbe([
+        let result = try await automationProbe([
           "configJSON": config, "proxy": "socks5://127.0.0.1:\(port)",
           "url": target.url, "method": "GET", "mode": "default", "samples": AutomationPolicy.roundSamples,
           "expectedStatus": target.expectedStatus, "expectedBody": target.expectedBody,
@@ -1133,7 +1133,11 @@ extension TunnelMethodChannel {
     } catch {
       activeRollbackDepth += 1
       defer { activeRollbackDepth -= 1 }
+      noteRolledBackPlan(candidate.plan, restored: previous.plan)
       try store.rollbackPublication(recoveringAfterInterruption: true)
+      // The mark is this switch's own until the previous plan is back or the way back fails.
+      beginPublicationRestoration()
+      defer { endPublicationRestoration() }
       try Task.checkCancellation()
       try requireAutomationContext(previous)
       if candidate.nodeID != previous.nodeID {

@@ -311,16 +311,22 @@ class Repository(private val app: ElarniApplication) {
             livenessAt = null; deadCore.reset()
             if (value == "connected") transfer.started(Automation.clock(), runningServer()) else transfer.stopped()
         }
-        // A new start counts from zero again.
-        if (value != "connected" || mutable.value.connection != "connected") trafficSample = null
-        mutable.update { val kept = value == "connected" && it.connection == "connected"
-            it.copy(connection = value, liveness = it.liveness.takeIf { kept }, noTrafficSince = it.noTrafficSince.takeIf { kept }, rate = it.rate.takeIf { kept },
-                stalled = it.stalled && kept) }
+        // A new start counts from zero again; keep clearing the sampler and changing the connection atomic with [sampleTraffic].
+        synchronized(sampling) {
+            val kept = value == "connected" && mutable.value.connection == "connected"
+            if (!kept) trafficSampler.reset()
+            mutable.update {
+                it.copy(connection = value, liveness = it.liveness.takeIf { kept }, noTrafficSince = it.noTrafficSince.takeIf { kept }, rate = it.rate.takeIf { kept },
+                    stalled = it.stalled && kept)
+            }
+        }
         publish()
     }
     /** Whether the app's screen is in front (MainActivity sets it), where Home shows the speed. */
     @Volatile var inFront = false
-    private var trafficSample: LongArray? = null
+    /** Guards [trafficSampler] and its ordering with [state] transitions: the tick reads the counters without the lock too ([sampleTraffic]). */
+    private val sampling = Any()
+    private val trafficSampler = TrafficSampler()
     private var livenessAt: Double? = null
     private var livenessUplink = 0L
     /** The liveness checks of the running core that restart it. */
@@ -658,6 +664,7 @@ class Repository(private val app: ElarniApplication) {
     suspend fun execute(command: String, args: JSONObject = JSONObject(), unless: () -> Boolean = { false }): JSONObject = withContext(Dispatchers.IO) {
         // The installed apps are read as the editor reads them ([installedApps]), so a test of this command tests its path.
         if (command == "apps") { ready.await(); return@withContext installedApps(mutable.value.catalog.mapObject("settings").strings("perAppProcesses")) }
+        if (command == "systemInfo" || command == "routeTable") return@withContext systemPage(command)
         ready.await(); mutex.withLock {
             storageFailure?.let { throw AppFailure(it) }
             if (unless()) throw AppFailure("cancelled")
@@ -736,8 +743,6 @@ class Repository(private val app: ElarniApplication) {
                 // Sealing validates the catalog as a restore would; a refusal names the limits, not a bad password.
                 catch (error: AppFailure) { throw if (error.code == "invalid_backup") AppFailure("backup_unsupported") else error }
             "diagnostics" -> return obj("text" to diagnostics().toString(2))
-            "systemInfo" -> return systemInfo()
-            "routeTable" -> return routeTable()
             "repair" -> {
                 stopRequested.set(true); cancel(); automation.stop()
                 catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
@@ -1011,11 +1016,23 @@ class Repository(private val app: ElarniApplication) {
         "sourceCount" to catalog.sources.size, "nodeCount" to catalog.nodes.size, "routingCount" to catalog.routes.size,
         "systemVPN" to catalog.settings.optBoolean("xrayTunEnabled"), "perAppMode" to catalog.settings.string("perAppMode"),
         "metrics" to mutable.value.metrics, "automation" to automation.status, "recentIssues" to JSONArray(mutable.value.issues.map { it.copy().apply { remove("apps") } }))
-    private fun systemInfo() = obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
-        "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
-        "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),
-        "alwaysOn" to (engine.service?.isAlwaysOn == true), "lockdown" to (engine.service?.readLockdown?.invoke() == true), "networkAvailable" to (engine.physical() != null),
-        "batteryExempt" to app.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName))
+    /** What the System info and Route table pages show, read without the lock like the installed apps ([installedApps]):
+     *  neither reads the catalog, and a recovery round, a refresh or a Connect that holds the lock kept the page on
+     *  "Loading…" until it ended, up to a minute. */
+    private suspend fun systemPage(page: String): JSONObject {
+        ready.await()
+        storageFailure?.let { throw AppFailure(it) }
+        try { return (if (page == "systemInfo") systemInfo() else routeTable()).also { mutable.update { succeeded(it) } } }
+        catch (error: Exception) { val code = code(error); report(error, null, refusedMark(code, committed = false)); throw AppFailure(code) }
+    }
+    private fun systemInfo(): JSONObject {
+        val service = engine.service
+        return obj("platform" to "Android ${Build.VERSION.RELEASE}", "sdk" to Build.VERSION.SDK_INT, "device" to "${Build.MANUFACTURER} ${Build.MODEL}",
+            "abis" to JSONArray(Build.SUPPORTED_ABIS.toList()), "cores" to Runtime.getRuntime().availableProcessors(), "app" to BuildConfig.VERSION_NAME,
+            "core" to Native.call("xrayVersion").string("version"), "vpnConsent" to vpnConsented(app),
+            "alwaysOn" to (service?.isAlwaysOn == true), "lockdown" to (service?.readLockdown?.invoke() == true), "networkAvailable" to (engine.physical() != null),
+            "batteryExempt" to app.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(app.packageName))
+    }
     private fun routeTable(): JSONObject {
         val connectivity = app.getSystemService(android.net.ConnectivityManager::class.java)
         return obj("networks" to JSONArray(connectivity.allNetworks.mapNotNull { network ->
@@ -1144,6 +1161,43 @@ class Repository(private val app: ElarniApplication) {
             try { requestConnect(false, boot = true) } catch (error: Exception) { report(error) }
         }
     }
+    /** Reads the running core's counters into the speed, and into the other counters with [monitoring] on. [unlocked]: the
+     *  tick found the lock taken, so a speed for a connection that ended or switched meanwhile is dropped. */
+    private fun sampleTraffic(monitoring: Boolean, unlocked: Boolean = false) {
+        // A widget alone reads the counters for its speed line; the app reads them only on screen: for Home's speed
+        // while it is in front, and for the other counters with monitoring on.
+        if ((monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)) {
+            val token = synchronized(sampling) {
+                if (unlocked && mutable.value.connection != "connected") return
+                trafficSampler.begin()
+            }
+            val metrics = Native.call("getRuntimeMetrics")
+            val sample = TrafficRate.sample(metrics)
+            synchronized(sampling) {
+                if (unlocked && mutable.value.connection != "connected") return
+                val (accepted, rate) = trafficSampler.commit(token, sample)
+                if (!accepted) return
+                mutable.update { it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
+                Widgets.traffic(app, metrics, mutable.value)
+            }
+        } else {
+            // Back in front, a speed from before would be stale, and the first reading would average the time away.
+            synchronized(sampling) {
+                trafficSampler.reset()
+                if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
+            }
+        }
+    }
+    /** Reads the running core's traffic counters without taking the repository lock, guided by the published
+     *  state. Runs on its own 2 s loop in [ElarniVpnService] so speed on Home and the widget keeps updating
+     *  even while [tick] itself holds the lock for a recovery round (up to a minute) or a command runs. */
+    suspend fun trafficTick() {
+        ready.await()
+        val state = mutable.value
+        if (state.connection == "connected" && storageFailure == null && !stopRequested.get())
+            // The core may be stopping under the lock; a failed reading is no failure of anything the user did.
+            try { sampleTraffic(state.catalog.mapObject("settings").optBoolean("monitoringEnabled"), unlocked = true) } catch (_: Exception) { }
+    }
     suspend fun tick() {
         ready.await(); if (!mutex.tryLock()) return
         try {
@@ -1166,23 +1220,6 @@ class Repository(private val app: ElarniApplication) {
                         runCatching { engine.stop(releaseTunnel = false) }
                         restartInTunnel(generation)
                     } else try { engine.stop(releaseTunnel = !wantsRecovery()) } finally { state("failed") }
-                }
-                else {
-                    val monitoring = catalog.settings.optBoolean("monitoringEnabled")
-                    // A widget alone reads the counters for its speed line; the app reads them only on screen: for Home's speed
-                    // while it is in front, and for the other counters with monitoring on.
-                    if ((monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)) {
-                        val metrics = Native.call("getRuntimeMetrics")
-                        val sample = TrafficRate.sample(metrics)
-                        val rate = trafficSample?.let { TrafficRate.between(it, sample) }
-                        trafficSample = sample
-                        mutable.update { it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
-                        Widgets.traffic(app, metrics, mutable.value)
-                    } else {
-                        // Back in front, a speed from before would be stale, and the first reading would average the time away.
-                        trafficSample = null
-                        if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
-                    }
                 }
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
                 if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessAt == null || !config.optBoolean("enabled")))
@@ -1217,19 +1254,20 @@ class Repository(private val app: ElarniApplication) {
                         val order = config.strings("nodeIDs").let { ids -> if (healthy) ids else automation.recoveryOrder(ids, catalog.selected,
                             ids.filter { id -> runCatching { Automation.tcp443(catalog.node(id).mapObject("config")) }.getOrDefault(false) }.toSet(), russian) }
                         // As on the other platforms the round ends 60 s after it began: it runs inside the tick, which holds the lock.
+                        val probeTimeout = Automation.roundProbeTimeout.coerceIn(1, 15)
                         val deadline = Automation.clock() + 60
                         // The first server the deadline left unmeasured opens the next round.
                         var unmeasured: String? = null
                         for (id in automation.round(order, catalog.selected, time)) {
                             check(generation)
-                            if (Automation.clock() + 5 > deadline) { unmeasured = unmeasured ?: id; break }
+                            if (Automation.clock() + probeTimeout > deadline) { unmeasured = unmeasured ?: id; break }
                             // Like the health check, a candidate qualifies on a target that answers; the second target is
                             // tried only when the first fails, as each costs a handshake. Starts toward one SNI or server
-                            // address are at least 500 ms apart, and a probe starts only when its 5 s fit the round.
+                            // address are at least 500 ms apart, and a probe starts only when its timeout fits the round.
                             val keys = catalog.nodeOrNull(id)?.let { Catalog.probeKeys(it) }.orEmpty()
                             val attempt = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() },
-                                deadline = deadline, budget = 5, checkActive = { check(generation) }) { target ->
-                                engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", 5), deadline = deadline).getDouble("latencyMs")
+                                deadline = deadline, budget = probeTimeout, checkActive = { check(generation) }) { target ->
+                                engine.probe(catalog, id, target.copy().put("protocol", "proxy").put("method", "GET").put("timeout", probeTimeout), deadline = deadline).getDouble("latencyMs")
                             }
                             // One the deadline left unmeasured is no failure: the next round starts with it.
                             if (attempt.cut && attempt.value == null) { unmeasured = unmeasured ?: id; continue }

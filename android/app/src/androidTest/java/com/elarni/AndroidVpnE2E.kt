@@ -1036,6 +1036,86 @@ class AndroidVpnE2E {
         }
     }
 
+    /** Sends [size] bytes up through the running core's SOCKS listener to the server, as an app's upload does. */
+    private fun upload(size: Int) {
+        val proxy = URI(Engine.fetchProxy!!)
+        val (user, password) = proxy.userInfo.split(":").map { it.toByteArray() }
+        Socket(proxy.host, proxy.port).use { socket ->
+            socket.soTimeout = 5000
+            val input = DataInputStream(socket.getInputStream()); val output = socket.getOutputStream()
+            fun read(count: Int) = ByteArray(count).also(input::readFully)
+            output.write(byteArrayOf(5, 1, 2)); assertEquals("SOCKS method", 2, read(2)[1].toInt())
+            output.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
+            assertEquals("SOCKS login", 0, read(2)[1].toInt())
+            output.write(byteArrayOf(5, 1, 0, 1, 10, 0, 2, 2, (httpPort ushr 8).toByte(), httpPort.toByte()))
+            val reply = read(4); assertEquals("SOCKS connect", 0, reply[1].toInt())
+            read(when (reply[3].toInt()) { 1 -> 4; 4 -> 16; else -> input.readUnsignedByte() } + 2)
+            // SocksFixture reads the request's lines before it answers and closes.
+            output.write("GET / HTTP/1.1\r\nX-Fill: ${"x".repeat(size)}\r\n\r\n".toByteArray())
+            while (input.read() != -1) { }
+        }
+    }
+
+    // A recovery round holds the repository lock for up to a minute (inside the service tick itself), and a server test
+    // holds it for its timeout. Traffic sampling runs on its own 2 s job so Home's and the widget's speed keep updating
+    // in both cases.
+    @Test fun speedKeepsUpdatingWhileACommandHoldsTheLock() {
+        Automation.healthInterval = 1.0
+        Automation.roundProbeTimeout = 2
+        try { SocksFixture().use { upstream -> ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { silent ->
+            call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Primary\nsocks://127.0.0.1:${silent.localPort}#Silent1\nsocks://127.0.0.1:${silent.localPort}#Silent2\nsocks://127.0.0.1:${silent.localPort}#Silent3"))
+            val catalog = snapshot()
+            val nodes = catalog.nodes
+            val primary = nodes.first { it.string("name") == "Primary" }.getString("id")
+            val silents = nodes.filter { it.string("name").startsWith("Silent") }.map { it.getString("id") }
+            call("select", obj("id" to primary))
+            connect()
+            // Monitoring stays off: Home in front is reason enough to read the counters.
+            assertFalse(snapshot().settings.optBoolean("monitoringEnabled"))
+            val fast = 100_000L
+            ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
+            // 1. A command holding the repository lock (injected wait, as in e_systemPagesAnswerWhileACommandHoldsTheLock).
+            val held = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val executor = Executors.newSingleThreadExecutor()
+            val holder = executor.submit {
+                runCatching { runBlocking { repo.execute("read", unless = { held.countDown(); release.await(); true }) } }
+            }
+            try {
+                assertTrue("The command never took the lock", held.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                try { ui.waitUntil(10_000) { upload(256 * 1024); repo.state.value.rate.let { it != null && it.up >= fast } } }
+                catch (_: androidx.compose.ui.test.ComposeTimeoutException) { }
+                val rate = repo.state.value.rate
+                assertTrue("The speed stood still while the command held the lock: $rate", rate != null && rate.up >= fast)
+                assertTrue("The speed moved only once the command ended", !holder.isDone)
+            } finally {
+                release.countDown()
+                holder.get(10, java.util.concurrent.TimeUnit.SECONDS)
+                executor.shutdown()
+            }
+            // 2. The service's own monitor tick probes 3 silent candidates (short injected 2 s timeout each) while holding the lock.
+            ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
+            call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "lowestLatency",
+                "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary) + silents),
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+            // Any uplink makes the health check due on the service's own tick, which then enters the optimization round.
+            fun tickHoldsLock() = !repo.state.value.working &&
+                runBlocking { kotlinx.coroutines.withTimeoutOrNull(150) { repo.execute("read") } } == null
+            ui.waitUntil(15_000) { upload(1024); tickHoldsLock() }
+            try { ui.waitUntil(10_000) { upload(256 * 1024); repo.state.value.rate.let { it != null && it.up >= fast } } }
+            catch (_: androidx.compose.ui.test.ComposeTimeoutException) { }
+            val roundRate = repo.state.value.rate
+            assertTrue("The speed stood still while the service tick probed candidates: $roundRate", roundRate != null && roundRate.up >= fast)
+            assertTrue("The speed moved only once the service tick's round ended", tickHoldsLock())
+        } } } finally {
+            // Cancel any in-flight round and wait for disconnect so it never holds the lock into the next test.
+            repo.requestStop()
+            ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+            Automation.healthInterval = 30.0
+            Automation.roundProbeTimeout = 5
+        }
+    }
+
     @Test fun untrustedWiFiConnectsOncePerJoin() {
         SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Wi-Fi%20fixture"))

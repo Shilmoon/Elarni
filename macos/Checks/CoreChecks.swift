@@ -217,6 +217,10 @@ struct CoreChecks {
     passed += 1
     print("PASS concurrent probes retain command ordering and stop cancellation")
 
+    try await checkReadsDuringAutomaticWork()
+    passed += 1
+    print("PASS a read does not wait for automatic work, and still waits for a command")
+
     try await checkReconnectCommands()
     passed += 1
     print("PASS reconnect switches, restores failures, and yields to Stop")
@@ -1375,6 +1379,64 @@ struct CoreChecks {
     }
     try expect(commands.intent == .disconnected, "stop intent changed")
     try await commands.perform(concurrent: true) {}
+  }
+
+  /// A recovery round measures servers for up to a minute, and the window reads its state every second.
+  @MainActor
+  static func checkReadsDuringAutomaticWork() async throws {
+    let suite = "elarni-read-commands-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let commands = TunnelCommandCoordinator(defaults: defaults)
+    var order: [String] = []
+    func settle() async { for _ in 0..<50 { await Task.yield() } }
+    func run(_ name: String, automatic: Bool = false, concurrent: Bool = false, readOnly: Bool = false,
+             entered: Signal? = nil, release: Signal? = nil) -> Task<Void, Error> {
+      Task { @MainActor in
+        try await commands.perform(automatic: automatic, concurrent: concurrent, readOnly: readOnly) {
+          await entered?.fire()
+          await release?.wait()
+          order.append(name)
+        }
+      }
+    }
+
+    // A read answers while automatic work runs; a probe, which starts a core of its own, still waits.
+    let measuring = Signal(), measured = Signal()
+    let round = run("round", automatic: true, entered: measuring, release: measured)
+    await measuring.wait()
+    let probe = run("probe", concurrent: true), read = run("read", readOnly: true)
+    await settle()
+    try expect(order == ["read"], "a read waited for automatic work, or a probe did not: \(order)")
+    await measured.fire()
+    for task in [round, probe, read] { try await task.value }
+    try expect(order == ["read", "round", "probe"], "a probe did not follow automatic work: \(order)")
+
+    // A read behind a command still waits for it, and so for the automatic work the command waits for.
+    order = []
+    let switching = Signal(), switched = Signal()
+    let second = run("round", automatic: true, entered: switching, release: switched)
+    await switching.wait()
+    let change = run("change")
+    await settle()
+    let late = run("read", readOnly: true)
+    await settle()
+    try expect(order.isEmpty, "a read overtook a command: \(order)")
+    await switched.fire()
+    for task in [second, change, late] { try await task.value }
+    try expect(order == ["round", "change", "read"], "a read did not follow the command before it: \(order)")
+
+    // Automatic work still waits for a read that began before it.
+    order = []
+    let reading = Signal(), finish = Signal()
+    let slow = run("read", readOnly: true, entered: reading, release: finish)
+    await reading.wait()
+    let next = run("round", automatic: true)
+    await settle()
+    try expect(order.isEmpty, "automatic work overtook a read: \(order)")
+    await finish.fire()
+    for task in [slow, next] { try await task.value }
+    try expect(order == ["read", "round"], "automatic work did not follow the read before it: \(order)")
   }
 
   static func cleanupChecks() async throws {
