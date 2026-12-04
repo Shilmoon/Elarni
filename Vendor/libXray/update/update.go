@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 )
 
@@ -117,7 +116,7 @@ func Select(sums, signature []byte, kind Kind, current string) (Package, error) 
 	if !Signed(sums, signature) {
 		return Package{}, errSignature
 	}
-	running, ok := versionNumbers(strings.SplitN(current, "+", 2)[0])
+	running, ok := ParseVersion(current)
 	if !ok {
 		return Package{}, errInvalid
 	}
@@ -144,32 +143,15 @@ func Select(sums, signature []byte, kind Kind, current string) (Package, error) 
 	if found == nil {
 		return Package{}, errMissing
 	}
-	offered, _ := versionNumbers(found.Version)
-	for index := range offered {
-		if offered[index] != running[index] {
-			if offered[index] < running[index] {
-				return Package{}, errNotNewer
-			}
-			return *found, nil
-		}
+	offered, ok := ParseVersion(found.Version)
+	if !ok {
+		return Package{}, errInvalid
 	}
-	return Package{}, errNotNewer
-}
-
-func versionNumbers(version string) ([3]int, bool) {
-	var result [3]int
-	parts := strings.Split(version, ".")
-	if len(parts) != 3 {
-		return result, false
+	if !newer(offered, running) {
+		return Package{}, errNotNewer
 	}
-	for index, part := range parts {
-		number, err := strconv.Atoi(part)
-		if err != nil || number < 0 || len(part) > 9 {
-			return result, false
-		}
-		result[index] = number
-	}
-	return result, true
+	found.Version = formatVersion(offered)
+	return *found, nil
 }
 
 // CheckFile reports whether the file at path is this package.

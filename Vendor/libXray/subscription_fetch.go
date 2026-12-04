@@ -29,6 +29,8 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		Destination string `json:"destination"`
 		// The files of the release an update feed names, for downloadUpdate.
 		Assets []update.Asset `json:"assets"`
+		// The release already downloaded and held back, for checkUpdate.
+		Held string `json:"held"`
 	}
 	if json.Unmarshal(payload, &request) != nil || len(request.OperationID) != 36 {
 		return encodeInvokeResponse(nil, errors.New("invalid_fetch_operation"))
@@ -55,7 +57,7 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		request.Destination != "" && !filepath.IsAbs(request.Destination)) {
 		return encodeInvokeResponse(nil, errors.New("invalid_fetch_options"))
 	}
-	fetching := method == LibXrayMethodFetchSubscription || method == LibXrayMethodSubscriptionAccountInfo || method == LibXrayMethodFetchResource || method == LibXrayMethodDownloadUpdate
+	fetching := method == LibXrayMethodFetchSubscription || method == LibXrayMethodSubscriptionAccountInfo || method == LibXrayMethodFetchResource || method == LibXrayMethodCheckUpdate || method == LibXrayMethodDownloadUpdate
 	fetchOperations.Lock()
 	op := fetchOperations.items[request.OperationID]
 	if method == LibXrayMethodPrepareFetch {
@@ -95,6 +97,9 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		op.cancel()
 		delete(fetchOperations.items, request.OperationID)
 	}()
+	if method == LibXrayMethodCheckUpdate {
+		return encodeInvokeResponse(share.CheckUpdate(op.ctx, request.URL, request.Held, request.Proxy))
+	}
 	if method == LibXrayMethodDownloadUpdate {
 		// Android installs only an APK signed like the installed one; the release key's
 		// signature also keeps a damaged or foreign download from reaching the installer.

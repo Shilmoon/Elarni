@@ -151,3 +151,46 @@ func TestSubscriptionDeviceIDMethod(t *testing.T) {
 		t.Fatal("an invalid URL got a device ID")
 	}
 }
+
+func TestCheckUpdateRequiresPreparedFetchOperation(t *testing.T) {
+	invoke := func(method string, payload map[string]any) map[string]any {
+		request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+		var result map[string]any
+		if err := json.Unmarshal([]byte(Invoke(string(request))), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	// Missing or malformed operationId fails before reaching checkUpdate.
+	if result := invoke("checkUpdate", map[string]any{"url": "https://127.0.0.1:9/feed.json"}); result["success"] != false || result["error"] != "invalid_fetch_operation" {
+		t.Fatalf("missing operationId: %v", result)
+	}
+	// Unprepared checkUpdate is refused as cancelled.
+	unprepared := map[string]any{"operationId": "00000000-0000-4000-8000-000000000010", "url": "https://127.0.0.1:9/feed.json"}
+	if result := invoke("checkUpdate", unprepared); result["success"] != false || result["error"] != "fetch_cancelled" {
+		t.Fatalf("unprepared checkUpdate: %v", result)
+	}
+	// Cancelled before dispatch never starts.
+	cancelled := map[string]any{"operationId": "00000000-0000-4000-8000-000000000011", "url": "https://127.0.0.1:9/feed.json"}
+	invoke("prepareFetch", cancelled)
+	invoke("cancelFetch", cancelled)
+	if result := invoke("checkUpdate", cancelled); result["success"] != false || result["error"] != "fetch_cancelled" {
+		t.Fatalf("cancelled checkUpdate: %v", result)
+	}
+	invoke("releaseFetch", cancelled)
+	// A prepared checkUpdate reaches share.CheckUpdate and enforces https and private-IP rules.
+	preparedHTTP := map[string]any{"operationId": "00000000-0000-4000-8000-000000000012", "url": "http://127.0.0.1:9/feed.json"}
+	invoke("prepareFetch", preparedHTTP)
+	if result := invoke("checkUpdate", preparedHTTP); result["success"] != false || result["error"] != "update_invalid" || result["data"] != nil {
+		t.Fatalf("http checkUpdate: %v", result)
+	}
+	// Reusing the finished operation ID fails.
+	if result := invoke("checkUpdate", preparedHTTP); result["success"] != false || result["error"] != "fetch_cancelled" {
+		t.Fatalf("reused checkUpdate operation: %v", result)
+	}
+	preparedLoopback := map[string]any{"operationId": "00000000-0000-4000-8000-000000000013", "url": "https://127.0.0.1:9/feed.json", "held": "0.7.0"}
+	invoke("prepareFetch", preparedLoopback)
+	if result := invoke("checkUpdate", preparedLoopback); result["success"] != false || result["error"] != "approval_required" || result["data"] != nil {
+		t.Fatalf("loopback checkUpdate: %v", result)
+	}
+}

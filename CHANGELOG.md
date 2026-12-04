@@ -6,6 +6,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: the core reads and compares update feeds (`update.ParseFeed`, `update.Check`,
+  `update.Permanent`, `share.CheckUpdate`, `checkUpdate` on the FFI and `elarni-core` protocols)
+  over HTTPS with private-address and redirect checks, canonical `X.Y.Z` versions shared with
+  `update.Select`, and a 200-asset cap.
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
 - **Server tests make fewer connections to one server in a row.** Choosing the fastest server

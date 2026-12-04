@@ -3,7 +3,6 @@ package update
 import (
 	"context"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
 )
@@ -33,7 +32,7 @@ var errUnsigned = errors.New("update_unsigned")
 // not newer than current or damaged leaves the directory empty. A package an earlier run
 // downloaded is kept as it is.
 func Download(ctx context.Context, request Request, current string, fetch Fetch) (Package, error) {
-	if !filepath.IsAbs(request.Directory) || len(request.Assets) > 1000 {
+	if !filepath.IsAbs(request.Directory) || len(request.Assets) > MaxAssets {
 		return Package{}, errInvalid
 	}
 	found, err := download(ctx, request, current, fetch)
@@ -46,7 +45,7 @@ func Download(ctx context.Context, request Request, current string, fetch Fetch)
 func download(ctx context.Context, request Request, current string, fetch Fetch) (Package, error) {
 	address := func(name string) string {
 		for _, asset := range request.Assets {
-			if target, err := url.Parse(asset.URL); asset.Name == name && err == nil && target.Scheme == "https" && target.Host != "" {
+			if asset.Name == name && isHTTPSURL(asset.URL) {
 				return asset.URL
 			}
 		}

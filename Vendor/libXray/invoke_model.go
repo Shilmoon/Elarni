@@ -26,6 +26,7 @@ const (
 	LibXrayMethodFetchSubscription           LibXrayMethod = "fetchSubscription"
 	LibXrayMethodFetchResource               LibXrayMethod = "fetchResource"
 	LibXrayMethodSubscriptionAccountInfo     LibXrayMethod = "subscriptionAccountInfo"
+	LibXrayMethodCheckUpdate                 LibXrayMethod = "checkUpdate"
 	LibXrayMethodDownloadUpdate              LibXrayMethod = "downloadUpdate"
 	LibXrayMethodPrepareFetch                LibXrayMethod = "prepareFetch"
 	LibXrayMethodCancelFetch                 LibXrayMethod = "cancelFetch"

@@ -37,7 +37,24 @@ func updateArgument(directory string) bool {
 	return filepath.IsAbs(directory) && len(directory) <= 1024 && !strings.ContainsAny(directory, "\"\r\n\x00")
 }
 
+// checkUpdate reads the update feed; tests swap it for a stub.
+var checkUpdate = share.CheckUpdate
+
 func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
+	// Portable and diagnostics installs cannot replace themselves, yet still check the feed
+	// so the notice can link to the release page.
+	if method == "checkUpdate" {
+		var request struct {
+			URL   string `json:"url"`
+			Held  string `json:"held"`
+			Proxy string `json:"proxy"`
+		}
+		if json.Unmarshal(payload, &request) != nil {
+			return nil, errors.New("update_invalid"), true
+		}
+		data, err := checkUpdate(context.Background(), request.URL, request.Held, request.Proxy)
+		return data, err, true
+	}
 	if method != "updateStatus" && method != "downloadUpdate" && method != "installUpdate" {
 		return nil, nil, false
 	}

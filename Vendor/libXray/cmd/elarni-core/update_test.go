@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/xtls/libxray/update"
 )
 
 func TestUpdateArgumentAdmitsOnlyAPlainAbsoluteDirectory(t *testing.T) {
@@ -102,5 +106,54 @@ func TestMarkFailedUpdateKeepsOnlyTheVersion(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(filepath.Join(directory, failedUpdate)); strings.TrimSpace(string(data)) != "0.7.0" {
 		t.Fatalf("%q", data)
+	}
+}
+
+func TestCheckUpdateAnswersWithoutSelfReplacingInstall(t *testing.T) {
+	// The test binary is not an installed package, so updateStatus reports kind == "".
+	status, err, handled := updateRequest("updateStatus", nil)
+	if !handled || err != nil || status.(map[string]any)["kind"] != "" {
+		t.Fatalf("expected kind == \"\" in test binary, got %v %v %v", status, err, handled)
+	}
+
+	// checkUpdate still runs before the kind == "" gate rather than returning update_unsupported.
+	if _, err, handled := updateRequest("checkUpdate", json.RawMessage(`not-json`)); !handled || err == nil || err.Error() != "update_invalid" {
+		t.Fatalf("bad json: err=%v handled=%v", err, handled)
+	}
+	if _, err, handled := updateRequest("checkUpdate", json.RawMessage(`{"url":"http://mirror.example/feed.json"}`)); !handled || err == nil || err.Error() != "update_invalid" {
+		t.Fatalf("http feed: err=%v handled=%v", err, handled)
+	}
+	if _, err, handled := updateRequest("checkUpdate", json.RawMessage(`{"url":"https://127.0.0.1:9/feed.json"}`)); !handled || err == nil || err.Error() != "approval_required" {
+		t.Fatalf("loopback feed: err=%v handled=%v", err, handled)
+	}
+
+	// Full dispatch forwards url, held and proxy and serializes the release reply.
+	saved := checkUpdate
+	t.Cleanup(func() { checkUpdate = saved })
+	var gotURL, gotHeld, gotProxy string
+	checkUpdate = func(_ context.Context, address, held, proxy string) (any, error) {
+		gotURL, gotHeld, gotProxy = address, held, proxy
+		return update.Release{
+			Version:       "0.8.0",
+			URL:           "https://mirror.example/0.8.0",
+			Newer:         true,
+			NewerThanHeld: true,
+			Assets:        []update.Asset{{Name: "SHA256SUMS", URL: "https://mirror.example/SHA256SUMS"}},
+		}, nil
+	}
+	reply := dispatch(`{"apiVersion":1,"method":"checkUpdate","payload":{"url":"https://mirror.example/latest.json","held":"0.7.0","proxy":"socks5://127.0.0.1:1080"}}`)
+	var parsed struct {
+		Success bool           `json:"success"`
+		Error   string         `json:"error"`
+		Data    update.Release `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil {
+		t.Fatalf("decode %s: %v", reply.text, err)
+	}
+	if !parsed.Success || parsed.Data.Version != "0.8.0" || !parsed.Data.Newer || !parsed.Data.NewerThanHeld || len(parsed.Data.Assets) != 1 {
+		t.Fatalf("unexpected reply: %s", reply.text)
+	}
+	if gotURL != "https://mirror.example/latest.json" || gotHeld != "0.7.0" || gotProxy != "socks5://127.0.0.1:1080" {
+		t.Fatalf("forwarded (%q, %q, %q)", gotURL, gotHeld, gotProxy)
 	}
 }

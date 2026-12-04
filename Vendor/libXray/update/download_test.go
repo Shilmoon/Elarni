@@ -165,3 +165,22 @@ func TestDownloadKeepsNothingOfAnOlderReleaseItCannotReplace(t *testing.T) {
 		t.Fatalf("left %v", got)
 	}
 }
+
+func TestDownloadEnforcesMaxAssets(t *testing.T) {
+	private := testKey(t)
+	server, base := newSite(private, "0.7.0", []byte("package"))
+	pad := func(total int) []Asset {
+		list := append([]Asset{}, base...)
+		for len(list) < total {
+			list = append(list, Asset{Name: "extra", URL: "https://releases.test/extra"})
+		}
+		return list
+	}
+	directory := filepath.Join(t.TempDir(), "update")
+	if _, err := Download(context.Background(), Request{Assets: pad(MaxAssets + 1), Kind: Deb, Directory: directory}, "0.6.1", server.fetch); errorText(err) != "update_invalid" {
+		t.Fatalf("MaxAssets+1: got %v, want update_invalid", err)
+	}
+	if _, err := Download(context.Background(), Request{Assets: pad(MaxAssets), Kind: Deb, Directory: directory}, "0.6.1", server.fetch); err != nil {
+		t.Fatalf("MaxAssets: got %v", err)
+	}
+}
