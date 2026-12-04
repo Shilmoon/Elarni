@@ -657,13 +657,16 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           title: l10n.routingStepOther,
           last: true,
           compact: true,
-          trailing: _outcomeTag(
+          trailing: active != null && overview == null ? null : _outcomeTag(
             overview == null || overview.proxyFallback
                 ? RuleAction.proxy
                 : RuleAction.direct,
             serverKey: const Key('routing-server-rules'),
           ),
-          children: const [],
+          children: [
+            if (active != null && overview == null)
+              Text(_overview.pending ? l10n.checkReading : l10n.checkUnreadable, style: _subtle(context)),
+          ],
         ),
       ],
     );

@@ -1797,13 +1797,23 @@ void main() {
   });
 
   testWidgets('unreadable or unavailable explain degrades gracefully while steps 1-2 and picker render', (tester) async {
+    final step4 = find.byKey(const Key('routing-step-other'));
     for (final code in ['invalid_routing', 'native_unavailable']) {
+      final gate = Completer<void>();
       await pump(
         tester,
+        settle: false,
         settings: _vpn.copyWith(perAppMode: 'bypass', perAppProcesses: ['/Applications/iTerm.app/']),
-        profiles: [_profile(json: '{not valid json')],
+        profiles: [_profile(json: jsonEncode({'GlobalProxy': 'false'}))],
+        explainGate: (op, _) => op == 'routingOverview' ? gate.future : Future.value(),
         explainHandler: (_, _) => throw PlatformException(code: code),
       );
+      expect(find.descendant(of: step4, matching: find.text(l10n.checkReading)), findsOneWidget);
+      expect(find.descendant(of: step4, matching: find.text('Proxy')), findsNothing);
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(find.descendant(of: step4, matching: find.text(l10n.checkUnreadable)), findsOneWidget);
+      expect(find.descendant(of: step4, matching: find.text('Proxy')), findsNothing);
       expect(find.descendant(of: find.byKey(const Key('routing-profile-picker')), matching: find.text('roscomVPN + NL')), findsOneWidget);
       expect(find.text('All addresses go into the VPN.'), findsOneWidget);
       expect(find.descendant(of: find.byKey(const Key('routing-step-rules')), matching: find.text(l10n.checkUnreadable)), findsOneWidget);
