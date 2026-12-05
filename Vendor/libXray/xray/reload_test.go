@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,14 +44,28 @@ func reloadFixture(t *testing.T, name string) string {
 	return listener.Addr().String()
 }
 
+// freePort picks a port below the ephemeral ranges (Linux 32768 and up, Windows and macOS 49152 and
+// up), free for TCP and UDP, as the splithttp tests do: a port the system handed out and this test freed
+// could go to another test process's outgoing connection before the core binds it ("bind: address
+// already in use" under CI load, 2026-12-04).
 func freePort(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 64 {
+		port := 20000 + rand.IntN(12000)
+		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		tcp, err := net.Listen("tcp", address)
+		if err != nil {
+			continue
+		}
+		udp, err := net.ListenPacket("udp", address)
+		tcp.Close()
+		if err == nil {
+			udp.Close()
+			return port
+		}
 	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
+	t.Fatal("no free port below the ephemeral range")
+	return 0
 }
 
 // A per-app change replaces routing rules and the outbounds they name. The running core takes
