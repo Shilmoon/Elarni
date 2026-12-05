@@ -1,3 +1,6 @@
 # Shell scripts run under sh on every OS; CRLF checkouts break them on Windows.
 scripts/* text eol=lf
 *.sh text eol=lf
+
+# Golden fixtures are pinned with LF line endings.
+native/elarni-domain/tests/fixtures/routing_explain.json text eol=lf

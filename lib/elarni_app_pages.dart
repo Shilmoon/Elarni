@@ -1129,7 +1129,10 @@ extension _HomePages on _ElarniHomeState {
       case ProfileAction.details:
         _showRoutingDetails(profile.id);
       case ProfileAction.refresh:
-        _runRouting(() => control.refreshRoutingGeofiles(profile.id));
+        _runRouting(
+          () => control.refreshRoutingGeofiles(profile.id),
+          clearExplain: true,
+        );
       case ProfileAction.share:
         _shareRouting(profile);
       case ProfileAction.export:

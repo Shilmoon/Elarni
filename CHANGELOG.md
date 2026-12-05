@@ -27,6 +27,31 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   `update.Permanent`, `share.CheckUpdate`, `checkUpdate` on the FFI and `elarni-core` protocols)
   over HTTPS with private-address and redirect checks, canonical `X.Y.Z` versions shared with
   `update.Select`, and a 200-asset cap.
+- For contributors: desktop Routing Editor (`lib/routing_rules_editor.dart`, `lib/routing_editor.dart`,
+  `lib/routing_rule_text.dart`) completes migration to `RoutingExplainClient` / `LatestRequest`:
+  typed-rule explain, async `_addTyped`, chip details popovers (`routingEntries`/`routingDescribe`),
+  list picker (`routingLists`), and `RuleCheckPanel` (`routingCheck`), removing the last live uses
+  of `ProfileLists`, `GeodataSource`, `ListEntries`, `isNetworkRule`, and `isPlainRule`.
+- For contributors: desktop Routing Editor (`lib/routing_editor.dart`, `lib/routing_rules_editor.dart`,
+  `lib/elarni_app_editors.dart`) now reads draft overviews asynchronously via settled
+  `LatestRequest<RoutingOverviewData>` on `RoutingExplainClient`, rendering rule chips from an
+  accumulated `(RuleField, String)` labels map, overlaps via `OverlapBadge.view`, DNS resolver
+  routes/second-resolver from `overview.dns`, and `describeChanges` via `nameOf` without sync
+  `findOverlaps`, `resolverRoute`, or `RoutingRules.tryParse` on draft edits.
+- For contributors: desktop Routing Overview (`lib/routing_overview.dart`, `lib/elarni_app.dart`)
+  now reads rules, overlaps, DNS, picker rule counts, and site/address checks asynchronously
+  through an app-lifetime `RoutingExplainClient` and `LatestRequest` using `elarni-domain` DTOs
+  (dropping `ProfileListsLoader`, `ListEntries`, `GeodataSource`, `checkRoute`, and `findOverlaps`
+  from the overview page, with graceful `checkReading`/`checkUnreadable` degradation).
+- For contributors: desktop gains `RoutingExplainClient` (32-entry LRU cache with synchronous
+  `peek*`, in-flight deduplication, single-flight FIFO serialization, and `invalid_routing`-only
+  error caching), `LatestRequest<V>` (settle debounce, parked latest-wins, generation/key guards),
+  DTO rule-text helpers and `effectiveRoutes` in `lib/routing_rule_text.dart`, and the
+  `checkUnreadable` localization (en/ru) ahead of wiring the Routing UI.
+- For contributors: desktop `TunnelControl` implements the pure-Dart `RoutingExplain` transport
+  (`routingOverview`, `routingCheck`, `routingLists`, `routingEntries`, `routingDescribe`) wired
+  to `elarni-domain` on Windows, Linux (`DesktopProxy`) and macOS (`TunnelMethodChannel`), ahead
+  of catalog initialization and with golden-fixture replay in `FakeTunnelControl`.
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
 - **Server tests make fewer connections to one server in a row.** Choosing the fastest server
@@ -248,6 +273,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: `elarni-domain`'s `profileEndpoints` response now returns normalized
   `probeLanes` directly, and Desktop (Dart), macOS/iOS (Swift), and Android (Kotlin) consume it
   instead of maintaining separate RFC-6901 JSON Pointer and SNI extraction helpers.
+- For contributors: `elarni-domain` now pins a golden routing-explain fixture
+  (`native/elarni-domain/tests/fixtures/routing_explain.json`, regenerable with
+  `ELARNI_UPDATE_FIXTURES=1`) covering all five explain operations, ports the remaining Dart
+  `rule_check_test` IDNA, trailing-dot, prefix-case and uncertainty cases to Rust, and aligns
+  `check_target` (`wire_name`) with `punycode_site`'s UTS #46 case folding.
 - For contributors: hardened release publication, CI supply-chain pinning, and test gates —
   `scripts/release_draft.py` cryptographically verifies `SHA256SUMS.sig` against the pinned Ed25519
   public keys in `Vendor/libXray/update/update.go`, validates updater filenames and APK

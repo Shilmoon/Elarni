@@ -2019,10 +2019,22 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
+  List<Object?> _geofileSignature(RoutingSnapshot snapshot) => [
+    for (final profile in snapshot.profiles) [profile.id, profile.geofiles],
+  ];
+
+  void _setRouting(RoutingSnapshot value, {bool clearExplain = false}) {
+    if (clearExplain ||
+        !_sameJson(_geofileSignature(_routing), _geofileSignature(value))) {
+      _explainClient.clearCache();
+    }
+    _routing = value;
+  }
+
   Future<void> _refreshRouting() async {
     try {
       final value = await widget.tunnelControl.routingProfiles();
-      if (mounted) _set(() => _routing = value);
+      if (mounted) _set(() => _setRouting(value));
     } on Object catch (error) {
       if (mounted && !_storageFailed(error)) {
         _set(() => _message = l10n.routingProfilesNotLoaded);
@@ -2030,7 +2042,10 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  Future<bool> _runRouting(Future<RoutingSnapshot> Function() operation) async {
+  Future<bool> _runRouting(
+    Future<RoutingSnapshot> Function() operation, {
+    bool clearExplain = false,
+  }) async {
     // An open editor can save while the tray runs Connect.
     if (_busy) return false;
     _set(() {
@@ -2039,7 +2054,7 @@ extension _HomeController on _ElarniHomeState {
     });
     try {
       final value = await operation();
-      if (mounted) _set(() => _routing = value);
+      if (mounted) _set(() => _setRouting(value, clearExplain: clearExplain));
       await _refreshState();
       return true;
     } on Object {

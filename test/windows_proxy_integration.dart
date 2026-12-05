@@ -9,6 +9,7 @@ import 'package:elarni/connection_support.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/domain_ffi.dart';
+import 'package:elarni/routing_explain.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/headless.dart';
 import 'package:elarni/system_proxy.dart';
@@ -12715,5 +12716,83 @@ sys.exit(child.wait())
       if (!release.isCompleted) release.complete();
       await feed.close(force: true);
     }
+  });
+
+  test('routing explain runs all five operations through real elarni-domain before catalog init', () async {
+    List<int> varint(int v) {
+      final out = <int>[];
+      while (v >= 0x80) { out.add(v & 0x7f | 0x80); v >>= 7; }
+      return out..add(v);
+    }
+    List<int> bytes(int f, List<int> d) => [...varint(f << 3 | 2), ...varint(d.length), ...d];
+    List<int> numField(int f, int v) => [...varint(f << 3), ...varint(v)];
+    final sitesFile = File('${temporary.path}/explain-geosite.original.dat');
+    final networksFile = File('${temporary.path}/explain-geoip.original.dat');
+    await sitesFile.writeAsBytes(bytes(1, [
+      ...bytes(1, utf8.encode('YOUTUBE')),
+      ...bytes(2, [...numField(1, 3), ...bytes(2, utf8.encode('yt.be'))]),
+      ...bytes(2, [...numField(1, 2), ...bytes(2, utf8.encode('youtube.ru'))]),
+      ...bytes(2, [...numField(1, 2), ...bytes(2, utf8.encode('youtube.com'))]),
+    ]));
+    await networksFile.writeAsBytes(bytes(1, [
+      ...bytes(1, utf8.encode('DIRECT')),
+      ...bytes(2, [...bytes(1, InternetAddress('77.88.0.0').rawAddress), ...numField(2, 18)]),
+    ]));
+
+    final fresh = DesktopProxy(
+      corePath: corePath, domainPath: domainPath,
+      catalogIO: (method, _) => throw StateError('explain must not load catalog: $method'),
+      startProcess: (path) => throw StateError('explain must not spawn core: $path'),
+    );
+    addTearDown(fresh.dispose);
+
+    final files = GeoFilePaths(sites: sitesFile.path, networks: networksFile.path);
+    final routingProfile = jsonEncode({
+      'Name': 'Explain E2E', 'RouteOrder': 'block-direct-proxy',
+      'DirectSites': ['domain:ru', 'lkfl2.nalog.ru'], 'DirectIp': ['geoip:direct'],
+      'ProxySites': ['geosite:youtube'], 'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1',
+      'DomesticDNSType': 'DoU', 'DomesticDNSIP': '8.8.8.8',
+    });
+
+    final overview = await fresh.control.routingOverview(profile: routingProfile, files: files);
+    expect(overview.groups.map((g) => g.action), [RuleAction.direct, RuleAction.proxy]);
+    expect(overview.groups[0].rules[1].plain, isTrue);
+    expect(overview.groups[1].rules.single.list!.count, 3);
+    expect(overview.overlap(RuleAction.proxy, 'geosite:youtube')?.taken, 1);
+
+    final checked = await fresh.control.routingCheck(
+      profile: routingProfile, files: files, target: 'youtube.ru',
+      routes: const NetworkRoutes(included: ['0.0.0.0/0', '::/0'], excluded: ['192.168.0.0/16']),
+    );
+    expect(checked.target, const CheckTarget.name('youtube.ru'));
+    expect(checked.hit, (action: RuleAction.direct, rule: 'domain:ru'));
+    expect(checked.alsoMatch, [(action: RuleAction.proxy, rule: 'geosite:youtube')]);
+
+    final lists = await fresh.control.routingLists(files);
+    expect(lists.sites!.single.rule, 'geosite:youtube');
+    expect(lists.networks!.single.rule, 'geoip:direct');
+
+    final entries = await fresh.control.routingEntries(files, 'geosite:youtube', limit: 2);
+    expect(entries!.count, 3);
+    expect(entries.examples, ['yt.be', 'youtube.ru']);
+    expect(await fresh.control.routingEntries(files, 'domain:ru'), isNull);
+
+    expect(
+      await fresh.control.routingDescribe('ext-ip:custom.dat:ru', files),
+      const RuleMeaning(form: RuleMeaningForm.extFile, file: 'custom.dat', kind: ListKind.networks),
+    );
+
+    Matcher codeIs(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
+    await expectLater(fresh.control.routingOverview(profile: '{bad'), codeIs('invalid_routing'));
+    await expectLater(fresh.control.routingCheck(profile: '{bad', target: 'example.com'), codeIs('invalid_routing'));
+    await expectLater(fresh.request('routingEntries', {'rule': 'domain:ru'}), codeIs('not_a_list_rule'));
+    await expectLater(fresh.request('routingOverview', {'unknownField': 1}), codeIs('native_unavailable'));
+
+    final missingLib = DesktopProxy(
+      corePath: corePath, domainPath: '${temporary.path}/missing-elarni-domain',
+      catalogIO: (method, _) => throw StateError('catalogIO must not run: $method'),
+    );
+    addTearDown(missingLib.dispose);
+    await expectLater(missingLib.control.routingLists(), codeIs('native_unavailable'));
   });
 }

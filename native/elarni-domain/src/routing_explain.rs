@@ -11,7 +11,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use regex::Regex;
@@ -354,16 +354,14 @@ fn forbidden(c: char) -> bool {
 /// compiler's punycode_site writes a site rule (url::Host::parse) and TLS and DNS carry a name.
 /// None when it cannot be a host name.
 fn wire_name(name: &str) -> Option<String> {
-    // Full stops of other scripts, which IDNA reads as dots.
-    let lower = name.to_lowercase().replace(['。', '．', '｡'], ".");
-    if lower.chars().any(forbidden) {
+    if name.chars().any(forbidden) {
         return None;
     }
-    if lower.is_ascii() {
-        return Some(lower);
+    if name.is_ascii() {
+        return Some(name.to_ascii_lowercase());
     }
-    match url::Host::parse(&lower) {
-        Ok(url::Host::Domain(domain)) => Some(domain),
+    match url::Host::parse(name) {
+        Ok(url::Host::Domain(domain)) if !domain.is_empty() => Some(domain),
         _ => None,
     }
 }
@@ -848,12 +846,18 @@ impl Overlap {
 /// geoip:code; a ! inverts a network list, before the code or the whole rule.
 fn list_rule(rule: &str) -> Option<(ListKind, String, Vec<String>)> {
     let text = rule.trim();
-    let text = text.trim_start_matches('!');
     let (kind, rest) = match text.strip_prefix("geosite:") {
         Some(rest) => (ListKind::Sites, rest),
-        None => (ListKind::Networks, text.strip_prefix("geoip:")?),
+        None => (
+            ListKind::Networks,
+            text.trim_start_matches('!').strip_prefix("geoip:")?,
+        ),
     };
-    let bare = rest.trim_start_matches('!');
+    let bare = if kind == ListKind::Networks {
+        rest.trim_start_matches('!')
+    } else {
+        rest
+    };
     let end = bare.find('@').unwrap_or(bare.len());
     let (code, attributes) = if end > 0 {
         (&bare[..end], &bare[end..])
@@ -1658,9 +1662,12 @@ pub fn is_network_rule(rule: &str) -> bool {
     if lower.starts_with("geoip:") || lower.starts_with("ext-ip:") {
         return true;
     }
-    text.split('/')
-        .next()
-        .is_some_and(|address| address.parse::<IpAddr>().is_ok())
+    text.split('/').next().is_some_and(|address| {
+        address.parse::<IpAddr>().is_ok()
+            || address
+                .split_once('%')
+                .is_some_and(|(host, scope)| !scope.is_empty() && host.parse::<Ipv6Addr>().is_ok())
+    })
 }
 
 /// The prefixes Xray reads on a site rule; a rule without one matches any name containing it.
@@ -1679,7 +1686,7 @@ const SITE_PREFIXES: [&str; 9] = [
 /// Whether [rule] stored in a site field has no recognized prefix, so Xray matches any name that
 /// contains it (even if the text looks like an IP address or starts with `!`).
 fn is_plain_site_rule(rule: &str) -> bool {
-    match rule.split_once(':') {
+    match rule.trim().split_once(':') {
         None => true,
         Some((prefix, _)) => !SITE_PREFIXES.contains(&prefix),
     }

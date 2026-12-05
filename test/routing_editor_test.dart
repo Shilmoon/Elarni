@@ -1,7 +1,10 @@
 import 'dart:convert';
+import 'package:elarni/routing_explain.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/routing_editor.dart';
+
+import 'support/routing_explain_fixture.dart';
 
 Map<String, Object?> profile() => {
   'Name': 'Fixture',
@@ -18,6 +21,9 @@ Future<void> openEditor(
 ) async {
   await tester.binding.setSurfaceSize(const Size(1100, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
+  final explain = RoutingExplainClient(
+    StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+  );
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
@@ -31,7 +37,11 @@ Future<void> openEditor(
                   builder: (_) => Scaffold(
                     body: Padding(
                       padding: const EdgeInsets.all(16),
-                      child: RoutingEditor(json: jsonEncode(value)),
+                      child: RoutingEditor(
+                        json: jsonEncode(value),
+                        explain: explain,
+                        overviewSettle: Duration.zero,
+                      ),
                     ),
                   ),
                 ),

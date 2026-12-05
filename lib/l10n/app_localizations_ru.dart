@@ -4363,6 +4363,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get checkReading => 'Чтение списков…';
 
   @override
+  String get checkUnreadable =>
+      'Правила в этом виде не удаётся прочитать, поэтому проверка не выполняется.';
+
+  @override
   String checkUnchecked(String rules) {
     return 'Не проверены, их содержимое не прочитано: $rules';
   }

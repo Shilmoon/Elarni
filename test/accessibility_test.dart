@@ -7,6 +7,7 @@ import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/logs_view.dart';
 import 'package:elarni/per_app_routing.dart';
 import 'package:elarni/routing_editor.dart';
+import 'package:elarni/routing_explain.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -22,6 +23,7 @@ import 'elarni_app_test.dart'
         openTroubleshoot,
         selectCategory;
 import 'support/fake_tunnel_control.dart';
+import 'support/routing_explain_fixture.dart';
 
 // What a screen reader reads out: every control it can press has a name, and so
 // does every text field (Flutter's own guideline skips text fields).
@@ -193,11 +195,19 @@ void main() {
       'ProxySites': ['example.com'],
       'BlockIp': ['192.0.2.0/24'],
     });
+    final explain = RoutingExplainClient(
+      StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+    );
     for (var section = 0; section < 3; section++) {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: RoutingEditor(json: profile, initialSection: section),
+            body: RoutingEditor(
+              json: profile,
+              explain: explain,
+              overviewSettle: Duration.zero,
+              initialSection: section,
+            ),
           ),
         ),
       );

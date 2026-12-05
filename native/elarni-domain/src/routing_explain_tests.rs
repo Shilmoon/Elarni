@@ -2,7 +2,7 @@
 //! route and describe cases of test/routing_overview_test.dart and
 //! test/routing_rules_editor_test.dart.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,8 +21,8 @@ use crate::routing::DomainStrategy;
 use crate::routing_explain::{
     CheckNote, ListState, NetworkRoutes, Overlap, ProfileLists, RoutingRules, RuleAction,
     RuleField, RuleGroup, RuleHit, RuleLabel, RuleMeaning, SecondAnswers, Target, check,
-    check_route, check_target, describe_rule, find_overlaps, is_inverted_rule, list_items,
-    overview, rule_label,
+    check_route, check_target, describe_rule, find_overlaps, is_inverted_rule, is_plain_rule,
+    list_items, overview, rule_label,
 };
 
 use RuleAction::{Block, Direct, Proxy};
@@ -224,11 +224,11 @@ fn downloaded_domain_lists_come_after_every_rule_unchecked() {
     let rule = run("youtube.com", &managed, &lists);
     assert_eq!(rule.action, Proxy);
     assert!(rule.unchecked.is_empty());
+    assert!(!rule.uncertain);
     // What no rule takes may be in the list, which only the core reads.
-    assert_eq!(
-        run("example.org", &managed, &lists).unchecked,
-        ["https://lists.example/block.txt"]
-    );
+    let fallback = run("example.org", &managed, &lists);
+    assert_eq!(fallback.unchecked, ["https://lists.example/block.txt"]);
+    assert!(fallback.uncertain);
 }
 
 #[test]
@@ -243,10 +243,159 @@ fn unread_rule_in_a_matching_group_does_not_mark_check_unchecked() {
     assert_eq!(site_hit.action, Block);
     assert_eq!(site_hit.hit, Some(hit(Block, "domain:example.com")));
     assert!(site_hit.unchecked.is_empty());
+    assert!(!site_hit.uncertain);
     let ip_hit = run("192.0.2.1", &same_group, &lists);
     assert_eq!(ip_hit.action, Block);
     assert_eq!(ip_hit.hit, Some(hit(Block, "192.0.2.0/24")));
     assert!(ip_hit.unchecked.is_empty());
+    assert!(!ip_hit.uncertain);
+}
+
+#[test]
+fn only_earlier_unread_stages_with_another_action_make_a_check_uncertain() {
+    let lists = fixture_lists();
+
+    // An unread earlier Block rule can change a later Direct match.
+    let earlier_diff = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["geosite:unread"],
+        "DirectSites": ["domain:ru"],
+    }));
+    let uncertain = run("youtube.ru", &earlier_diff, &lists);
+    assert_eq!(uncertain.action, Direct);
+    assert_eq!(uncertain.unchecked, ["geosite:unread"]);
+    assert!(uncertain.uncertain);
+
+    // An unread Proxy rule cannot change a Proxy fallback.
+    let same_as_fallback = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "ProxySites": ["geosite:unread"],
+        "GlobalProxy": "true",
+    }));
+    let definite = run("example.org", &same_as_fallback, &lists);
+    assert_eq!(definite.action, Proxy);
+    assert_eq!(definite.unchecked, ["geosite:unread"]);
+    assert!(!definite.uncertain);
+
+    // IPOnDemand with an earlier network rule makes a site match uncertain.
+    let on_demand = rules(&json!({
+        "RouteOrder": "direct-proxy-block",
+        "DirectIp": ["geoip:ru"],
+        "ProxySites": ["geosite:youtube"],
+        "DomainStrategy": "IPOnDemand",
+    }));
+    let on_demand_check = run("youtube.com", &on_demand, &lists);
+    assert_eq!(on_demand_check.note, Some(CheckNote::AddressFirst));
+    assert!(on_demand_check.uncertain);
+
+    // IPIfNonMatch fallback is uncertain when any network rule has another action.
+    let if_non_match_other = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockIp": ["192.0.2.0/24"],
+        "GlobalProxy": "true",
+        "DomainStrategy": "IPIfNonMatch",
+    }));
+    let fallback_uncertain = run("example.org", &if_non_match_other, &lists);
+    assert_eq!(fallback_uncertain.note, Some(CheckNote::AddressNext));
+    assert!(fallback_uncertain.uncertain);
+
+    // IPIfNonMatch fallback with only same-action network rules cannot change the outcome.
+    let if_non_match_same = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "ProxyIp": ["192.0.2.0/24"],
+        "GlobalProxy": "true",
+        "DomainStrategy": "IPIfNonMatch",
+    }));
+    let fallback_definite = run("example.org", &if_non_match_same, &lists);
+    assert_eq!(fallback_definite.note, Some(CheckNote::AddressNext));
+    assert!(!fallback_definite.uncertain);
+}
+
+#[test]
+fn idna_names_and_rules_normalize_unicode_nfc_and_uts46_before_matching() {
+    // Decomposed cafe\u{0301} must match precomposed café.
+    let decomposed = "cafe\u{0301}.example";
+    let precomposed = "caf\u{00e9}.example";
+    assert_eq!(check_target(decomposed), check_target(precomposed));
+    assert_eq!(
+        check_target("CAFE\u{0301}.example"),
+        check_target(precomposed)
+    );
+    // Decomposed Cyrillic и + combining breve matches precomposed й.
+    assert_eq!(check_target("и\u{0306}.example"), check_target("й.example"));
+    // Fullwidth ASCII folds to lowercase ASCII.
+    assert_eq!(check_target("ＡＢＣ.example"), name("abc.example"));
+    // Halfwidth katakana maps to fullwidth katakana identically to url::Host::parse.
+    assert_eq!(check_target("ｶﾀｶﾅ.example"), name("xn--lcka3d1b.example"));
+    assert_eq!(
+        check_target("カタカナ.example"),
+        name("xn--lcka3d1b.example")
+    );
+    // Ligatures and ignored characters (soft hyphen) follow UTS #46.
+    assert_eq!(check_target("ﬁle.example"), name("file.example"));
+    assert_eq!(check_target("ex\u{00AD}ample.com"), name("example.com"));
+    assert_eq!(check_target("\u{00AD}"), None);
+    // Non-transitional IDNA2008 keeps ß distinct from ss and final sigma ς distinct from σ,
+    // while UTS #46 maps Greek capital sigma Σ unconditionally to σ (matching punycode_site,
+    // unlike str::to_lowercase() which turns Σ before ".1" into final sigma ς).
+    assert_eq!(
+        check_target("straße.example"),
+        name("xn--strae-oqa.example")
+    );
+    assert_eq!(check_target("ΑΒΣ.1.example"), name("xn--mxac5c.1.example"));
+    assert_eq!(check_target("αβς.1.example"), name("xn--mxac2c.1.example"));
+
+    let lists = fixture_lists();
+    let nfc_rules = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": [
+            format!("full:{precomposed}"),
+            "full:カタカナ.example",
+            "full:ΑΒΣ.1.example",
+        ],
+        "DirectSites": ["domain:й.example"],
+    }));
+    assert_eq!(
+        run(decomposed, &nfc_rules, &lists).hit,
+        Some(hit(Block, &format!("full:{precomposed}")))
+    );
+    assert_eq!(
+        run("ｶﾀｶﾅ.example", &nfc_rules, &lists).hit,
+        Some(hit(Block, "full:カタカナ.example"))
+    );
+    assert_eq!(
+        run("ΑΒΣ.1.example", &nfc_rules, &lists).hit,
+        Some(hit(Block, "full:ΑΒΣ.1.example"))
+    );
+    assert_eq!(
+        run("sub.и\u{0306}.example", &nfc_rules, &lists).hit,
+        Some(hit(Direct, "domain:й.example"))
+    );
+}
+
+#[test]
+fn site_rules_with_trailing_dots_keep_them_as_punycode_site_compiles_them() {
+    let lists = fixture_lists();
+    let trailing_dot = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "DirectSites": [
+            "domain:example.com.",
+            "domain:пример.рф.",
+            "full:пример.рф.",
+            "domain:пример.рф。",
+        ],
+        "GlobalProxy": "true",
+    }));
+    // Compiled rules keep the trailing dot and therefore do not match wire hostnames.
+    for target in [
+        "example.com",
+        "example.com.",
+        "пример.рф",
+        "пример.рф.",
+        "www.пример.рф",
+    ] {
+        assert_eq!(run(target, &trailing_dot, &lists).hit, None, "{target}");
+    }
 }
 
 fn name(text: &str) -> Option<Target> {
@@ -265,6 +414,8 @@ fn a_pasted_link_or_address_is_checked_as_a_connection_names_it() {
     );
     assert_eq!(check_target("example.com:443"), name("example.com"));
     assert_eq!(check_target("example.com."), name("example.com"));
+    assert_eq!(check_target("пример.рф."), name("xn--e1afmkfd.xn--p1ai"));
+    assert_eq!(check_target("пример.рф。"), name("xn--e1afmkfd.xn--p1ai"));
     assert_eq!(check_target("[2001:db8::1]"), at("2001:db8::1"));
     assert_eq!(check_target("two words"), None);
     assert_eq!(check_target("  "), None);
@@ -1041,6 +1192,33 @@ fn rule_labels_follow_the_rules_form() {
 }
 
 #[test]
+fn negated_geosite_and_scoped_ipv6_are_rejected_as_invalid_network_rules() {
+    let lists = overview_lists(&[("geosite:youtube", 5)]);
+    assert_eq!(
+        describe_rule("!geosite:youtube", &lists),
+        RuleMeaning::NotNetwork {
+            network: "geosite:youtube".to_owned(),
+            valid: false,
+        }
+    );
+    assert_eq!(
+        describe_rule("fe80::1%1", &lists),
+        RuleMeaning::Address {
+            address: "fe80::1%1".to_owned(),
+            valid: false,
+        }
+    );
+    assert_eq!(
+        describe_rule("fe80::1%en0/64", &lists),
+        RuleMeaning::Network {
+            network: "fe80::1%en0/64".to_owned(),
+            valid: false,
+        }
+    );
+    assert!(!crate::routing_explain::is_network_rule("fe80::1%"));
+}
+
+#[test]
 fn ip_shaped_text_in_site_rules_is_marked_plain_only_in_site_field() {
     let profile = rules(&json!({
         "RouteOrder": "block-direct-proxy",
@@ -1551,10 +1729,27 @@ fn prefixes_are_read_as_the_core_reads_them() {
     // Xray's rule parser and the compiler read rule prefixes in lower case only: an upper-case
     // one is part of a plain rule, which a name never holds.
     let lists = fixture_lists();
-    let upper = rules(&json!({"DirectSites": ["Domain:ru", "GEOSITE:youtube"]}));
+    let upper = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["FULL:host.example", "DOMAIN:ru", "Domain:ru", "GEOSITE:youtube"],
+        "DirectSites": ["full:host.example"],
+    }));
+    assert_eq!(
+        run("host.example", &upper, &lists).hit,
+        Some(hit(Direct, "full:host.example"))
+    );
     assert_eq!(run("mail.ru", &upper, &lists).hit, None);
     assert_eq!(run("youtube.com", &upper, &lists).hit, None);
     assert!(run("youtube.com", &upper, &lists).unchecked.is_empty());
+    assert_eq!(
+        check_route("sub.full:host.example", &upper, &|kind, code| {
+            lists.get(kind, code)
+        }),
+        None
+    );
+    assert!(is_plain_rule("FULL:host.example"));
+    assert!(!is_plain_rule("full:host.example"));
+    assert!(!is_plain_rule(" domain:example.com "));
 }
 
 // The JSON operations.
@@ -1960,4 +2155,542 @@ fn ffi_files_with_lists_on_disk_keep_matching_their_entries() {
     assert_eq!(target("ad42.example")["hit"]["rule"], "geosite:ads");
     assert_eq!(target("10.2.3.4")["hit"]["rule"], "geoip:lan");
     assert_eq!(target("example.org")["hit"], Value::Null);
+}
+
+// Golden fixture for cross-platform DTO decoding and Dart widget fakes.
+
+const EXPLAIN_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/routing_explain.json"
+);
+
+const EXPLAIN_FIXTURE_ABOUT: &str = "Golden cases for routingOverview, routingCheck, routingLists, \
+    routingEntries and routingDescribe. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p \
+    elarni-domain routing_explain_fixture. File placeholders @sites and @networks name the test \
+    geofiles materialized by the Rust pin test.";
+
+fn explain_fixture_sites_file() -> Vec<u8> {
+    file(&[
+        site(
+            "YOUTUBE",
+            &[
+                domain(SiteMatch::Domain, "youtube.com", &[]),
+                domain(SiteMatch::Domain, "youtube.ru", &[]),
+                domain(SiteMatch::Full, "yt.be", &[]),
+                domain(SiteMatch::Domain, "youtu.be", &[]),
+                domain(SiteMatch::Domain, "ytimg.com", &[]),
+            ],
+        ),
+        site(
+            "GOOGLE",
+            &[
+                domain(SiteMatch::Domain, "google.cn", &["cn"]),
+                domain(SiteMatch::Domain, "gstatic.cn", &["cn", "ads"]),
+                domain(SiteMatch::Full, "Mail.Google.COM", &[]),
+            ],
+        ),
+        site(
+            "WHITELIST",
+            &[
+                domain(SiteMatch::Domain, "1c.ru", &[]),
+                domain(SiteMatch::Domain, "hh.ru", &[]),
+            ],
+        ),
+        site(
+            "WIN-SPY",
+            &[
+                domain(SiteMatch::Domain, "c.msn.com", &[]),
+                domain(SiteMatch::Domain, "telemetry.microsoft.com", &[]),
+            ],
+        ),
+        site(
+            "TORRENT",
+            &[domain(SiteMatch::Domain, "rutracker.org", &[])],
+        ),
+        site(
+            "CATEGORY-ADS",
+            &[
+                domain(SiteMatch::Domain, "ads.example", &[]),
+                domain(SiteMatch::Substring, "adservice", &[]),
+            ],
+        ),
+        site(
+            "CATEGORY-RU",
+            &[
+                domain(SiteMatch::Domain, "yandex.ru", &[]),
+                domain(SiteMatch::Domain, "vk.com", &[]),
+            ],
+        ),
+        site(
+            "PRIVATE",
+            &[
+                domain(SiteMatch::Domain, "localhost", &[]),
+                domain(SiteMatch::Domain, "local", &[]),
+            ],
+        ),
+        site(
+            "TELEGRAM",
+            &[
+                domain(SiteMatch::Domain, "t.me", &[]),
+                domain(SiteMatch::Domain, "telegram.org", &[]),
+            ],
+        ),
+        site("TWITCH", &[domain(SiteMatch::Domain, "twitch.tv", &[])]),
+        site(
+            "VIDEO",
+            &[
+                domain(SiteMatch::Domain, "video.com", &[]),
+                domain(SiteMatch::Domain, "video.ru", &[]),
+                domain(SiteMatch::Full, "cdn.video.ru", &[]),
+                domain(SiteMatch::Domain, "mail.org", &[]),
+            ],
+        ),
+        site(
+            "RUONLY",
+            &[
+                domain(SiteMatch::Domain, "shop.ru", &[]),
+                domain(SiteMatch::Regex, r"^x\d+\.ru$", &[]),
+            ],
+        ),
+    ])
+}
+
+fn explain_fixture_networks_file() -> Vec<u8> {
+    file(&[
+        ip(
+            "DIRECT",
+            &[cidr("77.88.0.0", 18), cidr("2.26.8.0", 24)],
+            false,
+        ),
+        ip(
+            "PRIVATE",
+            &[
+                cidr("10.0.0.0", 8),
+                cidr("192.168.0.0", 16),
+                cidr("fc00::", 7),
+            ],
+            false,
+        ),
+        ip("RU", &[cidr("77.88.0.0", 18)], false),
+        ip(
+            "CLOUDFLARE",
+            &[cidr("1.1.1.0", 24), cidr("104.16.0.0", 13)],
+            false,
+        ),
+    ])
+}
+
+fn explain_fixture_cases() -> Vec<(&'static str, &'static str, Value)> {
+    let files = json!({"sites": "@sites", "networks": "@networks"});
+    let roscom = roscom().to_string();
+    let editor = editor_profile().to_string();
+    let overlap = overlapping().to_string();
+    let managed_dns = json!({
+        "RouteOrder": "direct-proxy-block",
+        "GlobalProxy": "false",
+        "DirectSites": ["domain:ru", "full:example.com"],
+        "ProxySites": ["geosite:google@cn"],
+        "RemoteDNSType": "DoU",
+        "RemoteDNSIP": "1.1.1.1",
+        "DomesticDNSType": "DoH",
+        "DomesticDNSDomain": "https://77.88.8.8/dns-query",
+        "DomesticDNSIP": "77.88.8.8",
+        "DomesticDNSDomains": ["domain:ru"],
+        "ManagedSources": [
+            {
+                "id": "ads",
+                "url": "https://lists.example/ads.txt",
+                "destination": "block",
+                "matchMode": "subdomains",
+            },
+            {
+                "id": "dns",
+                "url": "https://lists.example/dns.txt",
+                "destination": "dns",
+                "matchMode": "subdomains",
+            },
+        ],
+    })
+    .to_string();
+    let empty_domestic_dns = with(&editor_profile(), json!({"DomesticDNSDomains": []})).to_string();
+    let on_demand = json!({
+        "RouteOrder": "direct-proxy-block",
+        "DirectIp": ["geoip:ru"],
+        "ProxySites": ["geosite:youtube"],
+        "DomainStrategy": "IPOnDemand",
+    })
+    .to_string();
+    let managed_block = json!({
+        "RouteOrder": "block-proxy-direct",
+        "ManagedSources": [{
+            "id": "block",
+            "url": "https://lists.example/block.txt",
+            "destination": "block",
+            "matchMode": "subdomains",
+        }],
+        "ProxySites": ["geosite:youtube"],
+    })
+    .to_string();
+    let vpn_routes = json!({
+        "included": ["0.0.0.0/0", "::/0"],
+        "excluded": ["192.168.0.0/16"],
+    });
+    vec![
+        // routingOverview
+        (
+            "overview: roscom with lists",
+            "routingOverview",
+            json!({"profile": roscom, "files": files, "serverCarriesUdp": true}),
+        ),
+        (
+            "overview: roscom without lists",
+            "routingOverview",
+            json!({"profile": roscom}),
+        ),
+        (
+            "overview: editor profile",
+            "routingOverview",
+            json!({"profile": editor, "files": files, "serverCarriesUdp": true}),
+        ),
+        (
+            "overview: overlap profile",
+            "routingOverview",
+            json!({"profile": overlap, "files": files}),
+        ),
+        (
+            "overview: managed lists, custom domestic dns, no udp",
+            "routingOverview",
+            json!({"profile": managed_dns, "files": files, "serverCarriesUdp": false}),
+        ),
+        (
+            "overview: empty domestic dns domains",
+            "routingOverview",
+            json!({"profile": empty_domestic_dns, "files": files}),
+        ),
+        // routingCheck
+        (
+            "check: roscom site hit with later match",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "youtube.ru"}),
+        ),
+        (
+            "check: roscom pasted url hits site list",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "https://WWW.YouTube.com:8443/watch?v=1"}),
+        ),
+        (
+            "check: roscom plain site rule",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "musical.ly"}),
+        ),
+        (
+            "check: roscom unmatched site fallback",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "example.org"}),
+        ),
+        (
+            "check: roscom address inside vpn hits network list",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "77.88.8.8", "routes": vpn_routes}),
+        ),
+        (
+            "check: roscom excluded address is outside vpn",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "192.168.1.10", "routes": vpn_routes}),
+        ),
+        (
+            "check: roscom ipv4-mapped address is outside vpn",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "[::ffff:192.168.1.10]", "routes": vpn_routes}),
+        ),
+        (
+            "check: roscom invalid target",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "bad site.com", "routes": vpn_routes}),
+        ),
+        (
+            "check: roscom unread lists leave check uncertain",
+            "routingCheck",
+            json!({"profile": roscom, "target": "youtube.ru"}),
+        ),
+        (
+            "check: editor fallback notes addressNext",
+            "routingCheck",
+            json!({"profile": editor, "files": files, "target": "example.org"}),
+        ),
+        (
+            "check: on-demand network rule notes addressFirst",
+            "routingCheck",
+            json!({"profile": on_demand, "files": files, "target": "youtube.com"}),
+        ),
+        (
+            "check: managed list unchecked on fallback",
+            "routingCheck",
+            json!({"profile": managed_block, "files": files, "target": "example.org"}),
+        ),
+        (
+            "check: no profile defaults to proxy",
+            "routingCheck",
+            json!({"profile": null, "target": "203.0.113.9"}),
+        ),
+        (
+            "check: idna target normalizes trailing ideographic dot",
+            "routingCheck",
+            json!({"profile": roscom, "files": files, "target": "https://пример.рф。/path"}),
+        ),
+        // routingLists
+        (
+            "lists: read site and network files",
+            "routingLists",
+            json!({"files": files}),
+        ),
+        ("lists: unread files return null", "routingLists", json!({})),
+        // routingDescribe
+        (
+            "describe: managed list url",
+            "routingDescribe",
+            json!({"rule": "https://lists.example/games.txt"}),
+        ),
+        (
+            "describe: read site list",
+            "routingDescribe",
+            json!({"rule": "geosite:youtube", "files": files}),
+        ),
+        (
+            "describe: read site list with attribute",
+            "routingDescribe",
+            json!({"rule": "geosite:google@cn", "files": files}),
+        ),
+        (
+            "describe: missing site list",
+            "routingDescribe",
+            json!({"rule": "geosite:nothing", "files": files}),
+        ),
+        (
+            "describe: inverted read network list",
+            "routingDescribe",
+            json!({"rule": "geoip:!ru", "files": files}),
+        ),
+        (
+            "describe: unread network list",
+            "routingDescribe",
+            json!({"rule": "geoip:ru"}),
+        ),
+        (
+            "describe: ext site file",
+            "routingDescribe",
+            json!({"rule": "ext:custom.dat:ru"}),
+        ),
+        (
+            "describe: ext-ip network file",
+            "routingDescribe",
+            json!({"rule": "ext-ip:custom.dat:ru"}),
+        ),
+        (
+            "describe: negated ext network file",
+            "routingDescribe",
+            json!({"rule": "!ext:custom.dat:ru"}),
+        ),
+        (
+            "describe: negated network",
+            "routingDescribe",
+            json!({"rule": "!203.0.113.0/24"}),
+        ),
+        (
+            "describe: valid network",
+            "routingDescribe",
+            json!({"rule": "203.0.113.0/24"}),
+        ),
+        (
+            "describe: invalid network",
+            "routingDescribe",
+            json!({"rule": "192.0.2.1/33"}),
+        ),
+        (
+            "describe: valid address",
+            "routingDescribe",
+            json!({"rule": "203.0.113.7"}),
+        ),
+        (
+            "describe: regexp",
+            "routingDescribe",
+            json!({"rule": r"regexp:^cdn\d+\."}),
+        ),
+        (
+            "describe: tld",
+            "routingDescribe",
+            json!({"rule": "domain:ru"}),
+        ),
+        (
+            "describe: domain with leading dot",
+            "routingDescribe",
+            json!({"rule": "domain:.example.com"}),
+        ),
+        (
+            "describe: full name",
+            "routingDescribe",
+            json!({"rule": "full:example.com"}),
+        ),
+        (
+            "describe: keyword",
+            "routingDescribe",
+            json!({"rule": "keyword:ads"}),
+        ),
+        (
+            "describe: dotless",
+            "routingDescribe",
+            json!({"rule": "dotless:lan"}),
+        ),
+        (
+            "describe: plain rule with suggestion",
+            "routingDescribe",
+            json!({"rule": "lkfl2.nalog.ru"}),
+        ),
+        (
+            "describe: bare prefix plain rule without suggestion",
+            "routingDescribe",
+            json!({"rule": "geosite:"}),
+        ),
+        (
+            "describe: negated site list",
+            "routingDescribe",
+            json!({"rule": "!geosite:youtube", "files": files}),
+        ),
+        (
+            "describe: scoped ipv6 address",
+            "routingDescribe",
+            json!({"rule": "fe80::1%1"}),
+        ),
+        // routingEntries
+        (
+            "entries: site list with limit",
+            "routingEntries",
+            json!({"files": files, "rule": "geosite:youtube", "limit": 4}),
+        ),
+        (
+            "entries: site list filtered by attribute",
+            "routingEntries",
+            json!({"files": files, "rule": "geosite:google@cn", "limit": 10}),
+        ),
+        (
+            "entries: inverted network list",
+            "routingEntries",
+            json!({"files": files, "rule": "geoip:!ru", "limit": 2}),
+        ),
+        (
+            "entries: missing list",
+            "routingEntries",
+            json!({"files": files, "rule": "geoip:zz"}),
+        ),
+        (
+            "entries: unread file",
+            "routingEntries",
+            json!({"rule": "geosite:youtube"}),
+        ),
+    ]
+}
+
+fn substitute_paths(value: &Value, sites: &str, networks: &str) -> Value {
+    match value {
+        Value::String(text) if text == "@sites" => Value::String(sites.to_owned()),
+        Value::String(text) if text == "@networks" => Value::String(networks.to_owned()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| substitute_paths(item, sites, networks))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), substitute_paths(item, sites, networks)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn format_explain_fixture(about: &str, cases: &[Value]) -> String {
+    let mut out = String::from("{\n");
+    out.push_str(&format!(
+        " \"about\": {},\n",
+        serde_json::to_string(about).unwrap()
+    ));
+    out.push_str(" \"cases\": [\n");
+    for (index, case) in cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(case).unwrap());
+        if index + 1 < cases.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(" ]\n}\n");
+    out
+}
+
+#[test]
+fn routing_explain_fixture_matches_the_library() {
+    let directory = TempDir::new("explain-fixture");
+    let sites = directory.write("geosite.original.dat", &explain_fixture_sites_file());
+    let networks = directory.write("geoip.original.dat", &explain_fixture_networks_file());
+    let handle = Handle::new();
+
+    let mut seen_names = HashSet::new();
+    let mut seen_requests = HashSet::new();
+    let mut expected_cases = Vec::new();
+    for (name, operation, payload) in explain_fixture_cases() {
+        assert!(seen_names.insert(name), "duplicate fixture case: {name}");
+        let key = serde_json::to_string(&json!([operation, &payload])).unwrap();
+        assert!(
+            seen_requests.insert(key),
+            "duplicate (operation, payload) in fixture: {name}"
+        );
+        let resolved = substitute_paths(&payload, &sites, &networks);
+        let (status, response) = handle.call(operation, resolved);
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        let serialized = response.to_string();
+        assert!(
+            !serialized.contains(&sites) && !serialized.contains(&networks),
+            "{name}: temp geofile path leaked into response"
+        );
+        expected_cases.push(json!({
+            "name": name,
+            "operation": operation,
+            "payload": payload,
+            "response": response,
+        }));
+    }
+
+    let expected_text = format_explain_fixture(EXPLAIN_FIXTURE_ABOUT, &expected_cases);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(EXPLAIN_FIXTURE, &expected_text).unwrap();
+    }
+
+    let committed_text = std::fs::read_to_string(EXPLAIN_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(
+            committed_case, expected_case,
+            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+        );
+        let operation = committed_case["operation"].as_str().unwrap();
+        let resolved = substitute_paths(&committed_case["payload"], &sites, &networks);
+        let (status, actual) = handle.call(operation, resolved);
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+    );
 }

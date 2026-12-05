@@ -21,6 +21,9 @@ final class ElarniDomainFailure extends FormatException {
   /// The native code refused the input itself, such as a feed whose every
   /// server the compiler refuses.
   bool get refusedInput => status == ELARNI_STATUS_COMPILE_ERROR;
+
+  /// The native code refused the input syntax (ELARNI_STATUS_PARSE_ERROR).
+  bool get parseError => status == ELARNI_STATUS_PARSE_ERROR;
 }
 
 final class ElarniDomainFfi {
