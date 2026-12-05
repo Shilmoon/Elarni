@@ -10,6 +10,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   on the LAN PC can take them beside the Linux server; a pull request's Swift and iPhone part runs on the
   owner's Mac when its runner is idle. Pull requests no longer run the iPhone UI tests or the Flutter tests on
   macOS (main and manual runs still do), and the hosted macOS Rust cache matches again across image updates.
+- For contributors: Go tests that run a core on loopback pick ports below the ephemeral ranges, so another
+  test process can no longer take a port between the check and the core's start.
 - macOS and iOS now prepare, reduce, and retire routing geodata assets through `libXray`'s shared
   `prepareRoutingAssets` and `retireRoutingAssets` invoke methods using the single-directory 64-hex
   asset layout (`<rev>/geo*.original.dat`) and canonical `reductionStatus` values, migrating legacy
