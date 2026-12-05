@@ -378,3 +378,44 @@ func TestLinuxProxyProbeSkipsTheRootProbe(t *testing.T) {
 		t.Fatal("an isolated probe did not reach the root probe", calls.Load())
 	}
 }
+
+// Elevated desktop helpers always derive their asset root and ignore any root in the payload.
+func TestLinuxHelperIgnoresRootInAssetPayload(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	derived := filepath.Join(cache, "Elarni", "assets")
+	evil := t.TempDir()
+	evilRev := strings.Repeat("c", 64)
+	if err := os.Mkdir(filepath.Join(evil, evilRev), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prepPayload, _ := json.Marshal(map[string]any{"root": evil, "files": map[string]string{}})
+	data, err, handled := platformRequest("prepareRoutingAssets", prepPayload)
+	if !handled || err != nil {
+		t.Fatalf("prepareRoutingAssets: handled=%v err=%v", handled, err)
+	}
+	encoded, _ := json.Marshal(data)
+	var prepared struct {
+		AssetRevision string `json:"assetRevision"`
+	}
+	if json.Unmarshal(encoded, &prepared) != nil || prepared.AssetRevision == "" {
+		t.Fatalf("unexpected prepared data: %s", encoded)
+	}
+	if _, err := os.Stat(filepath.Join(derived, prepared.AssetRevision)); err != nil {
+		t.Fatalf("revision not created in derived root: %v", err)
+	}
+	if entries, _ := os.ReadDir(evil); len(entries) != 1 {
+		t.Fatalf("prepareRoutingAssets touched payload root: %d entries", len(entries))
+	}
+	retPayload, _ := json.Marshal(map[string]any{"root": evil, "keep": []string{}})
+	retData, err, handled := platformRequest("retireRoutingAssets", retPayload)
+	if !handled || err != nil || retData.(map[string]any)["root"] != derived {
+		t.Fatalf("retireRoutingAssets: handled=%v data=%v err=%v", handled, retData, err)
+	}
+	if _, err := os.Stat(filepath.Join(derived, prepared.AssetRevision)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("derived root revision was not retired")
+	}
+	if _, err := os.Stat(filepath.Join(evil, evilRev)); err != nil {
+		t.Fatal("retireRoutingAssets deleted from payload root")
+	}
+}

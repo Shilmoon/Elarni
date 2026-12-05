@@ -8,6 +8,7 @@ import (
 	stdlog "log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -630,6 +631,125 @@ func TestInvokeRecoversFromPanicWithStructuredError(t *testing.T) {
 	logged := captured.String()
 	if !strings.Contains(logged, "recovered panic") || !strings.Contains(logged, "boom") || !strings.Contains(logged, "TestInvokeRecoversFromPanicWithStructuredError") {
 		t.Fatalf("panic value and stack were not logged: %q", logged)
+	}
+}
+
+func TestPrepareAndRetireRoutingAssetsThroughInvoke(t *testing.T) {
+	siteBody, _ := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{Code: "TEST", Domain: []*geodata.Domain{{Value: "example.com", Type: geodata.Domain_Full}}}}})
+	ipBody, _ := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{{Code: "PRIVATE", Cidr: []*geodata.CIDR{{Ip: []byte{10, 0, 0, 0}, Prefix: 8}}}}})
+	blocked := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/geosite.dat":
+			_, _ = w.Write(siteBody)
+		case "/geoip.dat":
+			_, _ = w.Write(ipBody)
+		case "/hang":
+			blocked <- struct{}{}
+			<-r.Context().Done()
+		}
+	}))
+	defer server.Close()
+	call := func(method string, payload map[string]any) map[string]any {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(Invoke(string(raw))), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	prepare := func(op string, payload map[string]any) map[string]any {
+		t.Helper()
+		payload["operationId"] = op
+		payload["resourceKind"] = "routingAssets"
+		if r := call("prepareFetch", payload); r["success"] != true {
+			t.Fatalf("prepareFetch: %v", r)
+		}
+		defer call("releaseFetch", map[string]any{"operationId": op})
+		return call("prepareRoutingAssets", payload)
+	}
+	root := t.TempDir()
+	files := map[string]string{"geoip": server.URL + "/geoip.dat", "geosite": server.URL + "/geosite.dat"}
+
+	// 1. Unapproved loopback target returns warning envelope with file name and removes stage.
+	res := prepare("00000000-0000-4000-8000-000000000101", map[string]any{"root": root, "files": map[string]string{"geosite": files["geosite"]}, "selectors": []string{"geosite:test"}, "reduce": true})
+	data, _ := res["data"].(map[string]any)
+	warning, _ := data["warning"].(map[string]any)
+	if res["success"] != true || data["file"] != "geosite" || data["assetRevision"] != nil || warning["chain"] == nil || warning["riskCodes"] == nil || warning["destinations"] == nil {
+		t.Fatalf("warning envelope: %v", res)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 0 {
+		t.Fatalf("warning left stage behind: %d entries", len(entries))
+	}
+	siteChain := warning["chain"]
+	// Approve geoip too.
+	ipWarn := prepare("00000000-0000-4000-8000-000000000102", map[string]any{"root": root, "files": map[string]string{"geoip": files["geoip"]}, "selectors": []string{"geoip:private"}, "reduce": true})
+	ipChain := ipWarn["data"].(map[string]any)["warning"].(map[string]any)["chain"]
+	approved := map[string]any{"geoip": ipChain, "geosite": siteChain}
+
+	// 2. Approved preparation succeeds and reports downloaded=true; reuse reports downloaded=false.
+	ok := prepare("00000000-0000-4000-8000-000000000103", map[string]any{"root": root, "files": files, "selectors": []string{"geosite:test", "geoip:private"}, "reduce": true, "approvedChains": approved})
+	if ok["success"] != true {
+		t.Fatalf("approved prepare: %v", ok)
+	}
+	okData := ok["data"].(map[string]any)
+	rev := okData["assetRevision"].(string)
+	if okData["reductionStatus"] != "ready" || okData["geofiles"].([]any)[0].(map[string]any)["downloaded"] != true {
+		t.Fatalf("unexpected prepared data: %v", okData)
+	}
+	reused := prepare("00000000-0000-4000-8000-000000000104", map[string]any{"root": root, "previous": rev, "files": files, "selectors": []string{"geosite:test", "geoip:private"}, "reduce": true, "approvedChains": approved})
+	if reused["success"] != true || reused["data"].(map[string]any)["assetRevision"] != rev || reused["data"].(map[string]any)["geofiles"].([]any)[0].(map[string]any)["downloaded"] != false {
+		t.Fatalf("reused prepare: %v", reused)
+	}
+
+	// 3. Missing codes from both files aggregate sorted in data.missing and remove stage.
+	miss := prepare("00000000-0000-4000-8000-000000000105", map[string]any{"root": root, "previous": rev, "files": files, "selectors": []string{"geosite:proxied", "geoip:ru"}, "reduce": true, "approvedChains": approved})
+	missList, _ := miss["data"].(map[string]any)["missing"].([]any)
+	if miss["success"] != false || miss["error"] != "missing_geodata" || len(missList) != 2 || missList[0] != "geoip:ru" || missList[1] != "geosite:proxied" {
+		t.Fatalf("missing envelope: %v", miss)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 1 {
+		t.Fatalf("missing failure left stage behind: %d", len(entries))
+	}
+
+	// 4. Mid-download cancellation removes stage.
+	hangWarn := prepare("00000000-0000-4000-8000-000000000106", map[string]any{"root": root, "files": map[string]string{"geosite": server.URL + "/hang"}, "selectors": []string{"geosite:test"}, "reduce": true})
+	hangChain := hangWarn["data"].(map[string]any)["warning"].(map[string]any)["chain"]
+	cancelOp := "00000000-0000-4000-8000-000000000107"
+	cancelReq := map[string]any{"operationId": cancelOp, "resourceKind": "routingAssets", "root": root, "files": map[string]string{"geosite": server.URL + "/hang"}, "selectors": []string{"geosite:test"}, "reduce": true, "approvedChains": map[string]any{"geosite": hangChain}}
+	call("prepareFetch", cancelReq)
+	done := make(chan map[string]any, 1)
+	go func() { done <- call("prepareRoutingAssets", cancelReq) }()
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hang download did not start")
+	}
+	call("cancelFetch", map[string]any{"operationId": cancelOp})
+	cancelRes := <-done
+	call("releaseFetch", map[string]any{"operationId": cancelOp})
+	if cancelRes["success"] != false || cancelRes["error"] != "fetch_cancelled" {
+		t.Fatalf("cancel result: %v", cancelRes)
+	}
+	if entries, _ := os.ReadDir(root); len(entries) != 1 {
+		t.Fatalf("canceled download left stage: %d", len(entries))
+	}
+
+	// 5. retireRoutingAssets with legacyUUID removes unkept UUID and keeps kept hex.
+	oldUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	if err := os.Mkdir(filepath.Join(root, oldUUID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ret := call("retireRoutingAssets", map[string]any{"root": root, "keep": []string{rev}, "legacyUUID": true})
+	if ret["success"] != true {
+		t.Fatalf("retireRoutingAssets: %v", ret)
+	}
+	if _, err := os.Stat(filepath.Join(root, oldUUID)); !os.IsNotExist(err) {
+		t.Fatal("legacy UUID directory was not retired")
+	}
+	if _, err := os.Stat(filepath.Join(root, rev)); err != nil {
+		t.Fatal("kept revision was retired")
 	}
 }
 

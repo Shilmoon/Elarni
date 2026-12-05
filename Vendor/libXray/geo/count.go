@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
+	"path/filepath"
 	"sort"
-
-	"github.com/xtls/libxray/nodep"
 )
 
 type geoList struct {
@@ -58,7 +56,7 @@ func countGeoIP(datDir string, name string) error {
 // countGeoFile reads the file one record at a time (Elarni): decoding a whole list held
 // about eight times the file size, and a downloaded original may be far larger than the core's limit.
 func countGeoFile(datDir, name, kind string) error {
-	file, err := os.Open(path.Join(datDir, name+".dat"))
+	file, err := os.Open(filepath.Join(datDir, name+".dat"))
 	if err != nil {
 		return err
 	}
@@ -105,7 +103,10 @@ func countGeoFile(datDir, name, kind string) error {
 	if err != nil {
 		return err
 	}
-	return nodep.WriteBytes(jsonBytes, path.Join(datDir, name+".json"))
+	if err := writeSyncedFile(filepath.Join(datDir, name+".json"), jsonBytes); err != nil {
+		return fmt.Errorf("%w: %v", errAssetsUnavailable, err)
+	}
+	return nil
 }
 
 func sortCodes(codes []*geoCountryCode) {
