@@ -169,9 +169,12 @@ finally:
 
     def test_surviving_grandchild_holding_stdout_does_not_hang_after_child_exits(self):
         pid_file = self.root / 'grandchild.pid'
+        # Run the sleeping grandchild outside self.root so Windows TemporaryDirectory cleanup never
+        # races with TerminateProcess releasing the grandchild's working directory handle.
         spawn = (
-            'import pathlib, subprocess, sys; '
-            'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]); '
+            'import pathlib, subprocess, sys, tempfile; '
+            'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], '
+            'cwd=tempfile.gettempdir()); '
             f'pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); '
             'print("parent exiting", flush=True)'
         )

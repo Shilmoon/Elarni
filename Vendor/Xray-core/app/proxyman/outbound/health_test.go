@@ -352,3 +352,48 @@ func TestHealthMonotonicCloseStalledOlderThanAndViewCutoff(t *testing.T) {
 		t.Fatalf("expected future wall-only cutoff to filter out wait, got %+v", view)
 	}
 }
+
+func TestHealthFastReplyBeforeWriteCompletionDoesNotMarkConnectionWaiting(t *testing.T) {
+	health := &Health{}
+	conn, far := watchedPipe(t, health)
+
+	type writeSpan interface {
+		BeginWrite() uint64
+		AddAfter(seq uint64, bytes int64) int64
+		UncountedAfter(seq uint64, bytes int64)
+	}
+	span, ok := conn.WriteCounter.(writeSpan)
+	if !ok {
+		t.Fatal("watched WriteCounter does not implement writeSpan")
+	}
+
+	// Simulate a fast loopback reply read before the writer goroutine records its write completion.
+	seq := span.BeginWrite()
+	conn.ReadCounter.Add(16)
+	span.AddAfter(seq, 16)
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("AddAfter following a read left connection waiting: %+v", view)
+	}
+
+	seq = span.BeginWrite()
+	conn.ReadCounter.Add(8)
+	span.UncountedAfter(seq, 8)
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("UncountedAfter following a read left connection waiting: %+v", view)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	if closed := health.CloseStalledOlderThan(time.Now(), 10*time.Millisecond, false); closed != 0 {
+		t.Fatalf("CloseStalledOlderThan closed %d idle connections", closed)
+	}
+	if ended(far) {
+		t.Fatal("idle connection was closed after fast reply")
+	}
+
+	// Without an intervening read, BeginWrite + AddAfter marks the connection waiting normally.
+	seq = span.BeginWrite()
+	span.AddAfter(seq, 12)
+	if view := health.View(time.Time{}); view.Asked.IsZero() {
+		t.Fatal("AddAfter without intervening read did not mark connection waiting")
+	}
+}

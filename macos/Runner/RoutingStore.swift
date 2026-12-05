@@ -740,6 +740,18 @@ final class RoutingStore {
     return requiredFiles.allSatisfy { FileManager.default.fileExists(atPath: base.appendingPathComponent($0).path) }
   }
 
+  private func originalAssetDirectoryPresent(_ revision: String, requiredFiles: [String]) -> Bool {
+    guard let path = try? assetDirectory(revision) else { return false }
+    let base = URL(fileURLWithPath: path, isDirectory: true)
+    if Self.isHexAssetRevision(revision) {
+      return requiredFiles.allSatisfy { file in
+        let stem = file.hasSuffix(".dat") ? String(file.dropLast(4)) : file
+        return FileManager.default.fileExists(atPath: base.appendingPathComponent(stem + ".original.dat").path)
+      }
+    }
+    return requiredFiles.allSatisfy { FileManager.default.fileExists(atPath: base.appendingPathComponent($0).path) }
+  }
+
   @discardableResult
   private func reconcileMissingAssets(at index: Int) -> Bool {
     var record = catalog.profiles[index]
@@ -749,7 +761,7 @@ final class RoutingStore {
       record.assetRevision = nil
       changed = true
     }
-    if let orig = record.originalAssetRevision, !assetDirectoryPresent(orig, requiredFiles: requiredFiles) {
+    if let orig = record.originalAssetRevision, !originalAssetDirectoryPresent(orig, requiredFiles: requiredFiles) {
       record.originalAssetRevision = nil
       record.originalGeofileDigests = nil
       record.geoipValidators = nil
@@ -759,9 +771,9 @@ final class RoutingStore {
     if !requiredFiles.isEmpty && record.assetRevision == nil {
       if record.geofileStatus == "ready" {
         record.geofileStatus = "pending"
-        record.lastGeoRefresh = nil
         changed = true
-      } else if record.lastGeoRefresh != nil {
+      }
+      if record.originalAssetRevision == nil && record.lastGeoRefresh != nil {
         record.lastGeoRefresh = nil
         changed = true
       }

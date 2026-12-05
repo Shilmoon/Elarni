@@ -3435,6 +3435,7 @@ final class ElarniTests: XCTestCase {
     let prevHex = String(repeating: "7", count: 64), prevOrig = reduceAssets.appendingPathComponent("\(prevHex)/geosite.original.dat")
     try FileManager.default.createDirectory(at: prevOrig.deletingLastPathComponent(), withIntermediateDirectories: true)
     FileManager.default.createFile(atPath: prevOrig.path, contents: nil)
+    try smallSite.write(to: reduceAssets.appendingPathComponent("\(prevHex)/geosite.dat"))
     try autoreleasepool {
       let h = try FileHandle(forWritingTo: prevOrig); defer { try? h.close() }
       let dom = pbField(0x12, [0x08, 0x02] + pbField(0x12, Array("x.example".utf8)))

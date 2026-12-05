@@ -83,9 +83,24 @@ type Writer interface {
 
 // WriteAllBytes ensures all bytes are written into the given writer.
 func WriteAllBytes(writer io.Writer, payload []byte, c stats.Counter) error {
+	var span interface {
+		BeginWrite() uint64
+		AddAfter(seq uint64, bytes int64) int64
+	}
+	var seq uint64
+	if c != nil {
+		if s, ok := c.(interface {
+			BeginWrite() uint64
+			AddAfter(seq uint64, bytes int64) int64
+		}); ok {
+			span, seq = s, s.BeginWrite()
+		}
+	}
 	wc := 0
 	defer func() {
-		if c != nil {
+		if span != nil {
+			span.AddAfter(seq, int64(wc))
+		} else if c != nil {
 			c.Add(int64(wc))
 		}
 	}()

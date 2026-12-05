@@ -62,10 +62,19 @@ type watched struct {
 	health     *Health
 	connection stat.Connection
 	probe      bool
-	// When the first bytes since it last received any were sent; 0 while it waits for nothing.
-	waiting atomic.Int64
+	// Protects waiting and readSeq so a write completion that runs after the peer's reply has
+	// already been read cannot leave waiting stuck non-zero.
+	mu      sync.Mutex
+	waiting int64
+	readSeq uint64
 	// When it last received bytes, or was opened.
 	heard atomic.Int64
+}
+
+func (w *watched) waitingTicks() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.waiting
 }
 
 // HealthView is a server's account at one moment.
@@ -127,7 +136,7 @@ func (h *Health) View(after time.Time) HealthView {
 		oldest(began)
 	}
 	for connection := range h.open {
-		if waiting := connection.waiting.Load(); waiting != 0 {
+		if waiting := connection.waitingTicks(); waiting != 0 {
 			oldest(waiting)
 		}
 	}
@@ -156,7 +165,7 @@ func (h *Health) closeStalledCutoff(cutoff int64, idle bool) int {
 	var stalled []*watched
 	h.mu.Lock()
 	for connection := range h.open {
-		waiting := connection.waiting.Load()
+		waiting := connection.waitingTicks()
 		heard := connection.heard.Load()
 		if waiting != 0 && waiting < cutoff || idle && heard != 0 && heard < cutoff {
 			stalled = append(stalled, connection)
@@ -258,7 +267,7 @@ func (w *watched) closed() {
 		return
 	}
 	delete(h.open, w)
-	if waiting := w.waiting.Load(); waiting != 0 {
+	if waiting := w.waitingTicks(); waiting != 0 {
 		h.left(waiting)
 	}
 }
@@ -292,7 +301,10 @@ func (c heardCounter) Add(bytes int64) int64 {
 	if bytes > 0 {
 		now, health := healthNow(), c.connection.health
 		c.connection.heard.Store(now)
-		c.connection.waiting.Store(0)
+		c.connection.mu.Lock()
+		c.connection.readSeq++
+		c.connection.waiting = 0
+		c.connection.mu.Unlock()
 		health.heard.Store(now)
 		if !c.connection.probe {
 			health.used.Store(now)
@@ -327,6 +339,31 @@ func (c askedCounter) Set(value int64) int64 {
 	return c.next.Set(value)
 }
 
+func (c askedCounter) BeginWrite() uint64 {
+	c.connection.mu.Lock()
+	defer c.connection.mu.Unlock()
+	return c.connection.readSeq
+}
+
+func (c askedCounter) AddAfter(seq uint64, bytes int64) int64 {
+	c.UncountedAfter(seq, bytes)
+	if c.next == nil {
+		return 0
+	}
+	return c.next.Add(bytes)
+}
+
+func (c askedCounter) UncountedAfter(seq uint64, bytes int64) {
+	if bytes <= 0 {
+		return
+	}
+	c.connection.mu.Lock()
+	if c.connection.readSeq == seq && c.connection.waiting == 0 {
+		c.connection.waiting = healthNow()
+	}
+	c.connection.mu.Unlock()
+}
+
 func (c askedCounter) Add(bytes int64) int64 {
 	c.Uncounted(bytes)
 	if c.next == nil {
@@ -339,7 +376,12 @@ func (c askedCounter) Add(bytes int64) int64 {
 // an app's bytes, which buf.BufferedWriter flushes that way. A TLS hello or a small request is
 // sent whole in them, and the server owes an answer to it as to any other.
 func (c askedCounter) Uncounted(bytes int64) {
-	if bytes > 0 && c.connection.waiting.Load() == 0 {
-		c.connection.waiting.CompareAndSwap(0, healthNow())
+	if bytes <= 0 {
+		return
 	}
+	c.connection.mu.Lock()
+	if c.connection.waiting == 0 {
+		c.connection.waiting = healthNow()
+	}
+	c.connection.mu.Unlock()
 }
