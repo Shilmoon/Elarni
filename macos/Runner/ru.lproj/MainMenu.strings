@@ -166,6 +166,9 @@
 /* Window */
 "Td7-aD-5lo.title" = "Окно";
 
+/* Close */
+"cLs-Wd-7wQ.title" = "Закрыть";
+
 /* Minimize */
 "OY7-WF-poV.title" = "Свернуть";
 

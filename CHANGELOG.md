@@ -307,6 +307,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - Security and supply-chain alerts: updated `Vendor/libXray` to `github.com/pion/dtls/v3` `v3.1.14`
   (clearing `CVE-2026-135389` and `CVE-2026-135390`), aligned all Go vendor module manifests on Go
   1.27.4 with `golang.org/x/crypto` `v0.60.0`, `golang.org/x/net` `v0.63.0`, `golang.org/x/text`
