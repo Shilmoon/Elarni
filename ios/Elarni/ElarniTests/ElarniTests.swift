@@ -174,6 +174,77 @@ final class ElarniTests: XCTestCase {
     for name in ["CF | Fast", "New Jersey 01", "Jersey City", "New Mexico", "Amsterdam", "Netherlands / Germany"] {
       XCTAssertNil(ServerLocation.fromName(name), name)
     }
+    ServerLocation.preload(["🇳🇱 Amsterdam 01", "🇪🇺", "🇷🇺 → 🇩🇪"])
+    XCTAssertEqual(ServerLocation.displayName("🇳🇱 Amsterdam 01"), "Amsterdam 01")
+    XCTAssertEqual(ServerLocation.displayName("🇪🇺"), ServerLocation.fromCode("EU")?.name)
+    XCTAssertEqual(ServerLocation.displayName("🇷🇺 → 🇩🇪"), "🇷🇺 → 🇩🇪")
+    XCTAssertTrue(ServerLocation.russianEntry("🇷🇺 → 🇩🇪"))
+    XCTAssertFalse(ServerLocation.russianEntry("🇳🇱 Amsterdam 01"))
+  }
+
+  @MainActor
+  func testServerListCacheUsesSnapshotLocationsPastCacheCapWithoutDomainCalls() throws {
+    let original = ServerLocation.requestDomain
+    defer {
+      ServerLocation.requestDomain = original
+      ServerLocation.clearCache()
+    }
+    var calls: [[String: Any]] = []
+    ServerLocation.requestDomain = { op, payload in
+      calls.append(payload)
+      return try original(op, payload)
+    }
+    ServerLocation.clearCache()
+
+    // 1) Snapshot nodes carrying raw["location"] need zero domain calls even past the 4096-entry cache cap.
+    let locatedNodes: [[String: Any]] = (0..<4097).map { index in
+      let name: String
+      let location: [String: Any]
+      switch index {
+      case 0:
+        name = "Türkiye Istanbul"
+        location = ["code": "TR", "russianEntry": false, "displayName": "Türkiye Istanbul"]
+      case 1:
+        name = "🇷🇺 → 🇩🇪"
+        location = ["code": NSNull(), "russianEntry": true, "displayName": "🇷🇺 → 🇩🇪"]
+      default:
+        name = "Server \(index)"
+        location = ["code": NSNull(), "russianEntry": false, "displayName": "Server \(index)"]
+      }
+      return ["id": "n-\(index)", "name": name, "protocol": "VLESS", "transport": "tcp", "security": "tls", "location": location]
+    }
+    let locatedSub = ServerSubscription(raw: ["id": "s1", "name": "Large", "status": "ready", "nodes": locatedNodes])
+    let cache = ServerListCache()
+    cache.update(.init(catalog: 1, filter: "all", order: "provider", favoritesFirst: false, pinned: [], latencies: [:]),
+      subscriptions: [locatedSub], probes: [:])
+    cache.update(.init(catalog: 1, filter: "country", order: "provider", favoritesFirst: false, pinned: [], latencies: [:]),
+      subscriptions: [locatedSub], probes: [:])
+    let turkey = try XCTUnwrap(cache.countries.first { $0.code == "TR" })
+    XCTAssertEqual(turkey.nodes.map(\.name), ["Türkiye Istanbul"])
+    XCTAssertEqual(cache.countries.first { $0.code == "other" }?.nodes.count, 4096)
+    let firstNode = try XCTUnwrap(locatedSub.nodes.first)
+    let chainNode = locatedSub.nodes[1]
+    XCTAssertEqual(ServerLocation.of(firstNode)?.code, "TR")
+    XCTAssertEqual(ServerLocation.displayName(for: firstNode), "Türkiye Istanbul")
+    XCTAssertTrue(ServerLocation.russianEntry(for: chainNode))
+    XCTAssertNil(ServerLocation.of(chainNode))
+    XCTAssertTrue(firstNode.matches(try XCTUnwrap(ServerLocation.of(firstNode)?.name), provider: "Large"))
+    XCTAssertEqual(calls.count, 0, "snapshot nodes with raw[\"location\"] must not call domain")
+
+    // 2) Fallback nodes omitting raw["location"] batch cleanly without single-name NSCache thrash past 4096.
+    ServerLocation.clearCache()
+    let unlocatedNodes: [[String: Any]] = (0..<4097).map { index in
+      ["id": "u-\(index)", "name": index == 0 ? "Türkiye Istanbul" : "Server \(index)",
+       "protocol": "VLESS", "transport": "tcp", "security": "tls"]
+    }
+    let unlocatedSub = ServerSubscription(raw: ["id": "s2", "name": "Unlocated", "status": "ready", "nodes": unlocatedNodes])
+    cache.update(.init(catalog: 2, filter: "country", order: "provider", favoritesFirst: false, pinned: [], latencies: [:]),
+      subscriptions: [unlocatedSub], probes: [:])
+    let fallbackTurkey = try XCTUnwrap(cache.countries.first { $0.code == "TR" })
+    XCTAssertEqual(fallbackTurkey.nodes.map(\.name), ["Türkiye Istanbul"])
+    let batchCounts = calls.compactMap { ($0["names"] as? [String])?.count }
+    XCTAssertEqual(batchCounts, [4096, 1], "expected exactly two batched domain calls with no single-name thrash")
+    XCTAssertEqual(calls.count, 2)
   }
 
   func testApplicationKeychainRoundTrip() throws {

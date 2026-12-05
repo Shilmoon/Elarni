@@ -414,14 +414,14 @@ struct ServerRow: View {
     Group {
       if dynamicTypeSize.isAccessibilitySize {
         VStack(alignment: .leading, spacing: 8) {
-          HStack(spacing: 12) { LocationFlag(location: ServerLocation.fromName(node.name)); serverName }
+          HStack(spacing: 12) { LocationFlag(location: ServerLocation.of(node)); serverName }
           serverMetadata
           exitLine
           HStack { serverStatus; Spacer(minLength: 0) }
         }.frame(maxWidth: .infinity, alignment: .leading)
       } else {
         HStack(spacing: 12) {
-          LocationFlag(location: ServerLocation.fromName(node.name))
+          LocationFlag(location: ServerLocation.of(node))
           VStack(alignment: .leading, spacing: compact ? 2 : 4) { serverName; serverMetadata; exitLine }
           Spacer(minLength: 8)
           serverStatus
@@ -430,7 +430,7 @@ struct ServerRow: View {
     }.padding(.vertical, compact ? 0 : 5).frame(minHeight: 44).contentShape(.rect)
   }
   private var serverName: some View {
-    Text(ServerLocation.displayName(node.name)).foregroundStyle(AppPalette.text).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+    Text(ServerLocation.displayName(for: node)).foregroundStyle(AppPalette.text).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
   }
   // The provider shares the protocol line, so each server takes two lines.
   private var serverMetadata: some View {
@@ -445,8 +445,8 @@ struct ServerRow: View {
   @ViewBuilder private var exitLine: some View {
     if let exit = model.exits[node.id], exit.revision == node.revision {
       Text("Exit: \(exit.countryName) · \(exit.ip)").font(.caption).foregroundStyle(AppPalette.secondary)
-      if let mismatch = exit.mismatch(name: node.name) {
-        Text("\(ServerLocation.displayName(node.name))'s name says \(mismatch.named.name), but its exit is in \(mismatch.exit.name).")
+      if let mismatch = exit.mismatch(for: node) {
+        Text("\(ServerLocation.displayName(for: node))'s name says \(mismatch.named.name), but its exit is in \(mismatch.exit.name).")
           .font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
       }
     } else if model.exitFailures.contains(node.id) {
@@ -494,8 +494,8 @@ struct ServerDetailView: View {
         if let exit = model.exits[node.id], exit.revision == node.revision {
           Section("Exit") {
             LabeledContent("Reaches the internet in", value: "\(exit.countryName) · \(exit.ip)")
-            if let mismatch = exit.mismatch(name: node.name) {
-              Text("\(ServerLocation.displayName(node.name))'s name says \(mismatch.named.name), but its exit is in \(mismatch.exit.name).").foregroundStyle(AppPalette.warning)
+            if let mismatch = exit.mismatch(for: node) {
+              Text("\(ServerLocation.displayName(for: node))'s name says \(mismatch.named.name), but its exit is in \(mismatch.exit.name).").foregroundStyle(AppPalette.warning)
             }
           }
         }
