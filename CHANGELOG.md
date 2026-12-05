@@ -271,6 +271,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   permanent update download refusals (`update_*` and `approval_required`) are now returned as
   refusals instead of being masked into generic errors, so a refused release keeps its release-page
   link and is no longer re-downloaded every hour.
+- Routing explain (`elarni-domain`, iOS, Android): inverted `geoip:` rules (`!geoip:ru`, `geoip:!ru`)
+  now label the underlying country or list as "Not <name>" instead of raw text, `routingCheck`
+  strips a trailing IDNA full stop (`。`, `．`, `｡`), `routingDescribe` reports `kind` on `ext:` /
+  `ext-ip:` rules, and `routingOverview` reports `plain` using Xray's case-sensitive prefixes.
 - Xray-core runtime and transports: bounded TLS/dispatcher sniffer caching to 64 KiB even on a
   single oversized batch while preserving FIFO overflow and data-with-EOF reads; failed closed when
   `disableSystemRoot` or custom roots fail to load, isolated persistent per-policy session caches
