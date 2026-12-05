@@ -51,7 +51,7 @@ func Reduce(name string, data []byte, selectors, optional []string, reduce bool)
 		return nil, "", nil, errInvalid
 	}
 	var kept bytes.Buffer
-	result, err := trim(context.Background(), name, bytes.NewReader(data), int64(len(data)), &kept, selectors, optional, reduce)
+	result, err := trim(context.Background(), name, bytes.NewReader(data), int64(len(data)), &kept, selectors, optional, reduce, false)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -66,10 +66,10 @@ func Reduce(name string, data []byte, selectors, optional []string, reduce bool)
 // reading the source one record at a time. A source over MaxSourceBytes and a result over
 // MaxFileBytes fail with input_too_large. A failure leaves no target.
 func ReduceFile(name, source, target string, selectors, optional []string, reduce bool) (status string, skipped []string, err error) {
-	return reduceFile(context.Background(), name, source, target, selectors, optional, reduce)
+	return reduceFile(context.Background(), name, source, target, selectors, optional, reduce, false)
 }
 
-func reduceFile(ctx context.Context, name, source, target string, selectors, optional []string, reduce bool) (status string, skipped []string, err error) {
+func reduceFile(ctx context.Context, name, source, target string, selectors, optional []string, reduce, dropUnreferenced bool) (status string, skipped []string, err error) {
 	if ctx.Err() != nil {
 		return "", nil, errCanceled
 	}
@@ -103,7 +103,7 @@ func reduceFile(ctx context.Context, name, source, target string, selectors, opt
 	}()
 	buffered := bufio.NewWriterSize(out, 64<<10)
 	w := &capped{w: buffered, left: MaxFileBytes}
-	result, err := trim(ctx, name, in, info.Size(), w, selectors, optional, reduce)
+	result, err := trim(ctx, name, in, info.Size(), w, selectors, optional, reduce, dropUnreferenced)
 	if err == nil && result.whole {
 		if ctx.Err() != nil {
 			err = errCanceled
@@ -151,7 +151,7 @@ type trimmed struct {
 }
 
 // trim reads the size-byte geofile r and writes to w the records the selectors name.
-func trim(ctx context.Context, name string, r io.Reader, size int64, w io.Writer, selectors, optional []string, reduce bool) (trimmed, error) {
+func trim(ctx context.Context, name string, r io.Reader, size int64, w io.Writer, selectors, optional []string, reduce, dropUnreferenced bool) (trimmed, error) {
 	if name != "geoip" && name != "geosite" {
 		return trimmed{}, errInvalid
 	}
@@ -176,7 +176,7 @@ func trim(ctx context.Context, name string, r io.Reader, size int64, w io.Writer
 			}
 		}
 	}
-	reducing := reduce && len(wanted) > 0
+	reducing := reduce && (len(wanted) > 0 || dropUnreferenced)
 	records := recordReader{in: bufio.NewReaderSize(r, 64<<10), left: size, maxRead: MaxFileBytes}
 	seen := map[string]bool{}
 	for count := 0; ; count++ {

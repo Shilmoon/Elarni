@@ -59,3 +59,22 @@ func TestRevisionWithoutItsPreparedFileIsMissing(t *testing.T) {
 		t.Fatalf("err = %v, want assets_missing", err)
 	}
 }
+
+func TestPrepareKeepsUnreferencedGeoIPReadableByCore(t *testing.T) {
+	root := t.TempDir()
+	ipData, _ := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{{Code: "US", Cidr: []*geodata.CIDR{{Ip: []byte{192, 0, 2, 0}, Prefix: 24}}}}})
+	siteData, _ := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{Code: "TEST", Domain: []*geodata.Domain{{Value: "example.com", Type: geodata.Domain_Full}}}}})
+	files := map[string][]byte{"geoip": ipData, "geosite": siteData}
+	fetch := func(_ context.Context, name, _ string, _ geo.Validators, dst string) (bool, geo.Validators, error) {
+		return true, geo.Validators{}, os.WriteFile(dst, files[name], 0o600)
+	}
+	prepared, err := geo.Prepare(context.Background(), root, geo.PrepareRequest{
+		Files: map[string]string{"geoip": "https://example.invalid/geoip.dat", "geosite": "https://example.invalid/geosite.dat"}, Selectors: []string{"geosite:test"}, Reduce: true,
+	}, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assets, err := readAssets(root, prepared.AssetRevision); err != nil || len(assets) != 2 || len(assets["geoip.dat"]) == 0 {
+		t.Fatalf("readAssets failed for unreferenced geoip: len=%d err=%v", len(assets), err)
+	}
+}

@@ -64,11 +64,32 @@ struct TunnelPlan: Codable, Sendable {
       }
     }
     if let assets {
-      guard assets.count <= 64,
-            assets.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }) else {
+      guard Self.validAssetRevision(assets) else {
         throw TunnelPlanError.invalidRoutingRevision
       }
     }
+  }
+
+  /// A 64-hex revision from libXray/geo or a legacy canonical lowercase UUID revision.
+  static func validAssetRevision(_ value: String) -> Bool {
+    let bytes = Array(value.utf8)
+    func isLowerHex(_ byte: UInt8) -> Bool {
+      (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66)
+    }
+    if bytes.count == 64 {
+      return bytes.allSatisfy(isLowerHex)
+    }
+    if bytes.count == 36 {
+      for (index, byte) in bytes.enumerated() {
+        if index == 8 || index == 13 || index == 18 || index == 23 {
+          guard byte == 0x2d else { return false }
+        } else {
+          guard isLowerHex(byte) else { return false }
+        }
+      }
+      return true
+    }
+    return false
   }
 
   /// A keychain entry's name.
@@ -226,6 +247,7 @@ struct TunnelPlan: Codable, Sendable {
 #endif
   }) throws -> String? {
     guard let assetRevision else { return nil }
+    guard Self.validAssetRevision(assetRevision) else { throw TunnelPlanError.invalidRoutingRevision }
     guard let container = containerURL() else { throw TunnelPlanError.invalidRoutingRevision }
     let url = container
       .appendingPathComponent("Routing", isDirectory: true)

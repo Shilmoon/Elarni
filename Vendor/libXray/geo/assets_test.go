@@ -535,6 +535,15 @@ func TestPrepareExplicitRevisionIsNotDiscardedOnIdenticalRefresh(t *testing.T) {
 			t.Fatalf("reserved revision file %s unreadable: %v", path, err)
 		}
 	}
+	revC := strings.Repeat("3", 64)
+	req.Previous, req.Revision, req.AllowReuse, req.Refresh = revB, revC, true, true
+	reused, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil || reused.AssetRevision != revB || reused.Geofiles[0].Original != filepath.Join(root, revB, "geosite.original.dat") {
+		t.Fatalf("allowReuse did not keep previous revision: %+v err=%v", reused, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, revC)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unused explicit stage revision was left behind on reuse")
+	}
 }
 
 func TestPrepareReuseRejectsOversizedStoredOriginalWithoutCopying(t *testing.T) {

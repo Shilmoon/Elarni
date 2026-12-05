@@ -41,15 +41,18 @@ type Validators struct {
 type Fetch func(ctx context.Context, name, url string, stored Validators, destination string) (downloaded bool, fresh Validators, err error)
 
 type PrepareRequest struct {
-	Revision  string            `json:"revision"` // optional caller-chosen 64-hex name; "" = random
-	Previous  string            `json:"previous"`
-	Files     map[string]string `json:"files"`
-	Selectors []string          `json:"selectors"`
+	Revision   string            `json:"revision"` // optional caller-chosen 64-hex name; "" = random
+	AllowReuse bool              `json:"allowReuse,omitempty"`
+	Previous   string            `json:"previous"`
+	Files      map[string]string `json:"files"`
+	Selectors  []string          `json:"selectors"`
 	// From Direct and Block rules and domestic DNS domains; see Reduce.
 	Optional []string `json:"optional"`
 	Reduce   bool     `json:"reduce"`
 	Refresh  bool     `json:"refresh"`
 	File     string   `json:"file"`
+	// Emit empty runtime files when Reduce is true and no selector names this file.
+	DropUnreferenced bool `json:"dropUnreferenced,omitempty"`
 }
 
 type PreparedFile struct {
@@ -198,7 +201,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			return nil, errCanceled
 		}
 		target := filepath.Join(stage, name+".dat")
-		reduction, skips, err := reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce)
+		reduction, skips, err := reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce, request.DropUnreferenced)
 		var lacks MissingError
 		if err != nil && !downloaded && !errors.As(err, &lacks) && !errors.Is(err, errTooLarge) && !errors.Is(err, errCanceled) && err.Error() != "assets_unavailable" {
 			// The stored copy is damaged. Its validators would only tell that the server's file has not
@@ -216,7 +219,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			if ctx.Err() != nil {
 				return nil, errCanceled
 			}
-			reduction, skips, err = reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce)
+			reduction, skips, err = reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce, request.DropUnreferenced)
 		}
 		if errors.As(err, &lacks) {
 			// Name the codes from both files at once.
@@ -285,8 +288,8 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		return nil, errCanceled
 	}
 	reusePrevious := false
-	// Reuse previous only when the caller did not reserve an explicit revision name.
-	if request.Revision == "" && previousDir != "" {
+	// Reuse previous unless the caller pinned an explicit revision without opting into reuse.
+	if (request.Revision == "" || request.AllowReuse) && previousDir != "" {
 		var err error
 		if reusePrevious, err = sameAssetFiles(ctx, stage, previousDir); err != nil {
 			return nil, err

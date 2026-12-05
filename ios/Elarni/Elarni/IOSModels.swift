@@ -104,7 +104,8 @@ struct RoutingProfile: Identifiable {
   var reductionText: String {
     switch raw["reductionStatus"] as? String {
     case nil, "disabled": String(localized: "Off")
-    case "reduced": String(localized: "Reduced to the codes in use")
+    case "ready", "reduced": String(localized: "Reduced to the codes in use")
+    case "fullFileFallback": String(localized: "Using complete files: reduction could not preserve every reference.")
     case let message?: message
     }
   }
