@@ -318,7 +318,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         // A rule moved or removed elsewhere (an undo) closes its sheet.
         if (rule !in draft.rules(action)) { LaunchedEffect(Unit) { chip = null }; return@let }
         ModalBottomSheet({ chip = null }, Modifier.testTag("routing-chip-sheet")) {
-            ChipSheet(action, rule, RoutingExplain.editorView(action, rule, draft, labels), overview?.overlaps?.get(action to rule), draftFiles, busy, ::nameOf,
+            ChipSheet(action, rule, RoutingExplain.editorView(rule, draft.sites(action), labels), overview?.overlaps?.get(action to rule), draftFiles, busy, ::nameOf,
                 { to -> update(RoutingDraft.decode(encoded).move(action, to, rule)); chip = listOf(to.name, rule) },
                 { next -> update(RoutingDraft.decode(encoded).replace(action, rule, next)); chip = null },
                 { update(RoutingDraft.decode(encoded).remove(action, rule)); chip = null })
@@ -376,7 +376,8 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         item(key = "hint") { Subtle(tr(R.string.routing_lanes_hint)) }
         items(order, key = { "group:${it.name}" }) { action ->
             val rules = draft.rules(action)
-            val (named, singles) = rules.partition { RoutingExplain.editorView(action, it, draft, labels)?.listKind != null }
+            val sites = draft.sites(action)
+            val (named, singles) = rules.partition { RoutingExplain.editorView(it, sites, labels)?.listKind != null }
             val collapse = singles.size > SHOWN_SINGLES && action.name !in showAll
             var menu by remember { mutableStateOf(false) }
             Column(Modifier.fillMaxWidth().testTag("routing-editor-group:${action.name.lowercase()}").clip(RoundedCornerShape(16.dp))
@@ -400,7 +401,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 }
                 if (rules.isNotEmpty()) FlowRow(Modifier.padding(end = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     (named + if (collapse) singles.take(SHOWN_SINGLES) else singles).forEach { rule ->
-                        val view = RoutingExplain.editorView(action, rule, draft, labels)
+                        val view = RoutingExplain.editorView(rule, sites, labels)
                         val plain = view?.plain == true
                         RuleChip(view?.let(::ruleLabelText) ?: rule, if (plain) tr(R.string.routing_contains) else view?.let(::ruleSize), overview?.overlaps?.get(action to rule),
                             plain, "routing-editor-chip:${action.name.lowercase()}:$rule") { open(action, rule) }

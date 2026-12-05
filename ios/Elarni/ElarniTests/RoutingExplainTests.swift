@@ -226,8 +226,8 @@ final class RoutingExplainTests: XCTestCase {
     let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
     var draft = RoutingDraft(nil)
     draft.load(object)
-    let directView = RoutingWords.editorView(action: .direct, rule: "192.0.2.1", draft: draft, labels: labels)
-    let proxyView = RoutingWords.editorView(action: .proxy, rule: "192.0.2.1", draft: draft, labels: labels)
+    let directView = RoutingWords.editorView(rule: "192.0.2.1", sites: draft.sites(.direct), labels: labels)
+    let proxyView = RoutingWords.editorView(rule: "192.0.2.1", sites: draft.sites(.proxy), labels: labels)
     XCTAssertEqual(directView?.field, "sites")
     XCTAssertEqual(directView?.plain, true)
     XCTAssertEqual(proxyView?.field, "ips")
@@ -240,8 +240,8 @@ final class RoutingExplainTests: XCTestCase {
     let revData: RoutingOverviewData = try RoutingExplain.decode(RoutingExplain.request("routingOverview", payload: ["profile": reversed]))
     var revLabels: [RuleViewKey: RuleView] = [:]
     for group in revData.groups { for rule in group.rules { revLabels[RuleViewKey(field: rule.field, text: rule.text)] = rule } }
-    XCTAssertEqual(RoutingWords.editorView(action: .direct, rule: "192.0.2.1", draft: draft, labels: revLabels)?.plain, true)
-    XCTAssertEqual(RoutingWords.editorView(action: .proxy, rule: "192.0.2.1", draft: draft, labels: revLabels)?.plain, false)
+    XCTAssertEqual(RoutingWords.editorView(rule: "192.0.2.1", sites: draft.sites(.direct), labels: revLabels)?.plain, true)
+    XCTAssertEqual(RoutingWords.editorView(rule: "192.0.2.1", sites: draft.sites(.proxy), labels: revLabels)?.plain, false)
 
     // Chip detail meaning distinguishes IP-shaped site rule (plain substring match) from IP rule (address match).
     let described: RuleMeaning = try RoutingExplain.decode(RoutingExplain.request("routingDescribe", payload: ["rule": "192.0.2.1"]))

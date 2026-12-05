@@ -139,8 +139,8 @@ class RoutingPathTest {
         }"""))
         val labels = mutableMapOf<Pair<String, String>, PathRule>()
         sameTextOverview.groups.forEach { group -> group.rules.forEach { labels[it.field to it.text] = it } }
-        val directView = RoutingExplain.editorView(PathAction.Direct, "192.0.2.1", draft, labels)
-        val proxyView = RoutingExplain.editorView(PathAction.Proxy, "192.0.2.1", draft, labels)
+        val directView = RoutingExplain.editorView("192.0.2.1", draft.sites(PathAction.Direct), labels)
+        val proxyView = RoutingExplain.editorView("192.0.2.1", draft.sites(PathAction.Proxy), labels)
         assertEquals("sites", directView?.field); assertEquals(true, directView?.plain)
         assertEquals("ips", proxyView?.field); assertEquals(false, proxyView?.plain)
         val described = RoutingExplain.meaning(JSONObject("""{"form": "address", "address": "192.0.2.1", "valid": true}"""))

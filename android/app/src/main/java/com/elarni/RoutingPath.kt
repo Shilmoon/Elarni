@@ -154,8 +154,8 @@ object RoutingExplain {
 
     /** Resolves a draft rule's cached overview view by its stored field ("sites" vs "ips"), so identical text in a
      *  site field and an IP field never overwrite each other. */
-    fun editorView(action: PathAction, rule: String, draft: RoutingDraft, labels: Map<Pair<String, String>, PathRule>): PathRule? =
-        labels[draft.field(action, rule) to rule]
+    fun editorView(rule: String, sites: Set<String>, labels: Map<Pair<String, String>, PathRule>): PathRule? =
+        labels[(if (rule in sites) "sites" else "ips") to rule]
 
     /** Effective chip-sheet meaning: a plain rule stored in a site field (including IP-shaped text) always describes a
      *  substring site match rather than letting text-only routingDescribe classify it as an IP address. */

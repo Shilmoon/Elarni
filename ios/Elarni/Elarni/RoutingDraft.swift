@@ -99,10 +99,8 @@ struct RoutingDraft {
     return (lines(Self.key(action, network: false)) + lines(Self.key(action, network: true))).filter { seen.insert($0).inserted }
   }
 
-  /// Which field holds [rule] in [action]: "sites" or "ips".
-  func field(_ rule: String, in action: RuleAction) -> String {
-    lines(Self.key(action, network: false)).contains(rule) ? "sites" : "ips"
-  }
+  /// A group's site rules as a set: read once per group, it tells which stored field ("sites" or "ips") holds a rule.
+  func sites(_ action: RuleAction) -> Set<String> { Set(lines(Self.key(action, network: false))) }
 
   mutating func add(_ rule: String, to action: RuleAction, network: Bool) {
     let key = Self.key(action, network: network)

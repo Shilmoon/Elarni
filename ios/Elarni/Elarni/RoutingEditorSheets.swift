@@ -62,13 +62,15 @@ struct RoutingChipSheet: View {
     }
     .presentationDetents([fitted, .large], selection: $detent)
     .accessibilityIdentifier("routing.chipSheet")
-    .task {
+    .task(id: view?.plain) {
       // A read list shows its first entries; what is outside a list is said in words.
+      // The overview can arrive after the sheet opens: this runs again once it says whether the rule is plain.
       if view?.list != nil, let entries = try? await RoutingExplain.entries(rule: rule, files: files, limit: 4),
          entries.unread != true, entries.missing != true, let first = entries.examples, !first.isEmpty {
         examples = entries.inverted == true ? nil : (first + ((entries.count ?? 0) > first.count ? ["…"] : [])).joined(separator: " · ")
       }
       let described = view?.plain == true ? nil : (try? await RoutingExplain.describe(rule: rule, files: files))
+      if Task.isCancelled { return }
       if let meaning = RoutingWords.chipMeaning(rule: rule, view: view, described: described) { words = RoutingWords.meaning(meaning) }
     }
   }

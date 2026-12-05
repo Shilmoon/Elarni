@@ -105,7 +105,7 @@ struct RoutingEditor: View {
     } message: { Text("Changes to \(title) are not saved yet.") }
     .sheet(item: $chip) { selection in
       RoutingChipSheet(action: selection.action, rule: selection.rule,
-                       view: RoutingWords.editorView(action: selection.action, rule: selection.rule, draft: draft, labels: labels),
+                       view: RoutingWords.editorView(rule: selection.rule, sites: draft.sites(selection.action), labels: labels),
                        files: files,
                        overlap: overview?.overlap(selection.action, selection.rule), name: ruleName,
                        move: { draft.move(selection.rule, from: selection.action, to: $0) },
@@ -165,7 +165,8 @@ struct RoutingEditor: View {
   private var usedLists: [String: RuleAction] {
     var used: [String: RuleAction] = [:]
     for action in RuleAction.allCases {
-      for rule in draft.rules(action) where RoutingWords.editorView(action: action, rule: rule, draft: draft, labels: labels)?.list != nil {
+      let sites = draft.sites(action)
+      for rule in draft.rules(action) where RoutingWords.editorView(rule: rule, sites: sites, labels: labels)?.list != nil {
         used[rule] = used[rule] ?? action
       }
     }
@@ -224,8 +225,9 @@ struct RoutingEditor: View {
 
   private func chips(_ action: RuleAction) -> (named: [RuleChip], singles: [RuleChip]) {
     var named: [RuleChip] = [], singles: [RuleChip] = []
+    let sites = draft.sites(action)
     for rule in draft.rules(action) {
-      let view = RoutingWords.editorView(action: action, rule: rule, draft: draft, labels: labels)
+      let view = RoutingWords.editorView(rule: rule, sites: sites, labels: labels)
       let isPlain = view?.plain == true
       let chip = RuleChip(rule: rule, name: view.map { RoutingWords.label($0) } ?? rule,
                           detail: isPlain ? String(localized: "contains") : RoutingWords.size(view?.list), overlap: overview?.overlap(action, rule))

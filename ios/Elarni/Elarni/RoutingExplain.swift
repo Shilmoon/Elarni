@@ -461,8 +461,8 @@ enum RoutingWords {
 
   /// Resolves a draft rule's cached overview view by its stored field ("sites" vs "ips"), so identical text in a
   /// site field and an IP field never overwrite each other.
-  static func editorView(action: RuleAction, rule: String, draft: RoutingDraft, labels: [RuleViewKey: RuleView]) -> RuleView? {
-    labels[RuleViewKey(field: draft.field(rule, in: action), text: rule)]
+  static func editorView(rule: String, sites: Set<String>, labels: [RuleViewKey: RuleView]) -> RuleView? {
+    labels[RuleViewKey(field: sites.contains(rule) ? "sites" : "ips", text: rule)]
   }
 
   /// Effective chip-sheet meaning: a plain rule stored in a site field (including IP-shaped text) always describes a
