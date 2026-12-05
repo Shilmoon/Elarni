@@ -6,6 +6,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: geodata asset preparation and retirement now live in `Vendor/libXray/geo`
+  and are exposed through `libXray` `invoke` (`prepareRoutingAssets` and `retireRoutingAssets`),
+  with root containment, symlink refusal, pre-allocation record bounds, cancellation checks and
+  canonical `reductionStatus` constants.
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
 - **Server tests make fewer connections to one server in a row.** Choosing the fastest server

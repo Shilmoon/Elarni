@@ -2,7 +2,9 @@ package geo
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -445,5 +447,74 @@ func TestCountGeoDataCountsRulesAndAttributes(t *testing.T) {
 	}
 	if CountGeoData(dir, "geosite", "domain") == nil {
 		t.Fatal("invalid geodata counted")
+	}
+}
+
+func TestReduceFileRejectsOversizedKeptRecordWithoutAllocating(t *testing.T) {
+	dir := t.TempDir()
+	const filler = 66 << 20
+	writeSparse := func(name string, head []byte) string {
+		path := filepath.Join(dir, name)
+		file, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		framing := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.BytesType), uint64(len(head)+filler))
+		_, err = file.Write(slices.Concat(framing, head))
+		if err := errors.Join(err, file.Truncate(int64(len(framing)+len(head)+filler)), file.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	// Wanted record with leading code: refuses before reading the 66 MiB payload.
+	leading := protowire.AppendVarint(protowire.AppendTag(field(nil, 1, []byte("BIG")), 15, protowire.BytesType), filler)
+	srcLeading := writeSparse("leading.dat", leading)
+	// Record without leading code (unknown field first): also refuses before allocating.
+	nonLeading := protowire.AppendVarint(protowire.AppendTag(varintField(nil, 7, 1), 15, protowire.BytesType), filler)
+	srcNonLeading := writeSparse("nonleading.dat", nonLeading)
+	for _, tc := range []struct{ src, sel string }{{srcLeading, "geosite:big"}, {srcNonLeading, "geosite:test"}} {
+		target := filepath.Join(dir, filepath.Base(tc.src)+".out")
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, _, err := ReduceFile("geosite", tc.src, target, []string{tc.sel}, nil, true)
+		runtime.ReadMemStats(&after)
+		if err == nil || err.Error() != "input_too_large" {
+			t.Fatalf("%s: got %v, want input_too_large", tc.src, err)
+		}
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8<<20 {
+			t.Fatalf("%s: allocated %d MiB for oversized record", tc.src, allocated>>20)
+		}
+		if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: left target behind", tc.src)
+		}
+	}
+}
+
+type cancelAfterReader struct {
+	r      io.Reader
+	reads  int
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterReader) Read(p []byte) (int, error) {
+	c.reads++
+	if c.reads == 2 {
+		c.cancel()
+	}
+	return c.r.Read(p)
+}
+
+func TestTrimChecksCancellationEvery1024Records(t *testing.T) {
+	var data []byte
+	for i := range 2500 {
+		rec, _ := proto.Marshal(&geodata.GeoSite{Code: fmt.Sprintf("C%04d", i),
+			Domain: []*geodata.Domain{{Value: fmt.Sprintf("d%04d.example.com", i), Type: geodata.Domain_Full}}})
+		data = field(data, 1, rec)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &cancelAfterReader{r: bytes.NewReader(data), cancel: cancel}
+	if _, err := trim(ctx, "geosite", r, int64(len(data)), io.Discard, []string{"geosite:c0000"}, nil, true); !errors.Is(err, errCanceled) {
+		t.Fatalf("got %v, want canceled", err)
 	}
 }

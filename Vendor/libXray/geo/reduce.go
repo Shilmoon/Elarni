@@ -3,6 +3,7 @@ package geo
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"maps"
@@ -21,11 +22,17 @@ const (
 	MaxSourceBytes = 256 << 20
 	// Records up to this size are read whole; larger ones a selector does not name are skipped by their leading code.
 	smallRecord = 64 << 10
+
+	// Canonical reductionStatus values shared across all platforms.
+	ReductionReady            = "ready"
+	ReductionDisabled         = "disabled"
+	ReductionFullFileFallback = "fullFileFallback"
 )
 
 var (
 	errInvalid  = errors.New("invalid_geodata")
 	errTooLarge = errors.New("input_too_large")
+	errCanceled = errors.New("canceled")
 )
 
 // MissingError lists the selectors whose codes a file lacks although a rule needs them.
@@ -44,7 +51,7 @@ func Reduce(name string, data []byte, selectors, optional []string, reduce bool)
 		return nil, "", nil, errInvalid
 	}
 	var kept bytes.Buffer
-	result, err := trim(name, bytes.NewReader(data), int64(len(data)), &kept, selectors, optional, reduce)
+	result, err := trim(context.Background(), name, bytes.NewReader(data), int64(len(data)), &kept, selectors, optional, reduce)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -59,7 +66,14 @@ func Reduce(name string, data []byte, selectors, optional []string, reduce bool)
 // reading the source one record at a time. A source over MaxSourceBytes and a result over
 // MaxFileBytes fail with input_too_large. A failure leaves no target.
 func ReduceFile(name, source, target string, selectors, optional []string, reduce bool) (status string, skipped []string, err error) {
-	in, err := os.Open(source)
+	return reduceFile(context.Background(), name, source, target, selectors, optional, reduce)
+}
+
+func reduceFile(ctx context.Context, name, source, target string, selectors, optional []string, reduce bool) (status string, skipped []string, err error) {
+	if ctx.Err() != nil {
+		return "", nil, errCanceled
+	}
+	in, err := openNoFollow(source)
 	if err != nil {
 		return "", nil, errors.New("assets_unavailable")
 	}
@@ -89,9 +103,11 @@ func ReduceFile(name, source, target string, selectors, optional []string, reduc
 	}()
 	buffered := bufio.NewWriterSize(out, 64<<10)
 	w := &capped{w: buffered, left: MaxFileBytes}
-	result, err := trim(name, in, info.Size(), w, selectors, optional, reduce)
+	result, err := trim(ctx, name, in, info.Size(), w, selectors, optional, reduce)
 	if err == nil && result.whole {
-		if _, err = in.Seek(0, io.SeekStart); err == nil {
+		if ctx.Err() != nil {
+			err = errCanceled
+		} else if _, err = in.Seek(0, io.SeekStart); err == nil {
 			_, err = io.Copy(w, in)
 		}
 	}
@@ -105,7 +121,7 @@ func ReduceFile(name, source, target string, selectors, optional []string, reduc
 		err = out.Sync()
 	}
 	var missing MissingError
-	if err != nil && !errors.Is(err, errInvalid) && !errors.Is(err, errTooLarge) && !errors.As(err, &missing) {
+	if err != nil && !errors.Is(err, errInvalid) && !errors.Is(err, errTooLarge) && !errors.Is(err, errCanceled) && !errors.As(err, &missing) {
 		err = errors.New("assets_unavailable")
 	}
 	return result.status, result.skipped, err
@@ -135,14 +151,14 @@ type trimmed struct {
 }
 
 // trim reads the size-byte geofile r and writes to w the records the selectors name.
-func trim(name string, r io.Reader, size int64, w io.Writer, selectors, optional []string, reduce bool) (trimmed, error) {
+func trim(ctx context.Context, name string, r io.Reader, size int64, w io.Writer, selectors, optional []string, reduce bool) (trimmed, error) {
 	if name != "geoip" && name != "geosite" {
 		return trimmed{}, errInvalid
 	}
 	wanted := map[string]bool{} // code -> whether a missing record is an error
-	status := "disabled"
+	status := ReductionDisabled
 	if reduce {
-		status = "ready"
+		status = ReductionReady
 	}
 	for i, selector := range append(slices.Clip(selectors), optional...) {
 		// Xray reads a leading ! on an IP rule like one before the code.
@@ -150,7 +166,7 @@ func trim(name string, r io.Reader, size int64, w io.Writer, selectors, optional
 		// Xray reads ext-site: and ext-domain: from the named file as it does ext:.
 		if prefix, _, _ := strings.Cut(bare, ":"); slices.Contains([]string{"ext", "ext-ip", "ext-site", "ext-domain"}, prefix) {
 			reduce = false
-			status = "fullFileFallback"
+			status = ReductionFullFileFallback
 		}
 		if suffix, ok := strings.CutPrefix(strings.ToLower(bare), name+":"); ok {
 			code, _, _ := strings.Cut(strings.TrimLeft(suffix, "!"), "@")
@@ -161,9 +177,12 @@ func trim(name string, r io.Reader, size int64, w io.Writer, selectors, optional
 		}
 	}
 	reducing := reduce && len(wanted) > 0
-	records := recordReader{in: bufio.NewReaderSize(r, 64<<10), left: size}
+	records := recordReader{in: bufio.NewReaderSize(r, 64<<10), left: size, maxRead: MaxFileBytes}
 	seen := map[string]bool{}
-	for {
+	for count := 0; ; count++ {
+		if count&1023 == 0 && ctx.Err() != nil {
+			return trimmed{}, errCanceled
+		}
 		err := records.next()
 		if err == io.EOF {
 			break
@@ -178,7 +197,7 @@ func trim(name string, r io.Reader, size int64, w io.Writer, selectors, optional
 			code = leading
 		} else {
 			if record, err = records.read(); err != nil {
-				return trimmed{}, errInvalid
+				return trimmed{}, err
 			}
 			raw, ok := recordCode(record)
 			if !ok {
@@ -198,7 +217,7 @@ func trim(name string, r io.Reader, size int64, w io.Writer, selectors, optional
 		}
 		if record == nil {
 			if record, err = records.read(); err != nil {
-				return trimmed{}, errInvalid
+				return trimmed{}, err
 			}
 			// The leading code may not be the one proto.Unmarshal keeps.
 			if raw, ok := recordCode(record); !ok || strings.ToLower(raw) != code {
@@ -216,6 +235,9 @@ func trim(name string, r io.Reader, size int64, w io.Writer, selectors, optional
 				return trimmed{}, err
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return trimmed{}, errCanceled
 	}
 	if len(seen) == 0 {
 		return trimmed{}, errInvalid
@@ -243,10 +265,11 @@ func trim(name string, r io.Reader, size int64, w io.Writer, selectors, optional
 // recordReader reads the records (field 1) of a GeoIPList or GeoSiteList one at a time,
 // skipping other fields as proto.Unmarshal skips unknown ones.
 type recordReader struct {
-	in   *bufio.Reader
-	left int64 // input bytes not yet consumed
-	size int   // the current record's length
-	buf  []byte
+	in      *bufio.Reader
+	left    int64 // input bytes not yet consumed
+	size    int   // the current record's length
+	maxRead int   // if > 0, refuse records larger than this before allocating
+	buf     []byte
 }
 
 func (r *recordReader) next() error {
@@ -288,6 +311,9 @@ func (r *recordReader) leadingCode() (string, bool) {
 
 // read returns the current record whole, in a buffer the next read reuses.
 func (r *recordReader) read() ([]byte, error) {
+	if r.maxRead > 0 && r.size > r.maxRead {
+		return nil, errTooLarge
+	}
 	if cap(r.buf) < r.size {
 		r.buf = make([]byte, r.size)
 	}
