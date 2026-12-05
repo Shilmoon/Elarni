@@ -1085,8 +1085,8 @@ func TestAdvancedShareAndClashFieldsSurviveImport(t *testing.T) {
 		name, input string
 		expected    map[string]any
 	}{
-		{"TLS and XHTTP link", "vless://00000000-0000-4000-8000-000000000001@upload.example.com:443?encryption=" + url.QueryEscape(encryption) + "&security=tls&sni=front.example.com&alpn=h2%2Chttp%2F1.1&fp=chrome&ech=AA%3D%3D&pcs=" + strings.Repeat("01", 32) + "&vcn=front.example.com&type=xhttp&path=%2Fup&mode=auto&extra=" + url.QueryEscape(extra), map[string]any{
-			"settings.encryption": encryption, "streamSettings.tlsSettings.serverName": "front.example.com", "streamSettings.tlsSettings.alpn": []any{"h2", "http/1.1"}, "streamSettings.tlsSettings.echConfigList": "AA==", "streamSettings.tlsSettings.pinnedPeerCertSha256": strings.Repeat("01", 32), "streamSettings.tlsSettings.verifyPeerCertByName": "front.example.com",
+		{"TLS and XHTTP link", "vless://00000000-0000-4000-8000-000000000001@upload.example.com:443?encryption=" + url.QueryEscape(encryption) + "&security=tls&sni=front.example.com&alpn=h2%2Chttp%2F1.1&fp=chrome&ech=" + url.QueryEscape("AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA==") + "&pcs=" + strings.Repeat("01", 32) + "&vcn=front.example.com&type=xhttp&path=%2Fup&mode=auto&extra=" + url.QueryEscape(extra), map[string]any{
+			"settings.encryption": encryption, "streamSettings.tlsSettings.serverName": "front.example.com", "streamSettings.tlsSettings.alpn": []any{"h2", "http/1.1"}, "streamSettings.tlsSettings.echConfigList": "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA==", "streamSettings.tlsSettings.pinnedPeerCertSha256": strings.Repeat("01", 32), "streamSettings.tlsSettings.verifyPeerCertByName": "front.example.com",
 			"streamSettings.xhttpSettings.path": "/up", "streamSettings.xhttpSettings.extra.headers.X-Fixture": "preserved", "streamSettings.xhttpSettings.extra.downloadSettings.address": "download.example.com", "streamSettings.xhttpSettings.extra.xmux.maxConcurrency": "2-4",
 		}},
 		{"VLESS gRPC URL", "vless://00000000-0000-4000-8000-000000000001@edge.example.com:443?security=tls&sni=tls.example.com&alpn=h2&type=grpc&serviceName=fixture%2Fservice&authority=virtual.example.com&mode=multi", map[string]any{
@@ -1104,7 +1104,7 @@ func TestAdvancedShareAndClashFieldsSurviveImport(t *testing.T) {
    uuid: 00000000-0000-4000-8000-000000000001
    tls: true
    servername: front.example.com
-   ech-opts: {enable: true, config: AA==}
+   ech-opts: {enable: true, config: AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA==}
    network: xhttp
    xhttp-opts:
      path: /up
@@ -1120,7 +1120,7 @@ func TestAdvancedShareAndClashFieldsSurviveImport(t *testing.T) {
        servername: download-front.example.com
        path: /down
 `, map[string]any{
-			"streamSettings.tlsSettings.echConfigList": "AA==", "streamSettings.xhttpSettings.sessionIDKey": "X-Session", "streamSettings.xhttpSettings.xmux.maxConcurrency": "2-4", "streamSettings.xhttpSettings.xmux.hKeepAlivePeriod": float64(20), "streamSettings.xhttpSettings.downloadSettings.address": "download.example.com", "streamSettings.xhttpSettings.downloadSettings.tlsSettings.serverName": "download-front.example.com", "streamSettings.xhttpSettings.downloadSettings.xhttpSettings.path": "/down",
+			"streamSettings.tlsSettings.echConfigList": "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA==", "streamSettings.xhttpSettings.sessionIDKey": "X-Session", "streamSettings.xhttpSettings.xmux.maxConcurrency": "2-4", "streamSettings.xhttpSettings.xmux.hKeepAlivePeriod": float64(20), "streamSettings.xhttpSettings.downloadSettings.address": "download.example.com", "streamSettings.xhttpSettings.downloadSettings.tlsSettings.serverName": "download-front.example.com", "streamSettings.xhttpSettings.downloadSettings.xhttpSettings.path": "/down",
 		}},
 		{"Clash SS TLS", `proxies:
  - {name: fixture, type: ss, server: 127.0.0.1, port: 443, cipher: chacha20-ietf-poly1305, password: fixture, tls: true, servername: front.example.com}
@@ -1512,9 +1512,10 @@ func TestClashECHWithoutAConfigListIsRefused(t *testing.T) {
 			t.Errorf("%s: imported without its ECH", name)
 		}
 	}
+	const validECH = "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA=="
 	for input, want := range map[string]string{
-		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, tls: true, servername: front.example.com, ech-opts: {enable: true, config: AEX+DQBB}}": "AEX+DQBB",
-		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, " + ech + "}":                                                                          "",
+		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, tls: true, servername: front.example.com, ech-opts: {enable: true, config: " + validECH + "}}": validECH,
+		"{name: f, type: vless, server: 127.0.0.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, " + ech + "}":                                                                                  "",
 	} {
 		imported, err := ImportClientProfiles("proxies:\n - " + input + "\n")
 		if err != nil {

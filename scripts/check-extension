@@ -136,19 +136,29 @@ def main(argv=None):
             return 0
         preflight(path, fixture, args.disposable_machine)
     require(platform.system() == "Darwin" and platform.machine() == "arm64", "build requires Apple Silicon macOS")
-    for tool in ("xcodebuildmcp", "xcrun"):
-        require(shutil.which(tool) is not None, "missing prerequisite: " + tool)
     output = ROOT / ".build/macos-acceptance"
     output.mkdir(parents=True, exist_ok=True)
     options = {"projectPath": str(ROOT / "macos/Runner.xcodeproj"),
                "scheme": "ExtensionIntegration", "configuration": "Debug"}
     if args.build_only:
-        options.update(derivedDataPath=str(output / "unsigned"), buildForTesting=True, arch="arm64",
-                       extraArgs=["ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO"])
-        result = subprocess.call(["xcodebuildmcp", "macos", "build", "--json", json.dumps(options)], cwd=ROOT)
+        if shutil.which("xcodebuildmcp") is not None:
+            options.update(derivedDataPath=str(output / "unsigned"), buildForTesting=True, arch="arm64",
+                           extraArgs=["ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO"])
+            result = subprocess.call(["xcodebuildmcp", "macos", "build", "--json", json.dumps(options)], cwd=ROOT)
+        else:
+            require(shutil.which("xcodebuild") is not None, "missing prerequisite: xcodebuild")
+            result = subprocess.call([
+                "xcodebuild", "-quiet", "-project", str(ROOT / "macos/Runner.xcodeproj"),
+                "-scheme", "ExtensionIntegration", "-configuration", "Debug",
+                "-derivedDataPath", str(output / "unsigned"),
+                "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "CODE_SIGNING_ALLOWED=NO",
+                "build-for-testing",
+            ], cwd=ROOT)
         if result == 0:
             print("BUILD ONLY: compiled all installed cases; executed 0. Runtime acceptance remains pending.")
         return result
+    for tool in ("xcodebuildmcp", "xcrun"):
+        require(shutil.which(tool) is not None, "missing prerequisite: " + tool)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run = output / ("run-" + stamp + "-" + uuid.uuid4().hex[:8])
     run.mkdir(mode=0o700)

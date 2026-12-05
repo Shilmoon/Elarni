@@ -40,8 +40,8 @@ func NewTCPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 
 func newTCPResolver(config *ResolverProto, dialer *finalmask.Dialer, timeout time.Duration) (*TCPResolver, error) {
 	// Elarni: without a worker no query would be taken, and Send would wait until Close
-	if config.Worker < 1 {
-		return nil, errors.New("invalid worker")
+	if config.Worker < 1 || config.Worker > maxResolverWorkers {
+		return nil, errors.New("invalid worker: ", config.Worker)
 	}
 	dest, err := net.ParseDestination("tcp:" + config.Addr)
 	if err != nil {

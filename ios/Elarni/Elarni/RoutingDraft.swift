@@ -187,7 +187,11 @@ struct RoutingDraft {
     let entries = hosts.map { ($0.host.trimmingCharacters(in: .whitespacesAndNewlines), $0.address.trimmingCharacters(in: .whitespacesAndNewlines)) }
     saved["DnsHosts"] = Dictionary(entries, uniquingKeysWith: { first, _ in first })
     for alias in ["FakeDns", "RemoteDNSIp", "DomesticDNSIp", "RemoteDns", "DomesticDns"] { saved.removeValue(forKey: alias) }
-    if !explicitDNS { saved.removeValue(forKey: "DomesticDNSDomains") }
+    if explicitDNS {
+      if !(saved["DomesticDNSDomains"] is [String]) { saved["DomesticDNSDomains"] = [String]() }
+    } else {
+      saved.removeValue(forKey: "DomesticDNSDomains")
+    }
     return saved
   }
 

@@ -16,6 +16,7 @@ import 'package:elarni/main.dart'
         defaultQuitDesktopTimeout,
         quitDesktop,
         showWindowForQuit;
+import 'package:elarni/system_proxy.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -79,6 +80,34 @@ void main() {
     expect(calls, ['release', 'close']);
     expect(response, AppExitResponse.exit);
   });
+
+  test(
+    'a proxy release that hangs or throws still runs close and lets the app exit',
+    () async {
+      final hungCalls = <String>[];
+      final hungResponse = await quitDesktop(
+        () {
+          hungCalls.add('release');
+          return Completer<void>().future;
+        },
+        () async => hungCalls.add('close'),
+        timeout: const Duration(milliseconds: 20),
+      );
+      expect(hungCalls, ['release', 'close']);
+      expect(hungResponse, AppExitResponse.exit);
+
+      final failCalls = <String>[];
+      final failResponse = await quitDesktop(
+        () async {
+          failCalls.add('release');
+          throw StateError('gsettings hung');
+        },
+        () async => failCalls.add('close'),
+      );
+      expect(failCalls, ['release', 'close']);
+      expect(failResponse, AppExitResponse.exit);
+    },
+  );
 
   test(
     'a quit asks the window first, and only then gives the proxy back',
@@ -949,6 +978,177 @@ void main() {
       },
     );
   });
+
+  test(
+    'real quitDesktop + DesktopProxy.dispose stops the running core even when SystemProxySession hangs on releaseSystemProxy',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('elarni-quit-order-');
+      addTearDown(() => temp.delete(recursive: true));
+      final socksProbe = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final socksPort = socksProbe.port;
+      await socksProbe.close();
+      final httpProbe = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final httpPort = httpProbe.port;
+      await httpProbe.close();
+
+      ServerSocket? socksServer;
+      ServerSocket? httpServer;
+      addTearDown(() async {
+        await socksServer?.close();
+        await httpServer?.close();
+      });
+
+      final os = _HangingSystemProxy();
+      final session = SystemProxySession(
+        os,
+        File('${temp.path}/system-proxy.json'),
+      );
+
+      var committed = <String, Object?>{
+        ...DesktopCatalog.empty(),
+        'selectedNodeId': 'node-a',
+        'settings': {
+          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
+          'xrayTunEnabled': false,
+          'systemProxyEnabled': true,
+          'httpInboundEnabled': true,
+          'socksPort': socksPort,
+          'httpPort': httpPort,
+          'logLevel': 'none',
+        },
+        'subscriptions': [
+          {
+            'id': 'local',
+            'name': 'Local',
+            'status': 'ready',
+            'format': 'source',
+            'nodes': [
+              {
+                'id': 'node-a',
+                'name': 'Node A',
+                'protocol': 'SOCKS',
+                'transport': 'tcp',
+                'security': 'none',
+                'format': 'xrayProfile',
+                'configurationRevision': 'cfg-a',
+                'config': {
+                  'outbounds': [
+                    {
+                      'tag': 'proxy',
+                      'protocol': 'socks',
+                      'settings': {
+                        'servers': [
+                          {'address': '127.0.0.1', 'port': 1080},
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      };
+      var revision = 1;
+      var coreKilled = false;
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        systemProxy: session,
+        coreFailover: false,
+        replyTimeout: const Duration(seconds: 2),
+        helperExitGrace: const Duration(milliseconds: 50),
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {
+              'revision': '$revision',
+              'catalog': {'version': 1, 'committed': committed},
+            };
+          }
+          if (method == 'saveCatalog') {
+            committed = Map<String, Object?>.from(
+              (payload['catalog'] as Map)['committed'] as Map,
+            );
+            revision++;
+            return {'revision': '$revision'};
+          }
+          return {'revision': '$revision'};
+        },
+        platformIO: (_, _) async => {},
+        domainIO: (operation, payload) async {
+          if (operation == 'compileTunnel' || operation == 'compileProfile') {
+            return {
+              'configUtf8': jsonEncode({
+                'inbounds': <Object?>[],
+                'outbounds': [
+                  {'tag': 'proxy', 'protocol': 'freedom'},
+                ],
+              }),
+            };
+          }
+          if (operation == 'profileEndpoints') {
+            return {'endpoints': <Object?>[]};
+          }
+          if (operation == 'prepareConfig') {
+            return {'config': payload['config']};
+          }
+          return {};
+        },
+        startProcess: (_) async => _QuitFakeCore(
+          onRun: () async {
+            socksServer ??= await ServerSocket.bind(
+              InternetAddress.loopbackIPv4,
+              socksPort,
+            );
+            httpServer ??= await ServerSocket.bind(
+              InternetAddress.loopbackIPv4,
+              httpPort,
+            );
+          },
+          onKill: () => coreKilled = true,
+        ),
+      );
+
+      expect(await proxy.control.connect(), 'connected');
+      expect(os.pointedPort, httpPort);
+
+      // Hang the OS proxy restore queue forever on quit.
+      os.hangNextRead = true;
+      var disposeCompleted = false;
+      final started = DateTime.now();
+      final response = await quitDesktop(
+        proxy.releaseSystemProxy,
+        () async {
+          await proxy.dispose();
+          disposeCompleted = true;
+        },
+        timeout: const Duration(milliseconds: 200),
+      );
+      expect(response, AppExitResponse.exit);
+      expect(
+        coreKilled,
+        isTrue,
+        reason:
+            'DesktopProxy.dispose must tear down the core even when releaseSystemProxy hung',
+      );
+      expect(
+        disposeCompleted,
+        isTrue,
+        reason:
+            'DesktopProxy.dispose must finish reaping instead of blocking on _syncSystemProxy behind a hung proxy queue',
+      );
+      expect(
+        DateTime.now().difference(started),
+        lessThan(const Duration(seconds: 2)),
+      );
+    },
+  );
 }
 
 class _FakeQuitSessionProcess implements Process {
@@ -1019,4 +1219,85 @@ class _FakeQuitSessionProcess implements Process {
     if (!_exit.isCompleted) _exit.complete(0);
     return true;
   }
+}
+
+final class _HangingSystemProxy implements SystemProxy {
+  int? pointedPort;
+  bool hangNextRead = false;
+
+  @override
+  Future<ProxySettings> read() {
+    if (hangNextRead) return Completer<ProxySettings>().future;
+    return Future.value({'port': pointedPort});
+  }
+
+  @override
+  Future<void> point(int port, List<String> direct) async {
+    pointedPort = port;
+  }
+
+  @override
+  Future<void> write(ProxySettings settings) async {
+    pointedPort = settings['port'] as int?;
+  }
+
+  @override
+  bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
+
+  @override
+  bool matchesPoint(ProxySettings settings, int port, List<String> direct) =>
+      settings['port'] == port;
+}
+
+final class _QuitFakeCore implements Process {
+  _QuitFakeCore({required this.onRun, required this.onKill});
+  final Future<void> Function() onRun;
+  final void Function() onKill;
+  final _output = StreamController<List<int>>();
+  final _exit = Completer<int>();
+
+  @override
+  late final IOSink stdin = _QuitSink((line) async {
+    final request = jsonDecode(line) as Map;
+    if (request['method'] == 'runXrayFromJson') {
+      await onRun();
+      _output.add(utf8.encode('${jsonEncode({'success': true, 'data': {}})}\n'));
+      return;
+    }
+    _output.add(utf8.encode('${jsonEncode({'success': true, 'data': {}})}\n'));
+    kill();
+  });
+  @override
+  Stream<List<int>> get stdout => _output.stream;
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  Future<int> get exitCode => _exit.future;
+  @override
+  int get pid => 1;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    onKill();
+    if (!_exit.isCompleted) {
+      _exit.complete(0);
+      unawaited(_output.close());
+    }
+    return true;
+  }
+}
+
+final class _QuitSink implements IOSink {
+  _QuitSink(this._onLine);
+  final Future<void> Function(String) _onLine;
+  @override
+  void writeln([Object? object = '']) {
+    unawaited(_onLine('$object'));
+  }
+
+  @override
+  Future<void> flush() async {}
+  @override
+  Future<void> close() async {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

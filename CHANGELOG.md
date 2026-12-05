@@ -224,6 +224,21 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Rust tests and other development builds keep only line tables for debugging
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+- For contributors: hardened release publication, CI supply-chain pinning, and test gates —
+  `scripts/release_draft.py` cryptographically verifies `SHA256SUMS.sig` against the pinned Ed25519
+  public keys in `Vendor/libXray/update/update.go`, validates updater filenames and APK
+  `versionName`/`versionCode`, requires a pinned `ELARNI_APK_CERT_SHA256` fingerprint, and verifies
+  the detached `.intoto.jsonl` bundle structurally and via `gh attestation verify --bundle` for the
+  exact build attempt; `.github/workflows/release.yml` enforces `refs/heads/main` and non-skipped
+  success across every required platform and server-core check job; `scripts/check-linux-container`
+  pins `ubuntu:22.04` by digest and verifies `mise` and `rustup` downloads by SHA-256 instead of
+  piping `curl` to `sh`; upstream server-core compatibility checks run on ephemeral GitHub-hosted
+  runners with cached executables rehashed and `GITHUB_TOKEN`/`GH_TOKEN` stripped from execution
+  environments; CI runs `ElarniTests` (plus `ElarniUITests` on `main`, manual runs, and `ios/` PRs)
+  on iOS Simulator, scans `govulncheck` across `linux`, `windows`, and `darwin` via a host-built
+  scanner, expands Go and race suites (including `libXray/update`, `app/observatory`, and `quic-go`
+  `internal/ackhandler`), validates `third_party/modifications.json` (including `ipstack`) via
+  `scripts/modifications_test.py`, and tracks GitHub Actions updates in `.github/dependabot.yml`.
 
 ### Fixed
 
@@ -231,6 +246,114 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   now label the underlying country or list as "Not <name>" instead of raw text, `routingCheck`
   strips a trailing IDNA full stop (`。`, `．`, `｡`), `routingDescribe` reports `kind` on `ext:` /
   `ext-ip:` rules, and `routingOverview` reports `plain` using Xray's case-sensitive prefixes.
+- Xray-core runtime and transports: bounded TLS/dispatcher sniffer caching to 64 KiB even on a
+  single oversized batch while preserving FIFO overflow and data-with-EOF reads; failed closed when
+  `disableSystemRoot` or custom roots fail to load, isolated persistent per-policy session caches
+  (disabling resumption for pinned or alternate-name profiles), and enforced uTLS version and TLS 1.2
+  cipher-suite policies post-handshake without altering browser ClientHello fingerprints; rejected
+  VMess `AuthenticatedLength` on both outbound and inbound paths and returned `ErrNonceExhausted`
+  without panicking on invalid/exhausted AEAD nonces; fixed HTTPUpgrade buffered reader
+  slicing/concurrency, WebSocket early-data single-flight writes and pre-dial deadlines, VLESS
+  `testpre` context/shutdown deadlocks, VLESS encryption padding overflow, `geodata.FilterIPs` index
+  mismatches, loopback hop overflow, SS-2022 UDP pre-auth purity, FinalMask/FakeDNS/Freedom/REALITY
+  bounds and cleanup (dropping oversized custom UDP mask packets cleanly), `sendThrough` CIDR
+  validation, SRV/TXT resolver/error handling, and monotonic flight-recorder GC CPU timing.
+- `libXray`: scoped opened-connection reset/cut passes (including multi-pass desktop settling) to an
+  active `TunnelGeneration` (aborting with nil `outside` on mid-pass stop, restart, or per-app gate
+  reload) and eliminated `keptOpened` map races and Linux executable basename spoofing.
+- ShadowQUIC: enforced strict JLS authentication across 1-RTT, 0-RTT early data, and `request_reply`
+  transitions; pre-bound Go's loopback UDP socket before SOCKS5 `UDP ASSOCIATE` with peer-port
+  filtering on both sides; bounded iOS QUIC transport memory, atomic per-frame UDP stream budgets
+  held through delivery, shared per-message nested `SDecode` budgets, derived/configurable QUIC
+  connect timeout, and generation-checked RAII context-ID claim cleanup without dropping overflow
+  prelude datagrams.
+- iOS and macOS: require local device authentication on iOS AppIntents (`ConnectionControlIntent`,
+  `ConnectIntent`, `DisconnectIntent`, `ToggleConnectionIntent`) and require user confirmation for
+  external `elarni://connect`, `open`, and `toggle` URLs while keeping authenticated AppIntents
+  direct; publish iOS live connection state with boot-session UUID and monotonic heartbeat leases in
+  the App Group so widgets and Control Center read shared state without `loadAllFromPreferences()`
+  and expire stale sessions to "Status unavailable" after an unclean provider exit or reboot.
+- iOS and macOS: protect tunnel DNS and FakeDNS prefixes from user `excludedRoutes`, omit IPv6
+  tunnel settings and `2001:2::1` when IPv6 is unrouted, and reject plans with no reachable DNS
+  resolver; exclude App Group `Logs/`, `Diagnostics/`, `Routing/Assets/`, and `Routing/Revisions/`
+  from backups while reconciling missing geofiles back to pending after restore and regenerating
+  missing Keychain inbound credentials (`errSecItemNotFound`) without clobbering locked Keychains;
+  preserve empty `DomesticDNSDomains` in `RoutingDraft.composed()`, stream bounded file imports,
+  scope QR caches to view state, serialize and generation-fence macOS `moveOpenedConnections()`
+  across teardown, add backoff and incremental persistence to iOS expiry reminders, harden ICMP and
+  network probe cancellation, and remove unused iOS ATS exceptions and legacy macOS plist copy.
+- Android: route external `ACTION_SEND` text and stream imports behind the confirmation dialog;
+  harden lock-screen controls by gating Quick Settings tile taps behind `unlockAndRun`, scrubbing
+  the cached server name on lock and stop-listening transitions, honoring `connectsWithoutApp()` for
+  Local-Proxy tiles, requiring authentication on API 31+ notification Disconnect actions, omitting
+  the direct notification Disconnect action on API 30, and rejecting direct `DISCONNECT` service
+  intents while a secure keyguard is locked.
+- Android: hand off contended `BroadcastReceiver` `goAsync()` work to durable
+  `BroadcastWorkJobService` (`JobScheduler`) jobs before finishing `PendingResult` (keeping the
+  post-update reconnect marker intact until connect handoff completes); stage update APKs in
+  `filesDir/update`, scope cached update state to the configured feed URL, and treat missing staged
+  APKs as re-downloadable; mark copied device IDs and shared configs sensitive, mask
+  `externalControlKey` behind a Show/Hide toggle with reference-counted `FLAG_SECURE`, prefer the
+  active physical or VPN underlay Wi-Fi network over secondary Dual-STA callbacks while
+  re-evaluating on default-network changes, guard malformed subscription URLs and `replaceNodeConfig`
+  refusals, and release the Camera2 preview `Surface` when `QRScanner` tears down.
+- Untrusted client profiles, share-link conversion, and raw core startup/probe/reload now reject
+  duplicate JSON object keys at the token layer before struct merging, disable and reject `xdrive`
+  and unsafe `finalmask` transports (`realm`, `xicmp`, `xdns`, UDP `header-custom`, and `noise`
+  scripts), require valid RFC 9460 static Base64 `echConfigList` payloads (rejecting dynamic
+  resolver URIs), track `echSockopt.dialerProxy` across dependency and per-app chaining checks, and
+  enforce cross-platform parity on `customSockopt`, `sockopt.interface`, `tproxy`,
+  `useSystemHosts`, external geodata, Unix sockets, and explicit WireGuard `noKernelTun: true`.
+- Observatory and burst observatory configurations now reject untrusted direct `connectivity`
+  checks, non-`HEAD`/`GET` methods, non-public probe URLs, non-client outbound selectors, excessive
+  sampling/overflowing intervals, and nil-request or sub-10s probe loops across Go and Rust.
+- Provider profile compilation now binds remote plain-IP DNS, IP-literal DoH (including forwarded
+  MX/TXT port-53 lookups), and DoH bootstrap queries directly to the effective proxy or balancer
+  in first-match order before provider `DIRECT`/`MATCH,DIRECT` rules while preserving inherited
+  provider DNS.
+- Hardened Xray config and share/Clash import-export parsers: rejected IPv4-mapped IPv6
+  `sendThrough` CIDRs, bounded REALITY `spiderX`/`spiderY`, VLESS `testseed`/`testpre`, XDNS
+  workers/congestion, and `Int32Range` values, removed `os.Setenv` mutation for Hysteria debug
+  flags, enforced Clash `DOMAIN-KEYWORD` prefixes, whole-AST YAML node/section/overflow caps, and
+  in-loop import limits, stripped brackets on IPv6 DoH bootstrap hosts, cleaned failed members from
+  `elarniRuleSets`, and preserved custom routing/DNS sections when exporting multi-outbound
+  profiles.
+- Windows and Linux updater: stage Windows updates inside a protected admin-only `.updates`
+  directory (`SYSTEM`/`Administrators` DACL, no `BUILTIN\Users` access), resolve source paths
+  strictly relative to retained non-reparse directory handles (`NtCreateFile` on Windows,
+  `O_DIRECTORY|O_NOFOLLOW` + `openat(..., O_NONBLOCK)` on Linux) while impersonating the verified
+  calling process token on both service and UAC paths, preserve staged packages on `elevation_denied`
+  and transient fetch errors, serialize silent startup install admission with Connect, route update
+  feed checks through the active local proxy listener across redirects with bounded total deadlines,
+  and match `--hidden` entries in `linux/install-desktop`.
+- Windows WFP, guard ownership, and `ElarniVPN` service: scope WFP program permit filters to
+  `SYSTEM` and elevated `Administrators` via `FWPM_CONDITION_ALE_USER_ID`, place guard coordination
+  files inside an admin-only `.guard` subdirectory with bounded lock waits, treat unreadable or
+  corrupt fallback guard owner markers as indeterminate and retain them until cleanup succeeds,
+  propagate guard marker write errors before committing WFP transactions, dispatch service clients
+  on a bounded worker pool with per-SID VPN and global update caps (omitting `PROCESS_TERMINATE`
+  from update handles, propagating `vpn_service_busy` without UAC fallback, and binding limiter
+  rollbacks to per-reservation tokens), cancel connection-move passes on tunnel stop, and ignore
+  `ELARNI_DIAGNOSTICS_DIR` when running elevated.
+- Desktop app, system proxy, and Linux runner: ignore `WM_COPYDATA` when headless and require
+  localized confirmation for external connect links; bypass the 30 s proxy-restore throttle on
+  explicit teardown, bound hung Linux proxy subprocesses, persist per-backend GNOME/KDE restore and
+  reload progress across partial failures, and run VPN teardown in `DesktopProxy.dispose`
+  independently of a hung proxy-release queue; fix Wi-Fi busy handling, hidden-node backup
+  restoration, empty/nested `dialerProxy` checks, editor mounted/busy guards, `UseChunkFiles` string
+  serialization, domain FFI disposal, geodata 64-bit varint bounds, headless Linux sleep/route
+  watchers, and cancellable Linux application listing.
+- For contributors: fixed CI, check-selection, and packaging verification bugs —
+  `scripts/check-changed` no longer drops `CMakeLists.txt`, `windows/*_LICENSE.txt`, packaged Linux
+  docs, root `LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES`, or non-test helpers under `test/` as quiet
+  docs, and maps Apple localization edits to `flutter` and `native/` edits to `ios`;
+  `scripts/package-source` packages only `git ls-files --cached` tracked files and blocks private
+  key/secret material repo-wide; `scripts/check-android` keeps isolated reruns for `FLAKY` diagnosis
+  without turning suite failures green and emits shard counts only after execution;
+  `scripts/check_report.py` no longer hangs when a surviving grandchild holds stdout open;
+  `scripts/check-ios` sets Xcode test timeouts and verifies `ElarniTests`/`ElarniUITests` target
+  membership; and `scripts/build-android-native` checks exported symbols without silently falling
+  back on missing tools.
 - iOS: automatic recovery now builds the replacement plan first and recovers a kill-switch-protected
   tunnel (`Include all networks`) via live in-provider switch instead of disconnecting and dropping
   On Demand, while keeping full restart recovery for wedged providers when the kill switch is off.

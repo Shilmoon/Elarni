@@ -27,7 +27,12 @@ func newPingClient(ctx context.Context, dispatcher routing.Dispatcher, destinati
 func newDirectPingClient(destination string, timeout time.Duration) *pingClient {
 	return &pingClient{
 		destination: destination,
-		httpClient:  &http.Client{Timeout: timeout},
+		httpClient: &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -73,13 +78,13 @@ func (s *pingClient) MeasureDelay(httpMethod string) (time.Duration, error) {
 	if err != nil {
 		return rttFailed, err
 	}
+	defer resp.Body.Close()
 	if httpMethod == http.MethodGet {
-		_, err = io.Copy(io.Discard, resp.Body)
+		_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 		if err != nil {
 			return rttFailed, err
 		}
 	}
-	resp.Body.Close()
 
 	return time.Since(start), nil
 }

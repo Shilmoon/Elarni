@@ -507,6 +507,9 @@ enum SystemEndpointResolver {
 
 final class NativeXrayCore: XrayCore, @unchecked Sendable {
   private let lock = NSLock()
+  private let moveOpened = MoveOpenedCoordinator {
+    _ = try? NativeXrayCore.invokeObject(method: "moveOpenedConnections", payload: ["tunnel": TunnelSettingsFactory.tunnelPrefixes])
+  }
   private var running = false
   // The compile's endpoints and host mappings, keyed by its inputs: small, and all a restart needs
   // to resolve again. The compiled configuration itself is not kept.
@@ -724,6 +727,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }
     ProviderBoundaryEvidence.success(.libXrayRun, attempt: attempt)
     lock.withLock { running = true }
+    moveOpened.activate()
 
     ProviderBoundaryEvidence.begin(.libXrayState, attempt: attempt)
     let stateConfirmed: Bool
@@ -754,8 +758,13 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   }
 
   func stop() async throws {
-    _ = try await ProviderLifecycleRuntime.runBlocking {
-      try self.invoke(method: "stopXray", payload: [:])
+    // Fence and drain any queued or in-flight moveOpenedConnections pass (bounded) before stopping the core,
+    // and only clear running/started after stopXray succeeds so a failed stop preserves observable running state.
+    let wasRunning = lock.withLock { running }
+    try await moveOpened.stopQuiescing(wasRunning: wasRunning) {
+      _ = try await ProviderLifecycleRuntime.runBlocking {
+        try self.invoke(method: "stopXray", payload: [:])
+      }
     }
     lock.withLock {
       running = false
@@ -828,11 +837,9 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }) != nil
   }
 
-  func moveOpenedConnections() async {
+  func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {
     guard lock.withLock({ running }) else { return }
-    _ = try? await ProviderLifecycleRuntime.runBlocking {
-      try Self.invokeObject(method: "moveOpenedConnections", payload: ["tunnel": TunnelSettingsFactory.tunnelPrefixes])
-    }
+    await moveOpened.run(shouldRun: shouldRun)
   }
 
   #if DEBUG
@@ -902,6 +909,10 @@ enum CoreLog {
     guard let directory, let lines = try? read(after: 0),
           let data = try? JSONSerialization.data(withJSONObject: lines) else { return }
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var target = directory
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? target.setResourceValues(values)
     try? data.write(to: directory.appendingPathComponent("last.json"), options: .atomic)
   }
 }

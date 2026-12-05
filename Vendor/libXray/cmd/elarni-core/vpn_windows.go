@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -112,28 +113,45 @@ type shellExecuteInfo struct {
 	Process                           windows.Handle
 }
 
+func elevateWith(
+	pipe string,
+	ask func(serviceRequest) (serviceReply, error),
+	installHelper func() error,
+	runAs func(string) (windows.Handle, error),
+) (windows.Handle, error) {
+	// The VPN service, where an administrator allowed this account, starts the
+	// same helper without a prompt; busy is propagated so the broker cannot
+	// bypass the service's child cap via UAC.
+	start := serviceRequest{Action: "start", Pipe: pipe}
+	reply, err := ask(start)
+	if err != nil && err.Error() == "vpn_service_outdated" {
+		// It runs another build's helper. Pointing it at this one takes the prompt
+		// this connect asks for anyway, and later connects ask none.
+		if err := installHelper(); err != nil {
+			return 0, err
+		}
+		reply, err = ask(start)
+	}
+	if err == nil {
+		return windows.Handle(reply.Handle), nil
+	}
+	if err.Error() == "vpn_service_busy" {
+		return 0, err
+	}
+	return runAs(pipe)
+}
+
 func elevate(pipe string) (windows.Handle, error) {
 	helper, err := windowsHelper()
 	if err != nil {
 		return 0, err
 	}
-	// The VPN service, where an administrator allowed this account, starts the
-	// same helper without a prompt; anything else it says falls back to the prompt.
-	start := serviceRequest{Action: "start", Pipe: pipe}
-	reply, err := askVPNService(start)
-	if err != nil && err.Error() == "vpn_service_outdated" {
-		// It runs another build's helper. Pointing it at this one takes the prompt
-		// this connect asks for anyway, and later connects ask none.
-		if err := runElevated(helper, "--install-helper"); err != nil {
-			return 0, err
-		}
-		reply, err = askVPNService(start)
-	}
-	if err == nil {
-		return windows.Handle(reply.Handle), nil
-	}
-	// Only process identity crosses the command line; configuration uses the pipe.
-	return shellRunAs(helper, "--vpn-child "+pipe+" "+strconv.Itoa(os.Getpid()))
+	return elevateWith(pipe, askVPNService, func() error {
+		return runElevated(helper, "--install-helper")
+	}, func(pipe string) (windows.Handle, error) {
+		// Only process identity crosses the command line; configuration uses the pipe.
+		return shellRunAs(helper, "--vpn-child "+pipe+" "+strconv.Itoa(os.Getpid()))
+	})
 }
 
 func writeFrame(writer io.Writer, value any) error {
@@ -608,8 +626,15 @@ func platformMain() (bool, int) {
 		}
 		return true, 0
 	}
-	if len(os.Args) == 3 && os.Args[1] == "--install-update" {
-		if !windows.GetCurrentProcessToken().IsElevated() || installStagedUpdate(os.Args[2]) != nil {
+	if len(os.Args) == 4 && os.Args[1] == "--install-update" {
+		if !windows.GetCurrentProcessToken().IsElevated() {
+			return true, 1
+		}
+		pid, err := strconv.ParseUint(os.Args[3], 10, 32)
+		if err != nil || pid == 0 {
+			return true, 1
+		}
+		if installStagedUpdate(os.Args[2], uint32(pid)) != nil {
 			return true, 1
 		}
 		return true, 0
@@ -1117,7 +1142,20 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	// Windows keeps a connection on the network it was opened on: one opened before this tunnel
 	// would run outside it for as long as it lives, and a listed app that was already running
 	// would skip per-app routing until it reconnects.
-	go moveOpenedConnections(routedInto(iface.InterfaceLUID), nil, nil, nil)
+	tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
+	var moveWG sync.WaitGroup
+	defer func() {
+		cancelTunnel()
+		moveWG.Wait()
+	}()
+	startMove := func(since *xray.PerAppGate) {
+		moveWG.Add(1)
+		go func() {
+			defer moveWG.Done()
+			moveOpenedConnections(tunnelCtx, routedInto(iface.InterfaceLUID), nil, nil, since)
+		}()
+	}
+	startMove(nil)
 	sleep := newResumeClock(windowsSuspended)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -1140,7 +1178,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 				} else {
 					// As at the start, for the apps the change put into the tunnel: they have
 					// connections outside it. The other apps' are left as they are.
-					go moveOpenedConnections(routedInto(iface.InterfaceLUID), nil, nil, xray.ReplacedPerAppGate())
+					startMove(xray.ReplacedPerAppGate())
 				}
 				if writeFrame(pipe, reply) != nil {
 					return 1, true, true

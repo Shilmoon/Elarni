@@ -6,7 +6,9 @@ package main
 // bindings (Copyright 2019-2026 WireGuard LLC).
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -178,6 +181,85 @@ var guardSublayer = wfpGUID("871f497c-30a8-4ff1-9f6e-d7a01719bd34")
 // Only a live helper holds this name, which separates a running guard from a crashed one.
 var guardOwnerName = `Global\Elarni-VPN-DNS-Guard`
 
+// guardOwnerDir is the admin-only-writable helper root under which the
+// admin-only .guard coordination folder lives; tests override it.
+var guardOwnerDir = windowsHelperRoot
+
+// guardLockTimeout bounds waiting on .guard\.dns-guard-lock so a stalled
+// process cannot hang Connect or Repair indefinitely; tests shorten it.
+var guardLockTimeout = 5 * time.Second
+
+var errGuardLockTimeout = errors.New("dns_guard_busy")
+
+func guardOwnerFile() (string, error) {
+	root, err := guardOwnerDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, windowsGuardFolder, ".dns-guard-owner"), nil
+}
+
+// guardOwnerHintFile is a non-authoritative, user-readable mirror of the
+// fallback event name under helperRoot (which grants BUILTIN\Users read-only
+// access) so unelevated liveGuard() can verify fallback event liveness without
+// opening the admin-only .guard folder. claimGuard() and releaseGuard() never
+// rely on or fail on this file.
+func guardOwnerHintFile() (string, error) {
+	root, err := guardOwnerDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, ".dns-guard-owner-hint"), nil
+}
+
+// prepareGuardRoot creates or tightens the admin-only .guard coordination
+// directory under helperRoot with a protected SY/BA-only DACL (no BUILTIN\Users
+// read access, preventing non-admin LockFileEx DoS locks even after upgrade).
+func prepareGuardRoot(helperRoot string) (string, error) {
+	descriptor, err := windows.SecurityDescriptorFromString(windowsAdminOnlyACL)
+	if err != nil {
+		return "", err
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		return "", err
+	}
+	guardDir := filepath.Join(helperRoot, windowsGuardFolder)
+	pathPtr, err := windows.UTF16PtrFromString(guardDir)
+	if err != nil {
+		return "", err
+	}
+	attrs := windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: descriptor,
+	}
+	if err := windows.CreateDirectory(pathPtr, &attrs); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return "", err
+	}
+	handle, err := windows.CreateFile(pathPtr,
+		windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES|windows.FILE_LIST_DIRECTORY|windows.FILE_TRAVERSE|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(handle)
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return "", errors.New("dns_guard_invalid")
+	}
+	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return "", err
+	}
+	// Remove any legacy world-readable lock file left directly under helperRoot by older versions.
+	_ = os.Remove(filepath.Join(helperRoot, ".dns-guard-lock"))
+	return guardDir, nil
+}
+
 func guardFilterKey(index uint32) windows.GUID {
 	key := wfpGUID("32c5e95a-a632-4a10-9a9a-48d600000000")
 	binary.BigEndian.PutUint32(key.Data4[4:], index)
@@ -232,28 +314,119 @@ func clearGuard(engine uintptr) error {
 }
 
 func releaseGuard() error {
-	engine, err := openWFP()
+	return releaseGuardWith(func() error {
+		engine, err := openWFP()
+		if err != nil {
+			return err
+		}
+		defer wfpClose.Call(engine)
+		if code, _, _ := wfpBegin.Call(engine, 0); code != 0 {
+			return syscall.Errno(code)
+		}
+		if err := clearGuard(engine); err != nil {
+			wfpAbort.Call(engine)
+			return err
+		}
+		if code, _, _ := wfpCommit.Call(engine); code != 0 {
+			return syscall.Errno(code)
+		}
+		return nil
+	}, func() error {
+		// The fallback routes of Block traffic without VPN go with it, then the marker that names them.
+		return clearFallbackRoutes(helperFallbackRoutes, currentGuardMarker())
+	})
+}
+
+func releaseGuardWith(clearWFP, clearRoutes func() error) error {
+	if err := clearWFP(); err != nil {
+		return err
+	}
+	if err := clearRoutes(); err != nil {
+		// Retain fallback owner metadata while cleanup is incomplete so another
+		// session or Repair does not treat this helper's claim as gone.
+		return err
+	}
+	guardDir, unlock, err := lockGuardOwner()
 	if err != nil {
+		// Never delete fallback owner metadata without holding the owner lock:
+		// a concurrent claimGuard may have just written a live helper's marker.
 		return err
 	}
-	defer wfpClose.Call(engine)
-	if code, _, _ := wfpBegin.Call(engine, 0); code != 0 {
-		return syscall.Errno(code)
+	defer unlock()
+	_ = os.Remove(filepath.Join(guardDir, ".dns-guard-owner"))
+	if hint, hintErr := guardOwnerHintFile(); hintErr == nil {
+		_ = os.Remove(hint)
 	}
-	if err := clearGuard(engine); err != nil {
-		wfpAbort.Call(engine)
-		return err
-	}
-	if code, _, _ := wfpCommit.Call(engine); code != 0 {
-		return syscall.Errno(code)
-	}
-	// The fallback routes of Block traffic without VPN go with it, then the marker that names them.
-	return clearFallbackRoutes(helperFallbackRoutes, currentGuardMarker())
+	return nil
 }
 
 // Only an elevated helper can give the event this owner; any user may wait on
 // it and read the owner, which tells a helper's event from a squatter's.
 const guardOwnerSDDL = "O:BAD:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120000;;;WD)"
+
+// WFP program permit filters match only elevated Administrators or SYSTEM tokens,
+// so an unelevated process running the installed helper binary cannot bypass WFP.
+const (
+	guardPermitUserSDDL       = "D:(A;;CC;;;SY)(A;;CC;;;BA)"
+	fwpMatchEqual             = 0
+	fwpSecurityDescriptorType = 14
+)
+
+type wfpV6AddrMask struct {
+	Address [16]byte
+	Bits    uint8
+}
+
+var (
+	wfpCondRemotePort     = wfpGUID("c35a604d-d22b-4e1a-91b4-68f674ee674b")
+	wfpCondProtocol       = wfpGUID("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7")
+	wfpCondLocalInterface = wfpGUID("4cd62a49-59c3-4969-b7f3-bda5d32890a4")
+	wfpCondApplication    = wfpGUID("d78e1e87-8644-4ea5-9437-d809ecefc971")
+	wfpCondUserID         = wfpGUID("af043a0a-b34d-4f86-979c-c90371af6e66")
+	wfpCondRemoteAddress  = wfpGUID("b235ae9a-1d64-49b8-a44c-5ff3d9095045")
+)
+
+func guardPermitUserBlob() (*windows.SECURITY_DESCRIPTOR, wfpBlob, error) {
+	sd, err := windows.SecurityDescriptorFromString(guardPermitUserSDDL)
+	if err != nil {
+		return nil, wfpBlob{}, err
+	}
+	return sd, wfpBlob{Size: sd.Length(), Data: (*byte)(unsafe.Pointer(sd))}, nil
+}
+
+func guardFilterConditions(filter guardFilter, luid *uint64, others []uint64, outside []*wfpBlob, userBlob *wfpBlob, v4 *[2]uint32, v6 *wfpV6AddrMask, pin *runtime.Pinner) []wfpCondition {
+	var conditions []wfpCondition
+	if filter.dns != 0 {
+		conditions = append(conditions, wfpCondition{Field: wfpCondRemotePort, Value: wfpValue{Type: 2, Value: 53}},
+			wfpCondition{Field: wfpCondProtocol, Value: wfpValue{Type: 1, Value: filter.dns}})
+	}
+	if filter.program > 0 {
+		conditions = append(conditions,
+			wfpCondition{Field: wfpCondApplication, Value: wfpValue{Type: 12, Value: uintptr(unsafe.Pointer(outside[filter.program-1]))}},
+			wfpCondition{Field: wfpCondUserID, Match: fwpMatchEqual, Value: wfpValue{Type: fwpSecurityDescriptorType, Value: uintptr(unsafe.Pointer(userBlob))}})
+	}
+	if prefix := filter.remote; prefix.IsValid() {
+		value := wfpValue{Type: 0x100} // FWP_V4_ADDR_MASK
+		if prefix.Addr().Is4() {
+			address := prefix.Addr().As4()
+			*v4 = [2]uint32{binary.BigEndian.Uint32(address[:]), ^uint32(0) << (32 - prefix.Bits())}
+			pin.Pin(v4)
+			value.Value = uintptr(unsafe.Pointer(v4))
+		} else {
+			v6.Address, v6.Bits = prefix.Addr().As16(), uint8(prefix.Bits())
+			pin.Pin(v6)
+			value.Type, value.Value = 0x101 /* FWP_V6_ADDR_MASK */, uintptr(unsafe.Pointer(v6))
+		}
+		conditions = append(conditions, wfpCondition{Field: wfpCondRemoteAddress, Value: value})
+	}
+	if filter.offLink {
+		conditions = append(conditions, wfpCondition{Field: wfpCondLocalInterface, Match: 10 /* FWP_MATCH_NOT_EQUAL */, Value: wfpValue{Type: 4, Value: uintptr(unsafe.Pointer(luid))}})
+	}
+	if filter.adapter > 0 {
+		conditions = append(conditions, wfpCondition{Field: wfpCondLocalInterface, Value: wfpValue{Type: 4, Value: uintptr(unsafe.Pointer(&others[filter.adapter-1]))}})
+	}
+	return conditions
+}
 
 func helperOwnsGuard(event windows.Handle) bool {
 	info, err := windows.GetSecurityInfo(event, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
@@ -264,11 +437,202 @@ func helperOwnsGuard(event windows.Handle) bool {
 	return err == nil && (owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) || owner.IsWellKnown(windows.WinLocalSystemSid))
 }
 
+func openLiveGuardEvent(eventName string) bool {
+	name, err := windows.UTF16PtrFromString(eventName)
+	if err != nil {
+		return false
+	}
+	owner, err := windows.OpenEvent(windows.SYNCHRONIZE|windows.READ_CONTROL, false, name)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(owner)
+	return helperOwnsGuard(owner)
+}
+
+func isGuardFallbackName(name string) bool {
+	prefix := guardOwnerName + "-"
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(name, prefix)
+	if len(suffix) != 32 {
+		return false
+	}
+	for index := 0; index < len(suffix); index++ {
+		ch := suffix[index]
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func readGuardOwnerMarker(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(data) > 512 {
+		return "", errors.New("dns_guard_owner_invalid")
+	}
+	name := strings.TrimSpace(string(data))
+	if !isGuardFallbackName(name) {
+		return "", errors.New("dns_guard_owner_invalid")
+	}
+	return name, nil
+}
+
+// readGuardOwnerFallback returns ("", nil) only when the fallback owner marker
+// is genuinely absent. Any read error, sharing violation, or malformed content
+// returns a non-nil error so callers treat ownership as indeterminate.
+func readGuardOwnerFallback() (string, error) {
+	path, err := guardOwnerFile()
+	if err != nil {
+		return "", err
+	}
+	return readGuardOwnerMarker(path)
+}
+
+func writeGuardOwnerFile(target, tmp, eventName string) error {
+	if err := os.WriteFile(tmp, []byte(eventName+"\n"), 0o600); err != nil {
+		return err
+	}
+	from, err := windows.UTF16PtrFromString(tmp)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	to, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func writeGuardOwnerFallback(guardDir, eventName string) error {
+	return writeGuardOwnerFile(
+		filepath.Join(guardDir, ".dns-guard-owner"),
+		filepath.Join(guardDir, ".dns-guard-owner.tmp"),
+		eventName,
+	)
+}
+
+func writeGuardOwnerHint(eventName string) {
+	target, err := guardOwnerHintFile()
+	if err != nil {
+		return
+	}
+	_ = writeGuardOwnerFile(target, target+".tmp", eventName)
+}
+
+func lockGuardOwner() (string, func(), error) {
+	root, err := guardOwnerDir()
+	if err != nil {
+		return "", nil, err
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", nil, err
+	}
+	guardDir, err := prepareGuardRoot(root)
+	if err != nil {
+		return "", nil, err
+	}
+	descriptor, err := windows.SecurityDescriptorFromString(windowsAdminOnlyFileACL)
+	if err != nil {
+		return "", nil, err
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		return "", nil, err
+	}
+	lockPath, err := windows.UTF16PtrFromString(filepath.Join(guardDir, ".dns-guard-lock"))
+	if err != nil {
+		return "", nil, err
+	}
+	attrs := windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: descriptor,
+	}
+	handle, err := windows.CreateFile(lockPath, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.READ_CONTROL|windows.WRITE_DAC,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, &attrs, windows.OPEN_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return "", nil, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil ||
+		info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+		windows.CloseHandle(handle)
+		return "", nil, errors.New("dns_guard_invalid")
+	}
+	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		windows.CloseHandle(handle)
+		return "", nil, err
+	}
+	deadline := time.Now().Add(guardLockTimeout)
+	for {
+		var overlapped windows.Overlapped
+		err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			windows.CloseHandle(handle)
+			return "", nil, err
+		}
+		if time.Now().After(deadline) {
+			windows.CloseHandle(handle)
+			return "", nil, errGuardLockTimeout
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return guardDir, func() {
+		var unlock windows.Overlapped
+		_ = windows.UnlockFileEx(handle, 0, 1, 0, &unlock)
+		windows.CloseHandle(handle)
+	}, nil
+}
+
 // claimGuard fails with ERROR_ALREADY_EXISTS while another live helper (another
 // Windows user's connection) owns the machine-wide guard. Any program can create
-// the name, so one a helper did not create blocks nothing.
+// the primary name, so a squatter causes claimGuard to establish a fresh random
+// admin-owned event recorded under the admin-only .guard folder instead of
+// losing ownership.
 func claimGuard() (windows.Handle, error) {
-	name, _ := windows.UTF16PtrFromString(guardOwnerName)
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return 0, windows.ERROR_INVALID_OWNER
+	}
+	guardDir, unlock, err := lockGuardOwner()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	if openLiveGuardEvent(guardOwnerName) {
+		return 0, windows.ERROR_ALREADY_EXISTS
+	}
+	fallback, err := readGuardOwnerFallback()
+	if err != nil {
+		// Indeterminate ownership (e.g., unreadable or corrupt marker): refuse
+		// to grant a second claim or permit stale cleanup.
+		return 0, err
+	}
+	if fallback != "" && openLiveGuardEvent(fallback) {
+		return 0, windows.ERROR_ALREADY_EXISTS
+	}
+	name, err := windows.UTF16PtrFromString(guardOwnerName)
+	if err != nil {
+		return 0, err
+	}
 	sd, err := windows.SecurityDescriptorFromString(guardOwnerSDDL)
 	if err != nil {
 		return 0, err
@@ -277,13 +641,41 @@ func claimGuard() (windows.Handle, error) {
 	owner, err := windows.CreateEvent(&attributes, 1, 0, name)
 	switch {
 	case err == nil:
+		_ = os.Remove(filepath.Join(guardDir, ".dns-guard-owner"))
+		if hint, hintErr := guardOwnerHintFile(); hintErr == nil {
+			_ = os.Remove(hint)
+		}
 		return owner, nil
 	case errors.Is(err, windows.ERROR_ALREADY_EXISTS) && helperOwnsGuard(owner):
 		windows.CloseHandle(owner)
-		return 0, err
+		return 0, windows.ERROR_ALREADY_EXISTS
 	case errors.Is(err, windows.ERROR_ALREADY_EXISTS), errors.Is(err, windows.ERROR_ACCESS_DENIED), errors.Is(err, windows.ERROR_INVALID_HANDLE):
-		// shortcut: while the name is squatted, two users' helpers are not kept apart; a private namespace would fix that.
-		return owner, nil
+		if owner != 0 {
+			windows.CloseHandle(owner)
+		}
+		var random [16]byte
+		if _, randErr := rand.Read(random[:]); randErr != nil {
+			return 0, randErr
+		}
+		fallback := guardOwnerName + "-" + hex.EncodeToString(random[:])
+		fallbackPtr, ptrErr := windows.UTF16PtrFromString(fallback)
+		if ptrErr != nil {
+			return 0, ptrErr
+		}
+		fallbackOwner, fbErr := windows.CreateEvent(&attributes, 1, 0, fallbackPtr)
+		if fbErr != nil {
+			if fallbackOwner != 0 {
+				windows.CloseHandle(fallbackOwner)
+			}
+			return 0, fbErr
+		}
+		if writeErr := writeGuardOwnerFallback(guardDir, fallback); writeErr != nil {
+			windows.CloseHandle(fallbackOwner)
+			return 0, writeErr
+		}
+		// Best-effort non-authoritative hint for unelevated liveGuard().
+		writeGuardOwnerHint(fallback)
+		return fallbackOwner, nil
 	}
 	return 0, err
 }
@@ -311,16 +703,35 @@ func staleGuard() bool {
 	return !liveGuard()
 }
 
-// liveGuard needs no elevation. A name it cannot open is not a helper's, and the
-// elevated clear checks again before it releases anything.
+// liveGuard needs no elevation. Elevated callers read the authoritative
+// admin-only .guard\.dns-guard-owner (treating read errors conservatively as
+// live). Unelevated callers cannot open .guard, so they fall back to the
+// read-only .dns-guard-owner-hint in helperRoot and verify Administrators or
+// SYSTEM ownership directly on the named kernel event.
 func liveGuard() bool {
-	name, _ := windows.UTF16PtrFromString(guardOwnerName)
-	owner, err := windows.OpenEvent(windows.SYNCHRONIZE|windows.READ_CONTROL, false, name)
-	if err != nil {
+	return liveGuardWith(processElevated())
+}
+
+func liveGuardWith(elevated bool) bool {
+	if openLiveGuardEvent(guardOwnerName) {
+		return true
+	}
+	fallback, err := readGuardOwnerFallback()
+	if err == nil {
+		return fallback != "" && openLiveGuardEvent(fallback)
+	}
+	if elevated {
+		return true
+	}
+	hintPath, hintErr := guardOwnerHintFile()
+	if hintErr != nil {
 		return false
 	}
-	defer windows.CloseHandle(owner)
-	return helperOwnsGuard(owner)
+	hint, hintErr := readGuardOwnerMarker(hintPath)
+	if hintErr != nil {
+		return false
+	}
+	return hint != "" && openLiveGuardEvent(hint)
 }
 
 // clearVPNGuard backs Repair and the first connect after a helper crash, and asks
@@ -411,14 +822,15 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 	if code != 0 {
 		return syscall.Errno(code)
 	}
-	remotePort := wfpGUID("c35a604d-d22b-4e1a-91b4-68f674ee674b")
-	protocol := wfpGUID("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7")
-	localInterface := wfpGUID("4cd62a49-59c3-4969-b7f3-bda5d32890a4")
-	application := wfpGUID("d78e1e87-8644-4ea5-9437-d809ecefc971")
-	remoteAddress := wfpGUID("b235ae9a-1d64-49b8-a44c-5ff3d9095045")
+	userSD, userBlob, err := guardPermitUserBlob()
+	if err != nil {
+		return err
+	}
 	layers := [2]windows.GUID{wfpGUID("c38d57d1-05a7-4c33-904f-7fbceee60e82"), wfpGUID("4a72393b-319f-44bc-84c3-ba54dcb3b6b4")}
 	var pinned runtime.Pinner
 	pinned.Pin(&luid)
+	pinned.Pin(userSD)
+	pinned.Pin(&userBlob)
 	if len(others) > 0 {
 		pinned.Pin(&others[0])
 	}
@@ -440,40 +852,10 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 		if filter.v6 {
 			layer = layers[1]
 		}
-		var conditions []wfpCondition
-		if filter.dns != 0 {
-			conditions = append(conditions, wfpCondition{Field: remotePort, Value: wfpValue{Type: 2, Value: 53}},
-				wfpCondition{Field: protocol, Value: wfpValue{Type: 1, Value: filter.dns}})
-		}
-		if filter.program > 0 {
-			conditions = append(conditions, wfpCondition{Field: application, Value: wfpValue{Type: 12, Value: uintptr(unsafe.Pointer(outside[filter.program-1]))}})
-		}
 		var v4 [2]uint32
-		var v6 struct {
-			Address [16]byte
-			Bits    uint8
-		}
+		var v6 wfpV6AddrMask
 		var pin runtime.Pinner
-		if prefix := filter.remote; prefix.IsValid() {
-			value := wfpValue{Type: 0x100} // FWP_V4_ADDR_MASK
-			if prefix.Addr().Is4() {
-				address := prefix.Addr().As4()
-				v4 = [2]uint32{binary.BigEndian.Uint32(address[:]), ^uint32(0) << (32 - prefix.Bits())}
-				pin.Pin(&v4)
-				value.Value = uintptr(unsafe.Pointer(&v4))
-			} else {
-				v6.Address, v6.Bits = prefix.Addr().As16(), uint8(prefix.Bits())
-				pin.Pin(&v6)
-				value.Type, value.Value = 0x101 /* FWP_V6_ADDR_MASK */, uintptr(unsafe.Pointer(&v6))
-			}
-			conditions = append(conditions, wfpCondition{Field: remoteAddress, Value: value})
-		}
-		if filter.offLink {
-			conditions = append(conditions, wfpCondition{Field: localInterface, Match: 10 /* FWP_MATCH_NOT_EQUAL */, Value: wfpValue{Type: 4, Value: uintptr(unsafe.Pointer(&luid))}})
-		}
-		if filter.adapter > 0 {
-			conditions = append(conditions, wfpCondition{Field: localInterface, Value: wfpValue{Type: 4, Value: uintptr(unsafe.Pointer(&others[filter.adapter-1]))}})
-		}
+		conditions := guardFilterConditions(filter, &luid, others, outside, &userBlob, &v4, &v6, &pin)
 		action := uint32(0x1001) // FWP_ACTION_BLOCK
 		if filter.permit {
 			action = 0x1002 // FWP_ACTION_PERMIT
@@ -485,9 +867,13 @@ func protectDNS(luid uint64, others []uint64, protected, named []netip.Prefix) e
 		}
 	}
 	runtime.KeepAlive(outside)
+	runtime.KeepAlive(userSD)
+	runtime.KeepAlive(&userBlob)
 	// Written first, so a crash right after the commit still leaves it for Repair. It keeps
 	// naming the fallback routes; without them it is empty, as before them.
-	_ = currentGuardMarker().write(named)
+	if err := currentGuardMarker().write(named); err != nil {
+		return err
+	}
 	code, _, _ = wfpCommit.Call(engine)
 	if code != 0 {
 		return syscall.Errno(code)

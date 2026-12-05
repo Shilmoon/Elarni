@@ -5,14 +5,17 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/ocsp"
@@ -40,7 +43,7 @@ func (c *Config) loadSelfCertPool() (*x509.CertPool, error) {
 	root := x509.NewCertPool()
 	for _, cert := range c.Certificate {
 		if !root.AppendCertsFromPEM(cert.Certificate) {
-			return nil, errors.New("failed to append cert")
+			return x509.NewCertPool(), errors.New("failed to append cert")
 		}
 	}
 	return root, nil
@@ -326,7 +329,7 @@ func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509
 			}
 		}
 		if verifyResult == foundCA {
-			errors.New("peer cert is invalid (against pinned CA and verifyPeerCertByName)")
+			return errors.New("peer cert is invalid (against pinned CA and verifyPeerCertByName)")
 		}
 		return errors.New("peer cert is invalid (against root CAs and verifyPeerCertByName)")
 	}
@@ -364,18 +367,130 @@ func (r *RandCarrier) Read(p []byte) (n int, err error) {
 	return rand.Read(p)
 }
 
+type policySessionCache struct {
+	tls.ClientSessionCache
+	utlsCache utls.ClientSessionCache
+}
+
+const maxPolicySessionCaches = 128
+
+var (
+	policySessionCachesMu   sync.Mutex
+	policySessionCaches     = make(map[[32]byte]*policySessionCache)
+	policySessionCacheOrder [][32]byte
+)
+
+func (c *Config) trustPolicyKey() [32]byte {
+	h := sha256.New()
+	writeBool := func(b bool) {
+		if b {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+	}
+	writeBytes := func(b []byte) {
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeBool(c.DisableSystemRoot)
+	writeBool(c.UseSystemCa)
+	writeBool(c.AllowInsecure)
+
+	certDigests := make([][32]byte, 0, len(c.Certificate))
+	for _, entry := range c.Certificate {
+		if entry == nil {
+			continue
+		}
+		ch := sha256.New()
+		var u [4]byte
+		binary.BigEndian.PutUint32(u[:], uint32(entry.Usage))
+		ch.Write(u[:])
+		var l [8]byte
+		binary.BigEndian.PutUint64(l[:], uint64(len(entry.Certificate)))
+		ch.Write(l[:])
+		ch.Write(entry.Certificate)
+		binary.BigEndian.PutUint64(l[:], uint64(len(entry.CertificatePath)))
+		ch.Write(l[:])
+		ch.Write([]byte(entry.CertificatePath))
+		var d [32]byte
+		ch.Sum(d[:0])
+		certDigests = append(certDigests, d)
+	}
+	slices.SortFunc(certDigests, func(a, b [32]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	var countBuf [8]byte
+	binary.BigEndian.PutUint64(countBuf[:], uint64(len(certDigests)))
+	h.Write(countBuf[:])
+	for _, d := range certDigests {
+		writeBytes(d[:])
+	}
+
+	names := slices.Clone(c.VerifyPeerCertByName)
+	slices.Sort(names)
+	binary.BigEndian.PutUint64(countBuf[:], uint64(len(names)))
+	h.Write(countBuf[:])
+	for _, name := range names {
+		writeBytes([]byte(name))
+	}
+
+	pins := make([][]byte, 0, len(c.PinnedPeerCertSha256))
+	pins = append(pins, c.PinnedPeerCertSha256...)
+	slices.SortFunc(pins, bytes.Compare)
+	binary.BigEndian.PutUint64(countBuf[:], uint64(len(pins)))
+	h.Write(countBuf[:])
+	for _, p := range pins {
+		writeBytes(p)
+	}
+
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func getPolicySessionCache(key [32]byte) *policySessionCache {
+	policySessionCachesMu.Lock()
+	defer policySessionCachesMu.Unlock()
+	if cache, ok := policySessionCaches[key]; ok {
+		if idx := slices.Index(policySessionCacheOrder, key); idx >= 0 && idx != len(policySessionCacheOrder)-1 {
+			copy(policySessionCacheOrder[idx:], policySessionCacheOrder[idx+1:])
+			policySessionCacheOrder[len(policySessionCacheOrder)-1] = key
+		}
+		return cache
+	}
+	if len(policySessionCaches) >= maxPolicySessionCaches && len(policySessionCacheOrder) > 0 {
+		evict := policySessionCacheOrder[0]
+		policySessionCacheOrder = policySessionCacheOrder[1:]
+		delete(policySessionCaches, evict)
+	}
+	cache := &policySessionCache{
+		ClientSessionCache: tls.NewLRUClientSessionCache(64),
+		utlsCache:          utls.NewLRUClientSessionCache(64),
+	}
+	policySessionCaches[key] = cache
+	policySessionCacheOrder = append(policySessionCacheOrder, key)
+	return cache
+}
+
 // GetTLSConfig converts this Config into tls.Config.
 func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
+	if c == nil {
+		return &tls.Config{
+			ClientSessionCache:     nil,
+			RootCAs:                loadCA(false),
+			SessionTicketsDisabled: true,
+		}
+	}
+
 	root, err := c.getCertPool()
 	if err != nil {
 		errors.LogErrorInner(context.Background(), err, "failed to load system root certificate")
-	}
-
-	if c == nil {
-		return &tls.Config{
-			ClientSessionCache:     globalSessionCache,
-			RootCAs:                root,
-			SessionTicketsDisabled: true,
+		if c.DisableSystemRoot || len(c.Certificate) > 0 {
+			// Fail closed: nil RootCAs falls back to all OS system CAs.
+			root = x509.NewCertPool()
 		}
 	}
 
@@ -384,13 +499,30 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		VerifyPeerCertByName: slices.Clone(c.VerifyPeerCertByName),
 		PinnedPeerCertSha256: c.PinnedPeerCertSha256,
 	}
+	hasPinOrNameOverride := len(c.PinnedPeerCertSha256) > 0 || len(c.VerifyPeerCertByName) > 0
+	hasCustomTrust := c.DisableSystemRoot || c.UseSystemCa || len(c.Certificate) > 0 || c.AllowInsecure
+
+	// Never share a process-wide session cache across differing peer authentication policies.
+	// Disable resumption when pinning or alternate-name verification is configured so a resumed
+	// session ticket cannot skip VerifyPeerCertificate; reuse a persistent policy-keyed cache
+	// across dials that share the same custom trust policy.
+	sessionTicketsDisabled := !c.EnableSessionResumption || hasPinOrNameOverride
+	var sessionCache tls.ClientSessionCache
+	if !sessionTicketsDisabled {
+		if hasCustomTrust {
+			sessionCache = getPolicySessionCache(c.trustPolicyKey())
+		} else {
+			sessionCache = globalSessionCache
+		}
+	}
+
 	config := &tls.Config{
 		Rand:                   randCarrier,
 		InsecureSkipVerify:     c.AllowInsecure,
-		ClientSessionCache:     globalSessionCache,
+		ClientSessionCache:     sessionCache,
 		RootCAs:                root,
 		NextProtos:             slices.Clone(c.NextProtocol),
-		SessionTicketsDisabled: !c.EnableSessionResumption,
+		SessionTicketsDisabled: sessionTicketsDisabled,
 		VerifyPeerCertificate:  randCarrier.verifyPeerCert,
 	}
 	randCarrier.Config = config
@@ -404,6 +536,10 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	} else {
 		randCarrier.PinnedPeerCertSha256 = nil
 	}
+	// Note: Do not set config.VerifyConnection here because apernet/quic-go with
+	// ChromeParrot rejects any tls.Config with a non-nil VerifyConnection callback.
+	// Resumption is already disabled above when pinning or VerifyPeerCertByName is
+	// configured, and uTLS copyConfig also revalidates VerifyPeerCertificate on DidResume.
 
 	for _, opt := range opts {
 		opt(config)

@@ -1083,4 +1083,56 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
       },
     );
   }
+
+  test('readLinuxRouteTable tolerates IPv6 failure when IPv4 succeeds', () async {
+    final table = await readLinuxRouteTable(
+      run: (executable, args) async {
+        if (args.first == '-4') {
+          return ProcessResult(0, 0, 'default via 192.0.2.1 dev eth0\n', '');
+        }
+        return ProcessResult(0, 1, '', 'RTNETLINK answers: Operation not supported');
+      },
+    );
+    expect(table, contains('default via 192.0.2.1 dev eth0'));
+
+    await expectLater(
+      readLinuxRouteTable(
+        run: (_, _) async => ProcessResult(0, 1, '', 'ip failed'),
+      ),
+      throwsA(
+        isA<PlatformException>().having(
+          (e) => e.code,
+          'code',
+          'diagnostics_failed',
+        ),
+      ),
+    );
+  });
+
+  test(
+    'watchLinuxSleep tolerates malformed UTF-8 output without crashing',
+    () async {
+      final events = <bool>[];
+      final done = Completer<void>();
+      final script = await Directory.systemTemp.createTemp('elarni-sleep-');
+      addTearDown(() => script.delete(recursive: true));
+      final fake = File('${script.path}/fake-gdbus');
+      await fake.writeAsString(
+        '#!/bin/sh\n'
+        'printf "\\377\\376bad\\n"\n'
+        'printf "signal org.freedesktop.login1.Manager.PrepareForSleep (true,)\\n"\n'
+        'printf "signal org.freedesktop.login1.Manager.PrepareForSleep (false,)\\n"\n',
+      );
+      await Process.run('chmod', ['+x', fake.path]);
+      final process = await watchLinuxSleep((sleeping) {
+        events.add(sleeping);
+        if (events.length == 2 && !done.isCompleted) done.complete();
+      }, gdbus: fake.path);
+      expect(process, isNotNull);
+      await process!.exitCode;
+      await done.future.timeout(const Duration(seconds: 5));
+      expect(events, [true, false]);
+    },
+    skip: Platform.isWindows,
+  );
 }

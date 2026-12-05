@@ -20,9 +20,26 @@ type clashGroup struct {
 	Selected string   `yaml:"selected" json:"selected"`
 }
 
+const (
+	maxClashGroups       = 1024
+	maxClashRules        = 100_000
+	maxClashGroupOptions = 1024
+	maxClashDNSServers   = 16
+)
+
 func importClashProfiles(text string) (*ClientImport, error) {
+	var doc yaml.Node
+	if yaml.Unmarshal([]byte(text), &doc) != nil {
+		return nil, fmt.Errorf("invalid Clash profile")
+	}
+	// Check the entire YAML AST before typed decoding so aliases anywhere (groups, rules, DNS,
+	// proxies) cannot amplify work beyond the alias budget while large alias-free profiles
+	// (up to 100k rules + 1024x1024 groups + 1024 proxies) remain within the total node cap.
+	if err := validateClashYAMLTree(&doc); err != nil {
+		return nil, err
+	}
 	var top map[string]yaml.Node
-	if yaml.Unmarshal([]byte(text), &top) != nil {
+	if doc.Decode(&top) != nil {
 		return nil, fmt.Errorf("invalid Clash profile")
 	}
 	for key := range top {
@@ -39,7 +56,8 @@ func importClashProfiles(text string) (*ClientImport, error) {
 		DNS     map[string]any `yaml:"dns"`
 		Mode    string         `yaml:"mode"`
 	}
-	if err := yaml.Unmarshal([]byte(text), &source); err != nil || len(source.Proxies) == 0 || len(source.Proxies) > 1024 {
+	if err := doc.Decode(&source); err != nil || len(source.Proxies) == 0 || len(source.Proxies) > 1024 ||
+		len(source.Groups) > maxClashGroups || len(source.Rules) > maxClashRules {
 		return nil, fmt.Errorf("invalid Clash profile")
 	}
 	// Global mode sends everything through what the GLOBAL group selects: the file's rules do not apply.
@@ -58,14 +76,6 @@ func importClashProfiles(text string) (*ClientImport, error) {
 					return nil, fmt.Errorf("unsupported Clash group field %s", key)
 				}
 			}
-		}
-	}
-	// Each proxy is decoded separately, which resets yaml.v3's alias limit, so one
-	// anchor reused by every proxy needs a cap over the whole list.
-	budget := maxClashExpandedNodes
-	for i := range source.Proxies {
-		if !clashNodesWithin(&source.Proxies[i], &budget) {
-			return nil, fmt.Errorf("invalid Clash profile: aliases expand too far")
 		}
 	}
 	outbounds := []map[string]any{}
@@ -106,7 +116,7 @@ func importClashProfiles(text string) (*ClientImport, error) {
 		delete(dropped, name) // a kept proxy of the same name stays reachable
 	}
 	for _, group := range source.Groups {
-		if group.Name == "" || names[group.Name] || dropped[group.Name] || len(group.Options) == 0 {
+		if group.Name == "" || names[group.Name] || dropped[group.Name] || len(group.Options) == 0 || len(group.Options) > maxClashGroupOptions {
 			return nil, fmt.Errorf("invalid Clash group")
 		}
 		names[group.Name] = true
@@ -117,6 +127,7 @@ func importClashProfiles(text string) (*ClientImport, error) {
 		}
 	}
 	groups := pruneClashGroups(source.Groups, dropped, names)
+	groupOptions := make(map[string][]string, len(groups))
 	for i := range groups {
 		group := &groups[i]
 		for _, option := range group.Options {
@@ -126,9 +137,15 @@ func importClashProfiles(text string) (*ClientImport, error) {
 		}
 		if group.Selected == "" {
 			group.Selected = group.Options[0]
+		} else if !slices.Contains(group.Options, group.Selected) {
+			return nil, fmt.Errorf("Clash group selected member is not in proxies")
 		}
+		groupOptions[group.Name] = group.Options
 		// Group aliases are resolved from the selected member by the profile compiler.
 		outbounds = append(outbounds, map[string]any{"tag": group.Name, "protocol": "blackhole", "settings": map[string]any{}})
+	}
+	if err := validateClashGroupCycles(groupOptions); err != nil {
+		return nil, err
 	}
 	globalGroup := "GLOBAL"
 	if global && !slices.ContainsFunc(groups, func(group clashGroup) bool { return group.Name == globalGroup }) {
@@ -251,27 +268,96 @@ func pruneClashGroups(groups []clashGroup, dropped, names map[string]bool) []cla
 	return groups
 }
 
-// About 250 nodes for each of the 1024 proxies a profile may hold.
-const maxClashExpandedNodes = 250_000
+func validateClashGroupCycles(groups map[string][]string) error {
+	done := map[string]bool{}
+	var visit func(name string, stack map[string]bool) error
+	visit = func(name string, stack map[string]bool) error {
+		if done[name] {
+			return nil
+		}
+		if stack[name] {
+			return fmt.Errorf("Clash group cycle detected")
+		}
+		stack[name] = true
+		for _, next := range groups[name] {
+			if _, isGroup := groups[next]; isGroup {
+				if err := visit(next, stack); err != nil {
+					return err
+				}
+			}
+		}
+		delete(stack, name)
+		done[name] = true
+		return nil
+	}
+	for name := range groups {
+		if err := visit(name, map[string]bool{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-// clashNodesWithin counts node's tree with aliases expanded against budget.
-func clashNodesWithin(node *yaml.Node, budget *int) bool {
-	pending := []*yaml.Node{node}
+const (
+	// Alias-expanded node cap: bounds YAML billion-laughs expansion in any section.
+	maxClashExpandedNodes = 250_000
+	// Total AST node cap: covers 100k rules + 1024x1024 proxy-groups + 1024 proxies without aliases.
+	maxClashTotalNodes = 2_000_000
+)
+
+// validateClashYAMLTree bounds both total YAML AST nodes and alias-expanded nodes separately
+// so large alias-free Clash profiles are accepted while YAML alias bombs are rejected in bounded memory.
+func validateClashYAMLTree(root *yaml.Node) error {
+	totalBudget := maxClashTotalNodes
+	aliasBudget := maxClashExpandedNodes
+	pending := []*yaml.Node{root}
 	for len(pending) > 0 {
-		node = pending[len(pending)-1]
+		node := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		if *budget--; *budget < 0 {
+		if totalBudget--; totalBudget < 0 {
+			return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+		}
+		if node.Kind == yaml.AliasNode && node.Alias != nil {
+			if !clashAliasNodesWithin(node.Alias, &aliasBudget, &totalBudget) {
+				if aliasBudget < 0 || totalBudget >= 0 {
+					return fmt.Errorf("invalid Clash profile: aliases expand too far")
+				}
+				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+			}
+		}
+		if len(node.Content) > 0 {
+			if len(pending)+len(node.Content) > totalBudget {
+				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+			}
+			pending = append(pending, node.Content...)
+		}
+	}
+	return nil
+}
+
+func clashAliasNodesWithin(start *yaml.Node, aliasBudget, totalBudget *int) bool {
+	pending := []*yaml.Node{start}
+	for len(pending) > 0 {
+		node := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if *aliasBudget--; *aliasBudget < 0 {
+			return false
+		}
+		if *totalBudget--; *totalBudget < 0 {
 			return false
 		}
 		if node.Kind == yaml.AliasNode && node.Alias != nil {
+			if len(pending)+1 > *aliasBudget || len(pending)+1 > *totalBudget {
+				return false
+			}
 			pending = append(pending, node.Alias)
 		}
-		// Each queued node is charged when popped, so a queue longer than the budget
-		// is bound to fail; checking first bounds it even for self-referencing aliases.
-		if len(pending)+len(node.Content) > *budget {
-			return false
+		if len(node.Content) > 0 {
+			if len(pending)+len(node.Content) > *aliasBudget || len(pending)+len(node.Content) > *totalBudget {
+				return false
+			}
+			pending = append(pending, node.Content...)
 		}
-		pending = append(pending, node.Content...)
 	}
 	return true
 }
@@ -622,7 +708,7 @@ func clashRoutingRule(text string, names map[string]bool) (map[string]any, error
 	case "DOMAIN-SUFFIX":
 		rule["domain"] = []string{"domain:" + parts[1]}
 	case "DOMAIN-KEYWORD":
-		rule["domain"] = []string{parts[1]}
+		rule["domain"] = []string{"keyword:" + parts[1]}
 	case "DOMAIN-REGEX":
 		rule["domain"] = []string{"regexp:" + parts[1]}
 	case "GEOSITE":
@@ -655,8 +741,14 @@ func clashDNS(source map[string]any) (map[string]any, error) {
 	}
 	result := map[string]any{}
 	servers, ok := source["nameserver"].([]any)
-	if !ok || len(servers) == 0 {
+	if !ok || len(servers) == 0 || len(servers) > maxClashDNSServers {
 		return nil, fmt.Errorf("Clash DNS requires nameservers")
+	}
+	for _, entry := range servers {
+		text, ok := entry.(string)
+		if !ok || strings.TrimSpace(text) == "" {
+			return nil, fmt.Errorf("invalid Clash DNS nameserver")
+		}
 	}
 	result["servers"] = servers
 	if ipv6, ok := source["ipv6"].(bool); ok && !ipv6 {

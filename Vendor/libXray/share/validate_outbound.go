@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"strings"
 
 	"github.com/xtls/xray-core/infra/conf"
 )
@@ -34,7 +35,14 @@ func filterBuildableOutbounds(config *conf.Config) (*conf.Config, error) {
 		// Share conversion stores the display name in sendThrough because Xray
 		// has no outbound name field. It is metadata here, not a bind address.
 		validationOutbounds[index].SendThrough = nil
-		if err := buildOutbound(&validationOutbounds[index]); err != nil {
+		obRaw, err := json.Marshal(&validationOutbounds[index])
+		if err == nil {
+			err = validateImportClientPolicy(obRaw)
+		}
+		if err == nil {
+			err = buildOutbound(&validationOutbounds[index])
+		}
+		if err != nil {
 			if firstBuildError == nil {
 				firstBuildError = err
 			}
@@ -111,7 +119,7 @@ type outboundServer struct {
 // outboundServers lists the servers a proxy outbound names; ok is false for other protocols and
 // for settings that do not read. An entry may be nil.
 func outboundServers(outbound *conf.OutboundDetourConfig) (servers []*outboundServer, ok bool) {
-	switch outbound.Protocol {
+	switch strings.ToLower(outbound.Protocol) {
 	case "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic":
 	default:
 		return nil, false

@@ -85,8 +85,13 @@ class AndroidE2E {
         // A local import skips a server it already has, so the shared QR goes into an empty catalog.
         call("deleteSource", obj("id" to catalog.sources.single().getString("id")))
         ui.activity.runOnUiThread { ui.activity.startActivity(Intent(ui.activity, MainActivity::class.java).setAction(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri)) }
+        // External ACTION_SEND payloads wait behind confirmation before importing.
+        ui.waitUntil(5000) { ui.activity.interaction.linkImport != null }
+        assertTrue(snapshot().nodes.isEmpty())
+        ui.onNodeWithText("Import").performClick()
         ui.waitUntil(10_000) { snapshot().nodes.map { it.string("name") } == listOf("Synthetic Android server") }
         assertNull(ui.activity.interaction.incoming)
+        assertNull(ui.activity.interaction.linkImport)
         ui.onNodeWithText("Link or configuration").assertDoesNotExist()
         // ActivityScenario filters teardown callbacks by the launch Intent. The real
         // share intent was handled and asserted above; restore only its test identity.

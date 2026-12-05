@@ -22,18 +22,21 @@ struct ConnectionIntentError: Error, CustomLocalizedStringResourceConvertible {
 struct ConnectIntent: AppIntent {
   static let title: LocalizedStringResource = "Connect Elarni"
   static let description = IntentDescription("Connects to the server selected in Elarni.")
+  static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
   @MainActor func perform() async throws -> some IntentResult { try await ConnectionIntents.set(true); return .result() }
 }
 
 struct DisconnectIntent: AppIntent {
   static let title: LocalizedStringResource = "Disconnect Elarni"
   static let description = IntentDescription("Disconnects Elarni and keeps On Demand from reconnecting it.")
+  static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
   @MainActor func perform() async throws -> some IntentResult { try await ConnectionIntents.set(false); return .result() }
 }
 
 struct ToggleConnectionIntent: AppIntent {
   static let title: LocalizedStringResource = "Toggle Elarni"
   static let description = IntentDescription("Disconnects Elarni when it runs, and connects it otherwise.")
+  static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
   @MainActor func perform() async throws -> some IntentResult {
     await IOSAppModel.shared.start()
     try await ConnectionIntents.set(!IOSAppModel.shared.vpn.active)

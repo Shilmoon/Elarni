@@ -50,23 +50,37 @@ type xicmpConnClient struct {
 	mu       sync.Mutex
 }
 
+var listenICMP = icmp.ListenPacket
+
 func NewConnClient(c *Config, dest *net.Destination) (net.PacketConn, error) {
 	var icmp4, icmp6 *icmp.PacketConn
 	var err4, err6 error
 	if c.DGRAM {
-		icmp4, err4 = icmp.ListenPacket("udp4", "0.0.0.0")
-		icmp6, err6 = icmp.ListenPacket("udp6", "::")
+		icmp4, err4 = listenICMP("udp4", "0.0.0.0")
+		icmp6, err6 = listenICMP("udp6", "::")
 	} else {
-		icmp4, err4 = icmp.ListenPacket("ip4:icmp", "0.0.0.0")
-		icmp6, err6 = icmp.ListenPacket("ip6:ipv6-icmp", "::")
+		icmp4, err4 = listenICMP("ip4:icmp", "0.0.0.0")
+		icmp6, err6 = listenICMP("ip6:ipv6-icmp", "::")
 	}
 	if err4 != nil || err6 != nil {
+		if icmp4 != nil {
+			_ = icmp4.Close()
+		}
+		if icmp6 != nil {
+			_ = icmp6.Close()
+		}
 		return nil, errors.Combine(err4, err6)
 	}
 
 	ips := make([]netip.Addr, 0, len(c.IPs))
 	for _, ip := range c.IPs {
-		ips = append(ips, netip.MustParseAddr(ip))
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			_ = icmp4.Close()
+			_ = icmp6.Close()
+			return nil, err
+		}
+		ips = append(ips, addr)
 	}
 
 	var ip net.IP

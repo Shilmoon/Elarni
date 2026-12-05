@@ -612,8 +612,16 @@ func (mm *HeuristicMultiIPMatcher) FilterIPs(ips []net.IP) (matched []net.IP, un
 	}
 
 	var views ipBucketViews
+	matchedFlags := make([]bool, n)
+	validFlags := make([]bool, n)
+	for i, ip := range ips {
+		if _, ok := prefixKeyFromIP(ip); ok {
+			if _, ok := netipx.FromStdIP(ip); ok {
+				validFlags[i] = true
+			}
+		}
+	}
 
-	matched = make([]net.IP, 0, n)
 	for _, m := range mm.matchers {
 		views.ensureForMatcher(m, ips)
 
@@ -624,17 +632,21 @@ func (mm *HeuristicMultiIPMatcher) FilterIPs(ips []net.IP) (matched []net.IP, un
 				}
 				if m.matchAddr(b.rep) {
 					views.buckets4[key] = nil
-					matched = append(matched, b.ips...)
+					for _, idx := range b.indices {
+						matchedFlags[idx] = true
+					}
 				}
 			}
 		} else {
-			for ipx, ip := range views.precise4 {
-				if ip == nil {
+			for ipx, idxs := range views.precise4 {
+				if idxs == nil {
 					continue
 				}
 				if m.matchAddr(ipx) {
 					views.precise4[ipx] = nil
-					matched = append(matched, ip)
+					for _, idx := range idxs {
+						matchedFlags[idx] = true
+					}
 				}
 			}
 		}
@@ -646,52 +658,35 @@ func (mm *HeuristicMultiIPMatcher) FilterIPs(ips []net.IP) (matched []net.IP, un
 				}
 				if m.matchAddr(b.rep) {
 					views.buckets6[key] = nil
-					matched = append(matched, b.ips...)
+					for _, idx := range b.indices {
+						matchedFlags[idx] = true
+					}
 				}
 			}
 		} else {
-			for ipx, ip := range views.precise6 {
-				if ip == nil {
+			for ipx, idxs := range views.precise6 {
+				if idxs == nil {
 					continue
 				}
 				if m.matchAddr(ipx) {
 					views.precise6[ipx] = nil
-					matched = append(matched, ip)
+					for _, idx := range idxs {
+						matchedFlags[idx] = true
+					}
 				}
 			}
 		}
 	}
 
-	unmatched = make([]net.IP, 0, n-len(matched))
-	if views.buckets4 != nil {
-		for _, b := range views.buckets4 {
-			if b == nil {
-				continue
-			}
-			unmatched = append(unmatched, b.ips...)
+	matched = make([]net.IP, 0, n)
+	unmatched = make([]net.IP, 0, n)
+	for i, ip := range ips {
+		if !validFlags[i] {
+			continue
 		}
-	}
-	if views.precise4 != nil {
-		for _, ip := range views.precise4 {
-			if ip == nil {
-				continue
-			}
-			unmatched = append(unmatched, ip)
-		}
-	}
-	if views.buckets6 != nil {
-		for _, b := range views.buckets6 {
-			if b == nil {
-				continue
-			}
-			unmatched = append(unmatched, b.ips...)
-		}
-	}
-	if views.precise6 != nil {
-		for _, ip := range views.precise6 {
-			if ip == nil {
-				continue
-			}
+		if matchedFlags[i] {
+			matched = append(matched, ip)
+		} else {
 			unmatched = append(unmatched, ip)
 		}
 	}
@@ -699,9 +694,14 @@ func (mm *HeuristicMultiIPMatcher) FilterIPs(ips []net.IP) (matched []net.IP, un
 	return
 }
 
+type indexedIPBucket struct {
+	rep     netip.Addr
+	indices []int
+}
+
 type ipBucketViews struct {
-	buckets4, buckets6 map[[9]byte]*ipBucket
-	precise4, precise6 map[netip.Addr]net.IP
+	buckets4, buckets6 map[[9]byte]*indexedIPBucket
+	precise4, precise6 map[netip.Addr][]int
 }
 
 func (v *ipBucketViews) ensureForMatcher(m *HeuristicIPMatcher, ips []net.IP) {
@@ -715,19 +715,19 @@ func (v *ipBucketViews) ensureForMatcher(m *HeuristicIPMatcher, ips []net.IP) {
 	}
 
 	if needHeur4 {
-		v.buckets4 = make(map[[9]byte]*ipBucket, len(ips))
+		v.buckets4 = make(map[[9]byte]*indexedIPBucket, len(ips))
 	}
 	if needHeur6 {
-		v.buckets6 = make(map[[9]byte]*ipBucket, len(ips))
+		v.buckets6 = make(map[[9]byte]*indexedIPBucket, len(ips))
 	}
 	if needPrec4 {
-		v.precise4 = make(map[netip.Addr]net.IP, len(ips))
+		v.precise4 = make(map[netip.Addr][]int, len(ips))
 	}
 	if needPrec6 {
-		v.precise6 = make(map[netip.Addr]net.IP, len(ips))
+		v.precise6 = make(map[netip.Addr][]int, len(ips))
 	}
 
-	for _, ip := range ips {
+	for i, ip := range ips {
 		key, ok := prefixKeyFromIP(ip)
 		if !ok {
 			continue // illegal ip, ignore
@@ -744,13 +744,13 @@ func (v *ipBucketViews) ensureForMatcher(m *HeuristicIPMatcher, ips []net.IP) {
 					if !ok {
 						continue // illegal ip, ignore
 					}
-					b = &ipBucket{
-						rep: ipx,
-						ips: make([]net.IP, 0, 4), // for dns answer
+					b = &indexedIPBucket{
+						rep:     ipx,
+						indices: make([]int, 0, 4), // for dns answer
 					}
 					v.buckets4[key] = b
 				}
-				b.ips = append(b.ips, ip)
+				b.indices = append(b.indices, i)
 			}
 			if needPrec4 {
 				if !ipx.IsValid() {
@@ -759,7 +759,7 @@ func (v *ipBucketViews) ensureForMatcher(m *HeuristicIPMatcher, ips []net.IP) {
 						continue // illegal ip, ignore
 					}
 				}
-				v.precise4[ipx] = ip
+				v.precise4[ipx] = append(v.precise4[ipx], i)
 			}
 		case 6:
 			var ipx netip.Addr
@@ -771,13 +771,13 @@ func (v *ipBucketViews) ensureForMatcher(m *HeuristicIPMatcher, ips []net.IP) {
 					if !ok {
 						continue // illegal ip, ignore
 					}
-					b = &ipBucket{
-						rep: ipx,
-						ips: make([]net.IP, 0, 4), // for dns answer
+					b = &indexedIPBucket{
+						rep:     ipx,
+						indices: make([]int, 0, 4), // for dns answer
 					}
 					v.buckets6[key] = b
 				}
-				b.ips = append(b.ips, ip)
+				b.indices = append(b.indices, i)
 			}
 			if needPrec6 {
 				if !ipx.IsValid() {
@@ -786,7 +786,7 @@ func (v *ipBucketViews) ensureForMatcher(m *HeuristicIPMatcher, ips []net.IP) {
 						continue // illegal ip, ignore
 					}
 				}
-				v.precise6[ipx] = ip
+				v.precise6[ipx] = append(v.precise6[ipx], i)
 			}
 		}
 	}

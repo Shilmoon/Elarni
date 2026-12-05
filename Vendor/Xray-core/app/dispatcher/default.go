@@ -27,22 +27,121 @@ import (
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
+const maxSniffCacheBytes = 64 * 1024
+
 var errSniffingTimeout = errors.New("timeout on sniffing")
 
 type cachedReader struct {
 	sync.Mutex
-	reader buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
-	cache  buf.MultiBuffer
+	reader     buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
+	cache      buf.MultiBuffer   // sniffed prefix, strictly bounded by maxSniffCacheBytes
+	overflow   buf.MultiBuffer   // excess bytes preserved in exact FIFO order for dispatch
+	pendingErr error             // error returned alongside non-empty data, surfaced after buffered bytes
+	capped     bool
+}
+
+func (r *cachedReader) cacheLen() int32 {
+	r.Lock()
+	n := r.cache.Len()
+	r.Unlock()
+	return n
+}
+
+func (r *cachedReader) sniffCapped() bool {
+	r.Lock()
+	capped := r.capped || r.cache.Len() >= maxSniffCacheBytes
+	r.Unlock()
+	return capped
+}
+
+// splitMultiBufferPrefix splits mb into a prefix of at most maxBytes and the
+// remaining overflow buffers, preserving exact byte order even when a single
+// buffer spans the boundary or exceeds buf.Size.
+func splitMultiBufferPrefix(mb buf.MultiBuffer, maxBytes int32) (prefix, overflow buf.MultiBuffer) {
+	if mb.IsEmpty() || maxBytes <= 0 {
+		return nil, mb
+	}
+	remaining := maxBytes
+	for i, b := range mb {
+		if b == nil || b.IsEmpty() {
+			if b != nil {
+				b.Release()
+			}
+			mb[i] = nil
+			continue
+		}
+		n := b.Len()
+		if n <= remaining {
+			prefix = append(prefix, b)
+			mb[i] = nil
+			remaining -= n
+			if remaining == 0 {
+				overflow = mb[i+1:]
+				break
+			}
+			continue
+		}
+		if b.UDP != nil {
+			// Preserve UDP datagram boundaries rather than splitting mid-packet.
+			overflow = mb[i:]
+			break
+		}
+		chunk := buf.NewWithSize(remaining)
+		copy(chunk.Extend(remaining), b.BytesTo(remaining))
+		b.Advance(remaining)
+		prefix = append(prefix, chunk)
+		overflow = mb[i:]
+		break
+	}
+	return prefix, overflow
 }
 
 func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
-	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
-	if err != nil {
+	r.Lock()
+	if r.capped || r.cache.Len() >= maxSniffCacheBytes {
+		r.Unlock()
+		return errSniffingTimeout
+	}
+	if r.pendingErr != nil {
+		err := r.pendingErr
+		r.Unlock()
 		return err
 	}
+	r.Unlock()
+
+	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
+	if mb.IsEmpty() {
+		if mb != nil {
+			buf.ReleaseMulti(mb)
+		}
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+
 	r.Lock()
-	if !mb.IsEmpty() {
+	remaining := maxSniffCacheBytes - r.cache.Len()
+	if remaining <= 0 {
+		r.overflow, _ = buf.MergeMulti(r.overflow, mb)
+		r.capped = true
+	} else if mb.Len() > remaining {
+		prefix, over := splitMultiBufferPrefix(mb, remaining)
+		if !prefix.IsEmpty() {
+			r.cache, _ = buf.MergeMulti(r.cache, prefix)
+		}
+		if !over.IsEmpty() {
+			r.overflow, _ = buf.MergeMulti(r.overflow, over)
+			r.capped = true
+		}
+	} else {
 		r.cache, _ = buf.MergeMulti(r.cache, mb)
+	}
+	if r.cache.Len() >= maxSniffCacheBytes {
+		r.capped = true
+	}
+	if err != nil && r.pendingErr == nil {
+		r.pendingErr = err
 	}
 	b.Clear()
 	rawBytes := b.Extend(min(r.cache.Len(), b.Cap()))
@@ -52,32 +151,40 @@ func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
 	return nil
 }
 
-func (r *cachedReader) readInternal() buf.MultiBuffer {
+func (r *cachedReader) readInternal() (buf.MultiBuffer, error, bool) {
 	r.Lock()
 	defer r.Unlock()
 
-	if r.cache != nil && !r.cache.IsEmpty() {
+	if !r.cache.IsEmpty() {
 		mb := r.cache
 		r.cache = nil
-		return mb
+		return mb, nil, true
+	}
+	if !r.overflow.IsEmpty() {
+		mb := r.overflow
+		r.overflow = nil
+		return mb, nil, true
+	}
+	if r.pendingErr != nil {
+		err := r.pendingErr
+		r.pendingErr = nil
+		return nil, err, true
 	}
 
-	return nil
+	return nil, nil, false
 }
 
 func (r *cachedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	mb := r.readInternal()
-	if mb != nil {
-		return mb, nil
+	if mb, err, ok := r.readInternal(); ok {
+		return mb, err
 	}
 
 	return r.reader.ReadMultiBuffer()
 }
 
 func (r *cachedReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
-	mb := r.readInternal()
-	if mb != nil {
-		return mb, nil
+	if mb, err, ok := r.readInternal(); ok {
+		return mb, err
 	}
 
 	return r.reader.ReadMultiBufferTimeout(timeout)
@@ -87,6 +194,9 @@ func (r *cachedReader) Interrupt() {
 	r.Lock()
 	if r.cache != nil {
 		r.cache = buf.ReleaseMulti(r.cache)
+	}
+	if r.overflow != nil {
+		r.overflow = buf.ReleaseMulti(r.overflow)
 	}
 	r.Unlock()
 	if p, ok := r.reader.(*pipe.Reader); ok {
@@ -463,6 +573,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			default:
+				prevLen := payload.Len()
 				cachingStartingTimeStamp := time.Now()
 				err := cReader.Cache(payload, cacheDeadline)
 				if err != nil {
@@ -477,14 +588,18 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 					case common.ErrNoClue: // No Clue: protocol not matches, and sniffer cannot determine whether there will be a match or not
 						totalAttempt++
 					case protocol.ErrProtoNeedMoreData: // Protocol Need More Data: protocol matches, but need more data to complete sniffing
-						// in this case, do not add totalAttempt(allow to read until timeout)
+						// Stop once the sniffable prefix can no longer grow or retained cache hit its cap;
+						// all cached and overflow bytes stay intact in cReader for dispatch.
+						if payload.Len() >= payload.Cap() || cReader.sniffCapped() || payload.Len() <= prevLen {
+							return nil, errSniffingTimeout
+						}
 					default:
 						return result, err
 					}
 				} else {
 					totalAttempt++
 				}
-				if totalAttempt >= 2 || cacheDeadline <= 0 {
+				if totalAttempt >= 2 || cacheDeadline <= 0 || cReader.sniffCapped() {
 					return nil, errSniffingTimeout
 				}
 			}

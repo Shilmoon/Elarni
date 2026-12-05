@@ -573,6 +573,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
       return TRUE;
     case WM_COPYDATA: {
+      if (headless_) return 0;
       const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
       if (!data || data->dwData != 0x52564c31 || !data->lpData || data->cbData < 2 || data->cbData > 4 * 1024 * 1024 || pending_links_.size() >= 16) return FALSE;
       const auto* text = static_cast<const char*>(data->lpData);

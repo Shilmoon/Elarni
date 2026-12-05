@@ -50,7 +50,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -1115,7 +1117,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 SettingsTile(tr(R.string.device_id), deviceID?.let { "${it.take(8)}…${it.takeLast(4)}" } ?: tr(R.string.unavailable),
                     below = if (metadata.optBoolean("deviceRegistered")) {{ Text(tr(R.string.registered_set_by_your_provider), style = MaterialTheme.typography.bodySmall, color = muted) }} else null,
                     trailing = { Row {
-                        TextButton({ deviceID?.let { activity.copy(it) } }, enabled = deviceID != null) { Text(tr(R.string.copy)) }
+                        TextButton({ deviceID?.let { activity.copy(it, sensitive = true) } }, enabled = deviceID != null) { Text(tr(R.string.copy)) }
                         TextButton({
                             val title = source.string("name")
                             confirm(tr(R.string.reset_device_id_for, title), tr(R.string.will_see_this_device_as_new, title), tr(R.string.reset)) {
@@ -1427,13 +1429,28 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
+@Composable internal fun SecureWindow(activity: MainActivity) {
+    DisposableEffect(activity) {
+        activity.acquireSecureWindow()
+        onDispose { activity.releaseSecureWindow() }
+    }
+}
+
 @Composable private fun ShareDialog(result: JSONObject, activity: MainActivity, dismiss: () -> Unit) {
+    SecureWindow(activity)
     val png = result.string("png")
     val bitmap = remember(png) { if (png.isEmpty()) null else runCatching { val bytes = Base64.decode(png, Base64.DEFAULT); BitmapFactory.decodeByteArray(bytes, 0, bytes.size).asImageBitmap() }.getOrNull() }
-    AlertDialog(onDismissRequest = dismiss, title = { Text(tr(R.string.share_profile)) }, text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    AlertDialog(onDismissRequest = dismiss, title = { Text(tr(R.string.share_profile)) }, text = {
+        val dialogView = LocalView.current
+        DisposableEffect(dialogView) {
+            val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+            dialogWindow?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            onDispose { dialogWindow?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+        }
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(tr(R.string.anyone_with_this_profile_can_use))
         if (bitmap != null) Image(bitmap, tr(R.string.connection_qr_code), Modifier.fillMaxWidth().aspectRatio(1f)) else Text(tr(R.string.this_profile_is_too_large_for))
-        TextButton({ activity.copy(result.getString("text")) }) { Text(tr(R.string.copy_profile)) }
+        TextButton({ activity.copy(result.getString("text"), sensitive = true) }) { Text(tr(R.string.copy_profile)) }
         TextButton({ activity.save(result.getString("text"), "elarni-profile.txt") }) { Text(tr(R.string.save_profile_file)) }
         if (bitmap != null) TextButton({ activity.shareQR(png) }) { Text(tr(R.string.share_qr_image)) }
     } }, confirmButton = { TextButton({ activity.shareText(result.getString("text")) }) { Text(tr(R.string.share_text)) } }, dismissButton = { TextButton(dismiss) { Text(tr(R.string.done)) } })

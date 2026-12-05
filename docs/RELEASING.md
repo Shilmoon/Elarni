@@ -13,21 +13,34 @@ Release files are built by `.github/workflows/release.yml` on GitHub-hosted runn
 any cache from earlier builds. The self-hosted CI runners also run pull request and Dependabot code, so
 nothing they build is published.
 
-1. Choose the release commit after checking [Before you package](#before-you-package), then run the
-   workflow with stage `build` on it. It refuses a commit without a
-   successful "checks passed" from Development checks, then builds the Linux packages, the Windows ZIP
-   and MSI, the source archives and the unsigned APK, and records build provenance for each file.
+1. Choose the release commit on `main` after checking [Before you package](#before-you-package),
+   then run the workflow with stage `build` on `refs/heads/main`. It refuses non-`main` refs and
+   refuses any commit without a completed `Development checks` run whose platform, server-core and
+   aggregate jobs all passed without skips. It then builds the Linux packages, the Windows ZIP and
+   MSI, the source archives and the unsigned APK (checking APK `versionName`/`versionCode` against
+   `pubspec.yaml`), and records build provenance for each file.
 2. On the release machine, which holds the Android signing key and the release key, sign the APK,
    write `SHA256SUMS`, sign it (below) and upload a draft release at the run's commit with every file
-   of the run plus `SHA256SUMS` and `SHA256SUMS.sig`. Write the draft's notes as
-   [Release notes](#release-notes) says. The maintainer's scripts for this step
+   of the run plus `SHA256SUMS` and `SHA256SUMS.sig`. Keep the updater-expected filenames
+   (`elarni_<version>-<build>_amd64.deb`, `Elarni-<version>-<build>-x86_64.AppImage`,
+   `Elarni-<version>-<build>-windows-x64[-UNSIGNED].msi`, `Elarni-<version>-<build>-android-arm64.apk`)
+   and the single detached provenance bundle `Elarni-<version>-<build>.intoto.jsonl`. Write the
+   draft's notes as [Release notes](#release-notes) says. The maintainer's scripts for this step
    (`assemble.sh`, `gh_release.py`) live on that machine, not in this repository.
-3. Run the workflow with stage `publish` and the tag. It publishes only a draft that is one build's
-   whole set of files (`scripts/release_draft.py`): the draft's target is a commit; every file is in
-   `SHA256SUMS` and matches it; every package has build provenance from this workflow at that commit
-   and from the same run; no file that run attested is left out; the tag names the version it built;
-   and the signed APK holds, entry by entry, what the run's unsigned APK holds, plus its signature.
-   Files may be renamed in step 2, since they are matched by digest. Then it signs `SHA256SUMS`
+3. Run the workflow with stage `publish` and the tag on `refs/heads/main`. Configure the repository
+   variable `ELARNI_APK_CERT_SHA256` with the 64-hex SHA-256 fingerprint of the trusted Android
+   release signing certificate; `publish` refuses to run if it is missing or blank. It publishes
+   only a draft that is one build's whole set of files (`scripts/release_draft.py`): the draft's
+   target is a commit on `main`; `SHA256SUMS.sig` verifies cryptographically against the pinned
+   Ed25519 key in `Vendor/libXray/update/update.go`; every file is in `SHA256SUMS` and matches it;
+   every package has build provenance from this workflow at that commit and from the same run
+   attempt; no file that run attested is left out; the tag names the version it built; updater
+   filenames and the lone `Elarni-<version>-<build>.intoto.jsonl` bundle match the version, build,
+   exact run attempt, commit and subject inventory (verified structurally and via
+   `gh attestation verify --bundle`); and the signed APK passes `apksigner` v2/v3 verification
+   against `ELARNI_APK_CERT_SHA256`, matches `versionName`/`versionCode`, and holds, entry by entry,
+   what the run's unsigned APK holds, plus its signature. Non-updater archives (such as source
+   tarballs) may still keep their kind suffix while matching by digest. Then it signs `SHA256SUMS`
    (Sigstore, keyless) and publishes the release. The unsigned APK is read from the build run's
    artifacts, which are kept for 30 days: publish within that time.
 

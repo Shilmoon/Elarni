@@ -69,6 +69,7 @@ func installUpdate(kind update.Kind, directory string, _ bool) (any, error) {
 			return nil, err
 		}
 	} else {
+		directory = resolveUpdateDirectory(directory)
 		err := exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), executable, "--install-update", directory).Run()
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {

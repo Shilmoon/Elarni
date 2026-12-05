@@ -84,11 +84,14 @@ func convertShareLinksToXrayJson(links string, allowBase64 bool) (*conf.Config, 
 }
 
 func parseXrayJSONConfig(text string) (*conf.Config, error) {
+	if err := validateImportClientPolicy([]byte(text)); err != nil {
+		return nil, err
+	}
 	var xray *conf.Config
 	if err := json.Unmarshal([]byte(text), &xray); err != nil {
 		return nil, err
 	}
-	if len(xray.OutboundConfigs) == 0 {
+	if xray == nil || len(xray.OutboundConfigs) == 0 {
 		return nil, fmt.Errorf("no valid outbounds")
 	}
 	return xray, nil
@@ -104,7 +107,7 @@ func hasShareSchemeLine(text string) bool {
 	forEachLine(text, func(raw string) bool {
 		line := strings.TrimSpace(raw)
 		for _, p := range shareSchemes {
-			if strings.HasPrefix(line, p) {
+			if len(line) >= len(p) && strings.EqualFold(line[:len(p)], p) {
 				found = true
 				return false
 			}
@@ -146,10 +149,17 @@ func forEachLine(text string, visit func(string) bool) {
 
 func parsePlainShareLines(text string) (*conf.Config, error) {
 	outbounds := make([]conf.OutboundDetourConfig, 0)
+	processed := 0
+	var limitErr error
 	forEachLine(text, func(raw string) bool {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			return true
+		}
+		processed++
+		if processed > maxImportRecords {
+			limitErr = fmt.Errorf("too many entries in share links")
+			return false
 		}
 		u, err := parseClientLink(line)
 		if err != nil {
@@ -161,8 +171,15 @@ func parsePlainShareLines(text string) (*conf.Config, error) {
 			return true
 		}
 		outbounds = append(outbounds, *ob)
+		if len(outbounds) > maxImportedProfiles {
+			limitErr = fmt.Errorf("expected 1 to 1024 client profiles")
+			return false
+		}
 		return true
 	})
+	if limitErr != nil {
+		return nil, limitErr
+	}
 	if len(outbounds) == 0 {
 		return nil, fmt.Errorf("no valid outbound found")
 	}
@@ -355,7 +372,10 @@ func parseShadowsocksUserInfo(user *url.Userinfo) (string, string, error) {
 }
 
 func (proxy xrayShareLink) vmessOutbound() (*conf.OutboundDetourConfig, error) {
-	text := strings.ReplaceAll(proxy.rawText, "vmess://", "")
+	text := proxy.rawText
+	if len(text) >= len("vmess://") && strings.EqualFold(text[:len("vmess://")], "vmess://") {
+		text = text[len("vmess://"):]
+	}
 	if base64Text, err := decodeBase64Text(text); err == nil {
 		return parseVMessQrCode(base64Text)
 	}

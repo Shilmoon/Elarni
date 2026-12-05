@@ -107,3 +107,65 @@ func TestSpiderKeepsOneConnectionPerServerName(t *testing.T) {
 		t.Fatal("no crawl after the previous connection closed")
 	}
 }
+
+func TestSpiderTimesOutHangingCoverAndBoundsBodyAndSpiderY(t *testing.T) {
+	origReq, origTotal, origIdle := spiderRequestTimeout, spiderTotalTimeout, spiderIdleConnTimeout
+	spiderRequestTimeout = 100 * time.Millisecond
+	spiderTotalTimeout = 200 * time.Millisecond
+	spiderIdleConnTimeout = 500 * time.Millisecond
+	t.Cleanup(func() {
+		spiderRequestTimeout = origReq
+		spiderTotalTimeout = origTotal
+		spiderIdleConnTimeout = origIdle
+	})
+
+	// Extreme SpiderY values must be safely clamped (no huge allocations or hangs).
+	extreme := []int64{1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30}
+	if got := spiderYRange(extreme, 0, 1, maxSpiderPaddingBytes); got > maxSpiderPaddingBytes {
+		t.Fatalf("padding clamped = %d, want <= %d", got, maxSpiderPaddingBytes)
+	}
+	if got := spiderYRange(extreme, 2, 3, maxSpiderConcurrency); got > maxSpiderConcurrency {
+		t.Fatalf("concurrency clamped = %d, want <= %d", got, maxSpiderConcurrency)
+	}
+	if got := spiderYRange(extreme, 8, 9, maxSpiderReturnDelayMs); got > maxSpiderReturnDelayMs {
+		t.Fatalf("return delay clamped = %d, want <= %d", got, maxSpiderReturnDelayMs)
+	}
+
+	// Hanging cover site (never responds to HTTP/2 request) must time out and release the crawl lock.
+	const hangName = "hang.spider.fixture.invalid"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close(); client.Close() })
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				<-r.Context().Done()
+			}),
+		})
+	}()
+
+	spider(client, hangName, &Config{SpiderX: "/", SpiderY: make([]int64, 10)}, "")
+	select {
+	case <-serverDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hanging cover spider did not close connection on timeout")
+	}
+	for deadline := time.Now().Add(2 * time.Second); crawling(hangName); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed-out spider kept crawling lock")
+		}
+	}
+}

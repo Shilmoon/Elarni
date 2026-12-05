@@ -34,23 +34,41 @@ enum IOSNetworkProbe {
     let result = NetworkProbeReply()
     let queue = DispatchQueue(label: "elarni.ios.tcp-probe")
     let start = ProcessInfo.processInfo.systemUptime
-    defer { connection.cancel() }
+    let timeoutWork = DispatchWorkItem { [weak connection] in
+      result.finish(.failure(IOSAppError.operationTimedOut))
+      connection?.cancel()
+    }
+    defer {
+      timeoutWork.cancel()
+      connection.stateUpdateHandler = nil
+      connection.cancel()
+    }
     return try await withTaskCancellationHandler {
       try Task.checkCancellation()
       return try await withCheckedThrowingContinuation { continuation in
         result.install(continuation)
         connection.stateUpdateHandler = { state in
           switch state {
-          case .ready: result.finish(.success(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)))
-          case .failed: result.finish(.failure(IOSAppError.providerUnavailable))
-          case .cancelled: result.finish(.failure(CancellationError()))
+          case .ready:
+            timeoutWork.cancel()
+            result.finish(.success(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)))
+          case .failed:
+            timeoutWork.cancel()
+            result.finish(.failure(IOSAppError.providerUnavailable))
+          case .cancelled:
+            timeoutWork.cancel()
+            result.finish(.failure(CancellationError()))
           default: break
           }
         }
-        queue.asyncAfter(deadline: .now() + .seconds(timeout)) { result.finish(.failure(IOSAppError.operationTimedOut)); connection.cancel() }
+        queue.asyncAfter(deadline: .now() + .seconds(timeout), execute: timeoutWork)
         connection.start(queue: queue)
       }
-    } onCancel: { result.finish(.failure(CancellationError())); connection.cancel() }
+    } onCancel: {
+      timeoutWork.cancel()
+      result.finish(.failure(CancellationError()))
+      connection.cancel()
+    }
   }
 }
 

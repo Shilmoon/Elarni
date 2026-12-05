@@ -186,4 +186,28 @@ final class RoutingDraftTests: XCTestCase {
     ])
     XCTAssertLessThan(elapsed, 2.0, "O(N) diff took \(elapsed)s")
   }
+
+  func testExplicitDNSWithoutDomainsWritesEmptyList() throws {
+    var draft = RoutingDraft(object: base)
+    let before = draft.composed()
+    XCTAssertFalse(draft.explicitDNS)
+    XCTAssertNil(before["DomesticDNSDomains"])
+
+    draft.explicitDNS = true
+    let composed = draft.composed()
+    XCTAssertEqual(composed["DomesticDNSDomains"] as? [String], [], "explicit mode without domains must persist an empty list")
+
+    var reloaded = RoutingDraft(object: composed)
+    XCTAssertTrue(reloaded.explicitDNS)
+    XCTAssertEqual(reloaded.lines("DomesticDNSDomains"), [])
+
+    let changes = RoutingChanges.describe(before, composed, name: { $0 })
+    XCTAssertEqual(changes.count, 1)
+    reloaded.load(changes[0].revert())
+    XCTAssertFalse(reloaded.explicitDNS)
+    XCTAssertNil(reloaded.composed()["DomesticDNSDomains"])
+
+    draft.explicitDNS = false
+    XCTAssertNil(draft.composed()["DomesticDNSDomains"])
+  }
 }

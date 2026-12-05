@@ -317,3 +317,28 @@ func TestNewSegmentNeverAppendsToAPlantedFile(t *testing.T) {
 		t.Fatal("recorder appended to a file it did not create")
 	}
 }
+
+func TestSampleRuntimeMetricsAndFlushExitsPromptlyOnHalt(t *testing.T) {
+	vals := sampleRuntimeMetrics()
+	for _, key := range []string{"heap", "heap_sys", "sys", "heap_released", "stack_sys", "goroutines", "gc_count", "gc_pause_cpu_ns"} {
+		if _, ok := vals[key]; !ok {
+			t.Fatalf("sampleRuntimeMetrics missing key %q", key)
+		}
+	}
+	if vals["goroutines"] <= 0 {
+		t.Fatalf("goroutines = %d, want > 0", vals["goroutines"])
+	}
+
+	// A stopped recorder whose done channel is closed must unblock flush() immediately
+	// instead of waiting out the 5 s fallback timer.
+	r := &recorder{
+		queue: make(chan item), // unbuffered and unread
+		done:  make(chan struct{}),
+	}
+	close(r.done)
+	start := time.Now()
+	r.flush()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("flush() stalled %v on closed recorder", elapsed)
+	}
+}

@@ -28,6 +28,8 @@ func recordingDirectories() []string {
 	return []string{userRecordingDirectory(), linuxRecordingDirectory(os.Getuid())}
 }
 
+func processElevated() bool { return os.Geteuid() == 0 }
+
 // deviceVersion is the distribution release, as Windows and Android send theirs,
 // or else the kernel release.
 func deviceVersion() string {

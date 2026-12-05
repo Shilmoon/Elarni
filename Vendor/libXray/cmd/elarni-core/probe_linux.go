@@ -541,6 +541,10 @@ func linuxProbeConfig(raw, proxyURL string) (string, string, error) {
 		}
 		inbounds = append(inbounds, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": port})
 	}
+	// Single-server probes never run observatory or burstObservatory; strip them before
+	// tunnel validation while keeping case-/Unicode-folded duplicates subject to rejection.
+	delete(config, "observatory")
+	delete(config, "burstObservatory")
 	config["inbounds"] = append(inbounds, map[string]any{"protocol": "tun", "tag": "elarni-tun", "port": 0, "settings": map[string]any{}})
 	source, _ := json.Marshal(config)
 	validated, err := share.WindowsTunnelConfig(source, "rvprobe")
