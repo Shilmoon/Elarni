@@ -6,6 +6,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- macOS and iOS now prepare, reduce, and retire routing geodata assets through `libXray`'s shared
+  `prepareRoutingAssets` and `retireRoutingAssets` invoke methods using the single-directory 64-hex
+  asset layout (`<rev>/geo*.original.dat`) and canonical `reductionStatus` values, migrating legacy
+  UUID asset directories lazily on first preparation without re-downloading. Downgrading from the
+  new layout to older builds is unsupported.
+- Reusing a stored geofile original across routing asset revisions now hard-links the file into the
+  staged revision (falling back to a synced copy when the filesystem does not allow hard links) and
+  short-circuits `sameFile` when both paths share an inode, avoiding copying and re-reading large
+  originals on rule edits.
 - For contributors: geodata asset preparation and retirement now live in `Vendor/libXray/geo`
   and are exposed through `libXray` `invoke` (`prepareRoutingAssets` and `retireRoutingAssets`),
   with root containment, symlink refusal, pre-allocation record bounds, cancellation checks and

@@ -4193,9 +4193,16 @@ struct NativeControlChecks {
     func site(_ code: String, _ domain: String) -> Data {
       field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
     }
-    store.routing.fetchGeofile = { _, _, file in
-      try (site("TEST", "example.com") + site("UNUSED", "unused.example")).write(to: file)
-      return (true, nil)
+    let seedHex = String(repeating: "0", count: 64)
+    let seedDir = directory.appendingPathComponent("routing/Assets/\(seedHex)", isDirectory: true)
+    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    store.routing.prepareRoutingAssets = { request in
+      var seeded = request
+      seeded["previous"] = seedHex
+      seeded["refresh"] = false
+      return try await RoutingResourceFetcher.prepareRoutingAssets(seeded)
     }
     try store.routing.importProvider(#"{"Name":"Asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: other.subscription)

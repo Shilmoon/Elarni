@@ -388,6 +388,12 @@ func TestReduceFileTrimsAFileOverTheCoreLimitWithoutHoldingIt(t *testing.T) {
 			t.Fatal("a refused file was left behind")
 		}
 	}
+	unused := filepath.Join(dir, "unused.dat")
+	if status, _, err := reduceFile(context.Background(), "geosite", source, unused, nil, nil, true, true); err != nil || status != ReductionReady {
+		t.Fatalf("unused oversized file: status=%q err=%v", status, err)
+	} else if empty, err := os.ReadFile(unused); err != nil || len(empty) != 0 {
+		t.Fatalf("unused oversized file wrote %d bytes (err=%v)", len(empty), err)
+	}
 	missing := filepath.Join(dir, "missing.dat")
 	if _, _, err := ReduceFile("geosite", source, missing, []string{"geosite:test", "geosite:none"}, nil, true); !errors.As(err, new(MissingError)) {
 		t.Fatalf("missing code: %v", err)
@@ -514,7 +520,7 @@ func TestTrimChecksCancellationEvery1024Records(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	r := &cancelAfterReader{r: bytes.NewReader(data), cancel: cancel}
-	if _, err := trim(ctx, "geosite", r, int64(len(data)), io.Discard, []string{"geosite:c0000"}, nil, true); !errors.Is(err, errCanceled) {
+	if _, err := trim(ctx, "geosite", r, int64(len(data)), io.Discard, []string{"geosite:c0000"}, nil, true, false); !errors.Is(err, errCanceled) {
 		t.Fatalf("got %v, want canceled", err)
 	}
 }

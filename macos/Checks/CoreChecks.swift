@@ -719,8 +719,13 @@ struct CoreChecks {
       try expect(try envelope.validatedPlan().secretRef == "fixture.auth", "valid envelope")
       try rejects { _ = try TunnelPlanEnvelope(payload: bytes + Data([32]), digest: envelope.digest).validatedPlan() }
       try rejects { _ = try TunnelPlanEnvelope(payload: bytes, digest: Data()).validatedPlan() }
-      for changes: [String: Any] in [["schemaVersion": 2], ["secretRef": "../secret"], ["mtu": 1279], ["socksPort": 0], ["dnsServers": []], ["routingRevision": "r1"], ["assetRevision": "../asset"]] {
+      for changes: [String: Any] in [["schemaVersion": 2], ["secretRef": "../secret"], ["mtu": 1279], ["socksPort": 0], ["dnsServers": []], ["routingRevision": "r1"],
+                                     ["assetRevision": "../asset"], ["assetRevision": ".."], ["assetRevision": "."], ["assetRevision": "a1"],
+                                     ["assetRevision": "11111111-2222-4333-8444-55555555555E"], ["assetRevision": String(repeating: "A", count: 64)]] {
         try rejects { try plan(changes).validate() }
+      }
+      for validAsset in [String(repeating: "a", count: 64), "11111111-2222-4333-8444-555555555555"] {
+        try plan(["assetRevision": validAsset]).validate()
       }
       for settings: [String: Any] in [["allowLAN": true], ["inboundAuthEnabled": true], ["memoryLimitMB": 39], ["idleTimeoutSeconds": 29], ["includedRoutes": ["0.0.0.0/0", "0.0.0.0/0"]]] {
         try rejects { try plan(settings: settings).validate() }
@@ -850,11 +855,13 @@ struct CoreChecks {
         routing["assetRevision"] = assets
         return try tunnel(own, backups, routing)
       }
-      try expect(try ruled("b", ["a", "c"], assets: "two").adopts(try ruled("a", ["b", "c"], assets: "one")),
+      let assetOne = String(repeating: "1", count: 64)
+      let assetTwo = "11111111-2222-4333-8444-555555555555"
+      try expect(try ruled("b", ["a", "c"], assets: assetTwo).adopts(try ruled("a", ["b", "c"], assets: assetOne)),
         "the same rules over another profile's copy of the geofiles")
-      try expect(!(try ruled("b", ["a", "c"], assets: "one", rules: "b").adopts(try ruled("a", ["b", "c"], assets: "one"))),
+      try expect(!(try ruled("b", ["a", "c"], assets: assetOne, rules: "b").adopts(try ruled("a", ["b", "c"], assets: assetOne))),
         "other rules were adopted")
-      try expect(!(try ruled("b", ["a", "c"], assets: nil).adopts(try ruled("a", ["b", "c"], assets: "one"))),
+      try expect(!(try ruled("b", ["a", "c"], assets: nil).adopts(try ruled("a", ["b", "c"], assets: assetOne))),
         "a plan without the geofiles its rules read was adopted")
     }
 
@@ -874,7 +881,10 @@ struct CoreChecks {
         for key in ["routingRevision", "routingDigest", "assetRevision"] { base[key] = its[key] }
         return try plan(base.merging(changes) { $1 }, settings: (its["preferredIP"] as? String).map { ["profilePreferredIP": $0, "preferredIP": $0] } ?? [:])
       }
-      let a = rules("a", assets: "one"), b = rules("b", assets: "two", ip: "ipv6"), c = rules(nil)
+      let assetOne = "11111111-2222-4333-8444-555555555555"
+      let assetTwo = String(repeating: "2", count: 64)
+      let assetThree = String(repeating: "3", count: 64)
+      let a = rules("a", assets: assetOne), b = rules("b", assets: assetTwo, ip: "ipv6"), c = rules(nil)
       let running = try tunnel("a", a, [("b", b), ("c", c)])
       try running.validate()
       // Read as the plan is written, so that this check also runs against a plan that does not know the rules.
@@ -886,18 +896,18 @@ struct CoreChecks {
       try expect(try written(plan(["outboundFormat": "xrayProfile", "failover": ["servers": ["b"], "targets": ["https://probe.invalid/"]]])) == nil,
         "a plan without the backups' rules")
       for bad: [[String: Any]] in [[b], [b, c, c], [b, ["sameGeofiles": true, "routingRevision": "route-model-\(digest("b")).json"]],
-        [b, ["sameGeofiles": true, "routingRevision": "../x", "routingDigest": digest("b")]], [b, rules("b", assets: "../x")], [b, rules("b", ip: "fastest")]] {
+        [b, ["sameGeofiles": true, "routingRevision": "../x", "routingDigest": digest("b")]], [b, rules("b", assets: "../x")], [b, rules("b", assets: "..")], [b, rules("b", ip: "fastest")]] {
         try rejects { try tunnel("a", a, [("b", bad[0])], ["failover": ["servers": ["b", "c"], "targets": ["https://probe.invalid/"], "members": bad]]).validate() }
       }
       // The plan of the backup the core moved to: every server under the rules it had, the roles changed. Whether a
       // backup reads the same lists is told relative to the plan's own server, and follows from the rules named.
-      try expect(try tunnel("b", b, [("a", rules("a", assets: "one", same: false)), ("c", c)]).adopts(running), "the plan of the backup the core moved to")
+      try expect(try tunnel("b", b, [("a", rules("a", assets: assetOne, same: false)), ("c", c)]).adopts(running), "the plan of the backup the core moved to")
       try expect(try tunnel("c", c, [("b", b), ("a", a)]).adopts(running), "the backups in another order")
-      try expect(!(try tunnel("b", b, [("a", rules("c", assets: "one")), ("c", c)]).adopts(running)), "a server under other rules was adopted")
-      try expect(!(try tunnel("b", rules("b", assets: "two"), [("a", a), ("c", c)]).adopts(running)), "a server under another IP preference was adopted")
-      try expect(!(try tunnel("b", rules("b", assets: "three", ip: "ipv6"), [("a", a), ("c", c)]).adopts(running)),
+      try expect(!(try tunnel("b", b, [("a", rules("c", assets: assetOne)), ("c", c)]).adopts(running)), "a server under other rules was adopted")
+      try expect(!(try tunnel("b", rules("b", assets: assetTwo), [("a", a), ("c", c)]).adopts(running)), "a server under another IP preference was adopted")
+      try expect(!(try tunnel("b", rules("b", assets: assetThree, ip: "ipv6"), [("a", a), ("c", c)]).adopts(running)),
         "a server whose geofiles were made again was adopted")
-      try expect(!(try tunnel("b", b, [("a", a), ("c", rules("a", assets: "one"))]).adopts(running)), "a backup given rules was adopted")
+      try expect(!(try tunnel("b", b, [("a", a), ("c", rules("a", assets: assetOne))]).adopts(running)), "a backup given rules was adopted")
       try expect(!(try tunnel("b", b, [("a", a)]).adopts(running)), "a plan with fewer servers was adopted")
       try expect(!(try tunnel("b", b, [("a", a), ("c", c)], ["mtu": 1400]).adopts(running)), "another tunnel was adopted")
       // A plan that names no rules and one that does are two tunnels: the first one's backups share its rules.
@@ -940,9 +950,11 @@ struct CoreChecks {
         member["preferredIP"] = ip
         return member
       }
-      let own = rules("a", assets: "one", ip: "ipv4")
-      let backups: [(String, [String: Any])] = [("same", own), ("b", rules("b", assets: "two")), ("big", rules("c")), ("plain", rules(nil)),
-        ("gone", own), ("d", rules("d")), ("other-ip", rules("a", assets: "one", ip: "ipv6")), ("other-files", rules("a", assets: "two", ip: "ipv4"))]
+      let assetOne = String(repeating: "1", count: 64)
+      let assetTwo = String(repeating: "2", count: 64)
+      let own = rules("a", assets: assetOne, ip: "ipv4")
+      let backups: [(String, [String: Any])] = [("same", own), ("b", rules("b", assets: assetTwo)), ("big", rules("c")), ("plain", rules(nil)),
+        ("gone", own), ("d", rules("d")), ("other-ip", rules("a", assets: assetOne, ip: "ipv6")), ("other-files", rules("a", assets: assetTwo, ip: "ipv4"))]
       var base: [String: Any] = ["outboundFormat": "xrayProfile", "secretRef": "a",
         "failover": ["servers": backups.map(\.0), "targets": ["https://probe.invalid/"], "members": backups.map(\.1)]]
       for key in ["routingRevision", "routingDigest", "assetRevision"] { base[key] = own[key] }
@@ -964,7 +976,7 @@ struct CoreChecks {
       try expect(asked(1 << 20, models: models.filter { $0.key != name("b") }) == "same | big,plain,d,other-ip,other-files",
         "a backup whose model is gone: \(asked(1 << 20, models: models.filter { $0.key != name("b") }))")
       let member = tunnel.backupRequests(own: 100, servers: servers, model: { models[$0] }, budget: 1200).ruled.first?.member
-      try expect(member?.routingDigest == digest("b") && member?.assetRevision == "two", "the rules of a backup under its own")
+      try expect(member?.routingDigest == digest("b") && member?.assetRevision == assetTwo, "the rules of a backup under its own")
       // A plan that names no rules of its backups: all under its own, whatever their number.
       let plain = try plan(["outboundFormat": "xrayProfile", "secretRef": "a",
         "failover": ["servers": ["same", "gone", "b"], "targets": ["https://probe.invalid/"]]])
@@ -973,7 +985,7 @@ struct CoreChecks {
       // A profile compiled without an IP preference is compiled as "automatic": the same tunnel either way.
       var free = base
       free["failover"] = ["servers": ["unset", "automatic", "ipv4"], "targets": ["https://probe.invalid/"],
-        "members": [rules("a", assets: "one"), rules("a", assets: "one", ip: "automatic"), own]]
+        "members": [rules("a", assets: assetOne), rules("a", assets: assetOne, ip: "automatic"), own]]
       let either = try plan(free).backupRequests(own: 100, servers: ["unset": 100, "automatic": 100, "ipv4": 100], model: { models[$0] }, budget: 1 << 20)
       try expect(either.shared == ["unset", "automatic"] && either.ruled.map(\.ref) == ["ipv4"],
         "a plan without an IP preference: \(either.shared) | \(either.ruled.map(\.ref))")
@@ -1072,11 +1084,13 @@ struct CoreChecks {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-plan-check-\(UUID())")
       defer { try? FileManager.default.removeItem(at: root) }
       let revisions = root.appendingPathComponent("Routing/Revisions")
-      let assets = root.appendingPathComponent("Routing/Assets/a1")
+      let hexAsset = String(repeating: "a", count: 64)
+      let assets = root.appendingPathComponent("Routing/Assets/\(hexAsset)")
       try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
       let data = Data("{\"rules\":[],\"fallbackAction\":\"block\"}".utf8)
       let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-      let value = try plan(["routingRevision": "r1", "routingDigest": digest, "assetRevision": "a1"])
+      let value = try plan(["routingRevision": "r1", "routingDigest": digest, "assetRevision": hexAsset])
+      try value.validate()
       try rejects { _ = try value.runtimeRouteModel(containerURL: { root }) }
       try data.write(to: revisions.appendingPathComponent("r1"))
       try expect(try value.runtimeRouteModel(containerURL: { root })?["fallbackAction"] as? String == "block", "valid routing model")
@@ -1086,6 +1100,9 @@ struct CoreChecks {
       try rejects { _ = try value.assetDirectory(containerURL: { root }) }
       try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
       try expect(try value.assetDirectory(containerURL: { root }) == assets.path, "asset directory resolution")
+      let traversal = try plan(["routingRevision": "r1", "routingDigest": digest, "assetRevision": ".."])
+      try rejects { try traversal.validate() }
+      try rejects { _ = try traversal.assetDirectory(containerURL: { root }) }
     }
 
     try check("provider endpoint address families and direct profiles preserve routing") {

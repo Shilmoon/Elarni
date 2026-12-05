@@ -27,6 +27,7 @@ var (
 	retireAfterOpenRoot func()
 	sameFileChunkHook   func()
 	syncFileHook        = func(file *os.File) error { return file.Sync() }
+	linkAssetFile       = os.Link
 )
 
 // Validators are the ETag and Last-Modified a server sent with a stored original.
@@ -40,15 +41,18 @@ type Validators struct {
 type Fetch func(ctx context.Context, name, url string, stored Validators, destination string) (downloaded bool, fresh Validators, err error)
 
 type PrepareRequest struct {
-	Revision  string            `json:"revision"` // optional caller-chosen 64-hex name; "" = random
-	Previous  string            `json:"previous"`
-	Files     map[string]string `json:"files"`
-	Selectors []string          `json:"selectors"`
+	Revision   string            `json:"revision"` // optional caller-chosen 64-hex name; "" = random
+	AllowReuse bool              `json:"allowReuse,omitempty"`
+	Previous   string            `json:"previous"`
+	Files      map[string]string `json:"files"`
+	Selectors  []string          `json:"selectors"`
 	// From Direct and Block rules and domestic DNS domains; see Reduce.
 	Optional []string `json:"optional"`
 	Reduce   bool     `json:"reduce"`
 	Refresh  bool     `json:"refresh"`
 	File     string   `json:"file"`
+	// Emit empty runtime files when Reduce is true and no selector names this file.
+	DropUnreferenced bool `json:"dropUnreferenced,omitempty"`
 }
 
 type PreparedFile struct {
@@ -187,7 +191,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		}
 		if !downloaded {
 			if err := copyAssetFile(ctx, stored, original); err != nil {
-				if errors.Is(err, errTooLarge) || errors.Is(err, errCanceled) {
+				if errors.Is(err, errTooLarge) || errors.Is(err, errCanceled) || err.Error() == "invalid_assets" {
 					return nil, err
 				}
 				return nil, errAssetsUnavailable
@@ -197,12 +201,14 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			return nil, errCanceled
 		}
 		target := filepath.Join(stage, name+".dat")
-		reduction, skips, err := reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce)
+		reduction, skips, err := reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce, request.DropUnreferenced)
 		var lacks MissingError
 		if err != nil && !downloaded && !errors.As(err, &lacks) && !errors.Is(err, errTooLarge) && !errors.Is(err, errCanceled) && err.Error() != "assets_unavailable" {
 			// The stored copy is damaged. Its validators would only tell that the server's file has not
 			// changed, so it is downloaded in full.
-			os.Remove(original)
+			if err := os.Remove(original); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, errAssetsUnavailable
+			}
 			os.Remove(target)
 			if fetch == nil {
 				return nil, errors.New("assets_unavailable")
@@ -213,7 +219,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 			if ctx.Err() != nil {
 				return nil, errCanceled
 			}
-			reduction, skips, err = reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce)
+			reduction, skips, err = reduceFile(ctx, name, original, target, request.Selectors, request.Optional, request.Reduce, request.DropUnreferenced)
 		}
 		if errors.As(err, &lacks) {
 			// Name the codes from both files at once.
@@ -282,8 +288,8 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		return nil, errCanceled
 	}
 	reusePrevious := false
-	// Reuse previous only when the caller did not reserve an explicit revision name.
-	if request.Revision == "" && previousDir != "" {
+	// Reuse previous unless the caller pinned an explicit revision without opting into reuse.
+	if (request.Revision == "" || request.AllowReuse) && previousDir != "" {
 		var err error
 		if reusePrevious, err = sameAssetFiles(ctx, stage, previousDir); err != nil {
 			return nil, err
@@ -403,7 +409,13 @@ func sameFile(ctx context.Context, first, second string) (bool, error) {
 	}
 	infoA, errA := a.Stat()
 	infoB, errB := b.Stat()
-	if errA != nil || errB != nil || infoA.Size() != infoB.Size() {
+	if errA != nil || errB != nil {
+		return false, nil
+	}
+	if os.SameFile(infoA, infoB) {
+		return true, nil
+	}
+	if infoA.Size() != infoB.Size() {
 		return false, nil
 	}
 	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
@@ -426,7 +438,8 @@ func sameFile(ctx context.Context, first, second string) (bool, error) {
 	}
 }
 
-// copyAssetFile copies a stored original into a staged revision, enforcing MaxSourceBytes.
+// copyAssetFile stages a stored original into a new revision by hard-linking it when the
+// filesystem allows, falling back to a synced byte copy otherwise, while enforcing MaxSourceBytes.
 func copyAssetFile(ctx context.Context, source, target string) error {
 	if ctx.Err() != nil {
 		return errCanceled
@@ -440,8 +453,25 @@ func copyAssetFile(ctx context.Context, source, target string) error {
 	if err != nil {
 		return err
 	}
+	if !info.Mode().IsRegular() {
+		return errors.New("invalid_assets")
+	}
 	if info.Size() > MaxSourceBytes {
 		return errTooLarge
+	}
+	if err := linkAssetFile(source, target); err == nil {
+		linked, openErr := openNoFollow(target)
+		if openErr != nil {
+			os.Remove(target)
+			return errors.New("invalid_assets")
+		}
+		linkedInfo, statErr := linked.Stat()
+		linked.Close()
+		if statErr != nil || !linkedInfo.Mode().IsRegular() || !os.SameFile(info, linkedInfo) {
+			os.Remove(target)
+			return errors.New("invalid_assets")
+		}
+		return nil
 	}
 	out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
