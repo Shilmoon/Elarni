@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/routing_explain.dart';
+import 'package:elarni/routing_rules_editor.dart' show validIpTarget;
 
 /// Placeholder paths matching `native/elarni-domain/tests/fixtures/routing_explain.json`.
 const routingExplainFixtureFiles = GeoFilePaths(sites: '@sites', networks: '@networks');
@@ -178,12 +179,20 @@ Object? _sortKeys(Object? value) => switch (value) {
   _ => value,
 };
 
-const _fixtureSiteCounts = {
-  'win-spy': 2, 'torrent': 1, 'category-ads': 2, 'category-ru': 2,
-  'whitelist': 2, 'private': 2, 'youtube': 5, 'telegram': 2,
-  'twitch': 1, 'video': 4, 'ruonly': 2, 'google': 3,
+const _fixtureSiteEntries = {
+  'win-spy': ['c.msn.com', 'telemetry.microsoft.com'], 'torrent': ['rutracker.org'],
+  'category-ads': ['ads.example', 'adservice'], 'category-ru': ['yandex.ru', 'vk.com'],
+  'whitelist': ['1c.ru', 'hh.ru'], 'private': ['localhost', 'local'],
+  'youtube': ['yt.be', 'youtu.be', 'ytimg.com', 'youtube.ru', 'youtube.com'],
+  'telegram': ['t.me', 'telegram.org'], 'twitch': ['twitch.tv'],
+  'video': ['video.com', 'video.ru', 'cdn.video.ru', 'mail.org'],
+  'ruonly': ['shop.ru', r'^x\d+\.ru$'], 'google': ['google.cn', 'gstatic.cn', 'Mail.Google.COM'],
 };
-const _fixtureNetworkCounts = {'direct': 2, 'private': 3, 'ru': 1, 'cloudflare': 2};
+const _fixtureNetworkEntries = {
+  'direct': ['77.88.0.0/18', '2.26.8.0/24'],
+  'private': ['10.0.0.0/8', '192.168.0.0/16', 'fc00::/7'],
+  'ru': ['77.88.0.0/18'], 'cloudflare': ['1.1.1.0/24', '104.16.0.0/13'],
+};
 const _fixtureBrands = {
   'cloudflare': 'Cloudflare', 'google': 'Google', 'telegram': 'Telegram',
   'twitch': 'Twitch', 'youtube': 'YouTube',
@@ -196,11 +205,154 @@ const _sitePrefixes = {
   'geosite', 'ext', 'ext-site', 'ext-domain', 'regexp', 'domain', 'full', 'keyword', 'dotless',
 };
 
+({String kind, String code, bool inverted})? _parseFixtureList(String rule) {
+  final text = rule.trim();
+  if (text.startsWith('geosite:')) {
+    final code = text.substring(8).split('@').first.toLowerCase();
+    return code.isEmpty ? null : (kind: 'sites', code: code, inverted: false);
+  }
+  final body = text.replaceFirst(RegExp('^!+'), '');
+  if (!body.startsWith('geoip:')) return null;
+  final lead = text.length - body.length, rest = body.substring(6);
+  final bare = rest.replaceFirst(RegExp('^!+'), ''), code = bare.split('@').first.toLowerCase();
+  return code.isEmpty ? null : (kind: 'networks', code: code, inverted: ((lead + rest.length - bare.length) & 1) == 1);
+}
+
+bool _cidrContains(String cidr, String ip) {
+  final parts = cidr.split('/');
+  final net = InternetAddress.tryParse(parts[0]), addr = InternetAddress.tryParse(ip);
+  if (net == null || addr == null || net.type != addr.type) return false;
+  final bits = parts.length == 1 ? net.rawAddress.length * 8 : int.tryParse(parts[1]) ?? -1;
+  if (bits < 0 || bits > net.rawAddress.length * 8) return false;
+  for (var i = 0; i < bits ~/ 8; i++) { if (net.rawAddress[i] != addr.rawAddress[i]) return false; }
+  final rem = bits % 8;
+  return rem == 0 || (net.rawAddress[bits ~/ 8] & ((0xff << (8 - rem)) & 0xff)) == (addr.rawAddress[bits ~/ 8] & ((0xff << (8 - rem)) & 0xff));
+}
+
+Map<String, Object?> _fixtureDescribe(String rule, bool hasSites, bool hasNets) {
+  final text = rule.trim();
+  if (RegExp(r'^https?://', caseSensitive: false).hasMatch(text)) return {'schemaVersion': 1, 'form': 'managedList', 'url': text, 'matchMode': 'subdomains'};
+  if (_parseFixtureList(text) case (:final kind, :final code, :final inverted)) {
+    final read = kind == 'sites' ? hasSites : hasNets;
+    final entries = read ? (kind == 'sites' ? _fixtureSiteEntries[code] : _fixtureNetworkEntries[code]) : null;
+    return {'schemaVersion': 1, 'form': 'list', 'kind': kind, 'code': code, 'inverted': inverted, 'state': !read ? 'unread' : entries == null ? 'missing' : 'read', 'count': entries?.length, 'examples': entries?.take(4).toList() ?? <String>[]};
+  }
+  final slash = text.indexOf('/'), host = slash < 0 ? text : text.substring(0, slash), pct = host.indexOf('%');
+  final isNet = text.startsWith('!') || RegExp('^(geoip|ext-ip):', caseSensitive: false).hasMatch(text) ||
+      InternetAddress.tryParse(host) != null || (pct > 0 && pct + 1 < host.length && InternetAddress.tryParse(host.substring(0, pct))?.type == InternetAddressType.IPv6);
+  if (isNet) {
+    final inv = text.startsWith('!'), net = text.replaceFirst(RegExp('^!+'), '');
+    if (RegExp('^(ext|ext-ip):', caseSensitive: false).hasMatch(net)) return {'schemaVersion': 1, 'form': 'extFile', 'file': net.split(':').elementAtOrNull(1) ?? '', 'kind': 'networks'};
+    final valid = validIpTarget(text);
+    return inv ? {'schemaVersion': 1, 'form': 'notNetwork', 'network': net, 'valid': valid}
+        : net.contains('/') ? {'schemaVersion': 1, 'form': 'network', 'network': net, 'valid': valid}
+        : {'schemaVersion': 1, 'form': 'address', 'address': net, 'valid': valid};
+  }
+  final c = text.indexOf(':'), pre = c < 0 ? '' : text.substring(0, c), val = c < 0 ? text : text.substring(c + 1), bare = val.replaceFirst(RegExp(r'^\.'), '');
+  return switch (pre) {
+    'ext' || 'ext-site' || 'ext-domain' => {'schemaVersion': 1, 'form': 'extFile', 'file': val.split(':').first, 'kind': 'sites'},
+    'regexp' => {'schemaVersion': 1, 'form': 'regexp', 'pattern': val},
+    'domain' when !bare.contains('.') => {'schemaVersion': 1, 'form': 'tld', 'tld': bare},
+    'domain' => {'schemaVersion': 1, 'form': 'domain', 'domain': bare},
+    'full' => {'schemaVersion': 1, 'form': 'full', 'name': val},
+    'keyword' => {'schemaVersion': 1, 'form': 'keyword', 'keyword': val},
+    'dotless' => {'schemaVersion': 1, 'form': 'dotless', 'value': val},
+    _ => {'schemaVersion': 1, 'form': 'plain', 'text': text, 'suggestion': _sitePrefixes.contains(pre) ? null : 'domain:$text'},
+  };
+}
+
+Map<String, Object?> _fixtureEntries(String rule, bool hasSites, bool hasNets, int limit) {
+  final list = _parseFixtureList(rule);
+  if (list == null) throw PlatformException(code: 'not_a_list_rule');
+  if (!(list.kind == 'sites' ? hasSites : hasNets)) return {'schemaVersion': 1, 'unread': true};
+  final entries = list.kind == 'sites' ? _fixtureSiteEntries[list.code] : _fixtureNetworkEntries[list.code];
+  return entries == null
+      ? {'schemaVersion': 1, 'kind': list.kind, 'code': list.code, 'inverted': list.inverted, 'missing': true, 'count': 0, 'examples': <String>[]}
+      : {'schemaVersion': 1, 'kind': list.kind, 'code': list.code, 'inverted': list.inverted, 'missing': false, 'count': entries.length, 'examples': entries.take(limit).toList()};
+}
+
+Map<String, Object?> _fixtureCheck(Map<String, Object?> payload, bool hasSites, bool hasNets) {
+  final rawProfile = payload['profile'];
+  Map<String, Object?> p = const {};
+  if (rawProfile != null) {
+    if (rawProfile is! String) throw PlatformException(code: 'invalid_routing');
+    final Object? decoded;
+    try { decoded = jsonDecode(rawProfile); } on FormatException { throw PlatformException(code: 'invalid_routing'); }
+    if (decoded is! Map) throw PlatformException(code: 'invalid_routing');
+    p = Map<String, Object?>.from(decoded);
+  }
+  final target = '${payload['target'] ?? ''}'.trim().toLowerCase(), isAddr = InternetAddress.tryParse(target) != null;
+  if (!isAddr && (target.isEmpty || !RegExp(r'^[a-z0-9.-]+$').hasMatch(target))) {
+    return {'schemaVersion': 1, 'target': null, 'outsideVpn': false, 'action': null, 'hit': null, 'alsoMatch': <Object?>[], 'unchecked': <String>[], 'note': null, 'uncertain': false};
+  }
+  List<String> strs(String k) => [if (p[k] case final List items) for (final i in items) if (i is String && i.trim().isNotEmpty) i.trim()];
+  final rawOrder = '${p['RouteOrder'] ?? ''}'.trim().toLowerCase();
+  final order = (_validOrders.contains(rawOrder) ? rawOrder : 'block-proxy-direct').split('-');
+  const keyOf = {'block': 'Block', 'direct': 'Direct', 'proxy': 'Proxy'};
+  final fallback = p['GlobalProxy'] == null || p['GlobalProxy'] == true || p['GlobalProxy'] == 'true';
+  final strategy = switch ('${p['DomainStrategy'] ?? ''}'.trim()) { 'AsIs' => 'AsIs', 'IPOnDemand' => 'IPOnDemand', _ => 'IPIfNonMatch' };
+  bool match(String rule) {
+    if (!isAddr) {
+      if (_parseFixtureList(rule) case (:final kind, :final code, inverted: _) when kind == 'sites') {
+        return (_fixtureSiteEntries[code] ?? const []).any((d) => target == d.toLowerCase() || target.endsWith('.${d.toLowerCase()}'));
+      }
+      final c = rule.indexOf(':'), pre = c < 0 ? '' : rule.substring(0, c), val = (c < 0 ? rule : rule.substring(c + 1)).toLowerCase(), bare = val.replaceFirst(RegExp(r'^\.'), '');
+      return switch (pre) { 'domain' => target == bare || target.endsWith('.$bare'), 'full' => target == val, 'keyword' => target.contains(val), _ => !_sitePrefixes.contains(pre) && target.contains(rule.toLowerCase()) };
+    }
+    if (_parseFixtureList(rule) case (:final kind, :final code, :final inverted) when kind == 'networks') {
+      final matched = (_fixtureNetworkEntries[code] ?? const []).any((n) => _cidrContains(n, target));
+      return inverted ? !matched : matched;
+    }
+    final inv = rule.startsWith('!'), matched = _cidrContains(rule.replaceFirst(RegExp('^!+'), ''), target);
+    return inv ? !matched : matched;
+  }
+  Map<String, Object?>? hit;
+  final also = <Map<String, Object?>>[], unchecked = <String>[], uncheckedA = <String>[], ipA = <String>[], earlierIpA = <String>[];
+  for (final action in order) {
+    final sites = strs('${keyOf[action]}Sites'), ips = strs('${keyOf[action]}Ip'), groupUnchecked = <String>[];
+    var groupHit = false;
+    for (final rule in isAddr ? ips : sites) {
+      final list = _parseFixtureList(rule);
+      if ((list != null && !(list.kind == 'sites' ? hasSites : hasNets)) || RegExp('^(ext|ext-ip|ext-site|ext-domain):', caseSensitive: false).hasMatch(rule.replaceFirst(RegExp('^!+'), ''))) {
+        if (hit == null) groupUnchecked.add(rule);
+      } else if (match(rule)) {
+        groupHit = true;
+        if (hit == null) { hit = {'action': action, 'rule': rule}; }
+        else if (hit['action'] != action && !also.any((e) => e['action'] == action)) { also.add({'action': action, 'rule': rule}); }
+        break;
+      }
+    }
+    if (!groupHit && groupUnchecked.isNotEmpty) { unchecked.addAll(groupUnchecked); uncheckedA.add(action); }
+    if (ips.isNotEmpty) { ipA.add(action); if (hit == null) earlierIpA.add(action); }
+  }
+  if (!isAddr && hit == null && p['ManagedSources'] is List) {
+    for (final s in p['ManagedSources']! as List) {
+      if (s case {'url': final String u, 'destination': final String d} when keyOf.containsKey(d) && u.trim().isNotEmpty) { unchecked.add(u.trim()); uncheckedA.add(d); }
+    }
+  }
+  final action = hit?['action'] as String? ?? (fallback ? 'proxy' : 'direct');
+  final note = isAddr || strategy == 'AsIs' ? null : hit == null && ipA.isNotEmpty ? 'addressNext' : hit != null && strategy == 'IPOnDemand' && earlierIpA.isNotEmpty ? 'addressFirst' : null;
+  final uncertain = uncheckedA.any((a) => a != action) || (note == 'addressFirst' && earlierIpA.any((a) => a != action)) || (note == 'addressNext' && ipA.any((a) => a != action));
+  return {'schemaVersion': 1, 'target': isAddr ? {'address': target} : {'name': target}, 'outsideVpn': false, 'action': action, 'hit': hit, 'alsoMatch': also, 'unchecked': unchecked, 'note': note, 'uncertain': uncertain};
+}
+
 /// Opt-in [RoutingExplainHandler] for editor widget tests whose edits produce
-/// dynamic draft profiles not present verbatim in [RoutingExplainFixture.shared].
+/// dynamic draft profiles/rules not present verbatim in [RoutingExplainFixture.shared].
 /// Never installed by default on [FakeRoutingExplain].
 Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?> payload) {
-  if (operation != 'routingOverview') return null;
+  if (operation != 'routingOverview' && RoutingExplainFixture.shared.lookup(operation, payload) != null) return null;
+  final files = payload['files'] is Map ? payload['files']! as Map : const {};
+  final hasSites = files['sites'] == '@sites', hasNets = files['networks'] == '@networks';
+  switch (operation) {
+    case 'routingLists':
+      final golden = RoutingExplainFixture.shared.cases.singleWhere((c) => c.name == 'lists: read site and network files').response;
+      return {'schemaVersion': 1, 'sites': hasSites ? golden['sites'] : null, 'networks': hasNets ? golden['networks'] : null};
+    case 'routingEntries': return _fixtureEntries('${payload['rule'] ?? ''}', hasSites, hasNets, payload['limit'] as int? ?? 4);
+    case 'routingDescribe': return _fixtureDescribe('${payload['rule'] ?? ''}', hasSites, hasNets);
+    case 'routingCheck': return _fixtureCheck(payload, hasSites, hasNets);
+    case 'routingOverview': break;
+    default: return null;
+  }
   final rawProfile = payload['profile'];
   if (rawProfile is! String) throw PlatformException(code: 'invalid_routing');
   final Object? decoded;
@@ -211,8 +363,6 @@ Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?>
   }
   if (decoded is! Map) throw PlatformException(code: 'invalid_routing');
   final p = Map<String, Object?>.from(decoded);
-  final files = payload['files'] is Map ? payload['files']! as Map : const {};
-  final hasSites = files['sites'] == '@sites', hasNets = files['networks'] == '@networks';
   final udp = payload['serverCarriesUdp'] != false;
 
   List<String> strs(String k) => [
@@ -232,7 +382,7 @@ Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?>
           : {'kind': 'list', 'value': val};
       return {
         'text': rule, 'field': 'sites', 'label': label, 'inverted': false, 'plain': false,
-        'list': {'kind': 'sites', 'code': code, 'count': hasSites ? _fixtureSiteCounts[code] : null},
+        'list': {'kind': 'sites', 'code': code, 'count': hasSites ? _fixtureSiteEntries[code]?.length : null},
       };
     }
     if (pre == 'domain' && val.isNotEmpty) {
@@ -269,7 +419,7 @@ Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?>
           : {'kind': 'list', 'value': clean};
       return {
         'text': rule, 'field': 'ips', 'label': label, 'inverted': inv, 'plain': false,
-        'list': {'kind': 'networks', 'code': code, 'count': hasNets ? _fixtureNetworkCounts[code] : null},
+        'list': {'kind': 'networks', 'code': code, 'count': hasNets ? _fixtureNetworkEntries[code]?.length : null},
       };
     }
     return {'text': rule, 'field': 'ips', 'label': {'kind': 'raw', 'value': rule}, 'list': null, 'inverted': (leadBangs & 1) == 1, 'plain': false};

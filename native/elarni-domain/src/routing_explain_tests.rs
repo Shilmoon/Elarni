@@ -1192,6 +1192,33 @@ fn rule_labels_follow_the_rules_form() {
 }
 
 #[test]
+fn negated_geosite_and_scoped_ipv6_are_rejected_as_invalid_network_rules() {
+    let lists = overview_lists(&[("geosite:youtube", 5)]);
+    assert_eq!(
+        describe_rule("!geosite:youtube", &lists),
+        RuleMeaning::NotNetwork {
+            network: "geosite:youtube".to_owned(),
+            valid: false,
+        }
+    );
+    assert_eq!(
+        describe_rule("fe80::1%1", &lists),
+        RuleMeaning::Address {
+            address: "fe80::1%1".to_owned(),
+            valid: false,
+        }
+    );
+    assert_eq!(
+        describe_rule("fe80::1%en0/64", &lists),
+        RuleMeaning::Network {
+            network: "fe80::1%en0/64".to_owned(),
+            valid: false,
+        }
+    );
+    assert!(!crate::routing_explain::is_network_rule("fe80::1%"));
+}
+
+#[test]
 fn ip_shaped_text_in_site_rules_is_marked_plain_only_in_site_field() {
     let profile = rules(&json!({
         "RouteOrder": "block-direct-proxy",
@@ -2523,6 +2550,16 @@ fn explain_fixture_cases() -> Vec<(&'static str, &'static str, Value)> {
             "describe: bare prefix plain rule without suggestion",
             "routingDescribe",
             json!({"rule": "geosite:"}),
+        ),
+        (
+            "describe: negated site list",
+            "routingDescribe",
+            json!({"rule": "!geosite:youtube", "files": files}),
+        ),
+        (
+            "describe: scoped ipv6 address",
+            "routingDescribe",
+            json!({"rule": "fe80::1%1"}),
         ),
         // routingEntries
         (

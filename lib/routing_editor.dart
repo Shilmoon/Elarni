@@ -4,10 +4,8 @@ import 'dart:math';
 import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
 import 'package:flutter/material.dart';
 import 'elarni_widgets.dart';
-import 'geodata.dart';
 import 'latest_request.dart';
-import 'profile_lists.dart';
-import 'routing_explain.dart' hide CheckNote, ListKind, RuleHit;
+import 'routing_explain.dart';
 import 'routing_overview.dart';
 import 'routing_rule_text.dart';
 import 'routing_rules_editor.dart';
@@ -73,10 +71,11 @@ class RoutingEditor extends StatefulWidget {
     this.onClose,
     this.initialSection = 0,
     this.geofiles = const [],
-    this.geodata = const GeodataFiles(),
     this.draft,
     this.serverCarriesUdp = true,
     this.overviewSettle = const Duration(milliseconds: 150),
+    this.describeSettle,
+    this.checkSettle,
   });
   final String json;
 
@@ -91,7 +90,6 @@ class RoutingEditor extends StatefulWidget {
 
   /// The profile's geofiles as its state reports them, to read their lists.
   final List<Map<String, Object?>> geofiles;
-  final GeodataSource geodata;
   final RoutingEditorDraft? draft;
 
   /// Whether the chosen server carries UDP; an HTTP server does not.
@@ -100,6 +98,14 @@ class RoutingEditor extends StatefulWidget {
   /// Debounce before querying `routingOverview` on draft edits; tests inject
   /// [Duration.zero].
   final Duration overviewSettle;
+
+  /// Debounce before querying `routingDescribe` on typed-rule edits; defaults
+  /// to [overviewSettle].
+  final Duration? describeSettle;
+
+  /// Debounce before querying `routingCheck` in the check panel; defaults to
+  /// [overviewSettle].
+  final Duration? checkSettle;
 
   @override
   State<RoutingEditor> createState() => _RoutingEditorState();
@@ -111,6 +117,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   late bool _explicitDNS;
   String? _error;
   bool _saving = false;
+  final _pendingAdds = <void Function({bool notify})>{};
   late int _section;
 
   /// What the direct resolver's site field holds before it is added.
@@ -185,6 +192,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
     if (!identical(widget.explain, oldWidget.explain)) {
       _labels.clear();
+      for (final cancel in _pendingAdds.toList()) { cancel(notify: false); }
     }
     _syncOverview(jsonEncode(_compose()), notify: false);
   }
@@ -413,7 +421,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   }
 
   Future<void> _save() async {
-    if (_saving) return;
+    if (_saving || _pendingAdds.isNotEmpty) return;
     final profile = _compose();
     for (final key in ['DirectIp', 'ProxyIp', 'BlockIp']) {
       if (!(profile[key] as List).cast<String>().every(validIpTarget)) {
@@ -517,8 +525,35 @@ class _RoutingEditorState extends State<RoutingEditor> {
     ].join('\n');
   }
 
+  bool _addSource(String url, RuleAction action) {
+    if (_sources.length >= _maxSources) return false;
+    setState(() => _sources.add((source: {..._newSource(), 'destination': action.name}, url: TextEditingController(text: url))));
+    return true;
+  }
+
+  PendingRuleAdd _submitRules(RuleAction action, List<String> items, bool Function() isInline) {
+    final client = widget.explain, files = _draftFiles;
+    var cancelled = false;
+    late final void Function({bool notify}) cancel;
+    void finish({bool notify = true}) {
+      if (_pendingAdds.remove(cancel) && notify && mounted) setState(() {});
+    }
+    cancel = ({bool notify = true}) { cancelled = true; finish(notify: notify); };
+    setState(() => _pendingAdds.add(cancel));
+    final done = () async {
+      try {
+        final error = await classifyAndAddRules(
+          explain: client, files: files, action: action, items: items, fields: _fields, onAddSource: _addSource,
+          cancelled: () => cancelled || !mounted || !identical(widget.explain, client),
+        );
+        if (error != null && !cancelled && !isInline() && mounted) _error = error;
+        return error;
+      } finally { finish(); }
+    }();
+    return (done: done, cancel: cancel);
+  }
+
   Widget _rules(
-    ProfileLists lists,
     RoutingOverviewData? overview, {
     required bool unreadable,
   }) => RuleLanes(
@@ -536,16 +571,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     onFallback: (value) =>
         setState(() => _profile['GlobalProxy'] = value.toString()),
     sources: _sources,
-    onAddSource: (url, action) {
-      if (_sources.length >= _maxSources) return false;
-      setState(
-        () => _sources.add((
-          source: {..._newSource(), 'destination': action.name},
-          url: TextEditingController(text: url),
-        )),
-      );
-      return true;
-    },
+    onAddSource: _addSource,
     onSource: (row, to) => setState(() {
       if (to == null) {
         _sources.remove(row);
@@ -554,7 +580,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
         row.source['destination'] = to.name;
       }
     }),
-    lists: lists,
+    explain: widget.explain,
+    files: _draftFiles,
+    describeSettle: widget.describeSettle ?? widget.overviewSettle,
+    onSubmitRules: _submitRules,
     extras: {
       RuleAction.direct: MenuAnchor(
         menuChildren: [
@@ -587,11 +616,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   /// The DNS tab: the resolvers in the order they are asked, each with
   /// where its own lookups go; the addresses answered without a lookup; and
   /// Fake DNS.
-  Widget _dns(
-    ProfileLists lists,
-    DnsView? dns, {
-    required bool unreadable,
-  }) {
+  Widget _dns(DnsView? dns, {required bool unreadable}) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5);
     RuleAction? route(ResolverRole role) {
@@ -784,7 +809,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
                 final rule = await pickList(
                   context,
                   title: l10n.addList,
-                  lists: lists,
+                  explain: widget.explain,
+                  files: _draftFiles,
                   kinds: const {ListKind.sites},
                 );
                 if (rule != null && mounted) addSites(rule);
@@ -1192,15 +1218,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
         for (final row in _sources) row.url,
         for (final row in _hosts) ...[row.host, row.address],
       ]),
-      builder: (context, _) => ProfileListsLoader(
-        geofiles: _savedGeofiles,
-        source: widget.geodata,
-        builder: _page,
-      ),
+      builder: (context, _) => _page(context),
     ),
   );
 
-  Widget _page(BuildContext context, ProfileLists lists) {
+  Widget _page(BuildContext context) {
     final draft = _compose();
     final profileJson = jsonEncode(draft);
     _syncOverview(profileJson, notify: false);
@@ -1208,15 +1230,18 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final overview = unreadable ? null : _overview.value;
     final changes = describeChanges(_baseline, draft, _ruleNameOf);
     // What Save would write, whether or not the change list names it.
-    widget.draft?.dirty = changes.isNotEmpty || !_sameJson(draft, _baseline);
+    widget.draft?.dirty = changes.isNotEmpty || !_sameJson(draft, _baseline) || _pendingAdds.isNotEmpty;
     final side = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         RuleCheckPanel(
           key: const Key('routing-check-panel'),
-          rules: RoutingRules.tryParse(profileJson),
-          lists: lists,
-          source: widget.geodata,
+          explain: widget.explain,
+          profileJson: profileJson,
+          files: _draftFiles,
+          overview: overview,
+          labels: _labels,
+          settle: widget.checkSettle ?? widget.overviewSettle,
         ),
         ChangesPanel(changes: changes, onUndo: _undo),
       ],
@@ -1224,8 +1249,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final content = KeyedSubtree(
       key: ValueKey('routing-section:$_section'),
       child: switch (_section) {
-        0 => _rules(lists, overview, unreadable: unreadable),
-        1 => _dns(lists, overview?.dns, unreadable: unreadable),
+        0 => _rules(overview, unreadable: unreadable),
+        1 => _dns(overview?.dns, unreadable: unreadable),
         _ => _advanced(),
       },
     );
@@ -1252,7 +1277,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               ),
               const SizedBox(width: 8),
               FilledButton(
-                onPressed: _saving ? null : _save,
+                onPressed: _saving || _pendingAdds.isNotEmpty ? null : _save,
                 child: Text(l10n.validateAndSave),
               ),
             ];

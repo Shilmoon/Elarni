@@ -38,8 +38,8 @@ NetworkRoutes? _routesFromPayload(Map<String, Object?> payload) {
 void main() {
   final fixture = RoutingExplainFixture.shared;
 
-  test('all 48 golden fixture cases decode cleanly and replay via FakeTunnelControl', () async {
-    expect(fixture.cases.length, 48);
+  test('all 50 golden fixture cases decode cleanly and replay via FakeTunnelControl', () async {
+    expect(fixture.cases.length, 50);
     final control = FakeTunnelControl();
     final counts = <String, int>{};
     final describeForms = <RuleMeaningForm>{};
@@ -94,11 +94,11 @@ void main() {
       'routingOverview': 6,
       'routingCheck': 14,
       'routingLists': 2,
-      'routingDescribe': 21,
+      'routingDescribe': 23,
       'routingEntries': 5,
     });
     expect(describeForms, RuleMeaningForm.values.toSet());
-    expect(control.explainCalls.length, 48);
+    expect(control.explainCalls.length, 50);
   });
 
   test('RuleView.plain, RuleMeaning extFile kind, overlaps, lists, and entries decode verbatim', () {

@@ -207,6 +207,28 @@ String? ruleEntriesSummary(
   return [...entries.examples, if (entries.count > entries.examples.length) '…'].join(' · ');
 }
 
+/// Effective chip-popover meaning: a plain rule stored in a site field
+/// (including IP-shaped text such as `192.0.2.1` or `geoip:ru`) always
+/// describes a substring site match rather than letting text-only
+/// `routingDescribe` classify it as a network rule.
+RuleMeaning? chipMeaning(
+  String rule,
+  RuleField field,
+  RuleView? view,
+  RuleMeaning? described,
+) {
+  final text = rule.trim();
+  if (view?.plain == true ||
+      (field == RuleField.sites && described != null && described.isNetwork)) {
+    return RuleMeaning(
+      form: RuleMeaningForm.plain,
+      text: text,
+      suggestion: 'domain:$text',
+    );
+  }
+  return described;
+}
+
 const _discoveryRoutes = ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'];
 const _hideVpnIconRoutes = ['0.0.0.0/8', '::/128'];
 
