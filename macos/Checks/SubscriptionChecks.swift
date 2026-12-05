@@ -103,6 +103,41 @@ struct SubscriptionChecks {
       try expect(candidate.register(urlText: "https://example.org/added") == added, "a readable duplicate was added again")
     }
 
+    try check("a snapshot past the 4096-name location cache cap keeps every node's domain location") {
+      let root = directory.appendingPathComponent("location-cache-boundary")
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      let nodes: [[String: Any]] = (0..<4097).map { index in
+        [
+          "id": "n-\(index)",
+          "name": index == 0 ? "Türkiye Istanbul" : "Server \(index)",
+          "protocolName": "VLESS",
+          "transport": "tcp",
+          "security": "tls",
+          "outboundRef": "synthetic-\(index)",
+          "format": "xrayProfile",
+          "serverRouting": false,
+          "probeKeys": [] as [String],
+        ]
+      }
+      let record: [String: Any] = [
+        "id": "large",
+        "providerName": "Large",
+        "sourceRef": "synthetic",
+        "status": "ready",
+        "nodes": nodes,
+      ]
+      try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "subscriptions": [record]])
+        .write(to: root.appendingPathComponent("subscriptions-v1.json"))
+      let opened = try SubscriptionStore(directory: root,
+        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+      let snapshotNodes = ((opened.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]]) ?? []
+      try expect(snapshotNodes.count == 4097, "expected 4097 snapshot nodes")
+      let firstLocation = snapshotNodes.first?["location"] as? [String: Any]
+      try expect(firstLocation?["code"] as? String == "TR", "first server lost TR location after batch 2 cache eviction")
+      try expect(firstLocation?["displayName"] as? String == "Türkiye Istanbul", "first server displayName mismatch")
+      try expect(snapshotNodes.last?["location"] is [String: Any], "last server missing location metadata")
+    }
+
     // Which server takes over from a selected one a refresh removed is the shared merge's rule (D-5), pinned by
     // subscription_merge.json ("the selected server is gone, recovery on: recovery list first, then this feed (D-5)",
     // "... recovery off: this feed only", "... nothing usable is left: clear"); refreshChecks checks the store's use of it.

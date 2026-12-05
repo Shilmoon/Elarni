@@ -136,9 +136,9 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
     final nodeIds = _mode == 'fixed' || _mode == 'off'
         ? [widget.selectedId]
         : List.of(_nodes);
-    final names = {
+    final nodes = {
       for (final group in widget.groups)
-        for (final node in group.nodes) node.id: node.name,
+        for (final node in group.nodes) node.id: node,
     };
     try {
       await widget.save(
@@ -156,7 +156,9 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
           nodeIds: nodeIds,
           russianEntryNodeIds: [
             for (final id in nodeIds)
-              if (ServerLocation.russianEntry(names[id] ?? '')) id,
+              if (nodes[id] case final node?
+                  when ServerLocation.isRussianEntry(node))
+                id,
           ],
           targets: targets,
         ),

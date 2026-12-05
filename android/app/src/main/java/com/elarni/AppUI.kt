@@ -643,7 +643,7 @@ fun updatedAgo(seconds: Double): String = when {
     // 30-second timer tick (which would label it as a future/outdated result).
     val clock = remember(tick, state.pings) { now() }
     val locations = remember { ServerLocations(activity) }
-    val locationByName = remember(catalog.nodes.map { it.string("name") }) { catalog.nodes.map { it.string("name") }.distinct().associateWith(locations::fromName) }
+    val locationByName = remember(catalog.nodes.map { it.string("name") }) { locations.resolve(catalog.nodes.map { it.string("name") }) }
     var search by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf("all") }
     // Every subscription and country starts open; the closed ones are remembered across restarts.

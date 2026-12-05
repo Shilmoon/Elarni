@@ -8,6 +8,7 @@ pub mod profile;
 pub mod routing;
 pub mod routing_explain;
 mod rule_sets;
+pub mod server_location;
 pub mod subscription;
 
 #[cfg(test)]

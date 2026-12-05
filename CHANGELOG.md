@@ -19,6 +19,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   and are exposed through `libXray` `invoke` (`prepareRoutingAssets` and `retireRoutingAssets`),
   with root containment, symlink refusal, pre-allocation record bounds, cancellation checks and
   canonical `reductionStatus` constants.
+- Server location parsing from provider names now runs in `elarni-domain`'s shared
+  `serverLocation` operation (with batching and caching) across Desktop, iOS, and Android,
+  removing the duplicate platform parsers; Android now localizes country names to the app's
+  language instead of showing English only.
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
 - **Server tests make fewer connections to one server in a row.** Choosing the fastest server

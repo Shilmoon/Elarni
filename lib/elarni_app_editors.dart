@@ -991,7 +991,7 @@ extension _HomeEditors on _ElarniHomeState {
         children: [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Text(ServerLocation.displayName(node.name)),
+            child: Text(ServerLocation.displayNameOf(node)),
           ),
           const SizedBox(height: 8),
           for (final (value, label) in [
@@ -1305,7 +1305,7 @@ extension _HomeEditors on _ElarniHomeState {
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(ServerLocation.displayName(node.name)),
+        title: Text(ServerLocation.displayNameOf(node)),
         scrollable: true,
         content: SizedBox(
           width: 720,

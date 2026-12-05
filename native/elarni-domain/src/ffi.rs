@@ -253,6 +253,20 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             ELARNI_STATUS_OK,
             json!({"identity": crate::catalog::stable_node_identity(envelope.payload).to_string()}),
         ),
+        "serverLocation" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::server_location::LocationRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid server location payload"}),
+                );
+            };
+            match crate::server_location::handle_request(&payload) {
+                Ok(response) => (ELARNI_STATUS_OK, response),
+                Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+            }
+        }
         "keepShortIds" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]

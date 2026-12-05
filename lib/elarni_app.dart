@@ -1444,7 +1444,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         if (_selectedNode case final node?)
           ElarniSelectTile(
             title: Text(l10n.serverIpType),
-            subtitle: Text(ServerLocation.displayName(node.name)),
+            subtitle: Text(ServerLocation.displayNameOf(node)),
             trailing: ElarniSelect<String>(
               key: ValueKey('node-ip-${node.id}'),
               value: node.ipPreference ?? 'default',
