@@ -60,7 +60,7 @@ for index in range(shards):
         time.sleep(5)
     log = tempfile.TemporaryFile()
     runs.append((subprocess.Popen([str(flutter), 'test', '--no-pub', '--no-test-assets', '--reporter', os.environ.get('ELARNI_FLUTTER_REPORTER', 'expanded'),
-                                   f'--total-shards={shards}', f'--shard-index={index}', f'--dart-define=ELARNI_TEST_SHARD={index}',
+                                   f'--dart-define=ELARNI_TEST_SHARDS={shards}', f'--dart-define=ELARNI_TEST_SHARD={index}',
                                    'test/windows_proxy_integration.dart'],
                                   env=environment, stdout=log, stderr=subprocess.STDOUT), log))
 failed = 0
