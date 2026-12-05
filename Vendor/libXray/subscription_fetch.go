@@ -14,6 +14,9 @@ import (
 	"github.com/xtls/libxray/update"
 )
 
+// downloadUpdate fetches and verifies an update package; tests swap it for a stub.
+var downloadUpdate = share.DownloadUpdate
+
 var fetchOperations = struct {
 	sync.Mutex
 	items map[string]*probeOperation
@@ -36,6 +39,8 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		Assets         []update.Asset      `json:"assets"`
 		Root           string              `json:"root"`
 		ApprovedChains map[string][]string `json:"approvedChains"`
+		// The release already downloaded and held back, for checkUpdate.
+		Held string `json:"held"`
 	}
 	if json.Unmarshal(payload, &request) != nil || len(request.OperationID) != 36 {
 		return encodeInvokeResponse(nil, errors.New("invalid_fetch_operation"))
@@ -69,7 +74,8 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		return encodeInvokeResponse(nil, errors.New("invalid_fetch_options"))
 	}
 	fetching := method == LibXrayMethodFetchSubscription || method == LibXrayMethodSubscriptionAccountInfo ||
-		method == LibXrayMethodFetchResource || method == LibXrayMethodDownloadUpdate || method == LibXrayMethodPrepareRoutingAssets
+		method == LibXrayMethodFetchResource || method == LibXrayMethodCheckUpdate ||
+		method == LibXrayMethodDownloadUpdate || method == LibXrayMethodPrepareRoutingAssets
 	fetchOperations.Lock()
 	op := fetchOperations.items[request.OperationID]
 	if method == LibXrayMethodPrepareFetch {
@@ -151,10 +157,19 @@ func invokeFetch(method LibXrayMethod, payload json.RawMessage) string {
 		}
 		return encodeInvokeResponse(prepared, nil)
 	}
+	if method == LibXrayMethodCheckUpdate {
+		return encodeInvokeResponse(share.CheckUpdate(op.ctx, request.URL, request.Held, request.Proxy))
+	}
 	if method == LibXrayMethodDownloadUpdate {
 		// Android installs only an APK signed like the installed one; the release key's
 		// signature also keeps a damaged or foreign download from reaching the installer.
-		return encodeInvokeResponse(share.DownloadUpdate(op.ctx, update.Request{Assets: request.Assets, Kind: update.APK, Directory: request.Destination}, request.Proxy))
+		// Permanent refusals return {"refused": "<code>"} as success so Native.call does not
+		// collapse them into operation_failed, while transient failures stay errors.
+		result, err := downloadUpdate(op.ctx, update.Request{Assets: request.Assets, Kind: update.APK, Directory: request.Destination}, request.Proxy)
+		if err != nil && (update.Permanent(err) || err.Error() == "approval_required") {
+			return encodeInvokeResponse(map[string]string{"refused": err.Error()}, nil)
+		}
+		return encodeInvokeResponse(result, err)
 	}
 	if method == LibXrayMethodFetchResource && request.Destination != "" {
 		return encodeInvokeResponse(share.FetchResourceToFile(op.ctx, request.SubscriptionFetchRequest, limit, timeout, request.Destination))

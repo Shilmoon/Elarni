@@ -23,6 +23,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   `serverLocation` operation (with batching and caching) across Desktop, iOS, and Android,
   removing the duplicate platform parsers; Android now localizes country names to the app's
   language instead of showing English only.
+- For contributors: the core reads and compares update feeds (`update.ParseFeed`, `update.Check`,
+  `update.Permanent`, `share.CheckUpdate`, `checkUpdate` on the FFI and `elarni-core` protocols)
+  over HTTPS with private-address and redirect checks, canonical `X.Y.Z` versions shared with
+  `update.Select`, and a 200-asset cap.
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
 - **Server tests make fewer connections to one server in a row.** Choosing the fastest server
@@ -262,6 +266,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: update feed checks now run through the core (`checkUpdate`) instead of the subscription
+  fetcher, using the core's strict `X.Y.Z` version comparison and HTTPS/private-address rules;
+  permanent update download refusals (`update_*` and `approval_required`) are now returned as
+  refusals instead of being masked into generic errors, so a refused release keeps its release-page
+  link and is no longer re-downloaded every hour.
 - Xray-core runtime and transports: bounded TLS/dispatcher sniffer caching to 64 KiB even on a
   single oversized batch while preserving FIFO overflow and data-with-EOF reads; failed closed when
   `disableSystemRoot` or custom roots fail to load, isolated persistent per-policy session caches

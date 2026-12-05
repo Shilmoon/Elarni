@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -472,6 +473,18 @@ class PackageReleaseChecks(unittest.TestCase):
             self.assertIn('DIAGNOSTICS', archive.name)
             with zipfile.ZipFile(archive) as package:
                 self.assertTrue(any(name.endswith('/Export diagnostics.cmd') for name in package.namelist()))
+
+    def test_android_version_matches_pubspec_and_core(self):
+        # Android compares update feeds against Go's appVersion, so versionName must stay in sync.
+        app_version = version(ROOT).split('+', 1)[0]
+        gradle = (ROOT / 'android/app/build.gradle.kts').read_text()
+        match = re.search(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', gradle, re.M)
+        self.assertIsNotNone(match, 'android/app/build.gradle.kts has no versionName')
+        self.assertEqual(match.group(1), app_version)
+        fetch = (ROOT / 'Vendor/libXray/share/subscription_fetch.go').read_text()
+        core = re.search(r'^const appVersion = "([^"]+)"\s*$', fetch, re.M)
+        self.assertIsNotNone(core, 'Vendor/libXray/share/subscription_fetch.go has no appVersion')
+        self.assertEqual(core.group(1), app_version)
 
     @unittest.skipIf(sys.platform == 'win32', 'symlink creation requires Windows developer privileges')
     def test_bundle_cannot_copy_an_external_file_through_a_symlink(self):
