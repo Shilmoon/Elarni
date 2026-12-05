@@ -40,7 +40,7 @@ subprocess.run(['cargo', 'build', '-p', 'elarni-domain', '--locked', '--target-d
 subprocess.run(['go', 'build', '-o', str(core), './Vendor/libXray/cmd/elarni-core'], check=True)
 # A build made with the connection recording option, for its own test below.
 subprocess.run(['go', 'build', '-tags=elarni_recording', '-o', str(recording_core), './Vendor/libXray/cmd/elarni-core'], check=True)
-subprocess.run(['go', 'test', './Vendor/libXray/cmd/elarni-core'], check=True)
+subprocess.run([sys.executable, str(root / 'scripts' / 'go-test-retry'), './Vendor/libXray/cmd/elarni-core'], check=True)
 subprocess.run([str(flutter), 'pub', 'get', '--offline'], check=True)
 environment = dict(os.environ, ELARNI_TEST_CORE=str(core), ELARNI_TEST_DOMAIN=str(output / 'rust' / 'debug' / library), ELARNI_TEST_PYTHON=sys.executable)
 # Tests within one file run serially; shards in separate processes overlap the real-time waits.

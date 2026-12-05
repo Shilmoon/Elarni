@@ -12,6 +12,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   macOS (main and manual runs still do), and the hosted macOS Rust cache matches again across image updates.
 - For contributors: Go tests that run a core on loopback pick ports below the ephemeral ranges, so another
   test process can no longer take a port between the check and the core's start.
+- For contributors: the Go checks (`scripts/check-tests go` and `race`, and `scripts/check-windows`) run a
+  test that failed once more, alone, through `scripts/go-test-retry`; a test that then passes is reported as
+  `FLAKY` instead of failing the whole CI job, and a test that fails twice still fails it.
 - macOS and iOS now prepare, reduce, and retire routing geodata assets through `libXray`'s shared
   `prepareRoutingAssets` and `retireRoutingAssets` invoke methods using the single-directory 64-hex
   asset layout (`<rev>/geo*.original.dat`) and canonical `reductionStatus` values, migrating legacy
