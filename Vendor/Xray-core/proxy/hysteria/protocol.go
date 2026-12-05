@@ -247,19 +247,23 @@ func varintPut(b []byte, i uint64) int {
 	panic(fmt.Sprintf("%#x doesn't fit into 62 bits", i))
 }
 
-func FragUDPMessage(m *UDPMessage, maxSize int) []UDPMessage {
+func FragUDPMessage(m *UDPMessage, maxSize int) ([]UDPMessage, error) {
 	if m.Size() <= maxSize {
-		return []UDPMessage{*m}
+		return []UDPMessage{*m}, nil
 	}
 	fullPayload := m.Data
 	maxPayloadSize := maxSize - m.HeaderSize()
 	if maxPayloadSize <= 0 {
-		return nil
+		return nil, errors.New("hysteria: max datagram size ", maxSize, " too small for header size ", m.HeaderSize())
+	}
+	fragCountInt := (len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize // round up
+	if fragCountInt <= 0 || fragCountInt > 255 {
+		return nil, errors.New("hysteria: UDP message requires too many fragments: ", fragCountInt)
 	}
 	off := 0
 	fragID := uint8(0)
-	fragCount := uint8((len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize) // round up
-	frags := make([]UDPMessage, fragCount)
+	fragCount := uint8(fragCountInt)
+	frags := make([]UDPMessage, fragCountInt)
 	for off < len(fullPayload) {
 		payloadSize := len(fullPayload) - off
 		if payloadSize > maxPayloadSize {
@@ -273,7 +277,7 @@ func FragUDPMessage(m *UDPMessage, maxSize int) []UDPMessage {
 		off += payloadSize
 		fragID++
 	}
-	return frags
+	return frags, nil
 }
 
 // Defragger handles the defragmentation of UDP messages.

@@ -255,7 +255,11 @@ Future<AppExitResponse> quitDesktop(
     // A first step that breaks or hangs, such as a save to a core that does
     // not answer, must not keep the proxy set or the app running.
   }
-  await releaseSystemProxy();
+  try {
+    await releaseSystemProxy().timeout(timeout);
+  } on Object {
+    // A hung or failing proxy restore must not prevent close() from releasing the VPN.
+  }
   try {
     await close().timeout(timeout);
   } on Object {
@@ -320,6 +324,7 @@ Future<bool> _confirmLink(
   String prompt,
 ) async {
   final (message, action) = switch (prompt) {
+    'connect' => (l10n.linkAsksConnect, l10n.connect),
     'disconnect' => (l10n.linkAsksDisconnect, l10n.disconnect),
     'importRouting' => (l10n.linkImportsRoutingProfile, l10n.importAction),
     _ => (l10n.linkImportsClientProfile, l10n.importAction),

@@ -145,17 +145,22 @@ func TestShareLinkConversionNamesTheServer(t *testing.T) {
 			"payload": map[string]any{"xrayJson": xrayJSON}})
 		return dispatch(string(request))
 	}
-	result := convert("socks")
-	var reply struct {
-		Success bool
-		Data    struct{ Links string }
+	for protocol, prefix := range map[string]string{
+		"socks": "socks://",
+		"http":  "http://",
+	} {
+		result := convert(protocol)
+		var reply struct {
+			Success bool
+			Data    struct{ Links string }
+		}
+		if json.Unmarshal([]byte(result.text), &reply) != nil || !reply.Success || result.run ||
+			!strings.HasPrefix(reply.Data.Links, prefix) || !strings.HasSuffix(reply.Data.Links, "#Named") {
+			t.Fatalf("a %s server's link: %s", protocol, result.text)
+		}
 	}
-	if json.Unmarshal([]byte(result.text), &reply) != nil || !reply.Success || result.run ||
-		!strings.HasPrefix(reply.Data.Links, "socks://") || !strings.HasSuffix(reply.Data.Links, "#Named") {
-		t.Fatalf("a SOCKS server's link: %s", result.text)
-	}
-	// libXray writes no link for an HTTP proxy.
-	if result := convert("http"); result.text != `{"success":false,"error":"sharing_failed"}` {
+	// libXray writes no link for WireGuard.
+	if result := convert("wireguard"); result.text != `{"success":false,"error":"sharing_failed"}` {
 		t.Fatalf("an outbound with no link: %s", result.text)
 	}
 }

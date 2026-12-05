@@ -897,12 +897,13 @@ extension TunnelMethodChannel {
     let nodeID = try store.nodeID(secretRef: secretRef)
     let baseSettings = overrideSettings ?? settingsStore.current
     let settings = baseSettings.applyingIPPreference(try store.ipPreference(nodeID: nodeID))
+    let routesIPv6 = settings.includedRoutes.contains { $0.contains(":") }
     var plan: [String: Any] = [
       "schemaVersion": 1,
       "secretRef": secretRef,
       "socksPort": baseSettings.socksPort,
       "mtu": 1_500,
-      "dnsServers": ["198.18.0.1", "2001:2::1"],
+      "dnsServers": routesIPv6 ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"],
       "controlledRoutes": [],
       "staticHosts": [:],
       "settings": try connectionPlanSettings(settings, store: store),

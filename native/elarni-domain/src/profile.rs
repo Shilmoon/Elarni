@@ -1,6 +1,8 @@
 //! Provider configurations retain their routing graph; Elarni owns local resources.
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -439,19 +441,24 @@ pub(crate) fn server_profile(server: &Value) -> Value {
 pub(crate) fn standing_outbound(profile: &mut Value) -> Option<Value> {
     let first = profile["outbounds"].get_mut(0)?.take();
     let mut profile = json!({"outbounds": [first]});
+    validate_provider_policy(&profile).ok()?;
     normalize_legacy_reality_names(&mut profile).ok()?;
     migrate_removed_keys(&mut profile).ok()?;
     let mut outbound = profile["outbounds"][0].take();
     crate::compiler::strip_vless_reverse(&mut outbound);
     let object = outbound.as_object_mut()?;
     object.remove("tag");
-    if !object
+    object.remove("sendThrough");
+    let protocol = object
         .get("protocol")
         .and_then(Value::as_str)
-        .is_some_and(is_client_protocol)
-        || !object.get("settings").is_some_and(Value::is_object)
-        || !outbound_dependencies(&outbound).is_empty()
-    {
+        .filter(|protocol| is_client_protocol(protocol))?
+        .to_owned();
+    let settings = object.get_mut("settings").and_then(Value::as_object_mut)?;
+    if matches!(protocol.as_str(), "wireguard" | "amneziawg") {
+        settings.insert("noKernelTun".to_owned(), json!(true));
+    }
+    if !outbound_dependencies(&outbound).is_empty() {
         return None;
     }
     Some(outbound)
@@ -695,6 +702,7 @@ pub(crate) fn compile_tunnel(
     }
     normalize_legacy_reality_names(&mut profile)?;
     migrate_removed_keys(&mut profile)?;
+    validate_provider_policy_profile(&profile)?;
     let mut outbounds = profile["outbounds"]
         .as_array()
         .cloned()
@@ -710,14 +718,26 @@ pub(crate) fn compile_tunnel(
         let object = outbound
             .as_object_mut()
             .ok_or(CompileError::InvalidOutbound)?;
+        object.remove("sendThrough");
         let protocol = object
             .get("protocol")
             .and_then(Value::as_str)
-            .ok_or(CompileError::InvalidOutbound)?;
-        if !is_client_protocol(protocol)
-            && !matches!(protocol, "freedom" | "blackhole" | "dns" | "loopback")
+            .ok_or(CompileError::InvalidOutbound)?
+            .to_owned();
+        if !is_client_protocol(&protocol)
+            && !matches!(
+                protocol.as_str(),
+                "freedom" | "blackhole" | "dns" | "loopback"
+            )
         {
             return Err(CompileError::InvalidOutbound);
+        }
+        if matches!(protocol.as_str(), "wireguard" | "amneziawg") {
+            let settings = object
+                .get_mut("settings")
+                .and_then(Value::as_object_mut)
+                .ok_or(CompileError::InvalidOutbound)?;
+            settings.insert("noKernelTun".to_owned(), json!(true));
         }
         if object
             .get("tag")
@@ -926,8 +946,12 @@ pub(crate) fn compile_tunnel(
                 .as_array()
                 .is_some_and(|servers| !servers.is_empty())
         });
+    let dns_proxy = effective_dns_proxy(&profile, &outbounds, led);
+    let dns_proxy_protocol = dns_proxy
+        .as_ref()
+        .map_or("http", DnsProxyTarget::protocol_hint);
     let bytes = compile_owned_config(
-        json!({"tag": "elarni-proxy", "protocol": "blackhole", "settings": {}}),
+        json!({"tag": "elarni-proxy", "protocol": dns_proxy_protocol, "settings": {}}),
         if inherit_dns {
             &defaults
         } else {
@@ -1090,17 +1114,45 @@ pub(crate) fn compile_tunnel(
         }
     }
     let mut rules = Vec::new();
-    // Keep DNS interception and explicit bootstrap routing from the owned configuration.
+    let mut has_dns_bootstrap = false;
+    // Keep DNS interception, explicit DoH bootstrap routing, and remote plain-IP DNS pinning
+    // from the owned configuration, binding remote DNS directly to the effective proxy outbound
+    // (or failover balancer) so provider DIRECT / MATCH,DIRECT rules cannot leak DNS.
     for rule in owned["routing"]["rules"].as_array().unwrap() {
-        if rule["outboundTag"] == "elarni-dns"
-            || rule["outboundTag"]
-                .as_str()
-                .is_some_and(|tag| tag.starts_with("elarni-dns-bootstrap-"))
-        {
+        if rule["outboundTag"] == "elarni-dns" {
             let mut rule = rule.clone();
             rename_owned_refs(&mut rule, &prefix);
             rules.push(rule);
+        } else if !inherit_dns
+            && rule["outboundTag"]
+                .as_str()
+                .is_some_and(|tag| tag.starts_with("elarni-dns-bootstrap-"))
+        {
+            has_dns_bootstrap = true;
+            let mut rule = rule.clone();
+            rename_owned_refs(&mut rule, &prefix);
+            rules.push(rule);
+        } else if !inherit_dns
+            && rule["outboundTag"] == "elarni-proxy"
+            && rule["inboundTag"] == json!(["elarni-dns-client"])
+            && let Some(ref target) = dns_proxy
+        {
+            let mut rule = rule.clone();
+            rename_owned_refs(&mut rule, &prefix);
+            target.apply_to_rule(&mut rule);
+            rules.push(rule);
         }
+    }
+    let dns_proxy_tag = format!("{prefix}dns-proxy");
+    let dns_reentry_tag = format!("{prefix}dns-reentry");
+    if has_dns_bootstrap && let Some(ref target) = dns_proxy {
+        let mut reentry = json!({
+            "type": "field",
+            "network": "tcp,udp",
+            "inboundTag": [dns_reentry_tag],
+        });
+        target.apply_to_rule(&mut reentry);
+        rules.push(reentry);
     }
     if let Some(routes) = routes {
         let mut overlay = compile_routes(&routes.rules, routes.fallback_action)?;
@@ -1138,10 +1190,27 @@ pub(crate) fn compile_tunnel(
     };
     routing_object.insert("rules".into(), json!(rules));
 
+    let bootstrap_prefix = format!("{prefix}dns-bootstrap-");
     for helper in owned["outbounds"].as_array().unwrap().iter().skip(1) {
         let mut helper = helper.clone();
         rename_owned_refs(&mut helper, &prefix);
+        if has_dns_bootstrap
+            && dns_proxy.is_some()
+            && helper["tag"]
+                .as_str()
+                .is_some_and(|tag| tag.starts_with(&bootstrap_prefix))
+            && let Some(dialer) = helper.pointer_mut("/streamSettings/sockopt/dialerProxy")
+        {
+            *dialer = json!(dns_proxy_tag);
+        }
         outbounds.push(helper);
+    }
+    if has_dns_bootstrap && dns_proxy.is_some() {
+        outbounds.push(json!({
+            "tag": dns_proxy_tag,
+            "protocol": "loopback",
+            "settings": {"inboundTag": dns_reentry_tag}
+        }));
     }
     outbounds.extend(fragments);
     outbounds.push(
@@ -1242,27 +1311,7 @@ pub(crate) fn compile_tunnel(
             }
         }
     }
-    for section in ["observatory", "burstObservatory"] {
-        if let Some(selectors) = owned[section].get("subjectSelector") {
-            let selectors = selectors.as_array().ok_or(CompileError::InvalidRoute)?;
-            let members: Vec<&String> = tags
-                .iter()
-                .filter(|tag| {
-                    selectors.iter().any(|selector| {
-                        selector
-                            .as_str()
-                            .is_some_and(|selector| selector_matches(tag, selector))
-                    })
-                })
-                .collect();
-            owned[section]["subjectSelector"] = json!(
-                members
-                    .into_iter()
-                    .map(|tag| format!("elarni-exact:{tag}"))
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
+    validate_and_rewrite_observatory(&mut owned, &tags)?;
     if uses_fake_dns(&owned["dns"]) {
         for inbound in owned["inbounds"].as_array_mut().unwrap() {
             inbound["sniffing"] = fake_dns_sniffing();
@@ -1560,16 +1609,67 @@ fn nonempty_tag(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str).filter(|tag| !tag.is_empty())
 }
 
+pub(crate) fn outbound_dependency_paths(outbound: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    if nonempty_tag(outbound.pointer("/streamSettings/sockopt/dialerProxy")).is_some() {
+        paths.push("/streamSettings/sockopt/dialerProxy".to_owned());
+    }
+    if nonempty_tag(outbound.pointer("/streamSettings/tlsSettings/echSockopt/dialerProxy"))
+        .is_some()
+    {
+        paths.push("/streamSettings/tlsSettings/echSockopt/dialerProxy".to_owned());
+    }
+    if let Some((download, path)) =
+        download_settings(&outbound["streamSettings"], "/streamSettings")
+    {
+        if outbound.pointer("/streamSettings/sockopt/penetrate") != Some(&Value::Bool(true))
+            && nonempty_tag(download.pointer("/sockopt/dialerProxy")).is_some()
+        {
+            paths.push(format!("{path}/sockopt/dialerProxy"));
+        }
+        if nonempty_tag(download.pointer("/tlsSettings/echSockopt/dialerProxy")).is_some() {
+            paths.push(format!("{path}/tlsSettings/echSockopt/dialerProxy"));
+        }
+    }
+    paths
+}
+
+pub(crate) fn has_invalid_dialer_proxy(outbound: &Value) -> bool {
+    let invalid =
+        |value: Option<&Value>| value.is_some_and(|val| !val.is_null() && !val.is_string());
+    if invalid(outbound.pointer("/streamSettings/sockopt/dialerProxy"))
+        || invalid(outbound.pointer("/streamSettings/tlsSettings/echSockopt/dialerProxy"))
+    {
+        return true;
+    }
+    if let Some((download, _)) = download_settings(&outbound["streamSettings"], "/streamSettings")
+        && (invalid(download.pointer("/sockopt/dialerProxy"))
+            || invalid(download.pointer("/tlsSettings/echSockopt/dialerProxy")))
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn outbound_dependencies(outbound: &Value) -> Vec<&str> {
     let mut result = Vec::new();
     if let Some(tag) = nonempty_tag(outbound.pointer("/streamSettings/sockopt/dialerProxy")) {
         result.push(tag);
     }
-    if outbound.pointer("/streamSettings/sockopt/penetrate") != Some(&Value::Bool(true))
-        && let Some((download, _)) = download_settings(&outbound["streamSettings"], "")
-        && let Some(tag) = nonempty_tag(download.pointer("/sockopt/dialerProxy"))
+    if let Some(tag) =
+        nonempty_tag(outbound.pointer("/streamSettings/tlsSettings/echSockopt/dialerProxy"))
     {
         result.push(tag);
+    }
+    if let Some((download, _)) = download_settings(&outbound["streamSettings"], "") {
+        if outbound.pointer("/streamSettings/sockopt/penetrate") != Some(&Value::Bool(true))
+            && let Some(tag) = nonempty_tag(download.pointer("/sockopt/dialerProxy"))
+        {
+            result.push(tag);
+        }
+        if let Some(tag) = nonempty_tag(download.pointer("/tlsSettings/echSockopt/dialerProxy")) {
+            result.push(tag);
+        }
     }
     result
 }
@@ -2314,6 +2414,7 @@ pub fn prepare_config(
                 });
             }
         }
+        cleanup_failed_rule_sets(&mut config, &failed);
         // Do not report a usable tunnel when its only client path is closed. A
         // client counts only if routing reaches it: a rule, a balancer or the default.
         let outbounds = config["outbounds"].as_array().unwrap();
@@ -2469,4 +2570,823 @@ pub(crate) fn download_settings<'a>(stream: &'a Value, path: &str) -> Option<(&'
         .get("downloadSettings")
         .filter(|value| !value.is_null())
         .map(|value| (value, format!("{path}/{key}{suffix}/downloadSettings")))
+}
+
+fn fold_key(key: &str) -> String {
+    key.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == '\u{17F}' { 's' } else { c })
+        .collect()
+}
+
+fn external_geodata(text: &str) -> bool {
+    let text = text.trim_start_matches('!');
+    if let Some(rest) = text.strip_prefix("ext:") {
+        return !rest.starts_with("geosite.dat:") && !rest.starts_with("geoip.dat:");
+    }
+    for (prefix, bundled) in [
+        ("ext-site:", "geosite.dat:"),
+        ("ext-domain:", "geosite.dat:"),
+        ("ext-ip:", "geoip.dat:"),
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix)
+            && !rest.starts_with(bundled)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_env_field(folded: &str) -> bool {
+    matches!(
+        folded,
+        "address"
+            | "port"
+            | "listen"
+            | "rewriteaddress"
+            | "clientip"
+            | "ip"
+            | "sourceport"
+            | "localport"
+            | "vlessroute"
+            | "remoteports"
+            | "qtype"
+            | "servers"
+            | "hosts"
+    )
+}
+
+fn is_allowed_client_transport(network: &str) -> bool {
+    matches!(
+        network.to_ascii_lowercase().as_str(),
+        "" | "raw"
+            | "tcp"
+            | "xhttp"
+            | "splithttp"
+            | "kcp"
+            | "mkcp"
+            | "grpc"
+            | "ws"
+            | "websocket"
+            | "httpupgrade"
+            | "hysteria"
+    )
+}
+
+fn validate_static_ech_config_list(text: &str) -> Result<(), CompileError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if text.len() > 88 * 1024
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err(CompileError::InvalidOutbound);
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|_| CompileError::InvalidOutbound)?;
+    if decoded.len() < 6 || decoded.len() > 65_537 {
+        return Err(CompileError::InvalidOutbound);
+    }
+    let list_len = usize::from(u16::from_be_bytes([decoded[0], decoded[1]]));
+    if list_len < 4 || list_len != decoded.len() - 2 {
+        return Err(CompileError::InvalidOutbound);
+    }
+    let mut offset = 2;
+    let mut entries = 0usize;
+    while offset < decoded.len() {
+        if offset + 4 > decoded.len() {
+            return Err(CompileError::InvalidOutbound);
+        }
+        let version = u16::from_be_bytes([decoded[offset], decoded[offset + 1]]);
+        let entry_len = usize::from(u16::from_be_bytes([
+            decoded[offset + 2],
+            decoded[offset + 3],
+        ]));
+        offset += 4;
+        if version == 0 || entry_len == 0 || offset + entry_len > decoded.len() {
+            return Err(CompileError::InvalidOutbound);
+        }
+        if version == 0xfe0d {
+            validate_ech_config_contents_v13(&decoded[offset..offset + entry_len])?;
+        }
+        offset += entry_len;
+        entries += 1;
+    }
+    if entries == 0 {
+        return Err(CompileError::InvalidOutbound);
+    }
+    Ok(())
+}
+
+fn validate_ech_config_contents_v13(contents: &[u8]) -> Result<(), CompileError> {
+    // config_id(1) + kem_id(2) + pk_len(2)
+    if contents.len() < 5 {
+        return Err(CompileError::InvalidOutbound);
+    }
+    let mut off = 3;
+    let pk_len = usize::from(u16::from_be_bytes([contents[off], contents[off + 1]]));
+    off += 2;
+    if pk_len == 0 || off + pk_len + 2 > contents.len() {
+        return Err(CompileError::InvalidOutbound);
+    }
+    off += pk_len;
+    let cs_len = usize::from(u16::from_be_bytes([contents[off], contents[off + 1]]));
+    off += 2;
+    if cs_len < 4 || !cs_len.is_multiple_of(4) || off + cs_len + 2 > contents.len() {
+        return Err(CompileError::InvalidOutbound);
+    }
+    off += cs_len;
+    // maximum_name_length(1) + public_name_len(1)
+    off += 1;
+    let name_len = usize::from(contents[off]);
+    off += 1;
+    if name_len == 0 || off + name_len + 2 > contents.len() {
+        return Err(CompileError::InvalidOutbound);
+    }
+    off += name_len;
+    let ext_len = usize::from(u16::from_be_bytes([contents[off], contents[off + 1]]));
+    off += 2;
+    if off + ext_len != contents.len() {
+        return Err(CompileError::InvalidOutbound);
+    }
+    Ok(())
+}
+
+fn validate_finalmask(mask: &serde_json::Map<String, Value>) -> Result<(), CompileError> {
+    for (key, value) in mask {
+        match fold_key(key).as_str() {
+            "tcp" => {
+                if value.is_null() {
+                    continue;
+                }
+                let items = value.as_array().ok_or(CompileError::InvalidOutbound)?;
+                for item in items {
+                    let obj = item.as_object().ok_or(CompileError::InvalidOutbound)?;
+                    let kind = obj
+                        .iter()
+                        .find(|(k, _)| fold_key(k) == "type")
+                        .and_then(|(_, v)| v.as_str())
+                        .ok_or(CompileError::InvalidOutbound)?;
+                    if !matches!(
+                        kind.to_ascii_lowercase().as_str(),
+                        "filter" | "fragment" | "header-custom" | "sudoku" | "xmc"
+                    ) {
+                        return Err(CompileError::InvalidOutbound);
+                    }
+                }
+            }
+            "udp" => {
+                if value.is_null() {
+                    continue;
+                }
+                let items = value.as_array().ok_or(CompileError::InvalidOutbound)?;
+                for item in items {
+                    let obj = item.as_object().ok_or(CompileError::InvalidOutbound)?;
+                    let kind = obj
+                        .iter()
+                        .find(|(k, _)| fold_key(k) == "type")
+                        .and_then(|(_, v)| v.as_str())
+                        .ok_or(CompileError::InvalidOutbound)?;
+                    let lower = kind.to_ascii_lowercase();
+                    if !matches!(
+                        lower.as_str(),
+                        "filter" | "mkcp-legacy" | "noise" | "salamander" | "sudoku" | "udphop"
+                    ) {
+                        return Err(CompileError::InvalidOutbound);
+                    }
+                    if lower == "noise"
+                        && let Some(settings) = obj
+                            .iter()
+                            .find(|(k, _)| fold_key(k) == "settings")
+                            .and_then(|(_, v)| v.as_object())
+                        && settings.iter().any(|(k, v)| {
+                            fold_key(k) == "script"
+                                && !v.is_null()
+                                && *v != Value::String(String::new())
+                        })
+                    {
+                        return Err(CompileError::InvalidOutbound);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_provider_policy(value: &Value) -> Result<(), CompileError> {
+    validate_provider_policy_in(value, "")
+}
+
+fn validate_provider_policy_profile(profile: &Value) -> Result<(), CompileError> {
+    let Some(root) = profile.as_object() else {
+        return Err(CompileError::InvalidOutbound);
+    };
+    for (key, value) in root {
+        // Provider inbounds are discarded and replaced with Elarni's own listeners.
+        if key == "inbounds" || key == "remarks" || key == "name" {
+            continue;
+        }
+        if external_geodata(key) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        validate_provider_policy_in(value, &fold_key(key))?;
+    }
+    Ok(())
+}
+
+fn validate_provider_policy_in(value: &Value, field: &str) -> Result<(), CompileError> {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if external_geodata(key) {
+                    return Err(CompileError::InvalidOutbound);
+                }
+                let folded = fold_key(key);
+                if field == "headers" {
+                    // HTTP headers are arbitrary key-value pairs (e.g. "Interface", "Address").
+                    continue;
+                }
+                let text = child.as_str().unwrap_or("");
+                match folded.as_str() {
+                    "masterkeylog" | "certificatefile" | "keyfile" => {
+                        if !child.is_null() && child.as_str() != Some("") {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                    }
+                    "customsockopt" => {
+                        if field == "sockopt"
+                            && !child.is_null()
+                            && !child.as_array().is_some_and(Vec::is_empty)
+                        {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                    }
+                    "usesystemhosts" => {
+                        if !child.is_null() && *child != Value::Bool(false) {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                    }
+                    "interface" => {
+                        if field == "sockopt" && !child.is_null() && child.as_str() != Some("") {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                    }
+                    "tproxy" => {
+                        if field == "sockopt"
+                            && !child.is_null()
+                            && !matches!(child.as_str(), Some("" | "off"))
+                        {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                    }
+                    "nokerneltun" => {
+                        if !child.is_null() && *child != Value::Bool(true) {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                    }
+                    "xdrivesettings" => {
+                        if !child.is_null() {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                    }
+                    "echconfiglist" => {
+                        if !child.is_null() {
+                            let s = child.as_str().ok_or(CompileError::InvalidOutbound)?;
+                            validate_static_ech_config_list(s)?;
+                        }
+                    }
+                    "network" | "method" => {
+                        if text.eq_ignore_ascii_case("unix") || text.eq_ignore_ascii_case("xdrive")
+                        {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                        if matches!(field, "streamsettings" | "downloadsettings")
+                            && !child.is_null()
+                        {
+                            let s = child.as_str().ok_or(CompileError::InvalidOutbound)?;
+                            if !is_allowed_client_transport(s) {
+                                return Err(CompileError::InvalidOutbound);
+                            }
+                        }
+                    }
+                    "address" | "endpoint" => {
+                        if text.starts_with('/')
+                            || text.starts_with('\\')
+                            || text.starts_with('@')
+                            || text.to_ascii_lowercase().starts_with("unix:")
+                        {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                    }
+                    "finalmask" if !child.is_null() => {
+                        let mask = child.as_object().ok_or(CompileError::InvalidOutbound)?;
+                        validate_finalmask(mask)?;
+                    }
+                    _ => {}
+                }
+                let next_field = match folded.as_str() {
+                    "streamsettings" | "downloadsettings" | "headers" => folded.as_str(),
+                    "sockopt" | "echsockopt" => "sockopt",
+                    _ if field == "hosts" => "hosts",
+                    _ if is_env_field(&folded) => folded.as_str(),
+                    _ => "",
+                };
+                validate_provider_policy_in(child, next_field)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_provider_policy_in(item, field)?;
+            }
+        }
+        Value::String(text) => {
+            if external_geodata(text) {
+                return Err(CompileError::InvalidOutbound);
+            }
+            if is_env_field(field) && text.split(',').any(|part| part.trim().starts_with("env:")) {
+                return Err(CompileError::InvalidOutbound);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_this_network = a == 0; // 0.0.0.0/8 (RFC 1122)
+            let is_cgnat = a == 100 && (64..=127).contains(&b); // 100.64.0.0/10 (RFC 6598)
+            let is_reserved_or_multicast = a >= 224;
+            is_this_network
+                || is_cgnat
+                || is_reserved_or_multicast
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            let is_ula = (segments[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        }
+    }
+}
+
+fn validate_public_observatory_url(raw: &str) -> Result<(), CompileError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CompileError::InvalidRoute);
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| CompileError::InvalidRoute)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(CompileError::InvalidRoute);
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| {
+            h.trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|h| !h.is_empty())
+        .ok_or(CompileError::InvalidRoute)?;
+    if host == "localhost" || host.ends_with(".localhost") {
+        return Err(CompileError::InvalidRoute);
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_non_public_ip(ip)
+    {
+        return Err(CompileError::InvalidRoute);
+    }
+    Ok(())
+}
+
+fn parse_go_duration_ns(input: &str) -> Option<i64> {
+    let mut rest = input.strip_prefix('+').unwrap_or(input);
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    if rest == "0" {
+        return Some(0);
+    }
+    let mut total: i128 = 0;
+    while !rest.is_empty() {
+        let mut int_part: i128 = 0;
+        let mut has_int = false;
+        while let Some(b) = rest.as_bytes().first().filter(|b| b.is_ascii_digit()) {
+            has_int = true;
+            int_part = int_part
+                .checked_mul(10)?
+                .checked_add(i128::from(b - b'0'))?;
+            rest = &rest[1..];
+        }
+        let mut frac_part: i128 = 0;
+        let mut frac_scale: i128 = 1;
+        let mut has_frac = false;
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            rest = after_dot;
+            while let Some(b) = rest.as_bytes().first().filter(|b| b.is_ascii_digit()) {
+                has_frac = true;
+                if frac_scale < 1_000_000_000 {
+                    frac_part = frac_part * 10 + i128::from(b - b'0');
+                    frac_scale *= 10;
+                }
+                rest = &rest[1..];
+            }
+        }
+        if !has_int && !has_frac {
+            return None;
+        }
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+        let mult: i128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60 * 1_000_000_000,
+            "h" => 3600 * 1_000_000_000,
+            _ => return None,
+        };
+        let whole_ns = int_part.checked_mul(mult)?;
+        let frac_ns = frac_part.checked_mul(mult)? / frac_scale;
+        total = total.checked_add(whole_ns)?.checked_add(frac_ns)?;
+        if total > i128::from(i64::MAX) {
+            return None;
+        }
+    }
+    i64::try_from(total).ok()
+}
+
+fn validate_and_rewrite_observatory(
+    owned: &mut Value,
+    tags: &BTreeSet<String>,
+) -> Result<(), CompileError> {
+    const MIN_INTERVAL_NS: i64 = 10 * 1_000_000_000;
+    const MAX_INTERVAL_NS: i64 = 24 * 3600 * 1_000_000_000;
+    const MAX_TIMEOUT_NS: i64 = 60 * 1_000_000_000;
+
+    let mut protocol_by_tag: BTreeMap<String, String> = BTreeMap::new();
+    for outbound in owned["outbounds"].as_array().into_iter().flatten() {
+        if let (Some(tag), Some(protocol)) =
+            (outbound["tag"].as_str(), outbound["protocol"].as_str())
+            && tags.contains(tag)
+        {
+            protocol_by_tag.insert(tag.to_owned(), protocol.to_owned());
+        }
+    }
+
+    for section in ["observatory", "burstObservatory"] {
+        if owned.get(section).is_none_or(Value::is_null) {
+            continue;
+        }
+        let obj = owned[section]
+            .as_object_mut()
+            .ok_or(CompileError::InvalidRoute)?;
+        if section == "observatory" {
+            if let Some(url) = obj.get("probeURL").filter(|v| !v.is_null()) {
+                let text = url.as_str().ok_or(CompileError::InvalidRoute)?;
+                validate_public_observatory_url(text)?;
+            }
+            if let Some(interval) = obj.get("probeInterval").filter(|v| !v.is_null()) {
+                let text = interval.as_str().ok_or(CompileError::InvalidRoute)?;
+                if !text.is_empty() {
+                    let ns = parse_go_duration_ns(text).ok_or(CompileError::InvalidRoute)?;
+                    if ns != 0 && !(MIN_INTERVAL_NS..=MAX_INTERVAL_NS).contains(&ns) {
+                        return Err(CompileError::InvalidRoute);
+                    }
+                }
+            }
+        } else if let Some(ping) = obj.get("pingConfig").filter(|v| !v.is_null()) {
+            let ping = ping.as_object().ok_or(CompileError::InvalidRoute)?;
+            if ping
+                .get("connectivity")
+                .is_some_and(|v| !v.is_null() && *v != Value::String(String::new()))
+            {
+                return Err(CompileError::InvalidRoute);
+            }
+            if let Some(method) = ping.get("httpMethod").filter(|v| !v.is_null()) {
+                let text = method.as_str().ok_or(CompileError::InvalidRoute)?.trim();
+                if !matches!(text, "" | "HEAD" | "GET") {
+                    return Err(CompileError::InvalidRoute);
+                }
+            }
+            if let Some(dest) = ping.get("destination").filter(|v| !v.is_null()) {
+                let text = dest.as_str().ok_or(CompileError::InvalidRoute)?.trim();
+                validate_public_observatory_url(text)?;
+            }
+            let interval_ns = match ping.get("interval").filter(|v| !v.is_null()) {
+                None => 60 * 1_000_000_000_i64,
+                Some(val) => {
+                    let text = val.as_str().ok_or(CompileError::InvalidRoute)?;
+                    if text.is_empty() {
+                        60 * 1_000_000_000_i64
+                    } else {
+                        let ns = parse_go_duration_ns(text).ok_or(CompileError::InvalidRoute)?;
+                        if ns == 0 {
+                            60 * 1_000_000_000_i64
+                        } else if !(MIN_INTERVAL_NS..=MAX_INTERVAL_NS).contains(&ns) {
+                            return Err(CompileError::InvalidRoute);
+                        } else {
+                            ns
+                        }
+                    }
+                }
+            };
+            if let Some(timeout) = ping.get("timeout").filter(|v| !v.is_null()) {
+                let text = timeout.as_str().ok_or(CompileError::InvalidRoute)?;
+                if !text.is_empty() {
+                    let ns = parse_go_duration_ns(text).ok_or(CompileError::InvalidRoute)?;
+                    if !(0..=MAX_TIMEOUT_NS).contains(&ns) {
+                        return Err(CompileError::InvalidRoute);
+                    }
+                }
+            }
+            let sampling = match ping.get("sampling").filter(|v| !v.is_null()) {
+                None => 10_i64,
+                Some(val) => {
+                    let n = val.as_i64().ok_or(CompileError::InvalidRoute)?;
+                    if !(0..=256).contains(&n) {
+                        return Err(CompileError::InvalidRoute);
+                    }
+                    if n == 0 { 10 } else { n }
+                }
+            };
+            if interval_ns > i64::MAX / 2 / sampling {
+                return Err(CompileError::InvalidRoute);
+            }
+        }
+        if let Some(selectors) = obj.get("subjectSelector").filter(|v| !v.is_null()) {
+            let selectors = selectors.as_array().ok_or(CompileError::InvalidRoute)?;
+            let mut matched = BTreeSet::new();
+            for selector in selectors {
+                let selector = selector.as_str().ok_or(CompileError::InvalidRoute)?;
+                for (tag, protocol) in &protocol_by_tag {
+                    if !selector_matches(tag, selector) {
+                        continue;
+                    }
+                    if !is_client_protocol(protocol) {
+                        if !selector.is_empty() {
+                            return Err(CompileError::InvalidRoute);
+                        }
+                        continue;
+                    }
+                    matched.insert(tag.clone());
+                }
+            }
+            if !selectors.is_empty() && matched.is_empty() {
+                return Err(CompileError::InvalidRoute);
+            }
+            obj.insert(
+                "subjectSelector".into(),
+                json!(
+                    matched
+                        .into_iter()
+                        .map(|tag| format!("elarni-exact:{tag}"))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+enum DnsProxyTarget {
+    Outbound { tag: String, protocol: String },
+    Balancer { tag: String, supports_udp: bool },
+}
+
+impl DnsProxyTarget {
+    fn protocol_hint(&self) -> &str {
+        match self {
+            Self::Outbound { protocol, .. } => protocol.as_str(),
+            Self::Balancer { supports_udp, .. } => {
+                if *supports_udp {
+                    "vless"
+                } else {
+                    "http"
+                }
+            }
+        }
+    }
+
+    fn apply_to_rule(&self, rule: &mut Value) {
+        if let Some(obj) = rule.as_object_mut() {
+            match self {
+                Self::Outbound { tag, .. } => {
+                    obj.remove("balancerTag");
+                    obj.insert("outboundTag".into(), json!(tag));
+                }
+                Self::Balancer { tag, .. } => {
+                    obj.remove("outboundTag");
+                    obj.insert("balancerTag".into(), json!(tag));
+                }
+            }
+        }
+    }
+}
+
+/// Determines the effective client proxy outbound or balancer to bind owned remote DNS
+/// and DoH bootstrap queries to, preserving Xray first-match order and bypassing provider
+/// `DIRECT` / `MATCH,DIRECT` rules.
+fn effective_dns_proxy(profile: &Value, outbounds: &[Value], led: bool) -> Option<DnsProxyTarget> {
+    let client_of = |outbound: &Value| -> Option<DnsProxyTarget> {
+        let tag = outbound["tag"].as_str()?;
+        let protocol = outbound["protocol"].as_str()?;
+        is_client_protocol(protocol).then(|| DnsProxyTarget::Outbound {
+            tag: tag.to_owned(),
+            protocol: protocol.to_owned(),
+        })
+    };
+    if led {
+        return outbounds.first().and_then(client_of);
+    }
+    let balancers = profile
+        .pointer("/routing/balancers")
+        .and_then(Value::as_array);
+    let balancer_client_target = |balancer_tag: &str| -> Option<DnsProxyTarget> {
+        let balancer = balancers?
+            .iter()
+            .find(|b| b["tag"].as_str() == Some(balancer_tag))?;
+        let selectors = balancer["selector"].as_array()?;
+        let fallback = balancer["fallbackTag"]
+            .as_str()
+            .filter(|tag| !tag.is_empty());
+        let mut has_client = false;
+        let mut has_non_http = false;
+        for outbound in outbounds {
+            let Some(tag) = outbound["tag"].as_str() else {
+                continue;
+            };
+            let Some(protocol) = outbound["protocol"].as_str() else {
+                continue;
+            };
+            if !is_client_protocol(protocol) {
+                continue;
+            }
+            let selected = fallback == Some(tag)
+                || selectors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|sel| selector_matches(tag, sel));
+            if selected {
+                has_client = true;
+                if protocol != "http" {
+                    has_non_http = true;
+                }
+            }
+        }
+        has_client.then(|| DnsProxyTarget::Balancer {
+            tag: balancer_tag.to_owned(),
+            supports_udp: has_non_http,
+        })
+    };
+    // Scan provider rules in Xray's first-match order. Stop at the first unconditional
+    // catch-all rule because later catch-alls are unreachable at runtime.
+    if let Some(rules) = profile.pointer("/routing/rules").and_then(Value::as_array) {
+        for rule in rules {
+            let Some(obj) = rule.as_object() else {
+                continue;
+            };
+            let is_match_all = obj.get("network").is_none_or(|n| n == "tcp,udp")
+                && obj
+                    .get("port")
+                    .is_none_or(|p| p == "0-65535" || p == "1-65535")
+                && obj.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "type" | "network" | "port" | "outboundTag" | "balancerTag" | "ruleTag"
+                    )
+                });
+            if !is_match_all {
+                continue;
+            }
+            if let Some(tag) = obj
+                .get("outboundTag")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                if let Some(found) = outbounds
+                    .iter()
+                    .find(|ob| ob["tag"] == tag)
+                    .and_then(client_of)
+                {
+                    return Some(found);
+                }
+                break;
+            }
+            if let Some(tag) = obj
+                .get("balancerTag")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                if let Some(found) = balancer_client_target(tag) {
+                    return Some(found);
+                }
+                break;
+            }
+        }
+    }
+    outbounds
+        .first()
+        .and_then(client_of)
+        .or_else(|| outbounds.iter().find_map(client_of))
+}
+
+fn cleanup_failed_rule_sets(config: &mut Value, failed: &BTreeSet<String>) {
+    let Some(section) = config
+        .get_mut(crate::rule_sets::RULE_SETS_KEY)
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let mut dropped_sets = BTreeSet::new();
+    let mut surviving_sets = BTreeSet::new();
+    if let Some(sets) = section.get_mut("sets").and_then(Value::as_array_mut) {
+        sets.retain_mut(|set| {
+            let name = set["name"].as_str().map(str::to_owned);
+            let Some(members) = set.get_mut("members").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            members.retain(|member| !member.as_str().is_some_and(|tag| failed.contains(tag)));
+            if members.is_empty() {
+                if let Some(name) = name {
+                    dropped_sets.insert(name);
+                }
+                return false;
+            }
+            let first_surviving = members.first().and_then(Value::as_str).map(str::to_owned);
+            if let Some(balancers) = set["routing"]
+                .get_mut("balancers")
+                .and_then(Value::as_array_mut)
+            {
+                for balancer in balancers {
+                    if let Some(selectors) =
+                        balancer.get_mut("selector").and_then(Value::as_array_mut)
+                    {
+                        selectors.retain(|selector| {
+                            !selector.as_str().is_some_and(|selector| {
+                                failed.iter().any(|tag| selector_matches(tag, selector))
+                            })
+                        });
+                        if selectors.is_empty()
+                            && let Some(ref replacement) = first_surviving
+                        {
+                            selectors.push(json!(format!("elarni-exact:{replacement}")));
+                        }
+                    }
+                }
+            }
+            if let Some(name) = name {
+                surviving_sets.insert(name);
+            }
+            true
+        });
+    }
+    let remove_start = section.get("start").is_some_and(|start| {
+        let member_failed = start["member"]
+            .as_str()
+            .is_some_and(|member| failed.contains(member));
+        let set_dropped = start["set"].as_str().is_some_and(|name| {
+            !name.is_empty() && (dropped_sets.contains(name) || !surviving_sets.contains(name))
+        });
+        member_failed || set_dropped
+    });
+    if remove_start {
+        section.remove("start");
+    }
+    let no_sets = section
+        .get("sets")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    let no_start = section.get("start").is_none_or(Value::is_null);
+    if no_sets
+        && no_start
+        && let Some(root) = config.as_object_mut()
+    {
+        root.remove(crate::rule_sets::RULE_SETS_KEY);
+    }
 }

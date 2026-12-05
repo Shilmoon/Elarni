@@ -18,6 +18,7 @@ enum IOSICMP {
   }
 
   private static func run(host: String, timeout: Int, preference: String, job: ICMPJob) throws -> Int {
+    if job.cancelled { throw CancellationError() }
     let deadline = ProcessInfo.processInfo.systemUptime + Double(timeout)
     var hints = addrinfo()
     hints.ai_family = preference == "ipv4" ? AF_INET : preference == "ipv6" ? AF_INET6 : AF_UNSPEC
@@ -25,6 +26,7 @@ enum IOSICMP {
     var addresses: UnsafeMutablePointer<addrinfo>?
     guard getaddrinfo(host, nil, &hints, &addresses) == 0, let first = addresses else { throw IOSAppError.providerUnavailable }
     defer { freeaddrinfo(first) }
+    if job.cancelled { throw CancellationError() }
     var candidates: [UnsafeMutablePointer<addrinfo>] = []
     var current: UnsafeMutablePointer<addrinfo>? = first
     while let item = current { if [AF_INET, AF_INET6].contains(item.pointee.ai_family) { candidates.append(item) }; current = item.pointee.ai_next }
@@ -42,6 +44,8 @@ enum IOSICMP {
     let fd = socket(address.ai_family, SOCK_DGRAM, address.ai_family == AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6)
     guard fd >= 0 else { return nil }
     defer { close(fd) }
+    let flags = fcntl(fd, F_GETFL, 0)
+    guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return nil }
     guard connect(fd, address.ai_addr, address.ai_addrlen) == 0 else { return nil }
     let identifier = UInt16.random(in: 1...UInt16.max)
     let sequence = UInt16.random(in: 0...UInt16.max)
@@ -60,7 +64,11 @@ enum IOSICMP {
       if result < 0 { if errno == EINTR { continue }; return nil }
       if result == 0 { continue }
       let count = recv(fd, &buffer, buffer.count, 0)
-      if count <= 0 { return nil }
+      if count < 0 {
+        if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { continue }
+        return nil
+      }
+      if count == 0 { return nil }
       if matches(Array(buffer.prefix(count)), family: address.ai_family, identifier: identifier, sequence: sequence, payload: payload) {
         return Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
       }

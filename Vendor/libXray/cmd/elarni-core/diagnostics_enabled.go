@@ -18,14 +18,22 @@ var diagnosticBuild = "0"
 
 const diagnosticsBuild = true
 
-func diagnosticsMain() (bool, int) {
-	directory := os.Getenv("ELARNI_DIAGNOSTICS_DIR")
+func diagnosticsBuildDirectory(elevated bool) string {
+	var directory string
+	if !elevated {
+		directory = os.Getenv("ELARNI_DIAGNOSTICS_DIR")
+	}
 	if directory == "" {
 		cache, err := os.UserCacheDir()
 		if err == nil {
 			directory = filepath.Join(cache, "Elarni", "Diagnostics")
 		}
 	}
+	return directory
+}
+
+func diagnosticsMain() (bool, int) {
+	directory := diagnosticsBuildDirectory(processElevated())
 	err := diagnosticsCommand(flightrecorder.Request{Action: "start", Directory: directory, Role: "helper"})
 	build, _ := strconv.ParseInt(diagnosticBuild, 10, 64)
 	flightrecorder.Record(flightrecorder.Event{Name: "diagnostic_build", Values: map[string]int64{"build_id": build}})

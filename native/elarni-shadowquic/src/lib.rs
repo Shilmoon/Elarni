@@ -307,22 +307,43 @@ fn interface_name(_index: u32) -> Result<String, String> {
 }
 
 /// An iOS network extension is ended by the system above about 50 MB, and the Go core
-/// in the same process already plans for 30 MB. Unread data of slow readers stays in the
-/// receive windows, so they are bounded there; every other system keeps the client's own
-/// values.
-#[cfg(target_os = "ios")]
-fn limit_for_platform(client: &mut ShadowQuicClientCfg) {
+/// in the same process already plans for 30 MB. Unread data of slow readers, datagram buffers,
+/// send windows, and concurrent stream ceilings stay bounded here; every other system keeps
+/// the client's own values.
+#[cfg(any(target_os = "ios", test))]
+fn apply_ios_limits(client: &mut ShadowQuicClientCfg) {
     client.stream_receive_window = IOS_STREAM_RECEIVE_WINDOW;
     client.receive_window = Some(IOS_RECEIVE_WINDOW);
+    client.send_window = Some(IOS_SEND_WINDOW);
+    client.datagram_receive_buffer_size = Some(IOS_DATAGRAM_RECEIVE_BUFFER_SIZE);
+    client.max_concurrent_bidi_streams = client
+        .max_concurrent_bidi_streams
+        .min(IOS_MAX_CONCURRENT_BIDI_STREAMS);
+    client.max_concurrent_uni_streams = client
+        .max_concurrent_uni_streams
+        .min(IOS_MAX_CONCURRENT_UNI_STREAMS);
+}
+
+#[cfg(target_os = "ios")]
+fn limit_for_platform(client: &mut ShadowQuicClientCfg) {
+    apply_ios_limits(client);
 }
 
 #[cfg(not(target_os = "ios"))]
 fn limit_for_platform(_client: &mut ShadowQuicClientCfg) {}
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", test))]
 const IOS_STREAM_RECEIVE_WINDOW: u64 = 1024 * 1024;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", test))]
 const IOS_RECEIVE_WINDOW: u64 = 4 * 1024 * 1024;
+#[cfg(any(target_os = "ios", test))]
+const IOS_SEND_WINDOW: u64 = 2 * 1024 * 1024;
+#[cfg(any(target_os = "ios", test))]
+const IOS_DATAGRAM_RECEIVE_BUFFER_SIZE: usize = 512 * 1024;
+#[cfg(any(target_os = "ios", test))]
+const IOS_MAX_CONCURRENT_BIDI_STREAMS: u32 = 128;
+#[cfg(any(target_os = "ios", test))]
+const IOS_MAX_CONCURRENT_UNI_STREAMS: u32 = 64;
 
 fn worker_threads() -> usize {
     let cores = std::thread::available_parallelism().map_or(2, usize::from);
@@ -461,6 +482,38 @@ mod tests {
             assert!(protect.is_err());
         }
         assert!(built(|value| value["protectPath"] = "".into()).is_err());
+    }
+
+    #[test]
+    fn ios_limits_clamp_all_transport_memory_budgets() {
+        let mut client = ShadowQuicClientCfg {
+            max_concurrent_bidi_streams: 2000,
+            max_concurrent_uni_streams: 2000,
+            ..Default::default()
+        };
+        apply_ios_limits(&mut client);
+        assert_eq!(client.stream_receive_window, IOS_STREAM_RECEIVE_WINDOW);
+        assert_eq!(client.receive_window, Some(IOS_RECEIVE_WINDOW));
+        assert_eq!(client.send_window, Some(IOS_SEND_WINDOW));
+        assert_eq!(
+            client.datagram_receive_buffer_size,
+            Some(IOS_DATAGRAM_RECEIVE_BUFFER_SIZE)
+        );
+        assert_eq!(
+            client.max_concurrent_bidi_streams,
+            IOS_MAX_CONCURRENT_BIDI_STREAMS
+        );
+        assert_eq!(
+            client.max_concurrent_uni_streams,
+            IOS_MAX_CONCURRENT_UNI_STREAMS
+        );
+
+        // Smaller explicit limits are preserved by `.min(...)`.
+        client.max_concurrent_bidi_streams = 16;
+        client.max_concurrent_uni_streams = 8;
+        apply_ios_limits(&mut client);
+        assert_eq!(client.max_concurrent_bidi_streams, 16);
+        assert_eq!(client.max_concurrent_uni_streams, 8);
     }
 
     /// Index 1 is the loopback interface on every Windows version.

@@ -654,6 +654,9 @@ class AppLocalizationsRu extends AppLocalizations {
       'Не удалось обновить состояние приложения.';
 
   @override
+  String get linkAsksConnect => 'Ссылка просит Elarni подключиться.';
+
+  @override
   String get linkAsksDisconnect => 'Ссылка просит Elarni отключиться.';
 
   @override

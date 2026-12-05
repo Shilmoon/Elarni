@@ -174,8 +174,11 @@ fn impl_enum_decode(st: &syn::DeriveInput) -> syn::Result<proc_macro2::TokenStre
     let ret = quote! {
         #[async_trait::async_trait]
         impl SDecode for #struct_ident {
-            async fn decode<T: tokio::io::AsyncRead + Unpin + Send>(s: &mut T) -> Result<Self, SError> {
-                let disval = #repr_type::decode(s).await?;
+            async fn decode_with_budget<T: tokio::io::AsyncRead + Unpin + Send>(
+                s: &mut T,
+                budget: &mut crate::msgs::DecodeBudget,
+            ) -> Result<Self, SError> {
+                let disval = <#repr_type as SDecode>::decode_with_budget(s, budget).await?;
                 #discrims
                 let ret = match disval {
                     #builder_struct_fields_def
@@ -327,7 +330,7 @@ fn generate_enum_decode_varints(
             }
             let tokenstream_piece = quote! {
                 #ident_tag => {
-                    let val = <#field_type as SDecode>::decode(s).await?;
+                    let val = <#field_type as SDecode>::decode_with_budget(s, budget).await?;
                     Self::#ident_name(val)
                 },
 
@@ -432,15 +435,21 @@ fn impl_struct_decode(st: &syn::DeriveInput) -> syn::Result<proc_macro2::TokenSt
     let body = if has_size_tag {
         quote! {
             use tokio::io::AsyncReadExt;
-            let len = u32::decode(s).await? as usize;
+            let len = <u32 as SDecode>::decode_with_budget(s, budget).await? as usize;
             // The peer chose `len`, and the buffer is allocated before its
             // bytes arrive. No size-tagged struct comes near this limit.
             const SIZE_LIMIT: usize = 1 << 20;
-            if len > SIZE_LIMIT {
+            if len > SIZE_LIMIT || len > budget.remaining() {
                 return Err(SError::ProtocolViolation);
             }
-            let mut buf = vec![0u8; len];
-            s.read_exact(&mut buf).await?;
+            let mut buf = Vec::new();
+            let mut scratch = [0u8; 4096];
+            while buf.len() < len {
+                let to_read = (len - buf.len()).min(scratch.len());
+                s.read_exact(&mut scratch[..to_read]).await?;
+                budget.take(to_read)?;
+                buf.extend_from_slice(&scratch[..to_read]);
+            }
             const COMPAT_PADDING_LIMIT: usize = 1024;
             let mut reader = (&buf[..]).chain(tokio::io::repeat(0).take(COMPAT_PADDING_LIMIT as u64));
             let s = &mut reader;
@@ -460,7 +469,10 @@ fn impl_struct_decode(st: &syn::DeriveInput) -> syn::Result<proc_macro2::TokenSt
     let ret = quote! {
         #[async_trait::async_trait]
         impl SDecode for #struct_ident {
-            async fn decode<T: tokio::io::AsyncRead + Unpin + Send>(s: &mut T) -> Result<Self, SError> {
+            async fn decode_with_budget<T: tokio::io::AsyncRead + Unpin + Send>(
+                s: &mut T,
+                budget: &mut crate::msgs::DecodeBudget,
+            ) -> Result<Self, SError> {
                #body
             }
         }
@@ -476,7 +488,7 @@ fn generate_decode_fields(fields: &StructFields) -> syn::Result<proc_macro2::Tok
     let mut token_stream = quote! {};
     for (ident, type_) in idents.iter().zip(types.iter()) {
         let tokenstream_piece = quote! {
-            #ident: #type_::decode(s).await?,
+            #ident: <#type_ as SDecode>::decode_with_budget(s, budget).await?,
         };
 
         token_stream.extend(tokenstream_piece);

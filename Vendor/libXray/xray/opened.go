@@ -2,16 +2,20 @@ package xray
 
 import (
 	"encoding/json"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/routing"
 )
 
@@ -148,7 +152,58 @@ var (
 )
 
 // listProcesses lists the running programs, which the mover ties connections to.
-var listProcesses = xnet.ListProcesses
+var (
+	listProcesses             = xnet.ListProcesses
+	establishedTCPConnections = xnet.EstablishedTCPConnections
+	resetTCPConnection        = xnet.ResetTCPConnection
+)
+
+// TunnelGeneration identifies a running core instance and its active per-app gate.
+// Multi-pass opened-connection movers capture it upfront so a delayed settle pass or
+// mid-pass tunnel replacement/reload cannot reset or cut a new tunnel's connections.
+type TunnelGeneration struct {
+	server *core.Instance
+	rules  []perAppRule
+	rest   bool
+}
+
+func samePerAppGate(a []perAppRule, aRest bool, b []perAppRule, bRest bool) bool {
+	return aRest == bRest && slices.EqualFunc(a, b, func(one, other perAppRule) bool {
+		return one.tunnel == other.tunnel && slices.Equal(one.processes, other.processes)
+	})
+}
+
+// CurrentTunnelGeneration captures the active core instance and per-app gate.
+func CurrentTunnelGeneration() TunnelGeneration {
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	if coreServer == nil {
+		return TunnelGeneration{}
+	}
+	rules := make([]perAppRule, len(tunnelRules))
+	for i, r := range tunnelRules {
+		rules[i] = perAppRule{
+			processes: slices.Clone(r.processes),
+			tunnel:    r.tunnel,
+		}
+	}
+	return TunnelGeneration{
+		server: coreServer,
+		rules:  rules,
+		rest:   tunnelRest,
+	}
+}
+
+func (g TunnelGeneration) activeLocked() bool {
+	return g.server != nil && coreServer == g.server && samePerAppGate(tunnelRules, tunnelRest, g.rules, g.rest)
+}
+
+// Active reports whether this generation is still the running core and active per-app gate.
+func (g TunnelGeneration) Active() bool {
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	return g.activeLocked()
+}
 
 var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 
@@ -219,30 +274,68 @@ func ReplacedPerAppGate() *PerAppGate {
 // (linuxNetwork.KeepOlder). It is nil when the pass could not tell: the connections or the
 // programs could not be listed, or no core runs.
 func MoveOpenedConnectionsSince(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate) (reset, kept int, outside []xnet.TCPConnection) {
-	return moveOpened(tunnel, routed, cut, since, true)
+	return moveOpened(CurrentTunnelGeneration(), tunnel, routed, cut, since, true)
+}
+
+// MoveOpenedConnectionsForGeneration is MoveOpenedConnectionsSince scoped to a previously
+// captured TunnelGeneration. If the tunnel has stopped, restarted, or reloaded its per-app
+// gate before or during the pass, it stops resetting/cutting and returns a nil outside list.
+func MoveOpenedConnectionsForGeneration(gen TunnelGeneration, tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate) (reset, kept int, outside []xnet.TCPConnection) {
+	return moveOpened(gen, tunnel, routed, cut, since, true)
 }
 
 // OpenedOutside is the outside list of MoveOpenedConnectionsSince with routed set, without a
 // pass: it resets and lists nothing, and takes every destination as routed into the tunnel. The
 // Linux worker asks it before its firewall goes in, which then lets only these out.
 func OpenedOutside(tunnel []netip.Prefix) []xnet.TCPConnection {
-	_, _, outside := moveOpened(tunnel, func(netip.Addr) bool { return true }, nil, nil, false)
+	_, _, outside := moveOpened(CurrentTunnelGeneration(), tunnel, func(netip.Addr) bool { return true }, nil, nil, false)
 	return outside
 }
 
-func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate, move bool) (reset, kept int, outside []xnet.TCPConnection) {
-	coreServerMu.Lock()
-	server, rules, rest := coreServer, tunnelRules, tunnelRest
-	coreServerMu.Unlock()
+var moveOpenedMu sync.Mutex
+
+func canonicalExecutablePath(path string) string {
+	if path == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+func isOwnExecutable(processPath, ownPath string) bool {
+	if processPath == "" || ownPath == "" {
+		return false
+	}
+	if runtime.GOOS == "linux" {
+		return canonicalExecutablePath(processPath) == canonicalExecutablePath(ownPath)
+	}
+	return strings.EqualFold(filepath.Base(processPath), filepath.Base(ownPath))
+}
+
+func moveOpened(gen TunnelGeneration, tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since *PerAppGate, move bool) (reset, kept int, outside []xnet.TCPConnection) {
+	if move {
+		moveOpenedMu.Lock()
+		defer moveOpenedMu.Unlock()
+	}
+	if !gen.Active() {
+		return 0, 0, nil
+	}
+	server, rules, rest := gen.server, gen.rules, gen.rest
 	everyProgram := routed != nil && rest
 	// With routed, outside is wanted even when the tunnel takes no program that was running.
 	if server == nil || routed == nil && !slices.ContainsFunc(rules, func(rule perAppRule) bool { return rule.tunnel }) {
 		return 0, 0, nil
 	}
-	connections, err := xnet.EstablishedTCPConnections()
+	connections, err := establishedTCPConnections()
 	if err != nil {
 		return 0, 0, nil
 	} else if len(connections) == 0 {
+		if !gen.Active() {
+			return 0, 0, nil
+		}
 		return 0, 0, []xnet.TCPConnection{}
 	}
 	var listening map[netip.AddrPort]struct{}
@@ -277,10 +370,14 @@ func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since 
 	self := os.Getpid()
 	own := ""
 	if executable, err := os.Executable(); err == nil {
-		own = filepath.Base(executable)
+		own = canonicalExecutablePath(executable)
 	}
 	coreServerMu.Lock()
-	before := keptOpened
+	if !gen.activeLocked() {
+		coreServerMu.Unlock()
+		return 0, 0, nil
+	}
+	before := maps.Clone(keptOpened)
 	coreServerMu.Unlock()
 	var entries []dispatcher.RecentConnection
 	keeps := map[xnet.TCPConnection]bool{}
@@ -298,7 +395,7 @@ func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since 
 		decided, seen := decisions[connection.PID]
 		if !seen {
 			decided.tunnel, decided.listed = gate.decides(process)
-			if !decided.listed && strings.EqualFold(filepath.Base(process.Path), own) {
+			if !decided.listed && isOwnExecutable(process.Path, own) {
 				decided.tunnel = false
 			}
 			if was != nil && decided.tunnel {
@@ -322,16 +419,23 @@ func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since 
 			kept++
 		case !move:
 			continue
-		case xnet.ResetTCPConnection(connection) == nil:
-			reset++
-		case cut != nil && cut(connection.Remote.Addr().Unmap()):
-			// The system moves it into the tunnel at its next packet, which closes it.
-			keeps[connection] = false
-			reset++
 		default:
-			before = "kept"
-			keeps[connection] = false
-			kept++
+			if !gen.Active() {
+				return reset, kept, nil
+			}
+			if resetTCPConnection(connection) == nil {
+				reset++
+			} else if !gen.Active() {
+				return reset, kept, nil
+			} else if cut != nil && cut(connection.Remote.Addr().Unmap()) {
+				// The system moves it into the tunnel at its next packet, which closes it.
+				keeps[connection] = false
+				reset++
+			} else {
+				before = "kept"
+				keeps[connection] = false
+				kept++
+			}
 		}
 		if decided.listed {
 			entries = append(entries, dispatcher.RecentConnection{Network: "tcp", Host: connection.Remote.Addr().Unmap().String(),
@@ -339,20 +443,24 @@ func moveOpened(tunnel []netip.Prefix, routed, cut func(netip.Addr) bool, since 
 		}
 	}
 	if !move {
+		if !gen.Active() {
+			return 0, 0, nil
+		}
 		return 0, 0, outside
 	}
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
-	if coreServer == server {
-		if keptOpened == nil {
-			keptOpened = map[xnet.TCPConnection]bool{}
-		}
-		for connection, stays := range keeps {
-			keptOpened[connection] = stays
-		}
-		if recent, ok := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher); ok {
-			recent.NoteOpenedBefore(entries)
-		}
+	if !gen.activeLocked() {
+		return reset, kept, nil
+	}
+	if keptOpened == nil {
+		keptOpened = map[xnet.TCPConnection]bool{}
+	}
+	for connection, stays := range keeps {
+		keptOpened[connection] = stays
+	}
+	if recent, ok := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher); ok {
+		recent.NoteOpenedBefore(entries)
 	}
 	return reset, kept, outside
 }

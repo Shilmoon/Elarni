@@ -77,10 +77,15 @@ func (o *Observer) background() {
 		if o.config.ProbeInterval != 0 {
 			sleepTime = time.Duration(o.config.ProbeInterval)
 		}
+		if sleepTime < time.Second*10 {
+			sleepTime = time.Second * 10
+		}
 
 		if len(outbounds) == 0 {
 			errors.LogWarning(o.ctx, "no outbound matches subjectSelector ", o.config.SubjectSelector)
-			time.Sleep(sleepTime)
+			if !o.sleep(sleepTime) {
+				return
+			}
 			continue
 		}
 
@@ -89,10 +94,9 @@ func (o *Observer) background() {
 			for _, v := range outbounds {
 				result := o.probe(v)
 				o.updateStatusForResult(v, &result)
-				if o.finished.Done() {
+				if !o.sleep(sleepTime) {
 					return
 				}
-				time.Sleep(sleepTime)
 			}
 			continue
 		}
@@ -114,7 +118,23 @@ func (o *Observer) background() {
 				return
 			}
 		}
-		time.Sleep(sleepTime)
+		if !o.sleep(sleepTime) {
+			return
+		}
+	}
+}
+
+func (o *Observer) sleep(d time.Duration) bool {
+	if o.finished.Done() {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return !o.finished.Done()
+	case <-o.finished.Wait():
+		return false
 	}
 }
 
@@ -178,7 +198,10 @@ func (o *Observer) probe(outbound string) ProbeResult {
 		if o.config.ProbeUrl != "" {
 			probeURL = o.config.ProbeUrl
 		}
-		req, _ := http.NewRequest(http.MethodGet, probeURL, nil)
+		req, err := http.NewRequest(http.MethodGet, probeURL, nil)
+		if err != nil {
+			return errors.New("invalid probe URL").Base(err)
+		}
 		utils.TryDefaultHeadersWith(req.Header, "nav")
 		response, err := httpClient.Do(req)
 		if err != nil {

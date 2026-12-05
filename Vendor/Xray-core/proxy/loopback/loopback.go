@@ -26,7 +26,24 @@ func (l *Loopback) CarriesLargePackets() {}
 // outbound's IPv6 check follows a route through it to the outbound it ends at).
 func (l *Loopback) InboundTag() string { return l.inboundTag }
 
+const maxLoopbackHops = 8
+
+type loopbackHopsKey struct{}
+
+func loopbackHopsFromContext(ctx context.Context) int {
+	if hops, ok := ctx.Value(loopbackHopsKey{}).(int); ok {
+		return hops
+	}
+	return 0
+}
+
 func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
+	hops := loopbackHopsFromContext(ctx)
+	if hops >= maxLoopbackHops {
+		return errors.New("loopback hop limit exceeded (", maxLoopbackHops, ")")
+	}
+	ctx = context.WithValue(ctx, loopbackHopsKey{}, hops+1)
+
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {

@@ -49,6 +49,10 @@ struct DesktopHost {
   GDBusConnection* system_bus = nullptr;
   guint sleep_subscription = 0;
   ElarniCamera* camera = nullptr;
+  GCancellable* host_cancellable = nullptr;
+  GCancellable* apps_cancellable = nullptr;
+  gpointer apps_job = nullptr;
+  guint apps_idle = 0;
   std::string icon;
   std::vector<std::string> links;
   // A quit request has been sent to Dart (from the tray's Quit, Ctrl+Q, or a close without a tray)
@@ -529,11 +533,12 @@ const char* chosen_application_error(const char* path) {
   return launcher(path) ? "launcher_application" : nullptr;
 }
 // Runs off the main thread: desktop entries, running processes, then the saved rules.
-AppList applications(const std::vector<std::string>& selected) {
+AppList applications(const std::vector<std::string>& selected, GCancellable* cancellable = nullptr) {
   AppList list;
   std::set<std::string> seen;
   GList* apps = g_app_info_get_all();
   for (GList* item = apps; item; item = item->next) {
+    if (cancellable && g_cancellable_is_cancelled(cancellable)) break;
     auto* app = G_APP_INFO(item->data);
     if (!g_app_info_should_show(app)) continue;
     // Flatpak exports name their app; their Exec is the flatpak launcher.
@@ -557,6 +562,7 @@ AppList applications(const std::vector<std::string>& selected) {
   g_list_free_full(apps, g_object_unref);
   g_autoptr(GDir) proc = g_dir_open("/proc", 0, nullptr);
   if (proc) while (const char* pid = g_dir_read_name(proc)) {
+    if (cancellable && g_cancellable_is_cancelled(cancellable)) break;
     if (strspn(pid, "0123456789") != strlen(pid)) continue;
     std::string path = std::string("/proc/") + pid + "/exe";
     g_autofree char* binary = g_file_read_link(path.c_str(), nullptr);
@@ -577,6 +583,7 @@ AppList applications(const std::vector<std::string>& selected) {
     if (list.size() > listed && list.back().process.compare(0, 9, "appimage:") != 0) list.back().running = true;
   }
   for (const auto& saved : selected) {
+    if (cancellable && g_cancellable_is_cancelled(cancellable)) break;
     const char* path = saved.c_str();
     if (!g_path_is_absolute(path) || strlen(path) > 1024 || !g_utf8_validate(path, -1, nullptr)) continue;
     g_autofree char* name = g_path_get_basename(path);
@@ -596,26 +603,81 @@ AppList applications(const std::vector<std::string>& selected) {
 // The app list is gathered on a worker thread, and its icons are made a few at a time on the main
 // thread, so the window keeps drawing while hundreds of apps load.
 struct ApplicationsJob {
-  FlMethodCall* call;
+  DesktopHost* host = nullptr;
+  FlMethodCall* call = nullptr;
+  GCancellable* cancellable = nullptr;
   std::vector<std::string> selected;
   AppList apps;
   size_t next = 0;
   FlValue* list = nullptr;
 };
+void cancel_applications(DesktopHost* host, const char* code) {
+  if (!host) return;
+  if (host->apps_cancellable) {
+    g_cancellable_cancel(host->apps_cancellable);
+    g_clear_object(&host->apps_cancellable);
+  }
+  if (host->apps_idle) {
+    g_source_remove(host->apps_idle);
+    host->apps_idle = 0;
+    if (auto* job = static_cast<ApplicationsJob*>(host->apps_job)) {
+      host->apps_job = nullptr;
+      job->host = nullptr;
+      if (job->call) {
+        fail(job->call, code);
+        g_clear_object(&job->call);
+      }
+      if (job->list) fl_value_unref(job->list);
+      g_clear_object(&job->cancellable);
+      delete job;
+    }
+    return;
+  }
+  if (auto* job = static_cast<ApplicationsJob*>(host->apps_job)) {
+    host->apps_job = nullptr;
+    job->host = nullptr;
+    if (job->call) {
+      fail(job->call, code);
+      g_clear_object(&job->call);
+    }
+  }
+}
 gboolean add_application_icons(gpointer data) {
   auto* job = static_cast<ApplicationsJob*>(data);
+  if (g_cancellable_is_cancelled(job->cancellable) || !job->host) {
+    if (job->call) {
+      fail(job->call, "closed");
+      g_clear_object(&job->call);
+    }
+    if (job->list) fl_value_unref(job->list);
+    g_clear_object(&job->cancellable);
+    delete job;
+    return G_SOURCE_REMOVE;
+  }
   for (int step = 0; step < 8 && job->next < job->apps.size(); ++step) {
     fl_value_append_take(job->list, app_value(job->apps[job->next++]));
   }
   if (job->next < job->apps.size()) return G_SOURCE_CONTINUE;
+  DesktopHost* host = job->host;
+  host->apps_idle = 0;
+  host->apps_job = nullptr;
+  g_clear_object(&host->apps_cancellable);
   success(job->call, job->list);
   fl_value_unref(job->list);
-  g_object_unref(job->call);
+  g_clear_object(&job->call);
+  g_clear_object(&job->cancellable);
   delete job;
   return G_SOURCE_REMOVE;
 }
-void list_applications(FlMethodCall* call, FlValue* args) {
-  auto* job = new ApplicationsJob{FL_METHOD_CALL(g_object_ref(call))};
+void list_applications(DesktopHost* host, FlMethodCall* call, FlValue* args) {
+  cancel_applications(host, "cancelled");
+  GCancellable* cancellable = g_cancellable_new();
+  auto* job = new ApplicationsJob{};
+  job->host = host;
+  job->call = FL_METHOD_CALL(g_object_ref(call));
+  job->cancellable = G_CANCELLABLE(g_object_ref(cancellable));
+  host->apps_cancellable = cancellable;
+  host->apps_job = job;
   auto* selected = field(args, "processes", FL_VALUE_TYPE_LIST);
   if (selected && fl_value_get_length(selected) <= 256) {
     for (size_t index = 0; index < fl_value_get_length(selected); ++index) {
@@ -623,15 +685,26 @@ void list_applications(FlMethodCall* call, FlValue* args) {
       if (fl_value_get_type(value) == FL_VALUE_TYPE_STRING) job->selected.emplace_back(fl_value_get_string(value));
     }
   }
-  GTask* task = g_task_new(nullptr, nullptr, [](GObject*, GAsyncResult*, gpointer data) {
+  GTask* task = g_task_new(nullptr, cancellable, [](GObject*, GAsyncResult*, gpointer data) {
     auto* job = static_cast<ApplicationsJob*>(data);
+    if (g_cancellable_is_cancelled(job->cancellable) || !job->host) {
+      if (job->call) {
+        fail(job->call, "closed");
+        g_clear_object(&job->call);
+      }
+      g_clear_object(&job->cancellable);
+      delete job;
+      return;
+    }
     job->list = fl_value_new_list();
-    g_idle_add(add_application_icons, job);
+    job->host->apps_idle = g_idle_add(add_application_icons, job);
   }, job);
   g_task_set_task_data(task, job, nullptr);
-  g_task_run_in_thread(task, [](GTask* task, gpointer, gpointer data, GCancellable*) {
+  g_task_run_in_thread(task, [](GTask* task, gpointer, gpointer data, GCancellable* cancellable) {
     auto* job = static_cast<ApplicationsJob*>(data);
-    job->apps = applications(job->selected);
+    if (!g_cancellable_is_cancelled(cancellable)) {
+      job->apps = applications(job->selected, cancellable);
+    }
     g_task_return_boolean(task, TRUE);
   });
   g_object_unref(task);
@@ -640,26 +713,33 @@ void list_applications(FlMethodCall* call, FlValue* args) {
 // or null: "Add to list" saves it. Read on a worker, as the list is: it may list a folder.
 struct ApplicationRuleJob {
   FlMethodCall* call;
+  GCancellable* cancellable;
   std::string path, suggested;
 };
-void application_rule_reply(FlMethodCall* call, const char* path) {
-  auto* job = new ApplicationRuleJob{FL_METHOD_CALL(g_object_ref(call)), path};
-  GTask* task = g_task_new(nullptr, nullptr, [](GObject*, GAsyncResult*, gpointer data) {
+void application_rule_reply(DesktopHost* host, FlMethodCall* call, const char* path) {
+  GCancellable* cancellable = host && host->host_cancellable ? G_CANCELLABLE(g_object_ref(host->host_cancellable)) : nullptr;
+  auto* job = new ApplicationRuleJob{FL_METHOD_CALL(g_object_ref(call)), cancellable, path, {}};
+  GTask* task = g_task_new(nullptr, cancellable, [](GObject*, GAsyncResult*, gpointer data) {
     auto* job = static_cast<ApplicationRuleJob*>(data);
-    if (job->suggested.empty() || job->suggested == job->path) {
+    if (job->cancellable && g_cancellable_is_cancelled(job->cancellable)) {
+      fail(job->call, "closed");
+    } else if (job->suggested.empty() || job->suggested == job->path) {
       success(job->call);
     } else {
       g_autoptr(FlValue) value = fl_value_new_string(job->suggested.c_str());
       success(job->call, value);
     }
+    g_clear_object(&job->cancellable);
     g_object_unref(job->call);
     delete job;
   }, job);
   g_task_set_task_data(task, job, nullptr);
-  g_task_run_in_thread(task, [](GTask* task, gpointer, gpointer data, GCancellable*) {
+  g_task_run_in_thread(task, [](GTask* task, gpointer, gpointer data, GCancellable* cancellable) {
     auto* job = static_cast<ApplicationRuleJob*>(data);
-    std::string name;
-    job->suggested = application_rule(job->path, name);
+    if (!cancellable || !g_cancellable_is_cancelled(cancellable)) {
+      std::string name;
+      job->suggested = application_rule(job->path, name);
+    }
     g_task_return_boolean(task, TRUE);
   });
   g_object_unref(task);
@@ -767,11 +847,11 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   const std::string method = fl_method_call_get_name(call);
   auto* args = fl_method_call_get_args(call);
   if (method == "routingApplications") {
-    list_applications(call, args);
+    list_applications(host, call, args);
   } else if (method == "routingApplicationRule") {
     const char* path = text_field(args, "path", 1024);
     if (!path || !g_path_is_absolute(path) || !g_utf8_validate(path, -1, nullptr)) success(call);
-    else application_rule_reply(call, path);
+    else application_rule_reply(host, call, path);
   } else if (method == "pickRoutingApplications") picker(host, call, true);
   else if (method == "getPreferences") {
     std::string path = config_path("Elarni/preferences.json");
@@ -973,6 +1053,7 @@ DesktopHost* desktop_host_new(GtkApplication* app, GtkWindow* window, FlView* vi
   auto* host = new DesktopHost{};
   host->app = app;
   host->window = window;
+  host->host_cancellable = g_cancellable_new();
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
   auto* messenger = fl_engine_get_binary_messenger(fl_view_get_engine(view));
   host->messenger = FL_BINARY_MESSENGER(g_object_ref(messenger));
@@ -1069,6 +1150,11 @@ void desktop_host_start_hidden(DesktopHost* host) {
 }
 void desktop_host_free(DesktopHost* host) {
   if (!host) return;
+  if (host->host_cancellable) {
+    g_cancellable_cancel(host->host_cancellable);
+    g_clear_object(&host->host_cancellable);
+  }
+  cancel_applications(host, "closed");
   tray_wait_stop(host->tray_wait);
   stop_camera(host);
   g_action_map_remove_action(G_ACTION_MAP(host->app), "quit");

@@ -1389,14 +1389,14 @@ final class SubscriptionStore {
   }
 
   /// Servers of a group that have a share link: a profile with several outbounds has none,
-  /// nor do protocols libXray share/generate_share.go writes no link for, such as WireGuard and HTTP.
+  /// nor do protocols libXray share/generate_share.go writes no link for, such as WireGuard.
   func linkableNodeIDs(subscriptionID: String) -> Set<String> {
     Set(catalog.subscriptions.first { $0.id == subscriptionID }?.nodes.filter { node in
       guard node.format != "telegram" else { return true }
       guard let config = try? outbound(nodeID: node.id) else { return false }
       let outbounds = node.format == "xrayProfile" ? config["outbounds"] as? [[String: Any]] ?? [] : [config]
       guard outbounds.count == 1 else { return false }
-      return ["vless", "vmess", "trojan", "shadowsocks", "socks", "hysteria", "tuic", "shadowquic"].contains(outbounds[0]["protocol"] as? String ?? "")
+      return ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic"].contains(outbounds[0]["protocol"] as? String ?? "")
     }.map(\.id) ?? [])
   }
 
@@ -2263,6 +2263,14 @@ final class SubscriptionStore {
           let username = value["username"], let password = value["password"],
           !username.isEmpty, !password.isEmpty else { throw SubscriptionError.keychainFailure }
     return ["username": username, "password": password]
+  }
+
+  /// Whether the inbound credential Keychain item for `ref` is definitively absent (`errSecItemNotFound`),
+  /// as on a device restored from backup without `ThisDeviceOnly` Keychain items.
+  /// Throws `SubscriptionError.keychainFailure` when the Keychain is temporarily locked or unavailable.
+  func inboundCredentialsMissing(ref: String) throws -> Bool {
+    guard ref.hasPrefix("inbound.") else { return true }
+    return try storedSecret(ref: ref) == nil
   }
 
   func removeInboundCredentials(ref: String) {

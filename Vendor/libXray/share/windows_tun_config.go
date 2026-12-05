@@ -66,8 +66,14 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 	if len(raw) == 0 || len(raw) > 8*1024*1024 || adapter == "" {
 		return nil, invalid
 	}
-	var config map[string]any
-	if json.Unmarshal(raw, &config) != nil || validateProfileFiles(config, "") != nil {
+	decoded, err := decodeStrictJSON(raw)
+	config, ok := decoded.(map[string]any)
+	if err != nil || !ok || validateClientPolicy(config, "", clientPolicyOptions{
+		allowKernelTunRewrite:     true,
+		rejectSendThrough:         true,
+		rejectReverse:             true,
+		strictObservatoryWildcard: true,
+	}) != nil {
 		return nil, invalid
 	}
 	allowed := map[string]bool{"log": true, "inbounds": true, "outbounds": true, "dns": true, "routing": true,
@@ -80,89 +86,29 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			return nil, invalid
 		}
 	}
-	// Xray reads the named geodata file for each of these prefixes, in values and in DNS
-	// host keys, and IP rules may negate one with any number of '!'.
-	externalGeodata := func(text string) bool {
-		text = strings.TrimLeft(text, "!")
-		// ext: may name either bundled file: Xray reads it as geoip in IP rules.
-		if rest, found := strings.CutPrefix(text, "ext:"); found {
-			return !strings.HasPrefix(rest, "geosite.dat:") && !strings.HasPrefix(rest, "geoip.dat:")
-		}
-		for prefix, bundled := range map[string]string{"ext-site:": "geosite.dat:", "ext-domain:": "geosite.dat:", "ext-ip:": "geoip.dat:"} {
-			if rest, found := strings.CutPrefix(text, prefix); found && !strings.HasPrefix(rest, bundled) {
-				return true
-			}
-		}
-		return false
-	}
-	var safe func(any) bool
-	safe = func(value any) bool {
+	// Validate useSystemHosts == false strictly (rejecting null too) as an elevation invariant.
+	var strictHosts func(any) bool
+	strictHosts = func(value any) bool {
 		switch item := value.(type) {
 		case []any:
 			for _, child := range item {
-				if !safe(child) {
+				if !strictHosts(child) {
 					return false
 				}
 			}
 		case map[string]any:
-			seen := map[string]bool{}
 			for key, child := range item {
-				// Xray keeps the last of two keys it folds together, and a non-ASCII key
-				// that folds to ASCII names a field the checks below would not see.
-				folded := jsonKey(key)
-				if seen[folded] || !isASCII(key) && isASCII(folded) || externalGeodata(key) {
+				if jsonKey(key) == "usesystemhosts" && child != false {
 					return false
 				}
-				seen[folded] = true
-				text, _ := child.(string)
-				// Xray decodes keys case-insensitively, so this boundary must too.
-				switch jsonKey(key) {
-				case "masterkeylog", "certificatefile", "keyfile", "script":
-					if child != nil && child != "" {
-						return false
-					}
-				case "webhook", "reverse":
-					if child != nil {
-						return false
-					}
-				case "customsockopt":
-					// Raw setsockopt in a privileged helper bypasses the interface ban.
-					if values, _ := child.([]any); child != nil && (values == nil || len(values) != 0) {
-						return false
-					}
-				case "usesystemhosts":
-					if child != false {
-						return false
-					}
-				case "network":
-					if strings.EqualFold(text, "unix") {
-						return false
-					}
-				case "address", "endpoint":
-					if strings.HasPrefix(text, "/") || strings.HasPrefix(text, `\`) || strings.HasPrefix(text, "unix:") {
-						return false
-					}
-				case "interface":
-					if text != "" {
-						return false
-					}
-				case "tproxy":
-					if text != "" && text != "off" {
-						return false
-					}
-				}
-				if !safe(child) {
+				if !strictHosts(child) {
 					return false
 				}
-			}
-		case string:
-			if externalGeodata(item) {
-				return false
 			}
 		}
 		return true
 	}
-	if !safe(config) {
+	if !strictHosts(config) {
 		return nil, invalid
 	}
 	outbounds, ok := config["outbounds"].([]any)
@@ -385,12 +331,23 @@ func dnsForwardTarget(servers any) (string, int, string) {
 		port, network := 53, ""
 		if object, ok := server.(map[string]any); ok {
 			// One that skips fallback serves only its domains, as in the Rust compiler.
-			if object["skipFallback"] == true {
-				continue
+			skip := false
+			for key, value := range object {
+				switch jsonKey(key) {
+				case "skipfallback":
+					if value == true {
+						skip = true
+					}
+				case "address":
+					address, _ = value.(string)
+				case "port":
+					if num, ok := value.(float64); ok && num >= 1 && num <= 65535 && num == float64(int(num)) {
+						port = int(num)
+					}
+				}
 			}
-			address, _ = object["address"].(string)
-			if value, ok := object["port"].(float64); ok && value >= 1 && value <= 65535 && value == float64(int(value)) {
-				port = int(value)
+			if skip {
+				continue
 			}
 		}
 		if strings.Contains(address, "://") {

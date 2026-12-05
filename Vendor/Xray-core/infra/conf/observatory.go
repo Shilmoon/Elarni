@@ -1,6 +1,11 @@
 package conf
 
 import (
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/xtls/xray-core/app/observatory"
@@ -8,6 +13,32 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/infra/conf/cfgcommon/duration"
 )
+
+const (
+	minObservatoryInterval = 10 * time.Second
+	maxObservatoryInterval = 24 * time.Hour
+)
+
+func validateObservatoryURL(raw string, method string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("invalid observatory URL").Base(err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return errors.New("observatory URL must use http or https with a host")
+	}
+	if method == "" {
+		method = http.MethodGet
+	}
+	if _, err := http.NewRequest(method, raw, nil); err != nil {
+		return errors.New("invalid observatory request URL").Base(err)
+	}
+	return nil
+}
 
 type ObservatoryConfig struct {
 	SubjectSelector   []string          `json:"subjectSelector"`
@@ -17,6 +48,15 @@ type ObservatoryConfig struct {
 }
 
 func (o *ObservatoryConfig) Build() (proto.Message, error) {
+	if err := validateObservatoryURL(o.ProbeURL, http.MethodGet); err != nil {
+		return nil, err
+	}
+	if o.ProbeInterval < 0 {
+		return nil, errors.New("observatory probeInterval must not be negative")
+	}
+	if o.ProbeInterval != 0 && (time.Duration(o.ProbeInterval) < minObservatoryInterval || time.Duration(o.ProbeInterval) > maxObservatoryInterval) {
+		return nil, errors.New("observatory probeInterval must be between 10s and 24h")
+	}
 	return &observatory.Config{SubjectSelector: o.SubjectSelector, ProbeUrl: o.ProbeURL, ProbeInterval: int64(o.ProbeInterval), EnableConcurrency: o.EnableConcurrency}, nil
 }
 

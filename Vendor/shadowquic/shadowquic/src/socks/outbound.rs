@@ -13,7 +13,6 @@ use crate::{
 use tokio::{
     io::AsyncReadExt,
     net::{TcpStream, UdpSocket},
-    sync::OnceCell,
 };
 
 use async_trait::async_trait;
@@ -228,7 +227,7 @@ impl SocksClient {
         let std_socket: std::net::UdpSocket = socket.into();
         let socket = UdpSocket::from_std(std_socket)?;
         socket.connect(peer_addr).await?;
-        let mut upstream = UdpSocksWrap(Arc::new(socket), OnceCell::new_with(Some(peer_addr)));
+        let mut upstream = UdpSocksWrap::connected(Arc::new(socket), peer_addr);
 
         let upstream_clone = upstream.clone();
         let fut1 = async move {

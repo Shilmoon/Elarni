@@ -650,6 +650,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get desktopStatusNotUpdated => 'Desktop status could not be updated.';
 
   @override
+  String get linkAsksConnect => 'A link asks Elarni to connect.';
+
+  @override
   String get linkAsksDisconnect => 'A link asks Elarni to disconnect.';
 
   @override

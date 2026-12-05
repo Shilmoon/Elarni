@@ -3,6 +3,7 @@ package burst
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +12,12 @@ import (
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/features/routing"
+)
+
+const (
+	maxSamplingCount   = 256
+	maxPingInterval    = 24 * time.Hour
+	maxScheduledChecks = 1024
 )
 
 // HealthPingSettings holds settings for health Checker
@@ -28,6 +35,7 @@ type HealthPing struct {
 	ctx           context.Context
 	cancelCtx     context.CancelFunc
 	cancelPending atomic.Pointer[context.CancelFunc]
+	checkCursor   atomic.Uint64
 	dispatcher    routing.Dispatcher
 	access        sync.Mutex
 	ticker        *time.Ticker
@@ -63,14 +71,24 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 		// https://chromium.googlesource.com/chromium/src/+/refs/heads/main/components/safety_check/url_constants.cc#10
 		settings.Destination = "https://connectivitycheck.gstatic.com/generate_204"
 	}
-	if settings.Interval == 0 {
+	if settings.Interval <= 0 {
 		settings.Interval = 1 * time.Minute
 	} else if settings.Interval < 10*time.Second {
 		errors.LogWarning(ctx, "health check interval is too small, 10s is applied")
 		settings.Interval = 10 * time.Second
+	} else if settings.Interval > maxPingInterval {
+		errors.LogWarning(ctx, "health check interval is too large, 24h is applied")
+		settings.Interval = maxPingInterval
 	}
 	if settings.SamplingCount <= 0 {
 		settings.SamplingCount = 10
+	} else if settings.SamplingCount > maxSamplingCount {
+		errors.LogWarning(ctx, "health check sampling count is too large, 256 is applied")
+		settings.SamplingCount = maxSamplingCount
+	}
+	maxSafeInterval := time.Duration(math.MaxInt64 / 2 / int64(settings.SamplingCount))
+	if settings.Interval > maxSafeInterval {
+		settings.Interval = maxSafeInterval
 	}
 	if settings.Timeout <= 0 {
 		// results are saved after all health pings finish,
@@ -92,7 +110,7 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
 	if h.ticker != nil {
 		return
 	}
-	interval := h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
+	interval := h.samplingPeriod()
 	ticker := time.NewTicker(interval)
 	h.ticker = ticker
 
@@ -159,12 +177,57 @@ type rtt struct {
 	value   time.Duration
 }
 
+func (h *HealthPing) samplingPeriod() time.Duration {
+	sampling := h.Settings.SamplingCount
+	if sampling <= 0 {
+		sampling = 10
+	} else if sampling > maxSamplingCount {
+		sampling = maxSamplingCount
+	}
+	interval := h.Settings.Interval
+	if interval < 10*time.Second {
+		interval = 10 * time.Second
+	} else if interval > maxPingInterval {
+		interval = maxPingInterval
+	}
+	maxSafe := time.Duration(math.MaxInt64 / 2 / int64(sampling))
+	if interval > maxSafe {
+		interval = maxSafe
+	}
+	return interval * time.Duration(sampling)
+}
+
+// selectTagsForCheck returns up to limit tags per round, rotating round-robin when len(tags) > limit
+// so no balancer member is permanently starved while aggregate work stays bounded.
+func (h *HealthPing) selectTagsForCheck(tags []string, limit int) []string {
+	if limit <= 0 || len(tags) <= limit {
+		return tags
+	}
+	errors.LogWarning(h.ctx, "burst observatory tag count ", len(tags), " exceeds per-round cap ", limit, "; rotating across members")
+	start := int((h.checkCursor.Add(uint64(limit)) - uint64(limit)) % uint64(len(tags)))
+	batch := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		batch[i] = tags[(start+i)%len(tags)]
+	}
+	return batch
+}
+
 // doCheck performs the 'rounds' amount checks in given 'duration'. You should make
 // sure all tags are valid for current balancer
 // cancel ctx will stop all pending checks
 func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.Duration, rounds int) {
+	if len(tags) == 0 || rounds <= 0 {
+		return
+	}
+	if rounds > maxSamplingCount {
+		rounds = maxSamplingCount
+	}
+	tags = h.selectTagsForCheck(tags, maxScheduledChecks)
+	if len(tags) > maxScheduledChecks/rounds {
+		rounds = max(1, maxScheduledChecks/len(tags))
+	}
 	count := len(tags) * rounds
-	if count == 0 {
+	if count <= 0 {
 		return
 	}
 	ch := make(chan *rtt, count)
@@ -172,7 +235,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 	for _, tag := range tags {
 		handler := tag
 		client := newPingClient(
-			h.ctx,
+			ctx,
 			h.dispatcher,
 			h.Settings.Destination,
 			h.Settings.Timeout,
@@ -184,6 +247,10 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 				delay = time.Duration(dice.RollInt63n(int64(duration)))
 			}
 			timers = append(timers, time.AfterFunc(delay, func() {
+				if ctx.Err() != nil {
+					ch <- &rtt{handler: handler, value: 0}
+					return
+				}
 				errors.LogDebug(h.ctx, "checking ", handler)
 				delay, err := client.MeasureDelay(h.Settings.HttpMethod)
 				if err == nil {
@@ -243,7 +310,7 @@ func (h *HealthPing) PutResult(tag string, rtt time.Duration) {
 		// distributed in the time line randomly, in extreme cases,
 		// Previous checks are distributed on the left, and later ones
 		// on the right
-		validity := h.Settings.Interval * time.Duration(h.Settings.SamplingCount) * 2
+		validity := h.samplingPeriod() * 2
 		r = NewHealthPingResult(h.Settings.SamplingCount, validity)
 		h.Results[tag] = r
 	}

@@ -97,6 +97,7 @@ final class IOSVPNController {
     if loadPreferences == nil {
 #if targetEnvironment(simulator)
       status = .disconnected
+      ConnectionWidgetStatus.publish(state: .disconnected)
       return
 #endif
     }
@@ -124,10 +125,12 @@ final class IOSVPNController {
     status = manager?.connection.status ?? .disconnected
     connectedAt = manager?.connection.connectedDate
     if !active { provider = [:] }
+    let widgetState = ConnectionWidgetStatus.state([status])
+    ConnectionWidgetStatus.publish(state: widgetState)
     // Control Center shows the toggle's last value until the app reloads it.
     if active != wasActive { ControlCenter.shared.reloadControls(ofKind: ConnectionControlIntent.kind) }
     // The widget also tells connecting from connected.
-    if ConnectionWidgetStatus.state([status]) != ConnectionWidgetStatus.state([wasStatus]) {
+    if widgetState != ConnectionWidgetStatus.state([wasStatus]) {
       WidgetCenter.shared.reloadTimelines(ofKind: ConnectionWidgetStatus.kind)
     }
   }

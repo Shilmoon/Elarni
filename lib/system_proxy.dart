@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -89,8 +90,14 @@ final class SystemProxySession {
   /// Moves the OS setting to [port], or back to the user's when null. Returns
   /// a code for the window to word: a failure, or another program's change
   /// to a setting pointed here. A target that failed is tried again after
-  /// 30 seconds, without a second report, or at once when the target changes.
-  Future<String?> sync(int? port) => _queue = _queue.then((_) => _sync(port));
+  /// 30 seconds, without a second report, or at once when the target changes
+  /// or [force] is true (explicit disconnect, quit or dispose).
+  Future<String?> sync(int? port, {bool force = false}) =>
+      _queue = _queue.then((_) => _sync(port, force: force));
+
+  /// Immediately attempts to restore the user's proxy setting, bypassing the
+  /// 30-second failure throttle.
+  Future<String?> release() => sync(null, force: true);
 
   /// Restores a setting that a crashed run left pointing at its listener. A
   /// backup that cannot be read restores nothing and would refuse every later
@@ -121,14 +128,15 @@ final class SystemProxySession {
     }
   }
 
-  Future<String?> _sync(int? port) async {
+  Future<String?> _sync(int? port, {bool force = false}) async {
     final now = _clock();
     // Only the session that failed waits, and only for a while; the next one
-    // tries again at once.
+    // or an explicit teardown tries again at once.
     final retry = port == _failed;
-    if (retry && now - _failedAt < _recheck) return null;
+    if (!force && retry && now - _failedAt < _recheck) return null;
     _failed = _none;
-    if (port == _port && !retry) return port == null ? null : _check(port, now);
+    if (port == _port && !retry && !force)
+      return port == null ? null : _check(port, now);
     try {
       await _restore();
     } on Object {
@@ -142,13 +150,7 @@ final class SystemProxySession {
     ProxySettings? previous;
     try {
       previous = await _os.read();
-      await _backup.parent.create(recursive: true);
-      final pending = File('${_backup.path}.tmp');
-      await pending.writeAsString(
-        jsonEncode({'port': port, 'previous': previous}),
-        flush: true,
-      );
-      await pending.rename(_backup.path);
+      await _writeBackup({'port': port, 'previous': previous});
       _direct = await _readDirect() ?? const [];
       _halfSet = false;
       await _os.point(port, _direct);
@@ -214,23 +216,51 @@ final class SystemProxySession {
     return own ? null : 'system_proxy_changed';
   }
 
+  Future<void> _writeBackup(Map<String, Object?> data) async {
+    await _backup.parent.create(recursive: true);
+    final pending = File('${_backup.path}.tmp');
+    await pending.writeAsString(jsonEncode(data), flush: true);
+    await pending.rename(_backup.path);
+  }
+
   Future<void> _restore({bool dropUnreadable = false}) async {
     if (!await _backup.exists()) return;
     final int port;
     final ProxySettings previous;
+    Map<String, Object?>? pending;
     try {
       final text = utf8.decode(await _backup.readAsBytes());
       final saved = jsonDecode(text) as Map;
       port = saved['port'] as int;
       previous = Map.from(saved['previous'] as Map);
+      if (saved['pending'] case final Map rawPending) {
+        pending = Map<String, Object?>.from(rawPending);
+      }
     } on FileSystemException {
       rethrow; // Not read at all; it may be readable the next time.
     } on Object {
       if (dropUnreadable) await _backup.delete();
       rethrow;
     }
-    // A setting the user changed since stays theirs.
-    if (_os.pointsAt(await _os.read(), port)) await _os.write(previous);
+    // A setting the user changed since stays theirs. On Linux Plasma, GNOME
+    // and KDE kioslaverc track outstanding restore keys and reload state
+    // independently in the backup so partial failures finish on retry instead
+    // of deleting the backup prematurely.
+    if (_os case final LinuxSystemProxy linux) {
+      final failure = await linux.restoreWithProgress(
+        port,
+        previous,
+        pending: pending,
+        persist: (state) => _writeBackup({
+          'port': port,
+          'previous': previous,
+          'pending': state,
+        }),
+      );
+      if (failure != null) throw failure;
+    } else if (_os.pointsAt(await _os.read(), port)) {
+      await _os.write(previous);
+    }
     await _backup.delete();
   }
 
@@ -449,9 +479,12 @@ final class LinuxSystemProxy implements SystemProxy {
   LinuxSystemProxy(
     this._env, {
     Future<ProcessResult> Function(String, List<String>)? run,
-  }) : _run = run ?? Process.run;
+    Duration timeout = const Duration(seconds: 5),
+  }) : _run = run,
+       _timeout = timeout;
   final Map<String, String> _env;
-  final Future<ProcessResult> Function(String, List<String>) _run;
+  final Future<ProcessResult> Function(String, List<String>)? _run;
+  final Duration _timeout;
 
   static final _gnome = [
     ('org.gnome.system.proxy', 'mode'),
@@ -473,43 +506,94 @@ final class LinuxSystemProxy implements SystemProxy {
       (_env['XDG_CURRENT_DESKTOP'] ?? '').toUpperCase().contains('KDE');
   String get _kdeVersion => _env['KDE_SESSION_VERSION'] == '5' ? '5' : '6';
 
+  Future<ProcessResult> _runBounded(String command, List<String> args) async {
+    if (_run case final run?) {
+      try {
+        return await run(command, args).timeout(_timeout);
+      } on TimeoutException {
+        throw OSError('$command timed out');
+      }
+    }
+    final process = await Process.start(command, args);
+    final stdoutFuture = utf8.decoder.bind(process.stdout).join();
+    final stderrFuture = utf8.decoder.bind(process.stderr).join();
+    try {
+      final code = await process.exitCode.timeout(_timeout);
+      final out = await stdoutFuture.timeout(_timeout);
+      final err = await stderrFuture.timeout(_timeout);
+      return ProcessResult(process.pid, code, out, err);
+    } on TimeoutException {
+      process.kill(ProcessSignal.sigkill);
+      unawaited(stdoutFuture.catchError((Object _) => ''));
+      unawaited(stderrFuture.catchError((Object _) => ''));
+      unawaited(process.exitCode.catchError((Object _) => -1));
+      throw OSError('$command timed out');
+    }
+  }
+
   Future<String> _out(String command, List<String> args) async {
-    final result = await _run(command, args);
+    final result = await _runBounded(command, args);
     if (result.exitCode != 0) throw OSError('$command failed');
     return (result.stdout as String).trim();
   }
 
+  Future<Map<String, String>> _readGnome() async => {
+    for (final (schema, key) in _gnome)
+      '$schema $key': await _out('gsettings', ['get', schema, key]),
+  };
+
+  Future<Map<String, String>> _readKde() async => {
+    for (final key in _kde)
+      key: await _out('kreadconfig$_kdeVersion', [
+        '--file',
+        'kioslaverc',
+        '--group',
+        'Proxy Settings',
+        '--key',
+        key,
+      ]),
+  };
+
   // gsettings prints and accepts GVariant text, so values go back unparsed.
   @override
   Future<ProxySettings> read() async => {
-    'gnome': {
-      for (final (schema, key) in _gnome)
-        '$schema $key': await _out('gsettings', ['get', schema, key]),
-    },
-    if (_plasma)
-      'kde': {
-        for (final key in _kde)
-          key: await _out('kreadconfig$_kdeVersion', [
-            '--file',
-            'kioslaverc',
-            '--group',
-            'Proxy Settings',
-            '--key',
-            key,
-          ]),
-      },
+    'gnome': await _readGnome(),
+    if (_plasma) 'kde': await _readKde(),
   };
 
-  Future<void> _gnomeWrite(Map<String, String> values) async {
-    for (final MapEntry(:key, :value) in values.entries) {
-      final [schema, name] = key.split(' ');
-      await _out('gsettings', ['set', schema, name, value]);
+  static const _gnomeModeKey = 'org.gnome.system.proxy mode';
+  static const _kdeModeKey = 'ProxyType';
+
+  // Write host/port/ignore keys before flipping mode/ProxyType so a mid-write
+  // interruption never clears the mode while leaving Elarni's host/port behind.
+  static Iterable<MapEntry<String, String>> _orderedEntries(
+    Map<String, String> values,
+    String modeKey,
+  ) sync* {
+    for (final entry in values.entries) {
+      if (entry.key != modeKey) yield entry;
+    }
+    if (values.containsKey(modeKey)) {
+      yield MapEntry(modeKey, values[modeKey]!);
     }
   }
 
-  Future<void> _kdeWrite(Map<String, String> values) async {
-    for (final MapEntry(:key, :value) in values.entries)
-      await _out('kwriteconfig$_kdeVersion', [
+  Future<void> _gnomeWriteKey(String key, String value) {
+    final [schema, name] = key.split(' ');
+    return _out('gsettings', ['set', schema, name, value]);
+  }
+
+  Future<void> _gnomeWrite(Map<String, String> values) async {
+    for (final MapEntry(:key, :value) in _orderedEntries(
+      values,
+      _gnomeModeKey,
+    )) {
+      await _gnomeWriteKey(key, value);
+    }
+  }
+
+  Future<void> _kdeWriteKey(String key, String value) =>
+      _out('kwriteconfig$_kdeVersion', [
         '--file',
         'kioslaverc',
         '--group',
@@ -518,13 +602,23 @@ final class LinuxSystemProxy implements SystemProxy {
         key,
         value,
       ]);
+
+  Future<void> _kdeReload() => _out('dbus-send', [
+    '--type=signal',
+    '/KIO/Scheduler',
+    'org.kde.KIO.Scheduler.reparseSlaveConfiguration',
+    'string:',
+  ]);
+
+  Future<void> _kdeWrite(Map<String, String> values) async {
+    for (final MapEntry(:key, :value) in _orderedEntries(
+      values,
+      _kdeModeKey,
+    )) {
+      await _kdeWriteKey(key, value);
+    }
     // KIO apps reread kioslaverc only when told.
-    await _out('dbus-send', [
-      '--type=signal',
-      '/KIO/Scheduler',
-      'org.kde.KIO.Scheduler.reparseSlaveConfiguration',
-      'string:',
-    ]);
+    await _kdeReload();
   }
 
   // Written in this order, and printed back by gsettings and kreadconfig as
@@ -567,18 +661,214 @@ final class LinuxSystemProxy implements SystemProxy {
 
   @override
   Future<void> write(ProxySettings settings) async {
-    await _gnomeWrite((settings['gnome'] as Map).cast());
-    if (settings['kde'] case final Map kde when _plasma)
-      await _kdeWrite(kde.cast());
+    Object? failure;
+    if (settings['gnome'] case final Map gnome) {
+      try {
+        await _gnomeWrite(gnome.cast());
+      } on Object catch (error) {
+        failure ??= error;
+      }
+    }
+    if (settings['kde'] case final Map kde when _plasma) {
+      try {
+        await _kdeWrite(kde.cast());
+      } on Object catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure != null) throw failure;
+  }
+
+  static bool _gnomePointsAt(Object? values, int port) =>
+      values is Map &&
+      values['org.gnome.system.proxy mode'] == "'manual'" &&
+      values['org.gnome.system.proxy.http host'] == "'127.0.0.1'" &&
+      values['org.gnome.system.proxy.http port'] == '$port';
+
+  static bool _kdePointsAt(Object? values, int port) =>
+      values is Map &&
+      values['ProxyType'] == '1' &&
+      values['httpProxy'] == 'http://127.0.0.1:$port';
+
+  /// Restores GNOME and (on Plasma) KDE independently while persisting
+  /// remaining per-backend keys and KDE reload work via [persist]. Returns null
+  /// only when every backend has finished restoring (including reload) or was
+  /// verified to be overridden by the user; otherwise persists the remaining
+  /// work and returns the error so the backup is kept for retry.
+  Future<Object?> restoreWithProgress(
+    int port,
+    ProxySettings previous, {
+    Map<String, Object?>? pending,
+    required Future<void> Function(Map<String, Object?> state) persist,
+  }) async {
+    Object? failure;
+    final state = <String, Object?>{};
+    final initializedNow = pending == null;
+    if (pending != null) {
+      for (final MapEntry(:key, :value) in pending.entries) {
+        if (value is! Map) continue;
+        final copy = <String, Object?>{};
+        if (value['check'] == true) copy['check'] = true;
+        if (value['keys'] case final Map rawKeys) {
+          copy['keys'] = {
+            for (final MapEntry(key: k, value: v) in rawKeys.entries)
+              if (k is String && v is String) k: v,
+          };
+        }
+        if (value['reload'] == true) copy['reload'] = true;
+        if (copy.isNotEmpty) state[key] = copy;
+      }
+    } else {
+      if (previous['gnome'] case final Map gnome) {
+        try {
+          if (_gnomePointsAt(await _readGnome(), port)) {
+            state['gnome'] = <String, Object?>{
+              'keys': Map<String, String>.from(gnome),
+            };
+          }
+        } on Object catch (error) {
+          failure ??= error;
+          state['gnome'] = <String, Object?>{'check': true};
+        }
+      }
+      if (previous['kde'] case final Map kde when _plasma) {
+        try {
+          if (_kdePointsAt(await _readKde(), port)) {
+            state['kde'] = <String, Object?>{
+              'keys': Map<String, String>.from(kde),
+              'reload': true,
+            };
+          }
+        } on Object catch (error) {
+          failure ??= error;
+          state['kde'] = <String, Object?>{'check': true};
+        }
+      }
+      if (state.isEmpty) return failure;
+      // Persist the pending plan before mutating any desktop key so a crash or
+      // partial failure never causes a retry to misclassify partial writes as
+      // a user override.
+      await persist(state);
+    }
+
+    if (state['gnome'] case final Map rawGnome) {
+      final entry = Map<String, Object?>.from(rawGnome);
+      if (!initializedNow && entry['check'] == true && previous['gnome'] is Map) {
+        try {
+          if (_gnomePointsAt(await _readGnome(), port)) {
+            entry
+              ..remove('check')
+              ..['keys'] = Map<String, String>.from(previous['gnome']! as Map);
+            state['gnome'] = entry;
+            await persist(state);
+          } else {
+            state.remove('gnome');
+          }
+        } on Object catch (error) {
+          failure ??= error;
+          state['gnome'] = entry;
+        }
+      }
+      if (state['gnome'] case final Map active when active['keys'] is Map) {
+        final keys = Map<String, String>.from(active['keys']! as Map);
+        for (final MapEntry(:key, :value) in _orderedEntries(
+          keys,
+          _gnomeModeKey,
+        ).toList()) {
+          try {
+            await _gnomeWriteKey(key, value);
+            keys.remove(key);
+          } on Object catch (error) {
+            failure ??= error;
+            break;
+          }
+        }
+        if (keys.isEmpty) {
+          state.remove('gnome');
+        } else {
+          state['gnome'] = <String, Object?>{'keys': keys};
+        }
+      }
+    }
+
+    if (!_plasma) {
+      state.remove('kde');
+    } else if (state['kde'] case final Map rawKde) {
+      final entry = Map<String, Object?>.from(rawKde);
+      if (!initializedNow && entry['check'] == true && previous['kde'] is Map) {
+        try {
+          if (_kdePointsAt(await _readKde(), port)) {
+            entry
+              ..remove('check')
+              ..['keys'] = Map<String, String>.from(previous['kde']! as Map)
+              ..['reload'] = true;
+            state['kde'] = entry;
+            await persist(state);
+          } else {
+            state.remove('kde');
+          }
+        } on Object catch (error) {
+          failure ??= error;
+          state['kde'] = entry;
+        }
+      }
+      if (state['kde'] case final Map active when active['check'] != true) {
+        final keys = active['keys'] is Map
+            ? Map<String, String>.from(active['keys']! as Map)
+            : <String, String>{};
+        var reload = active['reload'] == true;
+        var keyFailed = false;
+        for (final MapEntry(:key, :value) in _orderedEntries(
+          keys,
+          _kdeModeKey,
+        ).toList()) {
+          try {
+            await _kdeWriteKey(key, value);
+            keys.remove(key);
+          } on Object catch (error) {
+            failure ??= error;
+            keyFailed = true;
+            break;
+          }
+        }
+        if (!keyFailed && keys.isEmpty && reload) {
+          try {
+            await _kdeReload();
+            reload = false;
+          } on Object catch (error) {
+            failure ??= error;
+          }
+        }
+        if (keys.isEmpty && !reload) {
+          state.remove('kde');
+        } else {
+          state['kde'] = <String, Object?>{'keys': keys, 'reload': reload};
+        }
+      }
+    }
+
+    if (state.isEmpty && failure == null) return null;
+    if (state.isNotEmpty) {
+      await persist(state);
+    }
+    return failure ?? const OSError('system proxy restore incomplete');
+  }
+
+  /// Restores GNOME and (on Plasma) KDE independently: each backend is only
+  /// overwritten if it still points at [port].
+  Future<void> restoreIfPointingAt(int port, ProxySettings previous) async {
+    final failure = await restoreWithProgress(
+      port,
+      previous,
+      persist: (_) async {},
+    );
+    if (failure != null) throw failure;
   }
 
   @override
-  bool pointsAt(ProxySettings settings, int port) {
-    final gnome = (settings['gnome'] as Map).cast<String, String>();
-    return gnome['org.gnome.system.proxy mode'] == "'manual'" &&
-        gnome['org.gnome.system.proxy.http host'] == "'127.0.0.1'" &&
-        gnome['org.gnome.system.proxy.http port'] == '$port';
-  }
+  bool pointsAt(ProxySettings settings, int port) =>
+      _gnomePointsAt(settings['gnome'], port) ||
+      (_plasma && _kdePointsAt(settings['kde'], port));
 
   // read takes only the keys that point writes, so each of them counts.
   @override

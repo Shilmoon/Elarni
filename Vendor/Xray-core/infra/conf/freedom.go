@@ -112,27 +112,30 @@ func (c *FreedomConfig) Build() (proto.Message, error) {
 			if err != nil {
 				return nil, errors.New("Invalid PacketsFrom").Base(err)
 			}
+			if from <= 0 || to < from {
+				return nil, errors.New("PacketsFrom must be positive and not greater than PacketsTo")
+			}
 			config.Fragment.PacketsFrom = uint64(from)
 			config.Fragment.PacketsTo = uint64(to)
-			if config.Fragment.PacketsFrom == 0 {
-				return nil, errors.New("PacketsFrom can't be 0")
-			}
 		}
 
 		{
 			if c.Fragment.Length == nil {
 				return nil, errors.New("Length can't be empty")
 			}
+			if c.Fragment.Length.From <= 0 || c.Fragment.Length.To <= 0 || c.Fragment.Length.To > 65535 {
+				return nil, errors.New("LengthMin and LengthMax must be between 1 and 65535")
+			}
 			config.Fragment.LengthMin = uint64(c.Fragment.Length.From)
 			config.Fragment.LengthMax = uint64(c.Fragment.Length.To)
-			if config.Fragment.LengthMin == 0 {
-				return nil, errors.New("LengthMin can't be 0")
-			}
 		}
 
 		{
 			if c.Fragment.Interval == nil {
 				return nil, errors.New("Interval can't be empty")
+			}
+			if c.Fragment.Interval.From < 0 || c.Fragment.Interval.To < 0 || c.Fragment.Interval.To > 60000 {
+				return nil, errors.New("Interval must be between 0 and 60000")
 			}
 			config.Fragment.IntervalMin = uint64(c.Fragment.Interval.From)
 			config.Fragment.IntervalMax = uint64(c.Fragment.Interval.To)
@@ -140,6 +143,9 @@ func (c *FreedomConfig) Build() (proto.Message, error) {
 
 		{
 			if c.Fragment.MaxSplit != nil {
+				if c.Fragment.MaxSplit.From < 0 || c.Fragment.MaxSplit.To < 0 {
+					return nil, errors.New("MaxSplit must not be negative")
+				}
 				config.Fragment.MaxSplitMin = uint64(c.Fragment.MaxSplit.From)
 				config.Fragment.MaxSplitMax = uint64(c.Fragment.MaxSplit.To)
 			}
@@ -209,11 +215,11 @@ func ParseNoise(noise *Noise) (*freedom.Noise, error) {
 		if err != nil {
 			return nil, errors.New("invalid value for rand Length").Base(err)
 		}
+		if min <= 0 || max <= 0 || min > max || max > 65535 {
+			return nil, errors.New("rand lengthMin and lengthMax must be between 1 and 65535")
+		}
 		NConfig.LengthMin = uint64(min)
 		NConfig.LengthMax = uint64(max)
-		if NConfig.LengthMin == 0 {
-			return nil, errors.New("rand lengthMin or lengthMax cannot be 0")
-		}
 
 	case "str":
 		// user input string
@@ -238,6 +244,9 @@ func ParseNoise(noise *Noise) (*freedom.Noise, error) {
 	}
 
 	if noise.Delay != nil {
+		if noise.Delay.From < 0 || noise.Delay.To < 0 || noise.Delay.To > 60000 {
+			return nil, errors.New("noise delay must be between 0 and 60000")
+		}
 		NConfig.DelayMin = uint64(noise.Delay.From)
 		NConfig.DelayMax = uint64(noise.Delay.To)
 	}
@@ -295,6 +304,9 @@ func (c *FreedomFinalRuleConfig) Build() (*freedom.FinalRuleConfig, error) {
 	}
 
 	if c.Delay != nil {
+		if c.Delay.From < 0 || c.Delay.To < 0 || c.Delay.To > 60000 {
+			return nil, errors.New("finalRules delay must be between 0 and 60000")
+		}
 		rule.Delay = &freedom.Range{
 			Min: uint64(c.Delay.From),
 			Max: uint64(c.Delay.To),

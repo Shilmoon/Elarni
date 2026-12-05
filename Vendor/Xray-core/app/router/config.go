@@ -80,9 +80,13 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 	}
 
 	if len(rr.Attributes) > 0 {
-		configuredKeys := make(map[string]*regexp.Regexp)
+		configuredKeys := make(map[string]*regexp.Regexp, len(rr.Attributes))
 		for key, value := range rr.Attributes {
-			configuredKeys[strings.ToLower(key)] = regexp.MustCompile(value)
+			re, err := regexp.Compile(value)
+			if err != nil {
+				return nil, errors.New("invalid attribute regex ", value, " for key ", key).Base(err)
+			}
+			configuredKeys[strings.ToLower(key)] = re
 		}
 		conds.Add(&AttributeMatcher{configuredKeys})
 	}

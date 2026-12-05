@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -20,28 +21,63 @@ import (
 
 type ConnRF struct {
 	net.Conn
-	Req   *http.Request
-	First bool
+	Req          *http.Request
+	First        bool
+	mu           sync.Mutex
+	reader       *bufio.Reader
+	handshakeErr error
 }
 
 func (c *ConnRF) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	if c.handshakeErr != nil {
+		err := c.handshakeErr
+		c.mu.Unlock()
+		return 0, err
+	}
 	if c.First {
-		c.First = false
-		// create reader capped to size of `b`, so it can be fully drained into
-		// `b` later with a single Read call
-		reader := bufio.NewReaderSize(c.Conn, len(b))
+		reader := bufio.NewReader(c.Conn)
 		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
 		if err != nil {
+			c.handshakeErr = err
+			c.First = false
+			c.mu.Unlock()
 			return 0, err
 		}
 		if resp.Status != "101 Switching Protocols" ||
 			strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
 			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
-			return 0, errors.New("unrecognized reply")
+			c.handshakeErr = errors.New("unrecognized reply")
+			c.First = false
+			c.mu.Unlock()
+			return 0, c.handshakeErr
 		}
-		// drain remaining bufreader
-		return reader.Read(b[:reader.Buffered()])
+		c.First = false
+		if reader.Buffered() > 0 {
+			c.reader = reader
+		}
+		if len(b) == 0 {
+			c.mu.Unlock()
+			return 0, nil
+		}
 	}
+	if c.reader != nil {
+		if len(b) == 0 {
+			c.mu.Unlock()
+			return 0, nil
+		}
+		avail := c.reader.Buffered()
+		if avail > 0 {
+			n, err := c.reader.Read(b[:min(avail, len(b))])
+			if c.reader.Buffered() == 0 {
+				c.reader = nil
+			}
+			c.mu.Unlock()
+			return n, err
+		}
+		c.reader = nil
+	}
+	c.mu.Unlock()
 	return c.Conn.Read(b)
 }
 

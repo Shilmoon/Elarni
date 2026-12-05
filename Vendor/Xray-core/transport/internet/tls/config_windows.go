@@ -25,7 +25,7 @@ func (c *Config) getCertPool() (*x509.CertPool, error) {
 	pool := loadCA(c.UseSystemCa).Clone()
 	for _, cert := range c.Certificate {
 		if !pool.AppendCertsFromPEM(cert.Certificate) {
-			return nil, errors.New("failed to append cert")
+			return x509.NewCertPool(), errors.New("failed to append cert")
 		}
 	}
 	return pool, nil

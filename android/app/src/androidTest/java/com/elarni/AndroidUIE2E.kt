@@ -447,7 +447,7 @@ class AndroidUIE2E {
             UpdateCheck.fetch = network; UpdateCheck.download = download; UpdateCheck.install = install
             UpdateCheck.allowed = allowed; UpdateCheck.unmetered = unmetered; UpdateCheck.foreground = true
             prefs.edit().remove("failedUpdate").commit()
-            java.io.File(app.cacheDir, "update").deleteRecursively()
+            java.io.File(app.filesDir, "update").deleteRecursively()
         }
     }
 
@@ -2406,13 +2406,17 @@ class AndroidUIE2E {
         click("Let other apps control the connection")
         ui.waitUntil(5000) { snapshot().settings.getBoolean("allowExternalControl") }
         assertFalse("The running core does not read it", Settings.runtime(snapshot().settings).has("allowExternalControl"))
-        // Their broadcasts carry the key shown under the switch; New key replaces it.
+        // Their broadcasts carry the key masked under the switch until revealed; New key replaces it.
         val key = snapshot().data.string("externalControlKey")
         assertTrue(key.isNotEmpty())
+        ui.onNodeWithText(key).assertDoesNotExist()
+        click("Show")
         ui.onNodeWithText(key).assertExists()
         click("New key")
         ui.waitUntil(5000) { snapshot().data.string("externalControlKey").let { it.isNotEmpty() && it != key } }
         ui.onNodeWithText(snapshot().data.string("externalControlKey")).assertExists()
+        click("Hide")
+        ui.onNodeWithText(snapshot().data.string("externalControlKey")).assertDoesNotExist()
         // Shortcuts names what an automation app sends.
         click("Shortcuts")
         ui.onNode(hasText("com.elarni.action.CONNECT", substring = true) and hasText(ui.activity.packageName, substring = true)).assertExists()

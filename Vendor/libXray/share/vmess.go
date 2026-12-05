@@ -98,10 +98,10 @@ func (proxy vmessQrCode) parseSecurity(streamSettings *conf.StreamConfig) error 
 		tlsSettings.ALPN = new(conf.StringList(strings.Split(proxy.Alpn, ",")))
 	}
 
-	if proxy.Tls == "" {
+	if security := strings.ToLower(strings.TrimSpace(proxy.Tls)); security == "" {
 		streamSettings.Security = "none"
 	} else {
-		streamSettings.Security = proxy.Tls
+		streamSettings.Security = security
 	}
 
 	network, err := streamSettings.Network.Build()

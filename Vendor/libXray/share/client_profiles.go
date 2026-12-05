@@ -399,6 +399,11 @@ func noticesApply(feedURL string) bool {
 	return true
 }
 
+const (
+	maxImportedProfiles = 1024
+	maxImportRecords    = 4096
+)
+
 func importClientProfiles(text string) (*ClientImport, error) {
 	if len(text) > 4*1024*1024 {
 		return nil, fmt.Errorf("profile input exceeds 4 MiB")
@@ -427,6 +432,9 @@ func importClientProfiles(text string) (*ClientImport, error) {
 		if array {
 			if err := json.Unmarshal([]byte(text), &profiles); err != nil {
 				return nil, fmt.Errorf("invalid Xray profile array")
+			}
+			if len(profiles) > maxImportRecords {
+				return nil, fmt.Errorf("expected 1 to 1024 client profiles")
 			}
 		} else {
 			profiles = []json.RawMessage{json.RawMessage(text)}
@@ -465,14 +473,22 @@ func importClientProfiles(text string) (*ClientImport, error) {
 			// An unnamed profile is named by its protocol, transport and security (cleanServerName),
 			// not its place in the feed, which a provider may change.
 			result.Profiles = append(result.Profiles, ClientProfile{Format: "xrayProfile", Name: name, Config: raw, notice: notice})
+			if len(result.Profiles) > maxImportedProfiles {
+				return nil, fmt.Errorf("expected 1 to 1024 client profiles")
+			}
 		}
 	} else if hasTopLevelClashProxiesKey(text) {
 		return importClashProfiles(text)
 	} else {
+		processed := 0
 		for index, line := range strings.Split(text, "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
+			}
+			processed++
+			if processed > maxImportRecords {
+				return nil, fmt.Errorf("too many entries in profile input")
 			}
 			if strings.HasPrefix(line, "happ://routing/") || strings.HasPrefix(line, "incy://") || strings.HasPrefix(line, "elarni://routing/") {
 				result.Directives = append(result.Directives, line)
@@ -480,6 +496,9 @@ func importClientProfiles(text string) (*ClientImport, error) {
 			}
 			if telegramURL, ok := TelegramProxyURL(line); ok {
 				result.Profiles = append(result.Profiles, ClientProfile{Format: "telegram", Name: "Telegram proxy", URL: telegramURL})
+				if len(result.Profiles) > maxImportedProfiles {
+					return nil, fmt.Errorf("expected 1 to 1024 client profiles")
+				}
 				continue
 			}
 			if strings.HasPrefix(line, "vpn://") || strings.HasPrefix(line, "wireguard://") {
@@ -489,6 +508,9 @@ func importClientProfiles(text string) (*ClientImport, error) {
 					continue
 				}
 				result.Profiles = append(result.Profiles, profile)
+				if len(result.Profiles) > maxImportedProfiles {
+					return nil, fmt.Errorf("expected 1 to 1024 client profiles")
+				}
 				continue
 			}
 			u, err := parseClientLink(line)
@@ -522,6 +544,9 @@ func importClientProfiles(text string) (*ClientImport, error) {
 				continue
 			}
 			result.Profiles = append(result.Profiles, ClientProfile{Format: "xrayProfile", Name: name, Config: raw, notice: notice})
+			if len(result.Profiles) > maxImportedProfiles {
+				return nil, fmt.Errorf("expected 1 to 1024 client profiles")
+			}
 		}
 	}
 	if len(result.Profiles) == 0 && skipped.first != nil {
@@ -542,7 +567,7 @@ func validateClientProfile(raw json.RawMessage) error {
 // checkClientProfile validates a profile as validateClientProfile does and reports, from the same
 // decode, whether it is a provider's message (noticeOutbounds).
 func checkClientProfile(raw json.RawMessage) (notice bool, err error) {
-	if err := ValidateClientFileAccess(raw); err != nil {
+	if err := validateImportClientPolicy(raw); err != nil {
 		return false, err
 	}
 	var config conf.Config
@@ -551,6 +576,12 @@ func checkClientProfile(raw json.RawMessage) (notice bool, err error) {
 	}
 	if len(config.OutboundConfigs) == 0 || len(config.OutboundConfigs) > 1024 {
 		return false, fmt.Errorf("invalid outbound count")
+	}
+	for index := range config.OutboundConfigs {
+		protocol := config.OutboundConfigs[index].Protocol
+		if protocol == "" || protocol != strings.ToLower(protocol) {
+			return false, fmt.Errorf("outbound protocol must be lowercase")
+		}
 	}
 	restoreNilRawMessages(reflect.ValueOf(&config))
 	// Before Build, which moves stream settings between their old and new keys.
@@ -566,14 +597,29 @@ func checkClientProfile(raw json.RawMessage) (notice bool, err error) {
 	return notice, nil
 }
 
-// ValidateClientFileAccess also guards runtime startup of profiles saved by older
-// versions, before Xray configuration building can open local certificate files.
+// ValidateClientFileAccess guards runtime startup, probe, and reload before Xray
+// configuration building can execute untrusted settings or open local files.
 func ValidateClientFileAccess(raw []byte) error {
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
+	value, err := decodeStrictJSON(raw)
+	if err != nil {
 		return err
 	}
-	return validateProfileFiles(value, "")
+	return validateClientPolicy(value, "", clientPolicyOptions{
+		requireNoKernelTunTrue:    true,
+		strictObservatoryWildcard: true,
+	})
+}
+
+// validateImportClientPolicy validates untrusted raw profiles at import time before
+// elarni-domain discards provider inbounds and rewrites WireGuard noKernelTun and observatory wildcards.
+func validateImportClientPolicy(raw []byte) error {
+	value, err := decodeStrictJSON(raw)
+	if err != nil {
+		return err
+	}
+	return validateClientPolicy(value, "", clientPolicyOptions{
+		ignoreTopLevelInbounds: true,
+	})
 }
 
 // envFields are the JSON fields (lowercase) whose Xray types (Address, PortList, PortRange) read
@@ -592,58 +638,6 @@ func envField(key string) string {
 		}
 	}
 	return ""
-}
-
-// field is the JSON field value sits under; array elements and "hosts" entries keep their parent's.
-func validateProfileFiles(value any, field string) error {
-	switch value := value.(type) {
-	case map[string]any:
-		for key, child := range value {
-			if key == "remarks" { // display text, never an address
-				continue
-			}
-			childField := envField(key)
-			if field == "hosts" {
-				childField = field
-			}
-			// Xray decodes JSON field names case-insensitively, including nested
-			// transports. Both TLS and REALITY support session-key log files, and
-			// DNS, routing, and finalmask noise configs accept Lua script paths.
-			if strings.EqualFold(key, "script") && child != nil && child != "" {
-				return fmt.Errorf("client profiles cannot run Lua scripts")
-			}
-			if text, _ := child.(string); text != "" {
-				if strings.EqualFold(key, "masterKeyLog") {
-					return fmt.Errorf("client profiles cannot enable TLS key logging")
-				}
-				if strings.EqualFold(key, "certificateFile") || strings.EqualFold(key, "keyFile") {
-					return fmt.Errorf("client certificates must be embedded in the profile")
-				}
-			}
-			if err := validateProfileFiles(child, childField); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for _, child := range value {
-			if err := validateProfileFiles(child, field); err != nil {
-				return err
-			}
-		}
-	case string:
-		// Xray reads an address or port written as env:NAME (or a port list entry)
-		// from the core's environment, so a provider could pull local values into
-		// server hosts and DNS lookups.
-		if !envFields[field] {
-			return nil
-		}
-		for _, part := range strings.Split(value, ",") {
-			if strings.HasPrefix(strings.TrimSpace(part), "env:") {
-				return fmt.Errorf("client profiles cannot read environment variables")
-			}
-		}
-	}
-	return nil
 }
 
 // Telegram links are data until the user explicitly activates the handoff.

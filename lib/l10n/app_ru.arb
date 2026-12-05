@@ -176,6 +176,7 @@
   "usageTime": "Время",
   "usageData": "Трафик",
   "desktopStatusNotUpdated": "Не удалось обновить состояние приложения.",
+  "linkAsksConnect": "Ссылка просит Elarni подключиться.",
   "linkAsksDisconnect": "Ссылка просит Elarni отключиться.",
   "linkImportsRoutingProfile": "Ссылка хочет импортировать профиль маршрутизации.",
   "linkImportsClientProfile": "Ссылка хочет импортировать профиль клиента.",

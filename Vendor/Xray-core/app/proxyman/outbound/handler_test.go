@@ -87,3 +87,61 @@ func TestHandlerAnswersItsProxysLoopbackServer(t *testing.T) {
 		t.Errorf("freedom: LoopbackServer() = %v, true; want false", server)
 	}
 }
+
+func TestParseRandomIPHandlesInvalidInputsWithoutPanicking(t *testing.T) {
+	if got := ParseRandomIP(nil, "24"); got != nil {
+		t.Fatalf("ParseRandomIP(nil) = %v, want nil", got)
+	}
+	if got := ParseRandomIP(net.DomainAddress("example.com"), "24"); got != nil {
+		t.Fatalf("ParseRandomIP(domain) = %v, want nil", got)
+	}
+	if got := ParseRandomIP(net.ParseAddress("10.0.0.1"), "not-a-prefix"); got != nil {
+		t.Fatalf("ParseRandomIP(bad prefix) = %v, want nil", got)
+	}
+	if got := ParseRandomIP(net.ParseAddress("10.0.0.1"), "99"); got != nil {
+		t.Fatalf("ParseRandomIP(out-of-range prefix) = %v, want nil", got)
+	}
+	got := ParseRandomIP(net.ParseAddress("10.1.2.3"), "24")
+	if got == nil || !got.Family().IsIPv4() {
+		t.Fatalf("ParseRandomIP(valid v4) = %v, want valid IPv4", got)
+	}
+	got6 := ParseRandomIP(net.ParseAddress("2001:db8::1"), "112")
+	if got6 == nil || !got6.Family().IsIPv6() {
+		t.Fatalf("ParseRandomIP(valid v6) = %v, want valid IPv6", got6)
+	}
+}
+
+func TestHandlerRejectsInvalidSendThroughCIDRInsteadOfDialingUnbound(t *testing.T) {
+	// 1. core.New / NewHandler rejects invalid ViaCidr at configuration build time.
+	_, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{serial.ToTypedMessage(&proxyman.OutboundConfig{})},
+		Outbound: []*core.OutboundHandlerConfig{{
+			Tag: "bad-cidr",
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+				Via:     net.NewIPOrDomain(net.ParseAddress("127.0.0.1")),
+				ViaCidr: "99",
+			}),
+			ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+		}},
+	})
+	if err == nil {
+		t.Fatal("NewHandler accepted invalid sendThrough CIDR prefix /99")
+	}
+
+	// 2. Handler.Dial also propagates setOutboundGateway error instead of silently dialing unbound.
+	h := &Handler{
+		senderSettings: &proxyman.SenderConfig{
+			Via:     net.NewIPOrDomain(net.ParseAddress("127.0.0.1")),
+			ViaCidr: "not-a-cidr",
+		},
+	}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		Target: net.TCPDestination(net.LocalHostIP, 80),
+	}})
+	if conn, err := h.Dial(ctx, net.TCPDestination(net.LocalHostIP, 80)); err == nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		t.Fatal("Handler.Dial dialed unbound despite invalid sendThrough CIDR")
+	}
+}

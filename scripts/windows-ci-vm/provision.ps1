@@ -4,13 +4,32 @@
 param([Parameter(Mandatory)] [string]$Token, [Parameter(Mandatory)] [string]$Password)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $downloads = 'C:\ci-downloads'
 New-Item -ItemType Directory -Force $downloads | Out-Null
 
-function Get-Verified($url, $sha256) {
+function Get-Verified {
+    param(
+        [Parameter(Mandatory)] [string]$url,
+        [Parameter(Mandatory)] [ValidatePattern('^[0-9A-Fa-f]{64}$')] [string]$sha256
+    )
     $file = Join-Path $downloads ([IO.Path]::GetFileName($url))
-    if (-not (Test-Path $file)) { Invoke-WebRequest $url -OutFile $file }
-    if ($sha256 -and (Get-FileHash $file -Algorithm SHA256).Hash -ne $sha256) { Remove-Item $file; throw "$url does not match its published SHA-256" }
+    if ((Test-Path $file) -and (Get-FileHash $file -Algorithm SHA256).Hash -ne $sha256) {
+        Remove-Item $file -Force
+    }
+    if (-not (Test-Path $file)) {
+        $partial = "$file.partial"
+        Invoke-WebRequest $url -OutFile $partial
+        if ((Get-FileHash $partial -Algorithm SHA256).Hash -ne $sha256) {
+            Remove-Item $partial -Force
+            throw "$url does not match its published SHA-256"
+        }
+        Move-Item $partial $file -Force
+    }
+    if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $sha256) {
+        Remove-Item $file -Force
+        throw "$file does not match its published SHA-256"
+    }
     $file
 }
 function Add-MachinePath($directory) {
@@ -41,24 +60,26 @@ if (-not (Test-Path 'C:\Program Files\Python313\python.exe')) {
 }
 
 # Visual Studio Build Tools with the C++ workload (MSVC, Windows SDK, CMake) for Flutter, Rust and the routing checks.
+# Content-addressed VS 2022 17.14.37906.3 bootstrapper pinned by SHA-256.
 $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
 if (-not (Test-Path "$vs\VC\Tools\MSVC")) {
-    $installer = Get-Verified 'https://aka.ms/vs/17/release/vs_BuildTools.exe' $null
+    $installer = Get-Verified 'https://download.visualstudio.microsoft.com/download/pr/95995f57-8355-4ff5-8d90-a7e1669fb3b3/8aaf70d164808d313ee6226af5d1e3b2db43c60be551bfeb2b70ce139d792c37/vs_BuildTools.exe' '8AAF70D164808D313EE6226AF5D1E3B2DB43C60BE551BFEB2B70CE139D792C37'
     $process = Start-Process $installer -Wait -PassThru -ArgumentList '--quiet', '--wait', '--norestart', '--nocache',
         '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended'
     if ($process.ExitCode -notin 0, 3010) { throw "Build Tools exited $($process.ExitCode)" }
 }
 Add-MachinePath "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 
-# WiX installs as a dotnet tool in the workflow.
+# WiX installs as a dotnet tool in the workflow; dotnet-install.ps1 is pinned to an immutable commit + SHA-256.
 if (-not (Test-Path 'C:\Program Files\dotnet\dotnet.exe')) {
-    $script = Get-Verified 'https://dot.net/v1/dotnet-install.ps1' $null
+    $script = Get-Verified 'https://raw.githubusercontent.com/dotnet/install-scripts/4a37a9f9d1a061fc389d6515100336db4e51710e/src/dotnet-install.ps1' '3BB07BC8025211836C1E4F9D3F6A044E55B1FB6EEC518A6C78851D04E210442B'
     & $script -Channel 8.0 -InstallDir 'C:\Program Files\dotnet'
 }
 Add-MachinePath 'C:\Program Files\dotnet'
 
+# rustup-init 1.29.3 archive binary pinned by official SHA-256.
 if (-not (Test-Path "$env:USERPROFILE\.cargo\bin\rustup.exe")) {
-    $rustup = Get-Verified 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' $null
+    $rustup = Get-Verified 'https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-msvc/rustup-init.exe' '38027D51D69A5D05493627A0634DBEA52D6CD793C8F072D2373D3F4163EEC7DB'
     & $rustup -y --default-toolchain none --profile minimal
 }
 

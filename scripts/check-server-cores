@@ -2,7 +2,10 @@
 """Release gate: imported clients against the newest Xray, 3x-ui and Remnawave server cores.
 
 Downloads each project's latest server core for this host (once per release), checks
-it against the published digest, prints its version and runs TestImportedClientsReachUpstreamServerCores.
+it against the published digest, records and re-verifies the cached executable's SHA-256
+on every reuse, prints its version and runs TestImportedClientsReachUpstreamServerCores.
+--download-only fetches and verifies the cores without executing them (for separating
+authenticated download steps from unprivileged execution steps in CI).
 --cached reuses the last downloads instead of looking up the latest releases.
 """
 import argparse
@@ -12,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tarfile
@@ -20,15 +24,28 @@ import zipfile
 from check_report import record_check
 
 root = Path(__file__).resolve().parent.parent
-record_check(root)  # before chdir: the re-exec reuses argv[0] relative to the caller's directory
-os.chdir(root)
-parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-parser.add_argument('--cached', action='store_true', help='reuse the last downloaded cores')
-arguments = parser.parse_args()
 cache = root / '.build' / 'server-cores'
 system = {'linux': 'linux', 'win32': 'windows', 'darwin': 'macos'}[sys.platform]
 arm = platform.machine().lower() in ('arm64', 'aarch64')
 executable = 'xray.exe' if system == 'windows' else 'xray'
+SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+# Never expose CI/API credentials to downloaded third-party server binaries or test subprocesses.
+SENSITIVE_ENV_VARS = (
+    'GITHUB_TOKEN',
+    'GH_TOKEN',
+    'ACTIONS_RUNTIME_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_URL',
+)
+
+
+def sanitized_subprocess_env(base_env=None, **extra):
+    """Return a copy of `base_env` stripped of GitHub/Actions credentials, plus `extra`."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in SENSITIVE_ENV_VARS:
+        env.pop(key, None)
+    env.update(extra)
+    return env
 
 
 def fetch(url, headers=None):
@@ -44,11 +61,76 @@ def verified(data, digest, what):
     return data
 
 
-def github(repository, name, cached):
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as handle:
+        for block in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def digest_sidecar(path):
+    path = Path(path)
+    return path.parent / (path.name + '.sha256')
+
+
+def write_verified_cache(path, data):
+    """Write a freshly verified binary and its SHA-256 sidecar atomically, returning the hex digest."""
+    path = Path(path)
+    digest = hashlib.sha256(data).hexdigest()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + '.partial')
+    try:
+        partial.write_bytes(data)
+        partial.chmod(0o755)
+        partial.replace(path)
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+    sidecar = digest_sidecar(path)
+    sidecar_tmp = sidecar.with_name(sidecar.name + '.partial')
+    sidecar_tmp.write_text(digest + '\n')
+    sidecar_tmp.replace(sidecar)
+    return digest
+
+
+def verify_cached_binary(path):
+    """Return the verified SHA-256 hex digest iff `path` exists and matches its stored sidecar SHA-256."""
+    path = Path(path)
+    sidecar = digest_sidecar(path)
+    if not path.is_file() or not sidecar.is_file():
+        return None
+    expected = sidecar.read_text(encoding='utf-8').strip().lower()
+    if not SHA256_RE.fullmatch(expected):
+        return None
+    actual = sha256_file(path)
+    return actual if actual == expected else None
+
+
+def load_cached_record(record, cache_dir):
+    """Load `current.json` in --cached mode and re-verify the cached binary's SHA-256 before execution."""
+    current = json.loads(Path(record).read_text(encoding='utf-8'))
+    expected = str(current.get('sha256', '')).strip().lower()
+    if not SHA256_RE.fullmatch(expected):
+        raise SystemExit(f'{record}: missing or invalid recorded sha256; re-run without --cached')
+    binary = Path(current['path']).resolve()
+    allowed_root = Path(cache_dir).resolve()
+    if not binary.is_relative_to(allowed_root) or not binary.is_file():
+        raise SystemExit(f'{record}: cached binary {binary} is missing or outside {allowed_root}')
+    actual = sha256_file(binary)
+    if actual != expected:
+        raise SystemExit(f'{binary}: cached SHA-256 {actual} does not match recorded {expected}')
+    sidecar_digest = verify_cached_binary(binary)
+    if sidecar_digest != expected:
+        raise SystemExit(f'{binary}: cached sidecar SHA-256 missing or mismatched; re-run without --cached')
+    return current
+
+
+def github(repository, name, cached, token=None):
     """Returns the latest release tag and the named asset, checked against its checksum file (None when cached(tag))."""
     headers = {'Accept': 'application/vnd.github+json'}
-    if os.environ.get('GITHUB_TOKEN'):
-        headers['Authorization'] = 'Bearer ' + os.environ['GITHUB_TOKEN']
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
     release = json.loads(fetch(f'https://api.github.com/repos/{repository}/releases/latest', headers))
     if cached(release['tag_name']):
         return release['tag_name'], None
@@ -76,25 +158,26 @@ def member(archive, name, suffix):
         return bundle.extractfile(entry).read()
 
 
-def xray(cached):
+def xray(cached, token=None):
     names = {'linux': 'linux-arm64-v8a' if arm else 'linux-64', 'windows': 'windows-arm64-v8a' if arm else 'windows-64',
              'macos': 'macos-arm64-v8a' if arm else 'macos-64'}
     name = f'Xray-{names[system]}.zip'
-    tag, archive = github('XTLS/Xray-core', name, cached)
+    tag, archive = github('XTLS/Xray-core', name, cached, token=token)
     return tag, archive and member(archive, name, executable)
 
 
-def three_x_ui(cached):
+def three_x_ui(cached, token=None):
     if system == 'macos':
         return None
     target = f'{system}-{"arm64" if arm else "amd64"}'
     name = f'x-ui-{target}.' + ('zip' if system == 'windows' else 'tar.gz')
-    tag, archive = github('MHSanaei/3x-ui', name, cached)
+    tag, archive = github('MHSanaei/3x-ui', name, cached, token=token)
     return tag, archive and member(archive, name, f'bin/xray-{target}' + ('.exe' if system == 'windows' else ''))
 
 
-def remnawave(cached):
+def remnawave(cached, token=None):
     """The node ships only as a Linux image; its Dockerfile copies the core to /usr/local/bin/xray."""
+    del token  # Docker Hub anonymous pull token only; never uses GitHub credentials.
     if system != 'linux':
         return None
     repository = 'remnawave/node'
@@ -117,39 +200,75 @@ def remnawave(cached):
     return tag, member(blob, 'layer.tar.gz', 'usr/local/bin/xray')
 
 
-# Remnawave's image sets XRAY_JSON_STRICT=true for its core.
-sources = {'Xray': (xray, {}), '3x-ui': (three_x_ui, {}), 'Remnawave': (remnawave, {'XRAY_JSON_STRICT': 'true'})}
-cores = []
-for name, (download, environment) in sources.items():
-    record = cache / name / 'current.json'
-    if arguments.cached:
-        if not record.is_file():
-            print(f'{name}: no cached core for {system}', flush=True)
-            continue
-        current = json.loads(record.read_text())
-    else:
-        # A release already downloaded (and verified then) is reused; only the lookup goes online.
-        def cached(tag, name=name):
-            return (cache / name / tag.replace(':', '-') / executable).is_file()
-        try:
-            result = download(cached)
-        except OSError as error:
-            raise SystemExit(f'{name}: {error}; --cached runs the last downloaded cores')
-        if result is None:
-            print(f'{name}: no server build for {system}', flush=True)
-            continue
-        tag, data = result
-        path = cache / name / tag.replace(':', '-') / executable
-        if data is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            path.chmod(0o755)
-        current = {'tag': tag, 'path': str(path)}
-        record.write_text(json.dumps(current) + '\n')
-    version = subprocess.run([current['path'], 'version'], capture_output=True, text=True, check=True).stdout.splitlines()[0]
-    print(f'{name} {current["tag"]}: {version}', flush=True)
-    cores.append({'name': name, 'path': current['path'], 'env': environment})
-if not cores:
-    raise SystemExit('No server core to check against')
-environment = dict(os.environ, ELARNI_SERVER_CORES=json.dumps(cores))
-sys.exit(subprocess.call(['go', 'test', '-count=1', '-v', '-run', '^TestImportedClientsReachUpstreamServerCores$', './Vendor/libXray/share'], env=environment))
+def main(argv=None):
+    record_check(root)  # before chdir: the re-exec reuses argv[0] relative to the caller's directory
+    os.chdir(root)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--cached', action='store_true', help='reuse the last downloaded cores')
+    mode.add_argument('--download-only', action='store_true',
+                      help='download, verify, and cache the latest cores without executing them')
+    arguments = parser.parse_args(argv)
+
+    # Extract GitHub download token once and strip credentials from process env before any subprocess runs.
+    github_token = os.environ.pop('GITHUB_TOKEN', None)
+    for key in SENSITIVE_ENV_VARS:
+        os.environ.pop(key, None)
+
+    # Remnawave's image sets XRAY_JSON_STRICT=true for its core.
+    sources = {'Xray': (xray, {}), '3x-ui': (three_x_ui, {}), 'Remnawave': (remnawave, {'XRAY_JSON_STRICT': 'true'})}
+    cores = []
+    for name, (download, environment) in sources.items():
+        record = cache / name / 'current.json'
+        if arguments.cached:
+            if not record.is_file():
+                print(f'{name}: no cached core for {system}', flush=True)
+                continue
+            current = load_cached_record(record, cache / name)
+        else:
+            # A release already downloaded is reused only when its cached binary matches its stored SHA-256.
+            def cached(tag, name=name):
+                candidate = cache / name / tag.replace(':', '-') / executable
+                return verify_cached_binary(candidate) is not None
+            try:
+                result = download(cached, token=github_token)
+            except OSError as error:
+                raise SystemExit(f'{name}: {error}; --cached runs the last downloaded cores')
+            if result is None:
+                print(f'{name}: no server build for {system}', flush=True)
+                continue
+            tag, data = result
+            path = cache / name / tag.replace(':', '-') / executable
+            if data is not None:
+                digest = write_verified_cache(path, data)
+            else:
+                digest = verify_cached_binary(path)
+                if digest is None:
+                    raise SystemExit(f'{name}: cached binary {path} failed SHA-256 verification before execution')
+            current = {'tag': tag, 'path': str(path), 'sha256': digest}
+            record.parent.mkdir(parents=True, exist_ok=True)
+            tmp_record = record.with_suffix('.tmp')
+            tmp_record.write_text(json.dumps(current) + '\n')
+            tmp_record.replace(record)
+        cores.append({'name': name, 'path': current['path'], 'tag': current['tag'], 'sha256': current['sha256'], 'env': environment})
+
+    github_token = None
+    if not cores:
+        raise SystemExit('No server core to check against')
+    if arguments.download_only:
+        for entry in cores:
+            print(f"Downloaded and verified {entry['name']} {entry['tag']} ({entry['sha256'][:12]})", flush=True)
+        return 0
+
+    child_env = sanitized_subprocess_env()
+    payload = []
+    for entry in cores:
+        version = subprocess.run([entry['path'], 'version'], env=child_env, capture_output=True, text=True, check=True).stdout.splitlines()[0]
+        print(f"{entry['name']} {entry['tag']}: {version}", flush=True)
+        payload.append({'name': entry['name'], 'path': entry['path'], 'env': entry['env']})
+    test_env = sanitized_subprocess_env(ELARNI_SERVER_CORES=json.dumps(payload))
+    return subprocess.call(['go', 'test', '-count=1', '-v', '-run', '^TestImportedClientsReachUpstreamServerCores$', './Vendor/libXray/share'], env=test_env)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
