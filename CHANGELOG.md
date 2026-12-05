@@ -6,6 +6,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: the Go checks (`scripts/check-tests go` and `race`, and `scripts/check-windows`) run a
+  test that failed once more, alone, through `scripts/go-test-retry`; a test that then passes is reported as
+  `FLAKY` instead of failing the whole CI job, and a test that fails twice still fails it.
 - macOS and iOS now prepare, reduce, and retire routing geodata assets through `libXray`'s shared
   `prepareRoutingAssets` and `retireRoutingAssets` invoke methods using the single-directory 64-hex
   asset layout (`<rev>/geo*.original.dat`) and canonical `reductionStatus` values, migrating legacy
