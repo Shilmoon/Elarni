@@ -4,10 +4,12 @@ import 'package:country_flags/country_flags.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/server_locations.dart';
+import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
 import 'elarni_app_test.dart' show reveal;
@@ -259,6 +261,167 @@ void main() {
       }
       expect(ServerLocation.displayName('🇳🇱 Amsterdam 01'), 'Amsterdam 01');
       expect(ServerLocation.fromName('🇪🇺')?.name, 'European Union');
+    },
+  );
+
+  test(
+    'desktop snapshots batch serverLocation through domain and populate ServerLocation',
+    () {
+      addTearDown(() {
+        ServerLocation.clearCache();
+        appLocale = const Locale('en');
+      });
+      ServerLocation.clearCache();
+      final calls = <List<Object?>>[];
+      final catalog = DesktopCatalog(
+        DesktopCatalog.empty(),
+        (method, payload) async => throw StateError(method),
+        (operation, payload) => switch (operation) {
+          'serverLocation' => () {
+            final names = List<Object?>.from(payload['names']! as List);
+            calls.add(names);
+            return {
+              'schemaVersion': 1,
+              'locations': [
+                for (final name in names)
+                  switch (name) {
+                    'Custom label' => {
+                      'code': 'JP',
+                      'russianEntry': true,
+                      'displayName': 'Tokyo edge',
+                    },
+                    '🇪🇺' => {
+                      'code': 'EU',
+                      'russianEntry': false,
+                      'displayName': null,
+                    },
+                    _ => {
+                      'code': null,
+                      'russianEntry': false,
+                      'displayName': name,
+                    },
+                  },
+              ],
+            };
+          }(),
+          _ => throw StateError(operation),
+        },
+      );
+      Map<String, Object?> node(String id, String name) => {
+        'id': id,
+        'name': name,
+        'format': 'telegram',
+        'config': {'url': 'https://t.me/proxy?server=127.0.0.1&port=443&secret=00'},
+      };
+      catalog.putSource({
+        'id': 's1',
+        'name': 'One',
+        'format': 'source',
+        'status': 'ready',
+        'nodes': [node('n1', 'Custom label'), node('n2', '🇪🇺')],
+      });
+      catalog.putSource({
+        'id': 's2',
+        'name': 'Two',
+        'format': 'source',
+        'status': 'ready',
+        'nodes': [node('n3', 'Custom label')],
+      });
+      final snap = SubscriptionSnapshot.fromMap(catalog.snapshot());
+      // Distinct names across subscriptions are batched in one domain call.
+      expect(calls, hasLength(1));
+      expect(calls.single, unorderedEquals(['Custom label', '🇪🇺']));
+      // A repeated snapshot hits the catalog cache and makes no further calls.
+      catalog.snapshot();
+      expect(calls, hasLength(1));
+      // UI lookups read the domain-parsed metadata instead of re-parsing in Dart.
+      expect(snap.subscriptions.first.nodes.first.location?.code, 'JP');
+      expect(ServerLocation.fromName('Custom label')?.code, 'JP');
+      expect(ServerLocation.russianEntry('Custom label'), isTrue);
+      expect(ServerLocation.displayName('Custom label'), 'Tokyo edge');
+      // Flag-only display names localize dynamically with appLocale.
+      appLocale = const Locale('en');
+      expect(ServerLocation.displayName('🇪🇺'), 'European Union');
+      appLocale = const Locale('ru');
+      expect(ServerLocation.displayName('🇪🇺'), 'Европейский союз');
+    },
+  );
+
+  testWidgets(
+    'snapshots past the 8192-name cache cap keep the first server location in catalog and UI grouping',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() {
+        tester.binding.setSurfaceSize(null);
+        ServerLocation.clearCache();
+        appLocale = const Locale('en');
+      });
+      ServerLocation.clearCache();
+      // Confirm Dart fallback alone does not recognize CLDR "Türkiye", so TR must come from snapshot metadata.
+      expect(ServerLocation.fromName('Türkiye Istanbul'), isNull);
+      ServerLocation.clearCache();
+      final batchSizes = <int>[];
+      final catalog = DesktopCatalog(
+        DesktopCatalog.empty(),
+        (method, payload) async => throw StateError(method),
+        (operation, payload) => switch (operation) {
+          'serverLocation' => () {
+            final names = List<String>.from(payload['names']! as List);
+            batchSizes.add(names.length);
+            return {
+              'schemaVersion': 1,
+              'locations': [
+                for (final name in names)
+                  name == 'Türkiye Istanbul'
+                      ? {
+                          'code': 'TR',
+                          'russianEntry': false,
+                          'displayName': name,
+                        }
+                      : {
+                          'code': null,
+                          'russianEntry': false,
+                          'displayName': name,
+                        },
+              ],
+            };
+          }(),
+          _ => throw StateError(operation),
+        },
+      );
+      catalog.putSource({
+        'id': 's1',
+        'name': 'Large',
+        'format': 'source',
+        'status': 'ready',
+        'nodes': [
+          for (var i = 0; i < 8193; i++)
+            {
+              'id': 'n$i',
+              'name': i == 0 ? 'Türkiye Istanbul' : 'Server $i',
+              'format': 'telegram',
+              'config': {
+                'url': 'https://t.me/proxy?server=127.0.0.1&port=443&secret=00',
+              },
+            },
+        ],
+      });
+      final snapshot = SubscriptionSnapshot.fromMap(catalog.snapshot());
+      expect(batchSizes, [4096, 4096, 1]);
+      final first = snapshot.subscriptions.single.nodes.first;
+      final last = snapshot.subscriptions.single.nodes.last;
+      expect(first.location?.code, 'TR');
+      expect(last.location, isNotNull);
+      expect(ServerLocation.of(first)?.code, 'TR');
+      expect(ServerLocation.displayNameOf(first), 'Türkiye Istanbul');
+      // Group the snapshot in Home UI even after the global name cache evicted node #0.
+      final control = NoticeControl()..snapshot = snapshot;
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('country:s1:TR::all')), findsOneWidget);
+      expect(find.text('Türkiye Istanbul'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
     },
   );
 

@@ -453,7 +453,7 @@ struct RecoveryEditor: View {
       if value.policy != .fixed { next.automation.targets.append(.init(id: "secondary", url: url2, expectedStatus: status2, expectedBody: body2)) }
     }
     next.automation.subscriptionID = model.selected?.subscriptionID ?? ""
-    next.automation.russianEntryNodeIDs = value.nodeIDs.filter { id in model.nodes.first { $0.id == id }.map { ServerLocation.russianEntry($0.name) } == true }
+    next.automation.russianEntryNodeIDs = value.nodeIDs.filter { id in model.nodes.first { $0.id == id }.map { ServerLocation.russianEntry(for: $0) } == true }
     return next
   }
   /// `stay` is the switch saving itself with the page as it stands: the page stays open, and a refused switch goes back.

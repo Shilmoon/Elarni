@@ -174,6 +174,77 @@ final class ElarniTests: XCTestCase {
     for name in ["CF | Fast", "New Jersey 01", "Jersey City", "New Mexico", "Amsterdam", "Netherlands / Germany"] {
       XCTAssertNil(ServerLocation.fromName(name), name)
     }
+    ServerLocation.preload(["🇳🇱 Amsterdam 01", "🇪🇺", "🇷🇺 → 🇩🇪"])
+    XCTAssertEqual(ServerLocation.displayName("🇳🇱 Amsterdam 01"), "Amsterdam 01")
+    XCTAssertEqual(ServerLocation.displayName("🇪🇺"), ServerLocation.fromCode("EU")?.name)
+    XCTAssertEqual(ServerLocation.displayName("🇷🇺 → 🇩🇪"), "🇷🇺 → 🇩🇪")
+    XCTAssertTrue(ServerLocation.russianEntry("🇷🇺 → 🇩🇪"))
+    XCTAssertFalse(ServerLocation.russianEntry("🇳🇱 Amsterdam 01"))
+  }
+
+  @MainActor
+  func testServerListCacheUsesSnapshotLocationsPastCacheCapWithoutDomainCalls() throws {
+    let original = ServerLocation.requestDomain
+    defer {
+      ServerLocation.requestDomain = original
+      ServerLocation.clearCache()
+    }
+    var calls: [[String: Any]] = []
+    ServerLocation.requestDomain = { op, payload in
+      calls.append(payload)
+      return try original(op, payload)
+    }
+    ServerLocation.clearCache()
+
+    // 1) Snapshot nodes carrying raw["location"] need zero domain calls even past the 4096-entry cache cap.
+    let locatedNodes: [[String: Any]] = (0..<4097).map { index in
+      let name: String
+      let location: [String: Any]
+      switch index {
+      case 0:
+        name = "Türkiye Istanbul"
+        location = ["code": "TR", "russianEntry": false, "displayName": "Türkiye Istanbul"]
+      case 1:
+        name = "🇷🇺 → 🇩🇪"
+        location = ["code": NSNull(), "russianEntry": true, "displayName": "🇷🇺 → 🇩🇪"]
+      default:
+        name = "Server \(index)"
+        location = ["code": NSNull(), "russianEntry": false, "displayName": "Server \(index)"]
+      }
+      return ["id": "n-\(index)", "name": name, "protocol": "VLESS", "transport": "tcp", "security": "tls", "location": location]
+    }
+    let locatedSub = ServerSubscription(raw: ["id": "s1", "name": "Large", "status": "ready", "nodes": locatedNodes])
+    let cache = ServerListCache()
+    cache.update(.init(catalog: 1, filter: "all", order: "provider", favoritesFirst: false, pinned: [], latencies: [:]),
+      subscriptions: [locatedSub], probes: [:])
+    cache.update(.init(catalog: 1, filter: "country", order: "provider", favoritesFirst: false, pinned: [], latencies: [:]),
+      subscriptions: [locatedSub], probes: [:])
+    let turkey = try XCTUnwrap(cache.countries.first { $0.code == "TR" })
+    XCTAssertEqual(turkey.nodes.map(\.name), ["Türkiye Istanbul"])
+    XCTAssertEqual(cache.countries.first { $0.code == "other" }?.nodes.count, 4096)
+    let firstNode = try XCTUnwrap(locatedSub.nodes.first)
+    let chainNode = locatedSub.nodes[1]
+    XCTAssertEqual(ServerLocation.of(firstNode)?.code, "TR")
+    XCTAssertEqual(ServerLocation.displayName(for: firstNode), "Türkiye Istanbul")
+    XCTAssertTrue(ServerLocation.russianEntry(for: chainNode))
+    XCTAssertNil(ServerLocation.of(chainNode))
+    XCTAssertTrue(firstNode.matches(try XCTUnwrap(ServerLocation.of(firstNode)?.name), provider: "Large"))
+    XCTAssertEqual(calls.count, 0, "snapshot nodes with raw[\"location\"] must not call domain")
+
+    // 2) Fallback nodes omitting raw["location"] batch cleanly without single-name NSCache thrash past 4096.
+    ServerLocation.clearCache()
+    let unlocatedNodes: [[String: Any]] = (0..<4097).map { index in
+      ["id": "u-\(index)", "name": index == 0 ? "Türkiye Istanbul" : "Server \(index)",
+       "protocol": "VLESS", "transport": "tcp", "security": "tls"]
+    }
+    let unlocatedSub = ServerSubscription(raw: ["id": "s2", "name": "Unlocated", "status": "ready", "nodes": unlocatedNodes])
+    cache.update(.init(catalog: 2, filter: "country", order: "provider", favoritesFirst: false, pinned: [], latencies: [:]),
+      subscriptions: [unlocatedSub], probes: [:])
+    let fallbackTurkey = try XCTUnwrap(cache.countries.first { $0.code == "TR" })
+    XCTAssertEqual(fallbackTurkey.nodes.map(\.name), ["Türkiye Istanbul"])
+    let batchCounts = calls.compactMap { ($0["names"] as? [String])?.count }
+    XCTAssertEqual(batchCounts, [4096, 1], "expected exactly two batched domain calls with no single-name thrash")
+    XCTAssertEqual(calls.count, 2)
   }
 
   func testApplicationKeychainRoundTrip() throws {
@@ -3245,6 +3316,164 @@ final class ElarniTests: XCTestCase {
     try await model.delete(source)
   }
 
+  func testLegacyUUIDRoutingPlanAndReductionText() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-ios-migration-\(UUID())", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let routingRoot = dir.appendingPathComponent("Routing", isDirectory: true), assets = routingRoot.appendingPathComponent("Assets", isDirectory: true)
+    let routes = try RoutingStore(directory: routingRoot)
+    try routes.importProvider(#"{"Name":"Legacy iOS","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "source")
+    let uuidDerived = UUID().uuidString.lowercased(), uuidFull = UUID().uuidString.lowercased()
+    for rev in [uuidDerived, uuidFull] {
+      try FileManager.default.createDirectory(at: assets.appendingPathComponent(rev), withIntermediateDirectories: true)
+      try fixtureGeosite(category: "TEST", count: 1).write(to: assets.appendingPathComponent("\(rev)/geosite.dat"))
+    }
+    var cp = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+    var profiles = cp["profiles"] as! [[String: Any]]
+    profiles[0]["assetRevision"] = uuidDerived; profiles[0]["originalAssetRevision"] = uuidFull
+    profiles[0]["geofileStatus"] = "ready"; profiles[0]["reductionStatus"] = "reduced"; cp["profiles"] = profiles
+    try routes.restore(JSONSerialization.data(withJSONObject: cp))
+    let rev = try XCTUnwrap(try routes.runtimeRevision(subscriptionID: "source"))
+    func makePlan(_ own: String, backup: String) -> TunnelPlan {
+      TunnelPlan(schemaVersion: 1, secretRef: own, socksPort: 10890, mtu: 1500, dnsServers: ["198.18.0.1"], controlledRoutes: [],
+        staticHosts: [:], outboundFormat: .xrayProfile, fallbackAction: .proxy, routingRevision: rev.name, routingDigest: rev.digest,
+        assetRevision: uuidDerived, backend: .nativeTun2Proxy, settings: .defaults,
+        failover: TunnelFailover(servers: [backup], targets: ["https://check.example/204"],
+          members: [.init(routingRevision: rev.name, routingDigest: rev.digest, assetRevision: uuidDerived, sameGeofiles: true)]))
+    }
+    let running = makePlan("fixture.a", backup: "fixture.b")
+    try running.validate()
+    XCTAssertEqual(try running.assetDirectory(containerURL: { dir }), assets.appendingPathComponent(uuidDerived).path)
+    XCTAssertTrue(makePlan("fixture.b", backup: "fixture.a").adopts(running))
+    try routes.reclaimUnusedFiles(routeNames: [], assetRevisions: [])
+    XCTAssertTrue(FileManager.default.fileExists(atPath: assets.appendingPathComponent(uuidDerived).path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: assets.appendingPathComponent(uuidFull).path))
+    XCTAssertThrowsError(try TunnelPlan.validateRouting(revision: nil, digest: nil, assets: ".."))
+    XCTAssertEqual(RoutingProfile(raw: ["reductionStatus": "ready"]).reductionText, String(localized: "Reduced to the codes in use"))
+    XCTAssertEqual(RoutingProfile(raw: ["reductionStatus": "reduced"]).reductionText, String(localized: "Reduced to the codes in use"))
+    XCTAssertEqual(RoutingProfile(raw: ["reductionStatus": "fullFileFallback"]).reductionText,
+      String(localized: "Using complete files: reduction could not preserve every reference."))
+    XCTAssertEqual(RoutingProfile(raw: ["reductionStatus": "disabled"]).reductionText, String(localized: "Off"))
+    XCTAssertEqual(RoutingProfile(raw: [:]).reductionText, String(localized: "Off"))
+    XCTAssertEqual(RoutingProfile(raw: ["reductionStatus": "Using complete files: legacy"]).reductionText, "Using complete files: legacy")
+  }
+
+  func testPrepareLargeGeositeStaysWithinMemoryBudget() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-ios-large-geosite-\(UUID())", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let sourceFile = dir.appendingPathComponent("synthetic-85mb-geosite.dat")
+    FileManager.default.createFile(atPath: sourceFile.path, contents: nil)
+    let expectedKeptBytes: Int = try autoreleasepool {
+      var domains: [UInt8] = []; domains.reserveCapacity(1_100_000)
+      for i in 0..<48_000 { domains += pbField(0x12, [0x08, 0x02] + pbField(0x12, Array(String(format: "row%05d.example", i).utf8))) }
+      let h = try FileHandle(forWritingTo: sourceFile); defer { try? h.close() }
+      let kept = Data(pbField(0x0a, pbField(0x0a, Array("KEPT".utf8)) + domains)); try h.write(contentsOf: kept)
+      for idx in 1...84 { try h.write(contentsOf: Data(pbField(0x0a, pbField(0x0a, Array(String(format: "UNUSED%02d", idx).utf8)) + domains))) }
+      return kept.count
+    }
+    let totalBytes = try XCTUnwrap(sourceFile.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+    XCTAssertGreaterThanOrEqual(totalBytes, 85 * 1024 * 1024)
+    XCTAssertGreaterThanOrEqual(expectedKeptBytes, 1024 * 1024)
+
+    // Warm up Go runtime once before sampling baseline footprint.
+    let warmDir = dir.appendingPathComponent("warm", isDirectory: true), warmSeed = String(repeating: "0", count: 64)
+    try FileManager.default.createDirectory(at: warmDir.appendingPathComponent("Assets/\(warmSeed)"), withIntermediateDirectories: true)
+    try fixtureGeosite(category: "WARM", count: 1).write(to: warmDir.appendingPathComponent("Assets/\(warmSeed)/geosite.original.dat"))
+    let warmRoutes = try RoutingStore(directory: warmDir); warmRoutes.publishManaged = { try warmRoutes.publish($0) }
+    warmRoutes.prepareRoutingAssets = { var r = $0; r["previous"] = warmSeed; r["refresh"] = false; return try await RoutingResourceFetcher.prepareRoutingAssets(r) }
+    try warmRoutes.importProvider(#"{"Name":"Warm","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:warm"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "warm")
+    try await warmRoutes.prepareAssets(subscriptionID: "warm")
+
+    let server = try IOSAssetFixtureServer { _ in .file(sourceFile) }; defer { server.stop() }
+    let routingDir = dir.appendingPathComponent("routing", isDirectory: true)
+    let routes = try RoutingStore(directory: routingDir); routes.publishManaged = { try routes.publish($0) }
+    routes.prepareRoutingAssets = { try await server.prepare($0) }
+    try routes.importProvider(#"{"Name":"Large","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:kept"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#, subscriptionID: "source")
+    try await server.approve(url: "https://fixture.invalid/geosite.dat", name: "geosite")
+
+    let base = processFootprint(), sampler = FootprintPeak()
+    try await routes.prepareAssets(subscriptionID: "source")
+    let peakDelta = sampler.stop() - base
+    print(String(format: "iOS 85 MiB geosite prepare peak footprint delta: %.2f MiB (base=%.2f MiB)", Double(peakDelta) / 1_048_576, Double(base) / 1_048_576))
+    XCTAssertLessThan(peakDelta, 16 * 1024 * 1024, "85 MiB geosite prepare peak delta exceeded 16 MiB: \(peakDelta)")
+    let rev = try XCTUnwrap(try routes.runtimeRevision(subscriptionID: "source")?.assetRevision)
+    XCTAssertTrue(RoutingStore.isHexAssetRevision(rev))
+    XCTAssertEqual(try routingDir.appendingPathComponent("Assets/\(rev)/geosite.dat").resourceValues(forKeys: [.fileSizeKey]).fileSize, expectedKeptBytes)
+    XCTAssertEqual(try routingDir.appendingPathComponent("Assets/\(rev)/geosite.original.dat").resourceValues(forKeys: [.fileSizeKey]).fileSize, totalBytes)
+    XCTAssertEqual(((routes.snapshot()["profiles"] as? [[String: Any]])?.first)?["reductionStatus"] as? String, "ready")
+  }
+
+  func testPrepareRoutingAssetsCancellationCleansStageAndKeepsRecord() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-ios-cancel-\(UUID())", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let routingDir = dir.appendingPathComponent("routing", isDirectory: true), assetsDir = routingDir.appendingPathComponent("Assets", isDirectory: true)
+    let routes = try RoutingStore(directory: routingDir); routes.publishManaged = { try routes.publish($0) }
+    let smallSite = fixtureGeosite(category: "TEST", count: 1), downloadStarted = DispatchSemaphore(value: 0)
+    let server = try IOSAssetFixtureServer { $0.hasSuffix("/hang.dat") ? .hang(onStarted: { downloadStarted.signal() }) : .data(smallSite) }
+    defer { server.stop() }
+    routes.prepareRoutingAssets = { try await server.prepare($0) }
+    let baseProfile = #"{"Name":"Cancel test","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#
+    try routes.importProvider(baseProfile, subscriptionID: "source")
+    try await routes.prepareAssets(subscriptionID: "source")
+    let profileID = try XCTUnwrap(((routes.snapshot()["profiles"] as? [[String: Any]])?.first)?["id"] as? String)
+
+    // 1. Mid-download cancellation: stage is removed and record is unchanged.
+    try routes.importProvider(baseProfile.replacingOccurrences(of: "geosite.dat", with: "hang.dat"), subscriptionID: "source")
+    try await server.approve(url: "https://fixture.invalid/hang.dat", name: "geosite")
+    let beforeDl = try routes.checkpoint(), dirsBeforeDl = Set(try FileManager.default.contentsOfDirectory(atPath: assetsDir.path))
+    let dlTask = Task { @MainActor in _ = try await routes.refreshGeofiles(id: profileID, force: true) }
+    let started = await Task.detached { waitSemaphore(downloadStarted, seconds: 5) }.value
+    XCTAssertTrue(started)
+    dlTask.cancel()
+    do { _ = try await dlTask.value; XCTFail("mid-download cancel succeeded") } catch is CancellationError { }
+    XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: assetsDir.path)), dirsBeforeDl)
+    XCTAssertEqual(try routes.checkpoint(), beforeDl)
+
+    // 2. Mid-reduce cancellation: cancel once reduceFile creates geosite.dat while scanning 250k records.
+    let reduceDir = dir.appendingPathComponent("reduce-cancel", isDirectory: true), reduceAssets = reduceDir.appendingPathComponent("Assets", isDirectory: true)
+    let reduceRoutes = try RoutingStore(directory: reduceDir); reduceRoutes.publishManaged = { try reduceRoutes.publish($0) }
+    let prevHex = String(repeating: "7", count: 64), prevOrig = reduceAssets.appendingPathComponent("\(prevHex)/geosite.original.dat")
+    try FileManager.default.createDirectory(at: prevOrig.deletingLastPathComponent(), withIntermediateDirectories: true)
+    FileManager.default.createFile(atPath: prevOrig.path, contents: nil)
+    try smallSite.write(to: reduceAssets.appendingPathComponent("\(prevHex)/geosite.dat"))
+    try autoreleasepool {
+      let h = try FileHandle(forWritingTo: prevOrig); defer { try? h.close() }
+      let dom = pbField(0x12, [0x08, 0x02] + pbField(0x12, Array("x.example".utf8)))
+      var chunk = Data(); chunk.reserveCapacity(128 * 1024)
+      for idx in 0..<250_000 {
+        chunk.append(contentsOf: pbField(0x0a, pbField(0x0a, Array(String(format: "C%06d", idx).utf8)) + dom))
+        if chunk.count >= 65_536 { try h.write(contentsOf: chunk); chunk.removeAll(keepingCapacity: true) }
+      }
+      if !chunk.isEmpty { try h.write(contentsOf: chunk) }
+    }
+    try reduceRoutes.importProvider(baseProfile.replacingOccurrences(of: "geosite:test", with: "geosite:c249999"), subscriptionID: "source")
+    var cp = try JSONSerialization.jsonObject(with: reduceRoutes.checkpoint()) as! [String: Any]
+    var profiles = cp["profiles"] as! [[String: Any]]
+    profiles[0]["assetRevision"] = prevHex; profiles[0]["originalAssetRevision"] = prevHex
+    profiles[0]["geositeDownloadedSource"] = "https://fixture.invalid/geosite.dat"
+    profiles[0]["lastGeoRefresh"] = Date().timeIntervalSinceReferenceDate; profiles[0]["geofileStatus"] = "pending"; cp["profiles"] = profiles
+    try reduceRoutes.restore(JSONSerialization.data(withJSONObject: cp))
+
+    let lock = NSLock(); var reservedRev = ""; let reduceStarted = DispatchSemaphore(value: 0)
+    reduceRoutes.prepareRoutingAssets = { req in
+      lock.withLock { reservedRev = req["revision"] as? String ?? "" }; reduceStarted.signal()
+      return try await RoutingResourceFetcher.prepareRoutingAssets(req)
+    }
+    let beforeRed = try reduceRoutes.checkpoint(), dirsBeforeRed = Set(try FileManager.default.contentsOfDirectory(atPath: reduceAssets.path))
+    let redTask = Task { @MainActor in try await reduceRoutes.prepareAssets(subscriptionID: "source") }
+    let sawTarget = await Task.detached { () -> Bool in
+      guard waitSemaphore(reduceStarted, seconds: 5) else { return false }
+      let target = reduceAssets.appendingPathComponent("\(lock.withLock { reservedRev })/geosite.dat").path
+      let deadline = Date().addingTimeInterval(5)
+      while Date() < deadline { if FileManager.default.fileExists(atPath: target) { redTask.cancel(); return true }; usleep(200) }
+      redTask.cancel(); return false
+    }.value
+    do { try await redTask.value; XCTFail("mid-reduce cancel succeeded") } catch is CancellationError { }
+    XCTAssertTrue(sawTarget)
+    XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: reduceAssets.path)), dirsBeforeRed)
+    XCTAssertEqual(try reduceRoutes.checkpoint(), beforeRed)
+  }
+
   // Local imports join one local group, which an earlier run may have left behind.
   // Starting without it gives the test a group that holds only its own servers.
   private func importLocal(_ model: IOSAppModel, _ input: String) async throws -> ServerSubscription {
@@ -3688,5 +3917,89 @@ private final class CatalogFixture {
       try store.finishPublication(candidate)
     }
     return store
+  }
+}
+
+private func pbField(_ tag: UInt8, _ body: [UInt8]) -> [UInt8] {
+  var len = body.count, v: [UInt8] = []
+  while len >= 0x80 { v.append(UInt8(len & 0x7f | 0x80)); len >>= 7 }
+  return [tag] + v + [UInt8(len)] + body
+}
+private func waitSemaphore(_ s: DispatchSemaphore, seconds: Double) -> Bool { s.wait(timeout: .now() + seconds) == .success }
+
+private final class IOSAssetFixtureServer: @unchecked Sendable {
+  enum Reply { case data(Data), file(URL), hang(onStarted: () -> Void) }
+  private let listenFD: Int32, probeRoot: URL, lock = NSLock(), handler: (String) -> Reply
+  let port: UInt16
+  private var approved: [String: [String]] = [:]
+
+  init(_ handler: @escaping (String) -> Reply) throws {
+    self.handler = handler
+    probeRoot = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-ios-asset-probe-\(UUID())", isDirectory: true)
+    try FileManager.default.createDirectory(at: probeRoot, withIntermediateDirectories: true)
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw NSError(domain: "IOSAssetFixtureServer", code: 1) }
+    var one: Int32 = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
+      sin_port: 0, sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0,0,0,0,0,0,0,0))
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) } } == 0
+      && listen(fd, 16) == 0 && withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } } == 0
+    guard ok else { close(fd); throw NSError(domain: "IOSAssetFixtureServer", code: 2) }
+    listenFD = fd; port = UInt16(bigEndian: addr.sin_port)
+    Thread.detachNewThread { [weak self] in
+      while let self, case let c = accept(self.listenFD, nil, nil), c >= 0 { Thread.detachNewThread { self.handle(c) } }
+    }
+  }
+  func stop() { shutdown(listenFD, SHUT_RDWR); close(listenFD); try? FileManager.default.removeItem(at: probeRoot) }
+  private func rewrite(_ raw: String) -> String {
+    guard let url = URL(string: raw), let host = url.host, host != "127.0.0.1" else { return raw }
+    return "http://127.0.0.1:\(port)/\(host)\(url.path)"
+  }
+  func approve(url raw: String, name: String) async throws {
+    let target = rewrite(raw); if lock.withLock({ approved[target] != nil }) { return }
+    do {
+      _ = try await RoutingResourceFetcher.prepareRoutingAssets(["root": probeRoot.standardizedFileURL.path,
+        "revision": "", "previous": "", "files": [name: target], "selectors": [String](), "optional": [String](),
+        "reduce": false, "refresh": true, "file": "", "approvedChains": [String: [String]]()])
+    } catch let need as SubscriptionApprovalRequirement { lock.withLock { approved[target] = need.candidateChain } }
+  }
+  func prepare(_ request: [String: Any]) async throws -> [String: Any] {
+    var req = request, mapped: [String: String] = [:], chains: [String: [String]] = [:]
+    for (name, raw) in (request["files"] as? [String: String] ?? [:]).sorted(by: { $0.key < $1.key }) {
+      let target = rewrite(raw); mapped[name] = target; try await approve(url: raw, name: name)
+      if let c = lock.withLock({ approved[target] }) { chains[name] = c }
+    }
+    req["files"] = mapped; req["approvedChains"] = chains
+    return try await RoutingResourceFetcher.prepareRoutingAssets(req)
+  }
+  private func handle(_ c: Int32) {
+    defer { close(c) }
+    var one: Int32 = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    var raw = Data(), buf = [UInt8](repeating: 0, count: 4096)
+    while raw.range(of: Data("\r\n\r\n".utf8)) == nil && raw.count < 65_536 {
+      let n = recv(c, &buf, buf.count, 0); if n <= 0 { break }; raw.append(contentsOf: buf[0..<n])
+    }
+    let path = String(decoding: raw, as: UTF8.self).components(separatedBy: "\r\n").first?.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+    switch handler(path) {
+    case .hang(let onStarted): onStarted(); var s = [UInt8](repeating: 0, count: 64); while recv(c, &s, s.count, 0) > 0 {}
+    case .data(let body):
+      write(Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8), to: c); write(body, to: c)
+    case .file(let url):
+      guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) else { return }
+      let fd = open(url.path, O_RDONLY); guard fd >= 0 else { return }; defer { close(fd) }
+      write(Data("HTTP/1.1 200 OK\r\nContent-Length: \(size)\r\nConnection: close\r\n\r\n".utf8), to: c)
+      var chunk = [UInt8](repeating: 0, count: 65_536)
+      while true {
+        let n = read(fd, &chunk, chunk.count); if n < 0 && errno == EINTR { continue }; if n <= 0 { break }
+        if !chunk.withUnsafeBytes({ sendAll($0.baseAddress!, n, to: c) }) { break }
+      }
+    }
+  }
+  private func write(_ d: Data, to c: Int32) { if !d.isEmpty { d.withUnsafeBytes { _ = sendAll($0.baseAddress!, d.count, to: c) } } }
+  private func sendAll(_ p: UnsafeRawPointer, _ count: Int, to c: Int32) -> Bool {
+    var off = 0
+    while off < count { let n = send(c, p.advanced(by: off), count - off, 0); if n < 0 && errno == EINTR { continue }; if n <= 0 { return false }; off += n }
+    return true
   }
 }

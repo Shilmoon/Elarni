@@ -25,18 +25,14 @@ struct RoutingChipSheet: View {
 
   private var fitted: PresentationDetent { contentHeight > 0 ? .height(contentHeight + Self.barHeight) : .medium }
 
-  private var isPlain: Bool {
-    guard view?.field == "sites" else { return false }
-    guard let colon = rule.firstIndex(of: ":") else { return true }
-    return !["geosite", "ext", "ext-site", "ext-domain", "regexp", "domain", "full", "keyword", "dotless"].contains(rule[..<colon].lowercased())
-  }
+  private var isPlain: Bool { view?.plain == true }
 
   var body: some View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 12) {
           HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(view.map { RoutingWords.label($0.label) } ?? rule).font(.headline)
+            Text(view.map { RoutingWords.label($0) } ?? rule).font(.headline)
             if let size = RoutingWords.size(view?.list) { Text(size).font(.subheadline).foregroundStyle(AppPalette.secondary) }
           }
           if let examples { Text(examples).font(.subheadline.monospaced()).foregroundStyle(AppPalette.secondary).textSelection(.enabled) }
@@ -66,13 +62,16 @@ struct RoutingChipSheet: View {
     }
     .presentationDetents([fitted, .large], selection: $detent)
     .accessibilityIdentifier("routing.chipSheet")
-    .task {
+    .task(id: view?.plain) {
       // A read list shows its first entries; what is outside a list is said in words.
+      // The overview can arrive after the sheet opens: this runs again once it says whether the rule is plain.
       if view?.list != nil, let entries = try? await RoutingExplain.entries(rule: rule, files: files, limit: 4),
          entries.unread != true, entries.missing != true, let first = entries.examples, !first.isEmpty {
         examples = entries.inverted == true ? nil : (first + ((entries.count ?? 0) > first.count ? ["…"] : [])).joined(separator: " · ")
       }
-      if let meaning = try? await RoutingExplain.describe(rule: rule, files: files) { words = RoutingWords.meaning(meaning) }
+      let described = view?.plain == true ? nil : (try? await RoutingExplain.describe(rule: rule, files: files))
+      if Task.isCancelled { return }
+      if let meaning = RoutingWords.chipMeaning(rule: rule, view: view, described: described) { words = RoutingWords.meaning(meaning) }
     }
   }
 }
@@ -179,7 +178,7 @@ struct RoutingAddSheet: View {
       if Self.isLink(item) {
         guard addSource(item) else { error = String(localized: "No more downloaded lists fit in this profile."); return }
       } else {
-        add(item, found.isNetwork || item.lowercased().hasPrefix("ext-ip:"))
+        add(item, found.isNetwork)
       }
     }
     dismiss()

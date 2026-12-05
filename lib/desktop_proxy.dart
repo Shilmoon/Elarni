@@ -1197,6 +1197,15 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
         ? 'unsupported_profile'
         : 'invalid_profile',
   'subscriptionSchedule' => 'invalid_profile',
+  'routingOverview' || 'routingCheck' =>
+    error is ElarniDomainFailure && error.parseError
+        ? 'invalid_routing'
+        : 'native_unavailable',
+  'routingEntries' =>
+    error is ElarniDomainFailure && error.parseError
+        ? 'not_a_list_rule'
+        : 'native_unavailable',
+  'routingLists' || 'routingDescribe' => 'native_unavailable',
   _ => 'invalid_routing',
 };
 

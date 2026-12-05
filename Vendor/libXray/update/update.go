@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 )
 
@@ -117,7 +116,7 @@ func Select(sums, signature []byte, kind Kind, current string) (Package, error) 
 	if !Signed(sums, signature) {
 		return Package{}, errSignature
 	}
-	running, ok := versionNumbers(strings.SplitN(current, "+", 2)[0])
+	running, ok := ParseVersion(current)
 	if !ok {
 		return Package{}, errInvalid
 	}
@@ -144,43 +143,36 @@ func Select(sums, signature []byte, kind Kind, current string) (Package, error) 
 	if found == nil {
 		return Package{}, errMissing
 	}
-	offered, _ := versionNumbers(found.Version)
-	for index := range offered {
-		if offered[index] != running[index] {
-			if offered[index] < running[index] {
-				return Package{}, errNotNewer
-			}
-			return *found, nil
-		}
+	offered, ok := ParseVersion(found.Version)
+	if !ok {
+		return Package{}, errInvalid
 	}
-	return Package{}, errNotNewer
+	if !newer(offered, running) {
+		return Package{}, errNotNewer
+	}
+	found.Version = formatVersion(offered)
+	return *found, nil
 }
 
-func versionNumbers(version string) ([3]int, bool) {
-	var result [3]int
-	parts := strings.Split(version, ".")
-	if len(parts) != 3 {
-		return result, false
+func (p Package) checkFileDigest(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return errStorage
 	}
-	for index, part := range parts {
-		number, err := strconv.Atoi(part)
-		if err != nil || number < 0 || len(part) > 9 {
-			return result, false
-		}
-		result[index] = number
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return errStorage
 	}
-	return result, true
+	if hex.EncodeToString(hash.Sum(nil)) != p.SHA256 {
+		return errChecksum
+	}
+	return nil
 }
 
 // CheckFile reports whether the file at path is this package.
 func (p Package) CheckFile(path string) error {
-	file, err := os.Open(path)
-	if err != nil {
-		return errChecksum
-	}
-	defer file.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil || hex.EncodeToString(hash.Sum(nil)) != p.SHA256 {
+	if err := p.checkFileDigest(path); err != nil {
 		return errChecksum
 	}
 	return nil

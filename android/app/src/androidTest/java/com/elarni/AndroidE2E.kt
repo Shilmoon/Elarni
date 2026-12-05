@@ -1734,7 +1734,8 @@ class AndroidE2E {
         assertEquals("United States", locations.fromName("🇺🇸 New York")?.name)
         assertEquals("Amsterdam 01", locations.displayName("🇳🇱 Amsterdam 01"))
         // Home draws every location's flag; scripts/export-android-flags exports them.
-        JSONArray(ui.activity.assets.open("server-locations.json").bufferedReader().use { it.readText() }).objects().forEach { assertNotNull(it.string("code"), locations.flagImage(it.string("code"))) }
+        assertEquals(250, locations.codes.size)
+        locations.codes.forEach { assertNotNull(it, locations.flagImage(it)) }
     }
     @Test fun e_hexOnlyHostnamesAreNamesNotAddresses() {
         // These resolve; taken as addresses they skipped the physical network's resolver and lost an address family.

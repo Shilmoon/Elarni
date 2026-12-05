@@ -5357,6 +5357,16 @@
         }
       }
     },
+    "Not %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Кроме: %@"
+          }
+        }
+      }
+    },
     "Not checked, their contents are not read: %@" : {
       "localizations" : {
         "ru" : {

@@ -1,0 +1,86 @@
+{
+  "about": "Golden update feed cases shared across platforms (ported from test/update_check_test.dart and AndroidUIE2E.kt, plus strict X.Y.Z, +build, leading zeros, held and malformed-input cases).",
+  "cases": [
+    {"name": "Elarni form release", "body": "{\"version\":\"0.4.0\",\"url\":\"https://mirror.example/elarni/\"}", "current": "0.3.0", "expect": {"version": "0.4.0", "url": "https://mirror.example/elarni/", "newer": true, "newerThanHeld": false}},
+    {"name": "GitHub form uses tag_name and html_url instead of API url", "body": "{\"url\":\"https://api.github.com/repos/o/elarni/releases/1\",\"tag_name\":\"v0.4.1\",\"html_url\":\"https://github.com/o/elarni/releases/tag/v0.4.1\",\"assets\":[]}", "current": "0.4.0", "expect": {"version": "0.4.1", "url": "https://github.com/o/elarni/releases/tag/v0.4.1", "newer": true, "newerThanHeld": false}},
+    {"name": "GitHub form without assets key", "body": "{\"url\":\"https://api.github.com/repos/o/elarni/releases/1\",\"tag_name\":\"v0.4.1\",\"html_url\":\"https://github.com/o/elarni/releases/tag/v0.4.1\"}", "current": "0.4.0", "expect": {"version": "0.4.1", "url": "https://github.com/o/elarni/releases/tag/v0.4.1", "newer": true, "newerThanHeld": false}},
+    {"name": "not JSON", "body": "not json", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "JSON array body", "body": "[]", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "JSON null body", "body": "null", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "missing release page url", "body": "{\"version\":\"0.4.0\"}", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "http release page url rejected", "body": "{\"version\":\"0.4.0\",\"url\":\"http://mirror.example/\"}", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "javascript release page url rejected", "body": "{\"version\":\"0.4.0\",\"url\":\"javascript:alert(1)\"}", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "userinfo in release page url rejected", "body": "{\"version\":\"0.4.0\",\"url\":\"https://user:pass@mirror.example/\"}", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "empty hostname with port rejected", "body": "{\"version\":\"0.4.0\",\"url\":\"https://:443/\"}", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "non-numeric version rejected", "body": "{\"version\":\"next\",\"url\":\"https://mirror.example/\"}", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "numeric version type rejected", "body": "{\"version\":4,\"url\":\"https://mirror.example/\"}", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "non-string tag_name rejected without falling back to version", "body": "{\"tag_name\":42,\"version\":\"0.7.0\",\"html_url\":\"https://mirror.example/\",\"url\":\"https://mirror.example/\"}", "current": "0.6.0", "error": "update_feed_invalid"},
+    {"name": "null tag_name rejected without falling back to version", "body": "{\"tag_name\":null,\"version\":\"0.7.0\",\"url\":\"https://mirror.example/\"}", "current": "0.6.0", "error": "update_feed_invalid"},
+    {
+      "name": "GitHub assets use browser_download_url",
+      "body": "{\"tag_name\":\"v0.7.0\",\"html_url\":\"https://mirror.example/elarni/0.7.0\",\"assets\":[{\"name\":\"Elarni-0.7.0-x64.msi\",\"url\":\"https://api.github.com/repos/o/elarni/releases/assets/1\",\"browser_download_url\":\"https://mirror.example/elarni/Elarni-0.7.0-x64.msi\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://mirror.example/elarni/SHA256SUMS\"}]}",
+      "current": "0.6.0",
+      "expect": {
+        "version": "0.7.0", "url": "https://mirror.example/elarni/0.7.0", "newer": true, "newerThanHeld": false,
+        "assets": [
+          {"name": "Elarni-0.7.0-x64.msi", "url": "https://mirror.example/elarni/Elarni-0.7.0-x64.msi"},
+          {"name": "SHA256SUMS", "url": "https://mirror.example/elarni/SHA256SUMS"}
+        ]
+      }
+    },
+    {
+      "name": "GitHub assets skip http and missing browser_download_url (Android E2E case)",
+      "body": "{\"tag_name\":\"v998.0.0\",\"html_url\":\"https://github.com/o/elarni/releases/tag/v998.0.0\",\"assets\":[{\"name\":\"Elarni-998.0.0-1-android-arm64.apk\",\"browser_download_url\":\"https://github.com/o/elarni/releases/download/v998.0.0/Elarni-998.0.0-1-android-arm64.apk\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"http://github.com/o/elarni/releases/download/v998.0.0/SHA256SUMS\"},{\"name\":\"notes\"}]}",
+      "current": "0.6.6",
+      "expect": {
+        "version": "998.0.0", "url": "https://github.com/o/elarni/releases/tag/v998.0.0", "newer": true, "newerThanHeld": false,
+        "assets": [
+          {"name": "Elarni-998.0.0-1-android-arm64.apk", "url": "https://github.com/o/elarni/releases/download/v998.0.0/Elarni-998.0.0-1-android-arm64.apk"}
+        ]
+      }
+    },
+    {
+      "name": "Elarni assets skip malformed entries",
+      "body": "{\"version\":\"0.7.0\",\"url\":\"https://mirror.example/elarni/\",\"assets\":[{\"name\":\"elarni_0.7.0_amd64.deb\",\"url\":\"https://mirror.example/a\"},{\"name\":\"http\",\"url\":\"http://mirror.example/b\"},{\"name\":\"script\",\"url\":\"javascript:alert(1)\"},{\"name\":\"userinfo\",\"url\":\"https://u@mirror.example/u\"},{\"name\":\"\",\"url\":\"https://mirror.example/empty\"},{\"name\":7,\"url\":\"https://mirror.example/c\"},{\"url\":\"https://mirror.example/d\"},{\"name\":\"no address\"},\"https://mirror.example/e\",null]}",
+      "current": "0.6.0",
+      "expect": {
+        "version": "0.7.0", "url": "https://mirror.example/elarni/", "newer": true, "newerThanHeld": false,
+        "assets": [{"name": "elarni_0.7.0_amd64.deb", "url": "https://mirror.example/a"}]
+      }
+    },
+    {
+      "name": "Elarni single apk asset (Android E2E case)",
+      "body": "{\"version\":\"1.0.0\",\"url\":\"https://mirror.example/\",\"assets\":[{\"name\":\"a.apk\",\"url\":\"https://mirror.example/a.apk\"}]}",
+      "current": "0.6.6",
+      "expect": {
+        "version": "1.0.0", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false,
+        "assets": [{"name": "a.apk", "url": "https://mirror.example/a.apk"}]
+      }
+    },
+    {"name": "missing assets key leaves assets empty", "body": "{\"version\":\"0.7.0\",\"url\":\"https://mirror.example/\"}", "current": "0.6.0", "expect": {"version": "0.7.0", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false}},
+    {"name": "non-array assets value ignored", "body": "{\"version\":\"0.7.0\",\"url\":\"https://mirror.example/\",\"assets\":{}}", "current": "0.6.0", "expect": {"version": "0.7.0", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false}},
+    {"name": "assets omitted when release is not newer", "body": "{\"version\":\"0.6.0\",\"url\":\"https://mirror.example/\",\"assets\":[{\"name\":\"a.apk\",\"url\":\"https://mirror.example/a.apk\"}]}", "current": "0.6.0", "expect": {"version": "0.6.0", "url": "https://mirror.example/", "newer": false, "newerThanHeld": false}},
+    {"name": "numeric comparison 0.3.10 > 0.3.9", "body": "{\"version\":\"0.3.10\",\"url\":\"https://mirror.example/\"}", "current": "0.3.9", "expect": {"version": "0.3.10", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false}},
+    {"name": "v-prefixed version newer than current with +build", "body": "{\"version\":\"v0.4.0\",\"url\":\"https://mirror.example/\"}", "current": "0.3.6+9", "expect": {"version": "0.4.0", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false}},
+    {"name": "equal version ignoring current +build", "body": "{\"version\":\"0.3.6\",\"url\":\"https://mirror.example/\"}", "current": "0.3.6+9", "expect": {"version": "0.3.6", "url": "https://mirror.example/", "newer": false, "newerThanHeld": false}},
+    {"name": "older version 0.3.5 < 0.3.6", "body": "{\"version\":\"0.3.5\",\"url\":\"https://mirror.example/\"}", "current": "0.3.6", "expect": {"version": "0.3.5", "url": "https://mirror.example/", "newer": false, "newerThanHeld": false}},
+    {"name": "pre-release tag rejected", "body": "{\"version\":\"0.4.0-beta\",\"url\":\"https://mirror.example/\"}", "current": "0.3.6", "error": "update_feed_invalid"},
+    {"name": "empty version rejected", "body": "{\"version\":\"\",\"url\":\"https://mirror.example/\"}", "current": "0.3.6", "error": "update_feed_invalid"},
+    {"name": "two-part tag rejected under strict X.Y.Z grammar", "body": "{\"version\":\"0.3\",\"url\":\"https://mirror.example/\"}", "current": "0.3.0", "error": "update_feed_invalid"},
+    {"name": "two-part GitHub tag 0.7 rejected", "body": "{\"tag_name\":\"v0.7\",\"html_url\":\"https://mirror.example/\"}", "current": "0.6.0", "error": "update_feed_invalid"},
+    {"name": "four-part tag 1.2.3.4 rejected", "body": "{\"version\":\"1.2.3.4\",\"url\":\"https://mirror.example/\"}", "current": "0.6.0", "error": "update_feed_invalid"},
+    {"name": "+build in feed tag stripped to canonical X.Y.Z", "body": "{\"tag_name\":\"v0.7.0+1\",\"html_url\":\"https://mirror.example/0.7.0\"}", "current": "0.6.6", "expect": {"version": "0.7.0", "url": "https://mirror.example/0.7.0", "newer": true, "newerThanHeld": false}},
+    {"name": "+build in feed tag does not make equal version newer", "body": "{\"tag_name\":\"V0.7.0+99\",\"html_url\":\"https://mirror.example/0.7.0\"}", "current": "0.7.0", "expect": {"version": "0.7.0", "url": "https://mirror.example/0.7.0", "newer": false, "newerThanHeld": false}},
+    {"name": "empty +build suffix rejected", "body": "{\"version\":\"0.7.0+\",\"url\":\"https://mirror.example/\"}", "current": "0.6.0", "error": "update_feed_invalid"},
+    {"name": "leading zeros canonicalized to X.Y.Z", "body": "{\"tag_name\":\"v0.07.01\",\"html_url\":\"https://mirror.example/0.7.1\"}", "current": "0.7.0", "expect": {"version": "0.7.1", "url": "https://mirror.example/0.7.1", "newer": true, "newerThanHeld": false}},
+    {"name": "leading zeros equal to canonical current are not newer", "body": "{\"version\":\"00.07.00\",\"url\":\"https://mirror.example/\"}", "current": "0.7.0", "expect": {"version": "0.7.0", "url": "https://mirror.example/", "newer": false, "newerThanHeld": false}},
+    {"name": "nine-digit version parts accepted", "body": "{\"version\":\"999999999.0.0\",\"url\":\"https://mirror.example/\"}", "current": "0.6.6", "expect": {"version": "999999999.0.0", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false}},
+    {"name": "ten-digit version part rejected", "body": "{\"version\":\"1000000000.0.0\",\"url\":\"https://mirror.example/\"}", "current": "0.6.6", "error": "update_feed_invalid"},
+    {"name": "signed version part rejected", "body": "{\"version\":\"0.-7.0\",\"url\":\"https://mirror.example/\"}", "current": "0.6.6", "error": "update_feed_invalid"},
+    {"name": "held version superseded by newer release", "body": "{\"version\":\"0.7.1\",\"url\":\"https://mirror.example/\"}", "current": "0.6.6", "held": "0.7.0", "expect": {"version": "0.7.1", "url": "https://mirror.example/", "newer": true, "newerThanHeld": true}},
+    {"name": "held version equal to feed release is not superseded", "body": "{\"version\":\"0.7.0\",\"url\":\"https://mirror.example/\"}", "current": "0.6.6", "held": "0.7.0", "expect": {"version": "0.7.0", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false}},
+    {"name": "held version newer than feed release is not superseded", "body": "{\"version\":\"0.7.0\",\"url\":\"https://mirror.example/\"}", "current": "0.6.6", "held": "0.7.1", "expect": {"version": "0.7.0", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false}},
+    {"name": "unparseable held version leaves newerThanHeld false", "body": "{\"version\":\"0.7.0\",\"url\":\"https://mirror.example/\"}", "current": "0.6.6", "held": "not-a-version", "expect": {"version": "0.7.0", "url": "https://mirror.example/", "newer": true, "newerThanHeld": false}},
+    {"name": "invalid current version rejected as update_invalid", "body": "{\"version\":\"0.7.0\",\"url\":\"https://mirror.example/\"}", "current": "1.0", "error": "update_invalid"}
+  ]
+}

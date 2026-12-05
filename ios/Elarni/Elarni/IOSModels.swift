@@ -22,7 +22,7 @@ struct ServerNode: Identifiable {
   var groups: [[String: Any]] { raw["groups"] as? [[String: Any]] ?? [] }
   /// As on desktop and Android: name, country, protocol, transport, security or provider.
   func matches(_ search: String, provider: String) -> Bool {
-    search.isEmpty || [name, ServerLocation.fromName(name)?.name ?? "", protocolName, transport, security, provider]
+    search.isEmpty || [name, ServerLocation.of(self)?.name ?? "", protocolName, transport, security, provider]
       .contains { $0.localizedCaseInsensitiveContains(search) }
   }
 }
@@ -104,7 +104,8 @@ struct RoutingProfile: Identifiable {
   var reductionText: String {
     switch raw["reductionStatus"] as? String {
     case nil, "disabled": String(localized: "Off")
-    case "reduced": String(localized: "Reduced to the codes in use")
+    case "ready", "reduced": String(localized: "Reduced to the codes in use")
+    case "fullFileFallback": String(localized: "Using complete files: reduction could not preserve every reference.")
     case let message?: message
     }
   }
@@ -149,6 +150,10 @@ struct ExitResult {
     guard let named = ServerLocation.fromName(name), named.code != "EU", let exit = ServerLocation.fromCode(country), exit.code != named.code else { return nil }
     return (named, exit)
   }
+  func mismatch(for node: ServerNode) -> (named: ServerLocation, exit: ServerLocation)? {
+    guard let named = ServerLocation.of(node), named.code != "EU", let exit = ServerLocation.fromCode(country), exit.code != named.code else { return nil }
+    return (named, exit)
+  }
 }
 
 /// Home's servers as its three lists show them, rebuilt only when what they show changes.
@@ -180,6 +185,14 @@ struct ExitResult {
     builds += 1
     func score(_ node: ServerNode) -> Int { guard let p = probes[node.id], p.current(for: node), let ms = p.milliseconds else { return .max }; return ms }
     let ordered = subscriptions.filter { key.pinned.contains($0.id) } + subscriptions.filter { !key.pinned.contains($0.id) }
+    // Snapshot nodes already carry domain-parsed raw["location"]; batch-resolve only nodes without it.
+    let unlocated = ordered.flatMap(\.nodes).filter { ServerLocation.parsed(from: $0.raw) == nil }.map(\.name)
+    let fallbackLocations = unlocated.isEmpty ? [:] : ServerLocation.resolve(unlocated)
+    func location(of node: ServerNode) -> ServerLocation? {
+      if let entry = ServerLocation.parsed(from: node.raw) { return ServerLocation.location(for: entry) }
+      if let entry = fallbackLocations[node.name] { return ServerLocation.location(for: entry) }
+      return ServerLocation.fromName(node.name)
+    }
     let positions = Dictionary(ordered.flatMap(\.nodes).enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
     func sorted(_ nodes: [ServerNode]) -> [ServerNode] {
       nodes.sorted { a, b in
@@ -195,8 +208,8 @@ struct ExitResult {
       }
     }
     func grouped(_ nodes: [ServerNode], under source: String) -> [Country] {
-      Dictionary(grouping: nodes, by: { ServerLocation.fromName($0.name)?.code ?? "other" }).map { code, nodes in
-        Country(id: "\(source):\(code)", code: code, location: nodes.first.flatMap { ServerLocation.fromName($0.name) }, nodes: sorted(nodes))
+      Dictionary(grouping: nodes, by: { location(of: $0)?.code ?? "other" }).map { code, nodes in
+        Country(id: "\(source):\(code)", code: code, location: nodes.first.flatMap(location(of:)), nodes: sorted(nodes))
       }.sorted { a, b in
         if a.code == "other" { return false }; if b.code == "other" { return true }
         return (a.location?.name ?? "").localizedStandardCompare(b.location?.name ?? "") == .orderedAscending

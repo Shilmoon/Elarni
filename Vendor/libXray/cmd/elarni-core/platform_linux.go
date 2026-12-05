@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xtls/libxray/geo"
 	"golang.org/x/sys/unix"
 )
 
@@ -123,11 +124,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 			return nil, err, true
 		}
 		if method == "prepareRoutingAssets" {
-			var request assetRequest
-			if json.Unmarshal(payload, &request) != nil {
-				return nil, errors.New("invalid_assets"), true
-			}
-			data, err := prepareAssets(root, request, downloadAsset(request.Proxy))
+			data, err := prepareHelperAssets(root, payload)
 			return data, err, true
 		}
 		var request struct {
@@ -137,7 +134,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 			return nil, errors.New("invalid_assets"), true
 		}
 		// The interface names originals of revisions prepared before it read them.
-		return map[string]any{"root": root}, retireAssets(root, request.Keep), true
+		return map[string]any{"root": root}, geo.Retire(root, request.Keep, false), true
 	case "runXrayFromJson", "ping", "validateConfig", "profileHostMappings":
 		var request struct {
 			AssetRevision string `json:"assetRevision"`

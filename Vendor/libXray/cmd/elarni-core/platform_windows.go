@@ -19,6 +19,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xtls/libxray/geo"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 )
@@ -76,7 +77,7 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 		}
 		root = filepath.Join(root, "Elarni", "assets")
 		// The interface names originals of revisions prepared before it read them.
-		return map[string]any{"root": root}, retireAssets(root, request.Keep), true
+		return map[string]any{"root": root}, geo.Retire(root, request.Keep, false), true
 	case "runVPN":
 		data, err := runVPN(payload)
 		return data, err, true
@@ -152,15 +153,11 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 		}
 		return nil, nil, false
 	case "prepareRoutingAssets":
-		var request assetRequest
-		if json.Unmarshal(payload, &request) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
 		root, err := os.UserCacheDir()
 		if err != nil {
 			return nil, errors.New("assets_unavailable"), true
 		}
-		data, err := prepareAssets(filepath.Join(root, "Elarni", "assets"), request, downloadAsset(request.Proxy))
+		data, err := prepareHelperAssets(filepath.Join(root, "Elarni", "assets"), payload)
 		return data, err, true
 	case "acquireCatalog", "loadCatalog", "saveCatalog", "setAsideCatalog":
 		root, err := os.UserCacheDir()

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'platform_services.dart';
+import 'routing_explain.dart';
 import 'update_check.dart' show UpdateAsset;
 
 /// Connection recording exists only in builds made with
@@ -106,7 +107,7 @@ enum TunnelState {
 /// allows them is unknown (`sharing_refresh_required`).
 typedef BackupExclusion = ({String name, String reason});
 
-abstract interface class TunnelControl {
+abstract interface class TunnelControl implements RoutingExplain {
   void setImportListener(void Function(String? error)? listener);
   Future<SubscriptionSnapshot> setNodeFavorite(String nodeId, bool favorite);
 
@@ -775,6 +776,51 @@ final class NativeTunnelControl implements TunnelControl {
       'sourceId': sourceId,
     }),
   );
+
+  @override
+  Future<RoutingOverviewData> routingOverview({
+    required String profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    bool serverCarriesUdp = true,
+  }) async => RoutingOverviewData.fromMap(
+    await _mapResult('routingOverview', routingOverviewPayload(
+      profile: profile, files: files, serverCarriesUdp: serverCarriesUdp,
+    )),
+  );
+
+  @override
+  Future<RoutingCheckData> routingCheck({
+    String? profile,
+    GeoFilePaths files = GeoFilePaths.none,
+    required String target,
+    NetworkRoutes? routes,
+  }) async => RoutingCheckData.fromMap(
+    await _mapResult('routingCheck', routingCheckPayload(
+      profile: profile, files: files, target: target, routes: routes,
+    )),
+  );
+
+  @override
+  Future<RoutingListsData> routingLists([GeoFilePaths files = GeoFilePaths.none]) async =>
+      RoutingListsData.fromMap(await _mapResult('routingLists', routingListsPayload(files)));
+
+  @override
+  Future<RoutingEntriesData?> routingEntries(
+    GeoFilePaths files, String rule, {int limit = 4}
+  ) async {
+    try {
+      return RoutingEntriesData.fromMap(
+        await _mapResult('routingEntries', routingEntriesPayload(files, rule, limit: limit)),
+      );
+    } on PlatformException catch (error) {
+      if (error.code == 'not_a_list_rule') return null;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
+      RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
 
   @override
   Future<TunnelSettings> tunnelSettings() async =>
@@ -1844,6 +1890,40 @@ final class SubscriptionGroup {
   final List<String> notices;
 }
 
+/// Parsed provider location metadata produced by `elarni-domain`'s `serverLocation`.
+final class ParsedServerLocation {
+  const ParsedServerLocation({
+    this.code,
+    this.russianEntry = false,
+    this.displayName,
+  });
+
+  factory ParsedServerLocation.fromMap(Map<String, Object?> value) =>
+      ParsedServerLocation(
+        code: value['code'] is String && (value['code']! as String).isNotEmpty
+            ? value['code']! as String
+            : null,
+        russianEntry: value['russianEntry'] == true,
+        displayName: value['displayName'] as String?,
+      );
+
+  static final _cache = <String, ParsedServerLocation>{};
+
+  static ParsedServerLocation? lookup(String name) => _cache[name];
+
+  static void remember(String name, ParsedServerLocation parsed) {
+    // shortcut: drops the whole cache at a cap, enough for provider lists.
+    if (_cache.length >= 8192) _cache.clear();
+    _cache[name] = parsed;
+  }
+
+  static void clearCache() => _cache.clear();
+
+  final String? code;
+  final bool russianEntry;
+  final String? displayName;
+}
+
 final class SubscriptionNode {
   const SubscriptionNode({
     required this.id,
@@ -1861,35 +1941,44 @@ final class SubscriptionNode {
     this.lastSuccessAt,
     this.lastSuccessCurrent = false,
     this.probeKeys = const {},
+    this.location,
   });
 
-  factory SubscriptionNode.fromMap(Map<String, Object?> value) =>
-      SubscriptionNode(
-        id: value['id']! as String,
-        name: value['name']! as String,
-        protocol: value['protocol']! as String,
-        transport: value['transport']! as String,
-        security: value['security']! as String,
-        selected: value['selected']! as bool,
-        format: value['format'] as String? ?? 'xrayOutbound',
-        serverRouting: value['serverRouting'] == true,
-        ipPreference: value['ipPreference'] as String?,
-        favorite: value['favorite'] == true,
-        configurationRevision: value['configurationRevision'] as String?,
-        lastSuccessAt: (value['lastSuccessAt'] as num?)?.toDouble(),
-        lastSuccessCurrent: value['lastSuccessCurrent'] == true,
-        probeKeys: {
-          for (final key in value['probeKeys'] as List? ?? const [])
-            if (key is String) key,
-        },
-        groups: (value['groups'] as List<Object?>? ?? const [])
-            .map(
-              (item) => ProfileGroupChoice.fromMap(
-                Map<String, Object?>.from(item! as Map),
-              ),
-            )
-            .toList(),
-      );
+  factory SubscriptionNode.fromMap(Map<String, Object?> value) {
+    final name = value['name']! as String;
+    final rawLocation = value['location'];
+    final location = rawLocation is Map
+        ? ParsedServerLocation.fromMap(Map<String, Object?>.from(rawLocation))
+        : null;
+    if (location != null) ParsedServerLocation.remember(name, location);
+    return SubscriptionNode(
+      id: value['id']! as String,
+      name: name,
+      protocol: value['protocol']! as String,
+      transport: value['transport']! as String,
+      security: value['security']! as String,
+      selected: value['selected']! as bool,
+      format: value['format'] as String? ?? 'xrayOutbound',
+      serverRouting: value['serverRouting'] == true,
+      ipPreference: value['ipPreference'] as String?,
+      favorite: value['favorite'] == true,
+      configurationRevision: value['configurationRevision'] as String?,
+      lastSuccessAt: (value['lastSuccessAt'] as num?)?.toDouble(),
+      lastSuccessCurrent: value['lastSuccessCurrent'] == true,
+      probeKeys: {
+        for (final key in value['probeKeys'] as List? ?? const [])
+          if (key is String) key,
+      },
+      groups: (value['groups'] as List<Object?>? ?? const [])
+          .map(
+            (item) => ProfileGroupChoice.fromMap(
+              Map<String, Object?>.from(item! as Map),
+            ),
+          )
+          .toList(),
+      location: location,
+    );
+  }
 
   final String id;
   final String name;
@@ -1910,6 +1999,7 @@ final class SubscriptionNode {
   // The hosts a probe dials and the SNI its handshake names: tests that
   // share one are spaced (hashed on Apple platforms).
   final Set<String> probeKeys;
+  final ParsedServerLocation? location;
   String get revision => configurationRevision ?? id;
   bool get isVPN => format != 'telegram';
 }

@@ -70,6 +70,8 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     // Rule groups: a group's rules are its site rules then its network rules, each once.
     fun list(key: String) = profile.strings(key)
     fun rules(action: PathAction) = (list(key(action, false)) + list(key(action, true))).distinct()
+    /** [action]'s site rules as a set: read once per group, it tells which stored field ("sites" or "ips") holds a rule. */
+    fun sites(action: PathAction) = list(key(action, false)).toSet()
     val order: List<PathAction> get() = RoutingChanges.routeOrder(profile)
     /** Moves [action] by [step] in the order: up is -1. */
     fun shift(action: PathAction, step: Int): RoutingDraft {

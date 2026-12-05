@@ -3,7 +3,8 @@ import 'dart:typed_data';
 
 import 'geodata.dart';
 import 'idna_nfc.dart';
-import 'routing_overview.dart' show RuleAction, RuleGroup, RoutingRules;
+import 'routing_overview.dart'
+    show ProfileResolver, RuleAction, RuleGroup, RoutingRules;
 
 /// A rule that matches what is checked, and the group it is in.
 typedef RuleHit = ({RuleAction action, String rule});
@@ -1085,4 +1086,29 @@ String _rangeText(Uint8List first, Uint8List last) {
   }
   return '${InternetAddress.fromRawAddress(first).address}–'
       '${InternetAddress.fromRawAddress(last).address}';
+}
+
+/// Where the lookups of the resolver at [index] of [rules] go, as the core
+/// routes them (native/elarni-domain/src/compiler.rs): a first resolver asked
+/// over UDP, and one named by its host, always take the server; one at an
+/// address follows the rules, as Xray dials it at that address and no site
+/// rule takes an address. Null while that cannot be told.
+RuleAction? resolverRoute(
+  RoutingRules rules,
+  int index,
+  ProfileResolver resolver, {
+  required bool serverCarriesUdp,
+  required GeoEntries? Function(ListKind kind, String code) entries,
+}) {
+  final udp = resolver.type == 'DoU';
+  final host = udp
+      ? resolver.address
+      : Uri.tryParse(resolver.address)?.host ?? '';
+  final address = InternetAddress.tryParse(host);
+  // An HTTP server carries no UDP: those lookups follow the rules too.
+  if (udp && index == 0 && serverCarriesUdp) return RuleAction.proxy;
+  if (!udp && address == null && host.isNotEmpty) return RuleAction.proxy;
+  if (address == null) return null;
+  final check = checkRoute(address.address, rules, entries);
+  return check == null || check.unchecked.isNotEmpty ? null : check.action;
 }

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:country_flags/country_flags.dart';
 import 'package:elarni/country_names.dart';
 import 'package:elarni/strings.dart';
@@ -44,5 +46,38 @@ void main() {
     expect(countryName('nl'), countryName('NL'));
     expect(countryName('ZZ'), isNull);
     expect(countryName('private'), isNull);
+  });
+
+  test('every ISO country code in Rust routing_explain COUNTRIES has EN and RU names', () {
+    final source = File(
+      'native/elarni-domain/src/routing_explain.rs',
+    ).readAsStringSync();
+    final match = RegExp(
+      r'const COUNTRIES:\s*\[&str;\s*(\d+)\]\s*=\s*\[(.*?)\];',
+      dotAll: true,
+    ).firstMatch(source);
+    expect(match, isNotNull, reason: 'COUNTRIES array must exist in routing_explain.rs');
+
+    final declaredCount = int.parse(match![1]!);
+    final codes = [
+      for (final code in RegExp(r'"([A-Z]{2})"').allMatches(match[2]!)) code[1]!,
+    ];
+    expect(codes.length, declaredCount);
+    expect(codes.length, 257);
+    expect(codes.toSet().length, codes.length);
+
+    final missing = <String>[];
+    for (final language in const ['en', 'ru']) {
+      appLocale = Locale(language);
+      for (final code in codes) {
+        final name = countryName(code);
+        if (name == null ||
+            name.trim().isEmpty ||
+            countryName(code.toLowerCase()) != name) {
+          missing.add('$language:$code');
+        }
+      }
+    }
+    expect(missing, isEmpty);
   });
 }

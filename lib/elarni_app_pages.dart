@@ -178,7 +178,7 @@ extension _HomePages on _ElarniHomeState {
           (node) =>
               _search.isEmpty ||
               group.name.toLowerCase().contains(_search) ||
-              '${node.name} ${ServerLocation.fromName(node.name)?.name ?? ''} ${node.protocol} ${node.transport} ${node.security}'
+              '${node.name} ${ServerLocation.of(node)?.name ?? ''} ${node.protocol} ${node.transport} ${node.security}'
                   .toLowerCase()
                   .contains(_search),
         )
@@ -1129,7 +1129,10 @@ extension _HomePages on _ElarniHomeState {
       case ProfileAction.details:
         _showRoutingDetails(profile.id);
       case ProfileAction.refresh:
-        _runRouting(() => control.refreshRoutingGeofiles(profile.id));
+        _runRouting(
+          () => control.refreshRoutingGeofiles(profile.id),
+          clearExplain: true,
+        );
       case ProfileAction.share:
         _shareRouting(profile);
       case ProfileAction.export:
@@ -1558,7 +1561,7 @@ extension _HomePages on _ElarniHomeState {
           Text(
             _selectedNode == null
                 ? l10n.chooseServer
-                : ServerLocation.displayName(_selectedNode!.name),
+                : ServerLocation.displayNameOf(_selectedNode!),
             key: const Key('selected-server-name'),
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.headlineLarge?.copyWith(
@@ -1660,7 +1663,7 @@ extension _HomePages on _ElarniHomeState {
     final exitCountry = exit == null
         ? null
         : ServerLocation.fromCode(exit.exitCountry!);
-    final named = ServerLocation.fromName(node.name);
+    final named = ServerLocation.of(node);
     final dark = Theme.of(context).brightness == Brightness.dark;
     void toggleSelected() => _set(() {
       if (!_selectedServers.remove(node.id)) _selectedServers.add(node.id);
@@ -1786,12 +1789,8 @@ extension _HomePages on _ElarniHomeState {
                             )
                           : subscriptionView
                           ? Tooltip(
-                              message:
-                                  ServerLocation.fromName(node.name)?.name ??
-                                  l10n.unknownLocation,
-                              child: LocationFlag(
-                                location: ServerLocation.fromName(node.name),
-                              ),
+                              message: named?.name ?? l10n.unknownLocation,
+                              child: LocationFlag(location: named),
                             )
                           : IconButton(
                               key: ValueKey('favorite:${node.id}'),
@@ -1815,7 +1814,7 @@ extension _HomePages on _ElarniHomeState {
                               children: [
                                 Flexible(
                                   child: Text(
-                                    ServerLocation.displayName(node.name),
+                                    ServerLocation.displayNameOf(node),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(fontSize: 16),
@@ -1838,7 +1837,7 @@ extension _HomePages on _ElarniHomeState {
                               children: [
                                 Flexible(
                                   child: Text(
-                                    ServerLocation.displayName(node.name),
+                                    ServerLocation.displayNameOf(node),
                                     style: const TextStyle(fontSize: 16),
                                     // A wrapped name keeps the flag beside it.
                                     textWidthBasis: TextWidthBasis.longestLine,
@@ -1859,7 +1858,7 @@ extension _HomePages on _ElarniHomeState {
                               ],
                             )
                           : Text(
-                              ServerLocation.displayName(node.name),
+                              ServerLocation.displayNameOf(node),
                               style: const TextStyle(fontSize: 16),
                             ),
                       subtitle: Padding(
@@ -1915,7 +1914,7 @@ extension _HomePages on _ElarniHomeState {
                                 padding: const EdgeInsets.only(top: 4),
                                 child: Text(
                                   l10n.exitMismatch(
-                                    ServerLocation.displayName(node.name),
+                                    ServerLocation.displayNameOf(node),
                                     named.name,
                                     exitCountry.name,
                                   ),
@@ -2220,7 +2219,7 @@ extension _HomePages on _ElarniHomeState {
     for (final group
         in subscription == null ? _displayGroups() : [subscription]) {
       for (final node in _displayNodes(group)) {
-        final location = ServerLocation.fromName(node.name);
+        final location = ServerLocation.of(node);
         final code = location?.code ?? 'other';
         countries[code] = location;
         (byCountry[code] ??= []).add((node: node, group: group));
@@ -2785,7 +2784,7 @@ extension _HomePages on _ElarniHomeState {
       for (final node in group.nodes)
         if ((!_subscriptionFavorites || node.favorite) &&
             (search.isEmpty ||
-                '${node.name} ${ServerLocation.fromName(node.name)?.name ?? ''} ${node.protocol} ${node.transport} ${node.security}'
+                '${node.name} ${ServerLocation.of(node)?.name ?? ''} ${node.protocol} ${node.transport} ${node.security}'
                     .toLowerCase()
                     .contains(search)))
           node,
@@ -3130,7 +3129,7 @@ extension _HomePages on _ElarniHomeState {
 
   /// The country a server's name names, or 'other' for none.
   static String _locationKey(SubscriptionNode node) =>
-      ServerLocation.fromName(node.name)?.code ?? 'other';
+      ServerLocation.of(node)?.code ?? 'other';
 
   /// The countries of all servers by name, with servers without one last.
   List<String> _serverLocations() {
@@ -3333,7 +3332,7 @@ extension _HomePages on _ElarniHomeState {
           Padding(
             padding: const EdgeInsets.only(top: 8),
             child: Tooltip(
-              message: ServerLocation.displayName(last.name),
+              message: ServerLocation.displayNameOf(last),
               child: TextButton.icon(
                 key: const Key('use-last-successful'),
                 onPressed: _profileEditsDisabled

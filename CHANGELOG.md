@@ -6,6 +6,52 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- macOS and iOS now prepare, reduce, and retire routing geodata assets through `libXray`'s shared
+  `prepareRoutingAssets` and `retireRoutingAssets` invoke methods using the single-directory 64-hex
+  asset layout (`<rev>/geo*.original.dat`) and canonical `reductionStatus` values, migrating legacy
+  UUID asset directories lazily on first preparation without re-downloading. Downgrading from the
+  new layout to older builds is unsupported.
+- Reusing a stored geofile original across routing asset revisions now hard-links the file into the
+  staged revision (falling back to a synced copy when the filesystem does not allow hard links) and
+  short-circuits `sameFile` when both paths share an inode, avoiding copying and re-reading large
+  originals on rule edits.
+- For contributors: geodata asset preparation and retirement now live in `Vendor/libXray/geo`
+  and are exposed through `libXray` `invoke` (`prepareRoutingAssets` and `retireRoutingAssets`),
+  with root containment, symlink refusal, pre-allocation record bounds, cancellation checks and
+  canonical `reductionStatus` constants.
+- Server location parsing from provider names now runs in `elarni-domain`'s shared
+  `serverLocation` operation (with batching and caching) across Desktop, iOS, and Android,
+  removing the duplicate platform parsers; Android now localizes country names to the app's
+  language instead of showing English only.
+- For contributors: the core reads and compares update feeds (`update.ParseFeed`, `update.Check`,
+  `update.Permanent`, `share.CheckUpdate`, `checkUpdate` on the FFI and `elarni-core` protocols)
+  over HTTPS with private-address and redirect checks, canonical `X.Y.Z` versions shared with
+  `update.Select`, and a 200-asset cap.
+- For contributors: desktop Routing Editor (`lib/routing_rules_editor.dart`, `lib/routing_editor.dart`,
+  `lib/routing_rule_text.dart`) completes migration to `RoutingExplainClient` / `LatestRequest`:
+  typed-rule explain, async `_addTyped`, chip details popovers (`routingEntries`/`routingDescribe`),
+  list picker (`routingLists`), and `RuleCheckPanel` (`routingCheck`), removing the last live uses
+  of `ProfileLists`, `GeodataSource`, `ListEntries`, `isNetworkRule`, and `isPlainRule`.
+- For contributors: desktop Routing Editor (`lib/routing_editor.dart`, `lib/routing_rules_editor.dart`,
+  `lib/elarni_app_editors.dart`) now reads draft overviews asynchronously via settled
+  `LatestRequest<RoutingOverviewData>` on `RoutingExplainClient`, rendering rule chips from an
+  accumulated `(RuleField, String)` labels map, overlaps via `OverlapBadge.view`, DNS resolver
+  routes/second-resolver from `overview.dns`, and `describeChanges` via `nameOf` without sync
+  `findOverlaps`, `resolverRoute`, or `RoutingRules.tryParse` on draft edits.
+- For contributors: desktop Routing Overview (`lib/routing_overview.dart`, `lib/elarni_app.dart`)
+  now reads rules, overlaps, DNS, picker rule counts, and site/address checks asynchronously
+  through an app-lifetime `RoutingExplainClient` and `LatestRequest` using `elarni-domain` DTOs
+  (dropping `ProfileListsLoader`, `ListEntries`, `GeodataSource`, `checkRoute`, and `findOverlaps`
+  from the overview page, with graceful `checkReading`/`checkUnreadable` degradation).
+- For contributors: desktop gains `RoutingExplainClient` (32-entry LRU cache with synchronous
+  `peek*`, in-flight deduplication, single-flight FIFO serialization, and `invalid_routing`-only
+  error caching), `LatestRequest<V>` (settle debounce, parked latest-wins, generation/key guards),
+  DTO rule-text helpers and `effectiveRoutes` in `lib/routing_rule_text.dart`, and the
+  `checkUnreadable` localization (en/ru) ahead of wiring the Routing UI.
+- For contributors: desktop `TunnelControl` implements the pure-Dart `RoutingExplain` transport
+  (`routingOverview`, `routingCheck`, `routingLists`, `routingEntries`, `routingDescribe`) wired
+  to `elarni-domain` on Windows, Linux (`DesktopProxy`) and macOS (`TunnelMethodChannel`), ahead
+  of catalog initialization and with golden-fixture replay in `FakeTunnelControl`.
 - The DTLS library that the core's STUN code brings along is updated to pion/dtls 3.1.14. All
   platforms.
 - **Server tests make fewer connections to one server in a row.** Choosing the fastest server
@@ -224,6 +270,14 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Rust tests and other development builds keep only line tables for debugging
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+- For contributors: `elarni-domain`'s `profileEndpoints` response now returns normalized
+  `probeLanes` directly, and Desktop (Dart), macOS/iOS (Swift), and Android (Kotlin) consume it
+  instead of maintaining separate RFC-6901 JSON Pointer and SNI extraction helpers.
+- For contributors: `elarni-domain` now pins a golden routing-explain fixture
+  (`native/elarni-domain/tests/fixtures/routing_explain.json`, regenerable with
+  `ELARNI_UPDATE_FIXTURES=1`) covering all five explain operations, ports the remaining Dart
+  `rule_check_test` IDNA, trailing-dot, prefix-case and uncertainty cases to Rust, and aligns
+  `check_target` (`wire_name`) with `punycode_site`'s UTS #46 case folding.
 - For contributors: hardened release publication, CI supply-chain pinning, and test gates —
   `scripts/release_draft.py` cryptographically verifies `SHA256SUMS.sig` against the pinned Ed25519
   public keys in `Vendor/libXray/update/update.go`, validates updater filenames and APK
@@ -242,6 +296,21 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Security and supply-chain alerts: updated `Vendor/libXray` to `github.com/pion/dtls/v3` `v3.1.14`
+  (clearing `CVE-2026-135389` and `CVE-2026-135390`), aligned all Go vendor module manifests on Go
+  1.27.4 with `golang.org/x/crypto` `v0.60.0`, `golang.org/x/net` `v0.63.0`, `golang.org/x/text`
+  `v0.44.0`, and `github.com/klauspost/compress` `v1.20.2`, replaced yanked `pin-project-lite`
+  `0.2.17` with `0.2.19` in `Cargo.lock`, and sanitized response headers in
+  `macos/Checks/SubscriptionFixture.py` against HTTP response splitting.
+- Android: update feed checks now run through the core (`checkUpdate`) instead of the subscription
+  fetcher, using the core's strict `X.Y.Z` version comparison and HTTPS/private-address rules;
+  permanent update download refusals (`update_*` and `approval_required`) are now returned as
+  refusals instead of being masked into generic errors, so a refused release keeps its release-page
+  link and is no longer re-downloaded every hour.
+- Routing explain (`elarni-domain`, iOS, Android): inverted `geoip:` rules (`!geoip:ru`, `geoip:!ru`)
+  now label the underlying country or list as "Not <name>" instead of raw text, `routingCheck`
+  strips a trailing IDNA full stop (`。`, `．`, `｡`), `routingDescribe` reports `kind` on `ext:` /
+  `ext-ip:` rules, and `routingOverview` reports `plain` using Xray's case-sensitive prefixes.
 - Xray-core runtime and transports: bounded TLS/dispatcher sniffer caching to 64 KiB even on a
   single oversized batch while preserving FIFO overflow and data-with-EOF reads; failed closed when
   `disableSystemRoot` or custom roots fail to load, isolated persistent per-policy session caches
