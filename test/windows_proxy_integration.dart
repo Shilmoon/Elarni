@@ -4,7 +4,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_test/flutter_test.dart' hide test;
+import 'package:flutter_test/flutter_test.dart' as flutter_test show test;
 import 'package:elarni/connection_support.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/desktop_catalog.dart';
@@ -20,6 +21,18 @@ const body = 'elarni-windows-loopback-fixture';
 
 // scripts/check-windows runs at most 8 shards, each a process of its own.
 const _shard = int.fromEnvironment('ELARNI_TEST_SHARD') % 8;
+const _shards = int.fromEnvironment('ELARNI_TEST_SHARDS', defaultValue: 1);
+var _declared = 0;
+
+/// package:test's test, declared only in the shard whose turn it is: the shards take the tests one by one in the
+/// order this file declares them. Its own --total-shards gives each shard a run of neighbours instead, and the
+/// slow failover and path-change tests, which stand together here, then all fell to one shard (5:40 against
+/// 1:15-1:34 for the other three on the Windows runner, 2026-12-05).
+void test(Object description, dynamic Function() body, {Timeout? timeout, Object? skip}) {
+  if (_declared++ % _shards == _shard % _shards) {
+    flutter_test.test(description, body, timeout: timeout, skip: skip);
+  }
+}
 final _ports = [for (var i = 0; i < 1000; i++) 12000 + _shard * 1000 + i]
   ..shuffle();
 

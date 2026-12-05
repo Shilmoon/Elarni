@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -395,5 +396,117 @@ func TestHealthFastReplyBeforeWriteCompletionDoesNotMarkConnectionWaiting(t *tes
 	span.AddAfter(seq, 12)
 	if view := health.View(time.Time{}); view.Asked.IsZero() {
 		t.Fatal("AddAfter without intervening read did not mark connection waiting")
+	}
+}
+
+// answeringConn is a connection whose server answers while a write to it is still under way, as a
+// server on loopback does before the writing goroutine counts what it wrote.
+type answeringConn struct {
+	net.Conn
+	answer func()
+}
+
+func (c answeringConn) Write(b []byte) (int, error) {
+	c.answer()
+	return len(b), nil
+}
+
+// An answer that comes while the write that asked for it is under way answers it: whichever way
+// the bytes leave, the connection waits for nothing after, and an idle connection is not ended as
+// stalled for it. A write that nothing answered still waits from when it began.
+func TestHealthTakesAnAnswerThatCameWhileTheWriteWasUnderWay(t *testing.T) {
+	writes := map[string]func(net.Conn) error{
+		"connection": func(connection net.Conn) error {
+			_, err := connection.Write([]byte("request"))
+			return err
+		},
+		"one buffer": func(connection net.Conn) error {
+			return buf.NewWriter(connection).WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("request"))})
+		},
+		"several buffers": func(connection net.Conn) error {
+			return buf.NewWriter(connection).WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("head")), buf.FromBytes([]byte("body"))})
+		},
+		"buffered flush": func(connection net.Conn) error {
+			writer := buf.NewBufferedWriter(buf.NewWriter(connection))
+			if _, err := writer.Write([]byte("header and request")); err != nil {
+				return err
+			}
+			return writer.SetBuffered(false)
+		},
+	}
+	for name, write := range writes {
+		t.Run(name, func(t *testing.T) {
+			health := &Health{}
+			near, far := net.Pipe()
+			t.Cleanup(func() {
+				_ = near.Close()
+				_ = far.Close()
+			})
+			var connection *stat.CounterConnection
+			answered := true
+			conn := answeringConn{Conn: near, answer: func() {
+				if answered {
+					connection.ReadCounter.Add(int64(len("answer")))
+				}
+			}}
+			connection = health.watch(context.Background(), conn, nil, nil, false).(*stat.CounterConnection)
+			if err := write(connection); err != nil {
+				t.Fatal(err)
+			}
+			if view := health.View(time.Time{}); !view.Asked.IsZero() {
+				t.Fatalf("the server answered during the write and still owes: %+v", view)
+			}
+			if closed := health.CloseStalledOlderThan(time.Now().Add(time.Hour), 0, false); closed != 0 {
+				t.Fatalf("%d answered connections were ended as stalled", closed)
+			}
+
+			answered = false
+			began := time.Now()
+			if err := write(connection); err != nil {
+				t.Fatal(err)
+			}
+			done := time.Now()
+			if asked := health.View(time.Time{}).Asked; asked.Before(began) || asked.After(done) {
+				t.Fatalf("an unanswered write from %v to %v waits since %v", began, done, asked)
+			}
+		})
+	}
+}
+
+// heldConn's writes wait to be let go, so that two are under way at once.
+type heldConn struct {
+	net.Conn
+	entered, release chan struct{}
+}
+
+func (c heldConn) Write(b []byte) (int, error) {
+	c.entered <- struct{}{}
+	<-c.release
+	return len(b), nil
+}
+
+// Each write waits from when it began: an answer that came after two writes to one connection began
+// answers both, whichever ends first.
+func TestHealthTakesAnAnswerToWritesThatOverlapped(t *testing.T) {
+	health := &Health{}
+	near, far := net.Pipe()
+	t.Cleanup(func() {
+		_ = near.Close()
+		_ = far.Close()
+	})
+	conn := heldConn{Conn: near, entered: make(chan struct{}), release: make(chan struct{})}
+	connection := health.watch(context.Background(), conn, nil, nil, false).(*stat.CounterConnection)
+	var writes sync.WaitGroup
+	for range 2 {
+		writes.Go(func() { _, _ = connection.Write([]byte("request")) })
+	}
+	<-conn.entered
+	<-conn.entered
+	connection.ReadCounter.Add(int64(len("answer")))
+	conn.release <- struct{}{}
+	conn.release <- struct{}{}
+	writes.Wait()
+	if view := health.View(time.Time{}); !view.Asked.IsZero() {
+		t.Fatalf("the server answered both writes and still owes: %+v", view)
 	}
 }

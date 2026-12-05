@@ -105,6 +105,16 @@ class Decision(unittest.TestCase):
         self.assertIn('runner elarni-windows-vm is busy', message)
         self.assertIn('waits for a slot here', message)
 
+    def test_runners_and_jobs_off_the_server_do_not_keep_the_run_here(self):
+        # The Mac's runner and the one in WSL are elsewhere: their work leaves the server free.
+        mac = dict(runner('elarni-mac', busy=True), labels=[{'name': 'self-hosted'}, {'name': 'elarni-mac'}])
+        wsl = dict(runner('elarni-linux-wsl', busy=True), labels=[{'name': 'self-hosted'}, {'name': 'elarni-linux-native'}])
+        runs = [{'databaseId': 7, 'workflowName': 'Development checks', 'status': 'queued'}]
+        jobs = {7: [job('macos-26 swift and ios', 'queued', 'self-hosted', 'elarni-mac'),
+                    job('linux checks', 'in_progress', 'self-hosted', 'elarni-linux-native')]}
+        github = FakeGitHub(runners=[*IDLE, mac, wsl], runs=runs, jobs=jobs)
+        self.assertEqual(github.ci(), [])
+
     def test_a_queued_self_hosted_job_keeps_the_run_here_while_the_runners_are_idle(self):
         github = FakeGitHub(runs=[{'databaseId': 7, 'workflowName': 'Development checks', 'status': 'queued'}],
                             jobs={7: [job('macos-15 checks', 'queued', 'macos-15'),

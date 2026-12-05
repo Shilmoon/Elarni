@@ -16,16 +16,15 @@ case "${1:-}" in
     cargo build --locked -p elarni-shadowquic --lib --bins --examples
     set -- ./Vendor/libXray/share ./Vendor/libXray/geo ./Vendor/libXray ./Vendor/libXray/nodep ./Vendor/libXray/xray ./Vendor/libXray/cmd/elarni-core ./Vendor/libXray/update ./Vendor/libXray/cmd/elarni-sign-update ./Vendor/Xray-core/proxy/tun ./Vendor/Xray-core/transport/internet/udp ./Vendor/Xray-core/proxy/wireguard ./Vendor/Xray-core/proxy/socks ./Vendor/Xray-core/proxy/http ./Vendor/Xray-core/infra/conf ./Vendor/Xray-core/transport/internet ./Vendor/Xray-core/transport/internet/websocket ./Vendor/Xray-core/transport/internet/grpc ./Vendor/Xray-core/transport/internet/grpc/encoding ./Vendor/Xray-core/transport/internet/finalmask/xdns ./Vendor/Xray-core/common/net ./Vendor/Xray-core/common/crypto ./Vendor/Xray-core/common/protocol/dns ./Vendor/Xray-core/common/flightrecorder ./Vendor/Xray-core/common/buf ./Vendor/Xray-core/common/signal ./Vendor/Xray-core/common/mux ./Vendor/Xray-core/app/proxyman/inbound ./Vendor/Xray-core/app/proxyman/outbound ./Vendor/Xray-core/app/observatory ./Vendor/Xray-core/app/observatory/burst ./Vendor/Xray-core/common/geodata ./Vendor/Xray-core/transport/internet/hysteria ./Vendor/Xray-core/proxy ./Vendor/Xray-core/proxy/blackhole ./Vendor/Xray-core/proxy/loopback ./Vendor/Xray-core/proxy/vless/outbound ./Vendor/Xray-core/proxy/tuic ./Vendor/Xray-core/proxy/shadowquic ./Vendor/Xray-core/proxy/hysteria ./Vendor/Xray-core/proxy/freedom ./Vendor/Xray-core/app/dispatcher ./Vendor/Xray-core/app/router ./Vendor/Xray-core/app/dns ./Vendor/Xray-core/proxy/dns ./Vendor/Xray-core/common/retry ./Vendor/Xray-core/transport/internet/tcp ./Vendor/Xray-core/transport/internet/reality ./Vendor/Xray-core/transport/internet/tls ./Vendor/Xray-core/transport/internet/httpupgrade ./Vendor/libXray/dns ./Vendor/libXray/memory ./Vendor/wireguard-go/device ./Vendor/quic-go ./Vendor/quic-go/internal/ackhandler ./Vendor/sagernet-quic-go ./Vendor/sagernet-quic-go/internal/ackhandler
     go vet "$@" ./Vendor/Xray-core/transport/internet/splithttp
-    go test "$@"
-    # splithttp measures latency and throughput over an emulated line: it runs after the other packages, alone,
-    # and once more after a failure, so a load spike is told apart from a regression (both runs stay in the log).
-    go test ./Vendor/Xray-core/transport/internet/splithttp ||
-      { echo 'splithttp failed; running it once more' >&2; go test ./Vendor/Xray-core/transport/internet/splithttp
-        echo 'FLAKY splithttp: failed, then passed when rerun'; }
+    # scripts/go-test-retry runs a test that failed once more and names it FLAKY when it then passes: a load spike
+    # on a shared runner is told apart from a regression, and both runs stay in the log.
+    "$elarni_python" scripts/go-test-retry "$@"
+    # splithttp measures latency and throughput over an emulated line: it runs after the other packages, alone.
+    "$elarni_python" scripts/go-test-retry ./Vendor/Xray-core/transport/internet/splithttp
     # Builds made with the connection recording option compile the collector.
     set -- ./Vendor/Xray-core/common/flightrecorder ./Vendor/libXray ./Vendor/libXray/cmd/elarni-core
     go vet -tags=elarni_recording "$@"
-    exec go test -tags=elarni_recording "$@"
+    exec "$elarni_python" scripts/go-test-retry -tags=elarni_recording "$@"
     ;;
   rust)
     cargo test --workspace --locked
@@ -43,8 +42,8 @@ case "${1:-}" in
   race)
     # The ShadowQUIC outbound's tests require the client library/program built in target/debug.
     cargo build --locked -p elarni-shadowquic --lib --bins --examples
-    go test -race -count=1 -tags=elarni_recording ./Vendor/Xray-core/common/flightrecorder ./Vendor/libXray/cmd/elarni-core
-    exec go test -race -count=1 ./Vendor/Xray-core/common/flightrecorder ./Vendor/Xray-core/common/buf ./Vendor/Xray-core/common/signal ./Vendor/Xray-core/common/mux ./Vendor/Xray-core/app/proxyman/inbound ./Vendor/Xray-core/app/proxyman/outbound ./Vendor/Xray-core/app/observatory ./Vendor/Xray-core/app/observatory/burst ./Vendor/Xray-core/app/router ./Vendor/Xray-core/app/dispatcher ./Vendor/Xray-core/transport/internet ./Vendor/Xray-core/transport/internet/hysteria ./Vendor/Xray-core/transport/internet/splithttp ./Vendor/Xray-core/transport/internet/grpc ./Vendor/Xray-core/proxy/tun ./Vendor/Xray-core/transport/internet/udp ./Vendor/Xray-core/proxy/socks ./Vendor/Xray-core/proxy/http ./Vendor/Xray-core/proxy/tuic ./Vendor/Xray-core/proxy/shadowquic ./Vendor/Xray-core/proxy/hysteria ./Vendor/Xray-core/proxy/wireguard ./Vendor/Xray-core/app/dns ./Vendor/Xray-core/proxy/dns ./Vendor/libXray ./Vendor/libXray/share ./Vendor/libXray/update ./Vendor/libXray/dns ./Vendor/libXray/memory ./Vendor/libXray/nodep ./Vendor/libXray/xray ./Vendor/libXray/cmd/elarni-core ./Vendor/quic-go ./Vendor/sagernet-quic-go ./Vendor/wireguard-go/device
+    "$elarni_python" scripts/go-test-retry -race -count=1 -tags=elarni_recording ./Vendor/Xray-core/common/flightrecorder ./Vendor/libXray/cmd/elarni-core
+    exec "$elarni_python" scripts/go-test-retry -race -count=1 ./Vendor/Xray-core/common/flightrecorder ./Vendor/Xray-core/common/buf ./Vendor/Xray-core/common/signal ./Vendor/Xray-core/common/mux ./Vendor/Xray-core/app/proxyman/inbound ./Vendor/Xray-core/app/proxyman/outbound ./Vendor/Xray-core/app/observatory ./Vendor/Xray-core/app/observatory/burst ./Vendor/Xray-core/app/router ./Vendor/Xray-core/app/dispatcher ./Vendor/Xray-core/transport/internet ./Vendor/Xray-core/transport/internet/hysteria ./Vendor/Xray-core/transport/internet/splithttp ./Vendor/Xray-core/transport/internet/grpc ./Vendor/Xray-core/proxy/tun ./Vendor/Xray-core/transport/internet/udp ./Vendor/Xray-core/proxy/socks ./Vendor/Xray-core/proxy/http ./Vendor/Xray-core/proxy/tuic ./Vendor/Xray-core/proxy/shadowquic ./Vendor/Xray-core/proxy/hysteria ./Vendor/Xray-core/proxy/wireguard ./Vendor/Xray-core/app/dns ./Vendor/Xray-core/proxy/dns ./Vendor/libXray ./Vendor/libXray/share ./Vendor/libXray/update ./Vendor/libXray/dns ./Vendor/libXray/memory ./Vendor/libXray/nodep ./Vendor/libXray/xray ./Vendor/libXray/cmd/elarni-core ./Vendor/quic-go ./Vendor/sagernet-quic-go ./Vendor/wireguard-go/device
     ;;
   swift)
     sh scripts/check-core

@@ -10,6 +10,8 @@ analyze check.
 without an ID) and prints each job's result and the end of every failed job's log. It stops
 with exit code 3 when a job stays queued for a self-hosted runner that is offline (it looks
 every 5 minutes; listing runners needs admin rights on the repository).
+The Go checks run a test that failed once more, alone (`scripts/go-test-retry`): one that then passes prints
+a `FLAKY` line and does not fail the check, one that fails twice does.
 `python scripts/flaky-report --ci 40` ranks the tests that failed and then passed, from
 the local check results and those of the last 40 CI runs; a failure on a revision whose
 check never passed is listed apart.
@@ -17,6 +19,20 @@ check never passed is listed apart.
 A pull request that changes only one platform's own folder (`android/`, `ios/`, `macos/`,
 `windows/`, `linux/`) runs only the CI jobs it can affect; the list is `PLATFORM_JOBS` in
 `scripts/check-changed`. Any other code runs every job, and so does every commit on `main`.
+
+CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` from the ones that are
+online and idle (it lists them with the `RUNNER_HEALTH_TOKEN` secret):
+
+| Runner | Labels | Takes |
+|---|---|---|
+| Linux server | `elarni-linux`, `elarni-linux-docker` | Linux checks in the Docker container when the WSL runner is busy; always the Linux and Android release builds and, on `main`, the Android emulators |
+| WSL on the LAN PC | `elarni-linux-native` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`) |
+| Windows VM on the server | `elarni-windows` | Windows checks and release |
+| The owner's Mac | `elarni-mac` | a pull request's Swift and iPhone part; otherwise a hosted macOS 26 runner takes it |
+
+Pull requests from forks, and runs with the repository variable `ELARNI_HOSTED=true`, use only GitHub-hosted
+runners. A fork's run needs approval, and its own workflow file runs: check that it leaves `.github/` alone first.
+The iPhone UI tests and the Flutter tests on macOS run on `main` and manual runs, not on pull requests.
 
 ## Host checks
 

@@ -5,12 +5,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	gonet "net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -74,14 +76,28 @@ func aaaaResolver(t *testing.T, records map[string]string) int {
 	return conn.LocalAddr().(*gonet.UDPAddr).Port
 }
 
+// freePort picks a port below the ephemeral ranges (Linux 32768 and up, Windows and macOS 49152 and
+// up), free for TCP and UDP, as the splithttp tests do: a port the system handed out and this test freed
+// could go to another test process's outgoing connection before the core binds it ("bind: address
+// already in use" under CI load, 2026-12-04).
 func freePort(t *testing.T) int {
 	t.Helper()
-	listener, err := gonet.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range 64 {
+		port := 20000 + rand.IntN(12000)
+		address := gonet.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		tcp, err := gonet.Listen("tcp", address)
+		if err != nil {
+			continue
+		}
+		udp, err := gonet.ListenPacket("udp", address)
+		tcp.Close()
+		if err == nil {
+			udp.Close()
+			return port
+		}
 	}
-	defer listener.Close()
-	return listener.Addr().(*gonet.TCPAddr).Port
+	t.Fatal("no free port below the ephemeral range")
+	return 0
 }
 
 // lookup asks the core for the AAAA records of name as an app behind the inbound with this tag

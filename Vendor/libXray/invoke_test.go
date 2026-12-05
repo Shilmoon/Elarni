@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	stdlog "log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -61,14 +63,15 @@ func TestParallelProbesKeepIndependentDNSAndCompleteInOneRound(t *testing.T) {
 			_ = server.Close()
 		}
 	}()
-	reserved := make([]net.Listener, count)
-	for index := range reserved {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
+	// Below the ephemeral ranges, as in freePort: a reserved ephemeral port, freed for the probe core to
+	// bind, went to another test process's connection first under CI load ("only 25/26 probes", 2026-12-04).
+	socksPorts, taken := make([]int, count), map[int]bool{}
+	for index := range socksPorts {
+		port := freePort(t)
+		for taken[port] {
+			port = freePort(t)
 		}
-		reserved[index] = listener
-		defer listener.Close()
+		socksPorts[index], taken[port] = port, true
 	}
 	var workers sync.WaitGroup
 	workers.Add(count)
@@ -77,8 +80,7 @@ func TestParallelProbesKeepIndependentDNSAndCompleteInOneRound(t *testing.T) {
 	for index := range count {
 		go func() {
 			defer workers.Done()
-			socks := reserved[index].Addr().(*net.TCPAddr).Port
-			_ = reserved[index].Close()
+			socks := socksPorts[index]
 			config := fmt.Sprintf(`{"log":{"loglevel":"none"},"dns":{"hosts":{"probe.test":"%s"}},"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"socks"}],"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP"}}]}`, addresses[index%2], socks)
 			operation := fmt.Sprintf("00000000-0000-4000-8000-%012x", index)
 			payload, _ := json.Marshal(map[string]any{"operationId": operation, "configJSON": config, "proxy": fmt.Sprintf("socks5://127.0.0.1:%d", socks),
@@ -792,4 +794,27 @@ func TestR2StartupProbeAndReloadRejectDuplicateJSONKeysAndRawPolicyViolations(t 
 			}
 		})
 	}
+}
+
+// freePort picks a port below the ephemeral ranges (Linux 32768 and up, Windows and macOS 49152 and
+// up), free for TCP and UDP, as the splithttp tests do: a port the system handed out and this test freed
+// could go to another test process's outgoing connection before the core binds it.
+func freePort(t *testing.T) int {
+	t.Helper()
+	for range 64 {
+		port := 20000 + rand.IntN(12000)
+		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		tcp, err := net.Listen("tcp", address)
+		if err != nil {
+			continue
+		}
+		udp, err := net.ListenPacket("udp", address)
+		tcp.Close()
+		if err == nil {
+			udp.Close()
+			return port
+		}
+	}
+	t.Fatal("no free port below the ephemeral range")
+	return 0
 }

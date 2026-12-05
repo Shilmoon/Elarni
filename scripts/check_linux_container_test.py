@@ -146,6 +146,51 @@ class ContainerTurns(unittest.TestCase):
         result, calls = self.check(ci=False)
         self.assertEqual((result.returncode, calls), (125, ['run']), result.stdout + result.stderr)
 
+    def native(self, command, **variables):
+        """Run in native mode: a checkout under native/, this host's toolchains (a fake flutter), no Docker."""
+        tools = self.root.parent / 'tools'
+        (tools / 'flutter').write_text('#!/bin/sh\necho "$PWD $*" >> "$FAKE_DOCKER_STATE/flutter"\n')
+        (tools / 'flutter').chmod(0o755)
+        env = {key: value for key, value in os.environ.items() if key not in ('ELARNI_LINUX_HOST', 'ELARNI_LINUX_MEMORY')}
+        env.update(PATH=self.path, FAKE_DOCKER_STATE=str(self.state), GITHUB_ACTIONS='true',
+                   ELARNI_LINUX_NATIVE=str(self.root.parent / 'native'), **variables)
+        return subprocess.run([sys.executable, str(self.root / 'scripts/check-linux-container'), '--', 'sh', '-c', command],
+                              cwd=self.root, env=env, capture_output=True, text=True, timeout=20)
+
+    def test_native_mode_runs_the_working_tree_in_a_checkout_of_its_own_without_docker(self):
+        (self.root / 'uncommitted.txt').write_text('from the working tree\n')
+        result = self.native('cat uncommitted.txt > ../seen; pwd >> ../seen; exit 3')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        seen = (self.root.parent / 'seen').read_text().split('\n')
+        self.assertEqual(seen[:2], ['from the working tree', str(self.root.parent / 'native')])
+        self.assertFalse((self.state / 'calls').exists(), 'native mode called docker')
+        self.assertIn(str(self.root.parent / 'native') + ' pub get', (self.state / 'flutter').read_text())
+
+    def test_native_mode_keeps_ignored_build_outputs_and_drops_leftovers(self):
+        (self.root / '.gitignore').write_text('target/\n')
+        self.native('mkdir -p target && touch target/built leftover')
+        result = self.native('ls target/built > ../seen && test ! -e leftover')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_native_mode_copies_the_new_check_reports_back(self):
+        self.native('mkdir -p .build/check-results/old')
+        shutil.rmtree(self.root / '.build/check-results/old')
+        result = self.native('mkdir -p .build/check-results/run-1 && echo "{}" > .build/check-results/run-1/summary.json')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reports = self.root / '.build/check-results'
+        self.assertTrue((reports / 'run-1/summary.json').is_file())
+        self.assertFalse((reports / 'old').exists(), 'a report from an earlier run came back')
+
+    def test_native_mode_holds_the_host_locks_for_the_whole_run(self):
+        locks = [self.root.parent / 'slot-1.lock', self.root.parent / 'slot-2.lock']
+        probe = '; '.join(f"python3 -c 'import fcntl, sys; fcntl.flock(open(sys.argv[1], \"a\"), fcntl.LOCK_EX | fcntl.LOCK_NB)' {lock} "
+                          f'&& echo free >> ../seen || echo held >> ../seen' for lock in locks)
+        # The checks (this file among them) see neither the runner's checkout nor its locks.
+        probe += '; echo "${ELARNI_LINUX_NATIVE:-unset} ${ELARNI_LINUX_NATIVE_LOCKS:-unset}" >> ../seen'
+        result = self.native(probe, ELARNI_LINUX_NATIVE_LOCKS=os.pathsep.join(map(str, locks)))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root.parent / 'seen').read_text().split(), ['held', 'held', 'unset', 'unset'])
+
     def test_a_memory_cap_below_8g_gives_the_desktop_flow_its_shard_count(self):
         for memory, shards in (('4g', '2'), (None, None), ('17g', None)):
             with self.subTest(memory=memory):
