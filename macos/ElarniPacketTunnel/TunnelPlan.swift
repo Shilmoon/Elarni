@@ -44,6 +44,16 @@ struct TunnelPlan: Codable, Sendable {
     }) else { throw TunnelPlanError.invalidBounds }
     try Self.validateRouting(revision: routingRevision, digest: routingDigest, assets: assetRevision)
     try runtimeSettings.validate()
+    let routesIPv6 = runtimeSettings.includedRoutes.contains { $0.contains(":") }
+    let hasReachableDNS = dnsServers.contains { server in
+      var ipv4 = in_addr()
+      var ipv6 = in6_addr()
+      if server.contains(":") {
+        return routesIPv6 && inet_pton(AF_INET6, server, &ipv6) == 1
+      }
+      return inet_pton(AF_INET, server, &ipv4) == 1
+    }
+    guard hasReachableDNS else { throw TunnelPlanError.invalidBounds }
     if let failover {
       // Only a profile compiles with servers behind its first one, and only the tun2proxy tunnel
       // is checked through (TunnelMethodChannel.requireProbePolicy, IOSAppModel.requireRecoveryPolicy).

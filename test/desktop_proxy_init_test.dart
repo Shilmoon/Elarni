@@ -177,6 +177,75 @@ void main() {
     expect(asked, ['importClient', 'importClient']);
   });
 
+  test(
+    'external connect, open and toggle links require confirmation and decline in headless mode',
+    () async {
+      final asked = <String>[];
+      final ioCalls = <String>[];
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        catalogIO: (method, _) async {
+          ioCalls.add(method);
+          throw PlatformException(code: 'storage_busy');
+        },
+        platformIO: (_, _) async => {},
+        confirmLink: (prompt) async {
+          asked.add(prompt);
+          return false;
+        },
+      );
+      addTearDown(proxy.dispose);
+      await proxy.handleLinks([
+        'elarni://connect',
+        'elarni://open',
+        'elarni://toggle',
+      ]);
+      expect(asked, ['connect', 'connect', 'connect']);
+      expect(ioCalls, isEmpty);
+
+      // Headless (confirmLink: null) declines external connect/open/toggle links.
+      final headlessCalls = <String>[];
+      final headless = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        unattended: true,
+        catalogIO: (method, _) async {
+          headlessCalls.add(method);
+          throw PlatformException(code: 'storage_busy');
+        },
+        platformIO: (_, _) async => {},
+      );
+      addTearDown(headless.dispose);
+      await headless.handleLinks([
+        'elarni://connect',
+        'elarni://open',
+        'elarni://toggle',
+      ]);
+      expect(headlessCalls, isEmpty);
+
+      // Disposing while the connect confirmation dialog is open aborts cleanly.
+      final gate = Completer<bool>();
+      final disposedCalls = <String>[];
+      final dying = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        catalogIO: (method, _) async {
+          disposedCalls.add(method);
+          throw PlatformException(code: 'storage_busy');
+        },
+        platformIO: (_, _) async => {},
+        confirmLink: (_) => gate.future,
+      );
+      final pending = dying.handleLinks(['elarni://connect']);
+      await pumpEventQueue();
+      await dying.dispose();
+      gate.complete(true);
+      await pending;
+      expect(disposedCalls, isEmpty);
+    },
+  );
+
   // The proxy setting and its backup belong to the instance that holds the
   // catalog; a second one is refused before it may "recover" them.
   test('a refused second instance leaves the system proxy alone', () async {
@@ -1348,6 +1417,180 @@ void main() {
       expect(mappingAssets, ['rev-p1']);
       expect(methods, contains('reloadVPN'));
       expect(methods, isNot(contains('runVPN')));
+    },
+  );
+
+  test(
+    'DesktopProxy serializes silent update reservation with Connect and reports local proxy listener for feed checks',
+    () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final socksPort = probe.port;
+      await probe.close();
+      final httpProbe = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final httpPort = httpProbe.port;
+      await httpProbe.close();
+
+      ServerSocket? socksServer;
+      addTearDown(() async => socksServer?.close());
+
+      var committed = <String, Object?>{
+        ...DesktopCatalog.empty(),
+        'selectedNodeId': 'node-a',
+        'settings': {
+          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
+          'xrayTunEnabled': false,
+          'systemProxyEnabled': false,
+          'httpInboundEnabled': false,
+          'socksPort': socksPort,
+          'httpPort': httpPort,
+          'logLevel': 'none',
+        },
+        'subscriptions': [
+          {
+            'id': 'local',
+            'name': 'Local',
+            'status': 'ready',
+            'format': 'source',
+            'nodes': [
+              {
+                'id': 'node-a',
+                'name': 'Node A',
+                'protocol': 'SOCKS',
+                'transport': 'tcp',
+                'security': 'none',
+                'format': 'xrayProfile',
+                'configurationRevision': 'cfg-a',
+                'config': {
+                  'outbounds': [
+                    {
+                      'tag': 'proxy',
+                      'protocol': 'socks',
+                      'settings': {
+                        'servers': [
+                          {'address': '127.0.0.1', 'port': 1080},
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      var revision = 1;
+      Completer<void>? holdSave;
+      final saveEntered = Completer<void>();
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        coreFailover: false,
+        replyTimeout: const Duration(seconds: 2),
+        helperExitGrace: const Duration(milliseconds: 50),
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {
+              'revision': '$revision',
+              'catalog': {'version': 1, 'committed': committed},
+            };
+          }
+          if (method == 'saveCatalog') {
+            final pendingSave = holdSave;
+            if (pendingSave != null && !pendingSave.isCompleted) {
+              if (!saveEntered.isCompleted) saveEntered.complete();
+              await pendingSave.future;
+            }
+            committed = catalogMap(
+              (payload['catalog'] as Map)['committed'] as Map,
+            );
+            revision++;
+            return {'revision': '$revision'};
+          }
+          return {'revision': '$revision'};
+        },
+        platformIO: (_, _) async => {},
+        domainIO: (operation, payload) async {
+          if (operation == 'compileTunnel' || operation == 'compileProfile') {
+            return {
+              'configUtf8': jsonEncode({
+                'inbounds': <Object?>[],
+                'outbounds': [
+                  {'tag': 'proxy', 'protocol': 'freedom'},
+                ],
+              }),
+            };
+          }
+          if (operation == 'profileEndpoints') {
+            return {'endpoints': <Object?>[]};
+          }
+          if (operation == 'prepareConfig') {
+            return {'config': payload['config']};
+          }
+          return {};
+        },
+        startProcess: (_) async => _FakeCore(
+          (request) async {
+            if (request['method'] == 'runXrayFromJson') {
+              socksServer ??= await ServerSocket.bind(
+                InternetAddress.loopbackIPv4,
+                socksPort,
+              );
+              return jsonEncode({'success': true, 'data': {}});
+            }
+            return jsonEncode({'success': true, 'data': {}});
+          },
+          closeAfter: (request) => request['method'] != 'runXrayFromJson',
+        ),
+      );
+      addTearDown(() async {
+        final pendingSave = holdSave;
+        if (pendingSave != null && !pendingSave.isCompleted) {
+          pendingSave.complete();
+        }
+        await proxy.dispose();
+      });
+
+      // 1. Connect blocked in saveCatalog (state is still idle 'prepared'):
+      //    reserveIdleUpdate MUST return false while Connect is awaiting persistence.
+      holdSave = Completer<void>();
+      final connecting = proxy.control.connect();
+      await saveEntered.future;
+      expect(await proxy.control.state(), 'prepared');
+      expect(await proxy.control.reserveIdleUpdate(), isFalse);
+      holdSave.complete();
+      holdSave = null;
+      expect(await connecting, 'connected');
+
+      // 2. While connected in Local-Proxy mode (no TUN, no System proxy),
+      //    fetchProxy returns the active SOCKS5 listener (with credentials if enabled)
+      //    and reserveIdleUpdate is refused.
+      final proxyUrl = await proxy.control.fetchProxy();
+      expect(proxyUrl, isNotNull);
+      final parsedProxy = Uri.parse(proxyUrl!);
+      expect(parsedProxy.scheme, 'socks5');
+      expect(parsedProxy.host, '127.0.0.1');
+      expect(parsedProxy.port, socksPort);
+      expect(await proxy.control.reserveIdleUpdate(), isFalse);
+
+      // 3. After disconnect, fetchProxy is null; acquiring reserveIdleUpdate
+      //    blocks any concurrent Connect with busy until released.
+      expect(await proxy.control.disconnect(), 'disconnected');
+      await socksServer?.close();
+      socksServer = null;
+      expect(await proxy.control.fetchProxy(), isNull);
+      expect(await proxy.control.reserveIdleUpdate(), isTrue);
+      await expectLater(
+        proxy.control.connect(),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'busy'),
+        ),
+      );
+      await proxy.control.releaseIdleUpdate();
+      expect(await proxy.control.connect(), 'connected');
     },
   );
 }

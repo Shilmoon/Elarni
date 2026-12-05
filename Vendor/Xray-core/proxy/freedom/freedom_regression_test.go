@@ -1,0 +1,196 @@
+package freedom
+
+import (
+	"bytes"
+	"context"
+	"io"
+	gonet "net"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/log"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/pipe"
+)
+
+type stubDialer struct {
+	dialed atomic.Int32
+	connFn func() (stat.Connection, error)
+}
+
+func (d *stubDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	d.dialed.Add(1)
+	if d.connFn != nil {
+		return d.connFn()
+	}
+	a, b := gonet.Pipe()
+	_ = b.Close()
+	return a, nil
+}
+func (d *stubDialer) DestIpAddress() net.IP                                 { return nil }
+func (d *stubDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+
+var _ internet.Dialer = (*stubDialer)(nil)
+
+type stubHostsDNS struct {
+	dns.Client
+	hosts map[string][]net.IP
+}
+
+func (s *stubHostsDNS) LookupHosts(domain string) []net.IP {
+	return s.hosts[domain]
+}
+
+func TestFreedomBlackholeCancelsOnContextDone(t *testing.T) {
+	h := &Handler{config: &Config{}}
+	rule := &FinalRule{
+		action:   RuleAction_Block,
+		network:  allNetworks,
+		delay:    &Range{Min: 5, Max: 5},
+		logLevel: log.Severity_Debug.Enum(),
+	}
+	inR, inW := pipe.New()
+	defer inW.Close()
+	outR, outW := pipe.New()
+	defer outR.Interrupt()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	dest := net.TCPDestination(net.ParseAddress("127.0.0.1"), 80)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- h.blackhole(ctx, inR, outW, rule, &dest)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("blackhole returned error: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("blackhole did not cancel promptly: took %v", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blackhole hung after context cancellation")
+	}
+}
+
+func TestFreedomBlocksHostsResolvedPrivateIPBeforeDial(t *testing.T) {
+	hostsDNS := &stubHostsDNS{
+		hosts: map[string][]net.IP{
+			"internal.test": {net.ParseIP("127.0.0.1")},
+		},
+	}
+
+	blockPrivate := &FinalRule{
+		action:   RuleAction_Block,
+		network:  allNetworks,
+		ip:       geodata.GetPrivateIPMatcher(),
+		delay:    &Range{Min: 0, Max: 0},
+		logLevel: log.Severity_Debug.Enum(),
+	}
+	h := &Handler{
+		config:     &Config{},
+		finalRules: []*FinalRule{blockPrivate},
+	}
+
+	ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
+		return hostsDNS, nil
+	})
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{
+		{Target: net.TCPDestination(net.DomainAddress("internal.test"), 80)},
+	})
+	inR, inW := pipe.New()
+	_ = inW.Close()
+	outR, outW := pipe.New()
+	defer outR.Interrupt()
+
+	dialer := &stubDialer{}
+	if err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer); err != nil {
+		t.Fatalf("Process returned error: %v", err)
+	}
+	if dialer.dialed.Load() != 0 {
+		t.Fatalf("hosts-resolved blocked IP was dialed %d times, want 0", dialer.dialed.Load())
+	}
+}
+
+func TestFreedomProxyProtocolRejectsNilInboundWithoutPanic(t *testing.T) {
+	h := &Handler{
+		config: &Config{ProxyProtocol: 1},
+	}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+		{Target: net.TCPDestination(net.ParseAddress("192.0.2.1"), 80)},
+	})
+	inR, inW := pipe.New()
+	_ = inW.Close()
+	outR, outW := pipe.New()
+	defer outR.Interrupt()
+
+	dialer := &stubDialer{}
+	err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer)
+	if err == nil {
+		t.Fatal("expected ProxyProtocol with nil inbound to return error")
+	}
+	if !strings.Contains(err.Error(), "PROXY protocol") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestFreedomPacketWriterPrefersFlowContext(t *testing.T) {
+	handlerCtx := context.WithValue(context.Background(), struct{}{}, "handler")
+	flowCtx := context.WithValue(context.Background(), struct{}{}, "flow")
+	pw := &PacketWriter{
+		ctx:     flowCtx,
+		Handler: &Handler{ctx: handlerCtx},
+	}
+	if pw.lookupCtx() != flowCtx {
+		t.Fatal("PacketWriter.lookupCtx did not prefer flow context")
+	}
+	pwFallback := &PacketWriter{Handler: &Handler{ctx: handlerCtx}}
+	if pwFallback.lookupCtx() != handlerCtx {
+		t.Fatal("PacketWriter.lookupCtx did not fall back to handler context")
+	}
+}
+
+func TestFreedomFragmentAndRandomBytesGuardBadBounds(t *testing.T) {
+	// GenerateRandomBytes handles <=0 and huge values cleanly without panicking.
+	if b, err := GenerateRandomBytes(0); err != nil || b != nil {
+		t.Fatalf("GenerateRandomBytes(0) = (%v, %v)", b, err)
+	}
+	if b, err := GenerateRandomBytes(-10); err != nil || b != nil {
+		t.Fatalf("GenerateRandomBytes(-10) = (%v, %v)", b, err)
+	}
+	if b, err := GenerateRandomBytes(1 << 20); err != nil || len(b) != 65535 {
+		t.Fatalf("GenerateRandomBytes(1<<20) len = %d, err = %v", len(b), err)
+	}
+
+	// FragmentWriter with zero/inverted lengths must not panic or stall.
+	var out bytes.Buffer
+	fw := &FragmentWriter{
+		fragment: &Fragment{PacketsFrom: 1, PacketsTo: 2, LengthMin: 0, LengthMax: 0},
+		writer:   &out,
+	}
+	payload := []byte("fragment-safe-test")
+	if n, err := fw.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("FragmentWriter.Write = (%d, %v)", n, err)
+	}
+	if !bytes.Equal(out.Bytes(), payload) {
+		t.Fatalf("got %q, want %q", out.Bytes(), payload)
+	}
+	_ = io.Discard
+	_ = buf.Discard
+}

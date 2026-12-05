@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"math/big"
+	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -171,8 +173,45 @@ func (c *UConn) NegotiatedProtocol() string {
 	return state.NegotiatedProtocol
 }
 
-func (c *UConn) ConnectionState() tls.ConnectionState {
-	s := c.UConn.ConnectionState()
+var globalUTLSSessionCache = utls.NewLRUClientSessionCache(128)
+
+type customUTLSCacheKey struct {
+	cache    tls.ClientSessionCache
+	insecure bool
+}
+
+var (
+	customUTLSCachesMu   sync.Mutex
+	customUTLSCaches     = make(map[customUTLSCacheKey]utls.ClientSessionCache)
+	customUTLSCacheOrder []customUTLSCacheKey
+)
+
+func getCustomUTLSSessionCache(cache tls.ClientSessionCache, insecure bool) utls.ClientSessionCache {
+	if t := reflect.TypeOf(cache); t == nil || !t.Comparable() {
+		return utls.NewLRUClientSessionCache(64)
+	}
+	key := customUTLSCacheKey{cache: cache, insecure: insecure}
+	customUTLSCachesMu.Lock()
+	defer customUTLSCachesMu.Unlock()
+	if existing, ok := customUTLSCaches[key]; ok {
+		if idx := slices.Index(customUTLSCacheOrder, key); idx >= 0 && idx != len(customUTLSCacheOrder)-1 {
+			copy(customUTLSCacheOrder[idx:], customUTLSCacheOrder[idx+1:])
+			customUTLSCacheOrder[len(customUTLSCacheOrder)-1] = key
+		}
+		return existing
+	}
+	if len(customUTLSCaches) >= maxPolicySessionCaches && len(customUTLSCacheOrder) > 0 {
+		evict := customUTLSCacheOrder[0]
+		customUTLSCacheOrder = customUTLSCacheOrder[1:]
+		delete(customUTLSCaches, evict)
+	}
+	created := utls.NewLRUClientSessionCache(64)
+	customUTLSCaches[key] = created
+	customUTLSCacheOrder = append(customUTLSCacheOrder, key)
+	return created
+}
+
+func convertUTLSConnectionState(s utls.ConnectionState) tls.ConnectionState {
 	var state tls.ConnectionState
 	state.HandshakeComplete = s.HandshakeComplete
 	state.Version = s.Version
@@ -187,6 +226,10 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	state.TLSUnique = s.TLSUnique
 	state.ECHAccepted = s.ECHAccepted
 	return state
+}
+
+func (c *UConn) ConnectionState() tls.ConnectionState {
+	return convertUTLSConnectionState(c.UConn.ConnectionState())
 }
 
 func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) net.Conn {
@@ -208,6 +251,70 @@ func copyConfig(c *tls.Config) *utls.Config {
 		KeyLogWriter:                   c.KeyLogWriter,
 		EncryptedClientHelloConfigList: c.EncryptedClientHelloConfigList,
 		NextProtos:                     c.NextProtos,
+		MinVersion:                     c.MinVersion,
+		MaxVersion:                     c.MaxVersion,
+		SessionTicketsDisabled:         c.SessionTicketsDisabled,
+		CipherSuites:                   slices.Clone(c.CipherSuites),
+	}
+	if !c.SessionTicketsDisabled && c.ClientSessionCache != nil {
+		switch cache := c.ClientSessionCache.(type) {
+		case *policySessionCache:
+			config.ClientSessionCache = cache.utlsCache
+		default:
+			if c.ClientSessionCache == globalSessionCache && !c.InsecureSkipVerify {
+				config.ClientSessionCache = globalUTLSSessionCache
+			} else {
+				// Keep per-cache uTLS resumption working across dials without sharing across auth policies.
+				config.ClientSessionCache = getCustomUTLSSessionCache(c.ClientSessionCache, c.InsecureSkipVerify)
+			}
+		}
+	}
+	if len(c.CurvePreferences) > 0 {
+		curves := make([]utls.CurveID, len(c.CurvePreferences))
+		for i, curve := range c.CurvePreferences {
+			curves[i] = utls.CurveID(curve)
+		}
+		config.CurvePreferences = curves
+	}
+	if c.EncryptedClientHelloRejectionVerify != nil {
+		verifyECH := c.EncryptedClientHelloRejectionVerify
+		config.EncryptedClientHelloRejectionVerify = func(cs utls.ConnectionState) error {
+			return verifyECH(convertUTLSConnectionState(cs))
+		}
+	}
+	// uTLS presets overwrite MinVersion/MaxVersion inside SetTLSVers; enforce requested version/cipher policy
+	// against the negotiated ConnectionState so presets cannot silently downgrade security policy, and
+	// revalidate VerifyPeerCertificate on resumed handshakes because uTLS skips it on resumption.
+	minVersion := c.MinVersion
+	maxVersion := c.MaxVersion
+	cipherSuites := slices.Clone(c.CipherSuites)
+	origVerifyConn := c.VerifyConnection
+	verifyPeerCert := c.VerifyPeerCertificate
+	if minVersion != 0 || maxVersion != 0 || len(cipherSuites) > 0 || origVerifyConn != nil || verifyPeerCert != nil {
+		config.VerifyConnection = func(cs utls.ConnectionState) error {
+			if minVersion != 0 && cs.Version < minVersion {
+				return errors.New("tls: negotiated version below configured minVersion")
+			}
+			if maxVersion != 0 && cs.Version > maxVersion {
+				return errors.New("tls: negotiated version above configured maxVersion")
+			}
+			if len(cipherSuites) > 0 && cs.Version < tls.VersionTLS13 && !slices.Contains(cipherSuites, cs.CipherSuite) {
+				return errors.New("tls: negotiated cipher suite not in configured cipherSuites")
+			}
+			if cs.DidResume && verifyPeerCert != nil {
+				rawCerts := make([][]byte, len(cs.PeerCertificates))
+				for i, cert := range cs.PeerCertificates {
+					rawCerts[i] = cert.Raw
+				}
+				if err := verifyPeerCert(rawCerts, cs.VerifiedChains); err != nil {
+					return err
+				}
+			}
+			if origVerifyConn != nil {
+				return origVerifyConn(convertUTLSConnectionState(cs))
+			}
+			return nil
+		}
 	}
 	if c.GetClientCertificate != nil {
 		config.GetClientCertificate = func(info *utls.CertificateRequestInfo) (*utls.Certificate, error) {

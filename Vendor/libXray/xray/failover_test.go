@@ -1519,3 +1519,65 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 		t.Fatalf("unexpected published status after refused Select: %+v", status)
 	}
 }
+
+// On coarse timers (notably Windows), the last reply on a server and the first write of a
+// request that then hangs can share one clock tick (Heard == doubted). evidence() treats
+// Heard <= began as silent, so reap() must close idle connections on that boundary too,
+// while still sparing connections when the server was heard strictly after doubted.
+func TestFailoverReapClosesSilentConnectionsAtSameClockTick(t *testing.T) {
+	timings := testFailoverTimings()
+	c := startFailoverCore(t, timings)
+	server := runningCore().(*core.Instance)
+	open := server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	healthA := manager.GetHandler("a").(interface{ Health() *proxyman.Health }).Health()
+	healthB := manager.GetHandler("b").(interface{ Health() *proxyman.Health }).Health()
+
+	// 1. Heard == doubted: reap must end idle connections through "a".
+	heldEqual := c.hold("site.test")
+	if heldEqual.server != "a" {
+		t.Fatalf("expected heldEqual on a, got %q", heldEqual.server)
+	}
+	heardEqual := healthA.View(time.Time{}).Heard
+	if heardEqual.IsZero() {
+		t.Fatal("expected non-zero Heard after c.hold")
+	}
+	fEqual := &failover{
+		timings: timings,
+		open:    open,
+		active:  1,
+		members: []*failoverMember{
+			{tag: "a", health: healthA, failedAt: heardEqual, reason: "silent", doubted: heardEqual},
+			{tag: "b", health: healthB},
+		},
+	}
+	fEqual.reap(heardEqual.Add(timings.stall))
+	if !fEqual.members[0].ended {
+		t.Fatal("reap did not mark silent member ended when Heard == doubted")
+	}
+	heldEqual.ended()
+
+	// 2. Heard > doubted: server sent bytes after doubted, so reap must spare idle connections.
+	heldAfter := c.hold("site.test")
+	if heldAfter.server != "a" {
+		t.Fatalf("expected heldAfter on a, got %q", heldAfter.server)
+	}
+	heardAfter := healthA.View(time.Time{}).Heard
+	doubtedBefore := heardAfter.Add(-time.Millisecond)
+	fAfter := &failover{
+		timings: timings,
+		open:    open,
+		active:  1,
+		members: []*failoverMember{
+			{tag: "a", health: healthA, failedAt: doubtedBefore, reason: "silent", doubted: doubtedBefore},
+			{tag: "b", health: healthB},
+		},
+	}
+	fAfter.reap(doubtedBefore.Add(timings.stall))
+	if fAfter.members[0].ended {
+		t.Fatal("reap closed connections even though server was heard after doubted")
+	}
+	if !heldAfter.echoes() {
+		t.Fatal("heldAfter connection was unexpectedly closed despite Heard > doubted")
+	}
+}

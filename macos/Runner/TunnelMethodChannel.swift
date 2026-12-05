@@ -25,6 +25,8 @@ final class TunnelMethodChannel {
   var automationConfiguration = AutomationConfiguration()
   /// Test hook for standalone CLI checks without a bundled elarni-core executable.
   var validatePlanOverride: ((Data) async throws -> Void)?
+  /// Test hook overriding the link confirmation sheet when running without NSApp.
+  var confirmLinkAction: ((_ message: String, _ action: String) async -> Bool)?
   var automationUnreadable = false
   var automationStatus = "disabled"
   var automationCandidateFailures: [String: String] = [:]
@@ -911,15 +913,19 @@ final class TunnelMethodChannel {
 
   /// Runs a connection link's action ("connect", "disconnect", "toggle" or "status", as
   /// `TunnelCommandCoordinator.connectionAction` names them) and the Shortcuts actions. A link
-  /// confirms a stop first; a Shortcuts action is the user's own request and does not.
+  /// confirms connect/disconnect state changes first; an authenticated Shortcuts action does not.
   @MainActor
   func performConnectionAction(_ action: String, confirm: Bool) async throws {
     // Capture Toggle before recovery changes intent; a requested Stop must
     // not turn into Connect after the interrupted publication is reconciled.
     let method = action == "toggle" ? (commands.intent == .connected ? "disconnect" : "connect") : action
     let stopping = method == "disconnect"
-    if stopping && confirm {
-      guard await confirmLink(String(localized: "A link asks Elarni to disconnect."), action: String(localized: "Disconnect")) else { return }
+    if confirm && method != "status" {
+      let message = stopping
+        ? String(localized: "A link asks Elarni to disconnect.")
+        : String(localized: "A link asks Elarni to connect.")
+      let title = stopping ? String(localized: "Disconnect") : String(localized: "Connect")
+      guard await confirmLink(message, action: title) else { return }
     }
     if stopping { explicitStopGeneration += 1 }
     let stopGeneration = explicitStopGeneration
@@ -944,16 +950,18 @@ final class TunnelMethodChannel {
     }
   }
 
-  // Links come from web pages and other apps; imports and stops wait for the user.
+  // Links come from web pages and other apps; imports and state changes wait for the user.
   @MainActor
   private func confirmLink(_ message: String, action: String) async -> Bool {
+    if let confirmLinkAction { return await confirmLinkAction(message, action) }
+    guard let app = NSApp else { return false }
     let alert = NSAlert()
     alert.messageText = String(localized: "Open Elarni link?")
     alert.informativeText = message
     alert.addButton(withTitle: action)
     alert.addButton(withTitle: String(localized: "Cancel"))
-    NSApp.activate(ignoringOtherApps: true)
-    guard let window = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.canBecomeMain }) else {
+    app.activate(ignoringOtherApps: true)
+    guard let window = app.mainWindow ?? app.windows.first(where: { $0.canBecomeMain }) else {
       return alert.runModal() == .alertFirstButtonReturn
     }
     window.deminiaturize(nil)

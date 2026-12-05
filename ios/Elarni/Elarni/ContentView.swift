@@ -44,6 +44,10 @@ struct ContentView: View {
       Button("Import") { importText(value) }
       Button("Cancel", role: .cancel) {}
     } message: { _ in Text("A link or file wants to add profiles to Elarni.") }
+    .confirmationDialog("Connect Elarni?", isPresented: Binding(get: { model.linkConnectRequested }, set: { model.linkConnectRequested = $0 }), titleVisibility: .visible) {
+      Button("Connect") { model.linkConnectRequested = false; Task { await model.connect() } }
+      Button("Cancel", role: .cancel) { model.linkConnectRequested = false }
+    } message: { Text("A link asks Elarni to connect.") }
     .confirmationDialog("Disconnect Elarni?", isPresented: Binding(get: { model.linkStopRequested }, set: { model.linkStopRequested = $0 }), titleVisibility: .visible) {
       Button("Disconnect", role: .destructive) { model.linkStopRequested = false; Task { await model.disconnect() } }
       Button("Cancel", role: .cancel) { model.linkStopRequested = false }

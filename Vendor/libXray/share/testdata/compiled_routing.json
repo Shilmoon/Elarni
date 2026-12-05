@@ -3075,6 +3075,18 @@
               "type": "field"
             },
             {
+              "inboundTag": [
+                "elarni-dns-client"
+              ],
+              "ip": [
+                "192.0.2.53"
+              ],
+              "network": "tcp,udp",
+              "outboundTag": "proxy",
+              "port": 53,
+              "type": "field"
+            },
+            {
               "domain": [
                 "full:blocked.test"
               ],
@@ -3326,6 +3338,18 @@
               ],
               "network": "tcp,udp",
               "outboundTag": "elarni-dns",
+              "port": 53,
+              "type": "field"
+            },
+            {
+              "inboundTag": [
+                "elarni-dns-client"
+              ],
+              "ip": [
+                "192.0.2.53"
+              ],
+              "network": "tcp,udp",
+              "outboundTag": "proxy",
               "port": 53,
               "type": "field"
             },
@@ -3585,6 +3609,18 @@
               "type": "field"
             },
             {
+              "inboundTag": [
+                "elarni-dns-client"
+              ],
+              "ip": [
+                "192.0.2.63"
+              ],
+              "network": "tcp,udp",
+              "outboundTag": "proxy",
+              "port": 53,
+              "type": "field"
+            },
+            {
               "domain": [
                 "full:other-blocked.test"
               ],
@@ -3825,6 +3861,18 @@
               ],
               "network": "tcp,udp",
               "outboundTag": "elarni-dns",
+              "port": 53,
+              "type": "field"
+            },
+            {
+              "inboundTag": [
+                "elarni-dns-client"
+              ],
+              "ip": [
+                "192.0.2.63"
+              ],
+              "network": "tcp,udp",
+              "outboundTag": "proxy",
               "port": 53,
               "type": "field"
             },
@@ -4080,6 +4128,18 @@
               "type": "field"
             },
             {
+              "inboundTag": [
+                "elarni-dns-client"
+              ],
+              "ip": [
+                "192.0.2.73"
+              ],
+              "network": "tcp,udp",
+              "outboundTag": "proxy",
+              "port": 53,
+              "type": "field"
+            },
+            {
               "domain": [
                 "full:blocked.test"
               ],
@@ -4268,6 +4328,18 @@
                   "type": "field"
                 },
                 {
+                  "balancerTag": "elarni-failover",
+                  "inboundTag": [
+                    "elarni-dns-client"
+                  ],
+                  "ip": [
+                    "192.0.2.63"
+                  ],
+                  "network": "tcp,udp",
+                  "port": 53,
+                  "type": "field"
+                },
+                {
                   "domain": [
                     "full:other-blocked.test"
                   ],
@@ -4406,6 +4478,18 @@
                   ],
                   "network": "tcp,udp",
                   "outboundTag": "elarni-dns",
+                  "port": 53,
+                  "type": "field"
+                },
+                {
+                  "balancerTag": "elarni-failover",
+                  "inboundTag": [
+                    "elarni-dns-client"
+                  ],
+                  "ip": [
+                    "192.0.2.73"
+                  ],
+                  "network": "tcp,udp",
                   "port": 53,
                   "type": "field"
                 },
@@ -4699,6 +4783,18 @@
             ],
             "network": "tcp,udp",
             "outboundTag": "elarni-dns",
+            "port": 53,
+            "type": "field"
+          },
+          {
+            "balancerTag": "elarni-failover",
+            "inboundTag": [
+              "elarni-dns-client"
+            ],
+            "ip": [
+              "192.0.2.53"
+            ],
+            "network": "tcp,udp",
             "port": 53,
             "type": "field"
           },

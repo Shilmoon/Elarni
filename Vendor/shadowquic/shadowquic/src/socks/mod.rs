@@ -18,14 +18,77 @@ pub mod outbound;
 mod outbound_tests;
 
 #[derive(Clone)]
-pub struct UdpSocksWrap(Arc<UdpSocket>, OnceCell<SocketAddr>); // remote addr
+pub struct UdpSocksWrap {
+    socket: Arc<UdpSocket>,
+    peer: Arc<OnceCell<SocketAddr>>,
+    expected_client_ip: Option<std::net::IpAddr>,
+    expected_client_port: Option<u16>,
+}
+
+impl UdpSocksWrap {
+    pub fn connected(socket: Arc<UdpSocket>, peer_addr: SocketAddr) -> Self {
+        Self {
+            socket,
+            peer: Arc::new(OnceCell::new_with(Some(peer_addr))),
+            expected_client_ip: Some(peer_addr.ip().to_canonical()),
+            expected_client_port: Some(peer_addr.port()),
+        }
+    }
+
+    pub fn for_client(
+        socket: Arc<UdpSocket>,
+        expected_client_ip: Option<std::net::IpAddr>,
+        expected_client_port: Option<u16>,
+    ) -> Self {
+        Self {
+            socket,
+            peer: Arc::new(OnceCell::new()),
+            expected_client_ip: expected_client_ip.map(|ip| ip.to_canonical()),
+            expected_client_port: expected_client_port.filter(|&port| port != 0),
+        }
+    }
+}
+
 #[async_trait]
 impl UdpRecv for UdpSocksWrap {
     async fn recv_from(&mut self) -> Result<(Bytes, SocksAddr), SError> {
         // A datagram that is truncated, fragmented or carries an unknown address
         // type is dropped (RFC 1928 section 7); the association goes on.
         loop {
-            let (datagram, dst) = crate::utils::recv_udp_datagram(&self.0).await?;
+            let (datagram, dst) = crate::utils::recv_udp_datagram(&self.socket).await?;
+            if let Some(expected_ip) = self.expected_client_ip
+                && dst.ip().to_canonical() != expected_ip
+            {
+                debug!(
+                    event = "socks:unauthorized_udp_peer_dropped",
+                    %dst,
+                    %expected_ip,
+                    "dropping udp datagram from unexpected client IP"
+                );
+                continue;
+            }
+            if let Some(expected_port) = self.expected_client_port
+                && dst.port() != expected_port
+            {
+                debug!(
+                    event = "socks:unauthorized_udp_peer_dropped",
+                    %dst,
+                    expected_port,
+                    "dropping udp datagram from unexpected client port"
+                );
+                continue;
+            }
+            if let Some(bound_peer) = self.peer.get()
+                && *bound_peer != dst
+            {
+                debug!(
+                    event = "socks:unauthorized_udp_peer_dropped",
+                    %dst,
+                    %bound_peer,
+                    "dropping udp datagram from non-bound peer"
+                );
+                continue;
+            }
             let mut cur = Cursor::new(&datagram[..]);
             let Ok(mut req) = socks5::UdpReqHeader::decode(&mut cur).await else {
                 debug!(
@@ -42,13 +105,16 @@ impl UdpRecv for UdpSocksWrap {
                 );
                 continue;
             }
-            let headsize: usize = cur.position().try_into().unwrap();
-            self.1
-                .get_or_init(|| async {
-                    let _ = self.0.connect(dst).await;
-                    dst
+            let headsize: usize = cur
+                .position()
+                .try_into()
+                .map_err(|_| SError::ProtocolViolation)?;
+            self.peer
+                .get_or_try_init(|| async {
+                    self.socket.connect(dst).await?;
+                    Ok::<SocketAddr, SError>(dst)
                 })
-                .await;
+                .await?;
             return Ok((datagram.slice(headsize..), req.dst));
         }
     }
@@ -70,7 +136,7 @@ impl UdpSend for UdpSocksWrap {
         buf_new.put(Bytes::from(header));
         buf_new.put(buf);
 
-        match self.0.send(&buf_new).await {
+        match self.socket.send(&buf_new).await {
             Ok(_) => Ok(payload_len),
             // Does not fit a datagram once the header is added: drop it, as a
             // UDP relay does, instead of ending the association.

@@ -562,6 +562,11 @@ class FakeTunnelControl implements TunnelControl {
   Map<String, Object?> installUpdateValue = const {'exit': true};
   Object? installUpdateError;
   final installRelaunches = <bool>[];
+  String? fetchProxyValue;
+  bool idleUpdateReserved = false;
+  int reserveIdleUpdateCalls = 0;
+  int releaseIdleUpdateCalls = 0;
+  Future<bool> Function()? onReserveIdleUpdate;
 
   @override
   Future<Map<String, Object?>> updateStatus() async {
@@ -584,6 +589,30 @@ class FakeTunnelControl implements TunnelControl {
     await onInstallUpdate?.call();
     if (installUpdateError case final Object error) throw error;
     return installUpdateValue;
+  }
+
+  @override
+  Future<String?> fetchProxy() async => fetchProxyValue;
+
+  @override
+  Future<bool> reserveIdleUpdate() async {
+    reserveIdleUpdateCalls++;
+    if (onReserveIdleUpdate case final handler?) {
+      final allowed = await handler();
+      if (allowed) idleUpdateReserved = true;
+      return allowed;
+    }
+    if (idleUpdateReserved || (phase != 'disconnected' && phase != 'prepared')) {
+      return false;
+    }
+    idleUpdateReserved = true;
+    return true;
+  }
+
+  @override
+  Future<void> releaseIdleUpdate() async {
+    releaseIdleUpdateCalls++;
+    idleUpdateReserved = false;
   }
 
   @override

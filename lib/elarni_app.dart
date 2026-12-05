@@ -577,6 +577,11 @@ class _ElarniHomeState extends State<ElarniHome> {
   void initState() {
     super.initState();
     widget.quitGate?._ask = _askQuit;
+    widget.desktop.canAutoInstall = () =>
+        mounted &&
+        !_busy &&
+        !_connectAfterLoad &&
+        (_state == TunnelState.disconnected || _state == TunnelState.prepared);
     widget.desktop.onAction = (action) {
       if (action == 'settings' && mounted) {
         unawaited(_navigate(DesktopPage.settings));
@@ -630,6 +635,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   void dispose() {
     if (widget.quitGate case final gate? when identical(gate._ask, _askQuit))
       gate._ask = null;
+    widget.desktop.canAutoInstall = null;
     widget.desktop.onAction = null;
     widget.desktop.removeListener(_restorePingSettings);
     for (final hold in _probeStartHolds.values) {
@@ -663,6 +669,7 @@ class _ElarniHomeState extends State<ElarniHome> {
 
   // setState is protected; the extensions in the part files update through this.
   void _set(VoidCallback update) {
+    if (!mounted) return;
     setState(update);
     _troubleshootRefresh?.call(() {});
     _sendTrayStatus();

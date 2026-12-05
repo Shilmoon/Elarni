@@ -138,6 +138,9 @@ final class DesktopProxy {
   Map<String, Object?> _coreRevisions = const {};
   bool _followingCore = false;
   bool _proxyReleased = false;
+  Future<void>? _proxyRelease;
+  int _pendingConnects = 0;
+  bool _updateReserved = false;
   Timer? _wifiTimer;
   // The network last acted on: its name, or for a name that cannot be read,
   // a NUL and the addresses it was read on; null before the first reading.
@@ -390,11 +393,6 @@ final class DesktopProxy {
           final stop =
               action == ConnectionAction.disconnect ||
               action == ConnectionAction.toggle && _automation.intent;
-          if (stop && await _confirmLink?.call('disconnect') != true) continue;
-          if (!stop) {
-            await _operation?.future;
-            if (_disposed || generation != _linkStopGeneration) continue;
-          }
           if (!stop &&
               {
                 'connected',
@@ -403,6 +401,20 @@ final class DesktopProxy {
                 'reasserting',
               }.contains(_state))
             continue;
+          if (await _confirmLink?.call(stop ? 'disconnect' : 'connect') != true)
+            continue;
+          if (_disposed) return;
+          if (!stop) {
+            await _operation?.future;
+            if (_disposed || generation != _linkStopGeneration) continue;
+            if ({
+              'connected',
+              'connecting',
+              'reconnecting',
+              'reasserting',
+            }.contains(_state))
+              continue;
+          }
           await _invoke(stop ? 'disconnect' : 'connect', {});
           continue;
         }
@@ -412,7 +424,9 @@ final class DesktopProxy {
             ) !=
             true)
           continue;
+        if (_disposed) return;
         await _operation?.future;
+        if (_disposed) return;
         await _invoke(routing ? 'importRouting' : 'importClientProfiles', {
           'content': value,
         });
@@ -1058,9 +1072,9 @@ final class DesktopProxy {
 
   /// Puts the user's proxy setting back. A quit waits for [dispose] only so
   /// long, and the OS proxy must not outlive its listener.
-  Future<void> releaseSystemProxy() async {
+  Future<void> releaseSystemProxy() {
     _proxyReleased = true;
-    await _syncSystemProxy();
+    return _proxyRelease ??= _syncSystemProxy(force: true, bypassDisposed: true);
   }
 
   // The OS proxy follows a running System proxy session, restarts included:
@@ -1072,7 +1086,13 @@ final class DesktopProxy {
   // session is down against the user's wish. Apps that follow the setting
   // then get no connection instead of a direct one, until a reconnect, a
   // disconnect or a quit.
-  Future<void> _syncSystemProxy() async {
+  Future<void> _syncSystemProxy({
+    bool force = false,
+    bool bypassDisposed = false,
+  }) async {
+    // Once dispose has begun, releaseSystemProxy already owns proxy restoration;
+    // avoid chaining _disconnect or unwinding connect ops behind a hung queue.
+    if (_disposed && !bypassDisposed) return;
     final settings = _catalog?.settings;
     final wanted =
         !_disposed &&
@@ -1092,6 +1112,7 @@ final class DesktopProxy {
         };
     final code = await _systemProxy?.sync(
       _proxyPort = wanted ? settings.httpPort : null,
+      force: force,
     );
     if (code != null) _listener?.call(code);
   }
@@ -1129,26 +1150,39 @@ final class DesktopProxy {
     if (_disposed) return;
     // Commands are refused from here on; only this stop still reaches the helper.
     _disposed = true;
-    await _syncSystemProxy();
     _timer?.cancel();
     _initRetry?.cancel();
     _automationTimer?.cancel();
     _wifiTimer?.cancel();
     _listener = null;
-    await _disconnect(release: !keepBlock);
+    // Start proxy restoration if quitDesktop did not already start one, without
+    // letting a hung OS proxy subprocess starve VPN/helper teardown.
+    final proxyRelease = _proxyReleased ? null : releaseSystemProxy();
     try {
-      await _initializing;
-    } on Object {
-      /* Preserve unreadable storage. */
+      await _disconnect(release: !keepBlock, syncProxy: false);
+      try {
+        await _initializing;
+      } on Object {
+        /* Preserve unreadable storage. */
+      }
+      await _reap(_lease);
+      await _reap(_vpnSession);
+      _vpnSession = null;
+      _lease = null;
+      _catalog = null;
+      _challenges.clear();
+      _domain?.dispose();
+      _domain = null;
+    } finally {
+      if (proxyRelease != null) {
+        try {
+          await proxyRelease.timeout(_helperExitGrace);
+        } on Object {
+          // A hung OS proxy tool must not keep dispose from finishing after
+          // VPN cleanup has already completed.
+        }
+      }
     }
-    await _reap(_lease);
-    await _reap(_vpnSession);
-    _vpnSession = null;
-    _lease = null;
-    _catalog = null;
-    _challenges.clear();
-    _domain?.dispose();
-    _domain = null;
   }
 }
 

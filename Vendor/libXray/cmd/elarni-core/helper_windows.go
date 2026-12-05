@@ -18,6 +18,21 @@ import (
 // Users may read and run the helper; only administrators and SYSTEM may change it.
 const windowsHelperACL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
 
+// Admin-only ACL for staged update and guard directories (no BUILTIN\Users read access).
+const windowsAdminOnlyACL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
+// Admin-only ACL for regular coordination files (no OICI inheritance flags).
+const windowsAdminOnlyFileACL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+
+// windowsUpdateFolder holds staged updates under windowsHelperRoot with windowsAdminOnlyACL.
+const windowsUpdateFolder = ".updates"
+
+// windowsGuardFolder holds elevated DNS-guard lock and owner coordination files
+// under windowsHelperRoot with windowsAdminOnlyACL (no BUILTIN\Users read access).
+const windowsGuardFolder = ".guard"
+
+var errElevationDenied = errors.New("elevation_denied")
+
 func windowsHelperRoot() (string, error) {
 	programs, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
 	if err != nil {
@@ -212,6 +227,9 @@ func installWindowsHelper() error {
 	if err != nil {
 		return err
 	}
+	if _, err := prepareGuardRoot(root); err != nil {
+		return err
+	}
 	digest, err := readerDigest(image)
 	if err != nil {
 		return err
@@ -353,7 +371,7 @@ func shellRunAs(file, arguments string) (windows.Handle, error) {
 	ok, _, callErr := proc.Call(uintptr(unsafe.Pointer(&info)))
 	if ok == 0 {
 		if errors.Is(callErr, windows.ERROR_CANCELLED) {
-			return 0, errors.New("elevation_denied")
+			return 0, errElevationDenied
 		}
 		return 0, errors.New("elevation_failed")
 	}

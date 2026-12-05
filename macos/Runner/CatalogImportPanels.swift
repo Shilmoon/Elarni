@@ -44,9 +44,22 @@ enum RoutingImportReader {
     panel.canChooseDirectories = false
     // Closing the panel is a choice, not a failed import: the app stays silent, as for the panels above.
     guard panel.runModal() == .OK, let url = panel.url else { throw CancellationError() }
-    let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-    guard data.count <= 4 * 1024 * 1024,
-          let content = String(data: data, encoding: .utf8) else {
+    return try readFile(at: url)
+  }
+
+  static func readFile(at url: URL, limit: Int = 4 * 1024 * 1024) throws -> String {
+    guard limit > 0 else { throw RoutingStoreError.invalidImport }
+    if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > limit {
+      throw RoutingStoreError.invalidImport
+    }
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    var data = Data()
+    while let chunk = try file.read(upToCount: min(64 * 1024, limit + 1 - data.count)), !chunk.isEmpty {
+      data.append(chunk)
+      guard data.count <= limit else { throw RoutingStoreError.invalidImport }
+    }
+    guard let content = String(data: data, encoding: .utf8) else {
       throw RoutingStoreError.invalidImport
     }
     return content

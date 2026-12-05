@@ -243,6 +243,10 @@ func (s *ServerSession) DecodeRequestHeader(reader io.Reader, isDrain bool) (*pr
 		return nil, errors.New("unknown security type: ", request.Security)
 	}
 
+	if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
+		return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
+	}
+
 	return request, nil
 }
 
@@ -270,15 +274,7 @@ func (s *ServerSession) DecodeRequestBody(request *protocol.RequestHeader, reade
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
 		}
 		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			AuthenticatedLengthKey := vmessaead.KDF16(s.requestBodyKey[:], "auth_len")
-			AuthenticatedLengthKeyAEAD := crypto.NewAesGcm(AuthenticatedLengthKey)
-
-			lengthAuth := &crypto.AEADAuthenticator{
-				AEAD:                    AuthenticatedLengthKeyAEAD,
-				NonceGenerator:          GenerateChunkNonce(s.requestBodyIV[:], uint32(aead.NonceSize())),
-				AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
-			}
-			sizeParser = NewAEADSizeParser(lengthAuth)
+			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 		}
 		return crypto.NewAuthenticationReader(auth, sizeParser, reader, request.Command.TransferType(), padding), nil
 
@@ -291,16 +287,7 @@ func (s *ServerSession) DecodeRequestBody(request *protocol.RequestHeader, reade
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
 		}
 		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			AuthenticatedLengthKey := vmessaead.KDF16(s.requestBodyKey[:], "auth_len")
-			AuthenticatedLengthKeyAEAD, err := chacha20poly1305.New(GenerateChacha20Poly1305Key(AuthenticatedLengthKey))
-			common.Must(err)
-
-			lengthAuth := &crypto.AEADAuthenticator{
-				AEAD:                    AuthenticatedLengthKeyAEAD,
-				NonceGenerator:          GenerateChunkNonce(s.requestBodyIV[:], uint32(aead.NonceSize())),
-				AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
-			}
-			sizeParser = NewAEADSizeParser(lengthAuth)
+			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 		}
 		return crypto.NewAuthenticationReader(auth, sizeParser, reader, request.Command.TransferType(), padding), nil
 
@@ -377,15 +364,7 @@ func (s *ServerSession) EncodeResponseBody(request *protocol.RequestHeader, writ
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
 		}
 		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			AuthenticatedLengthKey := vmessaead.KDF16(s.requestBodyKey[:], "auth_len")
-			AuthenticatedLengthKeyAEAD := crypto.NewAesGcm(AuthenticatedLengthKey)
-
-			lengthAuth := &crypto.AEADAuthenticator{
-				AEAD:                    AuthenticatedLengthKeyAEAD,
-				NonceGenerator:          GenerateChunkNonce(s.requestBodyIV[:], uint32(aead.NonceSize())),
-				AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
-			}
-			sizeParser = NewAEADSizeParser(lengthAuth)
+			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 		}
 		return crypto.NewAuthenticationWriter(auth, sizeParser, writer, request.Command.TransferType(), padding), nil
 
@@ -398,16 +377,7 @@ func (s *ServerSession) EncodeResponseBody(request *protocol.RequestHeader, writ
 			AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
 		}
 		if request.Option.Has(protocol.RequestOptionAuthenticatedLength) {
-			AuthenticatedLengthKey := vmessaead.KDF16(s.requestBodyKey[:], "auth_len")
-			AuthenticatedLengthKeyAEAD, err := chacha20poly1305.New(GenerateChacha20Poly1305Key(AuthenticatedLengthKey))
-			common.Must(err)
-
-			lengthAuth := &crypto.AEADAuthenticator{
-				AEAD:                    AuthenticatedLengthKeyAEAD,
-				NonceGenerator:          GenerateChunkNonce(s.requestBodyIV[:], uint32(aead.NonceSize())),
-				AdditionalDataGenerator: crypto.GenerateEmptyBytes(),
-			}
-			sizeParser = NewAEADSizeParser(lengthAuth)
+			return nil, errors.New("VMess AuthenticatedLength option is disabled due to AEAD nonce reuse")
 		}
 		return crypto.NewAuthenticationWriter(auth, sizeParser, writer, request.Command.TransferType(), padding), nil
 

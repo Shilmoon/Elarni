@@ -291,7 +291,7 @@ class Repository(private val app: ElarniApplication) {
         }
         app.scheduleRefresh(refresh)
         // Outside the lock, which it takes.
-        if (resume) try { requestConnect(false) } catch (error: Exception) { report(error) }
+        if (resume) runConnectReporting({ requestConnect(false) }, ::report, ignoreCancelledFailure = false)
     }
     private fun endedWhileConnected(): Boolean {
         // Without its service the VPN was already down: a failed Connect, a reboot or an earlier start that stayed down.
@@ -1458,7 +1458,7 @@ class Repository(private val app: ElarniApplication) {
         // The placeholder of a catalog storage could not open holds no setting; a Retry that opens it follows the saved one.
         if (mutex.withLock { catalogUnavailable.also { if (it) blockedStart = blockedStart ?: "boot" } }) return
         if (catalog.settings.optBoolean("launchAtBoot") && catalog.selected.isNotEmpty()) {
-            try { requestConnect(false, boot = true) } catch (error: Exception) { report(error) }
+            runConnectReporting({ requestConnect(false, boot = true) }, ::report, ignoreCancelledFailure = false)
         }
     }
     /** Reads the running core's counters into the speed, and into the other counters with [monitoring] on. [unlocked]: the

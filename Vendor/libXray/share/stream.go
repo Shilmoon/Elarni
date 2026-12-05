@@ -81,7 +81,8 @@ func (proxy xrayShareLink) parseSecurityFromURL(link *url.URL, streamSettings *c
 	realitySettings.Mldsa65Verify = query.Get("pqv")
 	realitySettings.SpiderX = query.Get("spx")
 
-	if security := query.Get("security"); security == "" {
+	security := strings.ToLower(strings.TrimSpace(query.Get("security")))
+	if security == "" {
 		streamSettings.Security = "none"
 	} else {
 		streamSettings.Security = security
@@ -89,7 +90,7 @@ func (proxy xrayShareLink) parseSecurityFromURL(link *url.URL, streamSettings *c
 
 	switch proxy.link.Scheme {
 	case "trojan":
-		if query.Get("security") == "" {
+		if security == "" {
 			streamSettings.Security = "tls"
 		}
 	case "hysteria2", "hy2", "https":

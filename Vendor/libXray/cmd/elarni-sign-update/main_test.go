@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -13,8 +14,12 @@ func TestAKeyIsNeverOverwrittenAndAnUnknownKeySignsNothing(t *testing.T) {
 	if err := run(key, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(key); err != nil || info.Mode().Perm() != 0o600 {
+	info, err := os.Stat(key)
+	if err != nil || info.Size() == 0 {
 		t.Fatalf("%v, %v", info, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("key mode %#o, want 0600", info.Mode().Perm())
 	}
 	first, _ := os.ReadFile(key)
 	if err := run(key, "", nil); err == nil {

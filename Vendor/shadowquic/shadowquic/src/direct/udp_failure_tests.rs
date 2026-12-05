@@ -125,8 +125,8 @@ async fn check_dns_failure(over_stream: bool, established: bool) {
         // Both UDP directions must release their destination IDs. A surviving
         // send task or receive task would retain its association's IDs here.
         loop {
-            if conn.send_id_store.inner.read().await.is_empty()
-                && conn.recv_id_store.inner.read().await.is_empty()
+            if conn.send_id_store.inner.read().unwrap().is_empty()
+                && conn.recv_id_store.inner.read().unwrap().is_empty()
             {
                 break;
             }

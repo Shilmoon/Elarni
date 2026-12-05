@@ -36,7 +36,7 @@ import java.nio.charset.CodingErrorAction
 
 class InteractionModel : ViewModel() {
     var incoming by mutableStateOf<String?>(null)
-    // ACTION_VIEW links come from web pages and other apps; AppUI confirms them.
+    // ACTION_VIEW and ACTION_SEND inputs come from web pages and other apps; AppUI confirms them.
     var linkImport by mutableStateOf<String?>(null)
     var linkConnect by mutableStateOf(false)
     var linkStop by mutableStateOf(false)
@@ -85,6 +85,13 @@ class InteractionModel : ViewModel() {
 private const val INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS"
 
 class MainActivity : ComponentActivity() {
+    private var secureWindowCount = 0
+    fun acquireSecureWindow() {
+        if (secureWindowCount++ == 0) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+    }
+    fun releaseSecureWindow() {
+        if (secureWindowCount > 0 && --secureWindowCount == 0) window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+    }
     private val app get() = application as ElarniApplication
     val repository get() = app.repository
     lateinit var interaction: InteractionModel
@@ -198,8 +205,9 @@ class MainActivity : ComponentActivity() {
             var text: String? = null; var stream: Uri? = null
             // Any app may send this; an extra that is no Uri is ignored, not cast, and so are extras of a class this app lacks, which throw.
             @Suppress("DEPRECATION") runCatching { text = intent.getStringExtra(Intent.EXTRA_TEXT); stream = intent.extras?.get(Intent.EXTRA_STREAM) as? Uri }
-            text?.let { interaction.incoming = it }
-            stream?.let { read(it, if (intent.type?.startsWith("image/") == true) "qr" else "import") }
+            // Externally supplied ACTION_SEND payloads require the same confirmation dialog as ACTION_VIEW.
+            text?.let { interaction.linkImport = it }
+            stream?.let { read(it, if (intent.type?.startsWith("image/") == true) "qr" else "import", confirm = true) }
         }
     }
     fun connect(generation: Long = repository.beginConnectionRequest()) {
@@ -321,13 +329,19 @@ class MainActivity : ComponentActivity() {
             interaction.camera = uri; camera.launch(uri)
         } catch (_: Exception) { repository.report(AppFailure("camera_unavailable")) }
     }
-    private fun read(uri: Uri, action: String) {
+    private fun read(uri: Uri, action: String, confirm: Boolean = false) {
         repository.scope.launch {
             try {
                 val limit = (if (action == "restore") 12 else if (action == "qr") 8 else 4) * 1024 * 1024
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBounded(limit) } ?: throw AppFailure("file_unavailable")
                 val text = if (action == "qr") Native.qr(bytes) else Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
-                withContext(Dispatchers.Main) { if (action == "restore") interaction.restore = text else interaction.incoming = text }
+                withContext(Dispatchers.Main) {
+                    when (importDestination(action, confirm)) {
+                        ImportDestination.RESTORE -> interaction.restore = text
+                        ImportDestination.CONFIRM -> interaction.linkImport = text
+                        ImportDestination.DIRECT -> interaction.incoming = text
+                    }
+                }
             } catch (error: Exception) { repository.report(if (error is AppFailure) error else AppFailure("file_unavailable")) }
         }
     }
@@ -391,4 +405,13 @@ class MainActivity : ComponentActivity() {
     }
     // Android removes the app's data and ends its process; nothing here runs after it.
     fun resetApp() { getSystemService(ActivityManager::class.java).clearApplicationUserData() }
+
+    internal enum class ImportDestination { DIRECT, CONFIRM, RESTORE }
+    companion object {
+        internal fun importDestination(action: String, confirm: Boolean): ImportDestination = when {
+            action == "restore" -> ImportDestination.RESTORE
+            confirm -> ImportDestination.CONFIRM
+            else -> ImportDestination.DIRECT
+        }
+    }
 }

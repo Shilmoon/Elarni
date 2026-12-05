@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"sort"
 	"strings"
 	"sync"
@@ -168,12 +169,54 @@ func (r *recorder) run() {
 				r.write(item.event, item.at)
 			}
 		case <-ticker.C:
-			var m runtime.MemStats
-			runtime.ReadMemStats(&m)
-			r.write(Event{Name: "go_runtime", Values: map[string]int64{"heap": int64(m.Alloc), "heap_sys": int64(m.HeapSys), "sys": int64(m.Sys), "heap_released": int64(m.HeapReleased), "stack_sys": int64(m.StackSys), "goroutines": int64(runtime.NumGoroutine()), "gc_count": int64(m.NumGC), "gc_pause_ns": int64(m.PauseTotalNs)}}, time.Now())
+			r.write(Event{Name: "go_runtime", Values: sampleRuntimeMetrics()}, time.Now())
 			sampleConnections(ticks%10 == 0)
 			ticks++
 		}
+	}
+}
+
+func sampleRuntimeMetrics() map[string]int64 {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/memory/classes/os-stacks:bytes"},
+		{Name: "/sched/goroutines:goroutines"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+		{Name: "/cpu/classes/gc/pause:cpu-seconds"},
+	}
+	metrics.Read(samples)
+	u64 := func(s metrics.Sample) uint64 {
+		if s.Value.Kind() == metrics.KindUint64 {
+			return s.Value.Uint64()
+		}
+		return 0
+	}
+	heapObjects := u64(samples[0])
+	heapUnused := u64(samples[1])
+	heapFree := u64(samples[2])
+	heapReleased := u64(samples[3])
+	totalSys := u64(samples[4])
+	stackSys := u64(samples[5]) + u64(samples[6])
+	goroutines := u64(samples[7])
+	gcCount := u64(samples[8])
+	var gcPauseCPUNs int64
+	if samples[9].Value.Kind() == metrics.KindFloat64 {
+		gcPauseCPUNs = int64(samples[9].Value.Float64() * float64(time.Second))
+	}
+	return map[string]int64{
+		"heap":            int64(heapObjects),
+		"heap_sys":        int64(heapObjects + heapUnused + heapFree + heapReleased),
+		"sys":             int64(totalSys),
+		"heap_released":   int64(heapReleased),
+		"stack_sys":       int64(stackSys),
+		"goroutines":      int64(goroutines),
+		"gc_count":        int64(gcCount),
+		"gc_pause_cpu_ns": gcPauseCPUNs,
 	}
 }
 
@@ -265,6 +308,8 @@ func (r *recorder) flush() error {
 	defer timer.Stop()
 	select {
 	case r.queue <- item{barrier: done}:
+	case <-r.done:
+		return errInvalid
 	case <-timer.C:
 		return errInvalid
 	}
@@ -274,6 +319,8 @@ func (r *recorder) flush() error {
 			return errInvalid
 		}
 		return nil
+	case <-r.done:
+		return errInvalid
 	case <-timer.C:
 		return errInvalid
 	}

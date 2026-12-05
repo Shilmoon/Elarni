@@ -84,7 +84,8 @@ func (c *OutboundDetourConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	name := "TUIC"
-	switch c.Protocol {
+	protocol := strings.ToLower(c.Protocol)
+	switch protocol {
 	case "tuic":
 	case "shadowquic":
 		name = "ShadowQUIC"
@@ -92,7 +93,7 @@ func (c *OutboundDetourConfig) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	if err := uniqueTUICJSON(json.NewDecoder(bytes.NewReader(data))); err != nil {
-		if c.Protocol == "tuic" {
+		if protocol == "tuic" {
 			return err
 		}
 		return errors.New("invalid " + name + " JSON")
@@ -150,7 +151,7 @@ func (c *Config) ValidateTUICChains() error {
 	}
 	for i := range c.OutboundConfigs {
 		ob := &c.OutboundConfigs[i]
-		if ob.Protocol != "tuic" {
+		if !strings.EqualFold(ob.Protocol, "tuic") {
 			continue
 		}
 		seen := map[string]bool{ob.Tag: true}
@@ -161,7 +162,7 @@ func (c *Config) ValidateTUICChains() error {
 				return errors.New("invalid TUIC UDP upstream chain")
 			}
 			seen[tag] = true
-			switch upstream.Protocol {
+			switch strings.ToLower(upstream.Protocol) {
 			case "freedom", "direct", "socks", "shadowsocks", "vless", "vmess", "trojan", "hysteria", "tuic", "shadowquic", "wireguard", "amneziawg":
 			default:
 				return errors.New("TUIC upstream must carry UDP datagrams")
@@ -178,11 +179,14 @@ func validateTUICTransport(c *OutboundDetourConfig) error {
 	}
 	s := c.StreamSetting
 	for _, network := range []*TransportProtocol{s.Network, s.Method} {
-		if network != nil && *network != "" && *network != "tcp" && *network != "raw" {
-			return errors.New("TUIC does not support another transport")
+		if network != nil {
+			lower := strings.ToLower(string(*network))
+			if lower != "" && lower != "tcp" && lower != "raw" {
+				return errors.New("TUIC does not support another transport")
+			}
 		}
 	}
-	if s.Address != nil || s.Port != 0 || s.FinalMask != nil || s.REALITYSettings != nil || s.RAWSettings != nil || s.TCPSettings != nil || s.XHTTPSettings != nil || s.SplitHTTPSettings != nil || s.KCPSettings != nil || s.GRPCSettings != nil || s.WSSettings != nil || s.HTTPUPGRADESettings != nil || s.HysteriaSettings != nil {
+	if s.Address != nil || s.Port != 0 || s.FinalMask != nil || s.REALITYSettings != nil || s.RAWSettings != nil || s.TCPSettings != nil || s.XHTTPSettings != nil || s.SplitHTTPSettings != nil || s.KCPSettings != nil || s.GRPCSettings != nil || s.WSSettings != nil || s.HTTPUPGRADESettings != nil || s.HysteriaSettings != nil || s.MASQUESettings != nil || s.XDRIVESettings != nil {
 		return errors.New("TUIC does not support transport overrides")
 	}
 	if c.ProxySettings != nil {

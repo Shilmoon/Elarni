@@ -602,4 +602,52 @@ void main() {
       }
     },
   );
+
+  testWidgets(
+    'toggling UseChunkFiles stores canonical string and preserves clean baseline',
+    (tester) async {
+      final value = profile()..['UseChunkFiles'] = 'true';
+      final draft = RoutingEditorDraft();
+      await tester.binding.setSurfaceSize(const Size(1100, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      String? saved;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Padding(
+              padding: const EdgeInsets.all(16),
+              child: RoutingEditor(
+                json: jsonEncode(value),
+                draft: draft,
+                onSave: (result) async {
+                  saved = result;
+                  return true;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Advanced'));
+      await tester.pumpAndSettle();
+      expect(draft.dirty, isFalse);
+
+      final toggle = find.text('Reduce routing-data size');
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(draft.dirty, isTrue);
+
+      // Toggling back restores canonical 'true' string so draft is clean again.
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(draft.dirty, isFalse);
+
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      final result = jsonDecode(saved!) as Map;
+      expect(result['UseChunkFiles'], 'true');
+    },
+  );
 }

@@ -51,7 +51,7 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan Happ routing profile QR codes.</string>
+	<string>Scan a QR code to import a server or routing profile.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to proxy servers and subscription sources on your local network.</string>
 	<key>NSMainNibFile</key>

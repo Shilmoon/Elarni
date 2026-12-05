@@ -58,9 +58,21 @@ def appimage_tool(name):
     if not path.is_file():
         path.parent.mkdir(parents=True,exist_ok=True)
         with urllib.request.urlopen(url,timeout=300) as response: data=response.read()
-        partial=path.with_suffix('.partial');partial.write_bytes(data);partial.replace(path)
+        actual=hashlib.sha256(data).hexdigest()
+        if actual!=expected:
+            raise SystemExit(f'{url}: SHA-256 {actual} is not the pinned {expected}')
+        partial=path.with_suffix('.partial')
+        try:
+            partial.write_bytes(data)
+            partial.chmod(0o755)
+            partial.replace(path)
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
     actual=hashlib.sha256(path.read_bytes()).hexdigest()
-    if actual!=expected: raise SystemExit(f'{path}: SHA-256 {actual} is not the pinned {expected}')
+    if actual!=expected:
+        path.unlink(missing_ok=True)
+        raise SystemExit(f'{path}: SHA-256 {actual} is not the pinned {expected}')
     path.chmod(0o755)
     return path
 
@@ -254,7 +266,8 @@ def main():
             'postinst':refresh+'  if [ "$1" = configure ]; then systemctl try-restart elarni.service || true; fi\nfi\n',
             'postrm':refresh+'fi\n',
             'prerm':'#!/bin/sh\nset -e\nif [ "$1" = remove ] && [ -d /run/systemd/system ]; then\n'
-                '  systemctl stop elarni.service || true\nfi\n',
+                '  systemctl stop elarni.service || true\n'
+                '  systemctl disable elarni.service || true\nfi\n',
         }
         for script,body in scripts.items():
             path=control/script

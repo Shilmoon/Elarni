@@ -61,6 +61,7 @@ class QRScanner(private val context: Context, private val found: (String) -> Uni
     private var resumed = false
     private var opening = false
     private var device: CameraDevice? = null
+    private var previewSurface: Surface? = null
     private var reader: ImageReader? = null
     private var lastRead = 0L
     private var done = false
@@ -121,6 +122,8 @@ class QRScanner(private val context: Context, private val found: (String) -> Uni
     private fun start(opened: CameraDevice, surface: SurfaceTexture, size: Size, focus: Boolean) {
         surface.setDefaultBufferSize(size.width, size.height)
         val preview = Surface(surface)
+        previewSurface?.release()
+        previewSurface = preview
         val frames = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2).also { reader = it }
         frames.setOnImageAvailableListener({ it.acquireLatestImage()?.let(::frame) }, camera)
         val request = opened.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -152,6 +155,7 @@ class QRScanner(private val context: Context, private val found: (String) -> Uni
 
     private fun release() {
         device?.close(); device = null
+        previewSurface?.release(); previewSurface = null
         reader?.close(); reader = null
     }
 

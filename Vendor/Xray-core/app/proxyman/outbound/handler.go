@@ -7,7 +7,6 @@ import (
 	"io"
 	"math/big"
 	"sync/atomic"
-	"time"
 
 	"github.com/xtls/xray-core/common/dice"
 
@@ -110,6 +109,11 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 		}
 		switch s := senderSettings.(type) {
 		case *proxyman.SenderConfig:
+			if s.Via != nil && s.ViaCidr != "" {
+				if ParseRandomIP(s.Via.AsAddress(), s.ViaCidr) == nil {
+					return nil, errors.New("invalid sendThrough CIDR: ", s.Via.AsAddress(), "/", s.ViaCidr)
+				}
+			}
 			h.senderSettings = s
 			mss, err := internet.ToMemoryStreamConfig(s.StreamSettings)
 			if err != nil {
@@ -211,7 +215,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	// theirs, and would take a server that carries everything for one nobody uses.
 	if health := h.health.Load(); health != nil {
 		if !session.IsProbe(ctx) {
-			health.used.Store(time.Now().UnixNano())
+			health.used.Store(healthNow())
 		}
 	}
 	outbounds := session.OutboundsFromContext(ctx)
@@ -337,12 +341,33 @@ func (h *Handler) DestIpAddress() net.IP {
 	return internet.DestIpAddress()
 }
 
+// HasPerFlowGateway reports whether this outbound's source address depends on individual flow metadata
+// (e.g. sendThrough="origin" or "srcip"), making pre-connected pooling unsafe across flows.
+func (h *Handler) HasPerFlowGateway() bool {
+	if h.senderSettings == nil || h.senderSettings.Via == nil {
+		return false
+	}
+	if h.streamSettings != nil && h.streamSettings.SocketSettings != nil && len(h.streamSettings.SocketSettings.DialerProxy) > 0 {
+		return false
+	}
+	domain := h.senderSettings.Via.GetDomain()
+	return domain == "origin" || domain == "srcip"
+}
+
 // Dial implements internet.Dialer.
 func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
 	if h.senderSettings != nil && h.senderSettings.Via != nil {
 		outbounds := session.OutboundsFromContext(ctx)
-		ob := outbounds[len(outbounds)-1]
-		h.SetOutboundGateway(ctx, ob)
+		var ob *session.Outbound
+		if len(outbounds) > 0 {
+			ob = outbounds[len(outbounds)-1]
+		} else {
+			ob = &session.Outbound{Target: dest}
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
+		}
+		if err := h.setOutboundGateway(ctx, ob); err != nil {
+			return nil, err
+		}
 	}
 
 	// Elarni: a watched handler notes each dial and counts the connection's bytes into its account.
@@ -376,14 +401,24 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 }
 
 func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) {
+	if err := h.setOutboundGateway(ctx, ob); err != nil {
+		errors.LogWarningInner(ctx, err, "failed to resolve outbound gateway")
+	}
+}
+
+func (h *Handler) setOutboundGateway(ctx context.Context, ob *session.Outbound) error {
 	if ob.Gateway == nil && h.senderSettings != nil && h.senderSettings.Via != nil &&
-		(h.streamSettings.SocketSettings == nil || len(h.streamSettings.SocketSettings.DialerProxy) == 0) {
+		(h.streamSettings == nil || h.streamSettings.SocketSettings == nil || len(h.streamSettings.SocketSettings.DialerProxy) == 0) {
 		var domain string
 		addr := h.senderSettings.Via.AsAddress()
 		domain = h.senderSettings.Via.GetDomain()
 		switch {
 		case h.senderSettings.ViaCidr != "":
-			ob.Gateway = ParseRandomIP(addr, h.senderSettings.ViaCidr)
+			gw := ParseRandomIP(addr, h.senderSettings.ViaCidr)
+			if gw == nil {
+				return errors.New("invalid sendThrough CIDR: ", addr, "/", h.senderSettings.ViaCidr)
+			}
+			ob.Gateway = gw
 		case domain == "origin":
 			if inbound := session.InboundFromContext(ctx); inbound != nil {
 				if inbound.Local.IsValid() && inbound.Local.Address.Family().IsIP() {
@@ -402,6 +437,7 @@ func (h *Handler) SetOutboundGateway(ctx context.Context, ob *session.Outbound) 
 			ob.Gateway = addr
 		}
 	}
+	return nil
 }
 
 func (h *Handler) getStatCouterConnection(conn stat.Connection) stat.Connection {
@@ -465,19 +501,30 @@ func (h *Handler) ProxySettings() *serial.TypedMessage {
 }
 
 func ParseRandomIP(addr net.Address, prefix string) net.Address {
-	_, ipnet, _ := net.ParseCIDR(addr.IP().String() + "/" + prefix)
+	if addr == nil || !addr.Family().IsIP() {
+		return nil
+	}
+	_, ipnet, err := net.ParseCIDR(addr.IP().String() + "/" + prefix)
+	if err != nil || ipnet == nil {
+		return nil
+	}
 
 	ones, bits := ipnet.Mask.Size()
+	if bits == 0 || ones < 0 || ones > bits {
+		return nil
+	}
 	subnetSize := new(big.Int).Lsh(big.NewInt(1), uint(bits-ones))
 
-	rnd, _ := rand.Int(rand.Reader, subnetSize)
+	rnd, err := rand.Int(rand.Reader, subnetSize)
+	if err != nil {
+		return nil
+	}
 
 	startInt := new(big.Int).SetBytes(ipnet.IP)
 	rndInt := new(big.Int).Add(startInt, rnd)
 
-	rndBytes := rndInt.Bytes()
 	padded := make([]byte, len(ipnet.IP))
-	copy(padded[len(padded)-len(rndBytes):], rndBytes)
+	rndInt.FillBytes(padded)
 
 	return net.ParseAddress(net.IP(padded).String())
 }

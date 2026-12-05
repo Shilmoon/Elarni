@@ -215,6 +215,7 @@ pub fn compile_xray_outbound_config_with_options(
 /// Checks one client outbound and drops what a compiled config sets itself; returns its endpoint host.
 fn normalize_client_outbound(outbound: &mut Value) -> Result<String, CompileError> {
     reject_ambiguous_keys(outbound)?;
+    crate::profile::validate_provider_policy(outbound)?;
     normalize_legacy_reality_names(outbound)?;
     let object = outbound
         .as_object_mut()
@@ -240,13 +241,17 @@ fn normalize_client_outbound(outbound: &mut Value) -> Result<String, CompileErro
         .get("protocol")
         .and_then(Value::as_str)
         .filter(|value| is_client_protocol(value))
-        .ok_or(CompileError::InvalidOutbound)?;
+        .ok_or(CompileError::InvalidOutbound)?
+        .to_owned();
     let settings = object
-        .get("settings")
-        .and_then(Value::as_object)
+        .get_mut("settings")
+        .and_then(Value::as_object_mut)
         .ok_or(CompileError::InvalidOutbound)?;
     if protocol == "hysteria" && settings.get("version").and_then(Value::as_i64) != Some(2) {
         return Err(CompileError::InvalidOutbound);
+    }
+    if matches!(protocol.as_str(), "wireguard" | "amneziawg") {
+        settings.insert("noKernelTun".to_owned(), json!(true));
     }
     let endpoint_host = outbound_host(settings).ok_or(CompileError::InvalidOutbound)?;
     object.remove("sendThrough");
@@ -365,36 +370,55 @@ const CHECKED_KEYS: &[&str] = &[
     "balancerTag",
     "balancers",
     "burstObservatory",
+    "connectivity",
+    "customSockopt",
     "dest",
+    "destination",
     "dialerProxy",
     "dns",
     "domainStrategy",
     "downloadSettings",
+    "echConfigList",
+    "echSockopt",
+    "endpoint",
     "extra",
     "fallbackTag",
+    "finalmask",
     "flow",
     "grpcSettings",
     "headers",
     "hosts",
+    "httpMethod",
     "httpupgradeSettings",
     "inboundTag",
     "inbounds",
+    "interface",
+    "interval",
     "ip",
     "method",
     "mux",
     "network",
+    "noKernelTun",
     "observatory",
     "outboundTag",
     "outbounds",
+    "peers",
     "penetrate",
+    "pingConfig",
+    "port",
+    "ports",
+    "probeInterval",
+    "probeURL",
     "protocol",
     "proxySettings",
+    "quicParams",
     "realitySettings",
     "redirect",
     "reverse",
     "routing",
     "ruleTag",
     "rules",
+    "sampling",
     "script",
     "security",
     "selector",
@@ -403,6 +427,7 @@ const CHECKED_KEYS: &[&str] = &[
     "serverNames",
     "servers",
     "settings",
+    "skipFallback",
     "sockopt",
     "splithttpSettings",
     "streamSettings",
@@ -410,18 +435,32 @@ const CHECKED_KEYS: &[&str] = &[
     "tag",
     "target",
     "targetStrategy",
+    "tcp",
+    "timeout",
     "tlsSettings",
+    "tproxy",
     "transportLayer",
+    "type",
+    "udp",
+    "udpHop",
+    "useSystemHosts",
     "users",
     "vnext",
     "wsSettings",
+    "xdriveSettings",
     "xhttpSettings",
 ];
 
 /// Xray's encoding/json matches keys case-insensitively, also folds U+017F to s
 /// and U+212A to k, and lets the last duplicate win. Provider JSON whose keys Xray
 /// would read differently from this crate's exact-key checks is rejected.
+/// Arbitrary key maps (`headers`, `hosts`) preserve their own key casing while still
+/// rejecting non-ASCII-to-ASCII folding and duplicate folded keys.
 pub(crate) fn reject_ambiguous_keys(value: &Value) -> Result<(), CompileError> {
+    reject_ambiguous_keys_in(value, false)
+}
+
+fn reject_ambiguous_keys_in(value: &Value, in_arbitrary_map: bool) -> Result<(), CompileError> {
     match value {
         Value::Object(object) => {
             let mut seen = std::collections::BTreeSet::new();
@@ -431,20 +470,25 @@ pub(crate) fn reject_ambiguous_keys(value: &Value) -> Result<(), CompileError> {
                     .flat_map(char::to_lowercase)
                     .map(|c| if c == '\u{17F}' { 's' } else { c })
                     .collect();
-                let miscased = CHECKED_KEYS
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(key) && name != key);
+                let miscased = !in_arbitrary_map
+                    && CHECKED_KEYS
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(key) && name != key);
                 if (!key.is_ascii() && folded.is_ascii())
                     || miscased
                     || !seen.insert(folded.clone())
-                    || (folded == "script" && !child.is_null() && child != "")
+                    || (!in_arbitrary_map && folded == "script" && !child.is_null() && child != "")
                 {
                     return Err(CompileError::InvalidOutbound);
                 }
-                reject_ambiguous_keys(child)?;
+                let child_is_arbitrary =
+                    !in_arbitrary_map && matches!(folded.as_str(), "headers" | "hosts");
+                reject_ambiguous_keys_in(child, child_is_arbitrary)?;
             }
         }
-        Value::Array(items) => items.iter().try_for_each(reject_ambiguous_keys)?,
+        Value::Array(items) => items
+            .iter()
+            .try_for_each(|item| reject_ambiguous_keys_in(item, in_arbitrary_map))?,
         _ => {}
     }
     Ok(())
@@ -833,6 +877,7 @@ pub(crate) fn compile_owned_config(
                     .as_ref()
                     .filter(|url| url.scheme() == "https")
                     .and_then(|url| url.host_str())
+                    .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
                     .ok_or(CompileError::InvalidDns)?;
                 let port = url
                     .as_ref()
@@ -870,14 +915,17 @@ pub(crate) fn compile_owned_config(
                     "targetStrategy": "AsIs",
                     "streamSettings": {"sockopt": {"dialerProxy": "elarni-proxy"}}
                 }));
-                routing_rules.insert(
-                    dns_bootstrap_outbounds.len() - 1,
-                    json!({
-                        "type": "field", "network": "tcp", "port": port,
-                        "inboundTag": ["elarni-dns-client"],
-                        "domain": [format!("full:{host}")], "outboundTag": tag
-                    }),
-                );
+                let mut bootstrap_rule = json!({
+                    "type": "field", "network": "tcp", "port": port,
+                    "inboundTag": ["elarni-dns-client"],
+                    "outboundTag": tag
+                });
+                if host.parse::<IpAddr>().is_ok() {
+                    bootstrap_rule["ip"] = json!([host]);
+                } else {
+                    bootstrap_rule["domain"] = json!([format!("full:{host}")]);
+                }
+                routing_rules.insert(dns_bootstrap_outbounds.len() - 1, bootstrap_rule);
             }
             let mut server = json!({"address": resolver.address});
             if index == 0 {
@@ -896,6 +944,41 @@ pub(crate) fn compile_owned_config(
                             "ip": [resolver.address], "outboundTag": "elarni-proxy"
                         }),
                     );
+                } else if let Some(url) = url.as_ref().filter(|url| url.scheme() == "https")
+                    && let Some(host) = url
+                        .host_str()
+                        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+                        .filter(|host| host.parse::<IpAddr>().is_ok())
+                    && let Some(port) = url.port_or_known_default()
+                {
+                    if resolver.bootstrap_ips.is_empty() {
+                        routing_rules.insert(
+                            0,
+                            json!({
+                                "type": "field", "network": "tcp", "port": port,
+                                "inboundTag": ["elarni-dns-client"],
+                                "ip": [host], "outboundTag": "elarni-proxy"
+                            }),
+                        );
+                    }
+                    // The DNS outbound forwards non-A/AAAA record types (MX, TXT, SRV) to the
+                    // IP-literal DoH resolver on port 53 via elarni-dns-client; bind that
+                    // destination and transport to the proxy too.
+                    let fwd_net = if proxy_outbound["protocol"] == "http" {
+                        "tcp"
+                    } else {
+                        "tcp,udp"
+                    };
+                    if port != 53 || fwd_net != "tcp" || !resolver.bootstrap_ips.is_empty() {
+                        routing_rules.insert(
+                            0,
+                            json!({
+                                "type": "field", "network": fwd_net, "port": 53,
+                                "inboundTag": ["elarni-dns-client"],
+                                "ip": [host], "outboundTag": "elarni-proxy"
+                            }),
+                        );
+                    }
                 }
             }
             if let Some(domains) = &policy.domestic_domains {
@@ -918,6 +1001,23 @@ pub(crate) fn compile_owned_config(
                 }
             }
             dns_servers.push(server);
+        }
+        // When no policy server carries an IP (e.g., named remote DoH with skipFallback domestic
+        // or named domestic DoH), dns_forward_settings falls back to 1.1.1.1:53; pin it to proxy.
+        if dns_servers.iter().find_map(dns_forward_target).is_none() {
+            let fwd_net = if proxy_outbound["protocol"] == "http" {
+                "tcp"
+            } else {
+                "tcp,udp"
+            };
+            routing_rules.insert(
+                0,
+                json!({
+                    "type": "field", "network": fwd_net, "port": 53,
+                    "inboundTag": ["elarni-dns-client"],
+                    "ip": ["1.1.1.1"], "outboundTag": "elarni-proxy"
+                }),
+            );
         }
     }
 
@@ -1199,18 +1299,19 @@ fn per_app_server_outbound(
             .ok_or(CompileError::InvalidOutbound)?,
         None => server.clone(),
     };
+    reject_ambiguous_keys(&outbound)?;
     strip_vless_reverse(&mut outbound);
     outbound
         .as_object_mut()
         .ok_or(CompileError::InvalidOutbound)?
         .remove("tag");
-    // shortcut: a chained server (dialerProxy) cannot be a per-app target, and the target
-    // skips fragmentation and mux settings; copy its dependencies and runtime when users need them.
-    // The refusal has its own error, so the apps can say what to change.
-    if !outbound
-        .pointer("/streamSettings/sockopt/dialerProxy")
-        .is_none_or(Value::is_null)
-    {
+    // shortcut: a chained server (dialerProxy via sockopt, downloadSettings, or echSockopt)
+    // cannot be a per-app target, and the target skips fragmentation and mux settings; copy its
+    // dependencies and runtime when users need them. Empty dialerProxy ("") is unchained.
+    if crate::profile::has_invalid_dialer_proxy(&outbound) {
+        return Err(CompileError::InvalidOutbound);
+    }
+    if !crate::profile::outbound_dependencies(&outbound).is_empty() {
         return Err(CompileError::PerAppTargetChained);
     }
     normalize_client_outbound(&mut outbound)?;

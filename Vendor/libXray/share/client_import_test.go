@@ -628,15 +628,18 @@ func TestWireGuardLinkVariantsFromPanels(t *testing.T) {
 	}
 }
 
-// An ECH config list is standard Base64 or "name+https://resolver"; a panel that writes the "+" bare
-// means it, not a space, and an escaped one stays as it is.
+// A static ECH config list is a valid RFC 9460 standard Base64 ECHConfigList; a panel that writes
+// the "+" bare means it, not a space, and an escaped one stays as it is. Dynamic resolver URIs
+// (e.g. name+https://...) and malformed/truncated static lists are refused.
 func TestLinkECHConfigListKeepsItsPlus(t *testing.T) {
-	const link = "vless://00000000-0000-4000-8000-000000000001@example.com:443?encryption=none&security=tls&sni=example.com&ech="
+	const (
+		link     = "vless://00000000-0000-4000-8000-000000000001@example.com:443?encryption=none&security=tls&sni=example.com&ech="
+		validECH = "AD7+DQA6AAAgACABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIAAEAAEAAUALZXhhbXBsZS5jb20AAA=="
+	)
+	escaped := strings.ReplaceAll(strings.ReplaceAll(validECH, "+", "%2B"), "=", "%3D")
 	for ech, want := range map[string]string{
-		"AEX+DQBB/w==":                          "AEX+DQBB/w==",
-		"AEX%2BDQBB%2Fw%3D%3D":                  "AEX+DQBB/w==",
-		"example.com+https://dns.example/query": "example.com+https://dns.example/query",
-		"AA%3D%3D":                              "AA==",
+		validECH: validECH,
+		escaped:  validECH,
 	} {
 		imported, err := ImportClientProfiles(link + ech + "#ech")
 		var profile struct {
@@ -651,6 +654,18 @@ func TestLinkECHConfigListKeepsItsPlus(t *testing.T) {
 		if err != nil || len(imported.Profiles) != 1 || json.Unmarshal(imported.Profiles[0].Config, &profile) != nil ||
 			profile.Outbounds[0].StreamSettings.TLSSettings.ECHConfigList != want {
 			t.Errorf("ech=%s: imported %+v, %v; want %q", ech, imported, err, want)
+		}
+	}
+	for _, bad := range []string{
+		"example.com+https://dns.example/query",
+		"https://127.0.0.1:8443/dns-query",
+		"h2c://127.0.0.1/dns-query",
+		"udp://1.1.1.1",
+		"AA%3D%3D",
+		"AEX+DQBB/w==",
+	} {
+		if imported, err := ImportClientProfiles(link + bad + "#ech"); err == nil {
+			t.Errorf("ech=%s: invalid ECH unexpectedly accepted: %+v", bad, imported)
 		}
 	}
 }

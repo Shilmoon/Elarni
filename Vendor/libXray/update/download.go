@@ -30,17 +30,14 @@ var errUnsigned = errors.New("update_unsigned")
 
 // Download leaves the release's package for this install in request.Directory, beside the
 // signed sums that vouch for it, where Staged and Stage find them. A release that is unsigned,
-// not newer than current or damaged leaves the directory empty. A package an earlier run
+// not newer than current or damaged leaves the directory empty unless a valid staged download
+// was already present and the failure was a transient fetch error. A package an earlier run
 // downloaded is kept as it is.
 func Download(ctx context.Context, request Request, current string, fetch Fetch) (Package, error) {
 	if !filepath.IsAbs(request.Directory) || len(request.Assets) > 1000 {
 		return Package{}, errInvalid
 	}
-	found, err := download(ctx, request, current, fetch)
-	if err != nil {
-		clearDirectory(request.Directory)
-	}
-	return found, err
+	return download(ctx, request, current, fetch)
 }
 
 func download(ctx context.Context, request Request, current string, fetch Fetch) (Package, error) {
@@ -54,6 +51,7 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 	}
 	// A release from before updates were signed, or a feed that lists no files.
 	if address(SumsName) == "" || address(SignatureName) == "" {
+		clearDirectory(request.Directory)
 		return Package{}, errUnsigned
 	}
 	sums, err := fetch(ctx, address(SumsName), 64*1024, "")
@@ -66,6 +64,7 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 	}
 	found, err := Select(sums, signature, request.Kind, current)
 	if err != nil {
+		clearDirectory(request.Directory)
 		return Package{}, err
 	}
 	if staged, err := Staged(request.Directory, request.Kind, current); err == nil && staged == found {
@@ -73,22 +72,38 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 	}
 	source := address(found.Name)
 	if source == "" {
+		clearDirectory(request.Directory)
 		return Package{}, errMissing
 	}
-	clearDirectory(request.Directory)
 	if err := os.MkdirAll(request.Directory, 0o700); err != nil {
 		return Package{}, errInvalid
 	}
-	path := filepath.Join(request.Directory, found.Name)
-	if _, err := fetch(ctx, source, maxPackage, path); err != nil {
+	tempPath := filepath.Join(request.Directory, ".download-"+found.Name)
+	_ = os.Remove(tempPath)
+	if _, err := fetch(ctx, source, maxPackage, tempPath); err != nil {
+		_ = os.Remove(tempPath)
+		if _, stagedErr := Staged(request.Directory, request.Kind, current); stagedErr != nil {
+			clearDirectory(request.Directory)
+		}
 		return Package{}, err
 	}
-	if err := found.CheckFile(path); err != nil {
+	if err := found.CheckFile(tempPath); err != nil {
+		_ = os.Remove(tempPath)
+		if _, stagedErr := Staged(request.Directory, request.Kind, current); stagedErr != nil {
+			clearDirectory(request.Directory)
+		}
 		return Package{}, err
+	}
+	clearDirectoryExcept(request.Directory, filepath.Base(tempPath))
+	path := filepath.Join(request.Directory, found.Name)
+	if err := os.Rename(tempPath, path); err != nil {
+		clearDirectory(request.Directory)
+		return Package{}, errInvalid
 	}
 	// The signed sums come last: Staged finds nothing until the package is whole.
 	for name, data := range map[string][]byte{SumsName: sums, SignatureName: signature} {
 		if err := os.WriteFile(filepath.Join(request.Directory, name), data, 0o600); err != nil {
+			clearDirectory(request.Directory)
 			return Package{}, errInvalid
 		}
 	}
@@ -96,11 +111,18 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 }
 
 func clearDirectory(directory string) {
+	clearDirectoryExcept(directory, "")
+}
+
+func clearDirectoryExcept(directory, keep string) {
 	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
+		if keep != "" && entry.Name() == keep {
+			continue
+		}
 		os.RemoveAll(filepath.Join(directory, entry.Name()))
 	}
 }

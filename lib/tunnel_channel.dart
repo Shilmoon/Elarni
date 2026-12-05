@@ -179,6 +179,17 @@ abstract interface class TunnelControl {
   /// [relaunch], starts it again. Linux answers `{'restart': true}`: the new
   /// build runs once the app starts again.
   Future<Map<String, Object?>> installUpdate({required bool relaunch});
+
+  /// Desktop core only: returns the active local tunnel listener proxy URL
+  /// (e.g. `socks5://127.0.0.1:<port>`) while connected, or null when idle.
+  Future<String?> fetchProxy();
+
+  /// Desktop core only: atomically reserves an idle tunnel slot for a silent
+  /// startup update so a concurrent Connect cannot race installer handoff.
+  Future<bool> reserveIdleUpdate();
+
+  /// Desktop core only: releases a reservation from [reserveIdleUpdate].
+  Future<void> releaseIdleUpdate();
   Future<Map<String, Object?>> shareClient(
     String id, {
     bool subscription = false,
@@ -544,6 +555,23 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<Map<String, Object?>> installUpdate({required bool relaunch}) =>
       _mapResult('installUpdate', <String, Object?>{'relaunch': relaunch});
+
+  @override
+  Future<String?> fetchProxy() async {
+    final result = await _mapResult('fetchProxy', <String, Object?>{});
+    final proxy = result['proxy'];
+    return proxy is String && proxy.isNotEmpty ? proxy : null;
+  }
+
+  @override
+  Future<bool> reserveIdleUpdate() async =>
+      (await _mapResult('reserveIdleUpdate', <String, Object?>{}))['reserved'] ==
+      true;
+
+  @override
+  Future<void> releaseIdleUpdate() async {
+    await _mapResult('releaseIdleUpdate', <String, Object?>{});
+  }
 
   @override
   Future<Map<String, Object?>> shareClient(

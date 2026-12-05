@@ -29,23 +29,28 @@ func ConvertXrayJsonToShareLinks(xrayBytes []byte) (string, error) {
 		return "", fmt.Errorf("no valid outbounds")
 	}
 
+	hasProfileSections := xray.RouterConfig != nil || xray.DNSConfig != nil || xray.FakeDNS != nil ||
+		xray.Policy != nil || xray.Observatory != nil || xray.BurstObservatory != nil
 	links := make([]string, 0, len(outbounds))
 	for _, outbound := range outbounds {
 		link, err := shareLink(outbound)
-		if outbound.Protocol == "tuic" && (err != nil || len(outbounds) != 1 || xray.RouterConfig != nil || xray.DNSConfig != nil) {
+		if outbound.Protocol == "tuic" && (err != nil || len(outbounds) != 1 || hasProfileSections) {
 			// The callers tell the profile from links by its first character.
 			return string(bytes.TrimSpace(xrayBytes)), nil
 		}
 		// A ShadowQUIC server whose settings its link cannot carry is shared as its profile when it is
-		// alone; beside other servers it is left out, as a server without a link is.
-		if outbound.Protocol == "shadowquic" && len(outbounds) == 1 && errors.Is(err, errShadowQUICLinkLoses) {
+		// alone or part of a profile carrying custom routing/DNS/policy; beside plain servers it is left out.
+		if outbound.Protocol == "shadowquic" &&
+			((errors.Is(err, errShadowQUICLinkLoses) && (len(outbounds) == 1 || hasProfileSections)) ||
+				(err == nil && hasProfileSections)) {
 			return string(bytes.TrimSpace(xrayBytes)), nil
 		}
 		if err != nil || link == nil {
 			continue
 		}
-		// A link that would import as another server is not written: the server is shared as its profile.
-		if outbound.Protocol != "tuic" && len(outbounds) == 1 && linkLoses(&outbound) {
+		// A profile carrying routing/DNS/policy/observatory (single or multi-outbound), or a single
+		// server whose link would lose settings, is shared as its full JSON profile.
+		if hasProfileSections || (outbound.Protocol != "tuic" && len(outbounds) == 1 && linkLoses(&outbound)) {
 			return string(bytes.TrimSpace(xrayBytes)), nil
 		}
 		text := link.String()
@@ -95,6 +100,11 @@ func shareLink(proxy conf.OutboundDetourConfig) (*url.URL, error) {
 		}
 	case "socks":
 		err := socksLink(proxy, shareUrl)
+		if err != nil {
+			return nil, err
+		}
+	case "http":
+		err := httpLink(proxy, shareUrl)
 		if err != nil {
 			return nil, err
 		}
@@ -222,6 +232,11 @@ func userLoses(outbound *conf.OutboundDetourConfig) bool {
 				}
 			}
 		}
+	case "http":
+		settings, err := decodeOutboundSettings[conf.HTTPClientConfig](*outbound)
+		if err != nil || len(settings.Headers) > 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -231,21 +246,50 @@ func streamLoses(stream *conf.StreamConfig) bool {
 	if stream == nil {
 		return false
 	}
-	if tls := stream.TLSSettings; tls != nil && (len(tls.Certs) > 0 || tls.DisableSystemRoot || tls.MinVersion != "") {
+	if stream.Address != nil || stream.Port != 0 {
+		return true
+	}
+	if tls := stream.TLSSettings; tls != nil && (len(tls.Certs) > 0 ||
+		tls.EnableSessionResumption ||
+		tls.DisableSystemRoot ||
+		tls.MinVersion != "" ||
+		tls.MaxVersion != "" ||
+		tls.CipherSuites != "" ||
+		tls.RejectUnknownSNI ||
+		(tls.CurvePreferences != nil && len(*tls.CurvePreferences) > 0) ||
+		tls.MasterKeyLog != "" ||
+		tls.ECHServerKeys != "" ||
+		setJSON(tls.ECHSocketSettings) != nil ||
+		tls.UseSystemCA) {
+		return true
+	}
+	if reality := stream.REALITYSettings; reality != nil && reality.Show {
 		return true
 	}
 	// A "Host" header is said as the link's host.
-	if ws := stream.WSSettings; ws != nil && !onlyHostHeader(ws.Headers) {
+	if ws := stream.WSSettings; ws != nil && (!onlyHostHeader(ws.Headers) || ws.AcceptProxyProtocol || ws.HeartbeatPeriod > 0) {
 		return true
 	}
-	if upgrade := stream.HTTPUPGRADESettings; upgrade != nil && !onlyHostHeader(upgrade.Headers) {
+	if upgrade := stream.HTTPUPGRADESettings; upgrade != nil && (!onlyHostHeader(upgrade.Headers) || upgrade.AcceptProxyProtocol) {
 		return true
 	}
-	if grpc := stream.GRPCSettings; grpc != nil && (grpc.UserAgent != "" || grpc.IdleTimeout > 0) {
+	if grpc := stream.GRPCSettings; grpc != nil && (grpc.UserAgent != "" || grpc.IdleTimeout > 0 || grpc.HealthCheckTimeout > 0 || grpc.PermitWithoutStream || grpc.InitialWindowsSize > 0) {
+		return true
+	}
+	if kcp := stream.KCPSettings; kcp != nil && (kcp.UpCap != nil || kcp.DownCap != nil || kcp.CwndMultiplier != nil || kcp.MaxSendingWindow != nil) {
+		return true
+	}
+	if hy := stream.HysteriaSettings; hy != nil && (hy.UdpIdleTimeout != 0 || setJSON(&hy.Masquerade) != nil) {
 		return true
 	}
 	for _, raw := range []*conf.TCPConfig{stream.RAWSettings, stream.TCPSettings} {
-		if raw == nil || len(bytes.TrimSpace(raw.HeaderConfig)) == 0 {
+		if raw == nil {
+			continue
+		}
+		if raw.AcceptProxyProtocol {
+			return true
+		}
+		if len(bytes.TrimSpace(raw.HeaderConfig)) == 0 {
 			continue
 		}
 		var header struct {
@@ -494,6 +538,39 @@ func socksLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 	return nil
 }
 
+func httpLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
+	settings, err := decodeOutboundSettings[conf.HTTPClientConfig](proxy)
+	if err != nil {
+		return err
+	}
+	if settings.Address == nil && len(settings.Servers) == 1 && settings.Servers[0] != nil {
+		server := settings.Servers[0]
+		settings.Address, settings.Port = server.Address, server.Port
+		if len(server.Users) > 0 {
+			user, err := oneShareUser(proxy.Protocol, server.Users)
+			if err != nil {
+				return err
+			}
+			settings.Username, settings.Password = user.Username, user.Password
+		}
+	}
+
+	link.Fragment = shareName(proxy)
+	link.Scheme = "http"
+	if proxy.StreamSetting != nil && strings.EqualFold(proxy.StreamSetting.Security, "tls") {
+		link.Scheme = "https"
+	}
+
+	if link.Host, err = shareHost(proxy.Protocol, settings.Address, settings.Port); err != nil {
+		return err
+	}
+	if settings.Username != "" || settings.Password != "" {
+		link.User = url.UserPassword(settings.Username, settings.Password)
+	}
+
+	return nil
+}
+
 func trojanLink(proxy conf.OutboundDetourConfig, link *url.URL) error {
 	settings, err := decodeOutboundSettings[conf.TrojanClientConfig](proxy)
 	if err != nil {
@@ -548,7 +625,9 @@ func streamSettingsQuery(proxy conf.OutboundDetourConfig, link *url.URL) {
 	query := link.RawQuery
 
 	network := "raw"
-	if streamSettings.Network != nil {
+	if streamSettings.Method != nil {
+		network = shareNetwork(string(*streamSettings.Method))
+	} else if streamSettings.Network != nil {
 		network = shareNetwork(string(*streamSettings.Network))
 	}
 

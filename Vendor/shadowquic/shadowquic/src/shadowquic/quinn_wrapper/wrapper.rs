@@ -13,10 +13,7 @@ use tracing::Instrument;
 use super::brutal::BrutalConfig;
 use async_trait::async_trait;
 use bytes::Bytes;
-use quinn::rustls::{
-    RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::{
     ClientConfig, MtuDiscoveryConfig, SendDatagramError, TransportConfig, VarInt,
     congestion::{BbrConfig, CubicConfig, NewRenoConfig},
@@ -75,12 +72,48 @@ impl Deref for EndServer {
     }
 }
 
+fn ensure_jls_allowed(conn: &Connection) -> Result<(), QuicErrorRepr> {
+    match conn.is_jls() {
+        Some(true) => Ok(()),
+        Some(false) => {
+            error!(
+                event = "jls:jls_authentication_failed",
+                "JLS hijacked or wrong pwd/iv"
+            );
+            conn.close(0u8.into(), b"");
+            Err(QuicErrorRepr::JlsAuthFailed)
+        }
+        None => match poll_now(conn.authenticated()) {
+            Some(Ok(())) => ensure_jls_authenticated(conn),
+            Some(Err(err)) => {
+                conn.close(0u8.into(), b"");
+                Err(err.into())
+            }
+            None => Ok(()),
+        },
+    }
+}
+
+fn ensure_jls_authenticated(conn: &Connection) -> Result<(), QuicErrorRepr> {
+    if conn.is_jls() == Some(true) {
+        return Ok(());
+    }
+    error!(
+        event = "jls:jls_authentication_failed",
+        "JLS hijacked or wrong pwd/iv"
+    );
+    conn.close(0u8.into(), b"");
+    Err(QuicErrorRepr::JlsAuthFailed)
+}
+
 #[async_trait]
 impl QuicConnection for Connection {
     type RecvStream = quinn::RecvStream;
     type SendStream = quinn::SendStream;
     async fn open_bi(&self) -> Result<(Self::SendStream, Self::RecvStream, u64), QuicErrorRepr> {
+        ensure_jls_allowed(self)?;
         let (send, recv) = self.open_bi().await?;
+        ensure_jls_allowed(self)?;
 
         let id = send.id().index();
         Ok((send, recv, id))
@@ -103,7 +136,9 @@ impl QuicConnection for Connection {
     }
 
     async fn open_uni(&self) -> Result<(Self::SendStream, u64), QuicErrorRepr> {
+        ensure_jls_allowed(self)?;
         let send = self.open_uni().await?;
+        ensure_jls_allowed(self)?;
         let id = send.id().index();
         Ok((send, id))
     }
@@ -120,6 +155,7 @@ impl QuicConnection for Connection {
     }
 
     async fn send_datagram(&self, bytes: Bytes) -> Result<(), QuicErrorRepr> {
+        ensure_jls_allowed(self)?;
         let len = bytes.len();
         match self.send_datagram_wait(bytes).await {
             Ok(_) => (),
@@ -127,7 +163,7 @@ impl QuicConnection for Connection {
                 event = "shadowquic:datagram_dropped",
                 "datagram too large:{}>{}",
                 len,
-                self.max_datagram_size().unwrap()
+                self.max_datagram_size().unwrap_or(0)
             ),
             e => e?,
         }
@@ -144,11 +180,12 @@ impl QuicConnection for Connection {
         self.stable_id() as u64
     }
     fn close(&self, error_code: u64, reason: &[u8]) {
-        self.close(VarInt::from_u64(error_code).unwrap(), reason);
+        self.close(VarInt::from_u64(error_code).unwrap_or(VarInt::MAX), reason);
     }
     fn early_data_outcome(&self, stream: &Self::SendStream) -> Option<EarlyDataOutcome> {
         // Only a stream opened in 0-RTT reports the rejection, and only once
-        // the handshake has finished.
+        // the handshake has finished. Always verify positive JLS auth before
+        // allowing callers to replay data on a 1-RTT stream.
         let rejected = |stopped| {
             matches!(
                 poll_now(stopped),
@@ -157,13 +194,23 @@ impl QuicConnection for Connection {
         };
         let stopped = stream.stopped();
         match poll_now(self.authenticated()) {
-            Some(Ok(())) if rejected(stopped) => Some(Box::pin(std::future::ready(Ok(true)))),
-            Some(_) => None,
+            Some(Ok(())) => {
+                if let Err(err) = ensure_jls_authenticated(self) {
+                    return Some(Box::pin(std::future::ready(Err(err))));
+                }
+                if rejected(stopped) {
+                    Some(Box::pin(std::future::ready(Ok(true))))
+                } else {
+                    None
+                }
+            }
+            Some(Err(err)) => Some(Box::pin(std::future::ready(Err(err.into())))),
             None => {
                 let conn = self.clone();
                 let stopped = stream.stopped();
                 Some(Box::pin(async move {
                     conn.authenticated().await?;
+                    ensure_jls_authenticated(&conn)?;
                     Ok(rejected(stopped))
                 }))
             }
@@ -216,7 +263,7 @@ impl QuicClient for EndClient {
     }
     async fn connect(&self, addr: SocketAddr, server_name: &str) -> Result<Self::C, QuicErrorRepr> {
         let conn = self.inner.connect(self.reach.form_of(addr), server_name)?;
-        let conn = if self.zero_rtt {
+        let (conn, is_zero_rtt) = if self.zero_rtt {
             match conn.into_0rtt() {
                 Ok(x) => {
                     let conn_clone = x.clone();
@@ -224,13 +271,11 @@ impl QuicClient for EndClient {
                         async move {
                             if let Err(error) = conn_clone.authenticated().await {
                                 debug!(event = "quic:zero_rtt_handshake_failed", %error, "0-RTT handshake failed");
+                                conn_clone.close(0u8.into(), b"");
                                 return;
                             }
                             debug!(event = "quic:zero_rtt_handshake_completed", "0-RTT handshake completed");
-                            if conn_clone.is_jls() == Some(false) {
-                                error!(event = "jls:jls_authentication_failed", "JLS hijacked or wrong pwd/iv");
-                                conn_clone.close(0u8.into(), b"");
-                            }
+                            let _ = ensure_jls_authenticated(&conn_clone);
                         }
                         .in_current_span(),
                     );
@@ -238,7 +283,7 @@ impl QuicClient for EndClient {
                         event = "quic:zero_rtt_attempted",
                         "trying 0-rtt quic connection"
                     );
-                    x
+                    (x, true)
                 }
                 Err(e) => {
                     let x = e.await?;
@@ -246,7 +291,7 @@ impl QuicClient for EndClient {
                         event = "quic:connection_established",
                         "1-rtt quic connection established"
                     );
-                    x
+                    (x, false)
                 }
             }
         } else {
@@ -255,15 +300,12 @@ impl QuicClient for EndClient {
                 event = "quic:connection_established",
                 "1-rtt quic connection established"
             );
-            x
+            (x, false)
         };
-        if conn.is_jls() == Some(false) {
-            error!(
-                event = "jls:jls_authentication_failed",
-                "JLS hijacked or wrong pwd/iv"
-            );
-            conn.close(0u8.into(), b"");
-            return Err(QuicErrorRepr::JlsAuthFailed);
+        if is_zero_rtt {
+            ensure_jls_allowed(&conn)?;
+        } else {
+            ensure_jls_authenticated(&conn)?;
         }
         Ok(conn)
     }
@@ -312,17 +354,72 @@ fn var_int(value: u64) -> quinn::VarInt {
     quinn::VarInt::from_u64(value).unwrap_or(quinn::VarInt::MAX)
 }
 
+#[derive(Debug)]
+struct JlsOnlyServerCertVerifier {
+    schemes: Vec<quinn::rustls::SignatureScheme>,
+}
+
+impl JlsOnlyServerCertVerifier {
+    fn new(schemes: Vec<quinn::rustls::SignatureScheme>) -> Self {
+        Self { schemes }
+    }
+}
+
+impl quinn::rustls::client::danger::ServerCertVerifier for JlsOnlyServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &quinn::rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: quinn::rustls::pki_types::UnixTime,
+    ) -> Result<quinn::rustls::client::danger::ServerCertVerified, quinn::rustls::Error> {
+        // rustls-jls bypasses the verifier when JLS authenticates and only invokes it on fallback.
+        // Reject non-JLS handshakes so a WebPKI camouflage peer can never complete a 1-RTT handshake.
+        Err(quinn::rustls::Error::InvalidCertificate(
+            quinn::rustls::CertificateError::ApplicationVerificationFailure,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &quinn::rustls::DigitallySignedStruct,
+    ) -> Result<quinn::rustls::client::danger::HandshakeSignatureValid, quinn::rustls::Error> {
+        Err(quinn::rustls::Error::InvalidCertificate(
+            quinn::rustls::CertificateError::ApplicationVerificationFailure,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &quinn::rustls::DigitallySignedStruct,
+    ) -> Result<quinn::rustls::client::danger::HandshakeSignatureValid, quinn::rustls::Error> {
+        Err(quinn::rustls::Error::InvalidCertificate(
+            quinn::rustls::CertificateError::ApplicationVerificationFailure,
+        ))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<quinn::rustls::SignatureScheme> {
+        self.schemes.clone()
+    }
+}
+
 pub fn gen_client_cfg(cfg: &ShadowQuicClientCfg) -> quinn::ClientConfig {
     maybe_warn_cipher_suite_on_weak_arch(cfg);
 
-    let root_store = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-    };
+    let default_provider = crypto_provider::default_provider();
+    let verify_schemes = default_provider
+        .signature_verification_algorithms
+        .supported_schemes();
 
     let builder = if let Some(cipher_suite_preference) = &cfg.cipher_suite_preference {
         let normalized = normalize_cipher_suite_preference(cipher_suite_preference);
 
-        let mut provider = crypto_provider::default_provider();
+        let mut provider = default_provider;
         provider.cipher_suites = normalized.iter().map(to_quinn_cipher_suite).collect();
 
         quinn::rustls::ClientConfig::builder_with_provider(Arc::new(provider))
@@ -333,7 +430,8 @@ pub fn gen_client_cfg(cfg: &ShadowQuicClientCfg) -> quinn::ClientConfig {
     };
 
     let mut crypto = builder
-        .with_root_certificates(root_store)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(JlsOnlyServerCertVerifier::new(verify_schemes)))
         .with_no_client_auth();
 
     crypto.alpn_protocols = cfg.alpn.iter().map(|x| x.to_owned().into_bytes()).collect();
@@ -375,7 +473,10 @@ pub fn gen_client_cfg(cfg: &ShadowQuicClientCfg) -> quinn::ClientConfig {
     if let Some(window) = cfg.send_window {
         tp_cfg.send_window(window);
     }
-    tp_cfg.datagram_receive_buffer_size(Some(MAX_DATAGRAM_WINDOW as usize));
+    let datagram_recv_buf = cfg
+        .datagram_receive_buffer_size
+        .unwrap_or(MAX_DATAGRAM_WINDOW as usize);
+    tp_cfg.datagram_receive_buffer_size(Some(datagram_recv_buf));
     tp_cfg.keep_alive_interval(if cfg.keep_alive_interval > 0 {
         Some(Duration::from_millis(cfg.keep_alive_interval as u64))
     } else {
@@ -671,5 +772,244 @@ impl From<quinn::ConnectError> for QuicErrorRepr {
 impl From<quinn::SendDatagramError> for QuicErrorRepr {
     fn from(value: quinn::SendDatagramError) -> Self {
         QuicErrorRepr::QuicSendDatagramError(format!("{}", value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AuthUser, JlsUpstream};
+    use quinn::rustls::client::danger::ServerCertVerifier;
+
+    fn random_test_secret() -> String {
+        let mut bytes = [0u8; 16];
+        crypto_provider::default_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .expect("secure random");
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn client_cfg_for(
+        addr: SocketAddr,
+        username: &str,
+        password: &str,
+        zero_rtt: bool,
+    ) -> ShadowQuicClientCfg {
+        ShadowQuicClientCfg {
+            addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            username: username.to_owned(),
+            password: password.to_owned(),
+            alpn: vec!["h3".to_owned()],
+            zero_rtt,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn jls_only_verifier_rejects_certs_and_signatures() {
+        let schemes = crypto_provider::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes();
+        assert!(!schemes.is_empty());
+        let verifier = JlsOnlyServerCertVerifier::new(schemes.clone());
+        assert_eq!(verifier.supported_verify_schemes(), schemes);
+
+        let cert = CertificateDer::from(vec![0u8; 8]);
+        let server_name = quinn::rustls::pki_types::ServerName::try_from("example.com").unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &cert,
+                    &[],
+                    &server_name,
+                    &[],
+                    quinn::rustls::pki_types::UnixTime::now(),
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn gen_client_cfg_accepts_custom_datagram_receive_buffer_size() {
+        let cfg = ShadowQuicClientCfg {
+            datagram_receive_buffer_size: Some(512 * 1024),
+            ..Default::default()
+        };
+        let _ = gen_client_cfg(&cfg);
+    }
+
+    #[tokio::test]
+    async fn end_client_accepts_jls_server_and_rejects_non_jls_and_wrong_pwd() {
+        // 1. Plain non-JLS QUIC server (simulates a WebPKI camouflage peer / MITM).
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert);
+        let priv_key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut plain_crypto =
+            RustlsServerConfig::builder_with_protocol_versions(&[&quinn::rustls::version::TLS13])
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], PrivateKeyDer::Pkcs8(priv_key))
+                .unwrap();
+        plain_crypto.alpn_protocols = vec![b"h3".to_vec()];
+        let plain_server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(plain_crypto).unwrap(),
+        ));
+        let plain_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let plain_addr = plain_sock.local_addr().unwrap();
+        plain_sock.set_nonblocking(true).unwrap();
+        let plain_endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(plain_server_cfg),
+            plain_sock,
+            quinn::default_runtime().unwrap(),
+        )
+        .unwrap();
+        let plain_endpoint_clone = plain_endpoint.clone();
+        let plain_accept = tokio::spawn(async move {
+            while let Some(incoming) = plain_endpoint_clone.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(connecting) = incoming.accept() {
+                        let _ = connecting.await;
+                    }
+                });
+            }
+        });
+
+        // 1. Real loopback JLS server with 0-RTT enabled (issues 0-RTT session tickets).
+        let test_user = random_test_secret();
+        let valid_secret = random_test_secret();
+        let mut invalid_secret = random_test_secret();
+        while invalid_secret == valid_secret {
+            invalid_secret = random_test_secret();
+        }
+        let jls_server_cfg = ShadowQuicServerCfg {
+            tag: "test-jls".to_owned(),
+            default_outbound: None,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            users: vec![AuthUser {
+                username: test_user.clone(),
+                password: valid_secret.clone(),
+            }],
+            server_name: Some("localhost".to_owned()),
+            jls_upstream: JlsUpstream {
+                addr: plain_addr.to_string(),
+                rate_limit: u64::MAX,
+            },
+            alpn: vec!["h3".to_owned()],
+            zero_rtt: true,
+            congestion_control: CongestionControl::Bbr,
+            initial_mtu: 1300,
+            min_mtu: 1290,
+            gso: false,
+            mtu_discovery: false,
+            blackhole_detection: false,
+            blackhole_threshold: 15,
+            user_store: None,
+            store_flush_interval: 60,
+            max_concurrent_bidi_streams: 64,
+            max_concurrent_uni_streams: 64,
+            stream_receive_window: 1024 * 1024,
+            receive_window: None,
+            send_window: None,
+        };
+        let jls_server = EndServer::new(&jls_server_cfg).await.unwrap();
+        let jls_addr = jls_server.local_addr().unwrap();
+        let jls_server_clone = jls_server.clone();
+        let jls_accept = tokio::spawn(async move {
+            while let Some(incoming) = jls_server_clone.next_incoming().await {
+                let s = jls_server_clone.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = s.handshake(incoming).await {
+                        // Keep connection alive briefly so NewSessionTicket reaches client.
+                        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                    }
+                });
+            }
+        });
+
+        // 2. Client MUST reject a non-JLS QUIC server immediately in 1-RTT mode.
+        {
+            let cfg = client_cfg_for(plain_addr, &test_user, &valid_secret, false);
+            let client = EndClient::new(&cfg).await.unwrap();
+            let res = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.connect(plain_addr, "localhost"),
+            )
+            .await
+            .expect("non-JLS 1-RTT connect must fail promptly, not hang");
+            assert!(res.is_err(), "non-JLS peer must be rejected in 1-RTT");
+        }
+
+        // 3. Matching JLS credentials succeed, authenticate as JLS, and warm a 0-RTT ticket
+        // on a single reused EndClient endpoint.
+        let good_cfg = client_cfg_for(jls_addr, &test_user, &valid_secret, true);
+        let warmed_client = EndClient::new(&good_cfg).await.unwrap();
+        let conn1 = warmed_client.connect(jls_addr, "localhost").await.unwrap();
+        conn1.authenticated().await.unwrap();
+        assert_eq!(conn1.is_jls(), Some(true));
+        // ensure_jls_allowed MUST succeed after handshake completion on a valid JLS conn.
+        assert!(ensure_jls_allowed(&conn1).is_ok());
+        let _ = QuicConnection::open_bi(&conn1).await.unwrap();
+        // Wait briefly for TLS 1.3 NewSessionTicket messages from the JLS server to arrive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn1.close(0u8.into(), b"warmed");
+
+        // 4. Verify the warmed endpoint genuinely enters 0-RTT against the JLS server
+        // and still passes ensure_jls_allowed after handshake completion.
+        let conn_jls_0rtt = warmed_client
+            .inner
+            .connect(jls_addr, "localhost")
+            .unwrap()
+            .into_0rtt()
+            .expect("warmed endpoint must have cached a 0-RTT ticket for localhost");
+        conn_jls_0rtt.authenticated().await.unwrap();
+        assert_eq!(conn_jls_0rtt.is_jls(), Some(true));
+        assert!(ensure_jls_allowed(&conn_jls_0rtt).is_ok());
+        // Wait briefly so fresh tickets replenish the client cache for the next check.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        conn_jls_0rtt.close(0u8.into(), b"done");
+
+        // 5. Reusing the SAME warmed endpoint to connect to the non-JLS server MUST actually
+        // enter 0-RTT and STILL reject the connection at handshake / early_data_outcome.
+        let plain_0rtt_conn = warmed_client
+            .inner
+            .connect(plain_addr, "localhost")
+            .unwrap()
+            .into_0rtt()
+            .expect("warmed endpoint must actually enter 0-RTT against plain_addr");
+        let (send, _recv, _) = QuicConnection::open_bi(&plain_0rtt_conn)
+            .await
+            .expect("0-RTT stream opens before server response");
+        let outcome = plain_0rtt_conn
+            .early_data_outcome(&send)
+            .expect("0-RTT stream must provide an EarlyDataOutcome");
+        let outcome_res = tokio::time::timeout(Duration::from_secs(5), outcome)
+            .await
+            .expect("0-RTT non-JLS early_data_outcome timed out");
+        assert!(
+            outcome_res.is_err(),
+            "non-JLS peer in 0-RTT must fail authentication, got {outcome_res:?}"
+        );
+        assert_ne!(plain_0rtt_conn.is_jls(), Some(true));
+        assert!(
+            QuicConnection::open_bi(&plain_0rtt_conn).await.is_err(),
+            "post-handshake open_bi on non-JLS 0-RTT connection must fail"
+        );
+
+        // 6. Wrong JLS password cannot authenticate (either rejected or dropped by server).
+        let bad_cfg = client_cfg_for(jls_addr, &test_user, &invalid_secret, false);
+        let bad_client = EndClient::new(&bad_cfg).await.unwrap();
+        let bad_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            bad_client.connect(jls_addr, "localhost"),
+        )
+        .await;
+        assert!(
+            !matches!(bad_res, Ok(Ok(_))),
+            "wrong JLS password must never yield an accepted connection"
+        );
+        jls_accept.abort();
+        plain_accept.abort();
     }
 }

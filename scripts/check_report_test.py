@@ -167,6 +167,34 @@ finally:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('slot 0', result.stdout)
 
+    def test_surviving_grandchild_holding_stdout_does_not_hang_after_child_exits(self):
+        pid_file = self.root / 'grandchild.pid'
+        spawn = (
+            'import pathlib, subprocess, sys; '
+            'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]); '
+            f'pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); '
+            'print("parent exiting", flush=True)'
+        )
+        env = dict(self.env, ELARNI_CHECK_REPORT_DRAIN_SECONDS='0.3')
+        started = time.monotonic()
+        try:
+            result = subprocess.run([sys.executable, str(RECORDER), '--', sys.executable, '-c', spawn],
+                                    cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertLess(elapsed, 5.0)
+            self.assertIn('parent exiting', result.stdout)
+            report_path, = self.reports()
+            report = json.loads(report_path.read_text())
+            self.assertEqual((report['status'], report['exitCode']), ('completed', 0))
+        finally:
+            if pid_file.is_file():
+                pid = int(pid_file.read_text().strip())
+                try:
+                    os.kill(pid, signal.SIGTERM if os.name == 'nt' else signal.SIGKILL)
+                except OSError:
+                    pass
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

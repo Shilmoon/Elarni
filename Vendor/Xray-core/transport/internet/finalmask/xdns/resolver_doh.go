@@ -38,12 +38,21 @@ type DOHResolver struct {
 	mu      sync.Mutex
 }
 
+const maxResolverWorkers = 64
+
 func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
-	if config.Worker < 1 {
-		return nil, errors.New("invalid worker")
+	if config.Worker < 1 || config.Worker > maxResolverWorkers {
+		return nil, errors.New("invalid worker: ", config.Worker)
 	}
 	if config.TlsConfig == nil {
 		return nil, errors.New("empty tls config")
+	}
+	if len(config.TlsConfig.NextProtocol) == 1 && config.TlsConfig.NextProtocol[0] == "h3" && config.QuicConfig != nil {
+		switch config.QuicConfig.Congestion {
+		case "", "reno", "bbr", "force-brutal":
+		default:
+			return nil, errors.New("unsupported congestion control for xdns h3: ", config.QuicConfig.Congestion)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var tr http.RoundTripper
@@ -98,7 +107,8 @@ func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 				case "force-brutal":
 					congestion.UseBrutal(qc, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
 				default:
-					panic(quicParams.Congestion)
+					_ = qc.CloseWithError(0, "unsupported congestion control")
+					return nil, errors.New("unsupported congestion control for xdns h3: ", quicParams.Congestion)
 				}
 				return qc, nil
 			},

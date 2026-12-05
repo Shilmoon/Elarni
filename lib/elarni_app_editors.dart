@@ -669,6 +669,7 @@ extension _HomeEditors on _ElarniHomeState {
       ),
     );
     controller.dispose();
+    if (!mounted || _busy) return;
     if (names != null)
       await _saveSettings(_settings.copyWith(trustedWiFiNetworks: names));
   }
@@ -1512,7 +1513,7 @@ extension _HomeEditors on _ElarniHomeState {
         ],
       ),
     );
-    if (confirmed != true || _busy) return;
+    if (!mounted || confirmed != true || _busy) return;
     await _deleteMovingApps(
       ids,
       () => _saveSubscription(
@@ -1557,7 +1558,7 @@ extension _HomeEditors on _ElarniHomeState {
         ],
       ),
     );
-    if (confirmed != true || _busy) return;
+    if (!mounted || confirmed != true || _busy) return;
     if (await _deleteMovingApps(
           ids,
           () => _saveSubscription(
@@ -1666,7 +1667,7 @@ extension _HomeEditors on _ElarniHomeState {
         ],
       ),
     );
-    if (confirmed != true || _busy) return;
+    if (!mounted || confirmed != true || _busy) return;
     if (await _saveSubscription(
           () => widget.tunnelControl.resetSubscriptionDeviceID(group.id),
           l10n.deviceIdNotReset,
@@ -1709,7 +1710,7 @@ extension _HomeEditors on _ElarniHomeState {
         ],
       ),
     );
-    if (id == null || _busy) return;
+    if (!mounted || id == null || _busy) return;
     await _saveSubscription(
       () => widget.tunnelControl.showNode(id),
       l10n.showFailed,
@@ -1739,7 +1740,7 @@ extension _HomeEditors on _ElarniHomeState {
       ),
     );
     // A tray Connect may have started while the dialog was open.
-    if (confirmed != true || _busy) return;
+    if (!mounted || confirmed != true || _busy) return;
     await _deleteMovingApps(ids, () async {
       try {
         final value = await widget.tunnelControl.deleteSubscription(group.id);

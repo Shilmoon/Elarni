@@ -484,6 +484,48 @@ class PackageReleaseChecks(unittest.TestCase):
             failed = self.run_package(bundle, root / 'output', success=False)
             self.assertIn('External bundle symlink', failed.stderr)
 
+    def test_source_paths_uses_tracked_only_and_blocks_private_material_repo_wide(self):
+        from release_support import source_paths
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            for rel in ('README.md', 'lib/app.dart', 'macos/dev.p12', 'macos/profile.mobileprovision',
+                        'scripts/secret.key', 'scripts/cert.pem', 'windows/signing.pfx', 'docs/.env',
+                        'lib/.env.local', 'scripts/api.token', 'android/release.jks', 'linux/store.keystore'):
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('x')
+            for cmd in (['init', '-q'], ['add', '-A'], ['commit', '-qm', 'init']):
+                subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *cmd],
+                               cwd=repo, check=True, capture_output=True)
+            # Untracked non-ignored file inside a public directory must never be bundled.
+            (repo / 'lib/untracked_scratch.dart').write_text('scratch')
+            selected = {path.as_posix() for path in source_paths(repo)}
+            self.assertEqual(selected, {'README.md', 'lib/app.dart'})
+
+    def test_appimage_tool_verifies_sha256_before_caching_and_prerm_disables_service(self):
+        packager = package_linux()
+        with tempfile.TemporaryDirectory() as temporary:
+            fake_root = Path(temporary)
+            class _Response:
+                def __init__(self, payload):
+                    self._payload = payload
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_):
+                    return False
+                def read(self):
+                    return self._payload
+            with unittest.mock.patch.object(packager, 'ROOT', fake_root), \
+                    unittest.mock.patch.object(packager.urllib.request, 'urlopen',
+                                               return_value=_Response(b'corrupt-payload')):
+                with self.assertRaises(SystemExit) as refused:
+                    packager.appimage_tool('runtime')
+            self.assertIn('is not the pinned', str(refused.exception))
+            cache_dir = fake_root / '.build/appimage-tools'
+            self.assertEqual(list(cache_dir.glob('*')) if cache_dir.exists() else [], [])
+        source = (ROOT / 'scripts/package-linux').read_text(encoding='utf-8')
+        self.assertIn('systemctl disable elarni.service || true', source)
+
 
 if __name__ == '__main__':
     unittest.main()
