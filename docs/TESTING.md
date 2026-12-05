@@ -18,6 +18,20 @@ A pull request that changes only one platform's own folder (`android/`, `ios/`, 
 `windows/`, `linux/`) runs only the CI jobs it can affect; the list is `PLATFORM_JOBS` in
 `scripts/check-changed`. Any other code runs every job, and so does every commit on `main`.
 
+CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` from the ones that are
+online and idle (it lists them with the `RUNNER_HEALTH_TOKEN` secret):
+
+| Runner | Labels | Takes |
+|---|---|---|
+| Linux server | `elarni-linux`, `elarni-linux-docker` | Linux checks in the Docker container when the WSL runner is busy; always the Linux and Android release builds and, on `main`, the Android emulators |
+| WSL on the LAN PC | `elarni-linux-native` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`) |
+| Windows VM on the server | `elarni-windows` | Windows checks and release |
+| The owner's Mac | `elarni-mac` | a pull request's Swift and iPhone part; otherwise a hosted macOS 26 runner takes it |
+
+Pull requests from forks, and runs with the repository variable `ELARNI_HOSTED=true`, use only GitHub-hosted
+runners. A fork's run needs approval, and its own workflow file runs: check that it leaves `.github/` alone first.
+The iPhone UI tests and the Flutter tests on macOS run on `main` and manual runs, not on pull requests.
+
 ## Host checks
 
 These use loopback fixtures and never change routes, DNS or adapters.

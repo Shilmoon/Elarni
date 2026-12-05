@@ -36,6 +36,7 @@ jobs:
       matrix: ${{ steps.files.outputs.matrix }}
       server_cores: ${{ steps.files.outputs.server_cores }}
       ios_ui: ${{ steps.files.outputs.ios_ui }}
+      linux_runner: ${{ steps.files.outputs.linux_runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +48,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           BEFORE: ${{ github.event.before }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          HOSTED: ${{ inputs.hosted || vars.ELARNI_HOSTED == 'true' }}
+          # Listing runners needs the repository's Administration read permission, which GITHUB_TOKEN lacks
+          # (runner-health.yml). Without it (Dependabot's runs get no secrets) every job keeps its default runner.
+          RUNNERS_TOKEN: ${{ secrets.RUNNER_HEALTH_TOKEN }}
           # The matrix of the "checks" job; "job" is the name scripts/check-changed gives each part.
           # One Windows VM: tests and release candidate share a job, which saves a checkout and setup per run.
           # Hosted macOS runners are separate machines, so the parts overlap.
@@ -80,30 +86,49 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then all=--all; fi
           jobs=$(printf '%s\n' "$files" | python3 scripts/check-changed --ci-jobs $all)
           case " $jobs " in *' linux '*) linux=true ;; *) linux=false ;; esac
+          # The iPhone UI tests (about 27 minutes on a hosted runner) run on main and manual runs, not on pull
+          # requests: dispatch the workflow to try a branch.
           ios_ui=false
-          if [ "$GITHUB_EVENT_NAME" != pull_request ] || [ "$files" = many ] || printf '%s\n' "$files" | grep -qE '^(ios/|macos/)'; then
-            ios_ui=true
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then ios_ui=true; fi
+          # Self-hosted runners that are online and idle now. A pull request's Swift and iPhone part goes to the
+          # Mac's runner (label elarni-mac) when it is idle, else to a hosted macOS 26 runner. The Linux checks go
+          # to the runner in WSL (elarni-linux-native: no Docker, scripts/check-linux-container runs them natively)
+          # when it is idle, else to whichever runner labelled elarni-linux frees first; the Linux release part
+          # needs the server's Docker and KVM (elarni-linux-docker). Forks and ELARNI_HOSTED runs use none of them.
+          idle=
+          if [ "$FORK" != true ] && [ "$HOSTED" != true ] && [ -n "$RUNNERS_TOKEN" ]; then
+            idle=$(GH_TOKEN=$RUNNERS_TOKEN gh api "repos/$GITHUB_REPOSITORY/actions/runners" \
+              --jq '.runners[] | select(.status == "online" and (.busy | not)) | .labels[].name' || true)
           fi
+          linux_runner='["self-hosted","elarni-linux"]'
+          if printf '%s\n' "$idle" | grep -qx elarni-linux-native; then linux_runner='["self-hosted","elarni-linux-native"]'; fi
+          mac=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && printf '%s\n' "$idle" | grep -qx elarni-mac; then mac=true; fi
           {
             echo "linux=$linux"
-            echo "matrix=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$MATRIX")"
+            echo "linux_runner=$linux_runner"
+            echo "matrix=$(jq -c --arg jobs "$jobs" --argjson external "$( [ "$FORK" = true ] || [ "$HOSTED" = true ] && echo true || echo false)" \
+              --argjson mac "$mac" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
+                | .runner = (if .job == "windows" and ($external | not) then ["self-hosted", "elarni-windows"]
+                             elif .job == "apple" and $mac then ["self-hosted", "elarni-mac"]
+                             else .os end)]' <<< "$MATRIX")"
             echo "server_cores=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$SERVER_CORES_MATRIX")"
             echo "ios_ui=$ios_ui"
           } | tee -a "$GITHUB_OUTPUT"
 
   linux:
-    # The self-hosted runner on the Linux server: the warm Ubuntu 22.04 container of
-    # scripts/check-linux-container keeps apt packages, toolchains, caches and an incremental
-    # checkout, and runs every Linux check at once (check-changed --all) on 16 threads.
-    # Pull requests from forks run on a GitHub-hosted runner instead, so their code never reaches the server.
-    # Before approving a fork's run, check that it leaves .github/ alone: a pull request runs its own workflow file.
-    # The repository variable ELARNI_HOSTED=true (or the hosted input of a manual run) moves every job to
-    # GitHub-hosted runners, for when the server is down.
-    name: linux checks and release
+    # Every Linux check at once (check-changed --all). On the server, in the warm Ubuntu 22.04 container of
+    # scripts/check-linux-container, which keeps apt packages, toolchains, caches and an incremental checkout;
+    # on the runner in WSL on the LAN PC, natively in a checkout of its own (ELARNI_LINUX_NATIVE in its .env).
+    # The changes job picks the runner. Pull requests from forks run on a GitHub-hosted runner instead, so their
+    # code never reaches a self-hosted one. Before approving a fork's run, check that it leaves .github/ alone: a
+    # pull request runs its own workflow file. The repository variable ELARNI_HOSTED=true (or the hosted input of a
+    # manual run) moves every job to GitHub-hosted runners, for when the server is down.
+    name: linux checks
     needs: changes
     if: needs.changes.outputs.linux == 'true'
-    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON('["self-hosted", "elarni-linux"]') }}
-    timeout-minutes: 90
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.linux_runner) }}
+    timeout-minutes: 60
     steps:
       - name: Free disk space for the container's toolchains
         if: runner.environment == 'github-hosted'
@@ -115,6 +140,43 @@ jobs:
           fetch-depth: 0
       - name: Linux checks
         run: python3 scripts/check-linux-container
+      - name: Name the flaky tests
+        # A test that failed and then passed on its rerun does not fail its check. The run's summary lists it, and
+        # scripts/flaky-report ranks such tests over the last runs.
+        if: always()
+        run: |
+          grep -hE '^[[:space:]]*FLAKY ' .build/check-results/*/output.log 2>/dev/null | sed -E 's/^[[:space:]]*//' | sort -u |
+            sed 's/^/::warning title=Flaky test::/' || true
+      - name: Retain synthetic check results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checks-linux
+          path: |
+            .build/check-results/*/summary.json
+            .build/check-results/*/output.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
+  linux-release:
+    # The Linux release candidate, the Android release build and, on main and manual runs, the Android emulators:
+    # these need the server's Docker container and KVM, so only its runner (elarni-linux-docker) takes them. With the
+    # runner in WSL online they run beside the Linux checks.
+    name: linux release
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON('["self-hosted", "elarni-linux-docker"]') }}
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space for the container's toolchains
+        if: runner.environment == 'github-hosted'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Linux release candidate
         run: |
           python3 scripts/check-linux-container -- bash -c '
@@ -214,7 +276,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: checks-linux
+          name: checks-linux-release
           path: |
             .build/check-results/*/summary.json
             .build/check-results/*/output.log
@@ -227,8 +289,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.matrix != '[]'
     # Windows runs on the self-hosted VM on the Linux server (scripts/windows-ci-vm), which keeps its own caches;
-    # pull requests from forks, and ELARNI_HOSTED runs, use the GitHub-hosted image, as in the linux job.
-    runs-on: ${{ startsWith(matrix.os, 'windows') && !((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && fromJSON('["self-hosted", "elarni-windows"]') || matrix.os }}
+    # pull requests from forks, and ELARNI_HOSTED runs, use the GitHub-hosted image, as in the linux job. Self-hosted
+    # runners keep their build outputs between jobs.
+    # The changes job names each part's runner: the self-hosted Windows VM, the Mac's runner for a pull request's
+    # Swift and iPhone part when it is idle, or else the hosted image.
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -262,6 +327,11 @@ jobs:
         if: runner.environment == 'self-hosted' && runner.os == 'Windows'
         # Nothing else trims the caches the VM keeps between jobs; its then 64 GB disk filled up on 2026-11-26.
         run: python scripts/free-runner-disk --below 8
+      - name: Free disk space on the self-hosted Mac
+        # The owner's own Mac: its temporary folder is left alone (the job's is trimmed instead), and its build
+        # outputs go before the disk runs short for the owner.
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        run: python3 scripts/free-runner-disk --below 15 --temp "$RUNNER_TEMP"
       - name: Locate Go and pub caches
         if: runner.environment == 'github-hosted'
         id: caches
@@ -292,6 +362,11 @@ jobs:
             . -> .build/windows-check/bundle with spaces/rust
             . -> .build/ios/rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # A main run that fails still saves: a cache only green runs saved went stale for days.
+          cache-on-failure: true
+          # The image's own Rust (macOS 26 ships 1.100.0 beside the pinned 1.98.0) changed the key with every image
+          # update, so no cache matched; rust-toolchain.toml, which pins the one in use, is in the key already.
+          add-rust-environment-hash-key: false
       - name: Fetch Flutter dependencies
         run: flutter pub get
       - name: Install WiX Toolset v5
@@ -303,7 +378,8 @@ jobs:
         if: matrix.checks
         run: python scripts/check_report.py -- python -m unittest discover -s scripts -p '*_test.py' -v
       - name: Flutter analysis and widget checks
-        if: matrix.checks
+        # Linux and Windows run the same Dart tests; on macOS they run on main and manual runs.
+        if: matrix.checks && (runner.os != 'macOS' || github.event_name != 'pull_request')
         run: sh scripts/check-tests flutter
       - name: Rust checks
         if: matrix.checks
@@ -324,7 +400,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           [ -x .toolchains/cbindgen/bin/cbindgen ] || cargo install cbindgen --version 0.29.4 --locked --root .toolchains/cbindgen
-          ln -s "$(mise where go)" .toolchains/go
+          ln -sfn "$(mise where go)" .toolchains/go
       - name: Swift and native FFI checks
         if: matrix.swift
         # The control checks link the Flutter macOS framework, which only a macOS build downloads.
@@ -377,15 +453,17 @@ jobs:
         # release-only Rust or link failure fails here; the app itself compiles as Debug.
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          CONFIGURATION=Release sh scripts/build-ios-native iphoneos
+          python scripts/check_report.py -- env CONFIGURATION=Release sh scripts/build-ios-native iphoneos
           python scripts/check_report.py -- xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath .build/ios/Device CODE_SIGNING_ALLOWED=NO build
       - name: iOS simulator test build
         if: matrix.ios
         run: sh scripts/check-ios --build
       - name: iOS tests on Simulator
+        id: simulator
         if: matrix.ios
         env:
           IOS_UI: ${{ needs.changes.outputs.ios_ui }}
+        # A simulator of its own, made once: on the self-hosted Mac, agents and the owner use the others.
         run: |
           udid=$(xcrun simctl list devices available -j | python3 -c "import json, sys
           data = json.load(sys.stdin)
@@ -393,10 +471,24 @@ jobs:
               if 'SimRuntime.iOS-' not in runtime:
                   continue
               for device in devices:
-                  if device.get('isAvailable') and 'iPhone' in device.get('name', ''):
+                  if device.get('isAvailable') and device.get('name') == 'Elarni CI iPhone':
                       print(device['udid'])
-                      raise SystemExit(0)
-          raise SystemExit('No available iPhone simulator found')")
+                      raise SystemExit(0)")
+          if [ -z "$udid" ]; then
+            runtime=$(xcrun simctl list runtimes available -j | python3 -c "import json, sys
+          runtimes = [r for r in json.load(sys.stdin)['runtimes'] if r.get('platform') == 'iOS' and r.get('isAvailable')]
+          runtimes.sort(key=lambda r: [int(part) for part in r['version'].split('.')])
+          print(runtimes[-1]['identifier'] if runtimes else '')")
+            [ -n "$runtime" ] || { echo 'No available iOS simulator runtime' >&2; exit 1; }
+            type=$(xcrun simctl list devicetypes -j | python3 -c "import json, sys
+          names = [t for t in json.load(sys.stdin)['devicetypes'] if t['name'].startswith('iPhone') and 'Pro' in t['name']]
+          print(names[-1]['identifier'] if names else '')")
+            udid=$(xcrun simctl create 'Elarni CI iPhone' "$type" "$runtime")
+          fi
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+          # A runner launched against a simulator that is still booting fails as "Busy".
+          xcrun simctl boot "$udid" 2>/dev/null || true
+          xcrun simctl bootstatus "$udid" -b
           if [ "$IOS_UI" = true ]; then
             echo "Running ElarniTests + ElarniUITests on iOS Simulator $udid"
             sh scripts/check-ios "$udid"
@@ -404,6 +496,12 @@ jobs:
             echo "Running ElarniTests on iOS Simulator $udid"
             sh scripts/check-ios --unit "$udid"
           fi
+      - name: Shut the simulator down
+        # A self-hosted Mac keeps running what a job leaves; a booted simulator holds about 2 GB.
+        if: always() && steps.simulator.outputs.udid != '' && runner.environment == 'self-hosted'
+        env:
+          UDID: ${{ steps.simulator.outputs.udid }}
+        run: xcrun simctl shutdown "$UDID" || true
       - name: Retain candidates (not production releases)
         if: matrix.release && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -488,7 +586,7 @@ jobs:
     # The one required check: it fails when any job failed or was cancelled, and passes when they were skipped.
     name: checks passed
     if: always()
-    needs: [changes, linux, checks, server-cores]
+    needs: [changes, linux, linux-release, checks, server-cores]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
