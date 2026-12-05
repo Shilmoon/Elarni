@@ -224,6 +224,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: Rust tests and other development builds keep only line tables for debugging
   (`debug = "line-tables-only"`), so backtraces still give file and line. On the Mac a clean build
   of the test targets took 25 s instead of 32 s and `target/debug` was 1.8 GB instead of 2.4 GB.
+- For contributors: `elarni-domain`'s `profileEndpoints` response now returns normalized
+  `probeLanes` directly, and Desktop (Dart), macOS/iOS (Swift), and Android (Kotlin) consume it
+  instead of maintaining separate RFC-6901 JSON Pointer and SNI extraction helpers.
 - For contributors: hardened release publication, CI supply-chain pinning, and test gates —
   `scripts/release_draft.py` cryptographically verifies `SHA256SUMS.sig` against the pinned Ed25519
   public keys in `Vendor/libXray/update/update.go`, validates updater filenames and APK

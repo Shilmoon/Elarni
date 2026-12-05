@@ -7,63 +7,14 @@ import Foundation
 /// start at least 500 ms apart, two at a time. Empty for a profile the domain rejects.
 func probeKeys(outbound root: [String: Any]) -> Set<String> {
   let config: [String: Any] = root["outbounds"] is [Any] ? root : ["outbounds": [root]]
-  guard let reply = try? RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config]) else { return [] }
-  return Set(probeLanes(outbounds: config["outbounds"] as? [[String: Any]] ?? [],
-    endpoints: reply["endpoints"] as? [[String: Any]] ?? []).map(probeFingerprint))
+  guard let reply = try? RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config]),
+        let lanes = reply["probeLanes"] as? [String] else { return [] }
+  return Set(lanes.filter { !$0.isEmpty }.map(probeFingerprint))
 }
 
 func probeKeys(outbound data: Data) -> Set<String> {
   guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
   return probeKeys(outbound: root)
-}
-
-/// The plain lanes of `endpoints` as profileEndpoints returns them for `outbounds`.
-func probeLanes(outbounds: [[String: Any]], endpoints: [[String: Any]]) -> Set<String> {
-  var lanes = Set<String>()
-  let root: [String: Any] = ["outbounds": outbounds]
-  for endpoint in endpoints {
-    guard endpoint["physical"] as? Bool == true, let host = endpoint["host"] as? String, !host.isEmpty else { continue }
-    lanes.insert(host.lowercased())
-    for address in endpoint["addresses"] as? [String] ?? [] where !address.isEmpty {
-      lanes.insert(address.lowercased())
-    }
-    let stream = (endpoint["streamPath"] as? String).flatMap { $0.isEmpty ? nil : jsonPointer(root, path: $0) as? [String: Any] }
-    let path = (endpoint["addressPath"] as? String ?? "").split(separator: "/")
-    let outbound = (path.count > 2 && path[0] == "outbounds")
-      ? Int(path[1]).flatMap { outbounds.indices.contains($0) ? outbounds[$0] : nil }
-      : nil
-    if let name = probeName(outbound: outbound, stream: stream, host: host) {
-      lanes.insert(name)
-    }
-  }
-  return lanes
-}
-
-private func jsonPointer(_ root: Any, path: String) -> Any? {
-  guard path.hasPrefix("/") else { return nil }
-  var current: Any = root
-  for raw in path.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
-    let token = raw.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
-    if let object = current as? [String: Any], let next = object[token] {
-      current = next
-    } else if let array = current as? [Any], let index = Int(token), array.indices.contains(index) {
-      current = array[index]
-    } else {
-      return nil
-    }
-  }
-  return current
-}
-
-/// The SNI a handshake on `stream` to `host` sends: TLS without a name sends the address; ShadowQUIC keeps its
-/// name in its own settings.
-private func probeName(outbound: [String: Any]?, stream: [String: Any]?, host: String) -> String? {
-  let settings = outbound?["settings"] as? [String: Any]
-  let named = ["realitySettings", "tlsSettings"].lazy
-    .compactMap { (stream?[$0] as? [String: Any])?["serverName"] as? String }.first { !$0.isEmpty }
-  let own = outbound?["protocol"] as? String == "shadowquic" ? settings?["serverName"] as? String : nil
-  let address = ["tls", "reality"].contains(stream?["security"] as? String ?? "") ? host : nil
-  return (named ?? own.flatMap { $0.isEmpty ? nil : $0 } ?? address)?.lowercased()
 }
 
 /// A lane as snapshots and stored servers carry it: no server name or address leaves the store in the clear.
