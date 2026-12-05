@@ -11,7 +11,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use regex::Regex;
@@ -316,7 +316,7 @@ pub fn check_target(input: &str) -> Option<Target> {
         }
         host = &text[..colon];
     }
-    let host = host.strip_suffix('.').unwrap_or(host);
+    let host = host.strip_suffix(['.', '。', '．', '｡']).unwrap_or(host);
     if host.is_empty() {
         return None;
     }
@@ -354,16 +354,14 @@ fn forbidden(c: char) -> bool {
 /// compiler's punycode_site writes a site rule (url::Host::parse) and TLS and DNS carry a name.
 /// None when it cannot be a host name.
 fn wire_name(name: &str) -> Option<String> {
-    // Full stops of other scripts, which IDNA reads as dots.
-    let lower = name.to_lowercase().replace(['。', '．', '｡'], ".");
-    if lower.chars().any(forbidden) {
+    if name.chars().any(forbidden) {
         return None;
     }
-    if lower.is_ascii() {
-        return Some(lower);
+    if name.is_ascii() {
+        return Some(name.to_ascii_lowercase());
     }
-    match url::Host::parse(&lower) {
-        Ok(url::Host::Domain(domain)) => Some(domain),
+    match url::Host::parse(name) {
+        Ok(url::Host::Domain(domain)) if !domain.is_empty() => Some(domain),
         _ => None,
     }
 }
@@ -848,12 +846,18 @@ impl Overlap {
 /// geoip:code; a ! inverts a network list, before the code or the whole rule.
 fn list_rule(rule: &str) -> Option<(ListKind, String, Vec<String>)> {
     let text = rule.trim();
-    let text = text.trim_start_matches('!');
     let (kind, rest) = match text.strip_prefix("geosite:") {
         Some(rest) => (ListKind::Sites, rest),
-        None => (ListKind::Networks, text.strip_prefix("geoip:")?),
+        None => (
+            ListKind::Networks,
+            text.trim_start_matches('!').strip_prefix("geoip:")?,
+        ),
     };
-    let bare = rest.trim_start_matches('!');
+    let bare = if kind == ListKind::Networks {
+        rest.trim_start_matches('!')
+    } else {
+        rest
+    };
     let end = bare.find('@').unwrap_or(bare.len());
     let (code, attributes) = if end > 0 {
         (&bare[..end], &bare[end..])
@@ -1603,32 +1607,44 @@ const COUNTRIES: [&str; 257] = [
 
 /// A readable name for a routing [rule], as data.
 pub fn rule_label(rule: &str) -> RuleLabel {
-    let (prefix, value) = rule.split_once(':').unwrap_or(("", rule));
+    let text = rule.trim();
+    let body = text.trim_start_matches('!');
+    let leading_bang = body.len() != text.len();
+    let (prefix, value) = body.split_once(':').unwrap_or(("", body));
     let code = value.to_lowercase();
     match prefix {
-        "geosite" if code == "private" => RuleLabel::Private(code),
-        "geosite" => brand(&code).map_or_else(
+        "geosite" if !leading_bang && code == "private" => RuleLabel::Private(code),
+        "geosite" if !leading_bang => brand(&code).map_or_else(
             || RuleLabel::List(value.to_owned()),
             |name| RuleLabel::Brand(name.to_owned()),
         ),
-        "geoip" if code == "private" => RuleLabel::Private(code),
         "geoip" => {
-            // Geoip files name a country's networks by its two-letter code.
-            let upper = code.to_ascii_uppercase();
-            if code.len() == 2
-                && code.bytes().all(|b| b.is_ascii_lowercase())
-                && COUNTRIES.binary_search(&upper.as_str()).is_ok()
-            {
-                RuleLabel::Country(upper)
+            let clean_value = value.trim_start_matches('!');
+            let clean_code = clean_value.to_lowercase();
+            if clean_code.is_empty() {
+                RuleLabel::Raw(rule.to_owned())
+            } else if clean_code == "private" {
+                RuleLabel::Private(clean_code)
             } else {
-                brand(&code).map_or_else(
-                    || RuleLabel::List(value.to_owned()),
-                    |name| RuleLabel::Brand(name.to_owned()),
-                )
+                // Geoip files name a country's networks by its two-letter code.
+                let upper = clean_code.to_ascii_uppercase();
+                if clean_code.len() == 2
+                    && clean_code.bytes().all(|b| b.is_ascii_lowercase())
+                    && COUNTRIES.binary_search(&upper.as_str()).is_ok()
+                {
+                    RuleLabel::Country(upper)
+                } else {
+                    brand(&clean_code).map_or_else(
+                        || RuleLabel::List(clean_value.to_owned()),
+                        |name| RuleLabel::Brand(name.to_owned()),
+                    )
+                }
             }
         }
-        "domain" if !value.contains('.') && !value.is_empty() => RuleLabel::Tld(code),
-        "domain" | "full" => RuleLabel::Site(value.to_owned()),
+        "domain" if !leading_bang && !value.contains('.') && !value.is_empty() => {
+            RuleLabel::Tld(code)
+        }
+        "domain" | "full" if !leading_bang => RuleLabel::Site(value.to_owned()),
         _ => RuleLabel::Raw(rule.to_owned()),
     }
 }
@@ -1646,9 +1662,12 @@ pub fn is_network_rule(rule: &str) -> bool {
     if lower.starts_with("geoip:") || lower.starts_with("ext-ip:") {
         return true;
     }
-    text.split('/')
-        .next()
-        .is_some_and(|address| address.parse::<IpAddr>().is_ok())
+    text.split('/').next().is_some_and(|address| {
+        address.parse::<IpAddr>().is_ok()
+            || address
+                .split_once('%')
+                .is_some_and(|(host, scope)| !scope.is_empty() && host.parse::<Ipv6Addr>().is_ok())
+    })
 }
 
 /// The prefixes Xray reads on a site rule; a rule without one matches any name containing it.
@@ -1664,15 +1683,18 @@ const SITE_PREFIXES: [&str; 9] = [
     "dotless",
 ];
 
-/// Whether site [rule] has no prefix, so it matches any name that contains it.
-pub fn is_plain_rule(rule: &str) -> bool {
-    if is_network_rule(rule) {
-        return false;
-    }
-    match rule.split_once(':') {
+/// Whether [rule] stored in a site field has no recognized prefix, so Xray matches any name that
+/// contains it (even if the text looks like an IP address or starts with `!`).
+fn is_plain_site_rule(rule: &str) -> bool {
+    match rule.trim().split_once(':') {
         None => true,
         Some((prefix, _)) => !SITE_PREFIXES.contains(&prefix),
     }
+}
+
+/// Whether typed [rule] has no prefix and is not a network rule, so it matches any name containing it.
+pub fn is_plain_rule(rule: &str) -> bool {
+    !is_network_rule(rule) && is_plain_site_rule(rule)
 }
 
 /// Whether the compiler takes [rule] as a network rule.
@@ -1718,8 +1740,9 @@ pub enum RuleMeaning {
         count: Option<usize>,
         examples: Vec<String>,
     },
-    /// A list in a file of its own (ext:<file>:<code>), which the check cannot see.
-    ExtFile { file: String },
+    /// A list in a file of its own (ext:<file>:<code> or ext-ip:<file>:<code>), which the check
+    /// cannot see. `kind` distinguishes site vs network rules.
+    ExtFile { file: String, kind: ListKind },
     /// Every address outside a network or address ("!192.0.2.0/24"); `valid`: the compiler
     /// takes it.
     NotNetwork { network: String, valid: bool },
@@ -1787,6 +1810,7 @@ pub fn describe_rule(rule: &str, lists: &ProfileLists) -> RuleMeaning {
         if lower.starts_with("ext:") || lower.starts_with("ext-ip:") {
             return RuleMeaning::ExtFile {
                 file: network.split(':').nth(1).unwrap_or_default().to_owned(),
+                kind: ListKind::Networks,
             };
         }
         let valid = valid_network_rule(text);
@@ -1812,6 +1836,7 @@ pub fn describe_rule(rule: &str, lists: &ProfileLists) -> RuleMeaning {
     match prefix {
         "ext" | "ext-site" | "ext-domain" => RuleMeaning::ExtFile {
             file: value.split(':').next().unwrap_or_default().to_owned(),
+            kind: ListKind::Sites,
         },
         "regexp" => RuleMeaning::Regexp {
             pattern: value.to_owned(),
@@ -1964,6 +1989,8 @@ pub struct RuleView {
     pub list: Option<ListView>,
     /// A network rule that takes what is outside it ("!192.0.2.0/24", "geoip:!ru").
     pub inverted: bool,
+    /// A site rule without a recognized prefix, so Xray matches any name containing it.
+    pub plain: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -2113,6 +2140,7 @@ fn rule_view(text: &str, field: RuleField, lists: &ProfileLists) -> RuleView {
             code: list.code,
         }),
         inverted: field == RuleField::Ips && is_inverted_rule(text),
+        plain: field == RuleField::Sites && is_plain_site_rule(text),
     }
 }
 

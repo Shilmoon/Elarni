@@ -770,57 +770,112 @@ final class DesktopCatalog {
     data['profiles'] = items;
   }
 
-  CatalogMap snapshot() => {
-    'selectedNodeId': selected,
-    'subscriptions': [
+  final _locations = <String, CatalogMap>{};
+
+  Map<String, CatalogMap> _parsedLocations(Iterable<String> names) {
+    final unique = <String>{...names};
+    final result = <String, CatalogMap>{};
+    final missing = <String>[];
+    for (final name in unique) {
+      if (_locations[name] case final cached?) {
+        result[name] = cached;
+      } else {
+        missing.add(name);
+      }
+    }
+    if (missing.isNotEmpty) {
+      try {
+        for (var start = 0; start < missing.length; start += 4096) {
+          final end = start + 4096 < missing.length
+              ? start + 4096
+              : missing.length;
+          final batch = missing.sublist(start, end);
+          final reply = domain('serverLocation', {'names': batch});
+          final entries = reply['locations'];
+          if (entries is List && entries.length == batch.length) {
+            if (_locations.length + batch.length > 8192) _locations.clear();
+            for (var i = 0; i < batch.length; i++) {
+              if (entries[i] is Map) {
+                final entry = catalogMap(entries[i]);
+                final parsed = <String, Object?>{
+                  'code': entry['code'],
+                  'russianEntry': entry['russianEntry'] == true,
+                  'displayName': entry['displayName'],
+                };
+                result[batch[i]] = parsed;
+                _locations[batch[i]] = parsed;
+              }
+            }
+          }
+        }
+      } on Object {
+        // Pure Dart unit tests stub domain without serverLocation.
+      }
+    }
+    return result;
+  }
+
+  CatalogMap snapshot() {
+    final locations = _parsedLocations([
       for (final source in sources)
-        {
-          for (final key in [
-            'id',
-            'name',
-            'status',
-            'riskCodes',
-            'lastSuccessfulFetch',
-            'refreshError',
-            'metadata',
-            'format',
-            'fallbackHosts',
-            'fetchOptions',
-            'notices',
-          ])
-            key: source[key],
-          'isLocal': source['url'] == null,
-          'nextRefreshAt': nextSubscriptionRefresh(source),
-          'actions': catalogMap(
-            source['links'] ?? {},
-          ).keys.where((key) => key != 'source').toList()..sort(),
-          'nodes': [
-            for (final node in catalogList(source['nodes']))
-              {
-                'id': node['id'],
-                'name': node['manualName'] ?? node['name'],
-                ..._nodeDisplay(node),
-                'format': node['format'],
-                'ipPreference': node['ipPreference'],
-                'selected': node['id'] == selected,
-                'favorite': node['favorite'] == true,
-                'configurationRevision':
-                    node['configurationRevision'] ?? node['id'],
-                'lastSuccessAt': node['lastSuccessAt'],
-                'lastSuccessCurrent':
-                    node['lastSuccessRevision'] != null &&
-                    node['lastSuccessRevision'] ==
-                        (node['configurationRevision'] ?? node['id']),
-                'groups': catalogMap(node['config'])['elarniGroups'] ?? [],
-              },
-          ],
-          'hiddenNodes': [
-            for (final node in catalogList(source['hiddenNodes'] ?? []))
-              {'id': node['id'], 'name': node['manualName'] ?? node['name']},
-          ],
-        },
-    ],
-  };
+        for (final node in catalogList(source['nodes']))
+          if ((node['manualName'] ?? node['name']) case final String name) name,
+    ]);
+    return {
+      'selectedNodeId': selected,
+      'subscriptions': [
+        for (final source in sources)
+          {
+            for (final key in [
+              'id',
+              'name',
+              'status',
+              'riskCodes',
+              'lastSuccessfulFetch',
+              'refreshError',
+              'metadata',
+              'format',
+              'fallbackHosts',
+              'fetchOptions',
+              'notices',
+            ])
+              key: source[key],
+            'isLocal': source['url'] == null,
+            'nextRefreshAt': nextSubscriptionRefresh(source),
+            'actions': catalogMap(
+              source['links'] ?? {},
+            ).keys.where((key) => key != 'source').toList()..sort(),
+            'nodes': [
+              for (final node in catalogList(source['nodes']))
+                {
+                  'id': node['id'],
+                  'name': node['manualName'] ?? node['name'],
+                  if (locations[node['manualName'] ?? node['name']]
+                      case final location?)
+                    'location': location,
+                  ..._nodeDisplay(node),
+                  'format': node['format'],
+                  'ipPreference': node['ipPreference'],
+                  'selected': node['id'] == selected,
+                  'favorite': node['favorite'] == true,
+                  'configurationRevision':
+                      node['configurationRevision'] ?? node['id'],
+                  'lastSuccessAt': node['lastSuccessAt'],
+                  'lastSuccessCurrent':
+                      node['lastSuccessRevision'] != null &&
+                      node['lastSuccessRevision'] ==
+                          (node['configurationRevision'] ?? node['id']),
+                  'groups': catalogMap(node['config'])['elarniGroups'] ?? [],
+                },
+            ],
+            'hiddenNodes': [
+              for (final node in catalogList(source['hiddenNodes'] ?? []))
+                {'id': node['id'], 'name': node['manualName'] ?? node['name']},
+            ],
+          },
+      ],
+    };
+  }
 
   CatalogMap _nodeDisplay(CatalogMap node) {
     if (node['format'] == 'telegram') {
@@ -880,14 +935,13 @@ final class DesktopCatalog {
     if (config is! Map) return const {};
     return _probeLanes[config] ??= () {
       try {
-        return probeLanesOf(
-          catalogList(config['outbounds']),
-          catalogList(
-            domain('profileEndpoints', {
-              'config': catalogMap(config),
-            })['endpoints'],
-          ),
-        );
+        final lanes = domain('profileEndpoints', {
+          'config': catalogMap(config),
+        })['probeLanes'];
+        return {
+          for (final lane in lanes as List? ?? const [])
+            if (lane is String && lane.isNotEmpty) lane,
+        };
       } on Object {
         // A profile the domain rejects is not probed either.
         return const <String>{};
@@ -898,76 +952,6 @@ final class DesktopCatalog {
   // Snapshots ask for every server's lanes; a server's config map is replaced
   // whenever it changes.
   static final _probeLanes = Expando<Set<String>>();
-
-  /// [probeLanes] for [endpoints] as profileEndpoints returns them for
-  /// [outbounds].
-  static Set<String> probeLanesOf(
-    List<CatalogMap> outbounds,
-    List<CatalogMap> endpoints,
-  ) {
-    final lanes = <String>{};
-    final root = {'outbounds': outbounds};
-    for (final endpoint in endpoints) {
-      final host = endpoint['host'];
-      if (endpoint['physical'] != true || host is! String || host.isEmpty)
-        continue;
-      lanes.add(host.toLowerCase());
-      for (final address in endpoint['addresses'] as List? ?? const []) {
-        if (address is String && address.isNotEmpty) {
-          lanes.add(address.toLowerCase());
-        }
-      }
-      final streamPath = endpoint['streamPath'];
-      final stream = streamPath is String && streamPath.isNotEmpty
-          ? _jsonPointer(root, streamPath)
-          : null;
-      final index = int.tryParse(
-        RegExp(
-              r'^/outbounds/(\d+)/',
-            ).firstMatch('${endpoint['addressPath']}')?.group(1) ??
-            '',
-      );
-      final outbound = index != null && index < outbounds.length
-          ? outbounds[index]
-          : null;
-      if (_probeName(outbound, stream, host) case final name?) lanes.add(name);
-    }
-    return lanes;
-  }
-
-  static Object? _jsonPointer(Object? root, String path) {
-    if (!path.startsWith('/')) return null;
-    var current = root;
-    for (final raw in path.substring(1).split('/')) {
-      final token = raw.replaceAll('~1', '/').replaceAll('~0', '~');
-      if (current is Map) {
-        current = current[token];
-      } else if (current is List) {
-        final index = int.tryParse(token);
-        if (index == null || index < 0 || index >= current.length) return null;
-        current = current[index];
-      } else {
-        return null;
-      }
-    }
-    return current;
-  }
-
-  // The SNI a handshake on [stream] to [host] sends: TLS without a name sends
-  // the address; ShadowQUIC keeps its name in its own settings.
-  static String? _probeName(CatalogMap? outbound, Object? stream, String host) {
-    Object? field(Object? map, String key) => map is Map ? map[key] : null;
-    final settings = outbound?['settings'];
-    final name =
-        [
-          field(field(stream, 'realitySettings'), 'serverName'),
-          field(field(stream, 'tlsSettings'), 'serverName'),
-          if (outbound?['protocol'] == 'shadowquic')
-            field(settings, 'serverName'),
-        ].whereType<String>().where((name) => name.isNotEmpty).firstOrNull ??
-        ({'tls', 'reality'}.contains(field(stream, 'security')) ? host : null);
-    return name?.toLowerCase();
-  }
 
   CatalogMap routingSnapshot() => {
     'assignments': assignments,

@@ -23,8 +23,12 @@ class Handler(BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         version = None
         if target.path == "/mode":
+            raw_mode = parse_qs(target.query)["value"][0]
+            if "\r" in raw_mode or "\n" in raw_mode:
+                self.send_error(400)
+                return
             with Handler._lock:
-                Handler.mode = parse_qs(target.query)["value"][0]
+                Handler.mode = raw_mode.replace("\r", "").replace("\n", "")
             body = b"ok"
         elif target.path == "/info-requests":
             with Handler._lock:
@@ -94,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
                 with Handler._lock:
                     Handler.info_requests += 1
             if asks_info and version != "no_account_page":
-                base = "http://" + self.headers["Host"]
+                base = f"http://127.0.0.1:{self.server.server_port}"
                 page = {"sId": "fixture", "enabled": True, "isOnline": False,
                         "uploadByte": 1024, "downloadByte": 2048, "totalByte": 8192,
                         "subUrl": base + "/feed", "subJsonUrl": base + "/feed?kind=json",
@@ -176,12 +180,13 @@ class Handler(BaseHTTPRequestHandler):
         if target.path == "/feed":
             profile = json.dumps({"Name": version, "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
                                   "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8"}, separators=(",", ":"))
+            encoded_profile = base64.b64encode(profile.encode()).decode("ascii").replace("\r", "").replace("\n", "")
             if version == "bad_header_routing":
                 self.send_header("routing", "happ://routing/unsupported")
             elif version == "addressed_routing":
-                self.send_header("routing", "elarni://routing/onadd/" + base64.b64encode(profile.encode()).decode())
+                self.send_header("routing", "elarni://routing/onadd/" + encoded_profile)
             elif version != "body_routing":
-                self.send_header("routing", "happ://routing/onadd/" + base64.b64encode(profile.encode()).decode())
+                self.send_header("routing", "happ://routing/onadd/" + encoded_profile)
             if version != "untitled":
                 self.send_header("Profile-Title", "Updated provider" if version == "renamed" else "Fixture")
             self.send_header("Subscription-Userinfo", "upload=1024; download=2048; total=8192; expire=2000000000")
@@ -193,10 +198,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Banner-Text", "Free provider notice")
             self.send_header("Banner-Button-Text", "View notice")
             self.send_header("Banner-Button-Url", "https://provider.example/notice?fixture=token")
+            origin = f"http://127.0.0.1:{self.server.server_port}"
             if version == "fallback":
-                self.send_header("Fallback-Url", "http://" + self.headers["Host"] + "/backup?fallback=token")
+                self.send_header("Fallback-Url", origin + "/backup?fallback=token")
             if version == "migration":
-                self.send_header("New-Url", "http://" + self.headers["Host"] + "/feed?migrated=token")
+                self.send_header("New-Url", origin + "/feed?migrated=token")
         self.end_headers()
         try:
             self.wfile.write(body)

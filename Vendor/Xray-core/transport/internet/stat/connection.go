@@ -36,9 +36,26 @@ func (c *CounterConnection) Read(b []byte) (int, error) {
 }
 
 func (c *CounterConnection) Write(b []byte) (int, error) {
+	var span interface {
+		BeginWrite() uint64
+		AddAfter(seq uint64, bytes int64) int64
+	}
+	var seq uint64
+	if c.WriteCounter != nil {
+		if s, ok := c.WriteCounter.(interface {
+			BeginWrite() uint64
+			AddAfter(seq uint64, bytes int64) int64
+		}); ok {
+			span, seq = s, s.BeginWrite()
+		}
+	}
 	nBytes, err := c.Connection.Write(b)
 	if c.WriteCounter != nil {
-		c.WriteCounter.Add(int64(nBytes))
+		if span != nil {
+			span.AddAfter(seq, int64(nBytes))
+		} else {
+			c.WriteCounter.Add(int64(nBytes))
+		}
 	}
 	return nBytes, err
 }

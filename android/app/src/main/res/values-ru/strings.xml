@@ -1026,6 +1026,7 @@
     <string name="use_rule">Использовать %1$s</string>
     <string name="rule_plain_hint">Чтобы выбрать только сайт и его поддомены, используйте domain:%1$s.</string>
     <string name="routing_contains">содержит</string>
+    <string name="routing_outside">Кроме: %1$s</string>
     <string name="routing_downloaded_list">загружаемый список</string>
     <string name="routing_list_limit">В профиль больше не помещаются загружаемые списки.</string>
     <string name="rule_invalid_address">%1$s — не адрес, не сеть и не список geoip:.</string>

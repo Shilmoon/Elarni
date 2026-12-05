@@ -1,6 +1,7 @@
 import Foundation
 import CoreImage
 import CryptoKit
+import Darwin
 import Security
 
 @main
@@ -43,6 +44,7 @@ struct SubscriptionChecks {
     passed += try await missingGeodataChecks(directory: directory.appendingPathComponent("routing-missing-geodata"))
     passed += try await externalGeodataChecks(directory: directory.appendingPathComponent("routing-external-geodata"))
     passed += try await largeGeofileChecks(directory: directory.appendingPathComponent("routing-large-geodata"))
+    passed += try await routingMigrationChecks(directory: directory.appendingPathComponent("routing-migration"))
     func check(_ name: String, _ body: () throws -> Void) throws {
       currentCheck = name
       try body()
@@ -101,6 +103,41 @@ struct SubscriptionChecks {
       try expect(candidate.register(urlText: "https://example.org/added") == added, "a readable duplicate was added again")
     }
 
+    try check("a snapshot past the 4096-name location cache cap keeps every node's domain location") {
+      let root = directory.appendingPathComponent("location-cache-boundary")
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      let nodes: [[String: Any]] = (0..<4097).map { index in
+        [
+          "id": "n-\(index)",
+          "name": index == 0 ? "Türkiye Istanbul" : "Server \(index)",
+          "protocolName": "VLESS",
+          "transport": "tcp",
+          "security": "tls",
+          "outboundRef": "synthetic-\(index)",
+          "format": "xrayProfile",
+          "serverRouting": false,
+          "probeKeys": [] as [String],
+        ]
+      }
+      let record: [String: Any] = [
+        "id": "large",
+        "providerName": "Large",
+        "sourceRef": "synthetic",
+        "status": "ready",
+        "nodes": nodes,
+      ]
+      try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "subscriptions": [record]])
+        .write(to: root.appendingPathComponent("subscriptions-v1.json"))
+      let opened = try SubscriptionStore(directory: root,
+        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+      let snapshotNodes = ((opened.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]]) ?? []
+      try expect(snapshotNodes.count == 4097, "expected 4097 snapshot nodes")
+      let firstLocation = snapshotNodes.first?["location"] as? [String: Any]
+      try expect(firstLocation?["code"] as? String == "TR", "first server lost TR location after batch 2 cache eviction")
+      try expect(firstLocation?["displayName"] as? String == "Türkiye Istanbul", "first server displayName mismatch")
+      try expect(snapshotNodes.last?["location"] is [String: Any], "last server missing location metadata")
+    }
+
     // Which server takes over from a selected one a refresh removed is the shared merge's rule (D-5), pinned by
     // subscription_merge.json ("the selected server is gone, recovery on: recovery list first, then this feed (D-5)",
     // "... recovery off: this feed only", "... nothing usable is left: clear"); refreshChecks checks the store's use of it.
@@ -150,6 +187,8 @@ struct SubscriptionChecks {
         ]],
       ]) == hashed("up.example", "up-sni.example", "192.0.2.10", "down.example", "down-sni.example", "192.0.2.20", "2001:db8::20"),
         "XHTTP download streamPath SNI or static dns.hosts addresses were missing from probe keys")
+      try expect(keys(["url": "tg://proxy?server=1"]) == [],
+        "a profile the domain rejects did not return empty probe keys")
       var lanes = ProbeLanes(Array(0..<8)) { [$0 < 6 ? "shared" : "other", "sni\($0)"] }
       let first = lanes.next(at: 0)
       try expect(first?.item == 0 && lanes.next(at: 0)?.item == 6, "unrelated addresses did not start together")
@@ -175,6 +214,65 @@ struct SubscriptionChecks {
       try expect(sharedStarts.earliestStart(["laneA"]) == 20.7,
                  "ProbeLanes advancing another lane erased concurrent laneA start")
       try expect(concurrent.next(at: 20.7)?.item == "x", "laneA did not start once shared spacing elapsed")
+      // A padded SNI emits both the normalized lane and the untrimmed lowercase lane so freshly
+      // computed keys still overlap persisted pre-change Apple digests across different server IPs.
+      let paddedKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.9", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": " Hop-SNI.Example "]],
+      ])
+      try expect(paddedKeys == hashed("192.0.2.9", "hop-sni.example", " hop-sni.example "),
+        "padded SNI did not retain both normalized and legacy untrimmed probe fingerprints")
+      let legacyPersisted: Set<String> = [probeFingerprint("192.0.2.8"), probeFingerprint(" hop-sni.example ")]
+      var migrationLanes = ProbeLanes(["persisted", "fresh"]) { $0 == "persisted" ? legacyPersisted : paddedKeys }
+      try expect(migrationLanes.next(at: 30.0)?.item == "persisted", "persisted pre-change server did not start")
+      try expect(migrationLanes.next(at: 30.499) == nil && migrationLanes.nextStart() == 30.5,
+        "freshly computed padded-SNI probe did not wait 500 ms behind persisted pre-change digest")
+      try expect(migrationLanes.next(at: 30.5)?.item == "fresh",
+        "freshly computed padded-SNI probe did not start after 500 ms")
+      let cleanKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.10", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "hop-sni.example"]],
+      ])
+      var normalizedLanes = ProbeLanes(["padded", "clean"]) { $0 == "padded" ? paddedKeys : cleanKeys }
+      try expect(normalizedLanes.next(at: 40.0)?.item == "padded", "padded-SNI server did not start")
+      try expect(normalizedLanes.next(at: 40.499) == nil && normalizedLanes.nextStart() == 40.5,
+        "clean-SNI probe did not wait 500 ms behind padded-SNI probe")
+      try expect(normalizedLanes.next(at: 40.5)?.item == "clean",
+        "clean-SNI probe did not start after 500 ms")
+      // A whitespace-only realitySettings.serverName preceding a valid tlsSettings.serverName keeps
+      // both the legacy untrimmed digest ("   ") and the normalized TLS SNI ("cover.example").
+      let blankRealityKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.12", "port": 443, "password": "x"]]],
+        "streamSettings": [
+          "security": "tls",
+          "realitySettings": ["serverName": "   "],
+          "tlsSettings": ["serverName": "cover.example"],
+        ],
+      ])
+      try expect(blankRealityKeys == hashed("192.0.2.12", "   ", "cover.example"),
+        "blank reality serverName with valid TLS serverName did not keep both legacy and normalized digests")
+      let legacyBlankPersisted: Set<String> = [probeFingerprint("192.0.2.11"), probeFingerprint("   ")]
+      var blankMigrationLanes = ProbeLanes(["persisted", "fresh"]) { $0 == "persisted" ? legacyBlankPersisted : blankRealityKeys }
+      try expect(blankMigrationLanes.next(at: 50.0)?.item == "persisted",
+        "persisted blank-reality server did not start")
+      try expect(blankMigrationLanes.next(at: 50.499) == nil && blankMigrationLanes.nextStart() == 50.5,
+        "fresh blank-reality+TLS probe did not wait 500 ms behind persisted pre-change digest")
+      try expect(blankMigrationLanes.next(at: 50.5)?.item == "fresh",
+        "fresh blank-reality+TLS probe did not start after 500 ms")
+      let cleanCoverKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.13", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "cover.example"]],
+      ])
+      var coverLanes = ProbeLanes(["blankReality", "cleanCover"]) { $0 == "blankReality" ? blankRealityKeys : cleanCoverKeys }
+      try expect(coverLanes.next(at: 60.0)?.item == "blankReality", "blank-reality+TLS server did not start")
+      try expect(coverLanes.next(at: 60.499) == nil && coverLanes.nextStart() == 60.5,
+        "clean-TLS probe did not wait 500 ms behind blank-reality+TLS probe")
+      try expect(coverLanes.next(at: 60.5)?.item == "cleanCover",
+        "clean-TLS probe did not start after 500 ms")
     }
     // The core reads the provider's title and texts (D-1, D-7): provider_reply_cases.json "title: padded base64",
     // "announcement: undecodable base64 is absent", "announcement: base64 with CRLF and TAB keeps lines (D-1)".
@@ -1040,8 +1138,8 @@ struct SubscriptionChecks {
     try routes.importProvider(content, subscriptionID: "source")
     var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     var profiles = checkpoint["profiles"] as! [[String: Any]]
-    profiles[0]["assetRevision"] = "fixture-reduced"
-    profiles[0]["originalAssetRevision"] = "fixture-full"
+    profiles[0]["assetRevision"] = UUID().uuidString.lowercased()
+    profiles[0]["originalAssetRevision"] = UUID().uuidString.lowercased()
     profiles[0]["lastGeoRefresh"] = Date().timeIntervalSinceReferenceDate
     profiles[0]["geofileStatus"] = "ready"
     profiles[0]["reductionStatus"] = "reduced"
@@ -1093,7 +1191,7 @@ struct SubscriptionChecks {
     var checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     var profiles = checkpoint["profiles"] as! [[String: Any]]
     for index in profiles.indices where profiles[index]["providerSubscriptionID"] as? String != "five" {
-      profiles[index]["assetRevision"] = "assets-\(index)"
+      profiles[index]["assetRevision"] = UUID().uuidString.lowercased()
       profiles[index]["originalGeofileDigests"] = ["geosite": "digest-v1"]
       profiles[index]["geofileStatus"] = "ready"
       profiles[index]["lastGeoRefresh"] = Date().timeIntervalSinceReferenceDate
@@ -1107,7 +1205,7 @@ struct SubscriptionChecks {
     checkpoint = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
     profiles = checkpoint["profiles"] as! [[String: Any]]
     for index in profiles.indices where ["six", "seven"].contains(profiles[index]["providerSubscriptionID"] as? String) {
-      profiles[index]["assetRevision"] = "assets-\(index)"
+      profiles[index]["assetRevision"] = UUID().uuidString.lowercased()
       profiles[index]["originalGeofileDigests"] = ["geosite": "digest-v1"]
       profiles[index]["geofileStatus"] = "ready"
       profiles[index]["skippedGeodata"] = ["geosite:missing"]
@@ -1159,8 +1257,10 @@ struct SubscriptionChecks {
       return Data([number << 3 | 2, UInt8(bytes.count)]) + bytes
     }
     let complete = field(1, field(1, Data("TEST".utf8)) + field(2, Data([8, 3]) + field(2, Data("example.com".utf8))))
+    let server = try AssetFixtureServer { _, _ in .ok(complete) }
+    defer { server.stop() }
     let routes = try RoutingStore(directory: directory)
-    routes.fetchGeofile = { _, _, file in try complete.write(to: file); return (true, nil) }
+    routes.prepareRoutingAssets = { try await server.prepare($0) }
     routes.publishManaged = { try routes.publish($0) }
     func profile(_ rules: String, chunked: Bool) -> String {
       #"{"Name":"Missing codes","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8",\#(rules),"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"\#(chunked)"}"#
@@ -1200,8 +1300,10 @@ struct SubscriptionChecks {
     // A core under one profile may hold servers of another behind it, each under its own rules, and reads the first
     // one's files for them: those keep the lists the other profiles over the same links name.
     let both = complete + field(1, field(1, Data("OTHER".utf8)) + field(2, Data([8, 3]) + field(2, Data("example.org".utf8))))
+    let sharedServer = try AssetFixtureServer { _, _ in .ok(both) }
+    defer { sharedServer.stop() }
     let shared = try RoutingStore(directory: directory.appendingPathComponent("shared"))
-    shared.fetchGeofile = { _, _, file in try both.write(to: file); return (true, nil) }
+    shared.prepareRoutingAssets = { try await sharedServer.prepare($0) }
     shared.publishManaged = { try shared.publish($0) }
     func named(_ name: String, _ rules: String) -> String { profile(rules, chunked: true).replacingOccurrences(of: "Missing codes", with: name) }
     try shared.importProvider(named("One", #""ProxySites":["geosite:test"]"#), subscriptionID: "one")
@@ -1254,13 +1356,13 @@ struct SubscriptionChecks {
     // When two profiles fetch the same URL at different times and receive different contents, sameLists must reject sharing.
     let updatedBoth = complete + field(1, field(1, Data("OTHER".utf8)) + field(2, Data([8, 3]) + field(2, Data("updated.example.org".utf8))))
     try shared.importProvider(named("Two", #""ProxySites":["geosite:other"]"#), subscriptionID: "two")
-    shared.fetchGeofile = { _, _, file in try both.write(to: file); return (true, nil) }
+    sharedServer.setHandler { _, _ in .ok(both) }
     try await shared.prepareAssets(subscriptionID: "one")
-    shared.fetchGeofile = { _, _, file in try updatedBoth.write(to: file); return (true, nil) }
+    sharedServer.setHandler { _, _ in .ok(updatedBoth) }
     let twoProfileID = (shared.snapshot()["profiles"] as! [[String: Any]]).first { $0["name"] as? String == "Two" }!["id"] as! String
     _ = try await shared.refreshGeofiles(id: twoProfileID, force: true)
     try expect(!shared.sameLists(subscriptionID: "two", as: "one"), "independently refreshed geofiles with different contents were shared")
-    shared.fetchGeofile = { _, _, file in try both.write(to: file); return (true, nil) }
+    sharedServer.setHandler { _, _ in .ok(both) }
     // A profile over other links, and one that is off, name nothing these files keep.
     try shared.importProvider(named("Two", #""ProxySites":["geosite:other"]"#).replacingOccurrences(of: "geosite.dat", with: "other.dat"), subscriptionID: "two")
     try await shared.prepareAssets(subscriptionID: "one")
@@ -1285,26 +1387,23 @@ struct SubscriptionChecks {
     let filler = 66 * 1024 * 1024
     let inner = field(1, Data("BIG".utf8)) + Data([15 << 3 | 2]) + varint(filler)
     let big = Data([10]) + varint(inner.count + filler) + inner
-    for (name, chunked, sites) in [("reduced", true, #""geosite:test""#), ("complete", false, #""geosite:test""#),
+    let largeServer = try AssetFixtureServer { _, _ in .sparse(head: big, zeroGap: filler, tail: test) }
+    defer { largeServer.stop() }
+    for (name, chunked, sites) in [("reduced", true, #""geosite:test""#), ("unused", true, ""),
+                                   ("complete", false, #""geosite:test""#),
                                    ("fallback", true, #""geosite:test","ext:geosite.dat:big""#)] {
       let routes = try RoutingStore(directory: directory.appendingPathComponent(name))
-      routes.fetchGeofile = { _, _, file in
-        try big.write(to: file)
-        let handle = try FileHandle(forWritingTo: file)
-        defer { try? handle.close() }
-        try handle.truncate(atOffset: UInt64(big.count + filler))
-        try handle.seekToEnd()
-        try handle.write(contentsOf: test)
-        return (true, nil)
-      }
+      routes.prepareRoutingAssets = { try await largeServer.prepare($0) }
       routes.publishManaged = { try routes.publish($0) }
       try routes.importProvider(#"{"Name":"Large geofile","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":[\#(sites)],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"\#(chunked)"}"#,
         subscriptionID: "source")
-      if name == "reduced" {
+      if name == "reduced" || name == "unused" {
         try await routes.prepareAssets(subscriptionID: "source")
         let revision = try routes.runtimeRevision(subscriptionID: "source")!.assetRevision!
         let runtime = try Data(contentsOf: directory.appendingPathComponent("\(name)/Assets/\(revision)/geosite.dat"))
-        try expect(runtime == test, "a geofile over 64 MB was not reduced to its used record")
+        let origSize = (try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("\(name)/Assets/\(revision)/geosite.original.dat").path)[.size] as? NSNumber)?.intValue ?? 0
+        try expect(runtime == (name == "reduced" ? test : Data()) && origSize > 64 * 1024 * 1024,
+          "a geofile over 64 MB was not reduced properly (\(name))")
         continue
       }
       do {
@@ -1328,10 +1427,13 @@ struct SubscriptionChecks {
       field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data("\(code.lowercased()).example".utf8))))
     }
     // Xray reads ext-site: and ext-domain: from the named file, as it does ext:, so reduction keeps the complete files.
+    let extSiteData = site("TEST") + site("OTHER")
+    let extSiteServer = try AssetFixtureServer { _, _ in .ok(extSiteData) }
+    defer { extSiteServer.stop() }
     for selector in ["ext-site:geosite.dat:other", "ext-domain:geosite.dat:other"] {
       for inServer in [false, true] {
         let routes = try RoutingStore(directory: directory.appendingPathComponent("\(selector.prefix(8))-\(inServer)"))
-        routes.fetchGeofile = { _, _, file in try (site("TEST") + site("OTHER")).write(to: file); return (true, nil) }
+        routes.prepareRoutingAssets = { try await extSiteServer.prepare($0) }
         routes.publishManaged = { try routes.publish($0) }
         let servers: [Any] = inServer ? [["routing": ["rules": [["domain": [selector], "outboundTag": "proxy"]]]]] : []
         routes.serverConfigs = { ids in ids == ["source"] ? servers : [] }
@@ -1341,7 +1443,7 @@ struct SubscriptionChecks {
           subscriptionID: "source")
         try await routes.prepareAssets(subscriptionID: "source")
         let status = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["reductionStatus"] as? String ?? ""
-        try expect(status.hasPrefix("Using complete files"), "\(selector) was reduced away (server rule: \(inServer)): \(status)")
+        try expect(status == "fullFileFallback", "\(selector) was reduced away (server rule: \(inServer)): \(status)")
       }
     }
     // Xray reads a leading ! on an IP rule like one before the code; provider JSON keeps it there.
@@ -1349,8 +1451,10 @@ struct SubscriptionChecks {
       field(1, field(1, Data(code.utf8)) + field(2, field(1, Data([first, 0, 2, 0])) + Data([0x10, 24])))
     }
     for (selector, file) in [("!geoip:ru", ip("US", 198) + ip("OTHER", 203)), ("!ext:geoip.dat:ru", ip("RU", 192) + ip("US", 198))] {
+      let ipServer = try AssetFixtureServer { _, _ in .ok(file) }
+      defer { ipServer.stop() }
       let routes = try RoutingStore(directory: directory.appendingPathComponent(selector.hasPrefix("!ext") ? "negated-ext" : "negated-geoip"))
-      routes.fetchGeofile = { _, _, target in try file.write(to: target); return (true, nil) }
+      routes.prepareRoutingAssets = { try await ipServer.prepare($0) }
       routes.publishManaged = { try routes.publish($0) }
       let servers: [Any] = [["routing": ["rules": [["ip": [selector], "outboundTag": "direct"]]]]]
       routes.serverConfigs = { ids in ids == ["source"] ? servers : [] }
@@ -1360,7 +1464,7 @@ struct SubscriptionChecks {
       do {
         try await routes.prepareAssets(subscriptionID: "source")
         let status = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["reductionStatus"] as? String ?? ""
-        try expect(selector.hasPrefix("!ext:") && status.hasPrefix("Using complete files"), "server rule \(selector) was reduced away: \(status)")
+        try expect(selector.hasPrefix("!ext:") && status == "fullFileFallback", "server rule \(selector) was reduced away: \(status)")
       } catch RoutingStoreError.missingGeodata(let missing) {
         // The file lacks RU, which Xray would then fail to load.
         try expect(selector == "!geoip:ru" && missing == ["geoip:ru"], "server rule \(selector): missing \(missing)")
@@ -1381,9 +1485,17 @@ struct SubscriptionChecks {
     }
     let routes = try RoutingStore(directory: directory)
     let content = #"{"Name":"Asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#
+    let stateLock = NSLock()
     var data = site("TEST", "example.com") + site("UNUSED", "unused.example")
     var fetches = 0, publications = 0
-    routes.fetchGeofile = { _, _, file in fetches += 1; try data.write(to: file); return (true, nil) }
+    let assetServer = try AssetFixtureServer { _, _ in
+      stateLock.withLock {
+        fetches += 1
+        return .ok(data)
+      }
+    }
+    defer { assetServer.stop() }
+    routes.prepareRoutingAssets = { try await assetServer.prepare($0) }
     routes.publishManaged = { candidate in
       publications += 1
       try routes.publish(candidate)
@@ -1391,53 +1503,101 @@ struct SubscriptionChecks {
     try routes.importProvider(content, subscriptionID: "source")
     try await routes.prepareAssets(subscriptionID: "source")
     let original = try routes.runtimeRevision(subscriptionID: "source")!
+    let originalRuntime = try Data(contentsOf: directory.appendingPathComponent("Assets/\(original.assetRevision!)/geosite.dat"))
     let id = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
-    try expect(original.assetRevision != nil && fetches == 1 && publications == 0 && routes.dueGeofiles().isEmpty,
+    try expect(original.assetRevision.map(RoutingStore.isHexAssetRevision) == true && stateLock.withLock({ fetches }) == 1 && publications == 0 && routes.dueGeofiles().isEmpty,
       "transaction preparation did not finish assets before runtime publication")
     _ = try await routes.refreshGeofiles(id: id, force: true)
-    try expect(routes.runtimeRevision(subscriptionID: "source") == original && fetches == 2 && publications == 1,
-      "identical downloaded data changed the runtime revision")
-    data = site("TEST", "example.com") + site("UNUSED", "updated.example")
+    let afterIdentical = try routes.runtimeRevision(subscriptionID: "source")!
+    let identicalRuntime = try Data(contentsOf: directory.appendingPathComponent("Assets/\(afterIdentical.assetRevision!)/geosite.dat"))
+    try expect(afterIdentical == original && identicalRuntime == originalRuntime && stateLock.withLock({ fetches }) == 2 && publications == 1,
+      "identical downloaded data changed the effective runtime assets")
+    stateLock.withLock { data = site("TEST", "example.com") + site("UNUSED", "updated.example") }
     _ = try await routes.refreshGeofiles(id: id, force: true)
-    try expect(routes.runtimeRevision(subscriptionID: "source") == original,
-      "unused database records changed the effective runtime assets")
-    print("PASS prepared and refreshed geodata retain byte-identical effective revisions")
+    let afterUnused = try routes.runtimeRevision(subscriptionID: "source")!
+    let unusedRuntime = try Data(contentsOf: directory.appendingPathComponent("Assets/\(afterUnused.assetRevision!)/geosite.dat"))
+    let updatedOriginal = try Data(contentsOf: directory.appendingPathComponent("Assets/\(afterUnused.assetRevision!)/geosite.original.dat"))
+    try expect(unusedRuntime == originalRuntime && updatedOriginal == stateLock.withLock({ data }),
+      "unused database records changed the effective runtime assets or failed to retain the new original")
+    print("PASS prepared and refreshed geodata retain byte-identical effective runtime assets")
 
-    // A refresh sends the stored file's validators, and no download keeps that file.
+    // A refresh sends the stored file's validators, and 304 Not Modified keeps that file without re-downloading.
     let conditional = try RoutingStore(directory: directory.appendingPathComponent("conditional"))
-    var sent: [GeofileValidators?] = []
-    var reply: (Data?, GeofileValidators?) = (data, GeofileValidators(etag: "\"v1\""))
-    conditional.fetchGeofile = { _, stored, file in
-      sent.append(stored)
-      try reply.0?.write(to: file)
-      return (reply.0 != nil, reply.1)
+    var conditionalClock = Date(timeIntervalSince1970: 1_700_000_000)
+    conditional.now = { conditionalClock }
+    let condLock = NSLock()
+    var sent: [String?] = []
+    var reply: AssetFixtureServer.Reply = .ok(stateLock.withLock({ data }), etag: "\"v1\"")
+    let condServer = try AssetFixtureServer { _, ifNoneMatch in
+      condLock.withLock {
+        sent.append(ifNoneMatch)
+        return reply
+      }
     }
+    defer { condServer.stop() }
+    conditional.prepareRoutingAssets = { try await condServer.prepare($0) }
     conditional.publishManaged = { try conditional.publish($0) }
     try conditional.importProvider(content, subscriptionID: "source")
     try await conditional.prepareAssets(subscriptionID: "source")
     let conditionalID = (conditional.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
-    let stored = try conditional.runtimeRevision(subscriptionID: "source")
-    reply = (nil, nil)
+    let stored = try conditional.runtimeRevision(subscriptionID: "source")!
+    let storedBytes = try Data(contentsOf: directory.appendingPathComponent("conditional/Assets/\(stored.assetRevision!)/geosite.dat"))
+    let firstUpdatedAt = ((conditional.snapshot()["profiles"] as! [[String: Any]])[0]["geofiles"] as! [[String: Any]])
+      .first { $0["name"] as? String == "geosite" }?["updatedAt"] as? String
+    conditionalClock.addTimeInterval(3600)
+    condLock.withLock { reply = .notModified }
     _ = try await conditional.refreshGeofiles(id: conditionalID, force: true)
-    try expect(sent == [nil, GeofileValidators(etag: "\"v1\"")] && conditional.runtimeRevision(subscriptionID: "source") == stored,
+    let after304 = try conditional.runtimeRevision(subscriptionID: "source")!
+    let bytes304 = try Data(contentsOf: directory.appendingPathComponent("conditional/Assets/\(after304.assetRevision!)/geosite.dat"))
+    let updatedAt304 = ((conditional.snapshot()["profiles"] as! [[String: Any]])[0]["geofiles"] as! [[String: Any]])
+      .first { $0["name"] as? String == "geosite" }?["updatedAt"] as? String
+    try expect(condLock.withLock({ sent }) == [nil, "\"v1\""] && after304 == stored && bytes304 == storedBytes && updatedAt304 == firstUpdatedAt,
       "a refresh did not send the stored validators or replaced the unchanged file")
-    reply = (site("TEST", "changed.example"), GeofileValidators(etag: "\"v2\""))
+    conditionalClock.addTimeInterval(3600)
+    condLock.withLock { reply = .ok(stateLock.withLock({ data }), etag: "\"v1b\"") }
     _ = try await conditional.refreshGeofiles(id: conditionalID, force: true)
-    try expect(conditional.runtimeRevision(subscriptionID: "source") != stored, "a changed geofile kept the old revision")
-    reply = (nil, nil)
+    let afterIdentical200 = try conditional.runtimeRevision(subscriptionID: "source")!
+    try expect(afterIdentical200 == stored, "byte-identical 200 refresh changed the asset revision")
+    conditionalClock.addTimeInterval(3600)
+    condLock.withLock { reply = .ok(site("TEST", "changed.example"), etag: "\"v2\"") }
     _ = try await conditional.refreshGeofiles(id: conditionalID, force: true)
-    try expect(sent.count == 4 && sent[3] == GeofileValidators(etag: "\"v2\""), "the new validators were not stored")
+    let afterChanged = try conditional.runtimeRevision(subscriptionID: "source")!
+    let changedBytes = try Data(contentsOf: directory.appendingPathComponent("conditional/Assets/\(afterChanged.assetRevision!)/geosite.dat"))
+    let updatedAtChanged = ((conditional.snapshot()["profiles"] as! [[String: Any]])[0]["geofiles"] as! [[String: Any]])
+      .first { $0["name"] as? String == "geosite" }?["updatedAt"] as? String
+    try expect(afterChanged != after304 && changedBytes != storedBytes && updatedAtChanged != firstUpdatedAt,
+      "a changed geofile kept the old data or timestamp")
+    condLock.withLock { reply = .notModified }
+    _ = try await conditional.refreshGeofiles(id: conditionalID, force: true)
+    let sentAll = condLock.withLock { sent }
+    try expect(sentAll.count == 5 && sentAll[3] == "\"v1b\"" && sentAll[4] == "\"v2\"", "the new validators were not stored: \(sentAll)")
     print("PASS geofile refresh downloads only a changed file")
+
+    // Single-file refresh must also fetch the other geofile when its URL changed while disconnected.
+    let ipA = field(1, field(1, Data("US".utf8)) + field(2, field(1, Data([198, 0, 2, 0])) + Data([0x10, 24]))),
+        ipB = field(1, field(1, Data("US".utf8)) + field(2, field(1, Data([203, 0, 113, 0])) + Data([0x10, 24])))
+    let splitServer = try AssetFixtureServer { path, _ in path.hasSuffix("/ip-a.dat") ? .ok(ipA) : path.hasSuffix("/ip-b.dat") ? .ok(ipB) : .ok(site("TEST", "example.com")) }
+    defer { splitServer.stop() }
+    let split = try RoutingStore(directory: directory.appendingPathComponent("single-file-url"))
+    split.prepareRoutingAssets = { try await splitServer.prepare($0) }; split.publishManaged = { try split.publish($0) }
+    let splitCfg: (String) -> String = { #"{"Name":"Split","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"ProxyIp":["geoip:US"],"Geoipurl":"\#($0)","Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"# }
+    try split.importProvider(splitCfg("https://fixture.invalid/ip-a.dat"), subscriptionID: "source")
+    try await split.prepareAssets(subscriptionID: "source")
+    let splitID = (split.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
+    _ = try split.update(id: splitID, content: splitCfg("https://fixture.invalid/ip-b.dat"))
+    _ = try await split.refreshGeofiles(id: splitID, force: true, file: "geosite")
+    let splitRev = try split.runtimeRevision(subscriptionID: "source")!.assetRevision!
+    try expect(try Data(contentsOf: directory.appendingPathComponent("single-file-url/Assets/\(splitRev)/geoip.original.dat")) == ipB, "single-file refresh published superseded GeoIP URL data")
+    print("PASS single-file geofile refresh also fetches a superseded other geofile URL")
 
     // One failed refresh must not end automatic refreshes for the profile.
     let retried = try RoutingStore(directory: directory.appendingPathComponent("retried"))
     var clock = Date()
     var failing = true
     retried.now = { clock }
-    retried.fetchGeofile = { _, _, file in
+    retried.prepareRoutingAssets = { request in
       if failing { throw Failure(message: "synthetic download failure") }
-      try data.write(to: file)
-      return (true, nil)
+      return try await assetServer.prepare(request)
     }
     retried.publishManaged = { try retried.publish($0) }
     try retried.importProvider(content, subscriptionID: "source")
@@ -1483,20 +1643,22 @@ struct SubscriptionChecks {
       retried.nextGeofileDate() == clock.addingTimeInterval(7 * 86400), "the due refresh left the geofiles of the clock that ran ahead")
     print("PASS geofiles refreshed while the clock ran ahead are due now and refresh")
 
+    let fetchesBeforeRuleEdit = stateLock.withLock { fetches }
+    let retainedRevision = try routes.runtimeRevision(subscriptionID: "source")!
     let retained = try routes.checkpoint()
     try routes.importProvider(content.replacingOccurrences(of: "geosite:TEST", with: "geosite:UNUSED"), subscriptionID: "source")
-    try expect(routes.runtimeRevision(subscriptionID: "source")?.assetRevision == original.assetRevision,
+    try expect(routes.runtimeRevision(subscriptionID: "source")?.assetRevision == retainedRevision.assetRevision,
       "changed selector released the last usable assets")
     try await routes.prepareAssets(subscriptionID: "source")
     let changed = try routes.runtimeRevision(subscriptionID: "source")!
-    try expect(changed.assetRevision != original.assetRevision && fetches == 3 && routes.dueGeofiles().isEmpty,
-      "changed selectors did not prepare from fresh original data")
+    try expect(changed.assetRevision != retainedRevision.assetRevision && stateLock.withLock({ fetches }) == fetchesBeforeRuleEdit && routes.dueGeofiles().isEmpty,
+      "changed selectors did not prepare from fresh original data without fetching")
     try routes.restore(retained)
-    try expect(routes.runtimeRevision(subscriptionID: "source") == original,
+    try expect(routes.runtimeRevision(subscriptionID: "source") == retainedRevision,
       "rollback could not restore assets after preparation")
     print("PASS changed selectors prepare once from retained originals and support rollback")
 
-    routes.fetchGeofile = { _, _, _ in throw Failure(message: "synthetic download failure") }
+    routes.prepareRoutingAssets = { _ in throw Failure(message: "synthetic download failure") }
     try routes.importProvider(content.replacingOccurrences(of: "fixture.invalid", with: "changed.invalid"), subscriptionID: "source")
     do {
       try await routes.prepareAssets(subscriptionID: "source")
@@ -1504,24 +1666,25 @@ struct SubscriptionChecks {
     } catch let failure as Failure {
       try expect(failure.message == "synthetic download failure", failure.message)
     }
-    try expect(routes.runtimeRevision(subscriptionID: "source")?.assetRevision == original.assetRevision,
+    try expect(routes.runtimeRevision(subscriptionID: "source")?.assetRevision == retainedRevision.assetRevision,
       "failed preparation discarded usable assets")
     try routes.restore(retained)
-    routes.fetchGeofile = { _, _, _ in throw CancellationError() }
+    let beforeCancel = try routes.checkpoint()
+    routes.prepareRoutingAssets = { _ in throw CancellationError() }
     do {
       _ = try await routes.refreshGeofiles(id: id, force: true)
       throw Failure(message: "cancelled database refresh succeeded")
     } catch is CancellationError { }
-    try expect(routes.runtimeRevision(subscriptionID: "source") == original && publications == 2,
-      "failed or cancelled preparation published assets")
+    try expect(routes.runtimeRevision(subscriptionID: "source") == retainedRevision && publications == 2 &&
+      (try routes.checkpoint() == beforeCancel),
+      "failed or cancelled preparation published assets or mutated the record")
     print("PASS failed and cancelled geodata refresh preserve the usable runtime revision")
 
     try routes.restore(retained)
-    var download: CheckedContinuation<Data, Error>?
-    routes.fetchGeofile = { _, _, file in
-      let body: Data = try await withCheckedThrowingContinuation { download = $0 }
-      try body.write(to: file)
-      return (true, nil)
+    var download: CheckedContinuation<Void, Error>?
+    routes.prepareRoutingAssets = { request in
+      try await withCheckedThrowingContinuation { download = $0 }
+      return try await assetServer.prepare(request)
     }
     let pending = Task { @MainActor in try await routes.refreshGeofiles(id: id, force: true) }
     let deadline = Date().addingTimeInterval(2)
@@ -1533,7 +1696,7 @@ struct SubscriptionChecks {
       try await routes.prepareAssets(subscriptionID: "source")
       throw Failure(message: "concurrent preparation accepted an obsolete download")
     } catch RoutingStoreError.invalidImport { }
-    download.resume(returning: data)
+    download.resume(returning: ())
     do {
       _ = try await pending.value
       throw Failure(message: "obsolete database download published")
@@ -1544,18 +1707,18 @@ struct SubscriptionChecks {
 
     // A provider's JSON server can have its own rule on a code the routing profile never names.
     try routes.restore(retained)
-    routes.fetchGeofile = { _, _, file in try data.write(to: file); return (true, nil) }
+    routes.prepareRoutingAssets = { try await assetServer.prepare($0) }
     var servers: [Any] = []
     var refs = ["server-1"]
     var reads = 0
     routes.serverConfigs = { ids in reads += 1; return ids == ["source"] ? servers : [] }
     routes.serverRefs = { ids in ids == ["source"] ? refs : [] }
     servers = [["routing": ["rules": [["domain": ["geosite:UNUSED"], "outboundTag": "block"]]]]]
-    let downloads = fetches
+    let downloads = stateLock.withLock { fetches }
     try await routes.prepareAssets(subscriptionID: "source")
     let serverAssets = try routes.runtimeRevision(subscriptionID: "source")!
     let reduced = try Data(contentsOf: directory.appendingPathComponent("Assets/\(serverAssets.assetRevision!)/geosite.dat"))
-    try expect(reduced.range(of: Data("UNUSED".utf8)) != nil && fetches == downloads,
+    try expect(reduced.range(of: Data("UNUSED".utf8)) != nil && stateLock.withLock({ fetches }) == downloads,
       "reduced geodata dropped a code a server's own rule needs")
     // Unchanged servers cost no secret reads at connect.
     var counted = reads
@@ -1586,30 +1749,31 @@ struct SubscriptionChecks {
     // fresh geofiles and route revisions before publishing a TunnelPlan.
     let restoredDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-restore-assets-\(UUID())")
     defer { try? FileManager.default.removeItem(at: restoredDir) }
+    let restoreLock = NSLock()
     var restoreFetches = 0
-    let initialRoutes = try RoutingStore(directory: restoredDir)
-    initialRoutes.fetchGeofile = { _, _, file in
-      restoreFetches += 1
-      try data.write(to: file)
-      return (true, nil)
+    let restoreData = site("ALPHA", "alpha.example") + site("UNUSED", "unused.example")
+    let restoreServer = try AssetFixtureServer { _, _ in
+      restoreLock.withLock {
+        restoreFetches += 1
+        return .ok(restoreData)
+      }
     }
+    defer { restoreServer.stop() }
+    let initialRoutes = try RoutingStore(directory: restoredDir)
+    initialRoutes.prepareRoutingAssets = { try await restoreServer.prepare($0) }
     try initialRoutes.importProvider(
       #"{"Name":"Restored routing","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: "source"
     )
     try await initialRoutes.prepareAssets(subscriptionID: "source")
     let beforeRestore = try initialRoutes.runtimeRevision(subscriptionID: "source")!
-    try expect(beforeRestore.assetRevision != nil && restoreFetches == 1 && initialRoutes.dueGeofiles().isEmpty,
+    try expect(beforeRestore.assetRevision != nil && restoreLock.withLock({ restoreFetches }) == 1 && initialRoutes.dueGeofiles().isEmpty,
       "initial restore fixture did not prepare ready geofiles")
     // Simulate iOS backup restore: retain routing-v1.json, remove excluded Assets/ and Revisions/ directories.
     try FileManager.default.removeItem(at: restoredDir.appendingPathComponent("Assets", isDirectory: true))
     try FileManager.default.removeItem(at: restoredDir.appendingPathComponent("Revisions", isDirectory: true))
     let reopened = try RoutingStore(directory: restoredDir)
-    reopened.fetchGeofile = { _, _, file in
-      restoreFetches += 1
-      try data.write(to: file)
-      return (true, nil)
-    }
+    reopened.prepareRoutingAssets = { try await restoreServer.prepare($0) }
     let reconciledProfile = (reopened.snapshot()["profiles"] as! [[String: Any]]).first!
     try expect(reconciledProfile["geofileStatus"] as? String == "pending" && reopened.dueGeofiles().count == 1,
       "reopened store kept ready status with missing Assets/")
@@ -1617,7 +1781,7 @@ struct SubscriptionChecks {
       "reopened store kept dangling assetRevision after Assets/ removal")
     try await reopened.prepareAssets(subscriptionID: "source")
     let rebuilt = try reopened.runtimeRevision(subscriptionID: "source")!
-    try expect(rebuilt.assetRevision != nil && restoreFetches == 2 && reopened.dueGeofiles().isEmpty,
+    try expect(rebuilt.assetRevision != nil && restoreLock.withLock({ restoreFetches }) == 2 && reopened.dueGeofiles().isEmpty,
       "prepareAssets did not rebuild missing geofiles after restore")
     try expect(FileManager.default.fileExists(atPath: restoredDir.appendingPathComponent("Revisions/\(rebuilt.name)").path),
       "runtimeRevision did not recreate missing Revisions/ file")
@@ -1631,7 +1795,130 @@ struct SubscriptionChecks {
       FileManager.default.fileExists(atPath: restoredDir.appendingPathComponent("Assets/\(rebuiltRuntime.assetRevision!)/geosite.dat").path),
       "prepareAssets did not detect and rebuild runtime-missing asset directory")
     print("PASS restored catalog with missing excluded Assets/ and Revisions/ reconciles to pending and rebuilds")
-    return 8
+    return 9
+  }
+
+  static func routingMigrationChecks(directory: URL) async throws -> Int {
+    func field(_ n: UInt8, _ b: Data) -> Data { Data([n << 3 | 2, UInt8(b.count)]) + b }
+    func site(_ c: String, _ d: String) -> Data { field(1, field(1, Data(c.utf8)) + field(2, Data([8, 3]) + field(2, Data(d.utf8)))) }
+    let testOnly = site("TEST", "example.com"), fullData = testOnly + site("OTHER", "other.example")
+    let lock = NSLock(); var fetches = 0; var seenETags: [String?] = []
+    let server = try AssetFixtureServer { _, etag in
+      lock.withLock { fetches += 1; seenETags.append(etag); return etag == "\"legacy-v1\"" ? .notModified : .ok(fullData, etag: "\"legacy-v1\"") }
+    }
+    defer { server.stop() }
+    let geoURL = "http://127.0.0.1:\(server.port)/geosite.dat"
+    let assets = directory.appendingPathComponent("Assets", isDirectory: true)
+    let routes = try RoutingStore(directory: directory)
+    routes.publishManaged = { try routes.publish($0) }
+    routes.prepareRoutingAssets = { try await server.prepare($0) }
+    let baseProfile = #"{"Name":"Legacy migration","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:test"],"Geositeurl":"\#(geoURL)","UseChunkFiles":"true"}"#
+    try routes.importProvider(baseProfile, subscriptionID: "source")
+
+    // 1. Legacy UUID two-directory fixture: profileMap resolves legacy original and reclaimUnusedFiles keeps both.
+    let uuidDerived = UUID().uuidString.lowercased(), uuidFull = UUID().uuidString.lowercased(), uuidStale = UUID().uuidString.lowercased()
+    for name in [uuidDerived, uuidFull, uuidStale] { try FileManager.default.createDirectory(at: assets.appendingPathComponent(name), withIntermediateDirectories: true) }
+    try testOnly.write(to: assets.appendingPathComponent("\(uuidDerived)/geosite.dat"))
+    try fullData.write(to: assets.appendingPathComponent("\(uuidFull)/geosite.dat"))
+    var cp = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any]
+    var profiles = cp["profiles"] as! [[String: Any]]
+    profiles[0]["assetRevision"] = uuidDerived; profiles[0]["originalAssetRevision"] = uuidFull
+    profiles[0]["geofileStatus"] = "ready"; profiles[0]["reductionStatus"] = "reduced"
+    profiles[0]["geositeDownloadedSource"] = geoURL; profiles[0]["geositeValidators"] = ["etag": "\"legacy-v1\""]
+    profiles[0]["lastGeoRefresh"] = Date().timeIntervalSinceReferenceDate
+    cp["profiles"] = profiles
+    try routes.restore(JSONSerialization.data(withJSONObject: cp))
+    let legacyProfile = (routes.snapshot()["profiles"] as! [[String: Any]])[0]
+    let legacyGeo = (legacyProfile["geofiles"] as! [[String: Any]]).first { $0["name"] as? String == "geosite" }!
+    try expect(legacyProfile["reductionStatus"] as? String == "ready", "legacy reduced status did not normalize to ready")
+    try expect(legacyGeo["original"] as? String == assets.appendingPathComponent("\(uuidFull)/geosite.dat").path &&
+      legacyGeo["originalBytes"] as? Int == fullData.count && legacyGeo["bytes"] as? Int == testOnly.count, "legacy UUID profileMap")
+    try routes.reclaimUnusedFiles(routeNames: [], assetRevisions: [])
+    try expect(FileManager.default.fileExists(atPath: assets.appendingPathComponent(uuidDerived).path) &&
+      FileManager.default.fileExists(atPath: assets.appendingPathComponent(uuidFull).path) &&
+      !FileManager.default.fileExists(atPath: assets.appendingPathComponent(uuidStale).path), "reclaim legacy UUID dirs")
+    print("PASS legacy UUID two-directory fixture preserves both directories and resolves original")
+
+    // 2. First prepare seeds without a fetch and yields a 64-hex revision with .original.dat and .source.json.
+    try routes.importProvider(baseProfile.replacingOccurrences(of: "geosite:test", with: "geosite:other"), subscriptionID: "source")
+    let afterEdit = (routes.snapshot()["profiles"] as! [[String: Any]])[0]
+    try expect(afterEdit["reductionStatus"] as? String == "ready" && afterEdit["geofileStatus"] as? String == "pending", "invalidateReduction overwrote status")
+    try await routes.prepareAssets(subscriptionID: "source")
+    let migratedRev = try routes.runtimeRevision(subscriptionID: "source")!.assetRevision!
+    let migratedOrig = assets.appendingPathComponent("\(migratedRev)/geosite.original.dat")
+    try expect(RoutingStore.isHexAssetRevision(migratedRev) && lock.withLock({ fetches }) == 0, "first prepare fetched or non-hex")
+    try expect(try Data(contentsOf: migratedOrig) == fullData &&
+      (try Data(contentsOf: assets.appendingPathComponent("\(migratedRev)/geosite.dat"))) == site("OTHER", "other.example"), "seeded hex files")
+    let migratedRec = ((try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any])["profiles"] as! [[String: Any]])[0]
+    let expectedDigest = SHA256.hash(data: fullData).map { String(format: "%02x", $0) }.joined()
+    try expect(migratedRec["assetRevision"] as? String == migratedRev && migratedRec["originalAssetRevision"] as? String == migratedRev &&
+      (migratedRec["originalGeofileDigests"] as? [String: String])?["geosite"] == expectedDigest &&
+      migratedRec["geositeValidators"] == nil && migratedRec["geoipValidators"] == nil, "migrated catalog record")
+    let migratedGeo = ((routes.snapshot()["profiles"] as! [[String: Any]])[0]["geofiles"] as! [[String: Any]]).first { $0["name"] as? String == "geosite" }!
+    try expect(migratedGeo["original"] as? String == migratedOrig.path && migratedGeo["originalBytes"] as? Int == fullData.count, "profileMap hex original")
+    let seedDirs = Set(try FileManager.default.contentsOfDirectory(atPath: assets.path)).filter { RoutingStore.isHexAssetRevision($0) && $0 != migratedRev }
+    try expect(seedDirs.count == 1, "expected 1 seed hex dir before reclaim, got \(seedDirs)")
+    print("PASS first prepare from legacy UUID seeds without fetch and yields hex revision with .original.dat")
+
+    // 3. Later reclaim removes legacy UUID dirs and seed while keeping a saved plan's UUID revision.
+    try routes.reclaimUnusedFiles(routeNames: [], assetRevisions: [uuidDerived])
+    try expect(Set(try FileManager.default.contentsOfDirectory(atPath: assets.path)) == Set([migratedRev, uuidDerived]), "reclaim kept saved plan UUID")
+    let profileID = (routes.snapshot()["profiles"] as! [[String: Any]])[0]["id"] as! String
+    _ = try await routes.refreshGeofiles(id: profileID, force: true)
+    try expect(lock.withLock({ seenETags }) == ["\"legacy-v1\""], "migrated .source.json ETag: \(lock.withLock({ seenETags }))")
+    let refreshedRev = try routes.runtimeRevision(subscriptionID: "source")!.assetRevision!
+    try routes.reclaimUnusedFiles(routeNames: [], assetRevisions: [])
+    try expect(Set(try FileManager.default.contentsOfDirectory(atPath: assets.path)) == Set([refreshedRev]), "reclaim swept retired UUID and old hex")
+    print("PASS later reclaim removes legacy UUIDs and seed while keeping a saved plan's UUID revision")
+
+    // 4. Legacy reductionStatus strings normalize to canonical enum values on decode.
+    let statusRoutes = try RoutingStore(directory: directory.appendingPathComponent("legacy-status"))
+    for idx in 0..<4 { try statusRoutes.importProvider(baseProfile.replacingOccurrences(of: "Legacy migration", with: "Status \(idx)"), subscriptionID: "sub-\(idx)") }
+    var statusCP = try JSONSerialization.jsonObject(with: statusRoutes.checkpoint()) as! [String: Any], statusProfiles = statusCP["profiles"] as! [[String: Any]]
+    statusProfiles[0]["reductionStatus"] = "reduced"; statusProfiles[1]["reductionStatus"] = "Using complete files: reduction could not preserve every reference."
+    statusProfiles[2]["reductionStatus"] = "Awaiting routing data update."; statusProfiles[3].removeValue(forKey: "reductionStatus")
+    statusCP["profiles"] = statusProfiles; try statusRoutes.restore(JSONSerialization.data(withJSONObject: statusCP))
+    let decRecs = (try JSONSerialization.jsonObject(with: statusRoutes.checkpoint()) as! [String: Any])["profiles"] as! [[String: Any]], decSnaps = statusRoutes.snapshot()["profiles"] as! [[String: Any]]
+    try expect(decRecs[0]["reductionStatus"] as? String == "ready" && decSnaps[0]["reductionStatus"] as? String == "ready" &&
+      decRecs[1]["reductionStatus"] as? String == "fullFileFallback" && decSnaps[1]["reductionStatus"] as? String == "fullFileFallback" &&
+      decRecs[2]["reductionStatus"] == nil && decSnaps[2]["reductionStatus"] as? String == "disabled" &&
+      decRecs[3]["reductionStatus"] as? String == "disabled" && decSnaps[3]["reductionStatus"] as? String == "disabled", "legacy reductionStatus normalization failed")
+    print("PASS legacy reductionStatus strings normalize to canonical enum on decode")
+
+    // 5. ".." is rejected as an asset revision by RoutingStore and retireRoutingAssets.
+    var badCP = try JSONSerialization.jsonObject(with: routes.checkpoint()) as! [String: Any], badProfiles = badCP["profiles"] as! [[String: Any]]
+    badProfiles[0]["assetRevision"] = ".."; badCP["profiles"] = badProfiles; try routes.restore(JSONSerialization.data(withJSONObject: badCP))
+    do { _ = try routes.runtimeProbeConfiguration(subscriptionID: "source"); throw Failure(message: "'..' accepted by probe") } catch RoutingStoreError.invalidCatalog { }
+    do { try routes.reclaimUnusedFiles(routeNames: [], assetRevisions: [".."]); throw Failure(message: "'..' accepted by reclaim") } catch RoutingStoreError.invalidCatalog { }
+    try expect(FileManager.default.fileExists(atPath: assets.appendingPathComponent(refreshedRev).path), "failed reclaim removed assets")
+    print("PASS '..' is rejected as an asset revision")
+
+    // 6. A reclaim racing an in-flight prepare keeps the reserved pending revision while sweeping stale dirs.
+    let raceDir = directory.appendingPathComponent("race-reclaim"), raceAssets = raceDir.appendingPathComponent("Assets", isDirectory: true)
+    let raceRoutes = try RoutingStore(directory: raceDir)
+    raceRoutes.publishManaged = { try raceRoutes.publish($0) }
+    let requestStarted = DispatchSemaphore(value: 0), releaseResponse = DispatchSemaphore(value: 0)
+    let raceServer = try AssetFixtureServer { _, _ in .gate(onRequest: { requestStarted.signal() }, wait: releaseResponse, reply: .ok(fullData)) }
+    defer { raceServer.stop() }
+    try raceRoutes.importProvider(baseProfile.replacingOccurrences(of: geoURL, with: "http://127.0.0.1:\(raceServer.port)/geosite.dat"), subscriptionID: "source")
+    var reservedRev = ""
+    raceRoutes.prepareRoutingAssets = { req in reservedRev = req["revision"] as? String ?? ""; return try await raceServer.prepare(req) }
+    let staleHex = String(repeating: "f", count: 64)
+    try FileManager.default.createDirectory(at: raceAssets.appendingPathComponent(staleHex), withIntermediateDirectories: true)
+    let prepareTask = Task { @MainActor in try await raceRoutes.prepareAssets(subscriptionID: "source") }
+    guard await Task.detached(operation: { waitFixtureSemaphore(requestStarted, seconds: 5) }).value else {
+      releaseResponse.signal(); prepareTask.cancel(); throw Failure(message: "racing prepare did not start")
+    }
+    try expect(RoutingStore.isHexAssetRevision(reservedRev) && FileManager.default.fileExists(atPath: raceAssets.appendingPathComponent(reservedRev).path), "stage missing before race")
+    try raceRoutes.reclaimUnusedFiles(routeNames: [], assetRevisions: [])
+    try expect(FileManager.default.fileExists(atPath: raceAssets.appendingPathComponent(reservedRev).path) &&
+      !FileManager.default.fileExists(atPath: raceAssets.appendingPathComponent(staleHex).path), "racing reclaim dropped pending or kept stale")
+    releaseResponse.signal()
+    try await prepareTask.value
+    try expect(try raceRoutes.runtimeRevision(subscriptionID: "source")?.assetRevision == reservedRev &&
+      (try Data(contentsOf: raceAssets.appendingPathComponent("\(reservedRev)/geosite.dat"))) == testOnly, "racing prepare did not publish reserved revision")
+    print("PASS reclaim racing an in-flight prepare preserves the pending revision")
+    return 6
   }
 
   static func subscriptionNameChecks(fixture: URL) async throws -> Int {
@@ -3234,5 +3521,94 @@ struct SubscriptionChecks {
     try expect(!backupGroup.description.contains("fallback=token"), "fallback URL exposed in snapshot")
     print("PASS the provider's fallback URL serves the subscription while its main URL fails")
     return 18
+  }
+}
+
+private func waitFixtureSemaphore(_ semaphore: DispatchSemaphore, seconds: Double) -> Bool {
+  semaphore.wait(timeout: .now() + seconds) == .success
+}
+
+private final class AssetFixtureServer: @unchecked Sendable {
+  indirect enum Reply {
+    case ok(Data, etag: String? = nil), sparse(head: Data, zeroGap: Int, tail: Data), notModified, status(Int)
+    case gate(onRequest: () -> Void, wait: DispatchSemaphore, reply: Reply)
+  }
+  private let listenFD: Int32, probeRoot: URL, lock = NSLock()
+  let port: UInt16
+  private var handler: (String, String?) -> Reply, approved: [String: [String]] = [:]
+
+  init(_ handler: @escaping (String, String?) -> Reply) throws {
+    self.handler = handler
+    probeRoot = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-asset-probe-\(UUID())", isDirectory: true)
+    try FileManager.default.createDirectory(at: probeRoot, withIntermediateDirectories: true)
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw SubscriptionChecks.Failure(message: "fixture socket failed") }
+    var one: Int32 = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
+      sin_port: 0, sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0,0,0,0,0,0,0,0))
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) } } == 0
+      && listen(fd, 16) == 0 && withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } } == 0
+    guard ok else { close(fd); throw SubscriptionChecks.Failure(message: "fixture bind/listen failed") }
+    listenFD = fd; port = UInt16(bigEndian: addr.sin_port)
+    Thread.detachNewThread { [weak self] in
+      while let self, case let c = accept(self.listenFD, nil, nil), c >= 0 { Thread.detachNewThread { self.handle(c) } }
+    }
+  }
+  func setHandler(_ next: @escaping (String, String?) -> Reply) { lock.withLock { handler = next } }
+  func stop() { shutdown(listenFD, SHUT_RDWR); close(listenFD); try? FileManager.default.removeItem(at: probeRoot) }
+
+  func prepare(_ request: [String: Any]) async throws -> [String: Any] {
+    var req = request, mapped: [String: String] = [:], chains: [String: [String]] = [:]
+    for (name, raw) in request["files"] as? [String: String] ?? [:] {
+      if let url = URL(string: raw), let host = url.host, host != "127.0.0.1" { mapped[name] = "http://127.0.0.1:\(port)/\(host)\(url.path)" }
+      else { mapped[name] = raw }
+    }
+    for (name, target) in mapped.sorted(by: { $0.key < $1.key }) {
+      if let cached = lock.withLock({ approved[target] }) { chains[name] = cached; continue }
+      var probe = req; probe["root"] = probeRoot.standardizedFileURL.path; probe["files"] = [name: target]
+      probe["previous"] = ""; probe["revision"] = ""; probe["refresh"] = true; probe["approvedChains"] = [String: [String]]()
+      do { _ = try await RoutingResourceFetcher.prepareRoutingAssets(probe) }
+      catch let need as SubscriptionApprovalRequirement { lock.withLock { approved[target] = need.candidateChain }; chains[name] = need.candidateChain }
+    }
+    req["files"] = mapped; req["approvedChains"] = chains
+    return try await RoutingResourceFetcher.prepareRoutingAssets(req)
+  }
+
+  private func handle(_ c: Int32) {
+    defer { close(c) }
+    var one: Int32 = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    var raw = Data(), buf = [UInt8](repeating: 0, count: 4096)
+    while raw.range(of: Data("\r\n\r\n".utf8)) == nil && raw.count < 65_536 {
+      let n = recv(c, &buf, buf.count, 0); if n <= 0 { break }; raw.append(contentsOf: buf[0..<n])
+    }
+    let lines = String(decoding: raw, as: UTF8.self).components(separatedBy: "\r\n")
+    let path = lines.first?.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+    let etag = lines.dropFirst().first { $0.lowercased().hasPrefix("if-none-match:") }
+      .map { $0.dropFirst("if-none-match:".count).trimmingCharacters(in: .whitespaces) }
+    writeReply(lock.withLock { handler }(path, etag), to: c)
+  }
+
+  private func writeReply(_ reply: Reply, to c: Int32) {
+    switch reply {
+    case .gate(let onReq, let wait, let next): onReq(); _ = wait.wait(timeout: .now() + 10); writeReply(next, to: c)
+    case .notModified: write(Data("HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: c)
+    case .status(let code): write(Data("HTTP/1.1 \(code) Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: c)
+    case .ok(let body, let etag):
+      write(Data(("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n" + (etag.map { "ETag: \($0)\r\n" } ?? "") + "\r\n").utf8), to: c)
+      write(body, to: c)
+    case .sparse(let head, let gap, let tail):
+      write(Data("HTTP/1.1 200 OK\r\nContent-Length: \(head.count + gap + tail.count)\r\nConnection: close\r\n\r\n".utf8), to: c)
+      write(head, to: c)
+      let zeros = [UInt8](repeating: 0, count: 65_536); var left = gap
+      while left > 0 { let n = min(left, zeros.count); if !zeros.withUnsafeBytes({ sendAll($0.baseAddress!, n, to: c) }) { return }; left -= n }
+      write(tail, to: c)
+    }
+  }
+  private func write(_ data: Data, to c: Int32) { if !data.isEmpty { data.withUnsafeBytes { _ = sendAll($0.baseAddress!, data.count, to: c) } } }
+  private func sendAll(_ p: UnsafeRawPointer, _ count: Int, to c: Int32) -> Bool {
+    var off = 0
+    while off < count { let n = send(c, p.advanced(by: off), count - off, 0); if n < 0 && errno == EINTR { continue }; if n <= 0 { return false }; off += n }
+    return true
   }
 }

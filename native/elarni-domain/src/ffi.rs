@@ -253,6 +253,20 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             ELARNI_STATUS_OK,
             json!({"identity": crate::catalog::stable_node_identity(envelope.payload).to_string()}),
         ),
+        "serverLocation" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::server_location::LocationRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid server location payload"}),
+                );
+            };
+            match crate::server_location::handle_request(&payload) {
+                Ok(response) => (ELARNI_STATUS_OK, response),
+                Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+            }
+        }
         "keepShortIds" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -339,10 +353,14 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 );
             };
             if envelope.operation == "profileEndpoints" {
-                match crate::profile::profile_endpoints(&payload.config) {
-                    Ok(endpoints) => (
+                match crate::profile::profile_endpoints_with_lanes(&payload.config) {
+                    Ok((endpoints, probe_lanes)) => (
                         ELARNI_STATUS_OK,
-                        json!({"schemaVersion": 1, "endpoints": endpoints}),
+                        json!({
+                            "schemaVersion": 1,
+                            "endpoints": endpoints,
+                            "probeLanes": probe_lanes,
+                        }),
                     ),
                     Err(error) => (
                         compile_error_status(&error),

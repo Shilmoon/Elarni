@@ -796,47 +796,12 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
          * endpoint's stream sends. TSPU counts handshakes per SNI and per server, so tests that share a lane start at
          * least 500 ms apart, two at a time.
          */
-        fun probeKeys(node: JSONObject, endpoints: (JSONObject) -> List<JSONObject> = { config ->
-            Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints")
+        fun probeKeys(node: JSONObject, lanes: (JSONObject) -> List<String> = { config ->
+            Native.domain("profileEndpoints", obj("config" to config)).strings("probeLanes")
         }): Set<String> {
             val config = node.optJSONObject("config") ?: return emptySet()
-            val outbounds = config.optJSONArray("outbounds")
             // A profile the domain rejects is not probed either.
-            val found = runCatching { endpoints(config) }.getOrNull() ?: return emptySet()
-            return buildSet {
-                for (endpoint in found) {
-                    val host = endpoint.optString("host").takeIf { endpoint.optBoolean("physical") && it.isNotEmpty() } ?: continue
-                    add(host.lowercase())
-                    for (address in endpoint.strings("addresses")) {
-                        if (address.isNotEmpty()) add(address.lowercase())
-                    }
-                    val stream = endpoint.string("streamPath").takeIf { it.isNotEmpty() }?.let { jsonPointer(config, it) as? JSONObject }
-                    val index = Regex("^/outbounds/(\\d+)/").find(endpoint.optString("addressPath"))?.groupValues?.get(1)?.toIntOrNull()
-                    val outbound = index?.let { outbounds?.optJSONObject(it) }
-                    probeName(outbound, stream, host)?.let(::add)
-                }
-            }
-        }
-        private fun jsonPointer(root: Any?, path: String): Any? {
-            if (!path.startsWith("/")) return null
-            var current: Any? = root
-            for (raw in path.substring(1).split("/")) {
-                val token = raw.replace("~1", "/").replace("~0", "~")
-                current = when (current) {
-                    is JSONObject -> current.opt(token)
-                    is JSONArray -> token.toIntOrNull()?.takeIf { it in 0 until current.length() }?.let { current.opt(it) }
-                    else -> return null
-                }
-            }
-            return current
-        }
-        // The SNI a handshake on [stream] to [host] sends: TLS without a name sends the address; ShadowQUIC keeps its
-        // name in its own settings.
-        private fun probeName(outbound: JSONObject?, stream: JSONObject?, host: String): String? {
-            val settings = outbound?.optJSONObject("settings")
-            return (listOf("realitySettings", "tlsSettings").firstNotNullOfOrNull { stream?.optJSONObject(it)?.optString("serverName")?.ifEmpty { null } }
-                ?: settings?.optString("serverName")?.ifEmpty { null }?.takeIf { outbound?.optString("protocol") == "shadowquic" }
-                ?: host.takeIf { stream?.optString("security") in listOf("tls", "reality") })?.lowercase()
+            return runCatching { lanes(config) }.getOrNull()?.filterTo(LinkedHashSet()) { it.isNotEmpty() } ?: emptySet()
         }
         /** Without lockdown, which blocks the apps a VPN leaves out, apps that need no tunnel stay out of the userspace stack:
          *  the VPN Builder's allowed (true) or disallowed (false) apps besides [self], or null when every app enters. Only

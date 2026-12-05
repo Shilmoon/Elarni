@@ -966,6 +966,7 @@
     <string name="use_rule">Use %1$s</string>
     <string name="rule_plain_hint">For the site and its subdomains only, use domain:%1$s.</string>
     <string name="routing_contains">contains</string>
+    <string name="routing_outside">Not %1$s</string>
     <string name="routing_downloaded_list">downloaded list</string>
     <string name="routing_list_limit">No more downloaded lists fit in this profile.</string>
     <string name="rule_invalid_address">%1$s is not an address, a network or a geoip: list.</string>

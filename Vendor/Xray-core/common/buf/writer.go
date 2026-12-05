@@ -47,9 +47,24 @@ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
 	}()
 
 	nb := net.Buffers(bs)
+	var span interface {
+		BeginWrite() uint64
+		AddAfter(seq uint64, bytes int64) int64
+	}
+	var seq uint64
+	if w.counter != nil {
+		if s, ok := w.counter.(interface {
+			BeginWrite() uint64
+			AddAfter(seq uint64, bytes int64) int64
+		}); ok {
+			span, seq = s, s.BeginWrite()
+		}
+	}
 	wc := int64(0)
 	defer func() {
-		if w.counter != nil {
+		if span != nil {
+			span.AddAfter(seq, wc)
+		} else if w.counter != nil {
 			w.counter.Add(wc)
 		}
 	}()
@@ -74,9 +89,24 @@ func (w *BufferToBytesWriter) WriteMultiBuffer(mb MultiBuffer) error {
 // that has to know of every write to its connection (the outbound's health account) is told of
 // these too.
 func (w *BufferToBytesWriter) Write(b []byte) (int, error) {
+	var span interface {
+		BeginWrite() uint64
+		UncountedAfter(seq uint64, bytes int64)
+	}
+	var seq uint64
+	if w.counter != nil {
+		if s, ok := w.counter.(interface {
+			BeginWrite() uint64
+			UncountedAfter(seq uint64, bytes int64)
+		}); ok {
+			span, seq = s, s.BeginWrite()
+		}
+	}
 	n, err := w.Writer.Write(b)
 	if n > 0 {
-		if uncounted, ok := w.counter.(interface{ Uncounted(bytes int64) }); ok {
+		if span != nil {
+			span.UncountedAfter(seq, int64(n))
+		} else if uncounted, ok := w.counter.(interface{ Uncounted(bytes int64) }); ok {
 			uncounted.Uncounted(int64(n))
 		}
 	}

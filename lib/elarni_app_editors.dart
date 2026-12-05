@@ -991,7 +991,7 @@ extension _HomeEditors on _ElarniHomeState {
         children: [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Text(ServerLocation.displayName(node.name)),
+            child: Text(ServerLocation.displayNameOf(node)),
           ),
           const SizedBox(height: 8),
           for (final (value, label) in [
@@ -1305,7 +1305,7 @@ extension _HomeEditors on _ElarniHomeState {
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(ServerLocation.displayName(node.name)),
+        title: Text(ServerLocation.displayNameOf(node)),
         scrollable: true,
         content: SizedBox(
           width: 720,
@@ -1828,6 +1828,7 @@ extension _HomeEditors on _ElarniHomeState {
     // Each opening starts from the profile as saved.
     key: ObjectKey(editing.draft),
     json: editing.json,
+    explain: _explainClient,
     initialSection: editing.section,
     geofiles:
         _routing.profiles
@@ -1990,6 +1991,7 @@ extension _HomeEditors on _ElarniHomeState {
                                           id,
                                           file: file['name'] as String,
                                         ),
+                                    clearExplain: true,
                                   );
                                   update(() {});
                                   await result;

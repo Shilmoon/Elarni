@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
@@ -8,14 +7,53 @@ import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 
 import 'elarni_widgets.dart';
-import 'geodata.dart';
-import 'profile_lists.dart';
+import 'latest_request.dart';
+import 'routing_explain.dart';
 import 'routing_overview.dart';
-import 'rule_check.dart';
+import 'routing_rule_text.dart';
 import 'strings.dart';
 
 /// A downloaded domain list of a profile, with its link as edited.
 typedef ManagedRow = ({Map<String, dynamic> source, TextEditingController url});
+
+/// Handle for a parent-owned async rule add that survives tab switches.
+typedef PendingRuleAdd = ({Future<String?> done, VoidCallback cancel});
+
+/// Describes [items] via [explain] and adds valid rules to [fields] or
+/// [onAddSource]. Returns `null` on success/cancel, else an error message.
+Future<String?> classifyAndAddRules({
+  required RoutingExplainClient explain, required GeoFilePaths files,
+  required RuleAction action, required List<String> items,
+  required Map<String, TextEditingController> fields,
+  required bool Function(String url, RuleAction action) onAddSource,
+  required bool Function() cancelled,
+}) async {
+  try {
+    final meanings = <RuleMeaning?>[];
+    for (final item in items) {
+      if (_isLink(item)) { meanings.add(null); continue; }
+      final meaning = await explain.routingDescribe(item, files);
+      if (cancelled()) return null;
+      meanings.add(meaning);
+    }
+    for (var i = 0; i < items.length; i++) {
+      if (meanings[i]?.invalidAddress == true) return l10n.ruleInvalidAddress(items[i]);
+    }
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      if (_isLink(item)) {
+        if (!onAddSource(item, action)) return l10n.routingListLimit;
+      } else {
+        final key = '${ruleKey(action)}${meanings[i]?.isNetwork == true ? 'Ip' : 'Sites'}';
+        final lines = fields[key]!.text.split(RegExp(r'[\r\n]+')).map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+        if (!lines.contains(item)) fields[key]!.text = [...lines, item].join('\n');
+      }
+    }
+    return null;
+  } on Object {
+    return cancelled() ? null : l10n.checkUnreadable;
+  }
+}
 
 // Mirrors the per-target checks of native decode_routing: routing.rs
 // validation and the IP rule check in compiler.rs (native/elarni-domain).
@@ -49,117 +87,13 @@ bool validIpTarget(String text) {
   return bits != null && bits <= bytes.length * 8;
 }
 
-/// Whether [rule] goes into a group's network rules rather than its site
-/// rules: an address, a network, a geoip: list, or one inverted with !.
-bool isNetworkRule(String rule) {
-  final text = rule.trim();
-  if (text.startsWith('!')) return true;
-  if (RegExp('^(geoip|ext-ip):', caseSensitive: false).hasMatch(text)) {
-    return true;
-  }
-  final slash = text.indexOf('/');
-  return InternetAddress.tryParse(
-        slash < 0 ? text : text.substring(0, slash),
-      ) !=
-      null;
-}
-
-/// The prefixes Xray reads on a site rule; a rule without one matches any
-/// name that contains it.
-const _sitePrefixes = {
-  'geosite',
-  'ext',
-  'ext-site',
-  'ext-domain',
-  'regexp',
-  'domain',
-  'full',
-  'keyword',
-  'dotless',
-};
-
-/// Whether site [rule] has no prefix, so it matches any name containing it.
-bool isPlainRule(String rule) {
-  if (isNetworkRule(rule)) return false;
-  final colon = rule.indexOf(':');
-  return colon < 0 ||
-      !_sitePrefixes.contains(rule.substring(0, colon).toLowerCase());
-}
-
 String _host(String url) => Uri.tryParse(url)?.host.nonEmpty ?? url;
+
+bool _isLink(String text) =>
+    RegExp(r'^https?://', caseSensitive: false).hasMatch(text);
 
 extension on String {
   String? get nonEmpty => isEmpty ? null : this;
-}
-
-/// What [rule] matches, in words.
-String describeRule(String rule, ProfileLists lists) {
-  final text = rule.trim();
-  if (lists.list(text) case (:final kind, :final code, :final info)) {
-    final sites = kind == ListKind.sites;
-    final String words;
-    if (info != null) {
-      final count = l10n.routingEntryCount(info.count);
-      final size = sites
-          ? l10n.routingSitesCount(info.count, count)
-          : l10n.routingNetworksCount(info.count, count);
-      final examples = info.examples.join(', ');
-      words = switch ((sites, examples.isEmpty)) {
-        (true, false) => l10n.ruleSiteList(size, examples),
-        (true, true) => l10n.ruleSiteListSize(size),
-        (false, false) => l10n.ruleNetworkList(size, examples),
-        (false, true) => l10n.ruleNetworkListSize(size),
-      };
-    } else if (lists.of(kind) != null) {
-      words = l10n.ruleListMissing(code);
-    } else {
-      words = sites ? l10n.ruleSiteListNotRead : l10n.ruleNetworkListNotRead;
-    }
-    return isInvertedRule(text) ? '${l10n.ruleOutsideList} $words' : words;
-  }
-  if (isNetworkRule(text)) {
-    final inverted = text.startsWith('!');
-    final network = text.replaceFirst(RegExp('^!+'), '');
-    if (RegExp('^(ext|ext-ip):', caseSensitive: false).hasMatch(network)) {
-      return l10n.ruleExtFile(network.split(':')[1]);
-    }
-    return inverted
-        ? l10n.ruleNotNetwork(network)
-        : network.contains('/')
-        ? l10n.ruleNetwork(network)
-        : l10n.ruleAddress(network);
-  }
-  final colon = text.indexOf(':');
-  final prefix = colon < 0 ? '' : text.substring(0, colon).toLowerCase();
-  final value = text.substring(colon + 1);
-  return switch (prefix) {
-    'ext' ||
-    'ext-site' ||
-    'ext-domain' => l10n.ruleExtFile(value.split(':').first),
-    'regexp' => l10n.ruleRegexp(value),
-    'domain' when !value.replaceFirst(RegExp(r'^\.'), '').contains('.') =>
-      l10n.ruleTld(value.replaceFirst(RegExp(r'^\.'), '')),
-    'domain' => l10n.ruleDomain(value.replaceFirst(RegExp(r'^\.'), '')),
-    'full' => l10n.ruleFull(value),
-    'keyword' => l10n.ruleKeyword(value),
-    'dotless' => l10n.ruleDotless(value),
-    _ => l10n.rulePlain(text),
-  };
-}
-
-/// What [rule] holds, for its details under its name and size: a read
-/// list's first sites or networks, else [describeRule].
-String ruleSummary(String rule, ProfileLists lists) {
-  final text = rule.trim();
-  if (lists.list(text) case (kind: _, code: _, :final info?)) {
-    final examples = [
-      ...info.examples,
-      if (info.count > info.examples.length) '…',
-    ].join(' · ');
-    // Its examples are of the list, not of what is outside it.
-    return isInvertedRule(text) ? l10n.ruleOutsideList : examples;
-  }
-  return describeRule(rule, lists);
 }
 
 /// The Rules tab: the rule groups in the order they are checked, each rule a
@@ -178,9 +112,14 @@ class RuleLanes extends StatefulWidget {
     required this.sources,
     required this.onAddSource,
     required this.onSource,
-    required this.lists,
+    required this.explain,
+    this.files = GeoFilePaths.none,
+    this.describeSettle = const Duration(milliseconds: 150),
+    this.onSubmitRules,
+    this.labels = const {},
+    this.overview,
+    this.unreadable = false,
     this.extras = const {},
-    this.overlaps = const {},
   });
 
   /// '<Group>Sites' and '<Group>Ip' for each group, as [ruleKey] names it.
@@ -196,13 +135,25 @@ class RuleLanes extends StatefulWidget {
 
   /// Moves a downloaded list to [to], or removes it when [to] is null.
   final void Function(ManagedRow row, RuleAction? to) onSource;
-  final ProfileLists lists;
+  final RoutingExplainClient explain;
+  final GeoFilePaths files;
+  final Duration describeSettle;
+  final PendingRuleAdd Function(RuleAction action, List<String> items, bool Function() isInline)? onSubmitRules;
+
+  /// Accumulated rule views keyed by `(field, rule text)` from successful
+  /// overviews.
+  final Map<(RuleField, String), RuleView> labels;
+
+  /// Current settled overview for overlaps and overlap example labels; `null`
+  /// while pending or unreadable.
+  final RoutingOverviewData? overview;
+
+  /// Whether the current draft failed to parse or `elarni-domain` was
+  /// unavailable.
+  final bool unreadable;
 
   /// More controls in a group's header, such as Direct's preset.
   final Map<RuleAction, Widget> extras;
-
-  /// What groups checked earlier take of each rule, by group and rule.
-  final Map<RuleHit, Overlap> overlaps;
 
   @override
   State<RuleLanes> createState() => _RuleLanesState();
@@ -212,21 +163,96 @@ class _RuleLanesState extends State<RuleLanes> {
   final _adds = {
     for (final action in RuleAction.values) action: TextEditingController(),
   };
+  late var _addDescribes = _createAddDescribes();
   final _addErrors = <RuleAction, String>{};
+  final _adding = <RuleAction>{};
+  final _addGen = <RuleAction, int>{};
+  final _addCancels = <RuleAction, VoidCallback>{};
   final _asText = <RuleAction>{};
   final _showAll = <RuleAction>{};
 
   /// The chip whose details show: a rule, or a downloaded list's id.
   ({RuleAction action, String rule})? _selected;
 
+  // Indexed once per overview overlaps list so every chip lookup is O(1).
+  List<OverlapView>? _indexedOverlaps;
+  Map<(RuleAction, bool, String), OverlapView> _overlapsByField = const {};
+  Map<(RuleAction, String), OverlapView> _overlapsByRule = const {};
+
   // Single sites past this many share one chip until it is opened.
   static const _shownSingles = 8;
 
+  void _syncOverlaps() {
+    final overlaps = widget.overview?.overlaps;
+    if (identical(overlaps, _indexedOverlaps)) return;
+    _indexedOverlaps = overlaps;
+    if (overlaps == null || overlaps.isEmpty) {
+      _overlapsByField = const {};
+      _overlapsByRule = const {};
+      return;
+    }
+    final byField = <(RuleAction, bool, String), OverlapView>{};
+    final byRule = <(RuleAction, String), OverlapView>{};
+    for (final item in overlaps) {
+      byField.putIfAbsent((item.action, item.sites, item.rule), () => item);
+      byRule.putIfAbsent((item.action, item.rule), () => item);
+    }
+    _overlapsByField = byField;
+    _overlapsByRule = byRule;
+  }
+
+  Map<RuleAction, LatestRequest<RuleMeaning>> _createAddDescribes() => {
+    for (final action in RuleAction.values)
+      action: LatestRequest<RuleMeaning>(settle: widget.describeSettle)
+        ..addListener(_onDescribeChanged),
+  };
+
+  void _onDescribeChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _syncAddDescribe(RuleAction action, String typed, {required bool notify}) {
+    final request = _addDescribes[action]!;
+    if (typed.isEmpty) return request.clear(notify: notify);
+    final client = widget.explain, files = widget.files;
+    final key = (client, client.cacheEpoch, typed, files);
+    if (client.peekDescribe(typed, files) case final cached?) {
+      return request.resolve(key, cached, notify: notify);
+    }
+    request.ask(key, () => client.routingDescribe(typed, files), notify: notify);
+  }
+
+  void _cancelAdd(RuleAction action) {
+    _addGen[action] = (_addGen[action] ?? 0) + 1;
+    _adding.remove(action);
+    _addErrors.remove(action);
+    _addCancels.remove(action)?.call();
+  }
+
+  @override
+  void didUpdateWidget(RuleLanes oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.describeSettle != oldWidget.describeSettle) {
+      for (final r in _addDescribes.values) { r..removeListener(_onDescribeChanged)..dispose(); }
+      _addDescribes = _createAddDescribes();
+    }
+    if (!identical(widget.explain, oldWidget.explain) || widget.files != oldWidget.files) {
+      for (final a in RuleAction.values) { _addGen[a] = (_addGen[a] ?? 0) + 1; }
+      _adding.clear();
+      final cancels = _addCancels.values.toList();
+      _addCancels.clear();
+      if (cancels.isNotEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) { for (final c in cancels) { c(); } });
+      }
+    }
+  }
+
   @override
   void dispose() {
-    for (final field in _adds.values) {
-      field.dispose();
-    }
+    // Do not cancel parent-owned submits on unmount (e.g. tab switch).
+    _addCancels.clear();
+    for (final r in _addDescribes.values) { r..removeListener(_onDescribeChanged)..dispose(); }
+    for (final field in _adds.values) { field.dispose(); }
     super.dispose();
   }
 
@@ -286,69 +312,61 @@ class _RuleLanesState extends State<RuleLanes> {
   }
 
   /// Adds each rule of the group's add field; nothing when one is wrong.
-  void _addTyped(RuleAction action) {
+  Future<void> _addTyped(RuleAction action) async {
+    if (_adding.contains(action)) return;
     final field = _adds[action]!;
     // No rule has a space: a pasted list adds each of its rules.
-    final items = field.text
-        .split(RegExp(r'\s+'))
-        .where((item) => item.isNotEmpty)
-        .toList();
+    final items = field.text.split(RegExp(r'\s+')).where((i) => i.isNotEmpty).toList();
     if (items.isEmpty) return;
-    for (final item in items) {
-      if (!_isLink(item) && isNetworkRule(item) && !validIpTarget(item)) {
-        setState(() => _addErrors[action] = l10n.ruleInvalidAddress(item));
-        return;
-      }
+    final client = widget.explain, files = widget.files, gen = (_addGen[action] ?? 0) + 1;
+    _addGen[action] = gen;
+    setState(() { _adding.add(action); _addErrors.remove(action); });
+    bool stale() => !mounted || _addGen[action] != gen || !identical(widget.explain, client) || widget.files != files;
+    final Future<String?> done;
+    if (widget.onSubmitRules case final submit?) {
+      final pending = submit(action, items, () => !stale());
+      _addCancels[action] = pending.cancel;
+      done = pending.done;
+    } else {
+      done = classifyAndAddRules(explain: client, files: files, action: action, items: items, fields: widget.fields, onAddSource: widget.onAddSource, cancelled: stale);
     }
-    for (final item in items) {
-      if (_isLink(item)) {
-        if (!widget.onAddSource(item, action)) {
-          setState(() => _addErrors[action] = l10n.routingListLimit);
-          return;
-        }
-      } else {
-        _addRule(action, item);
-      }
-    }
+    final error = await done;
+    if (stale()) return;
+    _addCancels.remove(action);
+    if (error != null) return setState(() { _adding.remove(action); _addErrors[action] = error; });
     field.clear();
-    setState(() => _addErrors.remove(action));
+    _addDescribes[action]!.clear(notify: false);
+    setState(() { _adding.remove(action); _addErrors.remove(action); });
   }
 
-  static bool _isLink(String text) =>
-      RegExp(r'^https?://', caseSensitive: false).hasMatch(text);
-
-  void _addRule(RuleAction action, String rule) {
-    final key = _key(action, network: isNetworkRule(rule));
+  void _addRule(RuleAction action, String rule, {required bool network}) {
+    final key = _key(action, network: network);
     final lines = _lines(key);
     if (!lines.contains(rule)) _write(key, lines..add(rule));
   }
 
   Future<void> _pickList(RuleAction action) async {
-    final used = <String, RuleAction>{
-      for (final group in RuleAction.values)
-        for (final network in [false, true])
-          for (final rule in _lines(_key(group, network: network)))
-            if (widget.lists.list(rule) case (
-              :final kind,
-              :final code,
-              info: _,
-            ))
-              '${kind == ListKind.sites ? 'geosite' : 'geoip'}:$code': group,
-    };
-    final rule = await pickList(
-      context,
-      title: l10n.addListTo(actionName(action)),
-      lists: widget.lists,
-      used: used,
+    final used = <String, RuleAction>{};
+    for (final group in RuleAction.values) {
+      for (final field in const [RuleField.sites, RuleField.ips]) {
+        for (final rule in _lines(_key(group, network: field == RuleField.ips))) {
+          final list = widget.labels[(field, rule)]?.list;
+          used[list == null ? rule.toLowerCase() : '${list.kind == ListKind.sites ? 'geosite' : 'geoip'}:${list.code}'] = group;
+        }
+      }
+    }
+    final picked = await _pickListEntry(
+      context, title: l10n.addListTo(actionName(action)), explain: widget.explain, files: widget.files, used: used,
     );
-    if (rule != null && mounted) {
-      _addRule(action, rule);
+    if (picked != null && mounted) {
+      _addRule(action, picked.rule, network: picked.kind == ListKind.networks);
       setState(() {});
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    _syncOverlaps();
     final subtle = TextStyle(
       color: Theme.of(context).colorScheme.onSurfaceVariant,
     );
@@ -356,6 +374,15 @@ class _RuleLanesState extends State<RuleLanes> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(l10n.routingLanesHint, style: subtle),
+        if (widget.unreadable)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              l10n.checkUnreadable,
+              key: const Key('routing-rules-unreadable'),
+              style: subtle,
+            ),
+          ),
         const SizedBox(height: 10),
         ReorderableListView(
           shrinkWrap: true,
@@ -547,25 +574,39 @@ class _RuleLanesState extends State<RuleLanes> {
     );
   }
 
+  OverlapView? _overlapFor(RuleAction action, RuleField field, String rule) =>
+      _overlapsByField[(action, field == RuleField.sites, rule)] ??
+      _overlapsByRule[(action, rule)];
+
   Widget _lane(BuildContext context, int index, RuleAction action) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant);
+    final siteLines = _lines(_key(action, network: false));
+    final ipLines = _lines(_key(action, network: true));
+    final siteSet = siteLines.toSet();
     // Save keeps each rule once; so do the chips.
-    final rules = {
-      ..._lines(_key(action, network: false)),
-      ..._lines(_key(action, network: true)),
-    }.toList();
-    final counts = widget.lists.counts;
+    final rules = {...siteLines, ...ipLines}.toList();
     final chips = <Widget>[], singles = <Widget>[];
     for (final rule in rules) {
-      final (:name, :size) = ruleText(rule, counts);
-      final plain = isPlainRule(rule);
-      final overlap = widget.overlaps[(action: action, rule: rule)];
+      final field = siteSet.contains(rule) ? RuleField.sites : RuleField.ips;
+      final view = widget.labels[(field, rule)];
+      final name = view == null ? rule : ruleViewLabel(view);
+      final size = view == null ? null : ruleViewSize(view);
+      final plain = view?.plain ?? false;
+      final overlap = _overlapFor(action, field, rule);
       final chip = _popover(
         action: action,
         rule: rule,
-        details: (close) =>
-            _details(context, action, rule, null, close, overlap: overlap),
+        details: (close) => _details(
+          context,
+          action,
+          rule,
+          null,
+          close,
+          view: view,
+          field: field,
+          overlap: overlap,
+        ),
         chip: (open) => RuleChip(
           key: ValueKey('routing-chip:$rule'),
           label: name,
@@ -579,9 +620,7 @@ class _RuleLanesState extends State<RuleLanes> {
           removeKey: ValueKey('routing-remove:$rule'),
         ),
       );
-      (size == null && widget.lists.list(rule) == null ? singles : chips).add(
-        chip,
-      );
+      (view?.list == null ? singles : chips).add(chip);
     }
     final collapse =
         singles.length > _shownSingles && !_showAll.contains(action);
@@ -618,6 +657,7 @@ class _RuleLanesState extends State<RuleLanes> {
                 TextButton(
                   key: ValueKey('routing-text:${action.name}'),
                   onPressed: () => setState(() {
+                    _cancelAdd(action);
                     text ? _asText.remove(action) : _asText.add(action);
                     _selected = null;
                   }),
@@ -735,27 +775,29 @@ class _RuleLanesState extends State<RuleLanes> {
     String rule,
     ManagedRow? row,
     VoidCallback close, {
-    Overlap? overlap,
+    RuleView? view,
+    RuleField field = RuleField.sites,
+    OverlapView? overlap,
   }) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5);
-    final String name, words;
-    String? size;
+    final String name;
+    final String? size, managedWords;
     if (row != null) {
       final url = row.url.text.trim();
       name = _host(url);
       size = l10n.routingDownloadedList;
-      words = l10n.ruleManaged(
+      managedWords = l10n.ruleManaged(
         url,
         row.source['matchMode'] == 'exact'
             ? l10n.exactDomains
             : l10n.includeSubdomains,
       );
     } else {
-      (:name, :size) = ruleText(rule, widget.lists.counts);
-      words = ruleSummary(rule, widget.lists);
+      name = view == null ? rule : ruleViewLabel(view);
+      size = view == null ? null : ruleViewSize(view);
+      managedWords = null;
     }
-    final plain = row == null && isPlainRule(rule);
     void move(RuleAction to) {
       if (to == action) return;
       if (row != null) {
@@ -809,21 +851,20 @@ class _RuleLanesState extends State<RuleLanes> {
                   ),
                 ],
               ),
-              if (words.isNotEmpty)
+              if (managedWords != null)
                 Padding(
                   padding: const EdgeInsetsDirectional.only(end: 10),
-                  child: SelectableText(words, style: subtle),
-                ),
-              if (plain)
-                TextButton(
-                  key: const Key('routing-use-domain'),
-                  style: TextButton.styleFrom(
-                    padding: EdgeInsets.zero,
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onPressed: () =>
-                      _replace(action, rule, 'domain:${rule.trim()}'),
-                  child: Text(l10n.useRule('domain:${rule.trim()}')),
+                  child: SelectableText(managedWords, style: subtle),
+                )
+              else
+                _RuleMeaningSection(
+                  rule: rule,
+                  field: field,
+                  view: view,
+                  explain: widget.explain,
+                  files: widget.files,
+                  style: subtle,
+                  onReplace: (next) => _replace(action, rule, next),
                 ),
               if (overlap != null) _overlapBox(context, overlap),
               const SizedBox(height: 10),
@@ -870,9 +911,24 @@ class _RuleLanesState extends State<RuleLanes> {
   }
 
   /// What groups checked earlier take of a rule, with where each goes.
-  Widget _overlapBox(BuildContext context, Overlap overlap) {
+  Widget _overlapBox(BuildContext context, OverlapView overlap) {
     final colors = cautionColors(context);
-    final (:heading, lines: _) = overlapWords(overlap);
+    final (:heading, lines: _) = overlapText(overlap);
+    final exampleField = overlap.sites ? RuleField.sites : RuleField.ips;
+    String exampleLabel(RuleAction action, String rule) {
+      final view =
+          widget.labels[(exampleField, rule)] ??
+          (widget.overview == null
+              ? null
+              : findRuleView(
+                  widget.overview!,
+                  rule,
+                  action: action,
+                  field: exampleField,
+                ));
+      return view == null ? rule : ruleViewLabel(view);
+    }
+
     return Container(
       key: const Key('routing-overlap-details'),
       margin: const EdgeInsetsDirectional.only(top: 8, end: 10),
@@ -904,9 +960,9 @@ class _RuleLanesState extends State<RuleLanes> {
                     '${example.item} →',
                     style: const TextStyle(fontSize: 12.5),
                   ),
-                  RuleOutcome(example.hit.action, compact: true),
+                  RuleOutcome(example.action, compact: true),
                   Text(
-                    l10n.checkBy(ruleLabel(example.hit.rule).label),
+                    l10n.checkBy(exampleLabel(example.action, example.rule)),
                     style: const TextStyle(fontSize: 12.5),
                   ),
                 ],
@@ -931,7 +987,13 @@ class _RuleLanesState extends State<RuleLanes> {
   Widget _addRow(BuildContext context, RuleAction action) {
     final field = _adds[action]!;
     final typed = field.text.trim().split(RegExp(r'\s+')).first;
+    _syncAddDescribe(action, typed, notify: false);
+    final describe = _addDescribes[action]!;
     final error = _addErrors[action];
+    final adding = _adding.contains(action);
+    final subtle = TextStyle(
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -942,9 +1004,9 @@ class _RuleLanesState extends State<RuleLanes> {
             final input = CallbackShortcuts(
               bindings: {
                 const SingleActivator(LogicalKeyboardKey.enter): () =>
-                    _addTyped(action),
+                    unawaited(_addTyped(action)),
                 const SingleActivator(LogicalKeyboardKey.numpadEnter): () =>
-                    _addTyped(action),
+                    unawaited(_addTyped(action)),
               },
               child: TextField(
                 key: ValueKey('routing-add:${action.name}'),
@@ -960,13 +1022,18 @@ class _RuleLanesState extends State<RuleLanes> {
                   hintText: l10n.addRuleHint,
                   errorText: error,
                 ),
-                onChanged: (_) => setState(() => _addErrors.remove(action)),
+                onChanged: (value) => setState(() {
+                  _cancelAdd(action);
+                  _syncAddDescribe(action, value.trim().split(RegExp(r'\s+')).first, notify: false);
+                }),
               ),
             );
             final buttons = [
               FilledButton.tonal(
                 key: ValueKey('routing-add-button:${action.name}'),
-                onPressed: typed.isEmpty ? null : () => _addTyped(action),
+                onPressed: typed.isEmpty || adding
+                    ? null
+                    : () => unawaited(_addTyped(action)),
                 child: Text(l10n.addRule),
               ),
               const SizedBox(width: 8),
@@ -1013,22 +1080,117 @@ class _RuleLanesState extends State<RuleLanes> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  _isLink(typed)
-                      ? l10n.ruleManaged(typed, l10n.includeSubdomains)
-                      : describeRule(typed, widget.lists),
-                ),
-                if (!_isLink(typed) && isPlainRule(typed)) ...[
-                  Text(l10n.rulePlainHint(typed)),
-                  TextButton(
-                    key: ValueKey('routing-add-use-domain:${action.name}'),
-                    onPressed: () =>
-                        setState(() => field.text = 'domain:$typed'),
-                    child: Text(l10n.useRule('domain:$typed')),
-                  ),
+                if (describe.pending)
+                  Text(l10n.checkReading, style: subtle)
+                else if (describe.error != null)
+                  Text(l10n.checkUnreadable, style: subtle)
+                else if (describe.value case final meaning?) ...[
+                  Text(ruleMeaningText(meaning)),
+                  if (meaning.form == RuleMeaningForm.plain &&
+                      meaning.suggestion != null) ...[
+                    Text(l10n.rulePlainHint(meaning.text ?? typed)),
+                    TextButton(
+                      key: ValueKey('routing-add-use-domain:${action.name}'),
+                      onPressed: adding
+                          ? null
+                          : () => setState(() {
+                              _cancelAdd(action);
+                              field.text = meaning.suggestion!;
+                            }),
+                      child: Text(l10n.useRule(meaning.suggestion!)),
+                    ),
+                  ],
                 ],
               ],
             ),
+          ),
+      ],
+    );
+  }
+}
+
+typedef _DetailText = ({String words, String? suggestion});
+
+/// Async summary + optional `domain:` suggestion inside a chip's details
+/// popover; mounted only while the popover is open.
+class _RuleMeaningSection extends StatefulWidget {
+  const _RuleMeaningSection({
+    required this.rule, required this.field, required this.view, required this.explain,
+    required this.files, required this.style, required this.onReplace,
+  });
+  final String rule;
+  final RuleField field;
+  final RuleView? view;
+  final RoutingExplainClient explain;
+  final GeoFilePaths files;
+  final TextStyle style;
+  final ValueChanged<String> onReplace;
+  @override
+  State<_RuleMeaningSection> createState() => _RuleMeaningSectionState();
+}
+
+class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
+  late final _request = LatestRequest<_DetailText>(settle: Duration.zero)..addListener(_onChanged);
+  @override
+  void initState() { super.initState(); _sync(notify: false); }
+  @override
+  void didUpdateWidget(_RuleMeaningSection oldWidget) { super.didUpdateWidget(oldWidget); _sync(notify: false); }
+  @override
+  void dispose() { _request..removeListener(_onChanged)..dispose(); super.dispose(); }
+  void _onChanged() { if (mounted) setState(() {}); }
+
+  _DetailText _fromMeaning(RuleMeaning meaning) => (
+    words: ruleMeaningText(meaning),
+    suggestion: meaning.form == RuleMeaningForm.plain ? meaning.suggestion : null,
+  );
+
+  String? _entriesSummary(RoutingEntriesData? entries, RuleField field, RuleView? view) =>
+      entries == null || (field == RuleField.sites && entries.kind == ListKind.networks)
+          ? null
+          : ruleEntriesSummary(entries, kind: view?.list?.kind, inverted: view?.inverted);
+
+  void _sync({required bool notify}) {
+    final client = widget.explain, files = widget.files, rule = widget.rule, field = widget.field, view = widget.view;
+    final key = (client, client.cacheEpoch, rule, field, view?.plain, view?.list, view?.inverted, files);
+    if (view?.plain == true) return _request.resolve(key, _fromMeaning(chipMeaning(rule, field, view, null)!), notify: notify);
+    if (view == null || view.list != null) {
+      if (_entriesSummary(client.peekEntries(files, rule, limit: 4), field, view) case final s?) {
+        return _request.resolve(key, (words: s, suggestion: null), notify: notify);
+      }
+      return _request.ask(key, () async {
+        if (_entriesSummary(await client.routingEntries(files, rule, limit: 4), field, view) case final s?) return (words: s, suggestion: null);
+        return _fromMeaning(chipMeaning(rule, field, view, await client.routingDescribe(rule, files))!);
+      }, notify: notify);
+    }
+    if (client.peekDescribe(rule, files) case final cached?) {
+      return _request.resolve(key, _fromMeaning(chipMeaning(rule, field, view, cached)!), notify: notify);
+    }
+    _request.ask(key, () async => _fromMeaning(chipMeaning(rule, field, view, await client.routingDescribe(rule, files))!), notify: notify);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _sync(notify: false);
+    final (words, wordsKey, suggestion) = _request.pending
+        ? (l10n.checkReading, const Key('routing-detail-reading'), null)
+        : _request.error != null
+        ? (l10n.checkUnreadable, const Key('routing-detail-unreadable'), null)
+        : (_request.value?.words, null, widget.field == RuleField.sites ? _request.value?.suggestion : null);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (words != null && words.isNotEmpty)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 10),
+            child: SelectableText(words, key: wordsKey, style: widget.style),
+          ),
+        if (suggestion != null)
+          TextButton(
+            key: const Key('routing-use-domain'),
+            style: TextButton.styleFrom(padding: EdgeInsets.zero, visualDensity: VisualDensity.compact),
+            onPressed: () => widget.onReplace(suggestion),
+            child: Text(l10n.useRule(suggestion)),
           ),
       ],
     );
@@ -1039,72 +1201,79 @@ class _RuleLanesState extends State<RuleLanes> {
 /// none is picked. [used] names the group a list is in already.
 Future<String?> pickList(
   BuildContext context, {
-  required String title,
-  required ProfileLists lists,
-  Map<String, RuleAction> used = const {},
+  required String title, required RoutingExplainClient explain,
+  GeoFilePaths files = GeoFilePaths.none, Map<String, RuleAction> used = const {},
   Set<ListKind> kinds = const {ListKind.sites, ListKind.networks},
-}) => showDialog<String>(
+}) async => (await _pickListEntry(
+  context, title: title, explain: explain, files: files, used: used, kinds: kinds,
+))?.rule;
+
+Future<({String rule, ListKind kind})?> _pickListEntry(
+  BuildContext context, {
+  required String title, required RoutingExplainClient explain,
+  GeoFilePaths files = GeoFilePaths.none, Map<String, RuleAction> used = const {},
+  Set<ListKind> kinds = const {ListKind.sites, ListKind.networks},
+}) => showDialog<({String rule, ListKind kind})>(
   context: context,
-  builder: (context) =>
-      _ListPicker(title: title, lists: lists, used: used, kinds: kinds),
+  builder: (context) => _ListPicker(title: title, explain: explain, files: files, used: used, kinds: kinds),
 );
 
 /// The lists of the profile's files to add one from.
 class _ListPicker extends StatefulWidget {
   const _ListPicker({
-    required this.title,
-    required this.lists,
-    required this.used,
-    required this.kinds,
+    required this.title, required this.explain, required this.files, required this.used, required this.kinds,
   });
-
   final String title;
-  final ProfileLists lists;
+  final RoutingExplainClient explain;
+  final GeoFilePaths files;
   final Map<String, RuleAction> used;
   final Set<ListKind> kinds;
-
   @override
   State<_ListPicker> createState() => _ListPickerState();
 }
 
 class _ListPickerState extends State<_ListPicker> {
   final _search = TextEditingController();
-
+  late final _request = LatestRequest<RoutingListsData>(settle: Duration.zero)..addListener(_onChanged);
   @override
-  void dispose() {
-    _search.dispose();
-    super.dispose();
+  void initState() { super.initState(); _sync(notify: false); }
+  @override
+  void didUpdateWidget(_ListPicker oldWidget) { super.didUpdateWidget(oldWidget); _sync(notify: false); }
+  @override
+  void dispose() { _request..removeListener(_onChanged)..dispose(); _search.dispose(); super.dispose(); }
+  void _onChanged() { if (mounted) setState(() {}); }
+
+  void _sync({required bool notify}) {
+    final client = widget.explain, files = widget.files, key = (client, client.cacheEpoch, files);
+    if (client.peekLists(files) case final cached?) return _request.resolve(key, cached, notify: notify);
+    _request.ask(key, () => client.routingLists(files), notify: notify);
   }
 
   @override
   Widget build(BuildContext context) {
+    _sync(notify: false);
     final query = _search.text.trim().toLowerCase();
     final subtle = TextStyle(
       color: Theme.of(context).colorScheme.onSurfaceVariant,
     );
+    final data = _request.value;
     final sections = <Widget>[];
-    for (final (kind, prefix, heading) in [
-      (ListKind.sites, 'geosite', l10n.listSectionSites),
-      (ListKind.networks, 'geoip', l10n.listSectionNetworks),
+    for (final (kind, raw, heading) in [
+      (ListKind.sites, data?.sites, l10n.listSectionSites),
+      (ListKind.networks, data?.networks, l10n.listSectionNetworks),
     ]) {
-      final index = widget.lists.of(kind);
-      if (index == null || !widget.kinds.contains(kind)) continue;
+      if (raw == null || !widget.kinds.contains(kind)) continue;
       final items =
           [
-                for (final MapEntry(key: code, value: info)
-                    in index.lists.entries)
-                  if (info.count > 0)
-                    (
-                      rule: '$prefix:$code',
-                      name: ruleLabel('$prefix:$code').label,
-                      info: info,
-                    ),
+                for (final item in raw)
+                  if (item.count > 0)
+                    (item: item, name: ruleLabelText(item.label)),
               ]
               .where(
-                (item) =>
+                (entry) =>
                     query.isEmpty ||
-                    item.rule.contains(query) ||
-                    item.name.toLowerCase().contains(query),
+                    entry.item.rule.toLowerCase().contains(query) ||
+                    entry.name.toLowerCase().contains(query),
               )
               .toList()
             ..sort(
@@ -1120,14 +1289,14 @@ class _ListPickerState extends State<_ListPicker> {
           ),
         ),
       );
-      for (final item in items) {
-        final count = l10n.routingEntryCount(item.info.count);
+      for (final entry in items) {
+        final item = entry.item;
         sections.add(
           ListTile(
             key: ValueKey('routing-list-item:${item.rule}'),
             dense: true,
-            title: Text(item.name),
-            subtitle: item.name.toLowerCase() == item.rule.split(':')[1]
+            title: Text(entry.name),
+            subtitle: entry.name.toLowerCase() == item.code
                 ? null
                 : Text(item.rule),
             trailing: Text.rich(
@@ -1135,21 +1304,20 @@ class _ListPickerState extends State<_ListPicker> {
                 children: [
                   if (widget.used[item.rule] case final group?)
                     TextSpan(text: '${l10n.inGroup(actionName(group))}   '),
-                  TextSpan(
-                    text: kind == ListKind.sites
-                        ? l10n.routingSitesCount(item.info.count, count)
-                        : l10n.routingNetworksCount(item.info.count, count),
-                  ),
+                  TextSpan(text: ruleListSize(kind, item.count)),
                 ],
               ),
               style: subtle,
             ),
-            onTap: () => Navigator.pop(context, item.rule),
+            onTap: () => Navigator.pop(context, (rule: item.rule, kind: kind)),
           ),
         );
       }
     }
-    final read = widget.lists.sites != null || widget.lists.networks != null;
+    final read =
+        data != null &&
+        ((widget.kinds.contains(ListKind.sites) && data.sites != null) ||
+            (widget.kinds.contains(ListKind.networks) && data.networks != null));
     return AlertDialog(
       title: Text(widget.title),
       content: SizedBox(
@@ -1171,12 +1339,13 @@ class _ListPickerState extends State<_ListPicker> {
                 onChanged: (_) => setState(() {}),
               ),
             Expanded(
-              child: read
+              child: _request.pending
+                  ? Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.checkReading, key: const Key('routing-list-reading'), style: subtle))
+                  : _request.error != null
+                  ? Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.checkUnreadable, key: const Key('routing-list-error'), style: subtle))
+                  : read
                   ? ListView(children: sections)
-                  : Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(l10n.listsNotRead),
-                    ),
+                  : Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.listsNotRead)),
             ),
           ],
         ),
@@ -1306,7 +1475,7 @@ class RuleChip extends StatelessWidget {
   final String label;
   final String? detail;
   final bool warn, selected;
-  final Overlap? overlap;
+  final OverlapView? overlap;
   final String? tooltip;
   final VoidCallback? onTap;
   final VoidCallback onRemove;
@@ -1357,7 +1526,7 @@ class RuleChip extends StatelessWidget {
               ),
               if (overlap != null) ...[
                 const SizedBox(width: 6),
-                OverlapBadge(overlap!),
+                OverlapBadge.view(overlap!),
               ],
               const SizedBox(width: 3),
               IconButton(
@@ -1419,49 +1588,80 @@ class EditorPanel extends StatelessWidget {
 /// Checks where a site or an address goes under the rules as edited.
 class RuleCheckPanel extends StatefulWidget {
   const RuleCheckPanel({
-    super.key,
-    required this.rules,
-    required this.lists,
-    this.source = const GeodataFiles(),
+    super.key, required this.explain, required this.profileJson, this.files = GeoFilePaths.none,
+    this.overview, this.labels = const {}, this.settle = const Duration(milliseconds: 150),
   });
-
-  /// The rules as they would be saved; null when they cannot be read.
-  final RoutingRules? rules;
-  final ProfileLists lists;
-  final GeodataSource source;
-
+  final RoutingExplainClient explain;
+  final String profileJson;
+  final GeoFilePaths files;
+  final RoutingOverviewData? overview;
+  final Map<(RuleField, String), RuleView> labels;
+  final Duration settle;
   @override
   State<RuleCheckPanel> createState() => _RuleCheckPanelState();
 }
 
 class _RuleCheckPanelState extends State<RuleCheckPanel> {
   final _input = TextEditingController();
-  late final _entries = ListEntries(widget.source, () => setState(() {}));
-
+  late var _request = LatestRequest<RoutingCheckData>(settle: widget.settle)..addListener(_onChanged);
   @override
-  void dispose() {
-    _entries.close();
-    _input.dispose();
-    super.dispose();
+  void initState() { super.initState(); _sync(notify: false); }
+  @override
+  void didUpdateWidget(RuleCheckPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.settle != oldWidget.settle) {
+      _request..removeListener(_onChanged)..dispose();
+      _request = LatestRequest<RoutingCheckData>(settle: widget.settle)..addListener(_onChanged);
+    }
+    _sync(notify: false);
+  }
+  @override
+  void dispose() { _request..removeListener(_onChanged)..dispose(); _input.dispose(); super.dispose(); }
+  void _onChanged() { if (mounted) setState(() {}); }
+
+  void _sync({required bool notify}) {
+    final target = _input.text.trim();
+    if (target.isEmpty) return _request.clear(notify: notify);
+    final client = widget.explain, profile = widget.profileJson, files = widget.files;
+    final key = (client, client.cacheEpoch, profile, files, target);
+    if (client.peekCheck(profile: profile, files: files, target: target) case final cached?) {
+      return _request.resolve(key, cached, notify: notify);
+    }
+    _request.ask(key, () => client.routingCheck(profile: profile, files: files, target: target), notify: notify);
+  }
+
+  String _ruleName(String rule, {RuleAction? action, RuleField? field}) {
+    if (_isLink(rule)) return managedListName(rule);
+    final overview = widget.overview;
+    final view =
+        (overview == null
+            ? null
+            : findRuleView(overview, rule, action: action, field: field)) ??
+        widget.labels[(field ?? RuleField.sites, rule)] ??
+        widget.labels[(field == RuleField.ips ? RuleField.sites : RuleField.ips, rule)];
+    return view == null ? rule : ruleViewName(view);
   }
 
   @override
   Widget build(BuildContext context) {
+    _sync(notify: false);
     final subtle = TextStyle(
       color: Theme.of(context).colorScheme.onSurfaceVariant,
     );
     final text = _input.text.trim();
-    final rules = widget.rules;
-    final check = text.isEmpty || rules == null
+    final check = text.isEmpty ? null : _request.value;
+    final action = check?.action;
+    final field = check?.target == null
         ? null
-        : checkRoute(
-            text,
-            rules,
-            (kind, code) => _entries.lookup(widget.lists, kind, code),
-          );
-    final counts = widget.lists.counts;
-    String name(String rule) =>
-        _isUrl(rule) ? _host(rule) : ruleName(rule, counts);
+        : check!.target!.isAddress
+        ? RuleField.ips
+        : RuleField.sites;
+    String name(String rule, {RuleAction? group}) =>
+        _ruleName(rule, action: group, field: field);
+    Widget note(String label, {Key? key}) => Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Text(label, key: key, style: subtle),
+    );
     return EditorPanel(
       title: l10n.checkASite,
       children: [
@@ -1469,9 +1669,13 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
           key: const Key('routing-check'),
           controller: _input,
           decoration: InputDecoration(isDense: true, hintText: l10n.checkHint),
-          onChanged: (_) => setState(() {}),
+          onChanged: (_) => setState(() => _sync(notify: false)),
         ),
-        if (check != null) ...[
+        if (text.isNotEmpty && _request.pending)
+          note(l10n.checkReading, key: const Key('routing-check-reading'))
+        else if (text.isNotEmpty && _request.error != null)
+          note(l10n.checkUnreadable, key: const Key('routing-check-unreadable'))
+        else if (check != null && check.target != null && action != null) ...[
           const SizedBox(height: 8),
           Wrap(
             key: const Key('routing-check-result'),
@@ -1480,11 +1684,11 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               if (check.uncertain) Text(l10n.checkMayBe),
-              RuleOutcome(check.action),
+              RuleOutcome(action),
               Text(
                 check.hit == null
                     ? l10n.checkNoRule
-                    : l10n.checkBy(name(check.hit!.rule)),
+                    : l10n.checkBy(name(check.hit!.rule, group: check.hit!.action)),
               ),
             ],
           ),
@@ -1493,29 +1697,24 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
               padding: const EdgeInsets.only(top: 4),
               child: Text(
                 l10n.checkAlso(
-                  name(also.rule),
+                  name(also.rule, group: also.action),
                   actionName(also.action),
-                  actionName(check.action),
+                  actionName(action),
                 ),
                 style: subtle,
               ),
             ),
-          if (check.note case final note?)
+          if (check.note case final noteKind?)
             Padding(
               padding: const EdgeInsets.only(top: 4),
               child: Text(
-                note == CheckNote.addressNext
+                noteKind == CheckNote.addressNext
                     ? l10n.checkAddressNext
                     : l10n.checkAddressFirst,
                 style: subtle,
               ),
             ),
-          if (_entries.reading)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(l10n.checkReading, style: subtle),
-            )
-          else if (check.unchecked.isNotEmpty)
+          if (check.unchecked.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 4),
               child: Text(
@@ -1523,17 +1722,13 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
                 style: subtle,
               ),
             ),
-        ] else if (text.isNotEmpty && rules != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(l10n.checkInvalid, style: subtle),
-          ),
+        ] else if (text.isNotEmpty && check != null && check.target == null)
+          note(l10n.checkInvalid)
+        else if (text.isNotEmpty && check != null)
+          note(l10n.checkUnreadable, key: const Key('routing-check-unreadable')),
       ],
     );
   }
-
-  static bool _isUrl(String text) =>
-      RegExp(r'^https?://', caseSensitive: false).hasMatch(text);
 }
 
 /// A change Save makes: '+' added, '−' removed, '→' moved, '~' changed;
@@ -1586,12 +1781,24 @@ List<RuleAction> routeOrder(Map<String, dynamic> profile) {
   return const [RuleAction.block, RuleAction.proxy, RuleAction.direct];
 }
 
+/// Default rule formatter for [describeChanges] when no labels map is supplied.
+String _rawRuleName(String rule, {bool network = false}) => rule;
+
+/// Where what no rule takes goes: true to the server; null when the decoder
+/// would refuse the value.
+bool? _proxyFallback(Map<String, dynamic> profile) =>
+    switch (profile['GlobalProxy']) {
+      null || true || 'true' => true,
+      false || 'false' => false,
+      _ => null,
+    };
+
 /// What saving [after] changes in [before], both as the editor saves a
 /// profile, in words, each with how to undo it.
 List<ChangeLine> describeChanges(
   Map<String, dynamic> before,
   Map<String, dynamic> after, [
-  Map<String, int> counts = const {},
+  String Function(String rule, {bool network}) nameOf = _rawRuleName,
 ]) {
   final lines = <ChangeLine>[];
   // [after] with [edit] made to a copy of it.
@@ -1619,15 +1826,21 @@ List<ChangeLine> describeChanges(
   }
 
   // Each rule in each list that holds it: one rule may be in several groups.
-  List<({String rule, String key, RuleAction action})> placed(
+  List<({String rule, String key, RuleAction action, bool network})> placed(
     Map<String, dynamic> profile,
   ) => [
     for (final action in RuleAction.values)
-      for (final kind in ['Sites', 'Ip'])
-        if (profile['${ruleKey(action)}$kind'] case final List rules)
+      for (final network in [false, true])
+        if (profile['${ruleKey(action)}${network ? 'Ip' : 'Sites'}']
+            case final List rules)
           for (final rule in rules.toSet())
             if (rule is String)
-              (rule: rule, key: '${ruleKey(action)}$kind', action: action),
+              (
+                rule: rule,
+                key: '${ruleKey(action)}${network ? 'Ip' : 'Sites'}',
+                action: action,
+                network: network,
+              ),
   ];
   final was = placed(before), now = placed(after);
   final wasSet = was.toSet(), nowSet = now.toSet();
@@ -1660,7 +1873,10 @@ List<ChangeLine> describeChanges(
       lines.add(
         ChangeLine(
           '+',
-          l10n.changeAdded(ruleName(to.rule, counts), actionName(to.action)),
+          l10n.changeAdded(
+            nameOf(to.rule, network: to.network),
+            actionName(to.action),
+          ),
           undo((profile) => drop(profile, to.key, to.rule)),
         ),
       );
@@ -1672,7 +1888,7 @@ List<ChangeLine> describeChanges(
       ChangeLine(
         '→',
         l10n.changeMoved(
-          ruleName(to.rule, counts),
+          nameOf(to.rule, network: to.network),
           actionName(from.action),
           actionName(to.action),
         ),
@@ -1689,7 +1905,7 @@ List<ChangeLine> describeChanges(
       ChangeLine(
         '−',
         l10n.changeRemoved(
-          ruleName(from.rule, counts),
+          nameOf(from.rule, network: from.network),
           actionName(from.action),
         ),
         undo((profile) => restore(profile, from.key, from.rule)),
@@ -1789,20 +2005,20 @@ List<ChangeLine> describeChanges(
       ),
     );
   }
-  final order = RoutingRules.tryParse(jsonEncode(after));
-  if (RoutingRules.tryParse(jsonEncode(before)) case final old?
-      when order != null) {
-    if (old.proxyFallback != order.proxyFallback) {
-      lines.add(
-        ChangeLine(
-          '~',
-          l10n.changeFallback(
-            order.proxyFallback ? l10n.useProxy : l10n.connectDirectly,
-          ),
-          reset(['GlobalProxy']),
+  final beforeFallback = _proxyFallback(before);
+  final afterFallback = _proxyFallback(after);
+  if (beforeFallback != null &&
+      afterFallback != null &&
+      beforeFallback != afterFallback) {
+    lines.add(
+      ChangeLine(
+        '~',
+        l10n.changeFallback(
+          afterFallback ? l10n.useProxy : l10n.connectDirectly,
         ),
-      );
-    }
+        reset(['GlobalProxy']),
+      ),
+    );
   }
   // Settings changed, by their name: one name may cover several keys.
   final settings = <String, List<String>>{};

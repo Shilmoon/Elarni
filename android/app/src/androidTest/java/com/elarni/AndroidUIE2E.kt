@@ -324,18 +324,15 @@ class AndroidUIE2E {
 
     // The feed is the user's: off by default in debug builds (release builds read Elarni's releases) and https only. Its notice installs nothing, and Not now hides that version.
     @Test fun updateNoticeFollowsTheFeedTheUserSets() {
-        // A GitHub reply's own url is its API address; the notice links to html_url.
-        assertEquals("0.4.1" to "https://github.com/o/elarni/releases/tag/v0.4.1", UpdateCheck.parse(
-            """{"url":"https://api.github.com/repos/o/elarni/releases/1","tag_name":"v0.4.1","html_url":"https://github.com/o/elarni/releases/tag/v0.4.1"}"""))
-        assertNull(UpdateCheck.parse("""{"version":"0.4.0","url":"http://mirror.example/"}"""))
-        assertEquals(0, UpdateCheck.compare("0.3.6", "0.3.6+9")); assertNull(UpdateCheck.compare("0.4.0-beta", "0.3.6"))
-        assertTrue(UpdateCheck.compare("0.3.10", "0.3.9")!! > 0)
         val fetched = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val network = UpdateCheck.fetch
-        // The real fetch reaches the fetcher, which asks about a loopback feed instead of reading it; an unprepared call failed before that.
+        val network = UpdateCheck.check
+        // The real check reaches checkUpdate in the core, which refuses a loopback feed instead of reading it.
         val reply = runCatching { network("https://127.0.0.1:9/feed.json") }.exceptionOrNull()
-        assertTrue("$reply", reply is org.json.JSONException)
-        UpdateCheck.fetch = { url -> fetched.add(url); """{"version":"999.0.0","url":"https://mirror.example/elarni/"}""" }
+        assertTrue("$reply", reply is AppFailure)
+        UpdateCheck.check = { url ->
+            fetched.add(url)
+            obj("version" to "999.0.0", "url" to "https://mirror.example/elarni/", "newer" to true)
+        }
         val prefs = ui.activity.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE)
         prefs.edit().remove("dismissedUpdate").commit()
         try {
@@ -366,21 +363,21 @@ class AndroidUIE2E {
             ui.waitForIdle()
             ui.onNodeWithText("Elarni 999.0.0 is available").assertDoesNotExist()
             assertEquals(1, fetched.size)
-        } finally { UpdateCheck.fetch = network }
+        } finally { UpdateCheck.check = network }
     }
 
     // A feed that lists the release's files lets Elarni install it: by itself only with no screen of the app showing, on Install otherwise.
     // A release the core refuses, or Android does, keeps the link to its page.
     @Test fun updateInstallsTheReleaseItsFeedLists() {
-        fun reply(version: String) = """{"tag_name":"v$version","html_url":"https://github.com/o/elarni/releases/tag/v$version","assets":[
-            {"name":"Elarni-$version-1-android-arm64.apk","browser_download_url":"https://github.com/o/elarni/releases/download/v$version/Elarni-$version-1-android-arm64.apk"},
-            {"name":"SHA256SUMS","browser_download_url":"http://github.com/o/elarni/releases/download/v$version/SHA256SUMS"},{"name":"notes"}]}"""
-        // Only https files count.
-        assertEquals("""[{"name":"Elarni-998.0.0-1-android-arm64.apk","url":"https://github.com/o/elarni/releases/download/v998.0.0/Elarni-998.0.0-1-android-arm64.apk"}]""",
-            UpdateCheck.assets(reply("998.0.0")).toString().replace("\\/", "/"))
-        assertEquals("""[{"name":"a.apk","url":"https://mirror.example/a.apk"}]""",
-            UpdateCheck.assets("""{"version":"1.0.0","url":"https://mirror.example/","assets":[{"name":"a.apk","url":"https://mirror.example/a.apk"}]}""").toString().replace("\\/", "/"))
-        assertEquals(0, UpdateCheck.assets("""{"version":"1.0.0","url":"https://mirror.example/"}""").length())
+        fun reply(version: String) = obj(
+            "version" to version,
+            "url" to "https://github.com/o/elarni/releases/tag/v$version",
+            "newer" to true,
+            "assets" to JSONArray().put(obj(
+                "name" to "Elarni-$version-1-android-arm64.apk",
+                "url" to "https://github.com/o/elarni/releases/download/v$version/Elarni-$version-1-android-arm64.apk"
+            ))
+        )
         val app = ui.activity.application as ElarniApplication
         val prefs = ui.activity.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE)
         // The mark that brings the connection back counts once, and only for the update it was set for.
@@ -389,17 +386,24 @@ class AndroidUIE2E {
         prefs.edit().putLong("reconnectAfterUpdate", System.currentTimeMillis() - 3_600_000).commit()
         assertFalse(UpdateCheck.reconnects(app))
         prefs.edit().remove("dismissedUpdate").remove("failedUpdate").commit()
-        val (network, download, install) = Triple(UpdateCheck.fetch, UpdateCheck.download, UpdateCheck.install)
+        val (network, download, install) = Triple(UpdateCheck.check, UpdateCheck.download, UpdateCheck.install)
         val (allowed, unmetered) = UpdateCheck.allowed to UpdateCheck.unmetered
+        // The real downloadUpdate reports a permanent refusal as {"refused": ...} so Native.call does not mask it.
+        val probeDirectory = File(app.cacheDir, "update-refusal-check")
+        try { assertEquals("update_unsigned", download(JSONArray(), probeDirectory).string("refused")) }
+        finally { probeDirectory.deleteRecursively() }
         val downloads = java.util.concurrent.CopyOnWriteArrayList<String>()
         val installs = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
         val version = java.util.concurrent.atomic.AtomicReference("998.0.0")
-        UpdateCheck.fetch = { reply(version.get()) }
+        UpdateCheck.check = { reply(version.get()) }
         UpdateCheck.download = { assets, directory ->
             val name = assets.getJSONObject(0).getString("name")
             downloads.add(name)
-            if (version.get() != "998.0.0") throw AppFailure("update_signature_invalid")
-            directory.mkdirs(); java.io.File(directory, name).writeText("apk"); name
+            if (version.get() != "998.0.0") obj("refused" to "update_signature_invalid")
+            else {
+                directory.mkdirs(); File(directory, name).writeText("apk")
+                obj("version" to version.get(), "name" to name)
+            }
         }
         UpdateCheck.install = { _, apk, quiet -> assertEquals("apk", apk.readText()); installs.add(quiet) }
         UpdateCheck.allowed = { true }; UpdateCheck.unmetered = { false }
@@ -435,16 +439,22 @@ class AndroidUIE2E {
             ui.waitUntil(5000) { ui.onAllNodesWithText("Android did not install the update. Download it from the release page.").fetchSemanticsNodes().isNotEmpty() }
             ui.onNode(hasText("Download") and hasClickAction()).assertExists()
             assertEquals("998.0.0", prefs.getString("failedUpdate", ""))
-            // A release the core refuses is downloaded once, on an unmetered network by itself, and keeps the link.
+            // A release the core refuses is downloaded once, on an unmetered network by itself, clears installable, and keeps the link.
             UpdateCheck.foreground = true; UpdateCheck.unmetered = { true }; version.set("999.5.0")
             call("settings", obj("settings" to obj("updateFeedURL" to "https://mirror.example/other.json")))
             ui.waitUntil(5000) { ui.onAllNodesWithText("Elarni 999.5.0 is available").fetchSemanticsNodes().isNotEmpty() }
             ui.waitUntil(5000) { downloads.size == 2 && ui.onAllNodes(hasText("Download") and hasClickAction()).fetchSemanticsNodes().isNotEmpty() }
+            assertFalse(UpdateCheck.installable.value)
             ui.onNode(hasText("Install") and hasClickAction()).assertDoesNotExist()
-            runBlocking { UpdateCheck.prepare(app, true); UpdateCheck.installNow(app) }
+            runBlocking {
+                UpdateCheck.refresh("https://mirror.example/other-again.json")
+                UpdateCheck.prepare(app, true)
+                UpdateCheck.installNow(app)
+            }
+            assertFalse(UpdateCheck.installable.value)
             assertEquals(2, downloads.size); assertEquals(started, installs.size)
         } finally {
-            UpdateCheck.fetch = network; UpdateCheck.download = download; UpdateCheck.install = install
+            UpdateCheck.check = network; UpdateCheck.download = download; UpdateCheck.install = install
             UpdateCheck.allowed = allowed; UpdateCheck.unmetered = unmetered; UpdateCheck.foreground = true
             prefs.edit().remove("failedUpdate").commit()
             java.io.File(app.filesDir, "update").deleteRecursively()

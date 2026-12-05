@@ -3,7 +3,6 @@ package update
 import (
 	"context"
 	"errors"
-	"net/url"
 	"os"
 	"path/filepath"
 )
@@ -26,7 +25,13 @@ type Request struct {
 // that is set. It fails on a body of more than limit bytes.
 type Fetch func(ctx context.Context, address string, limit int64, destination string) ([]byte, error)
 
-var errUnsigned = errors.New("update_unsigned")
+var (
+	errUnsigned = errors.New("update_unsigned")
+	// Local directory creation or staging writes can fail transiently (e.g. disk full)
+	// and must stay retryable rather than permanently refusing a valid signed release.
+	errStorage      = errors.New("assets_unavailable")
+	writeUpdateFile = os.WriteFile
+)
 
 // Download leaves the release's package for this install in request.Directory, beside the
 // signed sums that vouch for it, where Staged and Stage find them. A release that is unsigned,
@@ -34,7 +39,7 @@ var errUnsigned = errors.New("update_unsigned")
 // was already present and the failure was a transient fetch error. A package an earlier run
 // downloaded is kept as it is.
 func Download(ctx context.Context, request Request, current string, fetch Fetch) (Package, error) {
-	if !filepath.IsAbs(request.Directory) || len(request.Assets) > 1000 {
+	if !filepath.IsAbs(request.Directory) || len(request.Assets) > MaxAssets {
 		return Package{}, errInvalid
 	}
 	return download(ctx, request, current, fetch)
@@ -43,7 +48,7 @@ func Download(ctx context.Context, request Request, current string, fetch Fetch)
 func download(ctx context.Context, request Request, current string, fetch Fetch) (Package, error) {
 	address := func(name string) string {
 		for _, asset := range request.Assets {
-			if target, err := url.Parse(asset.URL); asset.Name == name && err == nil && target.Scheme == "https" && target.Host != "" {
+			if asset.Name == name && isHTTPSURL(asset.URL) {
 				return asset.URL
 			}
 		}
@@ -76,7 +81,7 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 		return Package{}, errMissing
 	}
 	if err := os.MkdirAll(request.Directory, 0o700); err != nil {
-		return Package{}, errInvalid
+		return Package{}, errStorage
 	}
 	tempPath := filepath.Join(request.Directory, ".download-"+found.Name)
 	_ = os.Remove(tempPath)
@@ -87,7 +92,7 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 		}
 		return Package{}, err
 	}
-	if err := found.CheckFile(tempPath); err != nil {
+	if err := found.checkFileDigest(tempPath); err != nil {
 		_ = os.Remove(tempPath)
 		if _, stagedErr := Staged(request.Directory, request.Kind, current); stagedErr != nil {
 			clearDirectory(request.Directory)
@@ -98,13 +103,13 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 	path := filepath.Join(request.Directory, found.Name)
 	if err := os.Rename(tempPath, path); err != nil {
 		clearDirectory(request.Directory)
-		return Package{}, errInvalid
+		return Package{}, errStorage
 	}
 	// The signed sums come last: Staged finds nothing until the package is whole.
 	for name, data := range map[string][]byte{SumsName: sums, SignatureName: signature} {
-		if err := os.WriteFile(filepath.Join(request.Directory, name), data, 0o600); err != nil {
+		if err := writeUpdateFile(filepath.Join(request.Directory, name), data, 0o600); err != nil {
 			clearDirectory(request.Directory)
-			return Package{}, errInvalid
+			return Package{}, errStorage
 		}
 	}
 	return found, nil

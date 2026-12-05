@@ -257,6 +257,7 @@ struct NativeControlChecks {
     await record("duplicateManagersRepairAndInvalidCacheCheck") { try await duplicateManagersRepairAndInvalidCacheCheck(defaults: defaults) }
     await record("icmpKillSwitchGuardAndSettingsRestartCheck") { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
     await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
+    await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
 
     currentCheck = "icmpProbeChecks"
 
@@ -277,7 +278,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("40 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("41 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -666,6 +667,110 @@ struct NativeControlChecks {
       throw Failure(message: "makePlan(settings:) did not apply override settings to coreFailover: \(String(describing: overrideFailover))")
     }
     print("PASS oversized per-app settings and TunnelPlan payloads over 64 KiB are rejected before save/connect")
+  }
+
+  static func routingExplainCheck(defaults: UserDefaults) async throws {
+    func varint(_ value: Int) -> [UInt8] {
+      var n = value, out: [UInt8] = []
+      while n >= 0x80 { out.append(UInt8((n & 0x7f) | 0x80)); n >>= 7 }
+      out.append(UInt8(n))
+      return out
+    }
+    func bytesField(_ field: Int, _ body: [UInt8]) -> [UInt8] { varint(field << 3 | 2) + varint(body.count) + body }
+    func intField(_ field: Int, _ value: Int) -> [UInt8] { varint(field << 3) + varint(value) }
+    let sitesData = Data(bytesField(1,
+      bytesField(1, Array("YOUTUBE".utf8)) +
+      bytesField(2, intField(1, 3) + bytesField(2, Array("yt.be".utf8))) +
+      bytesField(2, intField(1, 2) + bytesField(2, Array("youtube.ru".utf8))) +
+      bytesField(2, intField(1, 2) + bytesField(2, Array("youtube.com".utf8)))))
+    let networksData = Data(bytesField(1,
+      bytesField(1, Array("DIRECT".utf8)) +
+      bytesField(2, bytesField(1, [77, 88, 0, 0]) + intField(2, 18))))
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-explain-\(UUID())")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sitesURL = dir.appendingPathComponent("geosite.original.dat")
+    let networksURL = dir.appendingPathComponent("geoip.original.dat")
+    try sitesData.write(to: sitesURL)
+    try networksData.write(to: networksURL)
+
+    // Catalog and OS VPN preferences are unavailable; explain must still answer (Invariant I4).
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { throw SubscriptionError.invalidCatalog },
+      loadPreferences: { throw NSError(domain: NEVPNErrorDomain, code: 5) })
+    defer { withExtendedLifetime(controller) {} }
+
+    let files: [String: Any] = ["sites": sitesURL.path, "networks": networksURL.path]
+    let profileObject: [String: Any] = [
+      "Name": "Explain Check",
+      "RouteOrder": "block-direct-proxy",
+      "DirectSites": ["domain:ru", "lkfl2.nalog.ru"],
+      "DirectIp": ["geoip:direct"],
+      "ProxySites": ["geosite:youtube"],
+      "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
+      "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8",
+    ]
+    let profile = String(data: try JSONSerialization.data(withJSONObject: profileObject), encoding: .utf8)!
+
+    let overview = try await messenger.call("routingOverview",
+      arguments: ["profile": profile, "files": files, "serverCarriesUdp": true])
+    let groups = overview["groups"] as? [[String: Any]] ?? []
+    let directRules = groups.first?["rules"] as? [[String: Any]] ?? []
+    let overlaps = overview["overlaps"] as? [[String: Any]] ?? []
+    guard overview["schemaVersion"] as? Int == 1,
+          groups.count == 2,
+          directRules.count == 3,
+          directRules[1]["plain"] as? Bool == true,
+          overlaps.count == 1, overlaps[0]["rule"] as? String == "geosite:youtube" else {
+      throw Failure(message: "routingOverview reply mismatch: \(overview)")
+    }
+
+    let check = try await messenger.call("routingCheck", arguments: [
+      "profile": profile, "files": files, "target": "youtube.ru",
+      "routes": ["included": ["0.0.0.0/0", "::/0"], "excluded": ["192.168.0.0/16"], "includeAll": false],
+    ])
+    guard check["schemaVersion"] as? Int == 1,
+          (check["target"] as? [String: Any])?["name"] as? String == "youtube.ru",
+          (check["hit"] as? [String: Any])?["rule"] as? String == "domain:ru",
+          ((check["alsoMatch"] as? [[String: Any]])?.first?["rule"] as? String) == "geosite:youtube" else {
+      throw Failure(message: "routingCheck reply mismatch: \(check)")
+    }
+
+    let lists = try await messenger.call("routingLists", arguments: ["files": files])
+    guard ((lists["sites"] as? [[String: Any]])?.first?["rule"] as? String) == "geosite:youtube",
+          ((lists["networks"] as? [[String: Any]])?.first?["rule"] as? String) == "geoip:direct" else {
+      throw Failure(message: "routingLists reply mismatch: \(lists)")
+    }
+
+    let entries = try await messenger.call("routingEntries",
+      arguments: ["files": files, "rule": "geosite:youtube", "limit": 2])
+    guard entries["count"] as? Int == 3,
+          entries["examples"] as? [String] == ["yt.be", "youtube.ru"] else {
+      throw Failure(message: "routingEntries reply mismatch: \(entries)")
+    }
+
+    let described = try await messenger.call("routingDescribe",
+      arguments: ["rule": "ext-ip:custom.dat:ru", "files": files])
+    guard described["form"] as? String == "extFile",
+          described["file"] as? String == "custom.dat",
+          described["kind"] as? String == "networks" else {
+      throw Failure(message: "routingDescribe reply mismatch: \(described)")
+    }
+
+    for (method, args, expectedCode) in [
+      ("routingOverview", ["profile": "{bad"] as [String: Any], "invalid_routing"),
+      ("routingCheck", ["profile": "{bad", "target": "example.com"] as [String: Any], "invalid_routing"),
+      ("routingEntries", ["rule": "domain:ru"] as [String: Any], "not_a_list_rule"),
+      ("routingOverview", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
+    ] {
+      do {
+        _ = try await messenger.call(method, arguments: args)
+        throw Failure(message: "\(method) unexpectedly succeeded for error case \(expectedCode)")
+      } catch let failure as Failure where failure.message == "\(method): \(expectedCode)" {}
+    }
+    print("PASS macOS routing explain channel runs all five elarni-domain operations without catalog and maps errors")
   }
 
   // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
@@ -4193,9 +4298,16 @@ struct NativeControlChecks {
     func site(_ code: String, _ domain: String) -> Data {
       field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
     }
-    store.routing.fetchGeofile = { _, _, file in
-      try (site("TEST", "example.com") + site("UNUSED", "unused.example")).write(to: file)
-      return (true, nil)
+    let seedHex = String(repeating: "0", count: 64)
+    let seedDir = directory.appendingPathComponent("routing/Assets/\(seedHex)", isDirectory: true)
+    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    store.routing.prepareRoutingAssets = { request in
+      var seeded = request
+      seeded["previous"] = seedHex
+      seeded["refresh"] = false
+      return try await RoutingResourceFetcher.prepareRoutingAssets(seeded)
     }
     try store.routing.importProvider(#"{"Name":"Asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: other.subscription)

@@ -87,13 +87,18 @@ internal fun ruleLabelText(label: PathLabel) = when (label.kind) {
     "tld" -> tr(R.string.all_tld_sites, label.value)
     else -> label.value
 }
+/** A rule's name as a chip shows it, wrapping inverted geoip lists as "Not <name>". */
+internal fun ruleLabelText(rule: PathRule): String {
+    val base = ruleLabelText(rule.label)
+    return if (rule.inverted && rule.listKind != null) tr(R.string.routing_outside, base) else base
+}
 /** What a list rule holds, with its size when its file is read; null for a rule that names no list. */
 internal fun ruleSize(rule: PathRule): String? = when (rule.listKind) {
     "sites" -> rule.count?.let { trPlural(R.plurals.routing_sites_count, it, formatted(it)) } ?: tr(R.string.routing_sites_kind)
     "networks" -> rule.count?.let { trPlural(R.plurals.routing_networks_count, it, formatted(it)) } ?: tr(R.string.routing_networks_kind)
     else -> null
 }
-internal fun ruleName(rule: PathRule) = ruleSize(rule)?.let { tr(R.string.routing_list_label, ruleLabelText(rule.label), it) } ?: ruleLabelText(rule.label)
+internal fun ruleName(rule: PathRule) = ruleSize(rule)?.let { tr(R.string.routing_list_label, ruleLabelText(rule), it) } ?: ruleLabelText(rule)
 internal fun listName(url: String) = tr(R.string.routing_managed_list, runCatching { java.net.URI(url).host }.getOrNull()?.takeIf(String::isNotEmpty) ?: url)
 /** A rule a check names: a downloaded list by its host, a profile rule by its name. */
 private fun checkedName(rule: String, overview: PathOverview?) =
@@ -709,7 +714,7 @@ private fun problemOf(route: JSONObject) = when {
         // The ringed rule comes first, out of "N more".
         val chips = group.rules.map { rule ->
             val ring = inLane && rule.text == marked.rule
-            ChipSpec(rule.text, ruleLabelText(rule.label), ruleSize(rule), ring = ring, dim = inLane && !ring, overlap = overview.overlaps[group.action to rule.text])
+            ChipSpec(rule.text, ruleLabelText(rule), ruleSize(rule), ring = ring, dim = inLane && !ring, overlap = overview.overlaps[group.action to rule.text])
         }.sortedByDescending { it.ring }
         Lane({ Outcome(group.action) }, chips, laneDim, "routing-lane-${group.action.name.lowercase()}")
     }

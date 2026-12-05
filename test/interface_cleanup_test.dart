@@ -12,6 +12,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'elarni_app_test.dart'
     show openRoutingOverview, openSettings, selectCategory, showRoutingProfile;
 import 'support/fake_tunnel_control.dart';
+import 'support/routing_explain_fixture.dart';
 
 const routingFixture = RoutingSnapshot(
   profiles: [
@@ -40,6 +41,10 @@ const routingFixture = RoutingSnapshot(
 );
 
 class EditableRoutingControl extends FakeTunnelControl {
+  EditableRoutingControl() {
+    explainHandler = editorDraftOverview;
+  }
+
   String? savedRouting;
 
   @override
