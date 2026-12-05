@@ -296,6 +296,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Security and supply-chain alerts: updated `Vendor/libXray` to `github.com/pion/dtls/v3` `v3.1.14`
+  (clearing `CVE-2026-135389` and `CVE-2026-135390`), aligned all Go vendor module manifests on Go
+  1.27.4 with `golang.org/x/crypto` `v0.60.0`, `golang.org/x/net` `v0.63.0`, `golang.org/x/text`
+  `v0.44.0`, and `github.com/klauspost/compress` `v1.20.2`, replaced yanked `pin-project-lite`
+  `0.2.17` with `0.2.19` in `Cargo.lock`, and sanitized response headers in
+  `macos/Checks/SubscriptionFixture.py` against HTTP response splitting.
 - Android: update feed checks now run through the core (`checkUpdate`) instead of the subscription
   fetcher, using the core's strict `X.Y.Z` version comparison and HTTPS/private-address rules;
   permanent update download refusals (`update_*` and `approval_required`) are now returned as
