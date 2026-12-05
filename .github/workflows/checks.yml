@@ -41,6 +41,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # A fork's pull request gets the base branch's scripts/check-changed: this step picks the runners, and a
+          # fork's own copy could send its code to a self-hosted one.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && github.event.pull_request.base.sha || '' }}
           sparse-checkout: scripts/check-changed
           sparse-checkout-cone-mode: false
       - id: files

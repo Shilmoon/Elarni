@@ -150,7 +150,9 @@ def run_native(directory, command):
     before = set(reports.iterdir()) if reports.is_dir() else set()
     if command[:1] == ['python']:
         command = [sys.executable, *command[1:]]
-    code = subprocess.run(command, cwd=directory, env=dict(os.environ, GOFLAGS='-count=1')).returncode
+    # The checks run this script's own tests, which must not find the runner's checkout or wait for its locks.
+    env = {key: value for key, value in os.environ.items() if key not in ('ELARNI_LINUX_NATIVE', 'ELARNI_LINUX_NATIVE_LOCKS')}
+    code = subprocess.run(command, cwd=directory, env=dict(env, GOFLAGS='-count=1')).returncode
     results.mkdir(parents=True, exist_ok=True)
     for report in sorted(set(reports.iterdir()) - before if reports.is_dir() else ()):
         shutil.copytree(report, results / report.name, dirs_exist_ok=True)

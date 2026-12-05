@@ -185,9 +185,11 @@ class ContainerTurns(unittest.TestCase):
         locks = [self.root.parent / 'slot-1.lock', self.root.parent / 'slot-2.lock']
         probe = '; '.join(f"python3 -c 'import fcntl, sys; fcntl.flock(open(sys.argv[1], \"a\"), fcntl.LOCK_EX | fcntl.LOCK_NB)' {lock} "
                           f'&& echo free >> ../seen || echo held >> ../seen' for lock in locks)
+        # The checks (this file among them) see neither the runner's checkout nor its locks.
+        probe += '; echo "${ELARNI_LINUX_NATIVE:-unset} ${ELARNI_LINUX_NATIVE_LOCKS:-unset}" >> ../seen'
         result = self.native(probe, ELARNI_LINUX_NATIVE_LOCKS=os.pathsep.join(map(str, locks)))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.root.parent / 'seen').read_text().split(), ['held', 'held'])
+        self.assertEqual((self.root.parent / 'seen').read_text().split(), ['held', 'held', 'unset', 'unset'])
 
     def test_a_memory_cap_below_8g_gives_the_desktop_flow_its_shard_count(self):
         for memory, shards in (('4g', '2'), (None, None), ('17g', None)):

@@ -51,7 +51,8 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           required_jobs=(
             "checks passed"
-            "linux checks and release"
+            "linux checks"
+            "linux release"
             "windows-2022 checks and release"
             "macos-15 checks"
             "macos-15 release"
