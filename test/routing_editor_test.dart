@@ -620,6 +620,9 @@ void main() {
       final draft = RoutingEditorDraft();
       await tester.binding.setSurfaceSize(const Size(1100, 800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
+      final explain = RoutingExplainClient(
+        StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+      );
       String? saved;
       await tester.pumpWidget(
         MaterialApp(
@@ -629,6 +632,8 @@ void main() {
               child: RoutingEditor(
                 json: jsonEncode(value),
                 draft: draft,
+                explain: explain,
+                overviewSettle: Duration.zero,
                 onSave: (result) async {
                   saved = result;
                   return true;
