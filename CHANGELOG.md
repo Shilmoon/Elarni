@@ -6,6 +6,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: the Windows desktop-flow tests split across shards one test at a time, not in runs of
+  neighbours, so the slow failover tests no longer share one shard; its longest shard went from 3:40 to 1:33.
 - macOS and iOS now prepare, reduce, and retire routing geodata assets through `libXray`'s shared
   `prepareRoutingAssets` and `retireRoutingAssets` invoke methods using the single-directory 64-hex
   asset layout (`<rev>/geo*.original.dat`) and canonical `reductionStatus` values, migrating legacy
