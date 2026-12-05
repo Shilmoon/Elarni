@@ -65,7 +65,7 @@ class GoTestRetry(unittest.TestCase):
                      test(PKG, 'TestB', 'pass') + package(PKG, 'pass', 'ok  \tgithub.com/xtls/libxray/xray\t10s')]
         code, output = self.run_main('-tags=elarni_recording', './Vendor/libXray/xray', './Vendor/libXray/dns')
         self.assertEqual(code, 0)
-        self.assertEqual(self.calls[1], ['-tags=elarni_recording', '-run=^(TestB)$', PKG])
+        self.assertEqual(self.calls[1], ['-tags=elarni_recording', '-count=1', '-run=^(TestB)$', PKG])
         # The first failure stays in the log, where flaky-report reads its name.
         self.assertIn('    b_test.go:7: late\n--- FAIL: TestB (10.6s)\n', output)
         self.assertIn('FLAKY TestB: failed in github.com/xtls/libxray/xray, then passed when rerun\n', output)
@@ -85,7 +85,7 @@ class GoTestRetry(unittest.TestCase):
                      test(PKG, 'TestD', 'pass') + package(PKG, 'pass')]
         code, output = self.run_main('./Vendor/libXray/xray')
         self.assertEqual(code, 0)
-        self.assertEqual(self.calls[1], ['-run=^(TestD)$', PKG])
+        self.assertEqual(self.calls[1], ['-count=1', '-run=^(TestD)$', PKG])
         self.assertIn('    --- FAIL: TestD/quic', output)
 
     def test_a_build_failure_is_not_rerun(self):
@@ -104,7 +104,7 @@ class GoTestRetry(unittest.TestCase):
                      package(PKG, 'pass', 'ok  \tgithub.com/xtls/libxray/xray\t30s')]
         code, output = self.run_main('-race', './Vendor/libXray/xray')
         self.assertEqual(code, 0)
-        self.assertEqual(self.calls[1], ['-race', PKG])
+        self.assertEqual(self.calls[1], ['-race', '-count=1', PKG])
         self.assertIn('panic: test timed out', output)
         self.assertIn('FLAKY github.com/xtls/libxray/xray: failed, then passed when rerun', output)
 
@@ -133,6 +133,47 @@ class GoTestRetry(unittest.TestCase):
         code, _ = self.run_main('./Vendor/libXray/xray')
         self.assertEqual(code, 1)
 
+
+    def test_a_data_race_fails_even_when_the_rerun_is_clean(self):
+        self.runs = [test(PKG, 'TestA', 'fail', 'WARNING: DATA RACE', '--- FAIL: TestA (0.0s)') + package(PKG, 'fail'),
+                     test(PKG, 'TestA', 'pass') + package(PKG, 'pass')]
+        code, output = self.run_main('-race', './Vendor/libXray/xray')
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn('data race', output)
+
+    def test_a_run_cut_short_is_not_rerun_into_a_pass(self):
+        # go test killed while another package ran: that package never reported.
+        self.runs = [test(PKG, 'TestA', 'fail') + package(PKG, 'fail') + [{'Package': OTHER, 'Action': 'start'}],
+                     test(PKG, 'TestA', 'pass') + package(PKG, 'pass')]
+        self.module.last_exit = lambda: -9
+        code, _ = self.run_main('./Vendor/libXray/xray', './Vendor/libXray/dns')
+        self.assertNotEqual(code, 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_package_that_timed_out_after_a_failed_test_reruns_whole(self):
+        self.runs = [test(PKG, 'TestA', 'fail') + [{'Package': PKG, 'Test': 'TestB', 'Action': 'run'}]
+                     + package(PKG, 'fail', 'panic: test timed out after 10m0s'),
+                     test(PKG, 'TestA', 'pass') + [{'Package': PKG, 'Test': 'TestB', 'Action': 'run'}] + package(PKG, 'fail')]
+        code, output = self.run_main('./Vendor/libXray/xray')
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls[1], ['-count=1', PKG])
+        self.assertNotIn('FLAKY', output)
+
+    def test_each_rerun_test_must_pass_and_each_that_does_is_flaky(self):
+        self.runs = [test(PKG, 'TestA', 'fail') + test(PKG, 'TestB', 'fail') + test(PKG, 'TestC', 'fail') + package(PKG, 'fail'),
+                     test(PKG, 'TestA', 'pass') + test(PKG, 'TestB', 'skip') + test(PKG, 'TestC', 'fail') + package(PKG, 'fail')]
+        code, output = self.run_main('./Vendor/libXray/xray')
+        self.assertEqual(code, 1)
+        self.assertIn('FLAKY TestA:', output)
+        self.assertNotIn('FLAKY TestB', output)
+        self.assertNotIn('FLAKY TestC', output)
+
+    def test_a_skip_on_the_rerun_does_not_clear_a_failure(self):
+        self.runs = [test(PKG, 'TestA', 'fail') + package(PKG, 'fail'), test(PKG, 'TestA', 'skip') + package(PKG, 'pass')]
+        code, output = self.run_main('./Vendor/libXray/xray')
+        self.assertEqual(code, 1)
+        self.assertNotIn('FLAKY', output)
 
 if __name__ == '__main__':
     unittest.main()

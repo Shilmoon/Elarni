@@ -4,10 +4,11 @@
 Usage: go-test-retry [go test flags...] packages...   (flags as -name=value; anything not starting with - is a package)
 
 Prints what plain `go test` prints (a failed test's or package's output, each package's result) from `go test -json`. A failed
-package is run again with -run naming only its failed top-level tests, or whole when it failed outside a test (a
-panic in TestMain, a timeout). A build failure, or more than MOST_RERUNS failed tests, is not run again: that is a
-breakage, not a timing slip. Each test that passes on its rerun prints `FLAKY <test>: ...`, which CI turns into a
-warning and scripts/flaky-report ranks; a test that fails twice fails the run, and both failures stay in the log.
+package is run again (-count=1) with -run naming only its failed top-level tests, or whole when it failed outside a
+test or a test panicked or never ended (a panic in TestMain, a timeout). A build failure, a data race, a go test that
+died or left a package without a result, or more than MOST_RERUNS failures, is not run again: that is a breakage, not a
+timing slip. Each test that passes on its rerun prints `FLAKY <test>: ...`, which CI turns into a warning and
+scripts/flaky-report ranks; a test that fails or skips on its rerun fails the run, and both results stay in the log.
 """
 import json
 import os
@@ -42,66 +43,93 @@ def emit(text):
 
 
 def run(arguments):
-    """Run once; return the failed top-level tests per package, the packages that failed outside a test, the
-    packages whose build failed, and whether any failure was seen at all."""
+    """Run once; return each top-level test's result, the failed tests per package, the packages to rerun whole
+    (failed outside a test, or with a test that panicked or never ended), and why a rerun would hide a breakage:
+    a build failure, a data race, a package that never reported."""
     held = {}  # (package, top-level test) -> its output, printed only if it fails
-    failed, broke, built, seen = {}, set(), set(), False
+    outcomes, failed, whole, broken, running, seen = {}, {}, set(), [], set(), False
     for event in go_test(arguments):
         if isinstance(event, str):
             emit(event)
             continue
         action, package, name = event.get('Action'), event.get('Package', ''), event.get('Test')
+        text = event.get('Output', '')
+        if 'WARNING: DATA RACE' in text and 'a data race' not in broken:
+            broken.append('a data race')
+        if text.startswith('panic: '):
+            whole.add(package)
         if action == 'build-output':
-            emit(event.get('Output', ''))
+            emit(text)
         elif name:
             top = name.split('/', 1)[0]
             if action == 'output':
-                held.setdefault((package, top), []).append(event.get('Output', ''))
+                held.setdefault((package, top), []).append(text)
+            elif name == top and action == 'run':
+                running.add((package, top))
             elif name == top and action in ('pass', 'skip', 'fail'):
+                running.discard((package, top))
+                outcomes[package, top] = action
                 lines = held.pop((package, top), [])
                 if action == 'fail':
                     emit(''.join(lines))
                     failed.setdefault(package, []).append(top)
+        elif action == 'start':
+            running.add((package, None))
         elif action == 'output':
-            held.setdefault((package, None), []).append(event.get('Output', ''))
-        elif action in ('pass', 'skip'):
+            held.setdefault((package, None), []).append(text)
+        elif action in ('pass', 'skip', 'fail'):
+            running.discard((package, None))
+            outcomes[package, None] = action
+        if not name and action in ('pass', 'skip'):
             # A package that passed shows only its result line, as go test without -v does.
             emit(''.join(line for line in held.pop((package, None), []) if line.startswith(('ok ', '? '))))
-        elif action == 'fail':
+        elif not name and action == 'fail':
             seen = True
             # Output of a test that never reported (a panic or timeout inside it) belongs to this failure.
             for key in [key for key in held if key[0] == package]:
                 emit(''.join(held.pop(key)))
             if event.get('FailedBuild'):
-                built.add(package)
-            elif package not in failed:
-                broke.add(package)
+                broken.append(f'a build failure in {package}')
+            elif package not in failed or any(key[0] == package for key in running):
+                whole.add(package)
     for lines in held.values():
         emit(''.join(lines))
-    return failed, broke, built, seen or bool(failed)
+    broken += [f'no result from {package}' for package, test in sorted(running, key=str) if test is None]
+    if last_exit() not in (0, 1):
+        broken.append(f'go test ended with status {last_exit()}')
+    whole = {package for package in whole if outcomes.get((package, None)) == 'fail'}
+    return outcomes, failed, whole, broken, seen or bool(failed)
 
 
 def main(argv):
     flags = [argument for argument in argv if argument.startswith('-')]
-    failed, broke, built, seen = run(argv)
+    _, failed, whole, broken, seen = run(argv)
+    if broken:
+        emit(f"not rerun: {', '.join(broken)}\n")
+        return last_exit() or 1
     if not seen:
         return last_exit()
-    if built:
-        return 1
-    count = sum(map(len, failed.values())) + len(broke)
+    count = sum(map(len, failed.values())) + len(whole - {*failed})
     if count > MOST_RERUNS:
         emit(f'{count} failed tests or packages: a breakage, not rerun\n')
         return 1
     status = 0
-    for package in [*failed, *sorted(broke)]:
-        tests = failed.get(package)
-        selection = [f"-run=^({'|'.join(tests)})$"] if tests else []
-        emit(f"--- rerunning {' '.join(tests) if tests else 'the whole package'} in {package}\n")
-        _, _, again_built, again_seen = run([*flags, *selection, package])
-        if again_seen or again_built or last_exit():
+    for package in [*failed, *sorted(whole - {*failed})]:
+        tests = failed.get(package, [])
+        # -count=1: go caches a passing -run, and would replay it instead of running the test again.
+        selection = [] if package in whole else [f"-run=^({'|'.join(tests)})$"]
+        emit(f"--- rerunning {'the whole package' if package in whole else ' '.join(tests)} in {package}\n")
+        outcomes, _, _, broken, again_seen = run([*flags, '-count=1', *selection, package])
+        clean = not (broken or again_seen or last_exit()) and outcomes.get((package, None)) == 'pass'
+        passed = [test for test in tests if outcomes.get((package, test)) == 'pass']
+        if not clean or len(passed) < len(tests):
+            emit(f'failed again: {package}\n')
             status = 1
-            continue
-        for name in tests or [package]:
+        # A test named in the rerun that passed was flaky, whatever the others did; a whole package, only if it passed.
+        names = passed
+        if package in whole:
+            names = (tests or [package]) if clean and len(passed) == len(tests) else []
+        for name in names:
             emit(f'FLAKY {name}: failed{" in " + package if tests else ""}, then passed when rerun\n')
     return status
 
