@@ -125,11 +125,9 @@ def main(argv):
         if not clean or len(passed) < len(tests):
             emit(f'failed again: {package}\n')
             status = 1
-        # A test named in the rerun that passed was flaky, whatever the others did; a whole package, only if it passed.
-        names = passed
-        if package in whole:
-            names = (tests or [package]) if clean and len(passed) == len(tests) else []
-        for name in names:
+        # A failed test that passed on its rerun was flaky, whatever the others did; a package that failed outside
+        # its tests, only if it passed whole.
+        for name in passed or ([package] if clean and not tests else []):
             emit(f'FLAKY {name}: failed{" in " + package if tests else ""}, then passed when rerun\n')
     return status
 

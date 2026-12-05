@@ -158,7 +158,9 @@ class GoTestRetry(unittest.TestCase):
         code, output = self.run_main('./Vendor/libXray/xray')
         self.assertEqual(code, 1)
         self.assertEqual(self.calls[1], ['-count=1', PKG])
-        self.assertNotIn('FLAKY', output)
+        # TestA recovered; the package timed out again and fails the run.
+        self.assertIn('FLAKY TestA:', output)
+        self.assertNotIn('FLAKY github.com', output)
 
     def test_each_rerun_test_must_pass_and_each_that_does_is_flaky(self):
         self.runs = [test(PKG, 'TestA', 'fail') + test(PKG, 'TestB', 'fail') + test(PKG, 'TestC', 'fail') + package(PKG, 'fail'),
