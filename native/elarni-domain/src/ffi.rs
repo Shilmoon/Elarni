@@ -339,10 +339,14 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 );
             };
             if envelope.operation == "profileEndpoints" {
-                match crate::profile::profile_endpoints(&payload.config) {
-                    Ok(endpoints) => (
+                match crate::profile::profile_endpoints_with_lanes(&payload.config) {
+                    Ok((endpoints, probe_lanes)) => (
                         ELARNI_STATUS_OK,
-                        json!({"schemaVersion": 1, "endpoints": endpoints}),
+                        json!({
+                            "schemaVersion": 1,
+                            "endpoints": endpoints,
+                            "probeLanes": probe_lanes,
+                        }),
                     ),
                     Err(error) => (
                         compile_error_status(&error),

@@ -152,6 +152,8 @@ struct SubscriptionChecks {
         ]],
       ]) == hashed("up.example", "up-sni.example", "192.0.2.10", "down.example", "down-sni.example", "192.0.2.20", "2001:db8::20"),
         "XHTTP download streamPath SNI or static dns.hosts addresses were missing from probe keys")
+      try expect(keys(["url": "tg://proxy?server=1"]) == [],
+        "a profile the domain rejects did not return empty probe keys")
       var lanes = ProbeLanes(Array(0..<8)) { [$0 < 6 ? "shared" : "other", "sni\($0)"] }
       let first = lanes.next(at: 0)
       try expect(first?.item == 0 && lanes.next(at: 0)?.item == 6, "unrelated addresses did not start together")
@@ -177,6 +179,65 @@ struct SubscriptionChecks {
       try expect(sharedStarts.earliestStart(["laneA"]) == 20.7,
                  "ProbeLanes advancing another lane erased concurrent laneA start")
       try expect(concurrent.next(at: 20.7)?.item == "x", "laneA did not start once shared spacing elapsed")
+      // A padded SNI emits both the normalized lane and the untrimmed lowercase lane so freshly
+      // computed keys still overlap persisted pre-change Apple digests across different server IPs.
+      let paddedKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.9", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": " Hop-SNI.Example "]],
+      ])
+      try expect(paddedKeys == hashed("192.0.2.9", "hop-sni.example", " hop-sni.example "),
+        "padded SNI did not retain both normalized and legacy untrimmed probe fingerprints")
+      let legacyPersisted: Set<String> = [probeFingerprint("192.0.2.8"), probeFingerprint(" hop-sni.example ")]
+      var migrationLanes = ProbeLanes(["persisted", "fresh"]) { $0 == "persisted" ? legacyPersisted : paddedKeys }
+      try expect(migrationLanes.next(at: 30.0)?.item == "persisted", "persisted pre-change server did not start")
+      try expect(migrationLanes.next(at: 30.499) == nil && migrationLanes.nextStart() == 30.5,
+        "freshly computed padded-SNI probe did not wait 500 ms behind persisted pre-change digest")
+      try expect(migrationLanes.next(at: 30.5)?.item == "fresh",
+        "freshly computed padded-SNI probe did not start after 500 ms")
+      let cleanKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.10", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "hop-sni.example"]],
+      ])
+      var normalizedLanes = ProbeLanes(["padded", "clean"]) { $0 == "padded" ? paddedKeys : cleanKeys }
+      try expect(normalizedLanes.next(at: 40.0)?.item == "padded", "padded-SNI server did not start")
+      try expect(normalizedLanes.next(at: 40.499) == nil && normalizedLanes.nextStart() == 40.5,
+        "clean-SNI probe did not wait 500 ms behind padded-SNI probe")
+      try expect(normalizedLanes.next(at: 40.5)?.item == "clean",
+        "clean-SNI probe did not start after 500 ms")
+      // A whitespace-only realitySettings.serverName preceding a valid tlsSettings.serverName keeps
+      // both the legacy untrimmed digest ("   ") and the normalized TLS SNI ("cover.example").
+      let blankRealityKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.12", "port": 443, "password": "x"]]],
+        "streamSettings": [
+          "security": "tls",
+          "realitySettings": ["serverName": "   "],
+          "tlsSettings": ["serverName": "cover.example"],
+        ],
+      ])
+      try expect(blankRealityKeys == hashed("192.0.2.12", "   ", "cover.example"),
+        "blank reality serverName with valid TLS serverName did not keep both legacy and normalized digests")
+      let legacyBlankPersisted: Set<String> = [probeFingerprint("192.0.2.11"), probeFingerprint("   ")]
+      var blankMigrationLanes = ProbeLanes(["persisted", "fresh"]) { $0 == "persisted" ? legacyBlankPersisted : blankRealityKeys }
+      try expect(blankMigrationLanes.next(at: 50.0)?.item == "persisted",
+        "persisted blank-reality server did not start")
+      try expect(blankMigrationLanes.next(at: 50.499) == nil && blankMigrationLanes.nextStart() == 50.5,
+        "fresh blank-reality+TLS probe did not wait 500 ms behind persisted pre-change digest")
+      try expect(blankMigrationLanes.next(at: 50.5)?.item == "fresh",
+        "fresh blank-reality+TLS probe did not start after 500 ms")
+      let cleanCoverKeys = try keys([
+        "protocol": "trojan",
+        "settings": ["servers": [["address": "192.0.2.13", "port": 443, "password": "x"]]],
+        "streamSettings": ["security": "tls", "tlsSettings": ["serverName": "cover.example"]],
+      ])
+      var coverLanes = ProbeLanes(["blankReality", "cleanCover"]) { $0 == "blankReality" ? blankRealityKeys : cleanCoverKeys }
+      try expect(coverLanes.next(at: 60.0)?.item == "blankReality", "blank-reality+TLS server did not start")
+      try expect(coverLanes.next(at: 60.499) == nil && coverLanes.nextStart() == 60.5,
+        "clean-TLS probe did not wait 500 ms behind blank-reality+TLS probe")
+      try expect(coverLanes.next(at: 60.5)?.item == "cleanCover",
+        "clean-TLS probe did not start after 500 ms")
     }
     // The core reads the provider's title and texts (D-1, D-7): provider_reply_cases.json "title: padded base64",
     // "announcement: undecodable base64 is absent", "announcement: base64 with CRLF and TAB keeps lines (D-1)".
