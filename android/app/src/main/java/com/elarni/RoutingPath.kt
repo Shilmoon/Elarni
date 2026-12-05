@@ -24,7 +24,7 @@ data class PathLabel(val kind: String, val value: String)
 
 /** A rule as a group shows it: [listKind] ("sites" or "networks") and [count] when it names a list, the count only
  *  when its file is read. */
-data class PathRule(val text: String, val field: String, val label: PathLabel, val listKind: String?, val count: Int?, val inverted: Boolean)
+data class PathRule(val text: String, val field: String, val label: PathLabel, val listKind: String?, val count: Int?, val inverted: Boolean, val plain: Boolean = false)
 data class PathGroup(val action: PathAction, val rules: List<PathRule>)
 /** A downloaded list and where its sites go. */
 data class PathList(val action: PathAction, val url: String)
@@ -64,7 +64,7 @@ data class PathCheck(val name: String?, val address: String?, val outsideVpn: Bo
 data class PathMeaning(val form: String, val value: String, val kind: String? = null, val inverted: Boolean = false, val state: String? = null,
     val count: Int? = null, val examples: List<String> = emptyList(), val valid: Boolean? = null, val matchMode: String? = null, val suggestion: String? = null) {
     /** Whether the rule goes into a group's network rules: a network list, an address or a network, or one outside them. */
-    val network get() = form in setOf("notNetwork", "network", "address") || form == "list" && kind == "networks"
+    val network get() = form in setOf("notNetwork", "network", "address") || form in setOf("list", "extFile") && kind == "networks"
     /** An address or a network the compiler refuses. */
     val invalidAddress get() = valid == false
 }
@@ -82,7 +82,7 @@ object RoutingExplain {
         val label = value.getJSONObject("label")
         val list = value.optJSONObject("list")
         return PathRule(value.getString("text"), value.getString("field"), PathLabel(label.getString("kind"), label.text("value").orEmpty()),
-            list?.getString("kind"), list?.takeUnless { it.isNull("count") }?.getInt("count"), value.optBoolean("inverted"))
+            list?.getString("kind"), list?.takeUnless { it.isNull("count") }?.getInt("count"), value.optBoolean("inverted"), value.optBoolean("plain"))
     }
     private fun JSONArray?.rules() = this?.objects()?.map(::rule) ?: emptyList()
 
@@ -151,6 +151,16 @@ object RoutingExplain {
     fun describeRequest(rule: String, files: JSONObject) = obj("rule" to rule, "files" to files)
     fun listsRequest(files: JSONObject) = obj("files" to files)
     fun entriesRequest(files: JSONObject, rule: String, limit: Int = 4) = obj("files" to files, "rule" to rule, "limit" to limit)
+
+    /** Resolves a draft rule's cached overview view by its stored field ("sites" vs "ips"), so identical text in a
+     *  site field and an IP field never overwrite each other. */
+    fun editorView(rule: String, sites: Set<String>, labels: Map<Pair<String, String>, PathRule>): PathRule? =
+        labels[(if (rule in sites) "sites" else "ips") to rule]
+
+    /** Effective chip-sheet meaning: a plain rule stored in a site field (including IP-shaped text) always describes a
+     *  substring site match rather than letting text-only routingDescribe classify it as an IP address. */
+    fun chipMeaning(rule: String, view: PathRule?, described: PathMeaning?): PathMeaning? =
+        if (view?.plain == true) PathMeaning("plain", rule, suggestion = "domain:$rule") else described
 
     // The lists of a profile's files, by request: the add sheet reads them each time it opens.
     private val listCache = object : LinkedHashMap<String, PathLists>(4, 0.75f, true) {

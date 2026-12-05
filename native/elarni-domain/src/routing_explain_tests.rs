@@ -20,8 +20,9 @@ use crate::geodata_tests::{TempDir, cidr, domain, file, ip, networks_file, site,
 use crate::routing::DomainStrategy;
 use crate::routing_explain::{
     CheckNote, ListState, NetworkRoutes, Overlap, ProfileLists, RoutingRules, RuleAction,
-    RuleGroup, RuleHit, RuleLabel, RuleMeaning, SecondAnswers, Target, check, check_route,
-    check_target, describe_rule, find_overlaps, is_inverted_rule, list_items, overview, rule_label,
+    RuleField, RuleGroup, RuleHit, RuleLabel, RuleMeaning, SecondAnswers, Target, check,
+    check_route, check_target, describe_rule, find_overlaps, is_inverted_rule, list_items,
+    overview, rule_label,
 };
 
 use RuleAction::{Block, Direct, Proxy};
@@ -302,6 +303,19 @@ fn names_and_site_rules_compare_in_the_wire_form_as_the_core_does() {
         name("xn--bcher-kva.example")
     );
     assert_eq!(check_target("münchen.de."), name("xn--mnchen-3ya.de"));
+    assert_eq!(check_target("example.com。"), name("example.com"));
+    assert_eq!(check_target("example.com．"), name("example.com"));
+    assert_eq!(check_target("example.com｡"), name("example.com"));
+    assert_eq!(check_target("пример.рф。"), name("xn--e1afmkfd.xn--p1ai"));
+    assert_eq!(check_target("。"), None);
+    assert_eq!(check_target("example.com.."), name("example.com."));
+    for stop in ['.', '。', '．', '｡'] {
+        assert_eq!(
+            check_target(&format!("192.0.2.1{stop}")),
+            at("192.0.2.1"),
+            "trailing stop {stop:?}"
+        );
+    }
     assert_eq!(
         check_target("他们为什么不说中文.example"),
         name("xn--ihqwcrb4cv8a8dqg056pqjye.example")
@@ -1001,6 +1015,91 @@ fn rule_labels_follow_the_rules_form() {
         rule_label("GEOSITE:youtube"),
         RuleLabel::Raw("GEOSITE:youtube".to_owned())
     );
+    assert_eq!(rule_label("!geoip:ru"), RuleLabel::Country("RU".to_owned()));
+    assert_eq!(rule_label("geoip:!ru"), RuleLabel::Country("RU".to_owned()));
+    assert_eq!(
+        rule_label("!geoip:!ru"),
+        RuleLabel::Country("RU".to_owned())
+    );
+    assert_eq!(
+        rule_label("geoip:!private"),
+        RuleLabel::Private("private".to_owned())
+    );
+    assert_eq!(
+        rule_label("!geoip:cloudflare"),
+        RuleLabel::Brand("Cloudflare".to_owned())
+    );
+    assert_eq!(
+        rule_label("geoip:!custom"),
+        RuleLabel::List("custom".to_owned())
+    );
+    assert_eq!(
+        rule_label("!geosite:youtube"),
+        RuleLabel::Raw("!geosite:youtube".to_owned())
+    );
+    assert_eq!(rule_label("geoip:!"), RuleLabel::Raw("geoip:!".to_owned()));
+}
+
+#[test]
+fn ip_shaped_text_in_site_rules_is_marked_plain_only_in_site_field() {
+    let profile = rules(&json!({
+        "RouteOrder": "block-direct-proxy",
+        "DirectSites": ["192.0.2.1", "domain:example.com", "DOMAIN:example.com"],
+        "ProxyIp": ["192.0.2.1"],
+    }));
+    let shown = overview(
+        &profile,
+        &ProfileLists::memory(None, None, Vec::new()),
+        true,
+    );
+    assert_eq!(
+        shown.groups[0]
+            .rules
+            .iter()
+            .map(|r| (r.text.as_str(), r.field, r.plain))
+            .collect::<Vec<_>>(),
+        [
+            ("192.0.2.1", RuleField::Sites, true),
+            ("domain:example.com", RuleField::Sites, false),
+            ("DOMAIN:example.com", RuleField::Sites, true),
+        ]
+    );
+    assert_eq!(
+        shown.groups[1]
+            .rules
+            .iter()
+            .map(|r| (r.text.as_str(), r.field, r.plain))
+            .collect::<Vec<_>>(),
+        [("192.0.2.1", RuleField::Ips, false)]
+    );
+}
+
+#[test]
+fn excluded_ipv4_with_ascii_or_idna_full_stop_is_outside_vpn() {
+    let handle = Handle::new();
+    let profile = json!({"GlobalProxy": "true"}).to_string();
+    let routes = json!({"included": ["0.0.0.0/0", "::/0"], "excluded": ["192.0.2.0/24"]});
+    let mut baseline = None;
+    for stop in ['.', '。', '．', '｡'] {
+        let (status, response) = handle.call(
+            "routingCheck",
+            json!({
+                "profile": profile,
+                "target": format!("192.0.2.1{stop}"),
+                "routes": routes,
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+        assert_eq!(response["target"], json!({"address": "192.0.2.1"}));
+        assert_eq!(response["outsideVpn"], true);
+        assert_eq!(response["action"], Value::Null);
+        assert_eq!(response["uncertain"], false);
+        if let Some(expected) = &baseline {
+            assert_eq!(&response, expected);
+        } else {
+            baseline = Some(response);
+        }
+    }
 }
 
 #[test]
@@ -1292,12 +1391,21 @@ fn a_typed_rule_is_explained_then_added_where_it_belongs() {
             "ext:custom.dat:ru",
             RuleMeaning::ExtFile {
                 file: "custom.dat".to_owned(),
+                kind: ListKind::Sites,
             },
         ),
         (
             "!ext:custom.dat:ru",
             RuleMeaning::ExtFile {
                 file: "custom.dat".to_owned(),
+                kind: ListKind::Networks,
+            },
+        ),
+        (
+            "ext-ip:custom.dat:ru",
+            RuleMeaning::ExtFile {
+                file: "custom.dat".to_owned(),
+                kind: ListKind::Networks,
             },
         ),
         // A list prefix without a code names no list: no suggestion either.
@@ -1524,6 +1632,7 @@ fn ffi_routing_overview_reports_groups_dns_and_overlaps() {
             "label": {"kind": "list", "value": "google@cn"},
             "list": {"kind": "sites", "code": "google", "count": 2},
             "inverted": false,
+            "plain": false,
         })
     );
     assert_eq!(
