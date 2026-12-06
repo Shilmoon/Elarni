@@ -148,18 +148,36 @@ class AndroidVpnE2E {
      *  server in use, downloads stopped, a check measured just before counted as old). Found on a OnePlus 12, Android 16.
      *  The waits give late callbacks time to come: what is asserted is that none counts. */
     @Test fun theTunnelsOwnNetworkIsNoNetworkChange() {
-        SocksFixture().use { upstream ->
+        // What Android reported meanwhile, so that a failure names the report that counted.
+        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
+        val reports = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        fun callback(kind: String) = object : android.net.ConnectivityManager.NetworkCallback() {
+            fun note(report: String) { reports += "${android.os.SystemClock.elapsedRealtime()} $kind $report; physical ${repo.engine.physical()}, generation ${repo.watch.generation}" }
+            override fun onAvailable(network: android.net.Network) = note("$network available")
+            override fun onLost(network: android.net.Network) = note("$network lost")
+            override fun onCapabilitiesChanged(network: android.net.Network, capabilities: android.net.NetworkCapabilities) = note("$network " +
+                listOf(android.net.NetworkCapabilities.TRANSPORT_WIFI to "Wi-Fi", android.net.NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+                    android.net.NetworkCapabilities.TRANSPORT_VPN to "VPN").filter { capabilities.hasTransport(it.first) }.joinToString { it.second } +
+                " validated=${capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)}")
+            override fun onLinkPropertiesChanged(network: android.net.Network, properties: android.net.LinkProperties) =
+                note("$network link ${properties.interfaceName}, ${properties.routes.size} routes")
+        }
+        val all = callback("any"); val default = callback("default")
+        connectivity.registerNetworkCallback(android.net.NetworkRequest.Builder().removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), all)
+        connectivity.registerDefaultNetworkCallback(default)
+        try { SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Own%20network%20fixture"))
             call("select", obj("id" to snapshot().nodes.single().getString("id")))
             val before = repo.watch.generation
+            reports += "${android.os.SystemClock.elapsedRealtime()} start; physical ${repo.engine.physical()}, generation $before"
             connect()
             assertEquals("connected", repo.state.value.connection)
             Thread.sleep(3000)
-            assertEquals("Connecting counted as a network change", before, repo.watch.generation)
+            assertEquals("Connecting counted as a network change: ${reports.joinToString("\n")}\n", before, repo.watch.generation)
             repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
             Thread.sleep(3000)
-            assertEquals("Disconnecting counted as a network change", before, repo.watch.generation)
-        }
+            assertEquals("Disconnecting counted as a network change: ${reports.joinToString("\n")}\n", before, repo.watch.generation)
+        } } finally { connectivity.unregisterNetworkCallback(all); connectivity.unregisterNetworkCallback(default) }
     }
     @Test fun assignedRoutingControlsVpnTrafficAndBrandedActivation() {
         SocksFixture().use { upstream ->
@@ -1121,7 +1139,11 @@ class AndroidVpnE2E {
             ui.waitUntil(5000) { manager.activeNotifications.any { it.id == 1 } }
             call("deleteNode", obj("id" to node))
             ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" && repo.engine.service == null }
-            ui.waitUntil(5000) { manager.activeNotifications.none { it.id == 1 } }
+            try { ui.waitUntil(5000) { manager.activeNotifications.none { it.id == 1 } } }
+            catch (error: androidx.compose.ui.test.ComposeTimeoutException) {
+                throw AssertionError("The notification stayed without its service: " + manager.activeNotifications.filter { it.id == 1 }
+                    .map { it.notification.extras.getString(android.app.Notification.EXTRA_TEXT) }, error)
+            }
             assertFalse(snapshot().data.optBoolean("connectionIntent"))
         }
     }

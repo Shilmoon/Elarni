@@ -308,6 +308,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
+- Android: the connection notification could stay, ongoing, after the VPN service had stopped, for example
+  after deleting the connected server. An update built off the main thread could land just after the stop.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
   now check the new one: a share confirms in its dialog, a save whose key is gone reports
   `storage_locked`, the Quick Settings tile names the server only while it is listened to, Android 11's
