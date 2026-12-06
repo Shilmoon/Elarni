@@ -266,15 +266,15 @@ class AndroidUIE2E {
         ui.onNodeWithContentDescription("Dismiss").performClick()
         ui.runOnUiThread { ui.activity.intent = launch }
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        // The system pages read outside the repository's lock, so nothing marks them busy: wait for what they show.
         click("System info")
-        ui.waitUntil(5000) { !repo.state.value.busy }
+        ui.waitUntil(5000) { ui.onAllNodesWithText(BuildConfig.VERSION_NAME).fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText("Elarni").assertExists()
-        ui.onNodeWithText(BuildConfig.VERSION_NAME).assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         click("Route table")
-        ui.waitUntil(5000) { !repo.state.value.busy }
         val network = call("routeTable").objects("networks").first()
-        ui.onNodeWithText("${network.string("interface")} · ${if (network.optBoolean("vpn")) "VPN" else "Physical network"}").assertExists()
+        val label = "${network.string("interface")} · ${if (network.optBoolean("vpn")) "VPN" else "Physical network"}"
+        ui.waitUntil(5000) { ui.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         click("Backup and repair"); click("Troubleshooting")
         click("Reset connection")

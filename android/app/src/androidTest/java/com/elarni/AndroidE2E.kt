@@ -88,7 +88,8 @@ class AndroidE2E {
         // External ACTION_SEND payloads wait behind confirmation before importing.
         ui.waitUntil(5000) { ui.activity.interaction.linkImport != null }
         assertTrue(snapshot().nodes.isEmpty())
-        ui.onNodeWithText("Import").performClick()
+        // Home's top bar has an Import button too: confirm in the dialog.
+        ui.onNode(hasText("Import") and hasAnyAncestor(isDialog())).performClick()
         ui.waitUntil(10_000) { snapshot().nodes.map { it.string("name") } == listOf("Synthetic Android server") }
         assertNull(ui.activity.interaction.incoming)
         assertNull(ui.activity.interaction.linkImport)
@@ -391,7 +392,8 @@ class AndroidE2E {
         keys.deleteEntry("${context.packageName}.$name.v1")
         assertEquals("storage_locked", expectFailure { store.load() })
         assertTrue(file.readBytes().contentEquals(good))
-        assertEquals("A save keeps a file whose key is gone", "storage_unavailable", expectFailure { store.save(obj("secret" to "replacement")) })
+        // The key is gone for good, so a save reports it as a load does.
+        assertEquals("A save keeps a file whose key is gone", "storage_locked", expectFailure { store.save(obj("secret" to "replacement")) })
         assertTrue(file.readBytes().contentEquals(good))
         // Reset clears the app's data, the file with it: the store starts over under a new key.
         file.delete()

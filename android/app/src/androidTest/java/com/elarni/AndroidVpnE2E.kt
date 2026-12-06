@@ -1473,22 +1473,20 @@ class AndroidVpnE2E {
             call("settings", obj("settings" to obj("onDemandEnabled" to true)))
             connect()
             val tile = "com.elarni.debug/com.elarni.ElarniTileService"
-            // SystemUI's QS dump shows Tile.STATE_INACTIVE as 1 and STATE_ACTIVE as 2, after the tile's label.
-            fun tileState(): Pair<String, String>? {
-                val dump = shell("dumpsys activity service com.android.systemui")
-                return Regex("spec=custom\\(${Regex.escape(tile)}\\).*?,label=(.*?),.*?,state=(\\d)").find(dump)?.let { it.groupValues[2] to it.groupValues[1] }
-                    // Android 11 dumps no tile specs. Its QS log lists updates oldest first and keeps
-                    // earlier runs, so read the newest update since the last click.
-                    ?: Regex("custom\\(${Regex.escape(tile)}\\)\\] Tile updated\\. Label=(.*?)\\. State=(\\d)")
-                        .findAll(dump.substringAfterLast("custom($tile)] Tile clicked")).lastOrNull()?.let { it.groupValues[2] to it.groupValues[1] }
-            }
-            // While on, the tile names the server in use.
+            // The tile's updates since the last click, oldest first, as (state, label): SystemUI's QS log shows
+            // Tile.STATE_INACTIVE as 1 and STATE_ACTIVE as 2. The log keeps earlier runs, hence the click.
+            fun tileUpdates(): List<Pair<String, String>> = Regex("custom\\(${Regex.escape(tile)}\\)\\] Tile updated\\. Label=(.*?)\\. State=(\\d)")
+                .findAll(shell("dumpsys activity service com.android.systemui").substringAfterLast("custom($tile)] Tile clicked"))
+                .map { it.groupValues[2] to it.groupValues[1] }.toList()
+            // The tile names the server in use only while SystemUI listens to it: when listening stops, it puts
+            // the generic name back, so the lock screen never shows a server. Look for [label] since the tile
+            // last showed another state.
             fun awaitTile(connection: String, state: String, label: String, timeout: Long) = try {
-                ui.waitUntil(timeout) { repo.state.value.connection == connection && tileState() == (state to label) }
+                ui.waitUntil(timeout) { repo.state.value.connection == connection &&
+                    tileUpdates().let { updates -> (state to label) in updates.drop(updates.indexOfLast { it.first != state } + 1) } }
             } catch (error: androidx.compose.ui.test.ComposeTimeoutException) {
-                val lines = shell("dumpsys activity service com.android.systemui").lines().filter { "ElarniTile" in it }.takeLast(4)
                 throw AssertionError("Wanted $connection with tile state $state and label $label: connection=${repo.state.value.connection} " +
-                    "tile=${tileState()} error=${repo.state.value.error} SystemUI: $lines", error)
+                    "tile=${tileUpdates()} error=${repo.state.value.error}", error)
             }
             shell("cmd statusbar add-tile $tile")
             try {
@@ -1503,6 +1501,8 @@ class AndroidVpnE2E {
                 // With consent granted, the tile connects in place instead of opening the app.
                 assertTrue(ui.activity.intent.action != "com.elarni.OPEN_CONNECT")
                 shell("cmd statusbar collapse")
+                // Not listened to, the tile keeps no server name.
+                ui.waitUntil(5000) { tileUpdates().lastOrNull() == ("2" to "Elarni") }
                 // ActivityScenario tracks lifecycle by its MAIN/LAUNCHER launch Intent.
                 shell("am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${ui.activity.packageName}/com.elarni.MainActivity")
                 ui.runOnUiThread { ui.activity.intent = launchIntent }
@@ -1514,7 +1514,16 @@ class AndroidVpnE2E {
                 } }
                 val notification = manager.activeNotifications.single { it.id == 1 }.notification
                 assertEquals("VPN connected", notification.extras.getString(android.app.Notification.EXTRA_TEXT))
-                notification.actions.single { it.title.toString() == "Disconnect" }.actionIntent.send()
+                val disconnect = notification.actions?.singleOrNull { it.title.toString() == "Disconnect" }
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    assertNotNull("The notification offers Disconnect", disconnect)
+                    disconnect!!.actionIntent.send()
+                } else {
+                    // Before Android 12 an action cannot require unlocking, so the notification offers none: the
+                    // lock screen must not disconnect. The service still takes the request from the unlocked app.
+                    assertNull("The notification offers Disconnect on the lock screen", disconnect)
+                    ui.activity.startService(android.content.Intent(ui.activity, ElarniVpnService::class.java).setAction(ElarniVpnService.DISCONNECT))
+                }
                 ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
                 ui.waitUntil(5000) { manager.activeNotifications.none { it.id == 1 } }
                 assertFalse(snapshot().data.optBoolean("connectionIntent"))
