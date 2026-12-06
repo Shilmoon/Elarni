@@ -1514,7 +1514,16 @@ class AndroidVpnE2E {
                 } }
                 val notification = manager.activeNotifications.single { it.id == 1 }.notification
                 assertEquals("VPN connected", notification.extras.getString(android.app.Notification.EXTRA_TEXT))
-                notification.actions.single { it.title.toString() == "Disconnect" }.actionIntent.send()
+                val disconnect = notification.actions?.singleOrNull { it.title.toString() == "Disconnect" }
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    assertNotNull("The notification offers Disconnect", disconnect)
+                    disconnect!!.actionIntent.send()
+                } else {
+                    // Before Android 12 an action cannot require unlocking, so the notification offers none: the
+                    // lock screen must not disconnect. The service still takes the request from the unlocked app.
+                    assertNull("The notification offers Disconnect on the lock screen", disconnect)
+                    ui.activity.startService(android.content.Intent(ui.activity, ElarniVpnService::class.java).setAction(ElarniVpnService.DISCONNECT))
+                }
                 ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
                 ui.waitUntil(5000) { manager.activeNotifications.none { it.id == 1 } }
                 assertFalse(snapshot().data.optBoolean("connectionIntent"))

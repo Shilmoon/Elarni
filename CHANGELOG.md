@@ -308,9 +308,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
-- For contributors: the Android emulator suite passes on `main` again. Three tests still expected the
-  behaviour from before the audit fixes: a share confirms in its dialog, a save whose key is gone reports
-  `storage_locked`, and the Quick Settings tile names the server only while it is listened to.
+- For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
+  now check the new one: a share confirms in its dialog, a save whose key is gone reports
+  `storage_locked`, the Quick Settings tile names the server only while it is listened to, Android 11's
+  notification has no Disconnect, and System info and Route table load without marking the app busy.
 - Security and supply-chain alerts: updated `Vendor/libXray` to `github.com/pion/dtls/v3` `v3.1.14`
   (clearing `CVE-2026-135389` and `CVE-2026-135390`), aligned all Go vendor module manifests on Go
   1.27.4 with `golang.org/x/crypto` `v0.60.0`, `golang.org/x/net` `v0.63.0`, `golang.org/x/text`
