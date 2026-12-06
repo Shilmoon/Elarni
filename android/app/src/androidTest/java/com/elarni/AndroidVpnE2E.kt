@@ -146,21 +146,37 @@ class AndroidVpnE2E {
     /** The tunnel's own network is no change of the network path. Android may report it to this app's default-network
      *  callback although the VPN leaves the app out; each start then told the core of a network change (a probe of the
      *  server in use, downloads stopped, a check measured just before counted as old). Found on a OnePlus 12, Android 16.
-     *  The waits give late callbacks time to come: what is asserted is that none counts. */
+     *  The waits give late callbacks time to come: what is asserted is that none counts. Android moving the physical path
+     *  meanwhile is a network change, which a round cannot tell from the tunnel's: CI's API 30 emulators saw Wi-Fi lose
+     *  validation for a second, and the VPN move to mobile data and back. Such a round runs again. */
     @Test fun theTunnelsOwnNetworkIsNoNetworkChange() {
         // What Android reported meanwhile, so that a failure names the report that counted.
         val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
         val reports = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        // The physical networks' validation and links as reported, and how often a known one changed or went.
+        val physical = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val changes = java.util.concurrent.atomic.AtomicInteger()
+        fun saw(key: String, state: String?) {
+            val old = if (state == null) physical.remove(key) else physical.put(key, state)
+            if (old != null && old != state) changes.incrementAndGet()
+        }
         fun callback(kind: String) = object : android.net.ConnectivityManager.NetworkCallback() {
             fun note(report: String) { reports += "${android.os.SystemClock.elapsedRealtime()} $kind $report; physical ${repo.engine.physical()}, generation ${repo.watch.generation}" }
             override fun onAvailable(network: android.net.Network) = note("$network available")
-            override fun onLost(network: android.net.Network) = note("$network lost")
-            override fun onCapabilitiesChanged(network: android.net.Network, capabilities: android.net.NetworkCapabilities) = note("$network " +
-                listOf(android.net.NetworkCapabilities.TRANSPORT_WIFI to "Wi-Fi", android.net.NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
-                    android.net.NetworkCapabilities.TRANSPORT_VPN to "VPN").filter { capabilities.hasTransport(it.first) }.joinToString { it.second } +
-                " validated=${capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)}")
-            override fun onLinkPropertiesChanged(network: android.net.Network, properties: android.net.LinkProperties) =
+            override fun onLost(network: android.net.Network) {
+                note("$network lost")
+                if (kind == "any") { saw("$network validated", null); saw("$network link", null) }
+            }
+            override fun onCapabilitiesChanged(network: android.net.Network, capabilities: android.net.NetworkCapabilities) {
+                val validated = capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                note("$network " + listOf(android.net.NetworkCapabilities.TRANSPORT_WIFI to "Wi-Fi", android.net.NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+                    android.net.NetworkCapabilities.TRANSPORT_VPN to "VPN").filter { capabilities.hasTransport(it.first) }.joinToString { it.second } + " validated=$validated")
+                if (kind == "any" && !capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) saw("$network validated", "$validated")
+            }
+            override fun onLinkPropertiesChanged(network: android.net.Network, properties: android.net.LinkProperties) {
                 note("$network link ${properties.interfaceName}, ${properties.routes.size} routes")
+                if (kind == "any" && physical.containsKey("$network validated")) saw("$network link", "${properties.interfaceName} ${properties.routes}")
+            }
         }
         val all = callback("any"); val default = callback("default")
         connectivity.registerNetworkCallback(android.net.NetworkRequest.Builder().removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), all)
@@ -168,15 +184,20 @@ class AndroidVpnE2E {
         try { SocksFixture().use { upstream ->
             call("import", obj("text" to "socks://127.0.0.1:${upstream.port}#Own%20network%20fixture"))
             call("select", obj("id" to snapshot().nodes.single().getString("id")))
-            val before = repo.watch.generation
-            reports += "${android.os.SystemClock.elapsedRealtime()} start; physical ${repo.engine.physical()}, generation $before"
-            connect()
-            assertEquals("connected", repo.state.value.connection)
-            Thread.sleep(3000)
-            assertEquals("Connecting counted as a network change: ${reports.joinToString("\n")}\n", before, repo.watch.generation)
-            repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
-            Thread.sleep(3000)
-            assertEquals("Disconnecting counted as a network change: ${reports.joinToString("\n")}\n", before, repo.watch.generation)
+            repeat(3) { round ->
+                val changed = changes.get(); val before = repo.watch.generation
+                reports += "${android.os.SystemClock.elapsedRealtime()} round ${round + 1}; physical ${repo.engine.physical()}, generation $before"
+                connect()
+                Thread.sleep(3000)
+                val connected = repo.watch.generation
+                repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+                Thread.sleep(3000)
+                if (changes.get() != changed) return@repeat
+                assertEquals("Connecting counted as a network change: ${reports.joinToString("\n")}\n", before, connected)
+                assertEquals("Disconnecting counted as a network change: ${reports.joinToString("\n")}\n", before, repo.watch.generation)
+                return
+            }
+            fail("Android changed a physical network in each of 3 rounds:\n${reports.joinToString("\n")}")
         } } finally { connectivity.unregisterNetworkCallback(all); connectivity.unregisterNetworkCallback(default) }
     }
     @Test fun assignedRoutingControlsVpnTrafficAndBrandedActivation() {
