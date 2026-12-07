@@ -138,13 +138,13 @@
     <string name="automatic_recovery_will_stop_your_saved">Автоматическое восстановление остановится. Сохранённый каталог останется на этом устройстве.</string>
     <string name="reset_connection_2">Сбросить подключение?</string>
     <string name="the_core_s_own_messages_with">Сообщения самого ядра, со скрытыми ключами и адресами</string>
-    <string name="stops_automatic_recovery_and_clears_the">Останавливает автоматическое восстановление. Подписки, маршрутизация и учётные данные остаются.</string>
+    <string name="stops_automatic_recovery_and_clears_the">Выключает автовосстановление. Подписки, маршруты и логины остаются.</string>
     <string name="connection_repair">Исправление подключения</string>
     <string name="restore_backup">Восстановить копию</string>
     <string name="replaces_the_catalog_disables_automatic_recovery">Заменяет подписки, серверы и маршрутизацию. Сначала отключитесь.</string>
     <string name="create_encrypted_backup">Создать зашифрованную копию</string>
     <string name="encrypted_backup">Зашифрованная копия</string>
-    <string name="backups_contain_subscriptions_servers_and_routing">Подписки, серверы и маршрутизация в одном файле. Потерянный пароль восстановить нельзя.</string>
+    <string name="backups_contain_subscriptions_servers_and_routing">Подписки, серверы и маршрутизация в одном файле. Пароль восстановить нельзя.</string>
     <string name="route_table">Таблица маршрутов</string>
     <string name="system_info">О системе</string>
     <string name="backup_and_repair">Резервная копия и исправление</string>
@@ -244,7 +244,7 @@
     <string name="no">Нет</string>
     <string name="account_enabled">Аккаунт включён</string>
     <string name="online">В сети</string>
-    <string name="elarni_sends_each_provider_a_different">Каждый провайдер получает свой ID устройства, поэтому провайдеры не могут связать ваши подписки.</string>
+    <string name="elarni_sends_each_provider_a_different">У каждого провайдера свой ID устройства: связать ваши подписки они не могут.</string>
     <string name="reset_device_id_for">Сбросить ID устройства для «%1$s»?</string>
     <string name="will_see_this_device_as_new">Для «%1$s» это устройство станет новым. Если провайдер ограничивает число устройств, новому ID нужно свободное место, а старый может занимать место, пока провайдер «%1$s» его не удалит. Остальные подписки сохранят свои ID.</string>
     <string name="registered_set_by_your_provider">Зарегистрировано · задано провайдером</string>
@@ -307,7 +307,7 @@
     <string name="country">Страна</string>
     <string name="server_options">Параметры серверов</string>
     <string name="all">Все</string>
-    <string name="press_connect_only_apps_set_to">Через локальный прокси идут только настроенные на него приложения. Для всех включите «Системный VPN».</string>
+    <string name="press_connect_only_apps_set_to">Нажмите «Подключить». Все приложения — «Системный VPN».</string>
     <string name="press_connect_android_asks_once_to">Нажмите «Подключить». Android один раз попросит разрешить VPN-подключение.</string>
     <string name="open_file">Открыть файл</string>
     <string name="scan_qr_code">Сканировать QR-код</string>
@@ -422,8 +422,8 @@
     <string name="use_at_least_12_characters">Не меньше 12 символов.</string>
     <string name="repeat_password">Повторите пароль</string>
     <string name="backup_password">Пароль копии</string>
-    <string name="restore_replaces_this_device_s_subscriptions">Заменяет подписки и маршрутизацию на устройстве. Данные для входа и автоматизация не импортируются.</string>
-    <string name="the_encrypted_backup_contains_subscriptions_servers">Подписки, серверы и маршрутизация в одном файле. Сохраните пароль: восстановить его нельзя.</string>
+    <string name="restore_replaces_this_device_s_subscriptions">Заменяет подписки и маршруты. Без логинов и автоматизации.</string>
+    <string name="the_encrypted_backup_contains_subscriptions_servers">Подписки, серверы и маршрутизация. Потерянный пароль не восстановить.</string>
     <string name="enter_a_unique_hostname_and_an">Укажите для каждого DNS-хоста уникальное имя и IP-адрес.</string>
     <string name="use_a_trusted_public_https_source">Используйте надёжный публичный HTTPS-источник: по одному домену на строку, файл hosts или поддерживаемые правила доменов. Список для DNS выбирает домены для прямого DNS. Адреса из частных сетей отклоняются.</string>
     <string name="remove_list">Удалить список</string>
@@ -473,7 +473,7 @@
     <string name="no_apps_match_your_search">Нет приложений по вашему запросу.</string>
     <string name="show_more">Показать ещё</string>
     <string name="installed_apps">Установленные приложения</string>
-    <string name="each_app_can_connect_directly_follow">Для каждого приложения: напрямую, по правилам маршрутизации, блокировать, сервер или локальный прокси.</string>
+    <string name="each_app_can_connect_directly_follow">Для каждого приложения: напрямую, по правилам, блокировать, сервер или локальный прокси.</string>
     <string name="apps_in_a_work_profile_or_private_space">Приложения в рабочем профиле и личном пространстве не входят в этот VPN: Android даёт каждому профилю свой.</string>
     <string name="follow_routing_rules">По правилам маршрутизации</string>
     <string name="other_apps">Другие приложения</string>
@@ -493,7 +493,7 @@
     <string name="missing_server">Сервер не найден</string>
     <string name="local_proxy">Локальный прокси · %1$s</string>
     <string name="couldn_t_load_installed_apps_reopen">Не удалось загрузить установленные приложения. Откройте этот экран снова, чтобы повторить.</string>
-    <string name="these_apps_connect_directly_but_they">Эти приложения подключаются напрямую, но всё равно видят, что VPN включён.</string>
+    <string name="these_apps_connect_directly_but_they">Эти приложения идут напрямую, но всё равно видят, что VPN включён.</string>
     <string name="added">Добавлено</string>
     <string name="installed">Установлено</string>
     <string name="not_installed">Не установлено</string>
@@ -515,14 +515,14 @@
     <string name="one_per_line">По одному на строку.</string>
     <string name="included_cidrs">Включённые CIDR</string>
     <string name="excluded_cidrs">Исключённые CIDR</string>
-    <string name="excluded_routes_bypass_this_vpn_always">Исключённые маршруты идут в обход этого VPN. «Постоянный VPN» настраивается в Android.</string>
+    <string name="excluded_routes_bypass_this_vpn_always">Исключённые маршруты идут мимо VPN. «Постоянный VPN» настраивается в Android.</string>
     <string name="advanced_network_routes">Дополнительные сетевые маршруты</string>
     <string name="included_and_excluded_ip_ranges">Включённые и исключённые диапазоны IP</string>
     <string name="server_addressing">Адресация серверов</string>
     <string name="updates">Обновления</string>
     <string name="elarni_reads_this_address_once_a">Проверяется раз в день. Устанавливаются только выпуски, подписанные ключами Elarni.</string>
     <string name="install_updates_automatically">Устанавливать обновления автоматически</string>
-    <string name="elarni_downloads_a_new_release_on">По Wi-Fi, пока VPN выключен. Первую установку Android попросит разрешить.</string>
+    <string name="elarni_downloads_a_new_release_on">По Wi-Fi, когда VPN выключен. Android спросит один раз.</string>
     <string name="install">Установить</string>
     <string name="downloading_the_update">Загрузка обновления…</string>
     <string name="installing_the_update">Установка обновления…</string>
@@ -535,7 +535,7 @@
     <string name="show">Показать</string>
     <string name="allow">Разрешить</string>
     <string name="allow_location_all_the_time">Разрешить геолокацию всегда</string>
-    <string name="android_shows_wi_fi_names_only">Нужно, чтобы видеть имена Wi-Fi. До тех пор Elarni считает любую сеть Wi-Fi недоверенной.</string>
+    <string name="android_shows_wi_fi_names_only">Нужно для имён Wi-Fi. Без него все сети недоверенные.</string>
     <string name="allow_notifications">Разрешить уведомления</string>
     <string name="reminders_need_elarni_s_notifications">Для напоминаний нужны уведомления Elarni. Они выключены в настройках Android.</string>
     <string name="none_every_wi_fi_network_connects">Нет. Подключение в любой сети Wi-Fi.</string>
@@ -589,13 +589,13 @@
     <string name="tls_fragmentation">Фрагментация TLS</string>
     <string name="traffic_sniffing">Распознавание трафика</string>
     <string name="bootstrap_dns_server">Начальный DNS-сервер</string>
-    <string name="numeric_ipv4_or_ipv6_address_used">Числовой адрес IPv4 или IPv6 для DNS-запросов вне туннеля.</string>
+    <string name="numeric_ipv4_or_ipv6_address_used">Числовой адрес IPv4 или IPv6 для DNS-запросов вне туннеля. Запросы самого ядра идут и к DNS-серверам вашей сети, открытым текстом вне туннеля, но не при включённом частном DNS Android. Сначала любой другой заданный вами адрес спрашивается перед ними, а адрес по умолчанию 1.1.1.1 — после них; затем первым спрашивается сервер, ответивший последним.</string>
     <string name="private_dns_on">Включён частный DNS (%1$s)</string>
     <string name="private_dns_rule_notice">Приложения отправляют DNS-запросы этому провайдеру. Настройки DNS и правила Elarni, зависящие от DNS, к этим запросам не применяются.</string>
     <string name="private_dns_open_settings">Открыть настройки</string>
     <string name="dns_override">Свой DNS</string>
     <string name="let_other_apps_control_the_connection">Разрешить другим приложениям управлять подключением</string>
-    <string name="automation_apps_such_as_tasker_can">Приложения вроде Tasker смогут подключать и отключать VPN с ключом управления.</string>
+    <string name="automation_apps_such_as_tasker_can">Для приложений вроде Tasker. Нужен ключ управления.</string>
     <string name="control_key">Ключ управления</string>
     <string name="new_key">Новый ключ</string>
     <string name="update_feed">Источник обновлений</string>
@@ -603,7 +603,7 @@
     <string name="refresh_interval">Интервал обновления</string>
     <string name="t_1_168_hours_background_work_follows">1–168 часов. Фоновая работа следует расписанию батареи Android.</string>
     <string name="allow_apps_without_a_login_2">Разрешить приложениям без логина</string>
-    <string name="in_local_proxy_mode_any_app_2">В режиме локального прокси им сможет пользоваться любое приложение на устройстве.</string>
+    <string name="in_local_proxy_mode_any_app_2">Тогда локальный прокси доступен любому приложению.</string>
     <string name="allow_lan_clients">Разрешить клиентов из локальной сети</string>
     <string name="requires_inbound_authentication_hotspot_traffic_is">Нужна аутентификация входящих подключений. Трафик точки доступа не маршрутизируется автоматически.</string>
     <string name="http_port">Порт HTTP</string>
@@ -612,7 +612,7 @@
     <string name="profile_ip_override">IP для профилей</string>
     <string name="preferred_ip">Предпочтительный IP</string>
     <string name="resolve_server_before_connecting">Разрешать адрес сервера перед подключением</string>
-    <string name="joining_a_wi_fi_network_that">Когда вы входите в сеть не из списка. Elarni продолжает работать, чтобы следить за Wi-Fi.</string>
+    <string name="joining_a_wi_fi_network_that">Для Wi-Fi не из списка. Elarni следит за сетью в фоне.</string>
     <string name="connect_on_untrusted_wi_fi">Подключаться в недоверенных сетях Wi-Fi</string>
     <string name="watching_for_untrusted_wi_fi">Следит за недоверенными сетями Wi-Fi</string>
     <string name="pause_when_screen_turns_off">Пауза при выключении экрана</string>
@@ -807,14 +807,14 @@
         <item quantity="other">%d подписки заканчиваются в ближайшие три дня или уже закончились.</item>
     </plurals>
     <string name="connection_recording">Запись подключения</string>
-    <string name="turn_on_record_connection_diagnostics_in">Включите «Записывать диагностику подключения» в «Дополнительно», повторите проблему, отметьте и сохраните.</string>
+    <string name="turn_on_record_connection_diagnostics_in">Включите запись в «Дополнительно», повторите проблему, отметьте её и сохраните.</string>
     <string name="mark_a_problem_now">Отметить проблему сейчас</string>
     <string name="save_recording_as_zip">Сохранить запись в ZIP</string>
     <string name="nothing_is_recorded_yet_turn_on">Пока ничего не записано. Включите «Записывать диагностику подключения», воспроизведите проблему и экспортируйте запись.</string>
     <string name="the_recording_could_not_be_updated">Не удалось обновить запись. Проверьте свободное место и повторите.</string>
     <string name="problem_marked_at">Проблема отмечена в %1$s. Когда закончите, экспортируйте запись.</string>
     <string name="record_connection_diagnostics">Записывать диагностику подключения</string>
-    <string name="records_connection_timing_byte_counts_and">Записывает время, объём трафика и ошибки, без сайтов и содержимого. Изменение переподключает.</string>
+    <string name="records_connection_timing_byte_counts_and">Без сайтов и содержимого. Изменение переподключает.</string>
     <string name="updated_just_now">Обновлено только что</string>
     <string name="updating_subscriptions">Обновляем подписки…</string>
     <string name="pull_down_to_update">Потяните вниз, чтобы обновить</string>
@@ -844,7 +844,7 @@
         <item quantity="other">Обновлено %d дня назад</item>
     </plurals>
     <string name="recent_connections">Недавние подключения</string>
-    <string name="recent_connections_help">Подключения приложений за время работы VPN, сначала новые. Очищаются при отключении.</string>
+    <string name="recent_connections_help">Подключения, которые приложения открыли, пока Elarni подключён, — сначала новые, и куда ушло каждое. Хранится в памяти до отключения.</string>
     <string name="connect_to_see_connections">Подключитесь, чтобы увидеть, какие приложения открывают подключения и куда они идут.</string>
     <string name="per_app_off_connections">Маршрутизация по приложениям выключена, поэтому приложения не определяются. Включите её и сохраните.</string>
     <string name="no_connections_yet">Подключений пока нет.</string>

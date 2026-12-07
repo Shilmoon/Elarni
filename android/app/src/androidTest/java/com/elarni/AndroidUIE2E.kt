@@ -2085,12 +2085,12 @@ class AndroidUIE2E {
     // A rotation must not stack a second Restore screen behind the first.
     @Test fun rotationOnRestoreKeepsOneScreen() {
         ui.runOnUiThread { ui.activity.interaction.restore = "{}" }
-        ui.waitUntil(5000) { ui.onAllNodesWithText("Replaces this device's subscriptions", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Replaces subscriptions and routing", substring = true).fetchSemanticsNodes().isNotEmpty() }
         ui.activityRule.scenario.recreate()
-        ui.onNodeWithText("Replaces this device's subscriptions", substring = true).assertExists()
+        ui.onNodeWithText("Replaces subscriptions and routing", substring = true).assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         ui.waitForIdle()
-        ui.onAllNodesWithText("Replaces this device's subscriptions", substring = true).assertCountEquals(0)
+        ui.onAllNodesWithText("Replaces subscriptions and routing", substring = true).assertCountEquals(0)
     }
     // An import whose destination review vanished unanswered must not move a later, unrelated save.
     @Test fun abandonedImportDoesNotMoveALaterSave() {
