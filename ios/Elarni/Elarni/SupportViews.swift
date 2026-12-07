@@ -323,8 +323,10 @@ struct ShortcutsView: View {
           Button {
             UIPasteboard.general.string = "elarni://\(action)"; copied = action
           } label: {
-            LabeledContent(Self.actionTitle(action)) { Text(copied == action ? String(localized: "Copied") : "elarni://\(action)").font(.caption.monospaced()) }
-          }
+            LabeledContent {
+              Text(copied == action ? String(localized: "Copied") : "elarni://\(action)").font(.caption.monospaced())
+            } label: { Label(Self.actionTitle(action), systemImage: "doc.on.doc") }
+          }.appActionTint()
         }
       } footer: { Text("Disconnect also cancels pending work and disables on-demand reconnect. Import links use the same importer as the clipboard. Subscriptions still request source approval when needed.") }
     }.navigationTitle("Shortcuts").navigationBarTitleDisplayMode(.inline)

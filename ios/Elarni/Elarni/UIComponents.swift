@@ -75,6 +75,8 @@ struct AppActionRow: View {
     self.title = Text(title); self.systemImage = systemImage; self.role = role; self.action = action
   }
 
+  /// For a title made at run time. Disfavoured, as SwiftUI's own Text does it, so a literal takes the localized initializer.
+  @_disfavoredOverload
   init<S: StringProtocol>(_ title: S, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
     self.title = Text(title); self.systemImage = systemImage; self.role = role; self.action = action
   }
@@ -443,17 +445,21 @@ struct NumberField: View {
   // A fixed width keeps the value on its label's line, even for a long label.
   var body: some View { LabeledContent(title) { TextField(title, value: $value, format: .number.grouping(.never)).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 90) } }
 }
-/// A text field on its label's line. A plain HStack, not LabeledContent: that one moves a long value under
-/// the label, while here the value stays on the line and scrolls inside the field.
+/// A text field on its label's line. Not LabeledContent: that one moves a long value under the label, while here
+/// the value stays on the line and scrolls inside the field. The label wraps before the field gets narrower than
+/// its minimum, and at accessibility text sizes the field goes under the label.
 struct InlineField: View {
   let title: LocalizedStringKey
   let prompt: LocalizedStringKey
   @Binding var text: String
+  @Environment(\.dynamicTypeSize) private var typeSize
   var body: some View {
-    HStack(spacing: 12) {
-      Text(title).fixedSize().accessibilityHidden(true)
-      TextField(title, text: $text, prompt: Text(prompt)).multilineTextAlignment(.trailing).foregroundStyle(AppPalette.secondary)
-        .accessibilityLabel(Text(title))
+    let stacked = typeSize.isAccessibilitySize
+    let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+    layout {
+      Text(title).layoutPriority(1).accessibilityHidden(true)
+      TextField(title, text: $text, prompt: Text(prompt)).multilineTextAlignment(stacked ? .leading : .trailing)
+        .frame(minWidth: 100).foregroundStyle(AppPalette.secondary).accessibilityLabel(Text(title))
     }
   }
 }
