@@ -1613,12 +1613,22 @@ class AndroidUIE2E {
             ui.onNodeWithText("Every 6 h").assertExists()
             ui.onNodeWithText("Set by your provider").assertExists()
             click("Change")
-            ui.onNodeWithText("Leave empty to follow the provider (6 h). 1–168.").assertExists()
-            ui.onNodeWithText("Refresh every (hours) · override").performTextInput("2")
+            ui.onNode(hasText("Provider's schedule") and hasText("Every 6 h") and isSelected()).assertExists()
+            ui.onNode(hasTestTag("source-advanced") and hasText("None set") and hasStateDescription("Collapsed")).assertExists()
+            ui.onAllNodesWithText("User agent").assertCountEquals(0)
+            click("My own")
+            ui.onNodeWithText("Hours (1–168)").performScrollTo().performTextInput("2")
             click("Save changes")
             ui.waitUntil(5000) { snapshot().source(id).mapObject("fetchOptions").string("refreshHours") == "2" }
             ui.waitUntil(5000) { ui.onAllNodesWithText("Every 2 h").fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithText("Your override").assertExists()
+            click("Change")
+            ui.onNode(hasText("My own") and isSelected()).assertExists()
+            click("Provider's schedule")
+            click("Save changes")
+            ui.waitUntil(5000) { !snapshot().source(id).mapObject("fetchOptions").has("refreshHours") }
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Every 6 h").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("Set by your provider").assertExists()
         }
     }
     @Test fun deviceIDIsCopiedAndResetForOneSubscription() {

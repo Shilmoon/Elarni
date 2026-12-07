@@ -1,6 +1,7 @@
 package com.elarni
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
@@ -32,6 +33,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
@@ -941,24 +943,103 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     }
 }
 
+private val sourceAdvancedKeys = listOf("userAgent", "connectAddress", "httpHost", "fragmentLength", "fragmentInterval")
+
+internal fun sourceAdvancedCount(values: Map<String, String>): Int =
+    sourceAdvancedKeys.count { !values[it].isNullOrEmpty() }
+
+internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, String>): JSONObject = JSONObject().apply {
+    if (customRefresh) put("refreshHours", values["refreshHours"].orEmpty())
+    sourceAdvancedKeys.forEach { key -> values[key]?.takeIf(String::isNotEmpty)?.let { put(key, it) } }
+}
+
 @Composable fun SourceOptionsEditor(catalog: Catalog, id: String, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val source = catalog.sources.firstOrNull { it.string("id") == id }
     if (source == null) { EmptyDetail(); return }
     val options = source.mapObject("fetchOptions")
-    val fields = listOf("refreshHours" to tr(R.string.refresh_every_hours_override), "userAgent" to tr(R.string.user_agent), "connectAddress" to tr(R.string.connect_address_override), "httpHost" to tr(R.string.http_host_override), "fragmentLength" to tr(R.string.tls_fragment_length), "fragmentInterval" to tr(R.string.tls_fragment_interval))
-    val values = remember(id, activity.interaction) { activity.interaction.fields("source-options-$id") { fields.associate { it.first to options.string(it.first) } } }
-    var fallback by rememberDraft(activity, "source-fallback-$id") { source.strings("fallbackHosts").joinToString("\n") }
-    FormColumn {
-        val provider = source.mapObject("metadata").optInt("updateIntervalHours")
-        fields.forEach { (key, label) ->
-            TextField(label, values[key] ?: "") { values[key] = it }
-            if (key == "refreshHours") Text(if (provider > 0) tr(R.string.leave_empty_to_follow_the_provider, provider) else tr(R.string.leave_empty_to_follow_the_app, catalog.settings.getInt("subscriptionAutoUpdateHours")),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val values = remember(id, activity.interaction) {
+        activity.interaction.fields("source-options-$id") {
+            buildMap {
+                val savedRefresh = options.string("refreshHours")
+                put("refreshHours", savedRefresh)
+                put("customRefresh", savedRefresh.isNotEmpty().toString())
+                sourceAdvancedKeys.forEach { put(it, options.string(it)) }
+            }
         }
-        TextField(tr(R.string.fallback_hosts_one_per_line), fallback, 3) { fallback = it }
+    }
+    var fallback by rememberDraft(activity, "source-fallback-$id") { source.strings("fallbackHosts").joinToString("\n") }
+    val customRefresh = values["customRefresh"] == "true"
+    val advancedCount = sourceAdvancedCount(values)
+    var advancedOpen by rememberSaveable(id) { mutableStateOf(advancedCount > 0) }
+    val provider = source.mapObject("metadata").optInt("updateIntervalHours")
+    val scheduleHours = if (provider > 0) provider else catalog.settings.getInt("subscriptionAutoUpdateHours")
+    val advancedFields = listOf(
+        Triple("userAgent", tr(R.string.user_agent), tr(R.string.app_default)),
+        Triple("connectAddress", tr(R.string.connect_address), tr(R.string.same_as_the_link)),
+        Triple("httpHost", tr(R.string.http_host), tr(R.string.same_as_the_link)),
+        Triple("fragmentLength", tr(R.string.tls_fragment_length), tr(R.string.off)),
+        Triple("fragmentInterval", tr(R.string.tls_fragment_interval), tr(R.string.off)),
+    )
+    FormColumn {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(tr(R.string.source_refresh_section), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            Column(Modifier.selectableGroup()) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+                    .selectable(!customRefresh, role = Role.RadioButton) { values["customRefresh"] = "false" }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    RadioButton(!customRefresh, null)
+                    Column(Modifier.weight(1f)) {
+                        Text(tr(if (provider > 0) R.string.provider_schedule else R.string.app_schedule), style = MaterialTheme.typography.bodyLarge)
+                        Text(trPlural(R.plurals.every_hours, scheduleHours), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+                    .selectable(customRefresh, role = Role.RadioButton) { values["customRefresh"] = "true" }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    RadioButton(customRefresh, null)
+                    Text(tr(R.string.my_own), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+            if (customRefresh) {
+                OutlinedTextField(values["refreshHours"].orEmpty(), { values["refreshHours"] = it }, Modifier.fillMaxWidth().padding(top = 4.dp),
+                    label = { Text(tr(R.string.hours_1_168)) }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, autoCorrectEnabled = false))
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(tr(R.string.fallback_hosts), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            TextField(tr(R.string.one_host_per_line), fallback, 3) { fallback = it }
+            Text(tr(R.string.fallback_hosts_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        val boxShape = RoundedCornerShape(12.dp)
+        Column(Modifier.fillMaxWidth().clip(boxShape).border(1.dp, MaterialTheme.colorScheme.outlineVariant, boxShape)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("source-advanced")
+                .semantics { stateDescription = tr(if (advancedOpen) R.string.expanded else R.string.collapsed) }
+                .clickable(role = Role.Button) { advancedOpen = !advancedOpen }.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(tr(R.string.advanced), style = MaterialTheme.typography.bodyLarge)
+                    Text(tr(R.string.source_advanced_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text(if (advancedCount == 0) tr(R.string.none_set) else tr(R.string.source_advanced_set_count, advancedCount),
+                    Modifier.clip(RoundedCornerShape(99.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(horizontal = 8.dp, vertical = 3.dp),
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                RouteIcon(if (advancedOpen) "collapse" else "expand", color = MaterialTheme.colorScheme.onSurfaceVariant, iconSize = 20.dp)
+            }
+            if (advancedOpen) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    advancedFields.forEach { (key, label, placeholder) ->
+                        OutlinedTextField(values[key].orEmpty(), { values[key] = it }, Modifier.fillMaxWidth(),
+                            label = { Text(label) }, placeholder = { Text(placeholder) }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
+                    }
+                }
+            }
+        }
         fun save(move: String? = null) {
-            val value = JSONObject(); fields.forEach { if (!values[it.first].isNullOrEmpty()) value.put(it.first, values[it.first]) }
-            activity.saveReviewed("sourceOptions", obj("id" to id, "options" to value, "fallbackHosts" to JSONArray(lines(fallback))), move)
+            if (sourceAdvancedCount(values) > 0) advancedOpen = true
+            activity.saveReviewed("sourceOptions", obj("id" to id, "options" to sourceOptionsPayload(customRefresh, values), "fallbackHosts" to JSONArray(lines(fallback))), move)
         }
         val opened = rememberDraft(activity, "source-options-$id-opened") { values.toSortedMap().toString() + fallback }.value
         SaveOnLeave(activity, values.toSortedMap().toString() + fallback != opened) { move -> save(move) }
