@@ -134,16 +134,14 @@ Future<T?> _showEditorDialog<T>({
 
 // Cancel cannot hide a save that is still being applied.
 class _EditorCancelButton extends StatelessWidget {
-  const _EditorCancelButton({required this.saving, this.style});
+  const _EditorCancelButton({required this.saving});
 
   final ValueListenable<bool> saving;
-  final ButtonStyle? style;
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<bool>(
     valueListenable: saving,
     builder: (context, value, _) => TextButton(
-      style: style,
       onPressed: value ? null : () => Navigator.pop(context),
       child: Text(l10n.cancel),
     ),
@@ -900,6 +898,14 @@ class _ElarniHomeState extends State<ElarniHome> {
       onTap: onPressed,
       trailing: OutlinedButton(onPressed: onPressed, child: Text(label)),
     );
+    Widget errorNotice(String text) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: DetailNotice(
+        icon: CupertinoIcons.exclamationmark_triangle,
+        title: text,
+        warning: true,
+      ),
+    );
     final perAppSettings = _perAppSettings;
     if (_page == DesktopPage.routing) {
       _perAppDraft ??= PerAppRoutingDraft(perAppSettings);
@@ -1214,7 +1220,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                     launchHidden: value,
                   ),
           ),
-        if (_systemError != null) ListTile(subtitle: Text(_systemError!)),
+        if (_systemError != null) errorNotice(_systemError!),
         toggle(
           l10n.disconnectOnSleep,
           _settings.disconnectOnSleep,
@@ -1363,8 +1369,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   },
           ),
         ),
-        if (widget.desktop.error != null)
-          ListTile(title: Text(widget.desktop.error!)),
+        if (widget.desktop.error != null) errorNotice(widget.desktop.error!),
       ],
       SettingsCategory.connection: () => [
         section('VPN'),
@@ -1424,7 +1429,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                 ? null
                 : (value) => _refreshSystemInfo(vpnService: value),
           ),
-          if (_systemError != null) ListTile(subtitle: Text(_systemError!)),
+          if (_systemError != null) errorNotice(_systemError!),
         ],
         // macOS has no guard of its own: the switch is Include all networks.
         ElarniSwitchTile(
@@ -1901,7 +1906,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           trailing: const Icon(CupertinoIcons.chevron_right),
           onTap: _openLicenses,
         ),
-        if (_systemError != null) ListTile(subtitle: Text(_systemError!)),
+        if (_systemError != null) errorNotice(_systemError!),
         Padding(
           padding: const EdgeInsets.all(16),
           child: Wrap(
@@ -1928,7 +1933,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         ),
       ],
       SettingsCategory.routes: () => [
-        if (_routesError != null) ListTile(subtitle: Text(_routesError!)),
+        if (_routesError != null) errorNotice(_routesError!),
         if (_routeTable != null)
           SizedBox(
             height: 320,
@@ -1939,7 +1944,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   padding: const EdgeInsets.all(16),
                   child: Text(
                     _routeTable!,
-                    style: const TextStyle(fontFamily: 'monospace'),
+                    style: elarniMonoStyle,
                   ),
                 ),
               ),

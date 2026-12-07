@@ -485,15 +485,20 @@ void main() {
         findsOneWidget,
       );
     }
-    expect(tester.widget<ListTile>(choice('default')).selected, isTrue);
+    expect(
+      tester.widget<RadioGroup<String>>(find.byType(RadioGroup<String>)).groupValue,
+      'default',
+    );
     await tester.tap(choice('ipv6'));
     await tester.pumpAndSettle();
     expect(control.nodeIPPreferences, [('b', 'ipv6')]);
-    // Keeping the current choice changes nothing.
+    // Cancelling or keeping the current choice changes nothing.
     await openServerMenu(tester, 'b');
     await tester.tap(find.text('Server IP type'));
     await tester.pumpAndSettle();
     await tester.tap(choice('default'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(control.nodeIPPreferences, [('b', 'ipv6')]);
     expect(control.selectedIDs, isEmpty);

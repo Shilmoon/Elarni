@@ -162,6 +162,7 @@ ThemeData elarniTheme({
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
       titleTextStyle: titleLarge,
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 480),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
     menuTheme: MenuThemeData(
@@ -213,6 +214,21 @@ TextStyle elarniGroupStyle(BuildContext context) => TextStyle(
   color: Theme.of(context).colorScheme.onSurfaceVariant,
 );
 
+/// Shared monospace style for JSON, logs, route tables, links, and rule details.
+const elarniMonoStyle = TextStyle(
+  fontFamily: 'monospace',
+  fontFamilyFallback: ['Menlo', 'Consolas', 'DejaVu Sans Mono'],
+);
+
+/// Vertical gap between a field or selector label and its control.
+const double elarniFieldLabelGap = 4;
+
+/// Shared label text style above desktop fields and selectors: 13, onSurfaceVariant.
+TextStyle elarniFieldLabelStyle(BuildContext context) => TextStyle(
+  fontSize: 13,
+  color: Theme.of(context).colorScheme.onSurfaceVariant,
+);
+
 enum DesktopPage { home, subscriptions, routing, settings }
 
 /// Compact button sizing for buttons placed inline inside a text or list row.
@@ -251,9 +267,17 @@ class ElarniDangerButton extends StatelessWidget {
 
 /// A text field with its label above it rather than floating inside the box.
 class ElarniField extends StatelessWidget {
-  const ElarniField({required this.label, required this.child, super.key});
+  const ElarniField({
+    required this.label,
+    required this.child,
+    this.semanticLabel,
+    super.key,
+  });
 
   final String label;
+
+  /// What a screen reader says when the visible label alone is ambiguous.
+  final String? semanticLabel;
   final Widget child;
 
   @override
@@ -262,16 +286,10 @@ class ElarniField extends StatelessWidget {
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       ExcludeSemantics(
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 13,
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          ),
-        ),
+        child: Text(label, style: elarniFieldLabelStyle(context)),
       ),
-      const SizedBox(height: 4),
-      Semantics(label: label, child: child),
+      const SizedBox(height: elarniFieldLabelGap),
+      Semantics(label: semanticLabel ?? label, child: child),
     ],
   );
 }
@@ -489,11 +507,8 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          widget.label!,
-          style: textStyle.copyWith(color: scheme.onSurfaceVariant),
-        ),
-        const SizedBox(height: 8),
+        Text(widget.label!, style: elarniFieldLabelStyle(context)),
+        const SizedBox(height: elarniFieldLabelGap),
         control,
       ],
     );
@@ -1612,6 +1627,7 @@ class DetailNotice extends StatelessWidget {
             const SizedBox(width: 10),
             Expanded(
               child: Column(
+                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(

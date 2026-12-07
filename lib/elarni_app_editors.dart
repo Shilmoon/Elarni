@@ -68,6 +68,7 @@ extension _HomeEditors on _ElarniHomeState {
             if (context.mounted) refresh(update);
           };
           return AlertDialog(
+            constraints: const BoxConstraints(minWidth: 280, maxWidth: 548),
             title: Text(l10n.connectionTroubleshooting),
             scrollable: true,
             content: SizedBox(
@@ -343,6 +344,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 488),
           title: Text(l10n.fragmentationOptions),
           scrollable: true,
           content: SizedBox(
@@ -438,9 +440,6 @@ extension _HomeEditors on _ElarniHomeState {
             l10n.proxyAuthentication,
             help: l10n.proxyCredentialsStored,
           ),
-          titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 8),
-          contentPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-          actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
           actionsOverflowButtonSpacing: 8,
           scrollable: true,
           content: SizedBox(
@@ -456,8 +455,8 @@ extension _HomeEditors on _ElarniHomeState {
                     height: 1.4,
                   ),
                 ),
-                const SizedBox(height: 24),
-                Semantics(
+                const SizedBox(height: 16),
+                ElarniField(
                   label: l10n.username,
                   child: TextField(
                     controller: username,
@@ -467,8 +466,8 @@ extension _HomeEditors on _ElarniHomeState {
                     decoration: InputDecoration(hintText: l10n.enterUsername),
                   ),
                 ),
-                const SizedBox(height: 20),
-                Semantics(
+                const SizedBox(height: 16),
+                ElarniField(
                   label: l10n.password,
                   child: TextField(
                     controller: password,
@@ -495,12 +494,7 @@ extension _HomeEditors on _ElarniHomeState {
             ),
           ),
           actions: [
-            _EditorCancelButton(
-              saving: _editorSaving,
-              style: TextButton.styleFrom(
-                foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-            ),
+            _EditorCancelButton(saving: _editorSaving),
             FilledButton(
               onPressed: () async {
                 if (_busy) return;
@@ -610,20 +604,24 @@ extension _HomeEditors on _ElarniHomeState {
         .toSet()
         .toList(growable: false);
 
+    final title = included ? l10n.includedRoutes : l10n.excludedRoutes;
     String? error;
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: Text(included ? l10n.includedRoutes : l10n.excludedRoutes),
-          content: TextField(
-            controller: controller,
-            minLines: 6,
-            maxLines: 12,
-            decoration: InputDecoration(
-              hintText: l10n.oneCidrPerLine,
-              errorText: error,
-              errorMaxLines: 4,
+          title: Text(title),
+          content: Semantics(
+            label: title,
+            child: TextField(
+              controller: controller,
+              minLines: 6,
+              maxLines: 12,
+              decoration: InputDecoration(
+                hintText: l10n.oneCidrPerLine,
+                errorText: error,
+                errorMaxLines: 4,
+              ),
             ),
           ),
           actions: <Widget>[
@@ -684,16 +682,20 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
           title: Text(l10n.trustedWifiNetworks),
           content: SizedBox(
             width: 460,
-            child: TextField(
-              controller: controller,
-              minLines: 6,
-              maxLines: 12,
-              decoration: InputDecoration(
-                hintText: l10n.oneNetworkPerLine,
-                errorText: error,
+            child: Semantics(
+              label: l10n.trustedWifiNetworks,
+              child: TextField(
+                controller: controller,
+                minLines: 6,
+                maxLines: 12,
+                decoration: InputDecoration(
+                  hintText: l10n.oneNetworkPerLine,
+                  errorText: error,
+                ),
               ),
             ),
           ),
@@ -742,6 +744,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
           title: Text(
             restore ? l10n.restoreBackup : l10n.createEncryptedBackup,
           ),
@@ -990,7 +993,7 @@ extension _HomeEditors on _ElarniHomeState {
       SelectableText(
         profile.json,
         key: const Key('shared-routing-json'),
-        style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+        style: elarniMonoStyle.copyWith(fontSize: 12),
       ),
     ], png: png);
   }
@@ -1029,6 +1032,8 @@ extension _HomeEditors on _ElarniHomeState {
       return AlertDialog(
         title: Text(title),
         scrollable: true,
+        // The four actions stay on one row: they are wider than the QR code and the 480 limit.
+        constraints: const BoxConstraints(minWidth: 280),
         content: SizedBox(
           width: 384,
           child: Column(mainAxisSize: MainAxisSize.min, children: content),
@@ -1083,29 +1088,36 @@ extension _HomeEditors on _ElarniHomeState {
     final current = node.ipPreference ?? 'default';
     final choice = await showDialog<String>(
       context: context,
-      builder: (context) => SimpleDialog(
+      builder: (context) => AlertDialog(
         title: Text(l10n.serverIpType),
-        children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Text(ServerLocation.displayNameOf(node)),
+        content: RadioGroup<String>(
+          groupValue: current,
+          onChanged: (value) => Navigator.pop(context, value),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(ServerLocation.displayNameOf(node)),
+              const SizedBox(height: 8),
+              for (final (value, label) in [
+                ('default', l10n.useAppDefault),
+                ('automatic', l10n.automatic),
+                ('ipv4', 'IPv4'),
+                ('ipv6', 'IPv6'),
+              ])
+                ElarniRadioTile<String>(
+                  key: ValueKey('server-ip-choice:$value'),
+                  value: value,
+                  title: label,
+                ),
+            ],
           ),
-          const SizedBox(height: 8),
-          for (final (value, label) in [
-            ('default', l10n.useAppDefault),
-            ('automatic', l10n.automatic),
-            ('ipv4', 'IPv4'),
-            ('ipv6', 'IPv6'),
-          ])
-            ListTile(
-              key: ValueKey('server-ip-choice:$value'),
-              title: Text(label),
-              trailing: value == current
-                  ? const Icon(CupertinoIcons.checkmark_alt)
-                  : null,
-              selected: value == current,
-              onTap: () => Navigator.pop(context, value),
-            ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(l10n.cancel),
+          ),
         ],
       ),
     );
@@ -1155,10 +1167,10 @@ extension _HomeEditors on _ElarniHomeState {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         DefaultTextStyle.merge(
-          style: Theme.of(ctx).textTheme.labelLarge,
+          style: elarniFieldLabelStyle(ctx),
           child: ElarniHelpLabel(title, help: help),
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: elarniFieldLabelGap),
         Semantics(label: title, child: field),
       ],
     );
@@ -1166,6 +1178,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
           title: Text(l10n.subscriptionDownloads),
           content: SizedBox(
             width: 460,
@@ -1592,6 +1605,7 @@ extension _HomeEditors on _ElarniHomeState {
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
         title: Text(ServerLocation.displayNameOf(node)),
         scrollable: true,
         content: SizedBox(
@@ -1607,12 +1621,7 @@ extension _HomeEditors on _ElarniHomeState {
                   controller: controller,
                   maxLines: 22,
                   minLines: 12,
-                  // Windows has no generic 'monospace' family; Linux resolves it.
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontFamilyFallback: ['Consolas'],
-                    fontSize: 13,
-                  ),
+                  style: elarniMonoStyle.copyWith(fontSize: 13),
                 ),
               ),
               if (!group.isLocal) ...[
@@ -1927,7 +1936,7 @@ extension _HomeEditors on _ElarniHomeState {
         child: SelectableText(
           text,
           key: const Key('shared-links'),
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          style: elarniMonoStyle.copyWith(fontSize: 12),
         ),
       ),
       const SizedBox(height: 12),
@@ -2049,6 +2058,7 @@ extension _HomeEditors on _ElarniHomeState {
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
         title: Text(l10n.editNamed(profile.name)),
         // The label above the field leaves it no height limit of its own.
         scrollable: true,
@@ -2060,6 +2070,7 @@ extension _HomeEditors on _ElarniHomeState {
               controller: controller,
               maxLines: 22,
               minLines: 12,
+              style: elarniMonoStyle.copyWith(fontSize: 13),
             ),
           ),
         ),
@@ -2207,6 +2218,7 @@ extension _HomeEditors on _ElarniHomeState {
             _ => false,
           };
           return AlertDialog(
+            constraints: const BoxConstraints(minWidth: 280, maxWidth: 568),
             title: Text(profile.name),
             content: SizedBox(
               width: 520,

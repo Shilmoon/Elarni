@@ -1310,6 +1310,7 @@ class _ListPickerState extends State<_ListPicker> {
         ((widget.kinds.contains(ListKind.sites) && data.sites != null) ||
             (widget.kinds.contains(ListKind.networks) && data.networks != null));
     return AlertDialog(
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
       title: Text(widget.title),
       content: SizedBox(
         width: 460,

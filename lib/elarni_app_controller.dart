@@ -98,6 +98,7 @@ extension _HomeController on _ElarniHomeState {
     final confirmed = await _showEditorDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
         title: Text(l10n.resetElarniQuestion),
         content: SizedBox(width: 460, child: Text(l10n.resetElarniBody)),
         actions: [

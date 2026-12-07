@@ -1053,15 +1053,7 @@ extension _HomePages on _ElarniHomeState {
                         overflow: TextOverflow.ellipsis,
                         style: id == null
                             ? null
-                            : const TextStyle(
-                                fontSize: 12.5,
-                                fontFamily: 'monospace',
-                                fontFamilyFallback: [
-                                  'Menlo',
-                                  'Consolas',
-                                  'DejaVu Sans Mono',
-                                ],
-                              ),
+                            : elarniMonoStyle.copyWith(fontSize: 12.5),
                       ),
                     ),
                     if (id != null) ...[

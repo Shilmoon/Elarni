@@ -338,20 +338,20 @@ class _RoutingEditorState extends State<RoutingEditor> {
   /// says for it, as the hint is gone once the field holds text.
   Widget _field(
     String key, {
-    required String name,
+    String? name,
     String? hint,
     TextEditingController? controller,
     ValueChanged<String>? onSubmitted,
     Key? fieldKey,
-  }) => Semantics(
-    label: name,
-    child: TextField(
+  }) {
+    final field = TextField(
       key: fieldKey ?? ValueKey('routing-field:$key'),
       controller: controller ?? _fields[key],
       decoration: InputDecoration(hintText: hint),
       onSubmitted: onSubmitted,
-    ),
-  );
+    );
+    return name == null ? field : Semantics(label: name, child: field);
+  }
 
   /// The profile as Save writes it, before its checks.
   Map<String, dynamic> _compose() {
@@ -709,22 +709,16 @@ class _RoutingEditorState extends State<RoutingEditor> {
                 if (doh)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 120,
-                          child: Text(l10n.bootstrapIp, style: subtle),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 220),
+                        child: ElarniField(
+                          label: l10n.bootstrapIp,
+                          semanticLabel: '$caption, ${l10n.bootstrapIp}',
+                          child: _field('${role}DNSIP'),
                         ),
-                        Flexible(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 220),
-                            child: _field(
-                              '${role}DNSIP',
-                              name: '$caption, ${l10n.bootstrapIp}',
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ...more,
@@ -1007,13 +1001,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       fontSize: 12.5,
     );
     Widget labelled(String label, Widget field) => Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        children: [
-          SizedBox(width: 110, child: Text(label)),
-          Expanded(child: field),
-        ],
-      ),
+      padding: const EdgeInsets.only(bottom: 12),
+      child: ElarniField(label: label, child: field),
     );
     // The core resolves a name when no rule matches it unless told otherwise.
     final strategy = switch (_profile['DomainStrategy']) {
@@ -1024,11 +1013,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _Section(
-          children: [
-            labelled(l10n.profileName, _field('Name', name: l10n.profileName)),
-          ],
-        ),
+        _Section(children: [labelled(l10n.profileName, _field('Name'))]),
         _Section(
           title: ElarniHelpLabel(
             l10n.networkListsTitle,
@@ -1075,7 +1060,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
                 label,
                 _field(
                   key,
-                  name: label,
                   controller: _geofileFields[key],
                   hint: l10n.listUrl,
                 ),

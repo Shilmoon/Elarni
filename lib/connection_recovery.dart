@@ -478,6 +478,7 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
         : null;
 
     return AlertDialog(
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 548),
       title: Text(l10n.connectionRecovery),
       scrollable: true,
       content: SizedBox(
@@ -491,7 +492,14 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
             value: _enabled,
             onChanged: _saving ? null : (v) => _update(() => _enabled = v),
           ),
-          if (note != null) ...[const SizedBox(height: 12), Text(note)],
+          if (note != null) ...[
+            const SizedBox(height: 12),
+            DetailNotice(
+              icon: CupertinoIcons.exclamationmark_triangle,
+              title: note,
+              warning: true,
+            ),
+          ],
           if (_enabled) ...[
             const SizedBox(height: 16),
             Text(l10n.recoveryIfDrops, style: elarniGroupStyle(context)),
@@ -568,6 +576,7 @@ Future<List<String>?> _showBackupPicker(
               (g.name, nodes),
         ];
         return AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
           title: Text(l10n.recoveryAddBackup),
           scrollable: true,
           content: SizedBox(

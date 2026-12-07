@@ -20,6 +20,7 @@ Future<void> showLogsDialog(BuildContext context, TunnelControl control) =>
     showDialog<void>(
       context: context,
       builder: (context) => Dialog(
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 860),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 860, maxHeight: 640),
           child: Padding(
@@ -275,9 +276,9 @@ class _LogsViewState extends State<LogsView> {
                     itemCount: _lines.length,
                     itemBuilder: (context, index) => Text(
                       _line(_lines[index]),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
-                      ),
+                      style:
+                          theme.textTheme.bodySmall?.merge(elarniMonoStyle) ??
+                          elarniMonoStyle,
                     ),
                   ),
                 ),

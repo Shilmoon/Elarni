@@ -2343,6 +2343,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 check?.follows == true ||
                 versions.any((version) => !version.own);
             return AlertDialog(
+              constraints: const BoxConstraints(minWidth: 280, maxWidth: 528),
               title: Text(app.name),
               content: SizedBox(
                 width: 480,
@@ -2382,15 +2383,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       ),
                       child: SelectableText(
                         current,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontFamily: 'monospace',
-                          fontFamilyFallback: [
-                            'Menlo',
-                            'Consolas',
-                            'DejaVu Sans Mono',
-                          ],
-                        ),
+                        style: elarniMonoStyle.copyWith(fontSize: 12.5),
                       ),
                     ),
                     // Unidentified traffic has no name or path to spell and
