@@ -216,9 +216,12 @@ Future<void> openTroubleshoot(WidgetTester tester) async {
 Future<void> openRecovery(WidgetTester tester) async {
   await openSettings(tester);
   await selectCategory(tester, SettingsCategory.general);
-  final configure = find.widgetWithText(OutlinedButton, 'Configure').first;
-  await reveal(tester, configure);
-  await tester.tap(configure);
+  final edit = find.descendant(
+    of: find.widgetWithText(ElarniSelectTile, 'Connection recovery'),
+    matching: find.widgetWithText(OutlinedButton, 'Edit'),
+  );
+  await reveal(tester, edit);
+  await tester.tap(edit);
   await tester.pumpAndSettle();
 }
 

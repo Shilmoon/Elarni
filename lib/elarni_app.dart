@@ -1150,7 +1150,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         ),
         section(l10n.settingsConnection),
         action(
-          label: l10n.configure,
+          label: l10n.edit,
           title: Text(l10n.connectionRecovery),
           subtitle: Text(
             _automation['enabled'] != true
@@ -1307,7 +1307,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   ),
               ],
             ),
-            label: l10n.change,
+            label: l10n.edit,
             onPressed: widget.desktop.saving ? null : _editUpdateFeed,
           ),
           // Only where the core can replace this install.
@@ -1599,7 +1599,7 @@ class _ElarniHomeState extends State<ElarniHome> {
               ],
               OutlinedButton(
                 onPressed: _busy ? null : _editInboundCredentials,
-                child: Text(_inboundLogin.isEmpty ? l10n.set : l10n.change),
+                child: Text(_inboundLogin.isEmpty ? l10n.set : l10n.edit),
               ),
             ],
           ),

@@ -29,7 +29,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Подключитесь в три шага'), findsOneWidget);
-    expect(find.text('Вставить ссылку'), findsOneWidget);
+    expect(find.text('Вставить из буфера обмена'), findsOneWidget);
     for (final page in ['Главная', 'Подписки', 'Маршрутизация', 'Настройки'])
       expect(find.text(page), findsWidgets, reason: page);
 
@@ -199,9 +199,25 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('refresh-subscription:group')));
       await tester.pumpAndSettle();
-      expect(find.text('Связаться с провайдером'), findsOneWidget);
       final toastMessage = find.textContaining('сообщил об ошибке');
       expect(toastMessage, findsOneWidget);
+      final toast = find
+          .ancestor(of: toastMessage, matching: find.byType(Material))
+          .first;
+      expect(
+        find.descendant(
+          of: toast,
+          matching: find.text('Связаться с провайдером'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('subscription-support:group')),
+          matching: find.text('Связаться с провайдером'),
+        ),
+        findsOneWidget,
+      );
       expect(tester.getSize(toastMessage).width, greaterThanOrEqualTo(300));
 
       // Item 5: Listener ports subtitle has no double period when HTTP is off.

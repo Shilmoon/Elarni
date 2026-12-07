@@ -1019,7 +1019,7 @@ abstract class AppLocalizations {
   /// No description provided for @importFromClipboard.
   ///
   /// In en, this message translates to:
-  /// **'From clipboard'**
+  /// **'Paste from clipboard'**
   String get importFromClipboard;
 
   /// No description provided for @importFromFile.
@@ -3326,12 +3326,6 @@ abstract class AppLocalizations {
   /// **'Set'**
   String get set;
 
-  /// No description provided for @change.
-  ///
-  /// In en, this message translates to:
-  /// **'Change'**
-  String get change;
-
   /// No description provided for @hide.
   ///
   /// In en, this message translates to:
@@ -3788,12 +3782,6 @@ abstract class AppLocalizations {
   /// **'Off. Your server choice is preserved.'**
   String get recoveryOffSummary;
 
-  /// No description provided for @configure.
-  ///
-  /// In en, this message translates to:
-  /// **'Configure'**
-  String get configure;
-
   /// No description provided for @none.
   ///
   /// In en, this message translates to:
@@ -4178,12 +4166,6 @@ abstract class AppLocalizations {
   /// **'Account details'**
   String get accountDetails;
 
-  /// No description provided for @providerSupport.
-  ///
-  /// In en, this message translates to:
-  /// **'Provider support'**
-  String get providerSupport;
-
   /// No description provided for @pinSubscription.
   ///
   /// In en, this message translates to:
@@ -4285,12 +4267,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Open file'**
   String get openFile;
-
-  /// No description provided for @pasteLink.
-  ///
-  /// In en, this message translates to:
-  /// **'Paste link'**
-  String get pasteLink;
 
   /// No description provided for @onboardingStep2.
   ///
@@ -5780,12 +5756,6 @@ abstract class AppLocalizations {
   /// **'Hours (1–168)'**
   String get hoursRange;
 
-  /// No description provided for @subscriptionDownloads.
-  ///
-  /// In en, this message translates to:
-  /// **'Subscription downloads'**
-  String get subscriptionDownloads;
-
   /// No description provided for @sharingUnavailable.
   ///
   /// In en, this message translates to:
@@ -6035,7 +6005,7 @@ abstract class AppLocalizations {
   /// No description provided for @saveAndEnable.
   ///
   /// In en, this message translates to:
-  /// **'Save & enable'**
+  /// **'Save and enable'**
   String get saveAndEnable;
 
   /// No description provided for @credentialRules.
@@ -6079,12 +6049,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Stored securely for your account. Existing credentials are never displayed.'**
   String get proxyCredentialsStored;
-
-  /// No description provided for @proxyAuthentication.
-  ///
-  /// In en, this message translates to:
-  /// **'Proxy authentication'**
-  String get proxyAuthentication;
 
   /// No description provided for @useValidRanges.
   ///
@@ -6163,12 +6127,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'SOCKS5 port'**
   String get socksPort;
-
-  /// No description provided for @listenerPorts.
-  ///
-  /// In en, this message translates to:
-  /// **'Listener ports'**
-  String get listenerPorts;
 
   /// No description provided for @retrySelectedServer.
   ///

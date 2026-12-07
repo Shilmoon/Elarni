@@ -203,7 +203,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: Text(l10n.listenerPorts),
+          title: Text(l10n.socksAndHttpPorts),
           scrollable: true,
           content: SizedBox(
             width: 360,
@@ -438,7 +438,7 @@ extension _HomeEditors on _ElarniHomeState {
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           title: ElarniHelpLabel(
-            l10n.proxyAuthentication,
+            l10n.proxyLogin,
             help: l10n.proxyCredentialsStored,
           ),
           actionsOverflowButtonSpacing: 8,
@@ -1183,7 +1183,7 @@ extension _HomeEditors on _ElarniHomeState {
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
-          title: Text(l10n.subscriptionDownloads),
+          title: Text(l10n.downloadOptions),
           content: SizedBox(
             width: 460,
             child: SingleChildScrollView(

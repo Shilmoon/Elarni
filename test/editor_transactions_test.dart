@@ -754,7 +754,7 @@ void main() {
           );
         final save = find.widgetWithText(
           FilledButton,
-          kind == 'credentials' ? 'Save & enable' : 'Save',
+          kind == 'credentials' ? 'Save and enable' : 'Save',
         );
         await tester.tap(save);
         await tester.pumpAndSettle();

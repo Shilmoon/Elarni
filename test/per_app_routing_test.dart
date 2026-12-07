@@ -1931,7 +1931,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('per-app-include-children')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
     // The app keeps its name, icon and target; its rule says what it takes.
     expect(find.text('Claude'), findsOneWidget);
@@ -4700,7 +4700,7 @@ void main() {
     await tester.tap(find.text('Details').first);
     await tester.pumpAndSettle();
     expect(find.byKey(follow), findsNothing);
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Details').at(2));
@@ -4731,7 +4731,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(on(), isFalse);
     expect(find.text('children:exact:$python'), findsOneWidget);
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
 
     // The path that is there now, not the one the update removed.
@@ -4742,7 +4742,7 @@ void main() {
     await tester.tap(find.text('Follow updates'));
     await tester.pumpAndSettle();
     expect(find.text('exact:/opt/java/jdk-22/bin/java'), findsOneWidget);
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
 
     // And back.
@@ -4753,7 +4753,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(on(), isTrue);
     expect(find.text('children:$python'), findsOneWidget);
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Save changes'));
@@ -5252,7 +5252,7 @@ void main() {
       expect(find.text(caseText), findsNothing);
       expect(find.byTooltip(caseText), findsNothing);
       expect(find.byKey(children), findsNothing);
-      await tester.tap(find.text('Done').last);
+      await tester.tap(find.text('Close'));
       await tester.pumpAndSettle();
       // A program's rule keeps both.
       await details('curl');
@@ -5327,28 +5327,28 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(follow), findsOneWidget);
       // A save, such as the one a quit asks for, holds the switches until
-      // it ends; Done, which changes nothing, still closes the dialog.
+      // it ends; Close, which changes nothing, still closes the dialog.
       final saved = draft.save!();
       await tester.pump();
       await tester.pump();
       ElarniSwitchTile tile(Key key) =>
           tester.widget<ElarniSwitchTile>(find.byKey(key));
-      TextButton done() =>
-          tester.widget<TextButton>(find.widgetWithText(TextButton, 'Done'));
+      TextButton close() =>
+          tester.widget<TextButton>(find.widgetWithText(TextButton, 'Close'));
       expect(tile(children).onChanged, isNull);
       expect(tile(follow).onChanged, isNull);
-      expect(done().onPressed, isNotNull);
+      expect(close().onPressed, isNotNull);
       saving.complete();
       await tester.pumpAndSettle();
       expect(await saved, isTrue);
       expect(tile(children).onChanged, isNotNull);
       expect(tile(follow).onChanged, isNotNull);
-      expect(done().onPressed, isNotNull);
+      expect(close().onPressed, isNotNull);
       // A page busy with another change holds them as well, until it is not.
       await tester.pumpWidget(page(enabled: false));
       await tester.pump();
       expect(tile(children).onChanged, isNull);
-      expect(done().onPressed, isNotNull);
+      expect(close().onPressed, isNotNull);
       await tester.pumpWidget(page());
       await tester.pump();
       expect(tile(children).onChanged, isNotNull);

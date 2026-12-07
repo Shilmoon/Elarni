@@ -570,7 +570,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get importFromQrImage => 'From QR image';
 
   @override
-  String get importFromClipboard => 'From clipboard';
+  String get importFromClipboard => 'Paste from clipboard';
 
   @override
   String get importFromFile => 'From file';
@@ -2009,9 +2009,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get set => 'Set';
 
   @override
-  String get change => 'Change';
-
-  @override
   String get hide => 'Hide';
 
   @override
@@ -2268,9 +2265,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get recoveryOffSummary => 'Off. Your server choice is preserved.';
 
   @override
-  String get configure => 'Configure';
-
-  @override
   String get none => 'None';
 
   @override
@@ -2498,9 +2492,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get accountDetails => 'Account details';
 
   @override
-  String get providerSupport => 'Provider support';
-
-  @override
   String get pinSubscription => 'Pin subscription';
 
   @override
@@ -2560,9 +2551,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get openFile => 'Open file';
-
-  @override
-  String get pasteLink => 'Paste link';
 
   @override
   String get onboardingStep2 => 'Add it here.';
@@ -3486,9 +3474,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get hoursRange => 'Hours (1–168)';
 
   @override
-  String get subscriptionDownloads => 'Subscription downloads';
-
-  @override
   String get sharingUnavailable =>
       'Sharing unavailable. Refresh the subscription and check whether the provider allows sharing.';
 
@@ -3664,7 +3649,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get credentialsNotApplied => 'Credentials could not be applied.';
 
   @override
-  String get saveAndEnable => 'Save & enable';
+  String get saveAndEnable => 'Save and enable';
 
   @override
   String get credentialRules =>
@@ -3689,9 +3674,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get proxyCredentialsStored =>
       'Stored securely for your account. Existing credentials are never displayed.';
-
-  @override
-  String get proxyAuthentication => 'Proxy authentication';
 
   @override
   String get useValidRanges =>
@@ -3733,9 +3715,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get socksPort => 'SOCKS5 port';
-
-  @override
-  String get listenerPorts => 'Listener ports';
 
   @override
   String get retrySelectedServer => 'Retry selected server';
