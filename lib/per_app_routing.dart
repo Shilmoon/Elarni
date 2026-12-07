@@ -2810,36 +2810,27 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         ),
         const SizedBox(height: 16),
         if (grouped)
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            children: [
+          SegmentSwitch<_AppGroup>(
+            keyPrefix: 'per-app-group',
+            segments: [
               for (final group in present)
-                ChoiceChip(
-                  key: Key('per-app-group:${group.name}'),
-                  selected: group == shown,
-                  label: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(switch (group) {
+                (
+                  value: group,
+                  label:
+                      '${switch (group) {
                         _AppGroup.apps => l10n.perAppGroupApps,
                         _AppGroup.running => l10n.perAppGroupRunning,
                         _AppGroup.services => l10n.perAppGroupServices,
-                      }),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${counts[group]}',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                  onSelected: enabled && counts[group]! > 0
-                      ? (_) => setState(() => _group = group)
-                      : null,
+                      }} ${counts[group]}',
                 ),
             ],
+            selected: shown,
+            reselect: true,
+            disabled: {
+              for (final group in present)
+                if (!enabled || counts[group]! == 0) group,
+            },
+            onSelected: (group) => setState(() => _group = group),
           )
         else
           Text(

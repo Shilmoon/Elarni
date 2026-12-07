@@ -1187,7 +1187,7 @@ void main() {
     await reveal(tester, find.byKey(const ValueKey('node:nl-trojan')));
     expect(tester.takeException(), isNull);
     // A phone switches to the countries of every subscription as a desktop does.
-    final byCountry = find.widgetWithText(ChoiceChip, 'By country');
+    final byCountry = find.byKey(const ValueKey('server-filter:country'));
     // The chips are above the rows the list has scrolled to.
     await tester.scrollUntilVisible(
       byCountry,

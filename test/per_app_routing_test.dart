@@ -2086,18 +2086,23 @@ void main() {
       bool enabled = true,
     }) {
       expect(
-        find.descendant(of: chip(group), matching: find.text(names[group]!)),
+        find.descendant(
+          of: chip(group),
+          matching: find.text('${names[group]!} $count'),
+        ),
         findsOneWidget,
         reason: group,
       );
+      final semantics = tester.widget<Semantics>(
+        find.ancestor(of: chip(group), matching: find.byType(Semantics)).first,
+      );
+      expect(semantics.properties.selected, selected, reason: group);
+      expect(semantics.properties.enabled, enabled, reason: group);
       expect(
-        find.descendant(of: chip(group), matching: find.text('$count')),
-        findsOneWidget,
+        tester.widget<InkWell>(chip(group)).onTap != null,
+        enabled,
         reason: group,
       );
-      final widget = tester.widget<ChoiceChip>(chip(group));
-      expect(widget.selected, selected, reason: group);
-      expect(widget.onSelected != null, enabled, reason: group);
     }
 
     Future<void> tap(WidgetTester tester, Finder target) async {
@@ -2155,6 +2160,22 @@ void main() {
       expectChip(tester, 'services', 1, selected: false);
     });
 
+    testWidgets(
+      'tapping the group a search fell back to keeps it when the search clears',
+      (tester) async {
+        await _showEditor(tester, 'windows', settings, apps: hosted);
+        await _tapAll(tester, ['Add apps']);
+        await enter(tester, 'delivery');
+        expect(rows(tester), ['Delivery Optimization']);
+        expectChip(tester, 'services', 1, selected: true);
+        await tap(tester, chip('services'));
+        await enter(tester, '');
+        expect(rows(tester), ['Delivery Optimization']);
+        expectChip(tester, 'services', 1, selected: true);
+        expectChip(tester, 'apps', 2, selected: false);
+      },
+    );
+
     testWidgets('a search that the chosen group matches stays on it', (
       tester,
     ) async {
@@ -2181,6 +2202,7 @@ void main() {
       );
       await _tapAll(tester, ['Add apps']);
       expect(find.byType(ChoiceChip), findsNothing);
+      expect(find.byWidgetPredicate((w) => w is SegmentSwitch), findsNothing);
       for (final group in names.keys) {
         expect(chip(group), findsNothing);
       }

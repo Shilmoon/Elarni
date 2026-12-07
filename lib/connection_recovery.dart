@@ -434,22 +434,25 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
                 if (v != null) _update(() => _ownAddress = v);
               },
         child: _col([
-          RadioListTile<bool>(
-            key: const Key('recovery-check-auto'),
-            value: false,
-            enabled: !_saving,
-            title: Text(l10n.automatic),
-            subtitle: Text(
-              _backups.isEmpty
-                  ? l10n.recoveryCheckAutoSingle
-                  : l10n.recoveryCheckAutoPair,
-            ),
-          ),
-          RadioListTile<bool>(
-            key: const Key('recovery-check-own'),
-            value: true,
-            enabled: !_saving,
-            title: Text(l10n.recoveryCheckOwnAddress),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: _col([
+              ElarniRadioTile<bool>(
+                key: const Key('recovery-check-auto'),
+                value: false,
+                enabled: !_saving,
+                title: l10n.automatic,
+                subtitle: _backups.isEmpty
+                    ? l10n.recoveryCheckAutoSingle
+                    : l10n.recoveryCheckAutoPair,
+              ),
+              ElarniRadioTile<bool>(
+                key: const Key('recovery-check-own'),
+                value: true,
+                enabled: !_saving,
+                title: l10n.recoveryCheckOwnAddress,
+              ),
+            ]),
           ),
           if (_ownAddress) _ownFields(subtle),
         ]),

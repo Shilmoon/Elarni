@@ -1066,14 +1066,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
                     ),
                     ('IPOnDemand', l10n.strategyOnDemand, null),
                   ])
-                    RadioListTile<String>(
+                    ElarniRadioTile<String>(
                       key: ValueKey('routing-strategy:$value'),
                       value: value,
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      visualDensity: VisualDensity.compact,
-                      title: Text(label, style: const TextStyle(fontSize: 14)),
-                      subtitle: note == null ? null : Text(note, style: subtle),
+                      title: label,
+                      subtitle: note,
                     ),
                 ],
               ),

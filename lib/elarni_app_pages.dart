@@ -3277,23 +3277,25 @@ extension _HomePages on _ElarniHomeState {
         Wrap(
           spacing: 8,
           runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            for (final entry in {
-              'all': l10n.filterAll,
-              'favorites': l10n.filterFavorites,
-              'country': l10n.filterByCountry,
-            }.entries)
-              ChoiceChip(
-                label: Text(entry.value),
-                selected: _nodeFilter == entry.key,
-                onSelected: (_) {
-                  _set(() => _nodeFilter = entry.key);
-                  // These lists show servers that the groups of All may hide,
-                  // and opening a group is what tests a server.
-                  if (entry.key == 'favorites' || entry.key == 'country')
-                    _pingOpened(_shownServers());
-                },
-              ),
+            SegmentSwitch<String>(
+              keyPrefix: 'server-filter',
+              segments: [
+                (value: 'all', label: l10n.filterAll),
+                (value: 'favorites', label: l10n.filterFavorites),
+                (value: 'country', label: l10n.filterByCountry),
+              ],
+              selected: _nodeFilter,
+              reselect: true,
+              onSelected: (value) {
+                _set(() => _nodeFilter = value);
+                // These lists show servers that the groups of All may hide,
+                // and opening a group is what tests a server.
+                if (value == 'favorites' || value == 'country')
+                  _pingOpened(_shownServers());
+              },
+            ),
             if (_locationFilter case final location?)
               InputChip(
                 key: const Key('server-location-chip'),

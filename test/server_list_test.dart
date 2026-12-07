@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
+import 'package:elarni/logs_view.dart';
+import 'package:elarni/per_app_routing.dart';
 import 'package:elarni/server_locations.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'elarni_app_test.dart' show reveal, selectCategory;
@@ -14,12 +16,13 @@ import 'server_browser_test.dart'
     show NoticeControl, closedGroups, countryFixture, server;
 import 'support/subscriptions_page.dart';
 
-PingResult reply(String id, {int latency = 30}) => PingResult(
-  nodeId: id,
-  status: 'success',
-  latencyMs: latency,
-  timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-);
+PingResult reply(String id, {int latency = 30, Duration age = Duration.zero}) =>
+    PingResult(
+      nodeId: id,
+      status: 'success',
+      latencyMs: latency,
+      timestamp: DateTime.now().subtract(age).millisecondsSinceEpoch / 1000,
+    );
 
 Future<void> openServers(WidgetTester tester, String id, String name) async {
   await tester.tap(find.byKey(const Key('nav-subscriptions')));
@@ -328,7 +331,7 @@ void main() {
       // The Netherlands groups were closed before, so their servers are untested.
       expect(find.byKey(const ValueKey('node:nl-trojan')), findsNothing);
       control.pingCalls.clear();
-      await tester.tap(find.widgetWithText(ChoiceChip, 'Favorites'));
+      await tester.tap(find.byKey(const ValueKey('server-filter:favorites')));
       await tester.pumpAndSettle();
       Finder row(String id) => find.byKey(ValueKey('node:$id'));
       for (final id in favorites) expect(row(id), findsOneWidget);
@@ -384,7 +387,7 @@ void main() {
         'nl-vmess',
       ]);
       // The other filters keep their groups.
-      await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+      await tester.tap(find.byKey(const ValueKey('server-filter:all')));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('server-subscription:daily')),
@@ -403,6 +406,56 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('tapping the active favorites filter refreshes stale probes', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final fixture = countryFixture();
+    const favorites = {'nl-trojan', 'unknown'};
+    final control = NoticeControl()
+      ..snapshot = SubscriptionSnapshot(
+        selectedNodeId: fixture.selectedNodeId,
+        subscriptions: [
+          for (final group in fixture.subscriptions)
+            SubscriptionGroup(
+              id: group.id,
+              name: group.name,
+              status: group.status,
+              nodes: [
+                for (final node in group.nodes)
+                  SubscriptionNode(
+                    id: node.id,
+                    name: node.name,
+                    protocol: node.protocol,
+                    transport: node.transport,
+                    security: node.security,
+                    selected: node.selected,
+                    favorite: favorites.contains(node.id),
+                  ),
+              ],
+            ),
+        ],
+      );
+    control.onPing = (id) async => reply(
+      id,
+      age: id == 'nl-trojan' ? const Duration(minutes: 6) : Duration.zero,
+    );
+    closedGroups(tester, ['daily:NL', 'travel:NL']);
+    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('server-filter:favorites')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('node:nl-trojan')), findsOneWidget);
+    control.pingCalls.clear();
+    control.onPing = (id) async => reply(id);
+    await tester.tap(find.byKey(const ValueKey('server-filter:favorites')));
+    await tester.pumpAndSettle();
+    expect(control.pingCalls.map((call) => call.nodeId), ['nl-trojan']);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'every group starts open, and a closed one stays closed after a restart',
@@ -479,11 +532,17 @@ void main() {
       final stored = closedGroups(tester, ['travel']);
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
-      expect(find.widgetWithText(ChoiceChip, 'Recent'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(SegmentSwitch<String>),
+          matching: find.text('Recent'),
+        ),
+        findsNothing,
+      );
       Finder row(String id) => find.byKey(ValueKey('node:$id'));
       expect(row('nl-vmess'), findsNothing);
       control.pingCalls.clear();
-      await tester.tap(find.widgetWithText(ChoiceChip, 'By country'));
+      await tester.tap(find.byKey(const ValueKey('server-filter:country')));
       await tester.pumpAndSettle();
       expect(
         find.byWidgetPredicate((widget) {
@@ -528,7 +587,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(row('nl-vless'), findsNothing);
       expect(jsonDecode(stored())['closedGroups'], [':NL', 'travel']);
-      await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+      await tester.tap(find.byKey(const ValueKey('server-filter:all')));
       await tester.pumpAndSettle();
       expect(row('nl-vless'), findsOneWidget);
       expect(control.connectCalls, 0);
@@ -809,6 +868,93 @@ void main() {
       expect(control.connectCalls, 0);
       expect(control.selectedIDs, isEmpty);
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'server filter and app picker groups use SegmentSwitch and log level uses ElarniSelect',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final control = NoticeControl()..snapshot = countryFixture();
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+      expect(find.byType(SegmentSwitch<String>), findsOneWidget);
+      expect(find.byType(ChoiceChip), findsNothing);
+      expect(find.byKey(const ValueKey('server-filter:all')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('server-filter:favorites')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('server-filter:country')),
+        findsOneWidget,
+      );
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        DesktopIntegration.channel,
+        (call) async => call.method == 'routingApplications'
+            ? const [
+                {'name': 'Notes', 'process': r'C:\Apps\Notes.exe'},
+                {
+                  'name': 'helper.exe',
+                  'process': r'C:\Tools\helper.exe',
+                  'running': true,
+                },
+                {'name': 'Update', 'process': 'service:DoSvc'},
+              ]
+            : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: const TunnelSettings(
+                  xrayTunEnabled: true,
+                  perAppMode: 'bypass',
+                ),
+                windows: true,
+                linux: false,
+                onSave: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byWidgetPredicate((w) => w is SegmentSwitch),
+        findsOneWidget,
+      );
+      expect(find.byType(ChoiceChip), findsNothing);
+      expect(find.byKey(const Key('per-app-group:apps')), findsOneWidget);
+      expect(find.byKey(const Key('per-app-group:running')), findsOneWidget);
+      expect(find.byKey(const Key('per-app-group:services')), findsOneWidget);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: LogsView(control: control)),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(ElarniSelect<String>), findsOneWidget);
+      expect(find.byKey(const ValueKey('logLevel')), findsOneWidget);
+      expect(
+        tester.widget(find.byKey(const ValueKey('logLevel'))),
+        isA<ElarniSelect<String>>(),
+      );
+      expect(find.byType(DropdownButton<String>), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },
   );

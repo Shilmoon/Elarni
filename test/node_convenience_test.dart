@@ -129,13 +129,19 @@ void main() {
         await tester.pumpAndSettle();
         expect(control.favorites, ['a:true']);
         expect(control.selectedIDs, isEmpty);
-        await tester.tap(find.widgetWithText(ChoiceChip, 'Favorites'));
+        await tester.tap(find.byKey(const ValueKey('server-filter:favorites')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('node:a')), findsOneWidget);
         expect(find.byKey(const ValueKey('node:b')), findsNothing);
         // The third list needs no desktop host: a phone has it too.
-        expect(find.widgetWithText(ChoiceChip, 'Recent'), findsNothing);
-        await tester.tap(find.widgetWithText(ChoiceChip, 'By country'));
+        expect(
+          find.descendant(
+            of: find.byType(SegmentSwitch<String>),
+            matching: find.text('Recent'),
+          ),
+          findsNothing,
+        );
+        await tester.tap(find.byKey(const ValueKey('server-filter:country')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('node:a')), findsOneWidget);
         expect(find.byKey(const ValueKey('node:b')), findsOneWidget);
