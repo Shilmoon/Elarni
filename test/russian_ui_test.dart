@@ -103,6 +103,14 @@ void main() {
     await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
     await tester.pumpAndSettle();
     expect(find.textContaining('xrayTun'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+
+    // The proxy mode is named as the mode picker in Settings names it.
+    // TUN and the system proxy are off by default.
+    control.onMetrics = () => {'backend': 'xrayProxy', 'state': 'connected'};
+    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Только локальный прокси'), findsWidgets);
 
     await tester.tap(find.byKey(const Key('nav-settings')));
     await tester.pumpAndSettle();

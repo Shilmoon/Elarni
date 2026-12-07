@@ -3344,7 +3344,7 @@ extension _HomePages on _ElarniHomeState {
         null || 'none' => l10n.stateDisconnected,
         'xrayTun' || 'nativeTun2Proxy' => l10n.systemWideVpn,
         'xrayProxy' =>
-          _settings.systemProxy ? l10n.systemProxy : l10n.localProxy,
+          _settings.systemProxy ? l10n.systemProxy : l10n.localProxyOnly,
         final other => '$other',
       };
       final state = switch (_metrics['state']) {
