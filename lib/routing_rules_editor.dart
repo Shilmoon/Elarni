@@ -736,23 +736,14 @@ class _RuleLanesState extends State<RuleLanes> {
     required Widget Function(VoidCallback open) chip,
     required Widget Function(VoidCallback close) details,
   }) {
-    final scheme = Theme.of(context).colorScheme;
     final key = (action: action, rule: rule);
     // Keyed by its rule: after a move, the next chip must not take over
     // this one's open popover.
     return MenuAnchor(
       key: ValueKey('routing-popover:$rule'),
       alignmentOffset: const Offset(0, 6),
-      style: MenuStyle(
-        padding: const WidgetStatePropertyAll(EdgeInsets.zero),
-        backgroundColor: WidgetStatePropertyAll(scheme.surfaceContainerHigh),
-        elevation: const WidgetStatePropertyAll(3),
-        shape: WidgetStatePropertyAll(
-          RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: BorderSide(color: scheme.outlineVariant),
-          ),
-        ),
+      style: const MenuStyle(
+        padding: WidgetStatePropertyAll(EdgeInsets.zero),
       ),
       onOpen: () => setState(() => _selected = key),
       onClose: () {
@@ -914,7 +905,10 @@ class _RuleLanesState extends State<RuleLanes> {
 
   /// What groups checked earlier take of a rule, with where each goes.
   Widget _overlapBox(BuildContext context, OverlapView overlap) {
-    final colors = cautionColors(context);
+    final (foreground, background) = statusToneColors(
+      context,
+      StatusTone.warning,
+    );
     final (:heading, lines: _) = overlapText(overlap);
     final exampleField = overlap.sites ? RuleField.sites : RuleField.ips;
     String exampleLabel(RuleAction action, String rule) {
@@ -936,7 +930,7 @@ class _RuleLanesState extends State<RuleLanes> {
       margin: const EdgeInsetsDirectional.only(top: 8, end: 10),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: colors.background.withValues(alpha: 0.6),
+        color: background.withValues(alpha: 0.6),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Column(
@@ -945,7 +939,7 @@ class _RuleLanesState extends State<RuleLanes> {
           Text(
             heading,
             style: TextStyle(
-              color: colors.foreground,
+              color: foreground,
               fontWeight: FontWeight.w600,
               fontSize: 12.5,
             ),
@@ -1072,7 +1066,7 @@ class _RuleLanesState extends State<RuleLanes> {
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
               color: Theme.of(context).colorScheme.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(10),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1413,14 +1407,17 @@ class RuleChip extends StatelessWidget {
           color: selected
               ? scheme.primary
               : overlap != null
-              ? cautionColors(context).foreground.withValues(alpha: 0.45)
+              ? statusToneColors(
+                  context,
+                  StatusTone.warning,
+                ).$1.withValues(alpha: 0.45)
               : scheme.outlineVariant,
         ),
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(6),
       ),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(6),
         child: Container(
           height: 26,
           padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 3, 0),
@@ -1491,10 +1488,7 @@ class EditorPanel extends StatelessWidget {
       children: [
         Semantics(
           header: true,
-          child: Text(
-            title,
-            style: const TextStyle(fontWeight: FontWeight.w600),
-          ),
+          child: Text(title, style: elarniSectionStyle(context)),
         ),
         const SizedBox(height: 8),
         ...children,

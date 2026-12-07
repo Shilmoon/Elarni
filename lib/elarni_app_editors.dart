@@ -46,7 +46,7 @@ Widget _warningNote(BuildContext context, Widget child) {
     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
     decoration: BoxDecoration(
       color: background,
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(10),
     ),
     child: IconTheme(
       data: IconThemeData(color: foreground, size: 18),
@@ -419,7 +419,6 @@ extension _HomeEditors on _ElarniHomeState {
             l10n.proxyAuthentication,
             help: l10n.proxyCredentialsStored,
           ),
-          titleTextStyle: Theme.of(context).textTheme.titleLarge,
           titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 8),
           contentPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
           actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
@@ -1158,7 +1157,7 @@ extension _HomeEditors on _ElarniHomeState {
                 children: [
                   Text(
                     l10n.subscriptionRefresh,
-                    style: Theme.of(context).textTheme.labelLarge,
+                    style: elarniGroupStyle(context),
                   ),
                   RadioGroup<bool>(
                     groupValue: customRefresh,

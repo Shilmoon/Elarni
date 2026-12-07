@@ -1396,7 +1396,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       padding: const EdgeInsets.only(top: 2),
                       child: Icon(
                         CupertinoIcons.info,
-                        size: 14,
+                        size: 16,
                         color: muted.color,
                       ),
                     ),
@@ -2224,10 +2224,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     children: [
       Expanded(
         child: DefaultTextStyle.merge(
-          style: Theme.of(context).textTheme.titleLarge?.copyWith(
-            fontSize: 20,
-            fontWeight: FontWeight.w600,
-          ),
+          style: elarniTitleStyle(context),
           child: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
         ),
       ),
@@ -2246,15 +2243,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   Widget _appListNotice() {
     if (!appListFailed) return const SizedBox.shrink();
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final color = dark ? const Color(0xFFF5D08A) : const Color(0xFF6B4300);
+    final (color, background) = statusToneColors(context, StatusTone.warning);
     return Padding(
       padding: const EdgeInsets.only(top: 12),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
-          color: dark ? const Color(0xFF3A2E14) : const Color(0xFFFBF2E4),
-          borderRadius: BorderRadius.circular(8),
+          color: background,
+          borderRadius: BorderRadius.circular(10),
         ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -2472,10 +2468,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         );
     final heading = Text(
       l10n.selectedApps,
-      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-        fontSize: 18,
-        fontWeight: FontWeight.w600,
-      ),
+      style: elarniSectionStyle(context),
     );
     final connections = widget.readConnections == null
         ? null

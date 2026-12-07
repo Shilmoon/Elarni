@@ -1240,10 +1240,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               header: true,
               child: Text(
                 _profile['Name']?.toString() ?? l10n.routingAndDns,
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w600,
-                ),
+                style: elarniTitleStyle(context),
               ),
             );
             final actions = [
@@ -1360,56 +1357,58 @@ class _Section extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-      decoration: BoxDecoration(
-        border: Border.all(color: scheme.outlineVariant),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (title != null || trailing != null)
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 32),
-              child: Row(
-                children: [
-                  // A narrow section puts its hint under the title.
-                  Expanded(
-                    child: Wrap(
-                      spacing: 10,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (title case final title?)
-                          Semantics(
-                            header: true,
-                            child: DefaultTextStyle.merge(
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 14.5,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
+        color: scheme.surface,
+        shape: RoundedRectangleBorder(
+          side: BorderSide(color: scheme.outlineVariant),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (title != null || trailing != null)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 32),
+                  child: Row(
+                    children: [
+                      // A narrow section puts its hint under the title.
+                      Expanded(
+                        child: Wrap(
+                          spacing: 10,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            if (title case final title?)
+                              Semantics(
+                                header: true,
+                                child: DefaultTextStyle.merge(
+                                  style: elarniSectionStyle(context),
+                                  child: title,
+                                ),
                               ),
-                              child: title,
-                            ),
-                          ),
-                        if (hint != null)
-                          Text(
-                            hint!,
-                            style: TextStyle(
-                              color: scheme.onSurfaceVariant,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                      ],
-                    ),
+                            if (hint != null)
+                              Text(
+                                hint!,
+                                style: TextStyle(
+                                  color: scheme.onSurfaceVariant,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      ?trailing,
+                    ],
                   ),
-                  ?trailing,
-                ],
-              ),
-            ),
-          if (title != null || trailing != null) const SizedBox(height: 6),
-          ...children,
-        ],
+                ),
+              if (title != null || trailing != null) const SizedBox(height: 6),
+              ...children,
+            ],
+          ),
+        ),
       ),
     );
   }
