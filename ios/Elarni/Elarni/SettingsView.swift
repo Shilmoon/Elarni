@@ -270,12 +270,12 @@ struct ConnectionEditor: View {
             .onChange(of: value.profilePreferredIP) { _, preference in if preference != "inherit" { value.preferredIP = preference } }
           // As on Android: servers from share links have no profile value to use.
           if value.profilePreferredIP == "inherit" { Picker("Share-link servers", selection: $value.preferredIP) { IPChoices() } }
-        } header: { Text("Server addressing") } footer: { Text("To change one server, open it from Home and use IP preference.") }
+        } header: { Text("Server addressing") } footer: { Text("To change one server, open it from Home and use IP type.") }
         Section {
           NumberField(title: "SOCKS port", value: $value.socksPort)
           Toggle("HTTP inbound", isOn: $value.httpInboundEnabled)
           if value.httpInboundEnabled { NumberField(title: "HTTP port", value: $value.httpPort) }
-          NavigationLink("Inbound credentials") { CredentialsView() }
+          NavigationLink("Proxy login") { CredentialsView() }
           Toggle("Require SOCKS5 and HTTP authentication", isOn: $value.inboundAuthEnabled).disabled(value.inboundCredentialRef == nil)
             .onChange(of: value.inboundAuthEnabled) { _, enabled in if !enabled { value.allowLAN = false } }
           Toggle("Allow LAN connections (IPv4)", isOn: $value.allowLAN).disabled(!value.inboundAuthEnabled)
@@ -297,13 +297,13 @@ struct ConnectionEditor: View {
         routeSections
       } else {
         Section {
-          Toggle("Enable fragmentation", isOn: $value.fragmentationEnabled)
+          Toggle("Fragmentation", isOn: $value.fragmentationEnabled)
           if value.fragmentationEnabled {
             TextField("Packets (tlshello or range)", text: $value.fragmentPackets)
             TextField("Length range", text: $value.fragmentLength)
             TextField("Interval range (ms)", text: $value.fragmentInterval)
           }
-          Toggle("Enable default VLESS mux", isOn: $value.muxEnabled)
+          Toggle("Default VLESS mux", isOn: $value.muxEnabled)
           Picker("TLS fingerprint", selection: Binding(get: { value.tlsFingerprint ?? "server" }, set: { value.tlsFingerprint = $0 == "server" ? nil : $0 })) {
             Text("From the server").tag("server")
             Text(verbatim: "Chrome").tag("chrome"); Text(verbatim: "Firefox").tag("firefox"); Text(verbatim: "Safari").tag("safari")
@@ -322,7 +322,7 @@ struct ConnectionEditor: View {
           Picker("UDP max connections", selection: $value.udpMaxConnections) {
             ForEach(Array(Set([32, 64, 128, 256, 512, 1024, 2048, 4096, value.udpMaxConnections])).sorted(), id: \.self) { Text("\($0)").tag($0) }
           }
-          Toggle("Enable sniffing", isOn: $value.sniffingEnabled)
+          Toggle("Sniffing", isOn: $value.sniffingEnabled)
         } header: { Text("Resources") } footer: { Text("Idle timeout: 30–3,600 seconds. Connection limits: 1–4,096.") }
         Section("Monitoring") { Toggle("Show monitoring on main screen", isOn: $value.monitoringEnabled) }
 #if ELARNI_RECORDING
@@ -362,7 +362,7 @@ struct CredentialsView: View {
         .textInputAutocapitalization(.never).autocorrectionDisabled()
       Section { Text("No colon in the username. Saving turns authentication on and reconnects an active VPN.").font(.footnote).foregroundStyle(AppPalette.secondary) }
       if dirty && !valid { InvalidDraftNote() }
-    }.draftPage("Listener credentials", dirty: dirty, valid: valid, canSave: !username.isEmpty && !password.isEmpty, cancel: { username = ""; password = ""; dismiss() }) { leaving in
+    }.draftPage("Proxy login", dirty: dirty, valid: valid, canSave: !username.isEmpty && !password.isEmpty, cancel: { username = ""; password = ""; dismiss() }) { leaving in
       let user = username, secret = password
       model.launch { try await model.updateCredentials(username: user, password: secret); username = ""; password = ""; if !leaving { dismiss() } }
     }

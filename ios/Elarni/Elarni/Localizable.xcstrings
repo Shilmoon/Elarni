@@ -1578,7 +1578,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Приложения и маршруты"
+            "value" : "Маршруты"
           }
         }
       }
@@ -1698,7 +1698,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Резервная копия и исправление"
+            "value" : "Копия и восстановление"
           }
         }
       }
@@ -2651,6 +2651,16 @@
         }
       }
     },
+    "Default VLESS mux" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mux для VLESS по умолчанию"
+          }
+        }
+      }
+    },
     "Delete" : {
       "localizations" : {
         "ru" : {
@@ -2677,6 +2687,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удалить %@?"
+          }
+        }
+      }
+    },
+    "Delete group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить группу"
           }
         }
       }
@@ -2717,6 +2737,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удалить подписку"
+          }
+        }
+      }
+    },
+    "Delete this group and its servers?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить эту группу и её серверы?"
           }
         }
       }
@@ -3109,7 +3139,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Параметры загрузки"
+            "value" : "Загрузка"
           }
         }
       }
@@ -3219,7 +3249,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Изменить маршрутизацию"
+            "value" : "Маршрутизация"
           }
         }
       }
@@ -3285,7 +3315,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Уведомления Elarni"
+            "value" : "Примечания Elarni"
           }
         }
       }
@@ -3306,36 +3336,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Elarni был обновлён"
-          }
-        }
-      }
-    },
-    "Enable default VLESS mux" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Включить mux для VLESS по умолчанию"
-          }
-        }
-      }
-    },
-    "Enable fragmentation" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Включить фрагментацию"
-          }
-        }
-      }
-    },
-    "Enable sniffing" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Включить сниффинг"
           }
         }
       }
@@ -3801,6 +3801,16 @@
         }
       }
     },
+    "Fragmentation" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Фрагментация"
+          }
+        }
+      }
+    },
     "From the server" : {
       "localizations" : {
         "ru" : {
@@ -4129,12 +4139,12 @@
         }
       }
     },
-    "IP preference" : {
+    "IP type" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Предпочтение IP"
+            "value" : "Тип IP"
           }
         }
       }
@@ -4181,6 +4191,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Если загрузку блокируют или фильтруют"
+          }
+        }
+      }
+    },
+    "If it contains the selected server, the VPN will disconnect." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если в ней выбранный сервер, VPN отключится."
           }
         }
       }
@@ -4255,26 +4275,6 @@
         }
       }
     },
-    "Import file" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Импорт файла"
-          }
-        }
-      }
-    },
-    "Import from clipboard" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Импорт из буфера обмена"
-          }
-        }
-      }
-    },
     "Import this link?" : {
       "localizations" : {
         "ru" : {
@@ -4301,16 +4301,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Используется"
-          }
-        }
-      }
-    },
-    "Inbound credentials" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Учётные данные входящих подключений"
           }
         }
       }
@@ -4351,16 +4341,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Информация"
-          }
-        }
-      }
-    },
-    "Inherit" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Наследовать"
           }
         }
       }
@@ -4564,7 +4544,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Лицензии и уведомления"
+            "value" : "Правовая информация"
           }
         }
       }
@@ -4609,12 +4589,12 @@
         }
       }
     },
-    "Listener credentials" : {
+    "Lists refresh daily while the app is open. Failed downloads retain the last valid rules. Edit lists in the Advanced section of Edit routing and DNS." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Учётные данные слушателей"
+            "value" : "Списки обновляются раз в день, пока приложение открыто. При неудачной загрузке остаются последние рабочие правила. Списки редактируются в разделе «Дополнительно» экрана «Изменить маршрутизацию и DNS»."
           }
         }
       }
@@ -5172,7 +5152,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Новый профиль маршрутизации"
+            "value" : "Новый профиль"
           }
         }
       }
@@ -5798,12 +5778,12 @@
         }
       }
     },
-    "Paste link" : {
+    "Paste from clipboard" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Вставить ссылку"
+            "value" : "Вставить из буфера обмена"
           }
         }
       }
@@ -5824,16 +5804,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Закрепить"
-          }
-        }
-      }
-    },
-    "Pin subscription" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Закрепить подписку"
           }
         }
       }
@@ -6064,6 +6034,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "HTTP через прокси"
+          }
+        }
+      }
+    },
+    "Proxy login" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Логин прокси"
           }
         }
       }
@@ -6368,12 +6348,12 @@
         }
       }
     },
-    "Refreshed daily while the app is open. Edit them under Advanced in Edit rules and DNS." : {
+    "Refreshed daily while the app is open. Edit them under Advanced in Edit routing and DNS." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Обновляются раз в день, пока приложение открыто. Правка: «Изменить правила и DNS»."
+            "value" : "Обновляются раз в день, пока приложение открыто. Правка: «Изменить маршрутизацию и DNS»."
           }
         }
       }
@@ -6498,6 +6478,16 @@
         }
       }
     },
+    "Rename group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переименовать группу"
+          }
+        }
+      }
+    },
     "Rename server" : {
       "localizations" : {
         "ru" : {
@@ -6524,16 +6514,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Исправить конфигурацию VPN"
-          }
-        }
-      }
-    },
-    "Repair VPN setup" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Исправить настройку VPN"
           }
         }
       }
@@ -6773,7 +6753,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "JSON маршрутизации"
+            "value" : "JSON"
           }
         }
       }
@@ -7213,16 +7193,6 @@
         }
       }
     },
-    "Share configuration" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Поделиться конфигурацией"
-          }
-        }
-      }
-    },
     "Share links" : {
       "localizations" : {
         "ru" : {
@@ -7278,7 +7248,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ярлыки"
+            "value" : "Быстрые команды"
           }
         }
       }
@@ -7359,6 +7329,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Небольшие запросы к Google и Cloudflare через подключение. Сервер заменяется, только когда не отвечают оба."
+          }
+        }
+      }
+    },
+    "Sniffing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сниффинг"
           }
         }
       }
@@ -8178,7 +8158,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Уведомления сторонних компонентов"
+            "value" : "Сторонние компоненты"
           }
         }
       }
@@ -8313,12 +8293,12 @@
         }
       }
     },
-    "To change one server, open it from Home and use IP preference." : {
+    "To change one server, open it from Home and use IP type." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Чтобы изменить один сервер, откройте его на главной и используйте «Предпочтение IP»."
+            "value" : "Чтобы изменить один сервер, откройте его на главной и используйте «Тип IP»."
           }
         }
       }
@@ -8379,16 +8359,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Используются, если основной адрес недоступен. Им передаётся токен подписки."
-          }
-        }
-      }
-    },
-    "Troubleshoot connection" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Диагностика подключения"
           }
         }
       }

@@ -135,7 +135,7 @@ struct SubscriptionDetailView: View {
           if !source.local { Text("Each provider gets its own device ID, made from a random key on this device.") }
         } }
         Section {
-          RoutingAssignment(sourceID: source.id)
+          RoutingAssignment(sourceID: source.id, local: source.local)
         } header: { Text("Routing") } footer: {
           if model.routingProfiles.first(where: { $0.id == model.assignments[source.id] })?.owner == source.id { Text("Set by your provider") }
         }
@@ -148,7 +148,7 @@ struct SubscriptionDetailView: View {
             }
             NavigationLink("Download options") { SubscriptionFetchView(source: source) }
           }
-          Toggle("Pin subscription", isOn: Binding(get: { model.preferences.pinned.contains(source.id) }, set: { value in
+          Toggle("Pin", isOn: Binding(get: { model.preferences.pinned.contains(source.id) }, set: { value in
             var next = model.preferences; next.pinned.removeAll { $0 == source.id }; if value { next.pinned.append(source.id) }
             do { try model.savePreferences(next) } catch { model.show(error) }
           }))
@@ -158,7 +158,7 @@ struct SubscriptionDetailView: View {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          AppActionRow("Delete subscription", systemImage: "trash", role: .destructive) { deleting = true }
+          AppActionRow(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }
         }.disabled(model.busy)
         Section {
           let visible = source.nodes.filter { $0.matches(search, provider: source.name) }
@@ -228,7 +228,7 @@ struct SubscriptionDetailView: View {
       Text("\(name) will see this device as new. If it limits devices, the new ID needs a free slot, and the old one may hold a slot until \(name) removes it. Your other subscriptions keep their IDs.")
     }
     .searchable(text: $search, prompt: "Search servers")
-    .alert("Rename subscription", isPresented: $renaming) {
+    .alert(source?.local == true ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
       TextField("Name", text: $name)
       Button("Save") { if let source { model.launch { try model.rename(source, name: name) } } }
       Button("Cancel", role: .cancel) {}
@@ -245,9 +245,9 @@ struct SubscriptionDetailView: View {
     .confirmationDialog("Hidden servers", isPresented: $showingHidden, titleVisibility: .visible) {
       ForEach(source?.hiddenNodes ?? []) { hidden in Button(hidden.name) { model.launch { try model.showNode(id: hidden.id) } } }
     } message: { Text("Choose a server to show again.") }
-    .confirmationDialog("Delete this subscription and its servers?", isPresented: $deleting, titleVisibility: .visible) {
-      Button("Delete subscription", role: .destructive) { if let source { model.launch { try await model.delete(source); dismiss() } } }
-    } message: { Text("If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.") }
+    .confirmationDialog(source?.local == true ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
+      Button(source?.local == true ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { if let source { model.launch { try await model.delete(source); dismiss() } } }
+    } message: { Text(source?.local == true ? String(localized: "If it contains the selected server, the VPN will disconnect.") : String(localized: "If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.")) }
     .sheet(item: $share) { ShareView(item: $0) }
     .sheet(isPresented: $pickingShare) { if let source { ShareServersView(source: source) } }
   }
@@ -278,17 +278,17 @@ private struct SubscriptionMenu: ViewModifier {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button("Delete subscription", systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(.red)
+          Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(.red)
         }.disabled(model.busy)
       }
-      .alert("Rename subscription", isPresented: $renaming) {
+      .alert(source.local ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
         TextField("Name", text: $name)
         Button("Save") { model.launch { try model.rename(source, name: name) } }
         Button("Cancel", role: .cancel) {}
       }
-      .confirmationDialog("Delete this subscription and its servers?", isPresented: $deleting, titleVisibility: .visible) {
-        Button("Delete subscription", role: .destructive) { model.launch { try await model.delete(source) } }
-      } message: { Text("If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.") }
+      .confirmationDialog(source.local ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
+        Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { model.launch { try await model.delete(source) } }
+      } message: { Text(source.local ? String(localized: "If it contains the selected server, the VPN will disconnect.") : String(localized: "If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.")) }
       .sheet(item: $share) { ShareView(item: $0) }
       .sheet(isPresented: $pickingShare) { ShareServersView(source: source) }
   }
@@ -473,11 +473,12 @@ struct SubscriptionFetchView: View {
 struct RoutingAssignment: View {
   @Environment(IOSAppModel.self) private var model
   let sourceID: String
+  var local = false
   var body: some View {
     Picker("Routing profile", selection: Binding(get: { model.assignments[sourceID] ?? "" }, set: { value in
       model.launch { try await model.editRouting { _ = try $0.assign(subscriptionID: sourceID, profileID: value.isEmpty ? nil : value) } }
     })) {
-      Text("Provider defaults").tag("")
+      Text(local ? String(localized: "App default") : String(localized: "Provider defaults")).tag("")
       ForEach(model.routingProfiles) { Text($0.name).tag($0.id) }
     }.disabled(model.busy)
   }

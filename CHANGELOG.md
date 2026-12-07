@@ -12,6 +12,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone: dark mode now uses separate fill and tint accent shades with cards lighter than the page, top-bar
   confirmation buttons use a filled accent button with white text, and server selection marks show a white
   checkmark on the accent fill without animating through grey.
+- iPhone uses one name for each action across screens (Paste from clipboard, Open file, Repair VPN configuration, Troubleshooting, Proxy login, IP type, Pin, Share), calls local-group deletion "Delete group" and its default routing "App default", drops "Enable" from Advanced switches, and shortens Russian titles that were clipped beside Cancel and Save.
 - iPhone rows that do something (Use server, Refresh, Share, Delete and others) share one look: an icon and the title in the accent colour, red for destructive ones; values on the right are grey; Settings > Server tests has its fields in label-left rows and "Expected status" instead of "Expected HTTP status".
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL
   on the LAN PC can take them beside the Linux server; a pull request's Swift and iPhone part runs on the

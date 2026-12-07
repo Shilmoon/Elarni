@@ -35,7 +35,7 @@ struct BackupView: View {
         }
       } footer: { Text("Subscriptions, servers and routing in one file. Restore replaces them: disconnect first.") }
       Section {
-        AppActionRow("Repair VPN setup", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
+        AppActionRow("Repair VPN configuration", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
       } header: { Text("Connection repair") } footer: { Text("Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward.") }
     }.navigationTitle("Backup and repair").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
@@ -266,7 +266,7 @@ struct SystemInformationView: View {
         ForEach(Self.sortedNetworkInfo(model.networkInfo)) { row in LabeledContent(row.label, value: row.value) }
       }
       Section {
-        NavigationLink("Troubleshoot connection") { TroubleshootingView() }
+        NavigationLink("Troubleshooting") { TroubleshootingView() }
         NavigationLink("Logs") { LogsView() }
         AppActionRow("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
       }
