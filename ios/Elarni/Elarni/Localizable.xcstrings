@@ -1089,6 +1089,16 @@
         }
       }
     },
+    "A small request to Google through the connection." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Небольшой запрос к Google через подключение."
+          }
+        }
+      }
+    },
     "A value on this page can’t be saved. Correct it, or tap Cancel to drop your changes." : {
       "localizations" : {
         "ru" : {
@@ -1179,6 +1189,16 @@
         }
       }
     },
+    "Add a backup server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить резервный сервер"
+          }
+        }
+      }
+    },
     "Add a list" : {
       "localizations" : {
         "ru" : {
@@ -1245,16 +1265,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Добавить набор"
-          }
-        }
-      }
-    },
-    "Add server" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Добавить сервер"
           }
         }
       }
@@ -1365,16 +1375,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Разрешите уведомления для Elarni в настройках iPhone, чтобы получать напоминания об окончании подписки."
-          }
-        }
-      }
-    },
-    "Allowed servers in fallback order" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Разрешённые серверы в порядке резервирования"
           }
         }
       }
@@ -1569,16 +1569,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Автоматически"
-          }
-        }
-      }
-    },
-    "Automatic recovery" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Автовосстановление"
           }
         }
       }
@@ -4059,6 +4049,16 @@
         }
       }
     },
+    "How the connection is checked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Как проверяется подключение"
+          }
+        }
+      }
+    },
     "ICMP endpoint" : {
       "localizations" : {
         "ru" : {
@@ -4151,6 +4151,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Если нет совпадения"
+          }
+        }
+      }
+    },
+    "If none works, Elarni stops and tells you" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если ни один не заработает, Elarni остановится и сообщит вам"
+          }
+        }
+      }
+    },
+    "If the connection drops" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если подключение пропадёт"
           }
         }
       }
@@ -4275,16 +4295,6 @@
         }
       }
     },
-    "Independent second target" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Независимая вторая цель"
-          }
-        }
-      }
-    },
     "Info" : {
       "localizations" : {
         "ru" : {
@@ -4392,16 +4402,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Не разрешать имена"
-          }
-        }
-      }
-    },
-    "Keep selected server" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Оставлять выбранный сервер"
           }
         }
       }
@@ -4719,16 +4719,6 @@
         }
       }
     },
-    "Lowest latency on Connect" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Наименьшая задержка при подключении"
-          }
-        }
-      }
-    },
     "Lowest latency: %lld milliseconds" : {
       "localizations" : {
         "en" : {
@@ -4937,6 +4927,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выше"
+          }
+        }
+      }
+    },
+    "My own address" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Свой адрес"
           }
         }
       }
@@ -5657,16 +5657,6 @@
         }
       }
     },
-    "Ordered fallback" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Резервные по порядку"
-          }
-        }
-      }
-    },
     "Original" : {
       "localizations" : {
         "ru" : {
@@ -5818,16 +5808,6 @@
         }
       }
     },
-    "Policy" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Политика"
-          }
-        }
-      }
-    },
     "Preferences" : {
       "localizations" : {
         "ru" : {
@@ -5844,16 +5824,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Нажмите «Подключить». iOS один раз попросит разрешить конфигурацию VPN."
-          }
-        }
-      }
-    },
-    "Primary health target" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Основная цель проверки"
           }
         }
       }
@@ -6168,6 +6138,16 @@
         }
       }
     },
+    "Reconnect to %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переподключиться к %@"
+          }
+        }
+      }
+    },
     "Reconnecting" : {
       "localizations" : {
         "ru" : {
@@ -6404,16 +6384,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удалённый DNS"
-          }
-        }
-      }
-    },
-    "Remove" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Убрать"
           }
         }
       }
@@ -6728,6 +6698,16 @@
         }
       }
     },
+    "Restore the connection automatically" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Восстанавливать подключение автоматически"
+          }
+        }
+      }
+    },
     "Retry connection" : {
       "localizations" : {
         "ru" : {
@@ -6934,6 +6914,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Поиск серверов"
+          }
+        }
+      }
+    },
+    "Second check, added automatically: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вторая проверка, добавлена автоматически: %@"
+          }
+        }
+      }
+    },
+    "Second check: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вторая проверка: %@"
           }
         }
       }
@@ -7313,6 +7313,16 @@
         }
       }
     },
+    "Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Небольшие запросы к Google и Cloudflare через подключение. Сервер заменяется, только когда не отвечают оба."
+          }
+        }
+      }
+    },
     "Static DNS hosts" : {
       "localizations" : {
         "ru" : {
@@ -7349,6 +7359,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Остановить"
+          }
+        }
+      }
+    },
+    "Stop always cancels it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Остановка всегда отменяет восстановление."
           }
         }
       }
@@ -8083,6 +8103,16 @@
         }
       }
     },
+    "Then try %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Затем попробовать %@"
+          }
+        }
+      }
+    },
     "They are removed from %@." : {
       "localizations" : {
         "ru" : {
@@ -8546,16 +8576,6 @@
         }
       }
     },
-    "Use a different hostname. Only repeated classified timeouts at both targets permit cycling through your allowed servers." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Используйте другое имя хоста. Перебор разрешённых серверов начинается только после повторных классифицированных тайм-аутов на обеих целях."
-          }
-        }
-      }
-    },
     "Use a nonempty name without control characters." : {
       "localizations" : {
         "ru" : {
@@ -8652,6 +8672,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выбрать сервер"
+          }
+        }
+      }
+    },
+    "Use the fastest backup instead of this order" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использовать самый быстрый резервный сервер вместо этого порядка"
           }
         }
       }
@@ -8950,6 +8980,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ваша маршрутизация, ваш выбор"
+          }
+        }
+      }
+    },
+    "Your selected server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранный вами сервер"
           }
         }
       }

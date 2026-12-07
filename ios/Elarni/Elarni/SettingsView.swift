@@ -77,7 +77,13 @@ struct PreferencesEditor: View {
     AppForm {
       if kind == .general {
         Section {
-          NavigationLink { RecoveryEditor(initial: model.preferences.automation) } label: {
+          NavigationLink {
+            RecoveryEditor(
+              initial: model.preferences.automation,
+              selectedID: model.selected?.id,
+              availableNodeIDs: Set(model.nodes.filter { $0.format != "telegram" }.map(\.id))
+            )
+          } label: {
             LabeledContent("Connection recovery", value: model.preferences.automation.enabled ? String(localized: "On") : String(localized: "Off"))
           }
           Toggle("On Demand", isOn: setting(\.onDemandEnabled))
@@ -430,90 +436,233 @@ struct TrustedWiFiEditor: View {
   }
 }
 
+extension AutomationConfiguration {
+  static let defaultPrimaryTarget = Target(id: "primary", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
+  static let defaultSecondaryTarget = Target(id: "secondary", url: "https://cp.cloudflare.com/generate_204", expectedStatus: 204, expectedBody: "")
+
+  static func targetHost(_ raw: String) -> String? {
+    guard let host = URL(string: raw)?.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")), !host.isEmpty else { return nil }
+    return host
+  }
+
+  private static func sameProbe(_ lhs: Target, _ rhs: Target) -> Bool {
+    lhs.url == rhs.url && lhs.expectedStatus == rhs.expectedStatus && lhs.expectedBody == rhs.expectedBody
+  }
+
+  static func usesAutomaticTargets(_ saved: [Target]) -> Bool {
+    if saved.isEmpty { return true }
+    guard saved.count <= 2, sameProbe(saved[0], defaultPrimaryTarget) else { return false }
+    return saved.count == 1 || sameProbe(saved[1], defaultSecondaryTarget)
+  }
+
+  static func keptSecondaryTarget(typed: Target, saved: [Target]) -> Target? {
+    guard !usesAutomaticTargets(saved), saved.count > 1,
+          let savedHost = targetHost(saved[1].url),
+          savedHost != targetHost(typed.url) else { return nil }
+    return Target(id: "secondary", url: saved[1].url, expectedStatus: saved[1].expectedStatus, expectedBody: saved[1].expectedBody)
+  }
+
+  static func resolvedTargets(ownAddress: Bool, typed: Target, saved: [Target], hasBackups: Bool) -> [Target] {
+    if !ownAddress {
+      return hasBackups ? [defaultPrimaryTarget, defaultSecondaryTarget] : [defaultPrimaryTarget]
+    }
+    let primary = Target(id: "primary", url: typed.url, expectedStatus: typed.expectedStatus, expectedBody: typed.expectedBody)
+    if let kept = keptSecondaryTarget(typed: primary, saved: saved) {
+      return [primary, kept]
+    }
+    if hasBackups {
+      let secondary = targetHost(primary.url) == targetHost(defaultSecondaryTarget.url)
+        ? Target(id: "secondary", url: defaultPrimaryTarget.url, expectedStatus: defaultPrimaryTarget.expectedStatus, expectedBody: defaultPrimaryTarget.expectedBody)
+        : defaultSecondaryTarget
+      return [primary, secondary]
+    }
+    return [primary]
+  }
+}
+
 struct RecoveryEditor: View {
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var value: AutomationConfiguration
+  @State private var backups: [String]
+  @State private var fastest: Bool
+  @State private var ownAddress: Bool
   @State private var url1: String
-  @State private var url2: String
   @State private var status1: Int
-  @State private var status2: Int
   @State private var body1: String
-  @State private var body2: String
-  private struct Edits: Equatable { var value: AutomationConfiguration; var urls: [String]; var statuses: [Int]; var bodies: [String] }
-  private var edits: Edits { Edits(value: value, urls: [url1, url2], statuses: [status1, status2], bodies: [body1, body2]) }
+  private let initialTargets: [AutomationConfiguration.Target]
+  private struct Edits: Equatable {
+    var enabled: Bool
+    var backups: [String]
+    var fastest: Bool
+    var ownAddress: Bool
+    var url1: String
+    var status1: Int
+    var body1: String
+  }
+  private var edits: Edits {
+    Edits(enabled: value.enabled, backups: backups, fastest: fastest, ownAddress: ownAddress, url1: url1, status1: status1, body1: body1)
+  }
   // What the page opened with, moved along by each save: leaving saves only when the page differs from it.
   @State private var opened: Edits?
   private var dirty: Bool { opened != nil && edits != opened }
   private var valid: Bool { (try? model.validatePreferences(updated)) != nil }
+  private var typedTarget: AutomationConfiguration.Target {
+    .init(id: "primary", url: url1, expectedStatus: status1, expectedBody: body1)
+  }
+  private var activeBackups: [String] {
+    backups.filter { id in id != model.selected?.id && model.nodes.contains { $0.id == id && $0.format != "telegram" } }
+  }
+  private var resolvedTargets: [AutomationConfiguration.Target] {
+    AutomationConfiguration.resolvedTargets(ownAddress: ownAddress, typed: typedTarget, saved: initialTargets, hasBackups: !activeBackups.isEmpty)
+  }
   private var updated: IOSPreferences {
-    var next = model.preferences; next.automation = value
-    if value.enabled {
-      next.automation.targets = [.init(id: "primary", url: url1, expectedStatus: status1, expectedBody: body1)]
-      if value.policy != .fixed { next.automation.targets.append(.init(id: "secondary", url: url2, expectedStatus: status2, expectedBody: body2)) }
+    var next = model.preferences
+    var config = value
+    if config.enabled {
+      config.nodeIDs = (model.selected.map { [$0.id] } ?? []) + activeBackups
+      config.policy = activeBackups.isEmpty ? .fixed : (fastest ? .lowestLatency : .orderedFallback)
+      config.targets = resolvedTargets
     }
-    next.automation.subscriptionID = model.selected?.subscriptionID ?? ""
-    next.automation.russianEntryNodeIDs = value.nodeIDs.filter { id in model.nodes.first { $0.id == id }.map { ServerLocation.russianEntry(for: $0) } == true }
+    config.subscriptionID = model.selected?.subscriptionID ?? ""
+    config.russianEntryNodeIDs = config.nodeIDs.filter { id in model.nodes.first { $0.id == id }.map { ServerLocation.russianEntry(for: $0) } == true }
+    next.automation = config
     return next
   }
   /// `stay` is the switch saving itself with the page as it stands: the page stays open, and a refused switch goes back.
   private func save(leaving: Bool, stay: Bool = false) {
     let next = updated, sent = edits
-    model.launchShown({ try model.savePreferences(next); opened = sent; if !leaving && !stay { dismiss() } },
-                      failed: { if stay, value.enabled == sent.value.enabled { value.enabled.toggle() } })
+    model.launchShown({
+      try model.savePreferences(next)
+      value = next.automation
+      opened = sent
+      if !leaving && !stay { dismiss() }
+    }, failed: {
+      if stay, value.enabled == sent.enabled { value.enabled.toggle() }
+    })
   }
-  init(initial: AutomationConfiguration) {
+  init(initial: AutomationConfiguration, selectedID: String? = nil, availableNodeIDs: Set<String> = []) {
     _value = State(initialValue: initial)
-    _url1 = State(initialValue: initial.targets.first?.url ?? "https://www.gstatic.com/generate_204")
-    _url2 = State(initialValue: initial.targets.dropFirst().first?.url ?? "")
+    initialTargets = initial.targets
+    var seen = Set<String>()
+    if let selectedID { seen.insert(selectedID) }
+    var loadedBackups: [String] = []
+    for id in initial.nodeIDs where availableNodeIDs.contains(id) && seen.insert(id).inserted {
+      loadedBackups.append(id)
+    }
+    _backups = State(initialValue: loadedBackups)
+    _fastest = State(initialValue: initial.policy == .lowestLatency)
+    _ownAddress = State(initialValue: !AutomationConfiguration.usesAutomaticTargets(initial.targets))
+    _url1 = State(initialValue: initial.targets.first?.url ?? AutomationConfiguration.defaultPrimaryTarget.url)
     _status1 = State(initialValue: initial.targets.first?.expectedStatus ?? 204)
-    _status2 = State(initialValue: initial.targets.dropFirst().first?.expectedStatus ?? 204)
     _body1 = State(initialValue: initial.targets.first?.expectedBody ?? "")
-    _body2 = State(initialValue: initial.targets.dropFirst().first?.expectedBody ?? "")
+  }
+  private var recoveryFooter: Text {
+    Text("Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects.")
   }
   var body: some View {
     AppForm {
       Section {
-        Toggle("Automatic recovery", isOn: $value.enabled)
-        Picker("Policy", selection: $value.policy) { Text("Keep selected server").tag(AutomationConfiguration.Policy.fixed); Text("Ordered fallback").tag(AutomationConfiguration.Policy.orderedFallback); Text("Lowest latency on Connect").tag(AutomationConfiguration.Policy.lowestLatency) }.accessibilityIdentifier("recoveryPolicy")
-      } footer: { Text("Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects.") }
-      if value.policy == .lowestLatency { Section { Text("Connect compares up to 10 allowed servers for at most one minute, using the median of three proxy tests. It keeps a healthy connection and uses allowed backups after a confirmed outage. Disconnect before comparing again.").font(.footnote).foregroundStyle(AppPalette.secondary) } }
-      Section {
-        ForEach(value.nodeIDs, id: \.self) { id in
-          let node = model.nodes.first { $0.id == id }
-          HStack {
-            VStack(alignment: .leading) {
-              Text(node?.name ?? String(localized: "Unavailable server"))
-              if let group = model.subscriptions.first(where: { $0.id == node?.subscriptionID }) { Text(group.name).font(.caption).foregroundStyle(AppPalette.secondary) }
-            }
-            Spacer(); Button("Remove", systemImage: "minus.circle") { value.nodeIDs.removeAll { $0 == id } }.labelStyle(.iconOnly)
+        Toggle("Restore the connection automatically", isOn: $value.enabled).accessibilityIdentifier("recoveryEnabled")
+      } footer: {
+        if value.enabled {
+          Text("Stop always cancels it.")
+        } else {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("Stop always cancels it.")
+            recoveryFooter
           }
-        }.onMove { value.nodeIDs.move(fromOffsets: $0, toOffset: $1) }
-        Menu("Add server") {
-          ForEach(model.subscriptions) { group in
-            Section(group.name) {
-              ForEach(group.nodes.filter { !value.nodeIDs.contains($0.id) && $0.format != "telegram" }) { node in
-                Button(node.name) { if value.policy == .fixed { value.nodeIDs = [node.id] } else { value.nodeIDs.append(node.id) } }
+        }
+      }
+      if value.enabled {
+        let listed = Set((model.selected.map { [$0.id] } ?? []) + backups)
+        let hasUnlisted = model.nodes.contains { !listed.contains($0.id) && $0.format != "telegram" }
+        Section {
+          stepRow(1, title: "Reconnect to \(model.selected?.name ?? String(localized: "Unavailable server"))", caption: "Your selected server")
+          ForEach(backups, id: \.self) { id in
+            let node = model.nodes.first { $0.id == id }
+            let name = node?.name ?? String(localized: "Unavailable server")
+            let subscription = model.subscriptions.first(where: { $0.id == node?.subscriptionID })?.name
+            stepRow((backups.firstIndex(of: id) ?? 0) + 2, title: "Then try \(name)", subtitle: subscription)
+          }
+          .onMove { backups.move(fromOffsets: $0, toOffset: $1) }
+          .onDelete { backups.remove(atOffsets: $0) }
+          Menu {
+            ForEach(model.subscriptions) { group in
+              let candidates = group.nodes.filter { !listed.contains($0.id) && $0.format != "telegram" }
+              if !candidates.isEmpty {
+                Section(group.name) {
+                  ForEach(candidates) { node in Button(node.name) { backups.append(node.id) } }
+                }
               }
+            }
+          } label: {
+            Text("Add a backup server").frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .accessibilityIdentifier("recoveryAddBackup")
+          .disabled(!hasUnlisted)
+          if !backups.isEmpty {
+            Text("If none works, Elarni stops and tells you").foregroundStyle(AppPalette.secondary)
+          }
+        } header: { Text("If the connection drops") } footer: {
+          if !backups.isEmpty {
+            Text("Servers may come from any subscription. Choosing another server by hand makes it the primary and keeps these backups. When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.")
+          }
+        }
+        if !backups.isEmpty {
+          Section {
+            Toggle("Use the fastest backup instead of this order", isOn: $fastest).accessibilityIdentifier("recoveryFastest")
+          } footer: {
+            if fastest {
+              Text("Connect compares up to 10 allowed servers for at most one minute, using the median of three proxy tests. It keeps a healthy connection and uses allowed backups after a confirmed outage. Disconnect before comparing again.")
             }
           }
         }
-      } header: { Text(value.policy == .fixed ? String(localized: "Server") : String(localized: "Allowed servers in fallback order")) } footer: {
-        if value.policy != .fixed { Text("Servers may come from any subscription. Choosing another server by hand makes it the primary and keeps these backups. When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.") }
+        Section {
+          Picker("How the connection is checked", selection: $ownAddress) {
+            Text("Automatic").tag(false)
+            Text("My own address").tag(true)
+          }.pickerStyle(.segmented).accessibilityIdentifier("recoveryCheckMode")
+          if !ownAddress {
+            if backups.isEmpty {
+              Text("A small request to Google through the connection.").font(.footnote).foregroundStyle(AppPalette.secondary)
+            } else {
+              Text("Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering.").font(.footnote).foregroundStyle(AppPalette.secondary)
+            }
+          } else {
+            target(url: $url1, status: $status1, body: $body1)
+            if resolvedTargets.count == 2, let host = AutomationConfiguration.targetHost(resolvedTargets[1].url) {
+              if AutomationConfiguration.keptSecondaryTarget(typed: typedTarget, saved: initialTargets) != nil {
+                Text("Second check: \(host)").font(.footnote).foregroundStyle(AppPalette.secondary)
+              } else {
+                Text("Second check, added automatically: \(host)").font(.footnote).foregroundStyle(AppPalette.secondary)
+              }
+            }
+          }
+        } header: { Text("How the connection is checked") } footer: { recoveryFooter }
       }
-      Section("Primary health target") { target(url: $url1, status: $status1, body: $body1) }
-      if value.policy != .fixed { Section { target(url: $url2, status: $status2, body: $body2) } header: { Text("Independent second target") } footer: { Text("Use a different hostname. Only repeated classified timeouts at both targets permit cycling through your allowed servers.") } }
       if dirty && !valid { InvalidDraftNote() }
     }.toolbar { ToolbarItem(placement: .topBarTrailing) { EditButton() } }
-    .draftPage("Automatic recovery", dirty: dirty, valid: valid, cancel: { opened = edits; dismiss() }) { leaving in save(leaving: leaving) }
+    .draftPage("Connection recovery", dirty: dirty, valid: valid, cancel: { opened = edits; dismiss() }) { leaving in save(leaving: leaving) }
     .onAppear { if opened == nil { opened = edits } }
     .task(id: value.enabled) {
       // Recovery turned on before its servers are chosen cannot be saved yet: the switch then waits with the rest of the page.
-      guard let opened, value.enabled != opened.value.enabled, valid else { return }
+      guard let opened, value.enabled != opened.enabled, valid else { return }
       model.saveStatus = .saving
       try? await Task.sleep(for: autoApplyDelay)
       guard !Task.isCancelled else { return }
       if valid { save(leaving: false, stay: true) } else { model.saveStatus = nil }
+    }
+  }
+  private func stepRow(_ number: Int, title: LocalizedStringKey, caption: LocalizedStringKey? = nil, subtitle: String? = nil) -> some View {
+    HStack(spacing: 12) {
+      Text("\(number)").font(.caption.weight(.bold)).frame(width: 22, height: 22)
+        .background(Circle().fill(AppPalette.field)).accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+        if let caption { Text(caption).font(.caption).foregroundStyle(AppPalette.secondary) }
+        else if let subtitle { Text(subtitle).font(.caption).foregroundStyle(AppPalette.secondary) }
+      }
     }
   }
   private func target(url: Binding<String>, status: Binding<Int>, body: Binding<String>) -> some View {

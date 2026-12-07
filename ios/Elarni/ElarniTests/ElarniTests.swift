@@ -3678,6 +3678,91 @@ final class ElarniTests: XCTestCase {
       throw error
     }
   }
+
+  func testRecoveryTargetsAutomaticWithoutBackups() throws {
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://check.example/204", expectedStatus: 204, expectedBody: "")
+    let targets = AutomationConfiguration.resolvedTargets(ownAddress: false, typed: typed, saved: [], hasBackups: false)
+    XCTAssertEqual(targets, [AutomationConfiguration.defaultPrimaryTarget])
+    XCTAssertEqual(targets.map(\.id), ["primary"])
+    let cfg = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["n1"], targets: targets)
+    try cfg.validate()
+  }
+
+  func testRecoveryTargetsAutomaticWithBackups() throws {
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://check.example/204", expectedStatus: 204, expectedBody: "")
+    let targets = AutomationConfiguration.resolvedTargets(ownAddress: false, typed: typed, saved: [], hasBackups: true)
+    XCTAssertEqual(targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
+    XCTAssertEqual(targets.map(\.id), ["primary", "secondary"])
+    let cfg = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["n1", "n2"], targets: targets)
+    try cfg.validate()
+  }
+
+  func testRecoveryTargetsOwnAddressWithBackupsUsesCloudflareSecond() throws {
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://check.example/ok", expectedStatus: 200, expectedBody: "ok")
+    let withBackups = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [], hasBackups: true)
+    XCTAssertEqual(withBackups, [typed, AutomationConfiguration.defaultSecondaryTarget])
+    XCTAssertEqual(withBackups.map(\.id), ["primary", "secondary"])
+    try AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["n1", "n2"], targets: withBackups).validate()
+    let withoutBackups = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [], hasBackups: false)
+    XCTAssertEqual(withoutBackups, [typed])
+  }
+
+  func testRecoveryTargetsOwnAddressOnCloudflareUsesGstaticSecond() throws {
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://CP.CLOUDFLARE.COM./generate_204", expectedStatus: 204, expectedBody: "")
+    let targets = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [], hasBackups: true)
+    let expectedSecond = AutomationConfiguration.Target(id: "secondary", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
+    XCTAssertEqual(targets, [typed, expectedSecond])
+    XCTAssertEqual(targets.map(\.id), ["primary", "secondary"])
+    try AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["n1", "n2"], targets: targets).validate()
+  }
+
+  func testRecoveryTargetsKeepsSavedSecond() throws {
+    let savedFirst = AutomationConfiguration.Target(id: "primary", url: "https://first.example/ok", expectedStatus: 200, expectedBody: "")
+    let savedSecond = AutomationConfiguration.Target(id: "legacy", url: "https://second.example/ping", expectedStatus: 204, expectedBody: "pong")
+    let expectedKept = AutomationConfiguration.Target(id: "secondary", url: savedSecond.url, expectedStatus: savedSecond.expectedStatus, expectedBody: savedSecond.expectedBody)
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://updated.example/ok", expectedStatus: 200, expectedBody: "")
+    for hasBackups in [false, true] {
+      let targets = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [savedFirst, savedSecond], hasBackups: hasBackups)
+      XCTAssertEqual(targets, [typed, expectedKept])
+      XCTAssertNotNil(AutomationConfiguration.keptSecondaryTarget(typed: typed, saved: [savedFirst, savedSecond]))
+    }
+    // Saved automatic defaults do not count as a kept custom second target when switching to own address.
+    let fromDefaults = AutomationConfiguration.resolvedTargets(
+      ownAddress: true, typed: typed,
+      saved: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget],
+      hasBackups: false
+    )
+    XCTAssertEqual(fromDefaults, [typed])
+    XCTAssertNil(AutomationConfiguration.keptSecondaryTarget(typed: typed, saved: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]))
+  }
+
+  func testRecoveryTargetsDropsKeptSecondWhenHostMatchesTyped() throws {
+    let savedFirst = AutomationConfiguration.Target(id: "primary", url: "https://first.example/ok", expectedStatus: 204, expectedBody: "")
+    let savedSecond = AutomationConfiguration.Target(id: "secondary", url: "https://second.example/ping", expectedStatus: 204, expectedBody: "")
+    let matchingTyped = AutomationConfiguration.Target(id: "primary", url: "https://SECOND.EXAMPLE./new", expectedStatus: 204, expectedBody: "")
+    XCTAssertNil(AutomationConfiguration.keptSecondaryTarget(typed: matchingTyped, saved: [savedFirst, savedSecond]))
+    XCTAssertEqual(
+      AutomationConfiguration.resolvedTargets(ownAddress: true, typed: matchingTyped, saved: [savedFirst, savedSecond], hasBackups: false),
+      [matchingTyped]
+    )
+    XCTAssertEqual(
+      AutomationConfiguration.resolvedTargets(ownAddress: true, typed: matchingTyped, saved: [savedFirst, savedSecond], hasBackups: true),
+      [matchingTyped, AutomationConfiguration.defaultSecondaryTarget]
+    )
+  }
+
+  func testRecoveryTargetsLoadingMode() {
+    XCTAssertTrue(AutomationConfiguration.usesAutomaticTargets([]))
+    XCTAssertTrue(AutomationConfiguration.usesAutomaticTargets([AutomationConfiguration.defaultPrimaryTarget]))
+    XCTAssertTrue(AutomationConfiguration.usesAutomaticTargets([AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]))
+    let wrongStatus = AutomationConfiguration.Target(id: "primary", url: AutomationConfiguration.defaultPrimaryTarget.url, expectedStatus: 200, expectedBody: "")
+    let wrongBody = AutomationConfiguration.Target(id: "primary", url: AutomationConfiguration.defaultPrimaryTarget.url, expectedStatus: 204, expectedBody: "ok")
+    let custom = AutomationConfiguration.Target(id: "secondary", url: "https://custom.example/204", expectedStatus: 204, expectedBody: "")
+    XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([wrongStatus]))
+    XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([wrongBody]))
+    XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([custom]))
+    XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([AutomationConfiguration.defaultPrimaryTarget, custom]))
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

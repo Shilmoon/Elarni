@@ -806,7 +806,7 @@ final class ElarniUITests: XCTestCase {
     let app = XCUIApplication()
     app.launchArguments = ["--ui-testing", UUID().uuidString]
     app.launch()
-    importClipboard(app, text: "socks://127.0.0.1:1080#DEU%20Berlin")
+    importClipboard(app, text: "socks://127.0.0.1:1080#DEU%20Berlin\nsocks://127.0.0.1:1081#SWE%20Stockholm")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     app.buttons["selectedServer"].tap()
     XCTAssertTrue(app.staticTexts["countryFlag.DE"].firstMatch.waitForExistence(timeout: 5))
@@ -845,20 +845,26 @@ final class ElarniUITests: XCTestCase {
     let recovery = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Connection recovery,")).firstMatch
     XCTAssertTrue(recovery.waitForExistence(timeout: 5), "Connection recovery row missing in General")
     recovery.tap()
-    XCTAssertTrue(app.navigationBars["Automatic recovery"].waitForExistence(timeout: 10), "Automatic recovery did not open")
-    let recoveryPolicy = app.buttons["recoveryPolicy"]
-    XCTAssertTrue(recoveryPolicy.waitForExistence(timeout: 5), "recoveryPolicy picker missing")
-    recoveryPolicy.tap()
-    menuChoice(app, "Ordered fallback", forward: true)
+    XCTAssertTrue(app.navigationBars["Connection recovery"].waitForExistence(timeout: 10), "Connection recovery did not open")
+    let recoveryEnabled = app.switches["recoveryEnabled"]
+    XCTAssertTrue(recoveryEnabled.waitForExistence(timeout: 5), "recoveryEnabled switch missing")
+    recoveryEnabled.switches.firstMatch.tap()
+    let addBackup = app.buttons["recoveryAddBackup"]
+    XCTAssertTrue(addBackup.waitForExistence(timeout: 5), "recoveryAddBackup menu missing")
+    reveal(addBackup, in: app)
+    addBackup.tap()
+    menuChoice(app, "SWE Stockholm", forward: true)
+    let backupRow = app.staticTexts["Then try SWE Stockholm"]
+    XCTAssertTrue(backupRow.waitForExistence(timeout: 5), "Backup row did not appear")
     app.buttons["Save"].tap()
-    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Automatic recovery Save did not return to General")
+    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Connection recovery Save did not return to General")
     app.buttons["Save"].tap()
     XCTAssertTrue(recovery.waitForExistence(timeout: 5), "Connection recovery row missing after General Save")
     recovery.tap()
-    XCTAssertTrue(recoveryPolicy.waitForExistence(timeout: 10), "recoveryPolicy picker missing on reopen")
-    XCTAssertTrue(recoveryPolicy.label.contains("Ordered fallback"), "recoveryPolicy did not persist Ordered fallback: \(recoveryPolicy.label)")
+    XCTAssertTrue(app.navigationBars["Connection recovery"].waitForExistence(timeout: 10), "Connection recovery did not reopen")
+    XCTAssertTrue(backupRow.waitForExistence(timeout: 10), "Backup row did not persist after reopen")
     app.navigationBars.buttons.firstMatch.tap()
-    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Back from Automatic recovery did not return to General")
+    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Back from Connection recovery did not return to General")
     settingsCategory(app, "Server tests")
     let probeTimeout = app.buttons["probeTimeout"]
     XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing")
