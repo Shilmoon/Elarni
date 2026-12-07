@@ -269,7 +269,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     IconButton({ activity.run("refreshGeofiles", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
     Box {
         IconButton({ open = true }, Modifier.testTag("routing-actions")) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
-        DropdownMenu(open, { open = false }) {
+        AppMenu(open, { open = false }) {
             @Composable fun Item(label: String, color: Color = Color.Unspecified, action: () -> Unit) =
                 DropdownMenuItem({ Text(label, color = if (busy) Color.Unspecified else color) }, { open = false; action() }, enabled = !busy)
             Item(tr(R.string.edit_routing_and_dns)) { navigate("route", id) }
@@ -622,8 +622,10 @@ private fun problemOf(route: JSONObject) = when {
             routes.forEachIndexed { i, route ->
                 val id = route.string("id")
                 val selected = id == state.shown?.string("id")
+                val shape = segmentShape(i, routes.size)
                 ProfileItem(catalog, route, state, counts, problem = true, mark = selected,
-                    modifier = Modifier.fillMaxWidth().clip(segmentShape(i, routes.size)).background(if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh)
+                    modifier = Modifier.fillMaxWidth().clip(shape).background(if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh)
+                        .then(if (selected && LocalDarkTheme.current) Modifier.border(1.dp, scheme.primary.copy(alpha = 0.45f), shape) else Modifier)
                         .clickable(role = Role.Button) { pick(id) }.testTag("routing-picker-item:$id").heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp))
             }
         }
@@ -641,7 +643,7 @@ private fun problemOf(route: JSONObject) = when {
             .semantics { contentDescription = tr(if (on) R.string.turn_off_profile else R.string.turn_on_profile) }.heightIn(min = 48.dp).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(tr(if (on) R.string.profile_on else R.string.profile_off))
-            Switch(on, null, enabled = !busy)
+            Switch(on, null, enabled = !busy, colors = accentSwitchColors())
         }
     }
 }

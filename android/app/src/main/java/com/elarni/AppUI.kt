@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -129,11 +130,38 @@ import kotlinx.coroutines.withContext
     }
 }
 
+internal data class AccentColors(val tint: Color, val fill: Color)
+
+internal fun accentColors(name: String, dark: Boolean): AccentColors = if (dark) when (name) {
+    "evergreen" -> AccentColors(Color(0xFF7FDCB2), Color(0xFF2F7A5E))
+    "teal" -> AccentColors(Color(0xFF5FD6C6), Color(0xFF00796B))
+    "purple" -> AccentColors(Color(0xFFA79CFF), Color(0xFF5546E8))
+    "orange" -> AccentColors(Color(0xFFF0A94A), Color(0xFFA65F00))
+    else -> AccentColors(Color(0xFF6FB0FF), Color(0xFF006EF0))
+} else when (name) {
+    "evergreen" -> AccentColors(Color(0xFF284D42), Color(0xFF284D42))
+    "teal" -> AccentColors(Color(0xFF006B60), Color(0xFF006B60))
+    "purple" -> AccentColors(Color(0xFF65429E), Color(0xFF65429E))
+    "orange" -> AccentColors(Color(0xFF944600), Color(0xFF944600))
+    else -> AccentColors(Color(0xFF205BB5), Color(0xFF205BB5))
+}
+
+internal val LocalAccentFill = staticCompositionLocalOf { Color(0xFF284D42) }
+internal val LocalDarkTheme = staticCompositionLocalOf { false }
+
+@Composable internal fun accentButtonColors() = ButtonDefaults.buttonColors(containerColor = LocalAccentFill.current, contentColor = Color.White)
+@Composable internal fun accentSwitchColors() = SwitchDefaults.colors(checkedTrackColor = LocalAccentFill.current, checkedThumbColor = Color.White)
+
+@Composable internal fun AppMenu(expanded: Boolean, onDismissRequest: () -> Unit, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    if (LocalDarkTheme.current) DropdownMenu(expanded, onDismissRequest, modifier, containerColor = MaterialTheme.colorScheme.surfaceBright, shadowElevation = 8.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)), content = content)
+    else DropdownMenu(expanded, onDismissRequest, modifier, content = content)
+}
+
 @Composable fun ElarniTheme(activity: MainActivity, settings: JSONObject, content: @Composable () -> Unit) {
     val dark = when (settings.string("theme", "system")) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
     val accentName = settings.string("accent", "evergreen")
-    fun accentColor(isDark: Boolean) = when (accentName) { "evergreen" -> if (isDark) Color(0xFF89A69A) else Color(0xFF284D42); "teal" -> if (isDark) Color(0xFF68DBCB) else Color(0xFF006B60); "purple" -> if (isDark) Color(0xFFD2BCFF) else Color(0xFF65429E); "orange" -> if (isDark) Color(0xFFFFB685) else Color(0xFF944600); else -> if (isDark) Color(0xFFA8C7FF) else Color(0xFF205BB5) }
-    val accent = accentColor(dark)
+    val (accent, fill) = accentColors(accentName, dark)
     val surface = if (dark) Color(0xFF202124) else Color.White
     val foreground = if (dark) Color(0xFFF3F4F7) else Color(0xFF111827)
     val container = lerp(surface, accent, if (dark) 0.23f else 0.14f)
@@ -146,7 +174,7 @@ import kotlinx.coroutines.withContext
         surface = surface, onSurface = foreground, background = surface, onBackground = foreground,
         inverseSurface = if (dark) Color(0xFFE8EAF0) else Color(0xFF303238),
         inverseOnSurface = if (dark) Color(0xFF111827) else Color(0xFFF3F4F7),
-        inversePrimary = accentColor(!dark),
+        inversePrimary = accentColors(accentName, !dark).tint,
         surfaceDim = if (dark) Color(0xFF191A1D) else Color(0xFFE8EAF0),
         surfaceBright = if (dark) Color(0xFF3B3E45) else Color.White,
         surfaceContainerLowest = if (dark) Color(0xFF191A1D) else Color.White,
@@ -164,7 +192,9 @@ import kotlinx.coroutines.withContext
         val bars = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark }
         activity.enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
     }
-    MaterialTheme(colorScheme = scheme, content = content)
+    CompositionLocalProvider(LocalAccentFill provides fill, LocalDarkTheme provides dark) {
+        MaterialTheme(colorScheme = scheme, content = content)
+    }
 }
 
 private data class Confirmation(val title: String, val text: String, val action: () -> Unit, val button: String = tr(R.string.delete), val destructive: Boolean = true)
@@ -187,7 +217,7 @@ private val LocalReselect = compositionLocalOf { 0 }
         TextButton({ open = true }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = description }) {
             RouteIcon("import", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.import_action))
         }
-        DropdownMenu(open, { open = false }) {
+        AppMenu(open, { open = false }) {
             DropdownMenuItem({ Text(tr(R.string.import_from_clipboard)) }, { open = false; activity.paste() })
             DropdownMenuItem({ Text(tr(R.string.import_file)) }, { open = false; activity.pick("import") })
             DropdownMenuItem({ Text(tr(R.string.scan_qr_code)) }, { open = false; scan() })
@@ -213,7 +243,7 @@ private val LocalReselect = compositionLocalOf { 0 }
             RouteIcon("image", color = hint)
             Text(if (allowed) tr(R.string.the_camera_could_not_start_photograph)
                 else tr(R.string.allow_camera_access_to_read_the), textAlign = TextAlign.Center, color = hint)
-            if (!allowed) Button({ activity.allowCamera() }, enabled = !busy) { Text(tr(R.string.allow_camera)) }
+            if (!allowed) Button({ activity.allowCamera() }, enabled = !busy, colors = accentButtonColors()) { Text(tr(R.string.allow_camera)) }
         }
         // Android refuses the camera app to an app whose camera permission is off.
         if (allowed) OutlinedButton({ activity.photographQR() }, enabled = !busy) { Text(tr(R.string.photograph_qr)) }
@@ -364,7 +394,10 @@ private val LocalReselect = compositionLocalOf { 0 }
                 Row(Modifier.fillMaxSize()) {
                     if (expanded) NavigationRail(Modifier.width(112.dp).fillMaxHeight().statusBarsPadding().verticalScroll(rememberScrollState()), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Image(painterResource(R.drawable.elarni_icon), null, Modifier.padding(16.dp).size(36.dp).clip(MaterialTheme.shapes.small))
-                        destinations.forEach { (key, label) -> NavigationRailItem(page == key, { tab(key) }, { RouteIcon(key) }, label = { Text(label, textAlign = TextAlign.Center) }) }
+                        val railColors = if (LocalDarkTheme.current) NavigationRailItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant) else NavigationRailItemDefaults.colors()
+                        destinations.forEach { (key, label) -> NavigationRailItem(page == key, { tab(key) }, { RouteIcon(key, color = LocalContentColor.current) }, label = { Text(label, textAlign = TextAlign.Center) }, colors = railColors) }
                     }
                     Scaffold(Modifier.weight(1f),
                         topBar = { TopAppBar(title = { if (page == "home" && detail.isEmpty()) Image(painterResource(R.drawable.elarni_icon), "Elarni", Modifier.size(36.dp).clip(MaterialTheme.shapes.small)) else Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -386,11 +419,14 @@ private val LocalReselect = compositionLocalOf { 0 }
                                     modifier = Modifier.testTag("routing-editor-save")) { Text(tr(R.string.save), fontWeight = FontWeight.SemiBold) }
                             }) },
                         bottomBar = { if (!expanded && detail != "scanQR") NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
-                            destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key) }, label = {
+                            val barColors = if (LocalDarkTheme.current) NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant) else NavigationBarItemDefaults.colors()
+                            destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key, color = LocalContentColor.current) }, label = {
                                 // One line each; only a label that doesn't fit shrinks.
                                 Text(label, textAlign = TextAlign.Center, maxLines = 1, softWrap = false,
                                     autoSize = TextAutoSize.StepBased(minFontSize = 9.sp, maxFontSize = LocalTextStyle.current.fontSize, stepSize = 0.5.sp))
-                            }) }
+                            }, colors = barColors) }
                         } },
                         snackbarHost = { SnackbarHost(snackbar) }) { padding ->
                         // The keyboard covers the navigation bar; without consuming its padding the content lost that height twice.
@@ -558,7 +594,7 @@ private val LocalReselect = compositionLocalOf { 0 }
         // A subscription update has its Cancel on the update line; Connect waits for it instead of turning into Stop.
         val stoppable = state.busy && !state.refreshing
         Button(onClick = { if (active) activity.repository.requestStop() else if (stoppable) activity.repository.cancel() else activity.connect() }, enabled = active || stoppable || selected != null && !state.refreshing,
-            modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().heightIn(min = 48.dp)) { Text(if (active) { if (state.connection == "connected") tr(R.string.disconnect) else tr(R.string.stop) } else if (stoppable) tr(R.string.stop) else tr(R.string.connect), style = MaterialTheme.typography.titleMedium) }
+            modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().heightIn(min = 48.dp), colors = accentButtonColors()) { Text(if (active) { if (state.connection == "connected") tr(R.string.disconnect) else tr(R.string.stop) } else if (stoppable) tr(R.string.stop) else tr(R.string.connect), style = MaterialTheme.typography.titleMedium) }
         // As on the widget, whatever the monitoring setting.
         state.rate?.takeIf { state.connection == "connected" }?.let { Text(tr(R.string.traffic_rates, bytes(it.down), bytes(it.up)), Modifier.testTag("traffic-rates"), style = MaterialTheme.typography.bodyMedium) }
         if (!catalog.settings.optBoolean("xrayTunEnabled")) Text("SOCKS 127.0.0.1:${catalog.settings.optInt("socksPort")}", style = MaterialTheme.typography.bodySmall)
@@ -769,7 +805,7 @@ fun updatedAgo(seconds: Double): String = when {
                         if (sourceId.isEmpty()) IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty()) { RouteIcon("ping", tr(R.string.test_visible_servers), MaterialTheme.colorScheme.primary) }
                         else Box {
                             IconButton({ options = true }) { RouteIcon("settings", tr(R.string.server_options), MaterialTheme.colorScheme.primary) }
-                            DropdownMenu(options, { options = false }) {
+                            AppMenu(options, { options = false }) {
                                 Text(tr(R.string.country), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
                                 DropdownMenuItem({ Text(tr(R.string.all_locations)) }, { country = ""; options = false }, trailingIcon = { if (country.isEmpty()) RouteIcon("check") })
                                 countries.forEach { location -> DropdownMenuItem({ Text(location.name) }, { country = location.code; options = false }, trailingIcon = { if (country == location.code) RouteIcon("check") }) }
@@ -810,8 +846,10 @@ fun updatedAgo(seconds: Double): String = when {
                         val ping = state.pings[node.string("id")]
                         var menu by remember { mutableStateOf(false) }
                         val exit = state.exits[node.string("id")]
+                        val shape = segmentShape(index + first, count)
                         Box(Modifier.padding(start = 16.dp, end = 16.dp, top = if (index + first == 0) 12.dp else 2.dp)) {
-                        Row(Modifier.clip(segmentShape(index + first, count)).background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh).semantics { this.selected = selected }
+                        Row(Modifier.clip(shape).background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .then(if (selected && LocalDarkTheme.current) Modifier.border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), shape) else Modifier).semantics { this.selected = selected }
                             .clickable(enabled = !state.busy) { if (node.string("format") == "telegram") activity.openURL(node.mapObject("config").string("url"), true) else activity.run("select", obj("id" to node.string("id"))) }
                             .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             RadioButton(selected, null)
@@ -840,7 +878,7 @@ fun updatedAgo(seconds: Double): String = when {
                                 if (node.optBoolean("favorite")) RouteIcon("star", tr(R.string.favorite), MaterialTheme.colorScheme.primary)
                                 Box {
                                     IconButton({ menu = true }) { RouteIcon("more", tr(R.string.server_actions)) }
-                                    DropdownMenu(menu, { menu = false }) {
+                                    AppMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text(tr(R.string.details)) }, { menu = false; navigate("node", node.string("id")) })
                                         DropdownMenuItem({ Text(if (node.optBoolean("favorite")) tr(R.string.remove_favorite) else tr(R.string.add_favorite)) }, { menu = false; activity.run("favorite", obj("id" to node.string("id"), "value" to !node.optBoolean("favorite"))) }, enabled = !state.busy)
                                         if (node.string("format") != "telegram") DropdownMenuItem({ Text(tr(R.string.test_server)) }, { menu = false; activity.testServers(listOf(node.string("id"))) }, enabled = !state.busy)
@@ -1252,7 +1290,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     var renaming by rememberSaveable { mutableStateOf(false) }
     var sharing by rememberSaveable { mutableStateOf(false) }
     var deleting by rememberSaveable { mutableStateOf(false) }
-    DropdownMenu(open, dismiss, Modifier.testTag("source-menu")) {
+    AppMenu(open, dismiss, Modifier.testTag("source-menu")) {
         if (remote) DropdownMenuItem({ Text(tr(R.string.refresh_2)) }, { dismiss(); activity.run("refresh", obj("id" to id)) }, enabled = !busy)
         DropdownMenuItem({ Text(tr(if (pinned) R.string.unpin else R.string.pin)) }, { dismiss(); activity.run("pinSource", obj("id" to id, "value" to !pinned)) }, enabled = !busy)
         DropdownMenuItem({ Text(tr(R.string.rename)) }, { dismiss(); renaming = true }, enabled = !busy)
@@ -1292,7 +1330,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 }
             }
             Button({ activity.run("shareLinks", obj("ids" to JSONArray(ids))) { dismiss(); activity.interaction.share = it.put("kind", if (ids.size == 1) "server" else "servers") } },
-                enabled = !busy && ids.isNotEmpty(), modifier = Modifier.fillMaxWidth().navigationBarsPadding().heightIn(min = 48.dp)) {
+                enabled = !busy && ids.isNotEmpty(), modifier = Modifier.fillMaxWidth().navigationBarsPadding().heightIn(min = 48.dp), colors = accentButtonColors()) {
                 Text(trPlural(R.plurals.share_links, ids.size))
             }
         }
@@ -1312,8 +1350,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             SettingsTile(tr(R.string.protocol), listOf(protocol.uppercase(), transport, security).filter(String::isNotEmpty).joinToString(" · "))
             if (node.has("lastSuccessAt")) SettingsTile(tr(R.string.last_connected_title), date(node.optDouble("lastSuccessAt")))
         }
-        if (telegram) Button({ activity.openURL(node.mapObject("config").string("url"), true) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(tr(R.string.open_in_telegram)) }
-        else Button({ activity.run("select", obj("id" to id)) { done() } }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !state.busy) { Text(if (catalog.selected == id) tr(R.string.selected_server) else tr(R.string.use_server)) }
+        if (telegram) Button({ activity.openURL(node.mapObject("config").string("url"), true) }, Modifier.fillMaxWidth().heightIn(min = 48.dp), colors = accentButtonColors()) { Text(tr(R.string.open_in_telegram)) }
+        else Button({ activity.run("select", obj("id" to id)) { done() } }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !state.busy, colors = accentButtonColors()) { Text(if (catalog.selected == id) tr(R.string.selected_server) else tr(R.string.use_server)) }
         SettingsGroup {
             SettingsSwitch(tr(R.string.favorite), node.optBoolean("favorite")) { activity.run("favorite", obj("id" to id, "value" to it)) }
             if (!telegram) {
@@ -1362,7 +1400,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             Box {
                 SettingsTile(tr(R.string.assign_to_subscription), when { catalog.sources.isEmpty() -> tr(R.string.no_subscriptions); assigned.isEmpty() -> tr(R.string.not_assigned); else -> tr(R.string.assigned_to, assigned.joinToString { it.string("name") }) },
                     enabled = !busy && catalog.sources.isNotEmpty()) { assign = true }
-                DropdownMenu(assign, { assign = false }) {
+                AppMenu(assign, { assign = false }) {
                     catalog.sources.forEach { source ->
                         DropdownMenuItem({ Text(source.string("name")) }, {
                             assign = false

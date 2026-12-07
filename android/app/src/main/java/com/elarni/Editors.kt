@@ -53,7 +53,7 @@ import org.json.JSONObject
 @Composable fun ToggleField(title: String, checked: Boolean, detail: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(checked, enabled, Role.Switch, onValueChange = change), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.bodyLarge); if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        Switch(checked, null, enabled = enabled)
+        Switch(checked, null, enabled = enabled, colors = accentSwitchColors())
     }
 }
 
@@ -69,7 +69,7 @@ import org.json.JSONObject
                 Text(labels.getOrNull(choices.indexOf(selected)) ?: selected, Modifier.widthIn(max = 200.dp), style = MaterialTheme.typography.bodyLarge, color = tint, textAlign = TextAlign.End)
                 RouteIcon("unfold", color = tint)
             }
-            DropdownMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }) } }
+            AppMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }) } }
         }
     }
 }
@@ -106,7 +106,7 @@ fun segmentShape(index: Int, count: Int): Shape {
     return RoundedCornerShape(top, top, bottom, bottom)
 }
 @Composable fun SettingsSwitch(title: String, checked: Boolean, summary: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) =
-    SettingsTile(title, summary, enabled = enabled, modifier = Modifier.toggleable(checked, enabled, Role.Switch, onValueChange = change), trailing = { Switch(checked, null, enabled = enabled) })
+    SettingsTile(title, summary, enabled = enabled, modifier = Modifier.toggleable(checked, enabled, Role.Switch, onValueChange = change), trailing = { Switch(checked, null, enabled = enabled, colors = accentSwitchColors()) })
 // Like Android's list preferences: the value is the summary and picking one closes the dialog.
 @Composable fun SettingsChoice(title: String, selected: String, choices: List<String>, labels: List<String> = choices, enabled: Boolean = true,
     below: (@Composable () -> Unit)? = null, change: (String) -> Unit) {
@@ -152,7 +152,7 @@ fun segmentShape(index: Int, count: Int): Shape {
         joined?.let { name ->
             SettingsGroup(tr(R.string.connected_now)) {
                 SettingsTile(name, tr(if (name in trusted) R.string.trusted_the_vpn_stays_as_it else R.string.not_trusted_the_vpn_connects_here), icon = "wifi",
-                    trailing = if (name in trusted) null else {{ Button({ save(trusted + name) }, enabled = !busy) { Text(tr(R.string.trust)) } }})
+                    trailing = if (name in trusted) null else {{ Button({ save(trusted + name) }, enabled = !busy, colors = accentButtonColors()) { Text(tr(R.string.trust)) } }})
             }
         }
         SettingsGroup(tr(R.string.trusted), footer = tr(R.string.joining_a_trusted_network_leaves)) {
@@ -170,7 +170,7 @@ fun segmentShape(index: Int, count: Int): Shape {
 @Composable private fun EditorActions(busy: Boolean, cancel: () -> Unit, save: () -> Unit, label: String = tr(R.string.save_changes)) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
         TextButton(cancel, enabled = !busy) { Text(tr(R.string.cancel)) }
-        Button(save, enabled = !busy) { Text(label) }
+        Button(save, enabled = !busy, colors = accentButtonColors()) { Text(label) }
     }
 }
 @Composable private fun TextField(label: String, value: String, lines: Int = 1, change: (String) -> Unit) {
@@ -466,7 +466,7 @@ val APP_PRESETS = listOf("discord" to listOf("com.discord" to "Discord"),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-    Button({ add(preset, chosen); open = null }, Modifier.align(Alignment.End), enabled = enabled && chosen.isNotEmpty()) {
+    Button({ add(preset, chosen); open = null }, Modifier.align(Alignment.End), enabled = enabled && chosen.isNotEmpty(), colors = accentButtonColors()) {
         Text(trPlural(R.plurals.add_apps, chosen.size))
     }
     if (preset != "russian") return
@@ -1069,7 +1069,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
             // The core requires both expectations (an empty body expects an empty response) and admits 1–15 s.
             activity.run("ping", obj("id" to id, "sourceId" to sourceId, "protocol" to protocol, "timeout" to (timeout.toIntOrNull()?.coerceIn(1, 15) ?: 0), "url" to url,
                 "method" to method, "mode" to mode, "expectedStatus" to (expected.toIntOrNull() ?: 0), "expectedBody" to body))
-        }, enabled = !state.busy) { Text(tr(R.string.run_test)) }
+        }, enabled = !state.busy, colors = accentButtonColors()) { Text(tr(R.string.run_test)) }
         val scopedIds = remember(catalog, sourceId) { catalog.sources.firstOrNull { it.string("id") == sourceId }?.objects("nodes")?.map { it.string("id") }?.toSet() ?: emptySet() }
         state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }.forEach { (nodeID, result) ->
             val node = catalog.nodeOrNull(nodeID)

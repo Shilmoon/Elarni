@@ -160,7 +160,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                     Text(title, style = MaterialTheme.typography.bodyLarge)
                     if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Switch(checked, null, enabled = enabled)
+                Switch(checked, null, enabled = enabled, colors = accentSwitchColors())
             }
             if (help != null) IconButton({ helpOpen = !helpOpen }) { RouteIcon("info", tr(R.string.help_for, title), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) }
         }
@@ -351,7 +351,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
             }
             Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
                 OutlinedButton({ update(RoutingDraft.load(baseline, RoutingDraft.decode(encoded).stash)); showChanges = false }, Modifier.testTag("routing-changes-discard")) { Text(tr(R.string.discard_all)) }
-                Button({ showChanges = false; save() }, enabled = !busy, modifier = Modifier.testTag("routing-changes-save")) { Text(tr(R.string.save)) }
+                Button({ showChanges = false; save() }, enabled = !busy, modifier = Modifier.testTag("routing-changes-save"), colors = accentButtonColors()) { Text(tr(R.string.save)) }
             }
         }
     }
@@ -388,7 +388,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Box {
                         IconButton({ menu = true }, Modifier.testTag("routing-editor-menu:${action.name.lowercase()}"), enabled = !busy) { RouteIcon("more", tr(R.string.actions_for, actionName(action))) }
-                        DropdownMenu(menu, { menu = false }) {
+                        AppMenu(menu, { menu = false }) {
                             DropdownMenuItem({ Text(tr(R.string.move_group_up)) }, { menu = false; update(draft.shift(action, -1)) }, enabled = order.first() != action)
                             DropdownMenuItem({ Text(tr(R.string.move_group_down)) }, { menu = false; update(draft.shift(action, 1)) }, enabled = order.last() != action)
                             DropdownMenuItem({ Text(tr(R.string.edit_as_text)) }, { menu = false; asText(action) })
@@ -599,7 +599,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                         TextButton({ text = suggestion }, Modifier.testTag("routing-add-suggestion")) { Text(tr(R.string.use_rule, suggestion)) }
                     }
                 }
-                Button(::addTyped, Modifier.align(Alignment.End).testTag("routing-add-confirm"), enabled = typed.isNotEmpty()) { Text(tr(R.string.add_rule)) }
+                Button(::addTyped, Modifier.align(Alignment.End).testTag("routing-add-confirm"), enabled = typed.isNotEmpty(), colors = accentButtonColors()) { Text(tr(R.string.add_rule)) }
             }
         }
         if (listsDone && lists == null) item(key = "failed") { Text(tr(R.string.could_not_load_try_again), Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodyMedium, color = scheme.error) }
