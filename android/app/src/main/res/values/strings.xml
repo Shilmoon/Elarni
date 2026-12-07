@@ -397,7 +397,6 @@
     <string name="direct_icmp_2">Direct ICMP</string>
     <string name="test_all_servers">Test all servers</string>
     <string name="target_url">Target URL</string>
-    <string name="servers_may_come_from_any_subscription">Servers may come from any subscription. Choosing another server by hand makes it the primary and keeps these backups. When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.</string>
     <string name="policy">Policy</string>
     <string name="restore_connection_automatically">Restore the connection automatically</string>
     <string name="stop_always_cancels_it">Stop always cancels it.</string>
@@ -406,7 +405,8 @@
     <string name="your_selected_server">Your selected server</string>
     <string name="then_try_server">Then try %1$s</string>
     <string name="add_a_backup_server">Add a backup server</string>
-    <string name="if_none_works_elarni_stops">If none works, Elarni stops and tells you</string>
+    <string name="if_none_works_elarni_stops">If none works, Elarni stops and tells you.</string>
+    <string name="backups_on_tcp_443_are_tried_first">Backups on TCP 443 are tried first when they are needed.</string>
     <string name="use_fastest_backup_instead_of_order">Use the fastest backup instead of this order</string>
     <string name="how_the_connection_is_checked">How the connection is checked</string>
     <string name="check_automatic_single">A small request to Google through the connection.</string>

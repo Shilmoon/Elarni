@@ -86,12 +86,12 @@ import org.json.JSONObject
     }
 }
 @Composable fun SettingsTile(title: String, summary: String = "", icon: String = "", enabled: Boolean = true, titleColor: Color = MaterialTheme.colorScheme.onSurface,
-    modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp), trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
+    modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp), leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
     val alpha = if (enabled) 1f else 0.38f
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (icon.isNotEmpty()) RouteIcon(icon, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
+        if (leading != null) leading() else if (icon.isNotEmpty()) RouteIcon(icon, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor.copy(alpha = alpha))
             if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
@@ -1015,72 +1015,83 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
         else if (activity.interaction.saveStatus == "saving") activity.interaction.saveStatus = ""
     }
     SaveOnLeave(activity, draftState() != opened) { move -> save(move) }
-    FormColumn {
-        ToggleField(tr(R.string.restore_connection_automatically), enabled, tr(R.string.stop_always_cancels_it)) { enabled = it; flipped() }
+    SettingsColumn {
+        SettingsGroup {
+            SettingsSwitch(tr(R.string.restore_connection_automatically), enabled, tr(R.string.stop_always_cancels_it)) { enabled = it; flipped() }
+        }
         if (enabled) {
-            Text(tr(R.string.if_the_connection_drops), style = MaterialTheme.typography.titleMedium)
             val selectedName = catalog.nodeOrNull(catalog.selected)?.string("name") ?: tr(R.string.no_server_selected)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("1", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                Column(Modifier.weight(1f)) {
-                    Text(tr(R.string.reconnect_to_server, selectedName))
-                    Text(tr(R.string.your_selected_server), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            backups.forEachIndexed { position, id ->
-                Column(Modifier.fillMaxWidth()) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("${position + 2}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        Column(Modifier.weight(1f)) {
-                            Text(tr(R.string.then_try_server, catalog.node(id).string("name")))
-                            Text(catalog.sourceFor(id).string("name"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (position > 0) TextButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }) { Text(tr(R.string.move_group_up)) }
-                        if (position < backups.lastIndex) TextButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }) { Text(tr(R.string.move_group_down)) }
-                        TextButton({ setBackups(backups - id) }) { Text(tr(R.string.remove_backup)) }
-                    }
-                }
-            }
             val listed = backups.toSet() + catalog.selected
             val unlisted = catalog.sources.mapNotNull { source ->
                 val rest = source.objects("nodes").filter { it.string("format") == "xrayProfile" && it.string("id") !in listed }
                 rest.takeIf { it.isNotEmpty() }?.let { source to it }
             }
-            if (unlisted.isNotEmpty()) {
-                TextButton({ pickingBackup = !pickingBackup }) { Text(tr(R.string.add_a_backup_server)) }
-                if (pickingBackup) {
-                    unlisted.forEach { (source, rest) ->
-                        Text(source.string("name"), style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
-                        rest.forEach { node ->
-                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { setBackups(backups + node.string("id")); pickingBackup = false },
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text(node.string("name"), Modifier.weight(1f))
+            @Composable fun stepBadge(number: Int) {
+                Box(Modifier.defaultMinSize(24.dp, 24.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(50)).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                    Text("$number", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            SettingsGroup(tr(R.string.if_the_connection_drops),
+                footer = if (backups.isNotEmpty()) "${tr(R.string.if_none_works_elarni_stops)} ${tr(R.string.backups_on_tcp_443_are_tried_first)}" else "") {
+                SettingsTile(tr(R.string.reconnect_to_server, selectedName), tr(R.string.your_selected_server), leading = { stepBadge(1) })
+                backups.forEachIndexed { position, id ->
+                    SettingsTile(tr(R.string.then_try_server, catalog.node(id).string("name")), catalog.sourceFor(id).string("name"),
+                        leading = { stepBadge(position + 2) },
+                        trailing = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (backups.size > 1) {
+                                    val canUp = position > 0
+                                    val canDown = position < backups.lastIndex
+                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }, enabled = canUp) {
+                                        RouteIcon("collapse", tr(R.string.move_group_up), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else 0.38f), 20.dp)
+                                    }
+                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }, enabled = canDown) {
+                                        RouteIcon("expand", tr(R.string.move_group_down), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else 0.38f), 20.dp)
+                                    }
+                                }
+                                IconButton({ setBackups(backups - id) }) {
+                                    RouteIcon("close", tr(R.string.remove_backup), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp)
+                                }
+                            }
+                        })
+                }
+                if (unlisted.isNotEmpty()) SettingsTile(tr(R.string.add_a_backup_server), titleColor = MaterialTheme.colorScheme.primary,
+                    leading = { RouteIcon("add", color = MaterialTheme.colorScheme.primary) }) { pickingBackup = true }
+            }
+            if (pickingBackup && unlisted.isNotEmpty()) AlertDialog(
+                onDismissRequest = { pickingBackup = false },
+                title = { Text(tr(R.string.add_a_backup_server)) },
+                confirmButton = {},
+                dismissButton = { TextButton({ pickingBackup = false }) { Text(tr(R.string.cancel)) } },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+                        unlisted.forEachIndexed { groupIndex, (source, rest) ->
+                            Text(source.string("name"), Modifier.padding(top = if (groupIndex == 0) 0.dp else 12.dp, bottom = 4.dp),
+                                style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            rest.forEach { node ->
+                                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(false, role = Role.RadioButton) { setBackups(backups + node.string("id")); pickingBackup = false },
+                                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                    RadioButton(false, null)
+                                    Text(node.string("name"), style = MaterialTheme.typography.bodyLarge)
+                                }
                             }
                         }
                     }
-                }
+                },
+            )
+            if (backups.isNotEmpty()) SettingsGroup {
+                SettingsSwitch(tr(R.string.use_fastest_backup_instead_of_order), fastest) { fastest = it }
             }
-            if (backups.isNotEmpty()) {
-                Text(tr(R.string.if_none_works_elarni_stops), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(tr(R.string.servers_may_come_from_any_subscription), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                ToggleField(tr(R.string.use_fastest_backup_instead_of_order), fastest) { fastest = it }
+            val checkFooter = if (automatic) tr(if (backups.isEmpty()) R.string.check_automatic_single else R.string.check_automatic_pair)
+            else planned.secondHost?.let { host -> tr(if (planned.secondAutomatic) R.string.second_check_added_automatically else R.string.second_check_host, host) }.orEmpty()
+            SettingsGroup(footer = checkFooter) {
+                SettingsChoice(tr(R.string.how_the_connection_is_checked), if (automatic) "auto" else "custom",
+                    listOf("auto", "custom"), listOf(tr(R.string.automatic), tr(R.string.my_own_address))) { automatic = it == "auto" }
             }
-            HorizontalDivider()
-            ChoiceField(tr(R.string.how_the_connection_is_checked), if (automatic) "auto" else "custom",
-                listOf("auto", "custom"), listOf(tr(R.string.automatic), tr(R.string.my_own_address))) { automatic = it == "auto" }
-            if (automatic) {
-                Text(tr(if (backups.isEmpty()) R.string.check_automatic_single else R.string.check_automatic_pair),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
+            if (!automatic) {
                 TextField(tr(R.string.target_url), customUrl) { customUrl = it }
                 TextField(tr(R.string.expected_http_status), customStatus) { customStatus = it }
                 TextField(tr(R.string.expected_response_body), customBody, 2) { customBody = it }
-                planned.secondHost?.let { host ->
-                    Text(tr(if (planned.secondAutomatic) R.string.second_check_added_automatically else R.string.second_check_host, host),
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
             }
         }
         EditorActions(busy, done, { save() })

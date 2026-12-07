@@ -397,7 +397,6 @@
     <string name="direct_icmp_2">Прямой ICMP</string>
     <string name="test_all_servers">Проверить все серверы</string>
     <string name="target_url">Адрес цели</string>
-    <string name="servers_may_come_from_any_subscription">Серверы могут быть из любой подписки. Если выбрать другой сервер вручную, он станет основным, а эти резервные сохранятся. Когда перестаёт отвечать сервер на UDP или на порту, отличном от 443, первыми идут резервные на TCP 443. Если проходят только серверы со входом в России, первыми идут они.</string>
     <string name="policy">Политика</string>
     <string name="restore_connection_automatically">Восстанавливать подключение автоматически</string>
     <string name="stop_always_cancels_it">Остановка всегда отменяет восстановление.</string>
@@ -406,7 +405,8 @@
     <string name="your_selected_server">Выбранный вами сервер</string>
     <string name="then_try_server">Затем попробовать %1$s</string>
     <string name="add_a_backup_server">Добавить резервный сервер</string>
-    <string name="if_none_works_elarni_stops">Если ни один не заработает, Elarni остановится и сообщит вам</string>
+    <string name="if_none_works_elarni_stops">Если ни один не заработает, Elarni остановится и сообщит вам.</string>
+    <string name="backups_on_tcp_443_are_tried_first">Резервные на TCP 443 пробуются первыми, когда это нужно.</string>
     <string name="use_fastest_backup_instead_of_order">Использовать самый быстрый резервный сервер вместо этого порядка</string>
     <string name="how_the_connection_is_checked">Как проверяется подключение</string>
     <string name="check_automatic_single">Небольшой запрос к Google через подключение.</string>
