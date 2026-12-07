@@ -307,6 +307,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone: every page has the same grey background with white groups; Home, Subscriptions and a few pages under
+  them were white while Routing and Settings were grey.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
   now check the new one: a share confirms in its dialog, a save whose key is gone reports

@@ -354,7 +354,7 @@ struct HomeView: View {
         }
       }.frame(minHeight: 44)
     }
-      .listRowBackground(group.nodes.contains { $0.id == model.selectedID } ? appTint(model.preferences.accent).opacity(0.08) : AppPalette.surface)
+      .listRowBackground(AppPalette.surface.overlay(appTint(model.preferences.accent).opacity(group.nodes.contains { $0.id == model.selectedID } ? 0.08 : 0)))
   }
   private func serverRow(_ node: ServerNode, provider: Bool) -> some View {
     HStack(spacing: 4) {
@@ -379,7 +379,7 @@ struct HomeView: View {
         .buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44)
         .accessibilityLabel("\(node.name) details").accessibilityIdentifier("details.\(node.name)")
     }
-    .listRowBackground(model.selectedID == node.id ? appTint(model.preferences.accent).opacity(0.12) : AppPalette.surface)
+    .listRowBackground(AppPalette.surface.overlay(appTint(model.preferences.accent).opacity(model.selectedID == node.id ? 0.12 : 0)))
     .swipeActions(edge: .trailing, allowsFullSwipe: false) { Button("Details", systemImage: "info.circle") { details = node }.tint(.accentColor) }
     .swipeActions(edge: .leading) { Button(node.favorite ? String(localized: "Unfavorite") : String(localized: "Favorite"), systemImage: "star") { model.launch { try model.setFavorite(node) } }.tint(.orange) }
   }
