@@ -1401,11 +1401,12 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
-// Troubleshooting keeps the reset available while a connection is up or stuck; Backup and repair does not.
-@Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "", whileActive: Boolean = false) {
-    val active = !whileActive && state.connection in listOf("connected", "connecting", "paused", "disconnecting")
+// The reset stops a running tunnel, so it waits until the connection is down.
+internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy && connection !in listOf("connected", "connecting", "paused", "disconnecting")
+
+@Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "") {
     var confirm by rememberSaveable { mutableStateOf(false) }
-    SettingsTile(tr(R.string.reset_connection), summary, enabled = !state.busy && !active, titleColor = MaterialTheme.colorScheme.error) { confirm = true }
+    SettingsTile(tr(R.string.reset_connection), summary, enabled = resetConnectionAllowed(state.connection, state.busy), titleColor = MaterialTheme.colorScheme.error) { confirm = true }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(tr(R.string.reset_connection_2)) },
         text = { Text(tr(R.string.automatic_recovery_will_stop_your_saved)) },
         confirmButton = { TextButton({ confirm = false; activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } }) { Text(tr(R.string.reset)) } },
@@ -1572,7 +1573,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
             SettingsGroup {
                 SettingsTile(tr(R.string.retry_selected_server), enabled = !state.busy) { activity.connect() }
                 SettingsTile(tr(R.string.check_selected_server)) { navigate("ping", Catalog(state.catalog).selected) }
-                ResetConnectionTile(state, activity, whileActive = true)
+                ResetConnectionTile(state, activity)
                 SettingsTile(tr(R.string.open_android_vpn_settings)) { activity.vpnSettings() }
             }
             SettingsGroup(tr(R.string.recent_issues)) {

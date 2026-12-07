@@ -57,4 +57,10 @@ class UiLabelsTest {
         assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("all", "ams", "", hasServers = false, hasFavorites = false))
         assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("all", "", "DE", hasServers = true, hasFavorites = false))
     }
+
+    @Test fun resetConnectionWaitsUntilTheConnectionIsDown() {
+        for (state in listOf("connected", "connecting", "paused", "disconnecting")) assertFalse(state, resetConnectionAllowed(state, busy = false))
+        for (state in listOf("disconnected", "failed", "")) assertTrue(state, resetConnectionAllowed(state, busy = false))
+        assertFalse(resetConnectionAllowed("disconnected", busy = true))
+    }
 }
