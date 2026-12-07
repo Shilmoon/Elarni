@@ -66,10 +66,10 @@ class UiLabelsTest {
     }
 
     @Test fun noticeParagraphsUnwrapsProseAndPreservesStructuredBlocks() {
-        val text = "First line of prose\nsecond line of prose.\n\n    indented line one\n    indented line two\n\n- bullet one\n- bullet two\n\n* star item\n* second star\n\n| col | val |\n| --- | --- |\n\n# Heading\nSubtitle\n\ncol1  col2\nval1  val2\n"
+        val text = "First line of prose, as long as a wrapped line is\nsecond line of prose.\n\n    indented line one\n    indented line two\n\n- bullet one\n- bullet two\n\n* star item\n* second star\n\n| col | val |\n| --- | --- |\n\n# Heading\nSubtitle\n\ncol1  col2\nval1  val2\n"
         assertEquals(
             listOf(
-                "First line of prose second line of prose.",
+                "First line of prose, as long as a wrapped line is second line of prose.",
                 "    indented line one\n    indented line two",
                 "- bullet one\n- bullet two",
                 "* star item\n* second star",
@@ -79,6 +79,25 @@ class UiLabelsTest {
             ),
             noticeParagraphs(text),
         )
+    }
+
+    @Test fun noticeParagraphsUnwrapsLicenceTextAndKeepsWhatIsLaidOutByHand() {
+        // The GPL indents a paragraph's first line and puts two spaces after a sentence.
+        assertEquals(
+            listOf("The licenses for most software and other practical works are designed to take away your freedom to share and change the works.  By contrast, the GNU General Public License is intended."),
+            noticeParagraphs("  The licenses for most software and other practical works are designed\nto take away your freedom to share and change the works.  By contrast,\nthe GNU General Public License is intended."),
+        )
+        // One list item with its later lines hanging under the text.
+        assertEquals(
+            listOf("2. Grant of Copyright License. Subject to the terms and conditions of this License, each Contributor grants a license."),
+            noticeParagraphs("   2. Grant of Copyright License. Subject to the terms and conditions of\n      this License, each Contributor grants a license."),
+        )
+        for (kept in listOf(
+            "                    GNU GENERAL PUBLIC LICENSE\n                       Version 3, 29 June 2007",
+            "Elarni\nCopyright 2026 Elarni contributors",
+            "Module: example.com/some/module\nCopyright (c) 2016 the authors of the module. Licensed under MIT.\nSource snapshot with changes.",
+            "    <program>  Copyright (C) <year>  <name of author>\n    This program comes with ABSOLUTELY NO WARRANTY; for details type it.",
+        )) assertEquals(listOf(kept), noticeParagraphs(kept))
     }
 
     @Test fun prettyJsonUnescapesSlashesAndRoundTripsBackslashSlash() {
