@@ -76,26 +76,33 @@ struct PreferencesEditor: View {
   var body: some View {
     AppForm {
       if kind == .general {
-        Section {
+        Section("Connection") {
           NavigationLink { RecoveryEditor(initial: model.preferences.automation) } label: {
             LabeledContent("Connection recovery", value: model.preferences.automation.enabled ? String(localized: "On") : String(localized: "Off"))
           }
-          Toggle("On Demand", isOn: setting(\.onDemandEnabled))
-          Toggle("Connect on untrusted Wi-Fi", isOn: Binding(get: { model.settings.connectOnUntrustedWiFi == true }, set: { enabled in
+          Toggle(isOn: setting(\.onDemandEnabled)) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("On Demand")
+              Text("iOS reconnects the VPN by itself. Stop the VPN in Elarni, not in iOS Settings.")
+                .font(.footnote).foregroundStyle(AppPalette.secondary)
+            }
+          }
+          Toggle(isOn: Binding(get: { model.settings.connectOnUntrustedWiFi == true }, set: { enabled in
             var next = model.settings; next.connectOnUntrustedWiFi = enabled
             model.launchShown { try await model.saveSettings(next) }
-          })).accessibilityIdentifier("connectOnUntrustedWiFi")
+          })) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("Connect on untrusted Wi-Fi")
+              Text("When you join a network not on your list, even before you tap Connect.")
+                .font(.footnote).foregroundStyle(AppPalette.secondary)
+            }
+          }.accessibilityIdentifier("connectOnUntrustedWiFi")
           if model.settings.connectOnUntrustedWiFi == true {
             NavigationLink { TrustedWiFiEditor() } label: {
               LabeledContent("Trusted Wi-Fi networks", value: (model.settings.trustedWiFiNetworks ?? []).isEmpty ? String(localized: "None") : "\(model.settings.trustedWiFiNetworks!.count)")
             }.accessibilityIdentifier("trustedWiFiNetworks")
           }
           Toggle("Disconnect on sleep", isOn: setting(\.disconnectOnSleep))
-        } header: { Text("Connection") } footer: {
-          VStack(alignment: .leading, spacing: 8) {
-          Text("On Demand lets iOS reconnect the VPN by itself. While it is on, iOS’s own VPN switch in Settings and Control Center cannot keep the VPN off: stop it in Elarni, with Elarni’s Control Center control or with a shortcut.")
-          Text("Connect on untrusted Wi-Fi connects when iPhone joins a Wi-Fi network outside your trusted list, even before you tap Connect. Trusted Wi-Fi and mobile data leave the VPN as it is. Disconnect pauses it until your next Connect.")
-          }
         }
         Section {
           Picker("Auto-update", selection: $value.autoUpdateHours) {
@@ -106,7 +113,7 @@ struct PreferencesEditor: View {
           }))
           Picker("Server order", selection: $value.serverOrder) { Text("Provider order").tag("provider"); Text("Alphabetical").tag("name"); Text("Lowest latency").tag("latency") }
           Toggle("Favorites first", isOn: Binding(get: { value.favoritesFirst ?? true }, set: { value.favoritesFirst = $0 }))
-        } header: { Text("Subscriptions") } footer: { Text("Due subscriptions and routing data refresh while the app is open. iOS can suspend the app in the background. Expiry reminders use local notifications.") }
+        } header: { Text("Subscriptions") } footer: { Text("Refreshes run while the app is open. iOS may pause the app in the background.") }
         Section { NavigationLink("Shortcuts") { ShortcutsView() } }
       } else if kind == .appearance {
         Section {
@@ -121,7 +128,7 @@ struct PreferencesEditor: View {
           Picker("Timeout", selection: $value.probeTimeout) {
             ForEach(Array(Set([5, 7, 9, 12, 15, value.probeTimeout])).sorted(), id: \.self) { Text("\($0) s timeout").tag($0) }
           }.accessibilityIdentifier("probeTimeout")
-        } footer: { Text("While connected, proxy tests check the selected VPN path. Disconnect to test other servers, direct TCP, or ICMP. Results expire after five minutes or a configuration change.") }
+        } footer: { Text("While connected, only the selected server is tested. Disconnect to test others.") }
         if value.probeMode == "proxy" {
           Section("HTTP request") {
             Picker("HTTP method", selection: $value.probeMethod) { Text("Proxy GET").tag("GET"); Text("Proxy HEAD").tag("HEAD") }
@@ -228,9 +235,15 @@ struct ConnectionEditor: View {
   }
   // Its own builder keeps the body within what the type checker solves in time.
   @ViewBuilder private var routeSections: some View {
-    Section {
-      Toggle("Kill switch", isOn: $value.includeAllNetworks)
-    } header: { Text("Protection") } footer: { Text("iOS keeps traffic inside the tunnel, including while it reconnects. iOS itself leaves outside it push notifications and iMessage, carrier services such as Wi-Fi Calling and MMS, and devices on your local network such as AirPlay and CarPlay.") }
+    Section("Protection") {
+      Toggle(isOn: $value.includeAllNetworks) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Kill switch")
+          Text("Blocks traffic outside the tunnel, even while reconnecting. iOS exempts some.")
+            .font(.footnote).foregroundStyle(AppPalette.secondary)
+        }
+      }
+    }
     Section {
       DisclosureGroup("Advanced network routes") {
       Toggle("Enforce tunnel routes", isOn: $value.enforceRoutes)
@@ -242,7 +255,7 @@ struct ConnectionEditor: View {
     } footer: {
       VStack(alignment: .leading, spacing: 6) {
         Text("Enforce routes is for specific networks and cannot be combined with the kill switch or a default /0 route.")
-        Text("Hide VPN icon adds the route exclusions of the hide-icon workaround: it changes excluded network routes, not only the icon. Hiding the VPN icon is not verified.")
+        Text("Changes excluded network routes, not only the icon. Not verified to hide it.")
       }
     }
   }
@@ -263,14 +276,14 @@ struct ConnectionEditor: View {
           Toggle("Require SOCKS5 and HTTP authentication", isOn: $value.inboundAuthEnabled).disabled(value.inboundCredentialRef == nil)
             .onChange(of: value.inboundAuthEnabled) { _, enabled in if !enabled { value.allowLAN = false } }
           Toggle("Allow LAN connections (IPv4)", isOn: $value.allowLAN).disabled(!value.inboundAuthEnabled)
-        } header: { Text("Local proxy") } footer: { Text("Listeners run inside the VPN extension. LAN access requires authentication. Use different SOCKS and HTTP ports.") }
+        } header: { Text("Local proxy") } footer: { Text("LAN access requires authentication. SOCKS and HTTP need different ports.") }
       } else if kind == .dns {
         Section {
           Picker("DNS settings", selection: $value.profileDNSMode) {
             Text("Provider profile").tag("inherit"); Text("Routing profile").tag("routing"); Text("1.1.1.1").tag("default")
           }
           Toggle("Resolve server before connecting", isOn: $value.resolveServer)
-        } footer: { Text("Default DNS uses 1.1.1.1. Configure remote DNS, direct DNS, Fake DNS, and domain rules in a routing profile, then assign it to a subscription.") }
+        } footer: { Text("Default DNS is 1.1.1.1. Other DNS and domain rules are set in a routing profile.") }
         if value.profileDNSMode == "routing" {
           Section("Routing profiles") {
             ForEach(model.routingProfiles.filter(\.enabled)) { profile in Button("Edit DNS: \(profile.name)") { editingDNS = profile } }
@@ -294,7 +307,7 @@ struct ConnectionEditor: View {
             Text("Random browser").tag("random"); Text("Randomized").tag("randomized")
           }
         } header: { Text("Transport") } footer: {
-          Text("TLS fingerprint is which browser a connection to a server looks like. From the server uses what each server's link names, or Chrome when it names none. Choose another when a network blocks that one. It applies to TLS and Reality servers over TCP; Hysteria2, TUIC, ShadowQUIC and WireGuard have no such fingerprint.")
+          Text("Which browser the connection looks like. Choose another if a network blocks it.")
         }.textInputAutocapitalization(.never).autocorrectionDisabled()
         Section {
           Picker("Connection idle timeout (seconds)", selection: $value.idleTimeoutSeconds) {
@@ -307,12 +320,12 @@ struct ConnectionEditor: View {
             ForEach(Array(Set([32, 64, 128, 256, 512, 1024, 2048, 4096, value.udpMaxConnections])).sorted(), id: \.self) { Text("\($0)").tag($0) }
           }
           Toggle("Enable sniffing", isOn: $value.sniffingEnabled)
-        } header: { Text("Resources") } footer: { Text("Idle timeout: 30–3,600 seconds. Connection limits: 1–4,096. The iPhone runtime uses a 30 MiB soft Go heap target; total extension memory also includes native buffers and framework overhead.") }
+        } header: { Text("Resources") } footer: { Text("Idle timeout: 30–3,600 seconds. Connection limits: 1–4,096.") }
         Section("Monitoring") { Toggle("Show monitoring on main screen", isOn: $value.monitoringEnabled) }
 #if ELARNI_RECORDING
         Section {
           Toggle("Record connection diagnostics", isOn: Binding(get: { value.recordDiagnostics == true }, set: { value.recordDiagnostics = $0 ? true : nil }))
-        } header: { Text("Diagnostics") } footer: { Text("Records connection timing, byte counts and errors while connected, so a problem can be traced. No sites, addresses, credentials or content. Uses little battery. Mark a problem on the main screen and export the recording from Troubleshooting.") }
+        } header: { Text("Diagnostics") } footer: { Text("Records timing, traffic volume and errors, never sites or content. Export in Troubleshooting.") }
 #endif
       }
       Section { Text("Saving these settings reconnects an active VPN.").font(.footnote).foregroundStyle(AppPalette.secondary) }
@@ -344,7 +357,7 @@ struct CredentialsView: View {
     AppForm {
       Section { TextField("Username", text: $username).textContentType(.username); SecureField("Password", text: $password).textContentType(.newPassword) }
         .textInputAutocapitalization(.never).autocorrectionDisabled()
-      Section { Text("Each value must be 1–255 UTF-8 bytes with no control characters. The username cannot contain a colon. Saving enables authentication and reconnects an active VPN. Credentials are kept in the shared Keychain.").font(.footnote).foregroundStyle(AppPalette.secondary) }
+      Section { Text("No colon in the username. Saving turns authentication on and reconnects an active VPN.").font(.footnote).foregroundStyle(AppPalette.secondary) }
       if dirty && !valid { InvalidDraftNote() }
     }.draftPage("Listener credentials", dirty: dirty, valid: valid, canSave: !username.isEmpty && !password.isEmpty, cancel: { username = ""; password = ""; dismiss() }) { leaving in
       let user = username, secret = password

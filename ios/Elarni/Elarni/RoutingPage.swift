@@ -66,7 +66,7 @@ struct RoutingView: View {
         rulesStep
         otherStep
         dnsCard
-        Text("iPhone supports domain and IP rules. Desktop executable rules cannot identify other apps on iOS. Use network rules for the traffic you want to route.")
+        Text("iPhone routes by domain and IP. Rules for desktop apps do not apply here.")
           .font(.footnote).foregroundStyle(AppPalette.secondary).padding(.horizontal, 4)
       }
       .padding(.horizontal, 16).padding(.vertical, 8)

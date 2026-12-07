@@ -33,10 +33,10 @@ struct BackupView: View {
           Label("Backup selected", systemImage: "doc.badge.checkmark")
           Button("Replace with backup", role: .destructive) { confirmingRestore = true }.disabled(model.busy || model.vpn.active || password.isEmpty)
         }
-      } footer: { Text("Backups work with the desktop app and contain subscriptions, server credentials, favorites, selection, and routing. They exclude tunnel settings, listener credentials, and test history. Restore replaces the catalog, disables automatic recovery, and requests new source approvals. Disconnect first.") }
+      } footer: { Text("Subscriptions, servers and routing in one file. Restore replaces them: disconnect first.") }
       Section {
         Button("Repair VPN setup", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
-      } header: { Text("Connection repair") } footer: { Text("Repair removes only Elarni’s saved iOS VPN configuration. Your catalog and credentials remain. Disconnect first, then connect afterward to create the configuration again.") }
+      } header: { Text("Connection repair") } footer: { Text("Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward.") }
     }.navigationTitle("Backup and repair").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
       Button("Repair configuration", role: .destructive) { model.launch { try await model.repair() } }
@@ -108,15 +108,15 @@ struct TroubleshootingView: View {
         Button("Save recording as ZIP", systemImage: "square.and.arrow.up") {
           model.launch { recording = RecordingFile(url: try await model.exportRecording()); savingRecording = true }
         }
-      } header: { Text("Connection recording") } footer: { Text("Turn on Record connection diagnostics in Advanced settings, reproduce the problem, mark it, then save the recording for support.") }
+      } header: { Text("Connection recording") } footer: { Text("Turn on Record connection diagnostics in Advanced, repeat the problem, mark it and save.") }
 #endif
       Section {
         Button("Repair VPN configuration", role: .destructive) { repairing = true }.disabled(model.vpn.active || model.busy)
-      } footer: { Text("Repair removes only this app’s saved iOS VPN configuration. Your catalog and credentials remain. Connect afterward to create the configuration again.") }
+      } footer: { Text("Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward.") }
       Section("If a connection fails") {
-        Text("Confirm the subscription is current, choose another server, and check its IP preference. If a test fails, verify the HTTP target and expected response in Server tests.")
-        Text("If iOS asks, allow the VPN configuration. Camera access is needed only for scanning; local-network permission is needed when accessing a local server or provider.")
-        Text("Provider routing can intentionally send some traffic directly. Check routing and excluded networks before interpreting a successful HTTP check as proof that all traffic uses the proxy.")
+        Text("Check that the subscription is current, then try another server.")
+        Text("Allow the VPN configuration when iOS asks. The camera only scans QR codes.")
+        Text("Even after a passed check, routing may send some traffic directly.")
       }
     }.navigationTitle("Troubleshooting").navigationBarTitleDisplayMode(.inline)
     .sheet(item: $diagnostics) { ShareView(item: $0) }
@@ -273,7 +273,7 @@ struct ShortcutsView: View {
   var body: some View {
     AppList {
       Section {
-        Text("In Apple Shortcuts, add a URL action with one of these links, followed by Open URLs. Opening a connection command brings Elarni to the foreground and uses your saved server.")
+        Text("In Shortcuts, add a URL action with one of these links, then Open URLs.")
         ForEach(["connect", "disconnect", "toggle", "status"], id: \.self) { action in
           Button {
             UIPasteboard.general.string = "elarni://\(action)"; copied = action
@@ -281,7 +281,7 @@ struct ShortcutsView: View {
             LabeledContent(action.capitalized) { Text(copied == action ? String(localized: "Copied") : "elarni://\(action)").font(.caption.monospaced()) }
           }
         }
-      } footer: { Text("Disconnect also cancels pending work and disables on-demand reconnect. Import links use the same importer as the clipboard. Subscriptions still request source approval when needed.") }
+      } footer: { Text("Disconnect also turns off On Demand reconnects. Imported subscriptions still ask for approval.") }
     }.navigationTitle("Shortcuts").navigationBarTitleDisplayMode(.inline)
   }
 }
