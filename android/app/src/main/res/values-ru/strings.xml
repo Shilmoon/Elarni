@@ -89,7 +89,7 @@
     <string name="debug">Отладка</string>
     <string name="elarni_log_level">Журнал Elarni, уровень %1$s</string>
     <string name="dns_label">DNS</string>
-    <string name="licenses_and_notices">Лицензии и уведомления</string>
+    <string name="licenses_and_notices">Правовая информация</string>
     <string name="export_diagnostics">Экспорт диагностики</string>
     <string name="troubleshooting">Диагностика</string>
     <string name="architectures">Архитектуры</string>
@@ -143,7 +143,7 @@
     <string name="reset_connection_2">Сбросить подключение?</string>
     <string name="the_core_s_own_messages_with">Сообщения самого ядра, со скрытыми ключами и адресами</string>
     <string name="stops_automatic_recovery_and_clears_the">Выключает автовосстановление. Подписки, маршруты и логины остаются.</string>
-    <string name="connection_repair">Исправление подключения</string>
+    <string name="connection_repair">Сброс подключения</string>
     <string name="restore_backup">Восстановить копию</string>
     <string name="replaces_the_catalog_disables_automatic_recovery">Заменяет подписки, серверы и маршрутизацию. Сначала отключитесь.</string>
     <string name="create_encrypted_backup">Создать зашифрованную копию</string>
@@ -151,7 +151,7 @@
     <string name="backups_contain_subscriptions_servers_and_routing">Подписки, серверы и маршрутизация в одном файле. Пароль восстановить нельзя.</string>
     <string name="route_table">Таблица маршрутов</string>
     <string name="system_info">О системе</string>
-    <string name="backup_and_repair">Резервная копия и исправление</string>
+    <string name="backup_and_repair">Копия и восстановление</string>
     <string name="support">Поддержка</string>
     <string name="preferences">Предпочтения</string>
     <string name="reset_routing_profile">Сбросить профиль маршрутизации?</string>
@@ -183,8 +183,6 @@
     <string name="edit_json">Изменить JSON</string>
     <string name="local_override">Локальная правка</string>
     <string name="provider">Провайдер</string>
-    <string name="enabled">Включён</string>
-    <string name="disabled">Отключено</string>
     <string name="manual">Вручную</string>
     <string name="edited">Изменён</string>
     <string name="not_assigned">Не назначен</string>
@@ -198,12 +196,10 @@
     <string name="hide_server">Скрыть сервер?</string>
     <string name="stays_hidden_after_refreshes_show_it">«%1$s» останется скрытым после обновлений. Вернуть его можно в «Скрытых серверах».</string>
     <string name="hide_2">Скрыть</string>
-    <string name="share_profile_qr">Поделиться профилем и QR-кодом</string>
     <string name="last_connected_title">Последнее подключение</string>
     <string name="protocol">Протокол</string>
     <string name="check_exit">Проверить выход</string>
-    <string name="test_this_server">Проверить этот сервер</string>
-    <string name="ip_preference">Предпочтение IP</string>
+    <string name="ip_preference">Тип IP</string>
     <string name="use_app_default">Как в приложении</string>
     <string name="automatic">Автоматически</string>
     <string name="selected">Выбран</string>
@@ -216,23 +212,27 @@
     <string name="use_provider_name">Название от провайдера</string>
     <string name="name">Название</string>
     <string name="rename_subscription">Переименовать подписку</string>
+    <string name="rename_server">Переименовать сервер</string>
     <string name="close">Закрыть</string>
     <string name="show_again">Показать снова</string>
     <string name="hidden_servers_2">Скрытые серверы</string>
     <string name="hidden_servers">Скрытые серверы · %1$s</string>
     <string name="select_servers">Выбрать серверы</string>
-    <string name="test_subscription_servers">Проверить серверы подписки</string>
+    <string name="test_subscription_servers">Проверить серверы</string>
     <string name="hide">Скрыть %1$s?</string>
     <string name="they_stay_hidden_after_refreshes_show">Они останутся скрытыми после обновлений. Вернуть их можно в «Скрытых серверах».</string>
     <string name="they_are_removed_from">Они будут удалены из «%1$s».</string>
     <string name="select_unreachable">Выбрать недоступные</string>
-    <string name="browse_subscription_servers">Просмотреть серверы подписки</string>
+    <string name="browse_subscription_servers">Просмотреть серверы</string>
     <string name="servers">Серверы</string>
     <string name="delete_this_subscription_and_its_servers">Удалить эту подписку и её серверы?</string>
+    <string name="delete_this_group_and_its_servers">Удалить эту группу и её серверы?</string>
     <string name="if_it_contains_the_selected_server">Если в ней выбранный сервер, VPN отключится. Маршрутизация провайдера из этой подписки тоже будет удалена.</string>
     <string name="delete_subscription">Удалить подписку</string>
+    <string name="delete_group">Удалить группу</string>
     <string name="rename">Переименовать</string>
     <string name="pin_subscription">Закрепить подписку</string>
+    <string name="pin_group">Закрепить группу</string>
     <string name="pin">Закрепить</string>
     <string name="unpin">Открепить</string>
     <string name="download_options">Параметры загрузки</string>
@@ -287,7 +287,7 @@
     <string name="unknown_country">неизвестная страна</string>
     <string name="checking_exit">Проверка выхода…</string>
     <string name="search_results">Результаты поиска</string>
-    <string name="favorites">Избранные</string>
+    <string name="favorites">Избранное</string>
     <string name="all_servers">Все серверы</string>
     <string name="by_country">По странам</string>
     <string name="no_servers_match_this_filter">Нет серверов под этот фильтр.</string>
@@ -296,7 +296,6 @@
     <string name="test_server">Проверить сервер</string>
     <string name="remove_favorite">Убрать из избранного</string>
     <string name="add_favorite">В избранное</string>
-    <string name="details">Подробнее</string>
     <string name="server_actions">Действия с сервером</string>
     <string name="failed">Ошибка</string>
     <string name="test_failed">Проверка не удалась, %1$s</string>
@@ -304,7 +303,7 @@
     <string name="other_locations">Другие местоположения</string>
     <string name="state_expanded">Развёрнуто</string>
     <string name="state_collapsed">Свёрнуто</string>
-    <string name="all_locations">Все местоположения</string>
+    <string name="all_locations">Все страны</string>
     <string name="test_visible_servers">Проверить показанные серверы</string>
     <string name="clear_search">Очистить поиск</string>
     <string name="search_servers">Поиск серверов</string>
@@ -320,7 +319,6 @@
     <string name="press_connect_android_asks_once_to">Нажмите «Подключить». Android один раз попросит разрешить VPN-подключение.</string>
     <string name="open_file">Открыть файл</string>
     <string name="scan_qr_code">Сканировать QR-код</string>
-    <string name="paste_link">Вставить ссылку</string>
     <string name="add_it_here">Добавьте её здесь.</string>
     <string name="get_a_subscription_link_or_qr">Получите у провайдера ссылку на подписку или QR-код. У Elarni нет собственных серверов.</string>
     <string name="get_connected_in_three_steps">Подключитесь в три шага</string>
@@ -387,9 +385,7 @@
     <string name="recovery_retrying">Повторные попытки</string>
     <string name="recovery_exhausted">Попытки исчерпаны</string>
     <string name="proxy_login">Логин прокси</string>
-    <string name="export_encrypted_backup">Экспорт зашифрованной копии</string>
     <string name="subscription_servers">Серверы подписки</string>
-    <string name="open_source_notices">Лицензии открытого ПО</string>
     <string name="home">Главная</string>
     <string name="subscriptions">Подписки</string>
     <string name="settings">Настройки</string>
@@ -401,17 +397,21 @@
     <string name="hold_the_code_inside_the_frame">Держите код внутри рамки. Он импортируется, как только Elarni его прочитает.</string>
     <string name="camera_preview">Изображение с камеры</string>
     <string name="scan_a_connection_qr_code">Отсканируйте QR-код подключения</string>
-    <string name="import_file">Импорт файла</string>
-    <string name="import_from_clipboard">Импорт из буфера обмена</string>
+    <string name="import_from_clipboard">Вставить из буфера обмена</string>
     <string name="run_test">Запустить проверку</string>
     <string name="expected_response_body">Ожидаемое тело ответа</string>
     <string name="expected_http_status">Ожидаемый HTTP-статус</string>
-    <string name="probe_mode">Режим проверки</string>
     <string name="single_request">Один запрос</string>
     <string name="double_request">Два запроса</string>
     <string name="http_method">Метод HTTP</string>
     <string name="test_url">Адрес для проверки</string>
-    <string name="timeout_in_seconds_1_15">Тайм-аут в секундах · 1–15</string>
+    <string name="timeout_in_seconds_1_15">Тайм-аут</string>
+    <string name="timeout_1_15_s">Тайм-аут, 1–15 с</string>
+    <string name="seconds_1_15">Секунды, 1–15</string>
+    <string name="seconds">Секунды</string>
+    <string name="mb_0_automatic">МБ, 0 = автоматически</string>
+    <string name="seconds_value">%1$s с</string>
+    <string name="mb_value">%1$s МБ</string>
     <string name="test_method">Способ проверки</string>
     <string name="proxy">Прокси</string>
     <string name="direct_tcp_2">Прямой TCP</string>
@@ -464,7 +464,7 @@
     <string name="expanded">Развёрнуто</string>
     <string name="collapsed">Свёрнуто</string>
     <string name="restore">Восстановление</string>
-    <string name="export_backup">Экспорт копии</string>
+    <string name="export_backup">Создать копию</string>
     <string name="the_passwords_do_not_match">Пароли не совпадают.</string>
     <string name="use_at_least_12_characters">Не меньше 12 символов.</string>
     <string name="repeat_password">Повторите пароль</string>
@@ -486,7 +486,7 @@
     <string name="reduce_routing_data_size">Уменьшать размер данных маршрутизации</string>
     <string name="resolve_domains_for_routing">Разрешать домены для маршрутизации</string>
     <string name="profile_name">Название профиля</string>
-    <string name="add_dns_host">Добавить DNS-хост</string>
+    <string name="add_dns_host">Добавить адрес</string>
     <string name="remove_host">Удалить хост</string>
     <string name="ipv4_or_ipv6_address">Адрес IPv4 или IPv6</string>
     <string name="hostname">Имя хоста</string>
@@ -623,8 +623,8 @@
     <string name="live_traffic_monitoring">Мониторинг трафика в реальном времени</string>
     <string name="maximum_udp_sessions">Максимум сеансов UDP</string>
     <string name="maximum_tcp_sessions">Максимум сеансов TCP</string>
-    <string name="idle_timeout_seconds">Тайм-аут простоя (секунды)</string>
-    <string name="memory_budget_mb_0_automatic">Лимит памяти (МБ, 0 = автоматически)</string>
+    <string name="idle_timeout_seconds">Тайм-аут простоя</string>
+    <string name="memory_budget_mb_0_automatic">Лимит памяти</string>
     <string name="multiplexing">Мультиплексирование</string>
     <string name="tls_fingerprint">Отпечаток TLS</string>
     <string name="which_browser_a_connection_to_a">На какой браузер похоже подключение. Выберите другой, если сеть его блокирует.</string>
@@ -738,7 +738,6 @@
     <string name="traffic_rates">↓ %1$s/с · ↑ %2$s/с</string>
     <string name="item_no_longer_in_catalog">Этого элемента больше нет в вашем каталоге.</string>
     <string name="ok">ОК</string>
-    <string name="save_changes">Сохранить изменения</string>
     <string name="saving">Сохранение…</string>
     <string name="saved">Сохранено</string>
     <string name="import_profiles">Импорт профилей</string>
@@ -984,7 +983,6 @@
     <string name="routing_server_rules">По правилам конфигурации сервера</string>
     <string name="routing_for_subscription">Для «%1$s»</string>
     <string name="routing_dns_lookups">Запросы</string>
-    <string name="routing_dns_fixed">Хосты</string>
     <string name="routing_dns_fake">Fake DNS</string>
     <string name="routing_dns_for">Для: %1$s</string>
     <string name="routing_dns_second">Если первый не ответил или отвечает дольше 2 с</string>

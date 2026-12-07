@@ -770,7 +770,7 @@ private fun problemOf(route: JSONObject) = when {
         if (dns.resolvers.size > 1 && directNames.isEmpty() && second != null)
             Text(tr(if (second.answers == "fallback") R.string.routing_dns_second else R.string.routing_dns_no_sites), style = MaterialTheme.typography.bodySmall, color = subtle)
     }
-    if (dns.hosts.isNotEmpty()) Fact(tr(R.string.routing_dns_fixed), "routing-dns-hosts") {
+    if (dns.hosts.isNotEmpty()) Fact(tr(R.string.dns_fixed_addresses), "routing-dns-hosts") {
         Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button) { hostsOpen = !hostsOpen }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(trPlural(R.plurals.routing_sites_count, dns.hosts.size, formatted(dns.hosts.size)), style = MaterialTheme.typography.bodyMedium)
             RouteIcon(if (hostsOpen) "collapse" else "expand", color = subtle, iconSize = 18.dp)

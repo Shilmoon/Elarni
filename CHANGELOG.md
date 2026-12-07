@@ -6,10 +6,15 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+<<<<<<< HEAD
 - Android's Connection recovery page now lays out its sections in grouped cards with compact move and remove buttons on each backup server and a dialog picker to add backups.
 - Android's Connection recovery settings editor now shows a numbered recovery plan with automatic default check targets (or a single custom check address) instead of a policy picker and manual target list.
 - Android: shortened long always-visible help texts across settings, subscriptions, backup, per-app routing, troubleshooting and onboarding to one or two lines.
 - Android: redesigned subscription Download options with a refresh schedule choice, fallback hosts help, and a collapsible Advanced section.
+=======
+- On Android, labels across Home, Subscriptions, Server details, Routing, Backup, and Settings use consistent names, local groups say group instead of subscription, numeric timeout and memory settings show units, and plain raw/TCP servers omit the transport label.
+- On Android, editors for settings and configuration drafts pin a shared Cancel / Save bar above the bottom edge and keyboard, showing it only while there are unsaved changes.
+>>>>>>> feat/android-naming
 - On Android, action rows use tinted icons and labels (red for destructive actions), the selected server's details show a Selected indicator instead of a button, favourite servers show a filled star, section headings and help text use consistent muted styling, and Shortcuts lists Tasker broadcast fields as individual copyable rows.
 - On Android, the dark theme uses richer accent fills with white labels on filled buttons and switches, brighter accent tints on text, icons, and selected navigation items, a subtle border on selected server and routing profile rows, and elevated outlined dropdown menus.
 
