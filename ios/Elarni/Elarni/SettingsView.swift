@@ -187,6 +187,7 @@ struct ConnectionEditor: View {
   // What the draft started from: a save sends only what was changed here, so a setting saved on another page since stays.
   @State private var base: IOSTunnelSettings
   @State private var editingDNS: RoutingProfile?
+  @State private var advancedRoutesOpen = false
   init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
   private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] {
     switch kind {
@@ -245,17 +246,19 @@ struct ConnectionEditor: View {
       }
     }
     Section {
-      DisclosureGroup("Advanced network routes") {
-      Toggle("Enforce tunnel routes", isOn: $value.enforceRoutes)
-      Toggle("Hide VPN icon", isOn: Binding(get: { value.hideVPNIcon == true }, set: { value.hideVPNIcon = $0 ? true : nil }))
-        .accessibilityIdentifier("hideVPNIcon")
-      LinesEditor(title: "Included routes", text: Binding(get: { value.includedRoutes.joined(separator: "\n") }, set: { value.includedRoutes = lines($0) }))
-      LinesEditor(title: "Excluded routes", text: Binding(get: { value.excludedRoutes.joined(separator: "\n") }, set: { value.excludedRoutes = lines($0) }))
+      DisclosureGroup("Advanced network routes", isExpanded: $advancedRoutesOpen) {
+        Toggle("Enforce tunnel routes", isOn: $value.enforceRoutes)
+        Toggle("Hide VPN icon", isOn: Binding(get: { value.hideVPNIcon == true }, set: { value.hideVPNIcon = $0 ? true : nil }))
+          .accessibilityIdentifier("hideVPNIcon")
+        LinesEditor(title: "Included routes", text: Binding(get: { value.includedRoutes.joined(separator: "\n") }, set: { value.includedRoutes = lines($0) }))
+        LinesEditor(title: "Excluded routes", text: Binding(get: { value.excludedRoutes.joined(separator: "\n") }, set: { value.excludedRoutes = lines($0) }))
       }
     } footer: {
-      VStack(alignment: .leading, spacing: 6) {
-        Text("Enforce routes is for specific networks and cannot be combined with the kill switch or a default /0 route.")
-        Text("Changes excluded network routes, not only the icon. Not verified to hide it.")
+      if advancedRoutesOpen {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Enforce routes is for specific networks and cannot be combined with the kill switch or a default /0 route.")
+          Text("Changes excluded network routes, not only the icon. Not verified to hide it.")
+        }
       }
     }
   }

@@ -327,6 +327,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   and deep-link dialogs; formatted geofile timestamps; showed "Unavailable" when reading a device ID fails,
   "None" for empty included routes, and "Open Settings" only when camera permission is denied; dropped the
   leading bullet when Home server counts wrap; aligned Routing labels and profile card padding.
+- iPhone: shortened and corrected Russian copy across Settings, Backup, Route table, Routing, and Server details, hid the Advanced network routes footer while collapsed, and dimmed the fallback hosts placeholder in Download options.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
   now check the new one: a share confirms in its dialog, a save whose key is gone reports
