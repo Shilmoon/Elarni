@@ -35,7 +35,7 @@ struct BackupView: View {
         }
       } footer: { Text("Backups work with the desktop app and contain subscriptions, server credentials, favorites, selection, and routing. They exclude tunnel settings, listener credentials, and test history. Restore replaces the catalog, disables automatic recovery, and requests new source approvals. Disconnect first.") }
       Section {
-        AppActionRow("Repair VPN setup", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
+        AppActionRow("Repair VPN configuration", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
       } header: { Text("Connection repair") } footer: { Text("Repair removes only Elarni’s saved iOS VPN configuration. Your catalog and credentials remain. Disconnect first, then connect afterward to create the configuration again.") }
     }.navigationTitle("Backup and repair").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
@@ -266,7 +266,7 @@ struct SystemInformationView: View {
         ForEach(Self.sortedNetworkInfo(model.networkInfo)) { row in LabeledContent(row.label, value: row.value) }
       }
       Section {
-        NavigationLink("Troubleshoot connection") { TroubleshootingView() }
+        NavigationLink("Troubleshooting") { TroubleshootingView() }
         NavigationLink("Logs") { LogsView() }
         AppActionRow("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
       }

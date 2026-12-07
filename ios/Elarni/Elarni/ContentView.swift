@@ -62,8 +62,8 @@ struct ContentView: View {
   @ToolbarContentBuilder private var importToolbar: some ToolbarContent {
     ToolbarItem(placement: .topBarTrailing) {
       Menu {
-        Button("Import from clipboard", systemImage: "doc.on.clipboard", action: importClipboard)
-        Button("Import file", systemImage: "doc") { file = true }
+        Button("Paste from clipboard", systemImage: "doc.on.clipboard", action: importClipboard)
+        Button("Open file", systemImage: "doc") { file = true }
         Button("Scan QR code", systemImage: "qrcode.viewfinder") { camera = true }
       } label: { HStack(spacing: 5) { Image(systemName: "square.and.arrow.down"); Text("Import") }.font(.subheadline.weight(.medium)) }
       .accessibilityIdentifier("import").disabled(!model.loaded || model.busy || readingClipboard)
@@ -496,7 +496,7 @@ struct ServerDetailView: View {
       if let node = model.nodes.first(where: { $0.id == nodeID }) {
         Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transport); LabeledContent("Security", value: Self.securityLabel(node.security)) }
         Section {
-          Picker("IP preference", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }
+          Picker("IP type", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }
           Toggle("Favorite", isOn: Binding(get: { node.favorite }, set: { _ in model.launch { try model.setFavorite(node) } }))
           if let date = node.lastSuccess { LabeledContent(node.successCurrent ? String(localized: "Last successful test") : String(localized: "Success with older settings")) { Text(date, style: .relative) } }
         }
@@ -526,7 +526,7 @@ struct ServerDetailView: View {
           AppActionRow("Use server", systemImage: "checkmark.circle") { model.launch { try await model.select(node); dismiss() } }
           AppActionRow("Test server", systemImage: "waveform.path.ecg") { model.testServers([node]) }
           if node.format != "telegram" { AppActionRow("Check exit", systemImage: "globe") { model.checkExit(node) } }
-          AppActionRow("Share configuration", systemImage: "square.and.arrow.up") { do { share = SharedText(title: node.name, text: try model.share(id: node.id, subscription: false)) } catch { model.show(error) } }
+          AppActionRow("Share", systemImage: "square.and.arrow.up") { do { share = SharedText(title: node.name, text: try model.share(id: node.id, subscription: false)) } catch { model.show(error) } }
           // Refused where sharing is: a provider that hides its servers, or one not refreshed since it could say so.
           if node.format == "xrayProfile" {
             AppActionRow("Configuration", systemImage: "curlybraces") { do { config = LoadedConfig(text: try model.nodeConfig(node)) } catch { model.show(error) } }

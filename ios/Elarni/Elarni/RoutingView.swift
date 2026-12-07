@@ -77,7 +77,7 @@ struct RoutingDetailView: View {
                 model.notice = String(localized: "Domain lists refreshed.")
               }
             }.disabled(model.busy)
-          } header: { Text("Managed domain lists") } footer: { Text("Lists refresh daily while the app is open. Failed downloads retain the last valid rules. Edit lists in the Advanced section of Edit rules and DNS.") }
+          } header: { Text("Managed domain lists") } footer: { Text("Lists refresh daily while the app is open. Failed downloads retain the last valid rules. Edit lists in the Advanced section of Edit routing and DNS.") }
         }
         Section {
           if profile.owner != nil { AppActionRow("Reset to subscription version", systemImage: "arrow.uturn.backward") { resetting = true } }

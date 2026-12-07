@@ -29,7 +29,7 @@ final class ElarniUITests: XCTestCase {
     // Touch and hold on a subscription offers the actions of its page; a local group has no feed to refresh.
     app.staticTexts["source.Local profiles"].press(forDuration: 1)
     XCTAssertTrue(app.buttons["Pin"].waitForExistence(timeout: 5), "Home's subscription has no touch-and-hold menu")
-    for action in ["Rename", "Share", "Delete subscription"] { XCTAssertTrue(app.buttons[action].exists, action) }
+    for action in ["Rename", "Share", "Delete group"] { XCTAssertTrue(app.buttons[action].exists, action) }
     XCTAssertFalse(app.buttons["Refresh"].exists)
     app.buttons["Pin"].tap()
     XCTAssertTrue(germany.waitForExistence(timeout: 5), "the touch and hold folded the subscription")
@@ -210,7 +210,7 @@ final class ElarniUITests: XCTestCase {
     }
     defer { removeUIInterruptionMonitor(monitor) }
     UIPasteboard.general.string = "socks://127.0.0.1:1080#Onboarding"
-    let paste = app.buttons["Paste link"]
+    let paste = app.buttons["Paste from clipboard"]
     XCTAssertTrue(paste.exists)
     XCTAssertLessThan(paste.frame.height, 60)
     paste.tap()
@@ -252,7 +252,7 @@ final class ElarniUITests: XCTestCase {
     app.launchArguments = ["--ui-testing", UUID().uuidString, "-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
     app.launch()
     XCTAssertTrue(app.staticTexts["Подключитесь в три шага"].waitForExistence(timeout: 10))
-    for button in ["Вставить ссылку", "Сканировать QR-код", "Открыть файл"] {
+    for button in ["Вставить из буфера обмена", "Сканировать QR-код", "Открыть файл"] {
       XCTAssertTrue(app.buttons[button].exists, button)
     }
     for tab in ["Главная", "Подписки", "Маршрутизация"] {
@@ -348,10 +348,10 @@ final class ElarniUITests: XCTestCase {
       let image = XCTAttachment(screenshot: app.screenshot()); image.name = "routing-\(name)-\(suffix)"; image.lifetime = .keepAlways; add(image)
     }
     func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
-    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture", importLabel: language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard")
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture", importLabel: language == "ru" ? "Вставить из буфера обмена" : "Paste from clipboard")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     // The tab opens on an imported profile; the subscription runs none until it is used for it.
-    importClipboard(app, text: Self.pathProfile, importLabel: language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard")
+    importClipboard(app, text: Self.pathProfile, importLabel: language == "ru" ? "Вставить из буфера обмена" : "Paste from clipboard")
     let picker = app.buttons["routing.picker"]
     XCTAssertTrue(picker.waitForExistence(timeout: 15))
     XCTAssertTrue(picker.label.contains("Path rules"), picker.label)
@@ -476,7 +476,7 @@ final class ElarniUITests: XCTestCase {
       for _ in 0..<6 where !item.isHittable { app.swipeUp() }
       XCTAssertTrue(item.isHittable, item.description)
     }
-    let importLabel = language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard"
+    let importLabel = language == "ru" ? "Вставить из буфера обмена" : "Paste from clipboard"
     importClipboard(app, text: "socks://127.0.0.1:1080#Fixture", importLabel: importLabel)
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     importClipboard(app, text: Self.pathProfile, importLabel: importLabel)
@@ -647,7 +647,7 @@ final class ElarniUITests: XCTestCase {
     XCUIDevice.shared.orientation = .portrait
     app.tabBars.buttons["Settings"].tap()
     settingsCategory(app, "System info")
-    let troubleshoot = app.buttons["Troubleshoot connection"]
+    let troubleshoot = app.buttons["Troubleshooting"]
     reveal(troubleshoot, in: app)
     troubleshoot.tap()
     XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
@@ -772,7 +772,7 @@ final class ElarniUITests: XCTestCase {
     app.launch()
     app.tabBars.buttons["Settings"].tap()
     settingsCategory(app, "Advanced")
-    let mux = app.switches["Enable default VLESS mux"]
+    let mux = app.switches["Default VLESS mux"]
     reveal(mux, in: app)
     XCTAssertEqual(mux.value as? String, "0")
     mux.switches.firstMatch.tap()
@@ -840,7 +840,7 @@ final class ElarniUITests: XCTestCase {
     for (category, content) in [
       ("General", "Connection recovery"), ("Appearance", "themePicker"),
       ("Connection", "SOCKS port"), ("DNS", "DNS settings"),
-      ("Apps & routes", "Kill switch"), ("Advanced", "Enable fragmentation"),
+      ("Apps & routes", "Kill switch"), ("Advanced", "Fragmentation"),
       ("Server tests", "Test type"), ("Backup and repair", "Create encrypted backup"),
       ("System info", "Operating system"), ("Route table", "Configured included routes")
     ] {
@@ -941,7 +941,7 @@ final class ElarniUITests: XCTestCase {
       settingsCategory(app, category)
       try audit("Settings \(category)")
       if category == "System info" {
-        let troubleshoot = app.buttons["Troubleshoot connection"]
+        let troubleshoot = app.buttons["Troubleshooting"]
         reveal(troubleshoot, in: app)
         troubleshoot.tap()
         XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
@@ -1041,7 +1041,7 @@ final class ElarniUITests: XCTestCase {
   }
 
   @MainActor
-  private func importClipboard(_ app: XCUIApplication, text: String, importLabel: String = "Import from clipboard") {
+  private func importClipboard(_ app: XCUIApplication, text: String, importLabel: String = "Paste from clipboard") {
     let monitor = addUIInterruptionMonitor(withDescription: "Clipboard permission") { alert in
       let allow = alert.buttons["Allow Paste"]
       guard allow.exists else { return false }
@@ -1050,7 +1050,10 @@ final class ElarniUITests: XCTestCase {
     defer { removeUIInterruptionMonitor(monitor) }
     UIPasteboard.general.string = text
     app.buttons["import"].tap()
-    app.buttons[importLabel].tap()
+    // Empty Home also shows "Paste from clipboard" in GettingStarted; match the menu item so the query is unique.
+    let item = app.buttons.matching(NSPredicate(format: "identifier == 'doc.on.clipboard' AND label == %@", importLabel)).firstMatch
+    XCTAssertTrue(item.waitForExistence(timeout: 5))
+    item.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
     XCTAssertFalse(app.textViews["importText"].exists)

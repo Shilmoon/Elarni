@@ -210,5 +210,54 @@ void main() {
       expect(titled, isNotEmpty);
       expect(russian, titled);
     });
+
+    test(
+      'iPhone bar titles fit beside Cancel and Save, and old keys are gone',
+      () {
+        final strings =
+            (jsonDecode(
+                      File(
+                        'ios/Elarni/Elarni/Localizable.xcstrings',
+                      ).readAsStringSync(),
+                    )
+                    as Map)['strings']
+                as Map<String, Object?>;
+        for (final title in [
+          'Apps & routes',
+          'Proxy login',
+          'Download options',
+          'Routing JSON',
+          'New routing profile',
+          'Edit routing',
+        ]) {
+          final entry = strings[title] as Map<String, Object?>?;
+          final ru =
+              (((entry?['localizations'] as Map?)?['ru'] as Map?)?['stringUnit']
+                      as Map?)?['value']
+                  as String?;
+          expect(ru, isNotNull, reason: title);
+          expect(ru!.length, lessThanOrEqualTo(16), reason: '$title -> $ru');
+        }
+        for (final removed in [
+          'Paste link',
+          'Import from clipboard',
+          'Import file',
+          'Repair VPN setup',
+          'Troubleshoot connection',
+          'Inbound credentials',
+          'Listener credentials',
+          'IP preference',
+          'Inherit',
+          'Pin subscription',
+          'Share configuration',
+          'Enable fragmentation',
+          'Enable sniffing',
+          'Enable default VLESS mux',
+          'Lists refresh daily while the app is open. Failed downloads retain the last valid rules. Edit lists in the Advanced section of Edit rules and DNS.',
+        ]) {
+          expect(strings.containsKey(removed), isFalse, reason: removed);
+        }
+      },
+    );
   });
 }
