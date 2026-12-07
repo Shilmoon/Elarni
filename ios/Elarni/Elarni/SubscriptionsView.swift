@@ -127,7 +127,7 @@ struct SubscriptionDetailView: View {
           if source.metadata["routingEnabled"] as? Bool == false { LabeledContent("Provider routing", value: String(localized: "Disabled")) }
           if source.metadata["hideSettings"] as? Bool == true { Text("Your provider asks you to keep its settings. You can still change them.").font(.footnote).foregroundStyle(AppPalette.secondary) }
           ForEach(source.actions.filter { ["support", "account", "banner"].contains($0) }, id: \.self) { action in
-            Button(action == "banner" ? source.metadata["bannerButtonText"] as? String ?? String(localized: "Open provider page") : Self.actionTitle(action), systemImage: "arrow.up.right") {
+            AppActionRow(action == "banner" ? source.metadata["bannerButtonText"] as? String ?? String(localized: "Open provider page") : Self.actionTitle(action), systemImage: "arrow.up.right") {
               do { openURL(try model.providerURL(source, action: action)) } catch { model.show(error) }
             }
           }
@@ -141,7 +141,7 @@ struct SubscriptionDetailView: View {
         }
         Section {
           if !source.local {
-            Button("Refresh", systemImage: "arrow.clockwise") { model.launch { try await model.refresh(source.id) } }
+            AppActionRow("Refresh", systemImage: "arrow.clockwise") { model.launch { try await model.refresh(source.id) } }
             Picker("Download format", selection: Binding(get: { source.format }, set: { value in model.launch { try await model.refresh(source.id, format: value) } })) {
               // As on Android: only formats the provider offers, and the one in use.
               ForEach([("source", String(localized: "Original")), ("raw", String(localized: "Share links")), ("json", "Xray JSON"), ("clash", "Clash")].filter { $0.0 == "source" || $0.0 == source.format || source.actions.contains($0.0) }, id: \.0) { Text($0.1).tag($0.0) }
@@ -152,13 +152,13 @@ struct SubscriptionDetailView: View {
             var next = model.preferences; next.pinned.removeAll { $0 == source.id }; if value { next.pinned.append(source.id) }
             do { try model.savePreferences(next) } catch { model.show(error) }
           }))
-          Button("Rename", systemImage: "pencil") { name = source.name; renaming = true }
-          Button("Share", systemImage: "square.and.arrow.up") {
+          AppActionRow("Rename", systemImage: "pencil") { name = source.name; renaming = true }
+          AppActionRow("Share", systemImage: "square.and.arrow.up") {
             // A local group has no subscription link; its servers are shared as links instead.
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button("Delete subscription", role: .destructive) { deleting = true }.foregroundStyle(.red)
+          AppActionRow("Delete subscription", systemImage: "trash", role: .destructive) { deleting = true }
         }.disabled(model.busy)
         Section {
           let visible = source.nodes.filter { $0.matches(search, provider: source.name) }
@@ -169,17 +169,16 @@ struct SubscriptionDetailView: View {
               Button("Cancel") { selecting = false; chosen = [] }.buttonStyle(.borderless).frame(minHeight: 44)
             }
             // A current test that failed to reach the server. The selected server stays, as the store requires.
-            Button("Select unreachable") {
+            AppActionRow("Select unreachable", systemImage: "exclamationmark.circle") {
               let now = Date()
               chosen.formUnion(visible.filter { $0.id != model.selectedID && model.probes[$0.id]?.unreachable(for: $0, now: now) == true }.map(\.id))
             }
-            Button(source.local ? String(localized: "Delete \(servers(chosenCount))") : String(localized: "Hide \(servers(chosenCount))"), role: .destructive) { removingChosen = true }
-              .foregroundStyle(.red)
+            AppActionRow(source.local ? String(localized: "Delete \(servers(chosenCount))") : String(localized: "Hide \(servers(chosenCount))"), systemImage: source.local ? "trash" : "eye.slash", role: .destructive) { removingChosen = true }
               .disabled(model.busy || chosenCount == 0 || chosenCount >= source.nodes.count)
           } else if model.testingIDs.isEmpty {
-            Button("Test servers", systemImage: "waveform.path.ecg") { model.testServers(visible) }.disabled(model.busy || model.vpn.active || visible.isEmpty)
-            if source.nodes.count > 1 { Button("Select servers", systemImage: "checkmark.circle") { selecting = true; chosen = [] }.disabled(model.busy) }
-          } else { Button("Cancel tests", role: .cancel) { model.cancelTests() } }
+            AppActionRow("Test servers", systemImage: "waveform.path.ecg") { model.testServers(visible) }.disabled(model.busy || model.vpn.active || visible.isEmpty)
+            if source.nodes.count > 1 { AppActionRow("Select servers", systemImage: "checkmark.circle") { selecting = true; chosen = [] }.disabled(model.busy) }
+          } else { AppActionRow("Cancel tests", systemImage: "xmark.circle", role: .cancel) { model.cancelTests() } }
           ForEach(visible) { node in
             if selecting {
               Button {
@@ -198,7 +197,7 @@ struct SubscriptionDetailView: View {
             }
           }
           if !source.hiddenNodes.isEmpty {
-            LabeledContent("Hidden servers · \(source.hiddenNodes.count)") { Button("Show again") { showingHidden = true }.disabled(model.busy) }
+            LabeledContent("Hidden servers · \(source.hiddenNodes.count)") { Button("Show again") { showingHidden = true }.appActionTint().disabled(model.busy) }
           }
         } header: { Text("Servers") } footer: { if model.vpn.active { Text("Disconnect to test these servers.") } }
       }

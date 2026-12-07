@@ -71,7 +71,16 @@ final class ElarniUITests: XCTestCase {
     // The info button opens the same details without a long press.
     app.buttons["details.Germany Demo"].tap()
     XCTAssertTrue(app.navigationBars["Germany Demo"].waitForExistence(timeout: 5))
-    app.buttons["Done"].tap()
+    let useServer = app.buttons["Use server"], testServer = app.buttons["Test server"], rename = app.buttons["Rename"]
+    reveal(useServer, in: app)
+    XCTAssertTrue(testServer.exists)
+    reveal(rename, in: app)
+    rename.tap()
+    XCTAssertTrue(app.alerts["Rename server"].waitForExistence(timeout: 5))
+    app.alerts["Rename server"].buttons["Cancel"].tap()
+    XCTAssertTrue(app.alerts["Rename server"].waitForNonExistence(timeout: 5))
+    useServer.tap()
+    XCTAssertTrue(app.navigationBars["Germany Demo"].waitForNonExistence(timeout: 5))
     serverFilter(app, "All")
     reveal(app.buttons["server.Fixture"], in: app)
     XCTAssertTrue(app.buttons["server.Fixture"].waitForExistence(timeout: 5))
@@ -770,10 +779,13 @@ final class ElarniUITests: XCTestCase {
     // The page title says so: "Saving…", then "Saved" for a moment.
     XCTAssertTrue(app.navigationBars["Advanced"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
     XCTAssertEqual(mux.value as? String, "1")
-    // Back saves a picked value.
+    // Back saves a picked value and a typed field.
     settingsCategory(app, "Server tests")
     app.buttons["probeTimeout"].tap()
     menuChoice(app, "15 s", forward: true)
+    let testURL = app.textFields["Test URL"]
+    reveal(testURL, in: app)
+    replace(testURL, text: "https://example.com/204")
     settingsCategory(app, "Appearance")
     // So does another tab.
     app.buttons["themePicker"].tap()
@@ -797,6 +809,8 @@ final class ElarniUITests: XCTestCase {
     XCTAssertEqual(mux.value as? String, "1")
     settingsCategory(app, "Server tests")
     XCTAssertTrue(app.buttons["probeTimeout"].label.contains("15 s"))
+    reveal(testURL, in: app)
+    XCTAssertEqual(testURL.value as? String, "https://example.com/204")
     settingsCategory(app, "Appearance")
     XCTAssertTrue(app.buttons["themePicker"].label.contains("Dark"))
     settingsCategory(app, "Connection")

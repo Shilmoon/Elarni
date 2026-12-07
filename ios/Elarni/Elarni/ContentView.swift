@@ -164,11 +164,11 @@ struct HomeView: View {
   }
   @ViewBuilder private func connectionSections(scroll: ScrollViewProxy) -> some View {
         connectionSection(scroll: scroll)
-        if let notice = model.notice { Section { Text(notice); Button("Dismiss") { model.notice = nil } } }
+        if let notice = model.notice { Section { Text(notice); AppActionRow("Dismiss", systemImage: "xmark.circle") { model.notice = nil } } }
         if model.settings.monitoringEnabled && model.vpn.connected { TrafficSection() }
 #if ELARNI_RECORDING
         if model.settings.recordDiagnostics == true {
-          Section { Button("Mark a problem now", systemImage: "flag") { model.launch { try await model.markRecording() } } }
+          Section { AppActionRow("Mark a problem now", systemImage: "flag") { model.launch { try await model.markRecording() } } }
         }
 #endif
   }
@@ -523,19 +523,19 @@ struct ServerDetailView: View {
           }
         }
         Section {
-          Button("Use server") { model.launch { try await model.select(node); dismiss() } }
-          Button("Test server") { model.testServers([node]) }
-          if node.format != "telegram" { Button("Check exit") { model.checkExit(node) } }
-          Button("Share configuration") { do { share = SharedText(title: node.name, text: try model.share(id: node.id, subscription: false)) } catch { model.show(error) } }
+          AppActionRow("Use server", systemImage: "checkmark.circle") { model.launch { try await model.select(node); dismiss() } }
+          AppActionRow("Test server", systemImage: "waveform.path.ecg") { model.testServers([node]) }
+          if node.format != "telegram" { AppActionRow("Check exit", systemImage: "globe") { model.checkExit(node) } }
+          AppActionRow("Share configuration", systemImage: "square.and.arrow.up") { do { share = SharedText(title: node.name, text: try model.share(id: node.id, subscription: false)) } catch { model.show(error) } }
           // Refused where sharing is: a provider that hides its servers, or one not refreshed since it could say so.
           if node.format == "xrayProfile" {
-            Button("Configuration") { do { config = LoadedConfig(text: try model.nodeConfig(node)) } catch { model.show(error) } }
+            AppActionRow("Configuration", systemImage: "curlybraces") { do { config = LoadedConfig(text: try model.nodeConfig(node)) } catch { model.show(error) } }
               .accessibilityIdentifier("server-config")
           }
-          Button("Rename") { name = node.name; renaming = true }
+          AppActionRow("Rename", systemImage: "pencil") { name = node.name; renaming = true }
           // The selected server and a subscription's last one stay, as the store requires.
           if model.selectedID != node.id, (model.subscriptions.first { $0.id == node.subscriptionID }?.nodes.count ?? 0) > 1 {
-            Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { deleting = true }.foregroundStyle(.red)
+            AppActionRow(local ? String(localized: "Delete server") : String(localized: "Hide server"), systemImage: local ? "trash" : "eye.slash", role: .destructive) { deleting = true }
           }
         }.disabled(model.busy)
       }

@@ -280,7 +280,7 @@ struct RoutingEditor: View {
           .padding(.bottom, 2)
         }
       }
-      Button { adding = GroupSelection(action: action) } label: { Label("Add", systemImage: "plus") }
+      AppActionRow("Add", systemImage: "plus") { adding = GroupSelection(action: action) }
         .accessibilityIdentifier("routing.editor.add.\(action.rawValue)")
     }
   }
@@ -327,7 +327,7 @@ struct RoutingEditor: View {
             .buttonStyle(.borderless).accessibilityLabel(Text("Remove host"))
         }
       }
-      Button("Add DNS host", systemImage: "plus") { draft.hosts.append(DNSHostDraft(host: "", address: "")) }
+      AppActionRow("Add DNS host", systemImage: "plus") { draft.hosts.append(DNSHostDraft(host: "", address: "")) }
     } header: {
       HStack(spacing: 6) { Text("Fixed addresses"); Text("answered without a lookup").foregroundStyle(AppPalette.secondary) }.textCase(nil)
     }
@@ -470,7 +470,7 @@ struct RoutingEditor: View {
             .pickerStyle(.segmented)
         }.padding(.vertical, 4)
       }
-      Button("Add a list", systemImage: "plus") { draft.addSource(destination: "block") }.disabled(draft.sources.count >= RoutingDraft.maxSources)
+      AppActionRow("Add a list", systemImage: "plus") { draft.addSource(destination: "block") }.disabled(draft.sources.count >= RoutingDraft.maxSources)
     } header: { Text("Downloaded domain lists").textCase(nil) } footer: {
       Text("Use a trusted public HTTPS source with one domain per line, a hosts file, or supported domain rules. A DNS list chooses domains for direct DNS. Private-network URLs are rejected.")
     }

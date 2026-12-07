@@ -178,16 +178,16 @@ struct ShareView: View {
           } else if qrLoaded { Text("This configuration is too large for a single QR code. Copy it or save it to Files.").foregroundStyle(AppPalette.secondary) }
         } footer: { Text("This export may contain private server credentials. Share it only with people you trust.") }
         Section {
-          Button(copied ? String(localized: "Copied") : String(localized: "Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: item.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]); copied = true }
-          ShareLink(item: item.text) { Label("Share", systemImage: "square.and.arrow.up") }
+          AppActionRow(copied ? String(localized: "Copied") : String(localized: "Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: item.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]); copied = true }
+          ShareLink(item: item.text) { Label("Share", systemImage: "square.and.arrow.up") }.appActionTint()
           if let qr {
             // Scanners need a light margin around the code.
             let image = Image(uiImage: UIGraphicsImageRenderer(size: CGSize(width: qr.size.width + 64, height: qr.size.height + 64)).image { context in
               UIColor.white.setFill(); context.fill(context.format.bounds); qr.draw(at: CGPoint(x: 32, y: 32))
             })
-            ShareLink(item: image, preview: SharePreview(item.title, image: image)) { Label("Share QR code", systemImage: "qrcode") }
+            ShareLink(item: image, preview: SharePreview(item.title, image: image)) { Label("Share QR code", systemImage: "qrcode") }.appActionTint()
           }
-          Button("Save to Files", systemImage: "folder") { exporting = true }
+          AppActionRow("Save to Files", systemImage: "folder") { exporting = true }
         }
       }
       .navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)

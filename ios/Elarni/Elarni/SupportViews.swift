@@ -20,7 +20,7 @@ struct BackupView: View {
         SecureField("Confirm password for export", text: $confirmation).textContentType(.newPassword)
       } footer: { Text("Use a password of 12–1,024 UTF-8 bytes. Keep it safe: a lost password cannot be recovered.") }
       Section {
-        Button("Create encrypted backup", systemImage: "square.and.arrow.up") {
+        AppActionRow("Create encrypted backup", systemImage: "square.and.arrow.up") {
           model.launch {
             guard password == confirmation else { throw IOSAppError.invalidSettings }
             let backup = try await model.exportBackup(password: password)
@@ -28,14 +28,14 @@ struct BackupView: View {
             password = ""; confirmation = ""
           }
         }.disabled(model.busy || password.utf8.count < 12 || password.utf8.count > 1024 || password != confirmation)
-        Button("Restore backup", systemImage: "square.and.arrow.down") { importing = true }.disabled(model.busy || model.vpn.active)
+        AppActionRow("Restore backup", systemImage: "square.and.arrow.down") { importing = true }.disabled(model.busy || model.vpn.active)
         if restoreText != nil {
           Label("Backup selected", systemImage: "doc.badge.checkmark")
-          Button("Replace with backup", role: .destructive) { confirmingRestore = true }.foregroundStyle(.red).disabled(model.busy || model.vpn.active || password.isEmpty)
+          AppActionRow("Replace with backup", systemImage: "arrow.triangle.2.circlepath", role: .destructive) { confirmingRestore = true }.disabled(model.busy || model.vpn.active || password.isEmpty)
         }
       } footer: { Text("Backups work with the desktop app and contain subscriptions, server credentials, favorites, selection, and routing. They exclude tunnel settings, listener credentials, and test history. Restore replaces the catalog, disables automatic recovery, and requests new source approvals. Disconnect first.") }
       Section {
-        Button("Repair VPN setup", role: .destructive) { repairing = true }.foregroundStyle(.red).disabled(model.busy || model.vpn.active)
+        AppActionRow("Repair VPN setup", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
       } header: { Text("Connection repair") } footer: { Text("Repair removes only Elarni’s saved iOS VPN configuration. Your catalog and credentials remain. Disconnect first, then connect afterward to create the configuration again.") }
     }.navigationTitle("Backup and repair").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
@@ -88,12 +88,12 @@ struct TroubleshootingView: View {
         }
       }
       Section {
-        Button("Refresh status", systemImage: "arrow.clockwise") { model.launch { try await model.vpn.load(); try await model.vpn.refreshProvider() } }.disabled(model.busy)
-        Button("Test selected server", systemImage: "waveform.path.ecg") { if let node = model.selected { model.testServers([node]) } }.disabled(model.selected == nil || model.busy)
-        if !model.testingIDs.isEmpty { Button("Cancel tests") { model.cancelTests() } }
-        Button(model.vpn.active ? String(localized: "Disconnect") : String(localized: "Retry connection")) { Task { if model.vpn.active { await model.disconnect() } else { await model.connect() } } }
+        AppActionRow("Refresh status", systemImage: "arrow.clockwise") { model.launch { try await model.vpn.load(); try await model.vpn.refreshProvider() } }.disabled(model.busy)
+        AppActionRow("Test selected server", systemImage: "waveform.path.ecg") { if let node = model.selected { model.testServers([node]) } }.disabled(model.selected == nil || model.busy)
+        if !model.testingIDs.isEmpty { AppActionRow("Cancel tests", systemImage: "xmark.circle") { model.cancelTests() } }
+        AppActionRow(model.vpn.active ? String(localized: "Disconnect") : String(localized: "Retry connection"), systemImage: model.vpn.active ? "stop.circle" : "arrow.triangle.2.circlepath") { Task { if model.vpn.active { await model.disconnect() } else { await model.connect() } } }
           .disabled(!model.vpn.active && model.selected == nil)
-        Button("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
+        AppActionRow("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
         NavigationLink("Logs") { LogsView() }
       }
       if !model.recentIssues.isEmpty {
@@ -109,15 +109,15 @@ struct TroubleshootingView: View {
       TrafficSection()
 #if ELARNI_RECORDING
       Section {
-        Button("Mark a problem now", systemImage: "flag") { model.launch { try await model.markRecording() } }
+        AppActionRow("Mark a problem now", systemImage: "flag") { model.launch { try await model.markRecording() } }
           .disabled(model.settings.recordDiagnostics != true)
-        Button("Save recording as ZIP", systemImage: "square.and.arrow.up") {
+        AppActionRow("Save recording as ZIP", systemImage: "square.and.arrow.up") {
           model.launch { recording = RecordingFile(url: try await model.exportRecording()); savingRecording = true }
         }
       } header: { Text("Connection recording") } footer: { Text("Turn on Record connection diagnostics in Advanced settings, reproduce the problem, mark it, then save the recording for support.") }
 #endif
       Section {
-        Button("Repair VPN configuration", role: .destructive) { repairing = true }.foregroundStyle(.red).disabled(model.vpn.active || model.busy)
+        AppActionRow("Repair VPN configuration", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.vpn.active || model.busy)
       } footer: { Text("Repair removes only this app’s saved iOS VPN configuration. Your catalog and credentials remain. Connect afterward to create the configuration again.") }
       Section("If a connection fails") {
         Text("Confirm the subscription is current, choose another server, and check its IP preference. If a test fails, verify the HTTP target and expected response in Server tests.")
@@ -268,7 +268,7 @@ struct SystemInformationView: View {
       Section {
         NavigationLink("Troubleshoot connection") { TroubleshootingView() }
         NavigationLink("Logs") { LogsView() }
-        Button("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
+        AppActionRow("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
       }
       Section {
         NavigationLink("Licenses and notices") { LicensesView() }

@@ -3566,16 +3566,6 @@
         }
       }
     },
-    "Expected HTTP status" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ожидаемый HTTP-статус"
-          }
-        }
-      }
-    },
     "Expected body (optional)" : {
       "localizations" : {
         "ru" : {

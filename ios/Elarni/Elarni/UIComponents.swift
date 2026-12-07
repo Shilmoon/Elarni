@@ -37,23 +37,83 @@ struct ElarniBrand: View {
   }
 }
 
+private struct AppLabeledContentStyle: LabeledContentStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    LabeledContent {
+      configuration.content.foregroundStyle(AppPalette.secondary)
+    } label: {
+      configuration.label
+    }
+    .labeledContentStyle(.automatic)
+  }
+}
+
+private struct AppActionTint: ViewModifier {
+  @Environment(IOSAppModel.self) private var model
+  @Environment(\.isEnabled) private var enabled
+  var role: ButtonRole?
+  private var color: Color {
+    if !enabled { return AppPalette.secondary.opacity(0.6) }
+    return role == .destructive ? .red : appTint(model.preferences.accent)
+  }
+  func body(content: Content) -> some View {
+    content.foregroundStyle(color).tint(color)
+  }
+}
+
+extension View {
+  func appActionTint(role: ButtonRole? = nil) -> some View { modifier(AppActionTint(role: role)) }
+}
+
+struct AppActionRow: View {
+  private let title: Text
+  private let systemImage: String
+  private let role: ButtonRole?
+  private let action: () -> Void
+
+  init(_ title: LocalizedStringKey, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+    self.title = Text(title); self.systemImage = systemImage; self.role = role; self.action = action
+  }
+
+  init<S: StringProtocol>(_ title: S, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+    self.title = Text(title); self.systemImage = systemImage; self.role = role; self.action = action
+  }
+
+  var body: some View {
+    Button(role: role, action: action) {
+      Label { title } icon: { Image(systemName: systemImage) }
+    }
+    .appActionTint(role: role)
+  }
+}
+
 struct AppList<Content: View>: View {
   var sectionSpacing: CGFloat = 16
   @ViewBuilder var content: Content
   var body: some View {
-    List { content.listRowBackground(AppPalette.surface).listRowSeparatorTint(AppPalette.border) }
-      .listStyle(.insetGrouped).listSectionSpacing(sectionSpacing)
-      .scrollContentBackground(.hidden).background(AppPalette.surface)
-      .foregroundStyle(AppPalette.text)
+    List {
+      content
+        .listRowBackground(AppPalette.surface)
+        .listRowSeparatorTint(AppPalette.border)
+        .labeledContentStyle(AppLabeledContentStyle())
+    }
+    .listStyle(.insetGrouped).listSectionSpacing(sectionSpacing)
+    .scrollContentBackground(.hidden).background(AppPalette.surface)
+    .foregroundStyle(AppPalette.text)
   }
 }
 
 struct AppForm<Content: View>: View {
   @ViewBuilder var content: Content
   var body: some View {
-    Form { content.listRowBackground(AppPalette.surface).listRowSeparatorTint(AppPalette.border) }
-      .scrollContentBackground(.hidden).background(AppPalette.inset)
-      .foregroundStyle(AppPalette.text)
+    Form {
+      content
+        .listRowBackground(AppPalette.surface)
+        .listRowSeparatorTint(AppPalette.border)
+        .labeledContentStyle(AppLabeledContentStyle())
+    }
+    .scrollContentBackground(.hidden).background(AppPalette.inset)
+    .foregroundStyle(AppPalette.text)
   }
 }
 
@@ -382,6 +442,20 @@ struct NumberField: View {
   @Binding var value: Int
   // A fixed width keeps the value on its label's line, even for a long label.
   var body: some View { LabeledContent(title) { TextField(title, value: $value, format: .number.grouping(.never)).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 90) } }
+}
+/// A text field on its label's line. A plain HStack, not LabeledContent: that one moves a long value under
+/// the label, while here the value stays on the line and scrolls inside the field.
+struct InlineField: View {
+  let title: LocalizedStringKey
+  let prompt: LocalizedStringKey
+  @Binding var text: String
+  var body: some View {
+    HStack(spacing: 12) {
+      Text(title).fixedSize().accessibilityHidden(true)
+      TextField(title, text: $text, prompt: Text(prompt)).multilineTextAlignment(.trailing).foregroundStyle(AppPalette.secondary)
+        .accessibilityLabel(Text(title))
+    }
+  }
 }
 /// A text field whose label stays above it once it has a value.
 struct StackedField: View {
