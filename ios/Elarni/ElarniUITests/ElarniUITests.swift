@@ -489,6 +489,8 @@ final class ElarniUITests: XCTestCase {
     let addDirect = app.buttons["routing.editor.add.direct"]
     func addToDirect() {
       reach(addDirect)
+      // A row that does something has its title translated.
+      if language == "ru" { XCTAssertEqual(addDirect.label, "Добавить") }
       addDirect.tap()
       let field = element("routing.add.field")
       XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -760,6 +762,25 @@ final class ElarniUITests: XCTestCase {
     link.tap()
     XCTAssertTrue(app.buttons["Remove Office 5G"].waitForExistence(timeout: 10))
     XCTAssertTrue(app.buttons["Trust"].exists)
+  }
+
+  // At the largest text sizes a label on the field's line would push the field off the screen.
+  @MainActor
+  func testServerTestFieldsStayUsableAtAccessibilityTextSize() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString, "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"]
+    app.launch()
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "Server tests")
+    let body = app.textFields["Expected response body"]
+    reveal(body, in: app)
+    let window = app.windows.firstMatch.frame
+    XCTAssertGreaterThanOrEqual(body.frame.width, 100, "\(body.frame)")
+    XCTAssertTrue(body.frame.minX >= window.minX && body.frame.maxX <= window.maxX, "\(body.frame) outside \(window)")
+    body.tap()
+    body.typeText("ok")
+    XCTAssertEqual(body.value as? String, "ok")
   }
 
   // Switches save themselves after a short pause. What is picked or typed is saved by leaving the page as well as by Save;
