@@ -1372,10 +1372,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             for (final version in used.skip(hasOwn ? 0 : 1))
               if (!version.own) version.path,
           ]);
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final warningColor = dark
-        ? const Color(0xFFF5D08A)
-        : const Color(0xFF6B4300);
+    final warningColor = statusToneColors(context, StatusTone.warning).$1;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [

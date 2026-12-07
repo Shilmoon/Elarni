@@ -1528,9 +1528,17 @@ void main() {
     ]);
     expect(find.textContaining('2 programs running'), findsOneWidget);
     expect(find.textContaining('Not running now'), findsNWidgets(2));
+    final folderWarning = find.byKey(
+      const Key('per-app-warning:/opt/tools:folder'),
+    );
+    expect(folderWarning, findsOneWidget);
+    // Every warning shares one amber.
     expect(
-      find.byKey(const Key('per-app-warning:/opt/tools:folder')),
-      findsOneWidget,
+      tester.widget<Text>(folderWarning).style?.color,
+      statusToneColors(
+        tester.element(folderWarning),
+        StatusTone.warning,
+      ).$1,
     );
     // A rule for one version matches the next one too, so it is no problem:
     // the host's rule for it is only what "Add to list" saves.

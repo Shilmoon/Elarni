@@ -1428,9 +1428,7 @@ extension _HomePages on _ElarniHomeState {
         _connectFailed ||
         _stateAvailable &&
             const {TunnelState.failed, TunnelState.invalid}.contains(_state);
-    final warning = Theme.of(context).brightness == Brightness.dark
-        ? const Color(0xfffde047)
-        : const Color(0xff854d0e);
+    final warning = statusToneColors(context, StatusTone.warning).$1;
     final iconColor = failed
         ? scheme.error
         : _noTraffic || _stalled
@@ -1906,9 +1904,10 @@ extension _HomePages on _ElarniHomeState {
                                   ),
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: dark
-                                        ? const Color(0xfffde047)
-                                        : const Color(0xff854d0e),
+                                    color: statusToneColors(
+                                      context,
+                                      StatusTone.warning,
+                                    ).$1,
                                   ),
                                 ),
                               ),
