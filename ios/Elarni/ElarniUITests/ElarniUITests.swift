@@ -201,7 +201,10 @@ final class ElarniUITests: XCTestCase {
     }
     defer { removeUIInterruptionMonitor(monitor) }
     UIPasteboard.general.string = "socks://127.0.0.1:1080#Onboarding"
-    app.buttons["Paste link"].tap()
+    let paste = app.buttons["Paste link"]
+    XCTAssertTrue(paste.exists)
+    XCTAssertLessThan(paste.frame.height, 60)
+    paste.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
@@ -639,6 +642,7 @@ final class ElarniUITests: XCTestCase {
     reveal(troubleshoot, in: app)
     troubleshoot.tap()
     XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Connection recovery"].waitForExistence(timeout: 5))
     let logs = app.buttons["Logs"]
     reveal(logs, in: app)
     logs.tap()
@@ -769,7 +773,7 @@ final class ElarniUITests: XCTestCase {
     // Back saves a picked value.
     settingsCategory(app, "Server tests")
     app.buttons["probeTimeout"].tap()
-    menuChoice(app, "15 s timeout", forward: true)
+    menuChoice(app, "15 s", forward: true)
     settingsCategory(app, "Appearance")
     // So does another tab.
     app.buttons["themePicker"].tap()
@@ -792,7 +796,7 @@ final class ElarniUITests: XCTestCase {
     reveal(mux, in: app)
     XCTAssertEqual(mux.value as? String, "1")
     settingsCategory(app, "Server tests")
-    XCTAssertTrue(app.buttons["probeTimeout"].label.contains("15 s timeout"))
+    XCTAssertTrue(app.buttons["probeTimeout"].label.contains("15 s"))
     settingsCategory(app, "Appearance")
     XCTAssertTrue(app.buttons["themePicker"].label.contains("Dark"))
     settingsCategory(app, "Connection")
@@ -863,12 +867,12 @@ final class ElarniUITests: XCTestCase {
     let probeTimeout = app.buttons["probeTimeout"]
     XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing")
     probeTimeout.tap()
-    menuChoice(app, "15 s timeout", forward: true)
+    menuChoice(app, "15 s", forward: true)
     app.buttons["Save"].tap()
     settingsCategory(app, "General")
     settingsCategory(app, "Server tests")
     XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing after reopen")
-    XCTAssertTrue(probeTimeout.label.contains("15 s timeout"), "probeTimeout did not persist 15 s timeout: \(probeTimeout.label)")
+    XCTAssertTrue(probeTimeout.label.contains("15 s"), "probeTimeout did not persist 15 s: \(probeTimeout.label)")
     app.tabBars.buttons["Home"].tap()
     app.buttons["import"].tap()
     XCTAssertFalse(app.buttons["QR image"].exists)

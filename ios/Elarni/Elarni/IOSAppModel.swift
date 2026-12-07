@@ -101,6 +101,10 @@ final class IOSAppModel {
     }
   }
 
+  static func gatewaysText(_ gateways: [Network.NWEndpoint]) -> String {
+    gateways.isEmpty ? String(localized: "None") : gateways.map { "\($0)" }.joined(separator: ", ")
+  }
+
   var busy: Bool { busyCount > 0 }
   var nodes: [ServerNode] {
     if nodesCache.revision != catalogRevision { nodesCache = (catalogRevision, subscriptions.flatMap(\.nodes)) }
@@ -238,7 +242,7 @@ final class IOSAppModel {
           guard let self else { return }
           self.networkInfo = ["Status": path.status == .satisfied ? String(localized: "Available") : String(localized: "Unavailable"),
             "Interfaces": path.availableInterfaces.map { "\(Self.interfaceTypeName($0.type)) (\($0.name))" }.joined(separator: ", "),
-            "Gateways": path.gateways.map { "\($0)" }.joined(separator: ", "),
+            "Gateways": Self.gatewaysText(path.gateways),
             "IPv4": path.supportsIPv4 ? String(localized: "Supported") : String(localized: "Unavailable"), "IPv6": path.supportsIPv6 ? String(localized: "Supported") : String(localized: "Unavailable"),
             "Constrained": path.isConstrained ? String(localized: "Yes") : String(localized: "No"), "Expensive": path.isExpensive ? String(localized: "Yes") : String(localized: "No")]
           if self.recovery.pathChanged(signature, available: path.status == .satisfied, now: ProcessInfo.processInfo.systemUptime) {

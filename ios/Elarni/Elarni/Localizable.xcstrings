@@ -752,12 +752,12 @@
         }
       }
     },
-    "%lld s timeout" : {
+    "%lld s" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Тайм-аут %lld с"
+            "value" : "%lld с"
           }
         }
       }
@@ -7289,6 +7289,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Показывать мониторинг на главном экране"
+          }
+        }
+      }
+    },
+    "Shown while the VPN is connected." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Показывается, пока VPN подключён."
           }
         }
       }

@@ -307,6 +307,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iOS: stacked the empty-Home import buttons vertically on single lines; restored red tint on destructive
+  list, form and toolbar actions; labeled Connection recovery and showed a disconnected note in
+  Troubleshooting Traffic; formatted server Security values (`None`, `TLS`, `REALITY`) and empty
+  network-path Gateways (`None`); shortened Server tests timeout choices to `N s`; added opaque
+  backgrounds to partial-height routing sheets; and formatted subscription Updated and Troubleshooting
+  Last check as relative "... ago" timestamps.
 - iOS: fixed raw and untranslated labels in Routing profile details, System info, Shortcuts, provider links,
   and deep-link dialogs; formatted geofile timestamps; showed "Unavailable" when reading a device ID fails,
   "None" for empty included routes, and "Open Settings" only when camera permission is denied; dropped the

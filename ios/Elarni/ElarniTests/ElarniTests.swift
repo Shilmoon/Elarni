@@ -3757,6 +3757,24 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(HomeView.serverCountText(3, inline: true), "· 3 servers")
     XCTAssertEqual(HomeView.serverCountText(3, inline: false), "3 servers")
   }
+
+  func testServerSecurityLabelMapping() {
+    XCTAssertEqual(ServerDetailView.securityLabel(""), "None")
+    XCTAssertEqual(ServerDetailView.securityLabel("none"), "None")
+    XCTAssertEqual(ServerDetailView.securityLabel("None"), "None")
+    XCTAssertEqual(ServerDetailView.securityLabel("tls"), "TLS")
+    XCTAssertEqual(ServerDetailView.securityLabel("TLS"), "TLS")
+    XCTAssertEqual(ServerDetailView.securityLabel("reality"), "REALITY")
+    XCTAssertEqual(ServerDetailView.securityLabel("REALITY"), "REALITY")
+    XCTAssertEqual(ServerDetailView.securityLabel("encrypted"), "encrypted")
+    XCTAssertEqual(ServerDetailView.securityLabel("xtls"), "xtls")
+  }
+
+  func testNetworkPathGatewaysEmptyFallback() {
+    XCTAssertEqual(IOSAppModel.gatewaysText([]), "None")
+    let gateway = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+    XCTAssertEqual(IOSAppModel.gatewaysText([gateway]), "\(gateway)")
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

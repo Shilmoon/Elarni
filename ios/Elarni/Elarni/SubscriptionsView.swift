@@ -78,7 +78,13 @@ struct SubscriptionDetailView: View {
         Section {
           LabeledContent("Servers", value: source.nodes.count.formatted())
           LabeledContent("Status", value: source.statusText)
-          if let last = source.lastRefresh { LabeledContent("Updated") { Text(last, style: .relative) } }
+          if let last = source.lastRefresh {
+            LabeledContent("Updated") {
+              TimelineView(.periodic(from: .now, by: 30)) { _ in
+                Text(last, format: .relative(presentation: .numeric))
+              }
+            }
+          }
           if let due = source.raw["nextRefreshAt"] as? Double { LabeledContent("Next refresh") { Text(Date(timeIntervalSince1970: due), style: .relative) } }
           if !source.local {
             let interval = refreshes(source)
@@ -115,7 +121,7 @@ struct SubscriptionDetailView: View {
                 if let deviceID { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: deviceID]], options: [.localOnly: true]) }
               }.disabled(deviceID == nil)
               Spacer()
-              Button("Reset device ID", role: .destructive) { resettingDevice = true }.disabled(model.busy)
+              Button("Reset device ID", role: .destructive) { resettingDevice = true }.foregroundStyle(.red).disabled(model.busy)
             }.buttonStyle(.borderless)
           }
           if source.metadata["routingEnabled"] as? Bool == false { LabeledContent("Provider routing", value: String(localized: "Disabled")) }
@@ -152,7 +158,7 @@ struct SubscriptionDetailView: View {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button("Delete subscription", role: .destructive) { deleting = true }
+          Button("Delete subscription", role: .destructive) { deleting = true }.foregroundStyle(.red)
         }.disabled(model.busy)
         Section {
           let visible = source.nodes.filter { $0.matches(search, provider: source.name) }
@@ -168,6 +174,7 @@ struct SubscriptionDetailView: View {
               chosen.formUnion(visible.filter { $0.id != model.selectedID && model.probes[$0.id]?.unreachable(for: $0, now: now) == true }.map(\.id))
             }
             Button(source.local ? String(localized: "Delete \(servers(chosenCount))") : String(localized: "Hide \(servers(chosenCount))"), role: .destructive) { removingChosen = true }
+              .foregroundStyle(.red)
               .disabled(model.busy || chosenCount == 0 || chosenCount >= source.nodes.count)
           } else if model.testingIDs.isEmpty {
             Button("Test servers", systemImage: "waveform.path.ecg") { model.testServers(visible) }.disabled(model.busy || model.vpn.active || visible.isEmpty)
@@ -273,7 +280,7 @@ private struct SubscriptionMenu: ViewModifier {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button("Delete subscription", systemImage: "trash", role: .destructive) { deleting = true }
+          Button("Delete subscription", systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(.red)
         }.disabled(model.busy)
       }
       .alert("Rename subscription", isPresented: $renaming) {

@@ -482,11 +482,19 @@ struct ServerDetailView: View {
   @State private var renaming = false
   @State private var deleting = false
   @State private var name = ""
+  static func securityLabel(_ security: String) -> String {
+    switch security.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "", "none": String(localized: "None")
+    case "tls": "TLS"
+    case "reality": "REALITY"
+    default: security
+    }
+  }
   private var local: Bool { model.subscriptions.first { $0.nodes.contains { $0.id == nodeID } }?.local ?? true }
   var body: some View {
     AppList {
       if let node = model.nodes.first(where: { $0.id == nodeID }) {
-        Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transport); LabeledContent("Security", value: node.security) }
+        Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transport); LabeledContent("Security", value: Self.securityLabel(node.security)) }
         Section {
           Picker("IP preference", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }
           Toggle("Favorite", isOn: Binding(get: { node.favorite }, set: { _ in model.launch { try model.setFavorite(node) } }))
@@ -527,7 +535,7 @@ struct ServerDetailView: View {
           Button("Rename") { name = node.name; renaming = true }
           // The selected server and a subscription's last one stay, as the store requires.
           if model.selectedID != node.id, (model.subscriptions.first { $0.id == node.subscriptionID }?.nodes.count ?? 0) > 1 {
-            Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { deleting = true }
+            Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { deleting = true }.foregroundStyle(.red)
           }
         }.disabled(model.busy)
       }

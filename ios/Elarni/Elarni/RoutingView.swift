@@ -81,7 +81,7 @@ struct RoutingDetailView: View {
         }
         Section {
           if profile.owner != nil { Button("Reset to subscription version") { resetting = true } }
-          Button("Delete routing profile", role: .destructive) { deleting = true }
+          Button("Delete routing profile", role: .destructive) { deleting = true }.foregroundStyle(.red)
         }.disabled(model.busy)
       }
     }.navigationTitle(profile?.name ?? String(localized: "Routing")).navigationBarTitleDisplayMode(.inline)

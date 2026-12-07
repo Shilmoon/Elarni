@@ -31,11 +31,11 @@ struct BackupView: View {
         Button("Restore backup", systemImage: "square.and.arrow.down") { importing = true }.disabled(model.busy || model.vpn.active)
         if restoreText != nil {
           Label("Backup selected", systemImage: "doc.badge.checkmark")
-          Button("Replace with backup", role: .destructive) { confirmingRestore = true }.disabled(model.busy || model.vpn.active || password.isEmpty)
+          Button("Replace with backup", role: .destructive) { confirmingRestore = true }.foregroundStyle(.red).disabled(model.busy || model.vpn.active || password.isEmpty)
         }
       } footer: { Text("Backups work with the desktop app and contain subscriptions, server credentials, favorites, selection, and routing. They exclude tunnel settings, listener credentials, and test history. Restore replaces the catalog, disables automatic recovery, and requests new source approvals. Disconnect first.") }
       Section {
-        Button("Repair VPN setup", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
+        Button("Repair VPN setup", role: .destructive) { repairing = true }.foregroundStyle(.red).disabled(model.busy || model.vpn.active)
       } header: { Text("Connection repair") } footer: { Text("Repair removes only Elarni’s saved iOS VPN configuration. Your catalog and credentials remain. Disconnect first, then connect afterward to create the configuration again.") }
     }.navigationTitle("Backup and repair").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
@@ -75,8 +75,14 @@ struct TroubleshootingView: View {
         if let state = model.vpn.provider["state"] as? String { LabeledContent("Provider state", value: state) }
         if let backend = model.vpn.provider["backend"] as? String { LabeledContent("Backend", value: backend) }
         if let shared = model.vpn.provider["sharedKeychainResolved"] as? Bool { LabeledContent("Shared credentials", value: shared ? String(localized: "Accessible") : String(localized: "Unavailable")) }
-        if let date = model.lastCheck { LabeledContent("Last check") { Text(date, style: .relative) } }
-        Text(model.recoveryStatus).foregroundStyle(AppPalette.secondary)
+        if let date = model.lastCheck {
+          LabeledContent("Last check") {
+            TimelineView(.periodic(from: .now, by: 30)) { _ in
+              Text(date, format: .relative(presentation: .numeric))
+            }
+          }
+        }
+        LabeledContent("Connection recovery", value: model.recoveryStatus)
         if model.preferences.automation.enabled && model.whitelistMode {
           Text("Whitelist mode: Russian-entry servers first").foregroundStyle(AppPalette.secondary)
         }
@@ -111,7 +117,7 @@ struct TroubleshootingView: View {
       } header: { Text("Connection recording") } footer: { Text("Turn on Record connection diagnostics in Advanced settings, reproduce the problem, mark it, then save the recording for support.") }
 #endif
       Section {
-        Button("Repair VPN configuration", role: .destructive) { repairing = true }.disabled(model.vpn.active || model.busy)
+        Button("Repair VPN configuration", role: .destructive) { repairing = true }.foregroundStyle(.red).disabled(model.vpn.active || model.busy)
       } footer: { Text("Repair removes only this app’s saved iOS VPN configuration. Your catalog and credentials remain. Connect afterward to create the configuration again.") }
       Section("If a connection fails") {
         Text("Confirm the subscription is current, choose another server, and check its IP preference. If a test fails, verify the HTTP target and expected response in Server tests.")

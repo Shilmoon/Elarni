@@ -119,7 +119,7 @@ struct PreferencesEditor: View {
             Text("Proxy").tag("proxy"); Text("Direct TCP").tag("tcp"); Text("Direct ICMP").tag("icmp")
           }
           Picker("Timeout", selection: $value.probeTimeout) {
-            ForEach(Array(Set([5, 7, 9, 12, 15, value.probeTimeout])).sorted(), id: \.self) { Text("\($0) s timeout").tag($0) }
+            ForEach(Array(Set([5, 7, 9, 12, 15, value.probeTimeout])).sorted(), id: \.self) { Text("\($0) s").tag($0) }
           }.accessibilityIdentifier("probeTimeout")
         } footer: { Text("While connected, proxy tests check the selected VPN path. Disconnect to test other servers, direct TCP, or ICMP. Results expire after five minutes or a configuration change.") }
         if value.probeMode == "proxy" {
