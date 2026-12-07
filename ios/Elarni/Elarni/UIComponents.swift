@@ -43,7 +43,7 @@ struct AppList<Content: View>: View {
   var body: some View {
     List { content.listRowBackground(AppPalette.surface).listRowSeparatorTint(AppPalette.border) }
       .listStyle(.insetGrouped).listSectionSpacing(sectionSpacing)
-      .scrollContentBackground(.hidden).background(AppPalette.surface)
+      .scrollContentBackground(.hidden).background(AppPalette.inset)
       .foregroundStyle(AppPalette.text)
   }
 }
