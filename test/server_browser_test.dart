@@ -701,7 +701,7 @@ void main() {
         await tester.tap(find.text('Download options'));
         await tester.pumpAndSettle();
         expect(
-          find.widgetWithText(TextField, 'Fallback hosts'),
+          find.byKey(const Key('subscription-fallback-hosts')),
           findsOneWidget,
         );
         await tester.tap(find.text('Cancel'));

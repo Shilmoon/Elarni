@@ -1250,6 +1250,15 @@ class AppLocalizationsEn extends AppLocalizations {
       'Also routes the programs this app starts, and theirs, such as helpers, updaters and command-line tools. A program listed on its own keeps its own target. A browser the app starts is included too, but not one that was already running.';
 
   @override
+  String get perAppIncludeChildrenSubtitle =>
+      'Helpers, updaters, command-line tools';
+
+  @override
+  String ruleOnPlatform(String platform) {
+    return 'Rule on $platform';
+  }
+
+  @override
   String get perAppWithChildren => 'with the programs it starts';
 
   @override
@@ -3368,53 +3377,87 @@ class AppLocalizationsEn extends AppLocalizations {
   String get fragmentClientHello => 'Fragment TLS ClientHello';
 
   @override
+  String get fragmentClientHelloHelp =>
+      'Splits the first TLS packet of the download so filters that match on it miss the hostname.';
+
+  @override
   String get httpHostHelp =>
       'Provider host for domain fronting. HTTPS subscriptions only.';
 
   @override
-  String get httpHostOptional => 'HTTP Host (optional)';
+  String get httpHost => 'HTTP Host';
 
   @override
   String get connectAddressHelp =>
       'Provider host or IP; TLS still verifies the subscription hostname.';
 
   @override
-  String get connectAddressOptional => 'Connect address (optional)';
+  String get connectAddress => 'Connect address';
 
   @override
   String get userAgentHelp =>
       'For providers that serve only the clients they recognize.';
 
   @override
-  String get userAgentOptional => 'User agent (optional)';
+  String get userAgent => 'User agent';
 
   @override
-  String get fallbackHostsWarning =>
-      'Tried in order after download failures. The subscription path and token are sent to these hosts. Only add hosts supplied by your provider. HTTP 404 and 410 stop retries.';
+  String get appDefault => 'App default';
+
+  @override
+  String get sameAsLink => 'Same as the link';
+
+  @override
+  String get subscriptionAdvancedSubtitle =>
+      'If downloads are blocked or filtered';
+
+  @override
+  String get noneSet => 'None set';
+
+  @override
+  String countSet(int count) {
+    return '$count set';
+  }
+
+  @override
+  String get fallbackHostsTokenWarning =>
+      'Your subscription link and token are sent to these hosts. Add only hosts your provider gave you.';
+
+  @override
+  String get oneHostPerLine => 'One host per line';
 
   @override
   String get fallbackHostsHelp =>
-      'One host per line, up to eight. No scheme, port or path.';
+      'Tried in order when the download fails. One host per line, up to eight, without scheme, port or path. HTTP 404 and 410 stop retries.';
 
   @override
   String get fallbackHosts => 'Fallback hosts';
 
   @override
-  String refreshFollowAppHelp(Object hours) {
-    return 'Leave empty to follow the app setting ($hours h). 1–168.';
+  String get subscriptionRefresh => 'Refresh';
+
+  @override
+  String get providerSchedule => 'Provider\'s schedule';
+
+  @override
+  String get appSchedule => 'App\'s schedule';
+
+  @override
+  String everyHoursFull(int hours) {
+    String _temp0 = intl.Intl.pluralLogic(
+      hours,
+      locale: localeName,
+      other: 'Every $hours hours',
+      one: 'Every hour',
+    );
+    return '$_temp0';
   }
 
   @override
-  String get refreshFollowProviderHelp =>
-      'Leave empty to follow the provider. 1–168.';
+  String get myOwn => 'My own';
 
   @override
-  String providerHours(Object hours) {
-    return 'Provider: $hours h';
-  }
-
-  @override
-  String get refreshEveryHoursOverride => 'Refresh every (hours) · override';
+  String get hoursRange => 'Hours (1–168)';
 
   @override
   String get subscriptionDownloads => 'Subscription downloads';
@@ -3555,12 +3598,24 @@ class AppLocalizationsEn extends AppLocalizations {
   String get backupPassword => 'Backup password';
 
   @override
-  String get createBackupHelp =>
-      'Saves subscriptions, servers, group choices and routing in a password-protected file. It leaves out subscriptions whose provider disables sharing and ones never updated. Keep the password: it cannot be recovered.';
+  String get createBackupSummary =>
+      'Subscriptions, servers and routing in one file';
+
+  @override
+  String get createBackupDetails =>
+      'Also group choices. Leaves out subscriptions whose provider disables sharing and ones never updated.';
+
+  @override
+  String get backupPasswordWarning =>
+      'Keep this password. It cannot be recovered.';
+
+  @override
+  String get restoreBackupWarning =>
+      'Replaces subscriptions, servers and routing on this computer.';
 
   @override
   String get restoreBackupReplacesHelp =>
-      'Replaces subscriptions, servers and routing. Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.';
+      'Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.';
 
   @override
   String get trustedWifiRules =>

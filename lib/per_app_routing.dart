@@ -1895,9 +1895,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _heading(l10n.perAppConnections),
-        const SizedBox(height: 8),
-        Text(l10n.perAppConnectionsHelp, style: subtle),
+        _heading(l10n.perAppConnections, help: l10n.perAppConnectionsHelp),
         if (restart.isNotEmpty) ...[
           const SizedBox(height: 8),
           Text(
@@ -2220,15 +2218,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
   }
 
-  Widget _heading(String title, {bool back = false}) => Row(
+  Widget _heading(String title, {bool back = false, String? help}) => Row(
     children: [
       Expanded(
-        child: Text(
-          title,
+        child: DefaultTextStyle.merge(
           style: Theme.of(context).textTheme.titleLarge?.copyWith(
             fontSize: 20,
             fontWeight: FontWeight.w600,
           ),
+          child: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
         ),
       ),
       IconButton(
@@ -2357,31 +2355,61 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      platformName,
-                      style: Theme.of(context).textTheme.labelLarge,
+                    DefaultTextStyle.merge(
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                      child: current == unknownOwnerRule
+                          ? Text(l10n.ruleOnPlatform(platformName))
+                          : ElarniHelpLabel(
+                              l10n.ruleOnPlatform(platformName),
+                              help: widget.linux
+                                  ? l10n.linuxRulesCaseSensitive
+                                  : widget.windows
+                                  ? l10n.windowsRulesCaseInsensitive
+                                  : current.endsWith('.app/')
+                                  ? l10n.macBundleRuleHelp
+                                  : l10n.macRulesCaseSensitive,
+                            ),
                     ),
-                    const SizedBox(height: 12),
-                    SelectableText(current),
+                    const SizedBox(height: 6),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: Theme.of(context).colorScheme.outlineVariant,
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: SelectableText(
+                        current,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontFamily: 'monospace',
+                          fontFamilyFallback: [
+                            'Menlo',
+                            'Consolas',
+                            'DejaVu Sans Mono',
+                          ],
+                        ),
+                      ),
+                    ),
                     // Unidentified traffic has no name or path to spell and
                     // starts no programs.
                     if (current != unknownOwnerRule) ...[
                       const SizedBox(height: 12),
-                      Text(
-                        widget.linux
-                            ? l10n.linuxRulesCaseSensitive
-                            : widget.windows
-                            ? l10n.windowsRulesCaseInsensitive
-                            : current.endsWith('.app/')
-                            ? l10n.macBundleRuleHelp
-                            : l10n.macRulesCaseSensitive,
-                      ),
-                      const SizedBox(height: 12),
                       SwitchListTile(
                         key: const Key('per-app-include-children'),
                         contentPadding: EdgeInsets.zero,
-                        title: Text(l10n.perAppIncludeChildren),
-                        subtitle: Text(l10n.perAppIncludeChildrenHelp),
+                        title: ElarniHelpLabel(
+                          l10n.perAppIncludeChildren,
+                          help: l10n.perAppIncludeChildrenHelp,
+                        ),
+                        subtitle: Text(l10n.perAppIncludeChildrenSubtitle),
                         value: included,
                         onChanged: enabled
                             ? (value) =>
@@ -2392,22 +2420,20 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                         SwitchListTile(
                           key: const Key('per-app-follow-updates'),
                           contentPadding: EdgeInsets.zero,
-                          title: Text(l10n.perAppFollowUpdates),
-                          subtitle: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(l10n.perAppFollowUpdatesHelp),
-                              if (!exact && versions.isNotEmpty)
-                                Text(
+                          title: ElarniHelpLabel(
+                            l10n.perAppFollowUpdates,
+                            help: l10n.perAppFollowUpdatesHelp,
+                          ),
+                          subtitle: !exact && versions.isNotEmpty
+                              ? Text(
                                   l10n.perAppMatchesNow(
                                     _versionLabels(rulePath(current), [
                                       for (final version in versions)
                                         version.path,
                                     ]).join(', '),
                                   ),
-                                ),
-                            ],
-                          ),
+                                )
+                              : null,
                           value: !exact,
                           onChanged: enabled
                               ? (value) => replace(
@@ -2955,7 +2981,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(l10n.perAppPresets, style: Theme.of(context).textTheme.labelLarge),
+        DefaultTextStyle.merge(
+          style: Theme.of(context).textTheme.labelLarge,
+          child: ElarniHelpLabel(
+            l10n.perAppPresets,
+            help: l10n.perAppPresetsHelp,
+          ),
+        ),
         const SizedBox(height: 8),
         Wrap(
           spacing: 8,
@@ -3007,10 +3039,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       : null,
                 ),
           const SizedBox(height: 8),
-          Text(
-            l10n.perAppPresetsHelp,
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
           Align(
             alignment: Alignment.centerRight,
             child: FilledButton(
