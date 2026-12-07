@@ -81,7 +81,7 @@ ThemeData elarniTheme({
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        minimumSize: const Size(44, 40),
+        minimumSize: const Size(44, 36),
         shape: shape,
         textStyle: base.textTheme.labelLarge?.copyWith(
           fontSize: 14,
@@ -91,20 +91,20 @@ ThemeData elarniTheme({
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        minimumSize: const Size(44, 40),
+        minimumSize: const Size(44, 36),
         shape: shape,
         foregroundColor: scheme.onSurface,
         backgroundColor: scheme.surfaceContainerLow,
         side: BorderSide(color: border),
         textStyle: base.textTheme.labelLarge?.copyWith(
           fontSize: 14,
-          fontWeight: FontWeight.w400,
+          fontWeight: FontWeight.w500,
         ),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
-        minimumSize: const Size(44, 40),
+        minimumSize: const Size(44, 36),
         shape: shape,
         textStyle: base.textTheme.labelLarge?.copyWith(
           fontSize: 14,
@@ -187,6 +187,40 @@ ThemeData elarniTheme({
 }
 
 enum DesktopPage { home, subscriptions, routing, settings }
+
+/// Compact button sizing for buttons placed inline inside a text or list row.
+ButtonStyle elarniCompactButton(BuildContext context) => const ButtonStyle(
+  minimumSize: WidgetStatePropertyAll(Size(0, 28)),
+  padding: WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 8)),
+  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+  visualDensity: VisualDensity.compact,
+);
+
+/// Red filled confirmation button for actions that delete, hide, remove, reset,
+/// or lower protection.
+class ElarniDangerButton extends StatelessWidget {
+  const ElarniDangerButton({
+    required this.onPressed,
+    required this.child,
+    super.key,
+  });
+
+  final VoidCallback? onPressed;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return FilledButton(
+      style: FilledButton.styleFrom(
+        backgroundColor: scheme.error,
+        foregroundColor: scheme.onError,
+      ),
+      onPressed: onPressed,
+      child: child,
+    );
+  }
+}
 
 /// Shared desktop single-choice control. Values stay owned by the caller so a
 /// failed save or refreshed profile is immediately reflected in the menu.

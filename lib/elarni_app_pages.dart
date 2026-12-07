@@ -1033,11 +1033,7 @@ extension _HomePages on _ElarniHomeState {
               message: l10n.copy,
               child: OutlinedButton(
                 key: ValueKey('copy-device-id:${group.id}'),
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 30),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
+                style: elarniCompactButton(context),
                 onPressed: id == null
                     ? null
                     : () => Clipboard.setData(ClipboardData(text: id)),
@@ -1972,8 +1968,6 @@ extension _HomePages on _ElarniHomeState {
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 6,
                                   ),
-                                  // Room for the actions button without narrowing the name.
-                                  minimumSize: const Size(36, 40),
                                 ),
                                 child:
                                     node.isVPN &&
@@ -2517,10 +2511,6 @@ extension _HomePages on _ElarniHomeState {
     );
   }
 
-  /// The three buttons beside the Subscriptions search share one line of a
-  /// narrow window.
-  static const _toolbarButtonPadding = EdgeInsets.symmetric(horizontal: 12);
-
   // A running test turns the button into one that cancels it. The
   // Subscriptions page names its button; Home has room for an icon only.
   Widget _pingAllButton({String? subscriptionId}) {
@@ -2551,7 +2541,6 @@ extension _HomePages on _ElarniHomeState {
               message: l10n.cancelTests,
               child: OutlinedButton.icon(
                 key: cancelKey,
-                style: OutlinedButton.styleFrom(padding: _toolbarButtonPadding),
                 onPressed: _busy ? null : _cancelPings,
                 icon: const Icon(CupertinoIcons.stop_fill, size: 16),
                 label: Text(l10n.cancel),
@@ -2561,7 +2550,6 @@ extension _HomePages on _ElarniHomeState {
               message: startTip,
               child: OutlinedButton.icon(
                 key: startKey,
-                style: OutlinedButton.styleFrom(padding: _toolbarButtonPadding),
                 onPressed: start,
                 icon: const Icon(CupertinoIcons.gauge, size: 17),
                 label: Text(l10n.testAll),
@@ -2847,7 +2835,6 @@ extension _HomePages on _ElarniHomeState {
         child: OutlinedButton.icon(
           key: const Key('subscription-favorites'),
           style: OutlinedButton.styleFrom(
-            padding: _toolbarButtonPadding,
             backgroundColor: _subscriptionFavorites
                 ? scheme.primary.withValues(alpha: .14)
                 : null,
@@ -3175,7 +3162,6 @@ extension _HomePages on _ElarniHomeState {
         : ExcludeFocus(
             child: AbsorbPointer(
               child: OutlinedButton(
-                style: OutlinedButton.styleFrom(padding: _toolbarButtonPadding),
                 onPressed: widget.desktop.saving ? null : () {},
                 child: Row(
                   mainAxisSize: MainAxisSize.min,

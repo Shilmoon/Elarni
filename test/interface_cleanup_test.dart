@@ -7,10 +7,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/routing_editor.dart' show RoutingEditor;
 import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
-import 'package:elarni/elarni_widgets.dart' show SettingsCategory;
+import 'package:elarni/elarni_widgets.dart'
+    show ElarniDangerButton, SettingsCategory;
 import 'package:elarni/tunnel_channel.dart';
 import 'elarni_app_test.dart'
-    show openRoutingOverview, openSettings, selectCategory, showRoutingProfile;
+    show
+        openRoutingOverview,
+        openSettings,
+        openSubscriptions,
+        selectCategory,
+        showRoutingProfile;
 import 'support/fake_tunnel_control.dart';
 import 'support/routing_explain_fixture.dart';
 
@@ -522,7 +528,7 @@ void main() {
               .data,
           json,
         );
-        await tester.tap(find.widgetWithText(TextButton, 'Copy'));
+        await tester.tap(find.widgetWithText(FilledButton, 'Copy'));
         await tester.pumpAndSettle();
         // The same text Android and iOS share: the profile as JSON.
         expect(copied, [json]);
@@ -1199,6 +1205,71 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'delete subscription uses ElarniDangerButton and Share dialog orders Close, Save to file, Save QR, Copy',
+    (tester) async {
+      final png = File('test/windows_profile_qr.png').readAsBytesSync();
+      final control = FakeTunnelControl()
+        ..routingSnapshot = routingFixture
+        ..qrReply = base64Encode(png);
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      await openSubscriptions(tester);
+      await tester.tap(find.byKey(const ValueKey('subscription-actions:group')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete').last);
+      await tester.pumpAndSettle();
+      final dialog = find.byType(AlertDialog);
+      expect(
+        find.descendant(
+          of: dialog,
+          matching: find.widgetWithText(ElarniDangerButton, 'Delete'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.descendant(
+          of: dialog,
+          matching: find.widgetWithText(TextButton, 'Cancel'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await openRoutingOverview(tester);
+      await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Share routing profile'));
+      await tester.pumpAndSettle();
+      final close = find.descendant(
+        of: dialog,
+        matching: find.widgetWithText(TextButton, 'Close'),
+      );
+      final saveFile = find.descendant(
+        of: dialog,
+        matching: find.byKey(const Key('shared-save-text')),
+      );
+      final saveQr = find.descendant(
+        of: dialog,
+        matching: find.byKey(const Key('shared-save-qr')),
+      );
+      final copy = find.descendant(
+        of: dialog,
+        matching: find.widgetWithText(FilledButton, 'Copy'),
+      );
+      expect(close, findsOneWidget);
+      expect(tester.widget<Widget>(saveFile), isA<OutlinedButton>());
+      expect(tester.widget<Widget>(saveQr), isA<OutlinedButton>());
+      expect(copy, findsOneWidget);
+      expect(tester.getRect(close).left, lessThan(tester.getRect(saveFile).left));
+      expect(tester.getRect(saveFile).left, lessThan(tester.getRect(saveQr).left));
+      expect(tester.getRect(saveQr).left, lessThan(tester.getRect(copy).left));
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 /// The core saves why a routing data download failed, then reports it.

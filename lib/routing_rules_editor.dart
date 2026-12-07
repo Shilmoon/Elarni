@@ -1188,7 +1188,7 @@ class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
         if (suggestion != null)
           TextButton(
             key: const Key('routing-use-domain'),
-            style: TextButton.styleFrom(padding: EdgeInsets.zero, visualDensity: VisualDensity.compact),
+            style: elarniCompactButton(context),
             onPressed: () => widget.onReplace(suggestion),
             child: Text(l10n.useRule(suggestion)),
           ),

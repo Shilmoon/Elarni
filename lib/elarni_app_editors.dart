@@ -118,6 +118,10 @@ extension _HomeEditors on _ElarniHomeState {
             ),
             actions: [
               TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(l10n.close),
+              ),
+              OutlinedButton(
                 onPressed: () async {
                   await _refreshState();
                   await _refreshAutomation();
@@ -125,7 +129,7 @@ extension _HomeEditors on _ElarniHomeState {
                 },
                 child: Text(l10n.refreshStatus),
               ),
-              TextButton(
+              OutlinedButton(
                 onPressed:
                     _stateAvailable &&
                         _state == TunnelState.connected &&
@@ -141,7 +145,7 @@ extension _HomeEditors on _ElarniHomeState {
                     : null,
                 child: Text(l10n.checkConnection),
               ),
-              TextButton(
+              OutlinedButton(
                 onPressed:
                     !_busy &&
                         _stateAvailable &&
@@ -156,15 +160,11 @@ extension _HomeEditors on _ElarniHomeState {
                     : null,
                 child: Text(l10n.retrySelectedServer),
               ),
-              TextButton(
+              OutlinedButton(
                 onPressed: _exportDiagnostics,
                 child: Text(l10n.exportDiagnostics),
               ),
-              TextButton(onPressed: _openLogs, child: Text(l10n.logs)),
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: Text(l10n.close),
-              ),
+              OutlinedButton(onPressed: _openLogs, child: Text(l10n.logs)),
             ],
           );
         },
@@ -1000,18 +1000,18 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context),
             child: Text(l10n.close),
           ),
-          TextButton(
+          OutlinedButton(
             key: const Key('shared-save-text'),
             onPressed: () => save('text', utf8.encode(text)),
             child: Text(l10n.saveToFile),
           ),
           if (png != null)
-            TextButton(
+            OutlinedButton(
               key: const Key('shared-save-qr'),
               onPressed: () => save('png', png),
               child: Text(l10n.saveQrImage),
             ),
-          TextButton(
+          FilledButton(
             onPressed: () async {
               try {
                 await Clipboard.setData(ClipboardData(text: text));
@@ -1579,7 +1579,8 @@ extension _HomeEditors on _ElarniHomeState {
           ),
         ),
         actions: <Widget>[
-          TextButton(
+          _EditorCancelButton(saving: _editorSaving),
+          OutlinedButton(
             onPressed: () async {
               try {
                 await Clipboard.setData(ClipboardData(text: controller.text));
@@ -1589,7 +1590,6 @@ extension _HomeEditors on _ElarniHomeState {
             },
             child: Text(l10n.copy),
           ),
-          _EditorCancelButton(saving: _editorSaving),
           FilledButton(
             onPressed: () {
               final content = controller.text;
@@ -1743,7 +1743,7 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(group.isLocal ? l10n.delete : l10n.hide),
           ),
@@ -1788,7 +1788,7 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(group.isLocal ? l10n.delete : l10n.hide),
           ),
@@ -1897,7 +1897,7 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.reset),
           ),
@@ -1969,7 +1969,7 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.delete),
           ),
@@ -2113,7 +2113,7 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
+            ElarniDangerButton(
               onPressed: () => Navigator.pop(context, true),
               child: Text(action),
             ),
@@ -2249,8 +2249,12 @@ extension _HomeEditors on _ElarniHomeState {
               ),
             ),
             actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(l10n.done),
+              ),
               if (managed)
-                TextButton(
+                OutlinedButton(
                   key: ValueKey('routing-refresh-lists:$id'),
                   onPressed: _busy
                       ? null
@@ -2265,10 +2269,6 @@ extension _HomeEditors on _ElarniHomeState {
                         },
                   child: Text(l10n.refreshLists),
                 ),
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: Text(l10n.done),
-              ),
             ],
           );
         },
