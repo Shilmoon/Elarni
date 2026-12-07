@@ -118,15 +118,18 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
   void initState() {
     super.initState();
     final config = widget.snapshot['configuration'] as Map? ?? {};
+    final policy = config['policy'];
     _enabled = config['enabled'] == true;
-    _fastest = config['policy'] == 'lowestLatency';
+    _fastest = policy == 'lowestLatency';
     final available = {
       for (final g in widget.groups) ...g.nodes.map((n) => n.id),
     };
     final seen = {widget.selectedId};
     _backups = [
-      for (final id in ((config['nodeIDs'] as List?) ?? []).whereType<String>())
-        if (available.contains(id) && seen.add(id)) id,
+      if (policy != 'fixed')
+        for (final id
+            in ((config['nodeIDs'] as List?) ?? []).whereType<String>())
+          if (available.contains(id) && seen.add(id)) id,
     ];
     final raw = ((config['targets'] as List?) ?? []).whereType<Map>().toList();
     _savedTargets = [

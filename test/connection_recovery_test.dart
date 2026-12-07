@@ -32,6 +32,7 @@ Future<void> start(
 Future<List<AutomationConfiguration>> _openRecoveryDialog(
   WidgetTester tester, {
   List<SubscriptionGroup>? groups,
+  String selectedId = 'a',
   Map<String, Object?> snapshot = const {},
   Size size = const Size(1200, 900),
   double textScale = 1.0,
@@ -51,7 +52,7 @@ Future<List<AutomationConfiguration>> _openRecoveryDialog(
               ).copyWith(textScaler: TextScaler.linear(textScale)),
               child: ConnectionRecoveryDialog(
                 groups: groups ?? fixtureSubscriptions.subscriptions,
-                selectedId: 'a',
+                selectedId: selectedId,
                 snapshot: snapshot,
                 save: (cfg) async => saves.add(cfg),
               ),
@@ -118,6 +119,7 @@ Future<void> _enterKey(WidgetTester t, String k, String v) async {
 }
 
 Map<String, Object?> _recoverySnapshot({
+  bool enabled = true,
   String policy = 'orderedFallback',
   List<String> nodes = const ['a', 'b'],
   List<Map<String, Object?>>? targets,
@@ -125,7 +127,7 @@ Map<String, Object?> _recoverySnapshot({
 }) => {
   'policySupported': ?policySupported,
   'configuration': {
-    'enabled': true,
+    'enabled': enabled,
     'policy': policy,
     'nodeIDs': nodes,
     'targets': ?targets,
@@ -823,6 +825,24 @@ void main() {
       'a',
     ], enabled: false);
     expect(saves.single.targets, isEmpty);
+  });
+
+  testWidgets('a saved fixed plan does not treat its old server as a backup', (
+    tester,
+  ) async {
+    final saves = await _openRecoveryDialog(
+      tester,
+      selectedId: 'b',
+      snapshot: _recoverySnapshot(
+        enabled: false,
+        policy: 'fixed',
+        nodes: const ['a'],
+      ),
+    );
+    await _tapKey(tester, 'recovery-enabled');
+    expect(find.byKey(const ValueKey('backup-remove:a')), findsNothing);
+    await _tapText(tester, 'Save');
+    _expectCfg(saves.single, AutomationSelectionPolicy.fixed, ['b']);
   });
 
   testWidgets('a connection the app cannot check under routing rules says so', (
