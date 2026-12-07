@@ -1552,7 +1552,9 @@ extension _HomeEditors on _ElarniHomeState {
               maxLength: 256,
               buildCounter: _noCounter,
               decoration: InputDecoration(
-                helper: Text(l10n.emptyUsesProviderName),
+                // helperText keeps the muted helper colour in both themes.
+                helperText: l10n.emptyUsesProviderName,
+                helperMaxLines: 3,
               ),
             ),
           ),
