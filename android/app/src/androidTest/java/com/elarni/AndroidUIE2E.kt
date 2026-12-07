@@ -541,13 +541,15 @@ class AndroidUIE2E {
         val link = "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Document%20fixture"
         ui.runOnIdle { ui.activity.copy("") }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        click("Paste from clipboard")
+        // The first-run button behind the menu has the same text.
+        ui.onNode(hasText("Paste from clipboard") and hasAnyAncestor(isPopup())).performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithText("The clipboard is empty. Copy a link or configuration first.").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText("The clipboard is empty. Copy a link or configuration first.").assertExists()
         ui.onNodeWithContentDescription("Dismiss").performClick()
         ui.runOnIdle { ui.activity.copy(link) }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        click("Paste from clipboard")
+        // The first-run button behind the menu has the same text.
+        ui.onNode(hasText("Paste from clipboard") and hasAnyAncestor(isPopup())).performClick()
         ui.waitUntil(10_000) { snapshot().nodes.size == 1 }
         ui.onNodeWithText("Link or configuration").assertDoesNotExist()
         ui.activityRule.scenario.recreate()

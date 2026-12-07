@@ -61,7 +61,8 @@ class AndroidE2E {
     @Test fun a_uiImportQRAndEncryptedRestart() {
         ui.runOnIdle { ui.activity.copy(link()) }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        ui.onNodeWithText("Paste from clipboard").performClick()
+        // The first-run button behind the menu has the same text.
+        ui.onNode(hasText("Paste from clipboard") and hasAnyAncestor(isPopup())).performClick()
         ui.waitUntil(10_000) { snapshot().nodes.size == 1 }
         ui.waitUntil(5000) { ui.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes().isNotEmpty() }
         ui.waitUntil(5000) { snapshot().selected.isNotEmpty() }
