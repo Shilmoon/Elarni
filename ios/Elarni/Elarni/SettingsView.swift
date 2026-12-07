@@ -395,7 +395,7 @@ struct TrustedWiFiEditor: View {
             Spacer()
             if !trusted.contains(joined) {
               Button { save(trusted + [joined]) } label: { Text("Trust").foregroundStyle(AppPalette.onAccent) }
-                .buttonStyle(.borderedProminent).disabled(model.busy)
+                .buttonStyle(.borderedProminent).tint(appFill(model.preferences.accent)).disabled(model.busy)
             }
           }
         }

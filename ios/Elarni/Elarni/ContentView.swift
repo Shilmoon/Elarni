@@ -35,6 +35,7 @@ struct ContentView: View {
     tabs
     .tint(appTint(model.preferences.accent))
     .accentColor(appTint(model.preferences.accent))
+    .toggleStyle(AppSwitchToggleStyle(color: appFill(model.preferences.accent)))
     .foregroundStyle(AppPalette.text)
     .toolbarBackground(AppPalette.inset, for: .navigationBar, .tabBar)
     .preferredColorScheme(model.preferences.theme == "system" ? nil : model.preferences.theme == "dark" ? .dark : .light)
@@ -465,7 +466,7 @@ struct ServerRow: View {
       } else { Text(result.statusLabel).font(.caption).foregroundStyle(AppPalette.secondary) }
     }
     if node.favorite { Image(systemName: "star.fill").font(.caption).foregroundStyle(AppPalette.secondary).accessibilityLabel("Favorite") }
-    if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(appTint(model.preferences.accent)).accessibilityLabel("Selected") }
+    if selected { SelectionMark(selected: true).accessibilityLabel("Selected") }
   }
 }
 
@@ -541,7 +542,7 @@ struct ServerDetailView: View {
       Text(local ? String(localized: "Delete \(name)?") : String(localized: "\(name) stays hidden after refreshes. Show it again from Hidden servers."))
     }
     .navigationTitle(model.nodes.first(where: { $0.id == nodeID })?.name ?? String(localized: "Server")).navigationBarTitleDisplayMode(.inline)
-    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.appConfirmButton() } }
     .sheet(item: $share) { ShareView(item: $0) }
     .sheet(item: $config) { ServerConfigView(nodeID: nodeID, original: $0.text) }.appErrors()
   }
@@ -578,7 +579,7 @@ struct ServerConfigView: View {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
           ToolbarItem(placement: .confirmationAction) {
             Button("Save") { if let node { model.launch { try await model.replaceNodeConfig(node, text: text); dismiss() } } }
-              .disabled(text == original || model.busy || node == nil).accessibilityIdentifier("server-config-save")
+              .appConfirmButton().disabled(text == original || model.busy || node == nil).accessibilityIdentifier("server-config-save")
           }
         }.interactiveDismissDisabled(model.busy).appErrors()
     }

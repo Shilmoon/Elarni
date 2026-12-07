@@ -4046,6 +4046,59 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(all["fragmentLength"] as? String, "10-20")
     XCTAssertEqual(all["fragmentInterval"] as? String, "5-10")
   }
+
+  func testDarkAccentContrastAndSurfaceLuminance() {
+    let light = UITraitCollection(userInterfaceStyle: .light)
+    let dark = UITraitCollection(userInterfaceStyle: .dark)
+    func srgb(_ color: UIColor) -> (Double, Double, Double) {
+      var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+      XCTAssertTrue(color.getRed(&r, green: &g, blue: &b, alpha: &a))
+      return (Double(r), Double(g), Double(b))
+    }
+    func hex(_ color: Color, _ traits: UITraitCollection) -> UInt32 {
+      let (r, g, b) = srgb(UIColor(color).resolvedColor(with: traits))
+      return (UInt32((r * 255).rounded()) << 16) | (UInt32((g * 255).rounded()) << 8) | UInt32((b * 255).rounded())
+    }
+    func luminance(_ color: UIColor) -> Double {
+      func linear(_ c: Double) -> Double { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+      let (r, g, b) = srgb(color)
+      return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+    func contrast(_ a: UIColor, _ b: UIColor) -> Double {
+      let l1 = luminance(a), l2 = luminance(b)
+      return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+    let brand: [String: UInt32] = [
+      "evergreen": 0x284d42, "teal": 0x006b60, "purple": 0x5546e8, "orange": 0x8c5000, "blue": 0x006ef0
+    ]
+    XCTAssertEqual(Set(AppPalette.accentNames), Set(brand.keys))
+    XCTAssertEqual(hex(AppPalette.onAccent, light), 0xffffff)
+    XCTAssertEqual(hex(AppPalette.onAccent, dark), 0xffffff)
+    let white = AppPalette.uiColor(0xffffff)
+    let darkCard = AppPalette.uiColor(0x25272c)
+    let darkPage = AppPalette.uiColor(0x18191c)
+    for name in AppPalette.accentNames {
+      let entry = AppPalette.accentHex(name)
+      let expectedLight = brand[name]!
+      XCTAssertEqual(entry.light, expectedLight, name)
+      XCTAssertEqual(hex(appFill(name), light), expectedLight, name)
+      XCTAssertEqual(hex(appTint(name), light), expectedLight, name)
+      XCTAssertEqual(hex(appFill(name), dark), entry.darkFill, name)
+      XCTAssertEqual(hex(appTint(name), dark), entry.darkTint, name)
+      XCTAssertGreaterThanOrEqual(contrast(white, AppPalette.uiColor(entry.darkFill)), 4.5, "\(name) darkFill")
+      XCTAssertGreaterThanOrEqual(contrast(AppPalette.uiColor(entry.darkTint), darkCard), 4.5, "\(name) darkTint on card")
+      XCTAssertGreaterThanOrEqual(contrast(AppPalette.uiColor(entry.darkTint), darkPage), 4.5, "\(name) darkTint on page")
+    }
+    XCTAssertEqual(AppPalette.accentHex("unknown"), AppPalette.accentHex("blue"))
+    XCTAssertEqual(hex(appFill("unknown"), dark), hex(appFill("blue"), dark))
+    XCTAssertEqual(hex(appTint("unknown"), dark), hex(appTint("blue"), dark))
+    XCTAssertEqual(hex(AppPalette.surface, dark), 0x25272c)
+    XCTAssertEqual(hex(AppPalette.inset, dark), 0x18191c)
+    XCTAssertGreaterThan(luminance(UIColor(AppPalette.surface).resolvedColor(with: dark)),
+                         luminance(UIColor(AppPalette.inset).resolvedColor(with: dark)))
+    XCTAssertGreaterThan(luminance(UIColor(AppPalette.surface).resolvedColor(with: light)),
+                         luminance(UIColor(AppPalette.inset).resolvedColor(with: light)))
+  }
 }
 
 // A geosite.dat holding one category of domain rules.
