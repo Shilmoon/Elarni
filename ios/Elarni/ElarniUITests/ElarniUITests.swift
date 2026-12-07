@@ -180,7 +180,7 @@ final class ElarniUITests: XCTestCase {
     app.staticTexts["Local profiles"].firstMatch.press(forDuration: 1)
     XCTAssertTrue(app.buttons["Rename"].waitForExistence(timeout: 5), "Subscriptions has no touch-and-hold menu")
     app.buttons["Rename"].tap()
-    XCTAssertTrue(app.alerts["Rename subscription"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.alerts["Rename group"].waitForExistence(timeout: 5))
     app.alerts.buttons["Cancel"].tap()
     app.staticTexts["Local profiles"].firstMatch.tap()
     let notice = app.staticTexts["Servers not added"]

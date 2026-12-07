@@ -2671,6 +2671,16 @@
         }
       }
     },
+    "Delete this group and its servers?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить эту группу и её серверы?"
+          }
+        }
+      }
+    },
     "Delete profile" : {
       "localizations" : {
         "ru" : {
@@ -6444,6 +6454,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Переименовать"
+          }
+        }
+      }
+    },
+    "Rename group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переименовать группу"
           }
         }
       }

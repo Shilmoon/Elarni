@@ -229,7 +229,7 @@ struct SubscriptionDetailView: View {
       Text("\(name) will see this device as new. If it limits devices, the new ID needs a free slot, and the old one may hold a slot until \(name) removes it. Your other subscriptions keep their IDs.")
     }
     .searchable(text: $search, prompt: "Search servers")
-    .alert("Rename subscription", isPresented: $renaming) {
+    .alert(source?.local == true ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
       TextField("Name", text: $name)
       Button("Save") { if let source { model.launch { try model.rename(source, name: name) } } }
       Button("Cancel", role: .cancel) {}
@@ -246,7 +246,7 @@ struct SubscriptionDetailView: View {
     .confirmationDialog("Hidden servers", isPresented: $showingHidden, titleVisibility: .visible) {
       ForEach(source?.hiddenNodes ?? []) { hidden in Button(hidden.name) { model.launch { try model.showNode(id: hidden.id) } } }
     } message: { Text("Choose a server to show again.") }
-    .confirmationDialog("Delete this subscription and its servers?", isPresented: $deleting, titleVisibility: .visible) {
+    .confirmationDialog(source?.local == true ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
       Button(source?.local == true ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { if let source { model.launch { try await model.delete(source); dismiss() } } }
     } message: { Text("If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.") }
     .sheet(item: $share) { ShareView(item: $0) }
@@ -282,12 +282,12 @@ private struct SubscriptionMenu: ViewModifier {
           Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(.red)
         }.disabled(model.busy)
       }
-      .alert("Rename subscription", isPresented: $renaming) {
+      .alert(source.local ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
         TextField("Name", text: $name)
         Button("Save") { model.launch { try model.rename(source, name: name) } }
         Button("Cancel", role: .cancel) {}
       }
-      .confirmationDialog("Delete this subscription and its servers?", isPresented: $deleting, titleVisibility: .visible) {
+      .confirmationDialog(source.local ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
         Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { model.launch { try await model.delete(source) } }
       } message: { Text("If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.") }
       .sheet(item: $share) { ShareView(item: $0) }
