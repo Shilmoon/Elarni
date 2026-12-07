@@ -106,6 +106,7 @@
     <string name="device">Устройство</string>
     <string name="cpu_cores">Ядра процессора</string>
     <string name="loading">Загрузка…</string>
+    <string name="could_not_load_try_again">Не удалось загрузить. Попробуйте ещё раз.</string>
     <string name="refresh_status">Обновить состояние</string>
     <string name="logs">Журнал</string>
     <string name="no_issues_recorded_in_this_app">В этом сеансе приложения проблем не было.</string>
@@ -120,6 +121,7 @@
     <string name="direct_tcp">прямой TCP</string>
     <string name="direct_icmp">прямой ICMP</string>
     <string name="active_proxy">активный прокси</string>
+    <string name="proxy_scope">прокси</string>
     <string name="share_text">Поделиться текстом</string>
     <string name="done">Готово</string>
     <string name="share_qr_image">Поделиться изображением QR</string>
@@ -155,7 +157,6 @@
     <string name="delete_this_routing_profile">Удалить этот профиль маршрутизации?</string>
     <string name="subscriptions_using_it_return_to_their">Подписки, которые его используют, вернутся к маршрутизации своего профиля.</string>
     <string name="delete_routing_profile">Удалить профиль маршрутизации</string>
-    <string name="reset_to_provider_version">Вернуть версию провайдера</string>
     <string name="reset_to_original">Вернуть оригинал</string>
     <string name="refresh_lists">Обновить списки</string>
     <string name="domain_list">Список доменов</string>
@@ -168,6 +169,8 @@
     <string name="direct_block_and_domestic_dns_rules">Правила «Напрямую», «Блокировать» и прямого DNS пропускают коды, которых нет в геофайлах: %1$s.</string>
     <string name="status">Состояние</string>
     <string name="not_downloaded">Не загружено</string>
+    <string name="geofile_status_ready">Готово</string>
+    <string name="geofile_status_pending">Ожидание</string>
     <string name="routing_data">Данные маршрутизации</string>
     <string name="assign_to_subscription">Назначить подписке</string>
     <string name="assigned_to">Назначен: %1$s</string>
@@ -176,11 +179,10 @@
     <string name="duplicate">Дублировать</string>
     <string name="share_routing_profile">Поделиться профилем маршрутизации</string>
     <string name="edit_json">Изменить JSON</string>
-    <string name="edit_rules_and_dns">Изменить правила и DNS</string>
     <string name="local_override">Локальная правка</string>
     <string name="provider">Провайдер</string>
     <string name="enabled">Включён</string>
-    <string name="disabled">Отключена</string>
+    <string name="disabled">Отключено</string>
     <string name="manual">Вручную</string>
     <string name="edited">Изменён</string>
     <string name="not_assigned">Не назначен</string>
@@ -260,7 +262,7 @@
     <string name="updated_on">обновлено %1$s</string>
     <string name="local_group_2">Локальная группа</string>
     <string name="not_updated_yet">Ещё не обновлялась</string>
-    <string name="up_to_date">Установлена последняя версия</string>
+    <string name="up_to_date">Актуальна</string>
     <string name="set_by_your_provider">Задано провайдером</string>
     <string name="provider_defaults">Значения провайдера</string>
     <string name="routing_profile">Профиль маршрутизации</string>
@@ -287,14 +289,19 @@
     <string name="all_servers">Все серверы</string>
     <string name="by_country">По странам</string>
     <string name="no_servers_match_this_filter">Нет серверов под этот фильтр.</string>
+    <string name="no_favorites_yet">Избранных серверов пока нет.</string>
+    <string name="no_servers">Серверов нет.</string>
     <string name="test_server">Проверить сервер</string>
     <string name="remove_favorite">Убрать из избранного</string>
+    <string name="add_favorite">В избранное</string>
     <string name="details">Подробнее</string>
     <string name="server_actions">Действия с сервером</string>
     <string name="failed">Ошибка</string>
     <string name="test_failed">Проверка не удалась, %1$s</string>
     <string name="provider_message_line">Провайдер: %1$s</string>
     <string name="other_locations">Другие местоположения</string>
+    <string name="state_expanded">Развёрнуто</string>
+    <string name="state_collapsed">Свёрнуто</string>
     <string name="all_locations">Все местоположения</string>
     <string name="test_visible_servers">Проверить показанные серверы</string>
     <string name="clear_search">Очистить поиск</string>
@@ -340,6 +347,9 @@
     <string name="any_app_on_this_device_can">Им может пользоваться любое приложение на этом устройстве.</string>
     <string name="approve_destination">Подтвердить адрес</string>
     <string name="this_download_needs_your_approval_before">Перед загрузкой с этих адресов нужно ваше подтверждение. Продолжайте, только если доверяете провайдеру.</string>
+    <string name="risk_cleartext_http">Эта загрузка использует незашифрованное HTTP-подключение.</string>
+    <string name="risk_loopback_target">Эта загрузка подключается к этому устройству.</string>
+    <string name="risk_private_target">Эта загрузка подключается к частной или локальной сети.</string>
     <string name="review_download_destination">Проверьте адрес загрузки</string>
     <string name="connect_elarni">Подключить Elarni?</string>
     <string name="a_link_asks_elarni_to_connect">Ссылка просит Elarni подключиться.</string>
@@ -352,7 +362,10 @@
     <string name="receiver_com_elarni_remotecontrol_with_the">"получателю com.elarni.RemoteControl, с действием com.elarni.action.CONNECT, com.elarni.action.DISCONNECT или com.elarni.action.TOGGLE и строковым extra key, равным ключу управления под этим переключателем. Broadcast без текущего ключа игнорируется. "</string>
     <string name="with_let_other_apps_control_the">"Если в «Настройки › Общие» включено «Разрешить другим приложениям управлять подключением», приложения вроде Tasker могут отправить явный broadcast пакету %1$s, "</string>
     <string name="automation_apps">Приложения автоматизации</string>
-    <string name="copy_link">Копировать ссылку %1$s</string>
+    <string name="copy_connect_link">Копировать ссылку подключения</string>
+    <string name="copy_disconnect_link">Копировать ссылку отключения</string>
+    <string name="copy_toggle_link">Копировать ссылку переключения</string>
+    <string name="copy_status_link">Копировать ссылку состояния</string>
     <string name="opening_your_catalog">Открываем ваш каталог</string>
     <string name="choose_qr_image">Выбрать изображение QR</string>
     <string name="new_profile">Новый профиль</string>
@@ -365,6 +378,10 @@
     <string name="shortcuts">Ярлыки</string>
     <string name="per_app_routing">Маршрутизация приложений</string>
     <string name="connection_recovery">Восстановление подключения</string>
+    <string name="recovery_stopped">Остановлено</string>
+    <string name="recovery_healthy">Работает</string>
+    <string name="recovery_retrying">Повторные попытки</string>
+    <string name="recovery_exhausted">Попытки исчерпаны</string>
     <string name="proxy_login">Логин прокси</string>
     <string name="export_encrypted_backup">Экспорт зашифрованной копии</string>
     <string name="subscription_servers">Серверы подписки</string>

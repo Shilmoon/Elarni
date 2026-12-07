@@ -1,0 +1,60 @@
+package com.elarni
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class UiLabelsTest {
+    @Test fun connectionStatusMapsKnownStates() {
+        assertEquals(R.string.connected, connectionStatusRes("connected"))
+        assertEquals(R.string.connecting_2, connectionStatusRes("connecting"))
+        assertEquals(R.string.paused, connectionStatusRes("paused"))
+        assertEquals(R.string.disconnecting_2, connectionStatusRes("disconnecting"))
+        assertEquals(R.string.connection_failed, connectionStatusRes("failed"))
+        assertEquals(R.string.disconnected, connectionStatusRes("disconnected"))
+        assertNull(connectionStatusRes("unknown_state"))
+    }
+
+    @Test fun recoveryStatusMapsKnownStates() {
+        assertEquals(R.string.disabled, recoveryStatusRes("disabled"))
+        assertEquals(R.string.recovery_stopped, recoveryStatusRes("stopped"))
+        assertEquals(R.string.recovery_healthy, recoveryStatusRes("healthy"))
+        assertEquals(R.string.recovery_retrying, recoveryStatusRes("retrying"))
+        assertEquals(R.string.recovery_exhausted, recoveryStatusRes("exhausted"))
+        assertNull(recoveryStatusRes("unknown_recovery"))
+    }
+
+    @Test fun geofileStatusMapsKnownStates() {
+        assertEquals(R.string.not_downloaded, geofileStatusRes(""))
+        assertEquals(R.string.geofile_status_ready, geofileStatusRes("ready"))
+        assertEquals(R.string.geofile_status_pending, geofileStatusRes("pending"))
+        assertEquals(R.string.failed, geofileStatusRes("failed"))
+        assertNull(geofileStatusRes("custom_status"))
+    }
+
+    @Test fun approvalRiskMapsCoreCodesAndLeavesUnknownNull() {
+        assertEquals(R.string.risk_cleartext_http, approvalRiskRes("cleartext_http"))
+        assertEquals(R.string.risk_loopback_target, approvalRiskRes("loopback_target"))
+        assertEquals(R.string.risk_private_target, approvalRiskRes("private_target"))
+        assertNull(approvalRiskRes("future_risk_code"))
+    }
+
+    @Test fun pingScopeMapsProtocolsAndDefaultProxy() {
+        assertEquals(R.string.direct_tcp, pingScopeRes("tcp"))
+        assertEquals(R.string.direct_icmp, pingScopeRes("icmp"))
+        assertEquals(R.string.active_proxy, pingScopeRes("activeProxy"))
+        assertEquals(R.string.proxy_scope, pingScopeRes("proxy"))
+        assertEquals(R.string.proxy_scope, pingScopeRes(""))
+    }
+
+    @Test fun serverListEmptyDistinguishesFavoritesEmptyAndFiltered() {
+        assertEquals(R.string.no_favorites_yet, serverListEmptyRes("favorites", "", "", hasServers = true, hasFavorites = false))
+        assertEquals(R.string.no_favorites_yet, serverListEmptyRes("favorites", "", "", hasServers = false, hasFavorites = false))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("favorites", "de", "", hasServers = true, hasFavorites = true))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("favorites", "", "NL", hasServers = true, hasFavorites = true))
+        assertEquals(R.string.no_servers, serverListEmptyRes("all", "", "", hasServers = false, hasFavorites = false))
+        assertEquals(R.string.no_servers, serverListEmptyRes("country", "", "", hasServers = false, hasFavorites = false))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("all", "ams", "", hasServers = true, hasFavorites = false))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("all", "ams", "", hasServers = false, hasFavorites = false))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("all", "", "DE", hasServers = true, hasFavorites = false))
+    }
+}

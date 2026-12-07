@@ -186,7 +186,7 @@ class AndroidUIE2E {
         ui.onNodeWithText(source.getString("name")).performClick()
         ui.waitUntil(5000) { snapshot().assignments.string(source.getString("id")) == id }
         ui.onNodeWithText("Assigned to ${source.getString("name")}").assertExists()
-        click("Edit rules and DNS")
+        click("Edit routing and DNS")
         click("DNS")
         click("Add DNS host")
         ui.onNodeWithText("Hostname").performScrollTo().performTextInput("fixture.test")
@@ -278,6 +278,9 @@ class AndroidUIE2E {
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         click("Backup and repair"); click("Troubleshooting")
         click("Reset connection")
+        ui.onNodeWithText("Reset connection?").assertExists()
+        ui.onNodeWithText("Connection reset. Tap Connect when you are ready.").assertDoesNotExist()
+        ui.onNode(hasText("Reset") and hasAnyAncestor(isDialog())).performClick()
         ui.waitUntil(5000) { !repo.state.value.busy }
         assertEquals("disconnected", repo.state.value.connection)
         ui.onAllNodesWithContentDescription("Dismiss").fetchSemanticsNodes().takeIf { it.isNotEmpty() }?.let { ui.onNodeWithContentDescription("Dismiss").performClick() }
@@ -1905,12 +1908,12 @@ class AndroidUIE2E {
             routingMenu("Profile details")
             ui.onNodeWithText("Assignments").performScrollTo()
             ui.onNodeWithText("Assigned to Parity provider").assertExists()
-            ui.onNodeWithText("Edit rules and DNS").assertExists()
+            ui.onNodeWithText("Edit routing and DNS").assertExists()
             ui.onNodeWithText("Edit JSON").assertExists()
             ui.onNodeWithText("Duplicate").assertExists()
             ui.onNodeWithText("Routing data").performScrollTo()
             capture("routing-detail-parity")
-            click("Edit rules and DNS")
+            click("Edit routing and DNS")
             capture("routing-rules-parity")
             click("DNS")
             ui.onNodeWithTag("routing-fake-dns").performScrollTo().assertExists()

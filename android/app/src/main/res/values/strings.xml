@@ -106,6 +106,7 @@
     <string name="device">Device</string>
     <string name="cpu_cores">CPU cores</string>
     <string name="loading">Loading…</string>
+    <string name="could_not_load_try_again">Couldn’t load. Try again.</string>
     <string name="refresh_status">Refresh status</string>
     <string name="logs">Logs</string>
     <string name="no_issues_recorded_in_this_app">No issues recorded in this app session.</string>
@@ -120,6 +121,7 @@
     <string name="direct_tcp">direct TCP</string>
     <string name="direct_icmp">direct ICMP</string>
     <string name="active_proxy">active proxy</string>
+    <string name="proxy_scope">proxy</string>
     <string name="share_text">Share text</string>
     <string name="done">Done</string>
     <string name="share_qr_image">Share QR image</string>
@@ -155,7 +157,6 @@
     <string name="delete_this_routing_profile">Delete this routing profile?</string>
     <string name="subscriptions_using_it_return_to_their">Subscriptions using it return to their profile routing.</string>
     <string name="delete_routing_profile">Delete routing profile</string>
-    <string name="reset_to_provider_version">Reset to provider version</string>
     <string name="reset_to_original">Reset to original</string>
     <string name="refresh_lists">Refresh lists</string>
     <string name="domain_list">Domain list</string>
@@ -168,6 +169,8 @@
     <string name="direct_block_and_domestic_dns_rules">Direct, Block and domestic DNS rules skip codes the geofiles lack: %1$s.</string>
     <string name="status">Status</string>
     <string name="not_downloaded">Not downloaded</string>
+    <string name="geofile_status_ready">Ready</string>
+    <string name="geofile_status_pending">Pending</string>
     <string name="routing_data">Routing data</string>
     <string name="assign_to_subscription">Assign to subscription</string>
     <string name="assigned_to">Assigned to %1$s</string>
@@ -176,7 +179,6 @@
     <string name="duplicate">Duplicate</string>
     <string name="share_routing_profile">Share routing profile</string>
     <string name="edit_json">Edit JSON</string>
-    <string name="edit_rules_and_dns">Edit rules and DNS</string>
     <string name="local_override">Local override</string>
     <string name="provider">Provider</string>
     <string name="enabled">Enabled</string>
@@ -287,14 +289,19 @@
     <string name="all_servers">All servers</string>
     <string name="by_country">By country</string>
     <string name="no_servers_match_this_filter">No servers match this filter.</string>
+    <string name="no_favorites_yet">No favorites yet.</string>
+    <string name="no_servers">No servers.</string>
     <string name="test_server">Test server</string>
     <string name="remove_favorite">Remove favorite</string>
+    <string name="add_favorite">Favorite</string>
     <string name="details">Details</string>
     <string name="server_actions">Server actions</string>
     <string name="failed">Failed</string>
     <string name="test_failed">Test failed, %1$s</string>
     <string name="provider_message_line">Provider: %1$s</string>
     <string name="other_locations">Other locations</string>
+    <string name="state_expanded">Expanded</string>
+    <string name="state_collapsed">Collapsed</string>
     <string name="all_locations">All locations</string>
     <string name="test_visible_servers">Test visible servers</string>
     <string name="clear_search">Clear search</string>
@@ -340,6 +347,9 @@
     <string name="any_app_on_this_device_can">Any app on this device can use it.</string>
     <string name="approve_destination">Approve destination</string>
     <string name="this_download_needs_your_approval_before">This download needs your approval before fetching from these destinations. Continue only if you trust the provider.</string>
+    <string name="risk_cleartext_http">This download uses an unencrypted HTTP connection.</string>
+    <string name="risk_loopback_target">This download connects to this device.</string>
+    <string name="risk_private_target">This download connects to a private or link-local network.</string>
     <string name="review_download_destination">Review download destination</string>
     <string name="connect_elarni">Connect Elarni?</string>
     <string name="a_link_asks_elarni_to_connect">A link asks Elarni to connect.</string>
@@ -352,7 +362,10 @@
     <string name="receiver_com_elarni_remotecontrol_with_the">"receiver com.elarni.RemoteControl, with the action com.elarni.action.CONNECT, com.elarni.action.DISCONNECT or com.elarni.action.TOGGLE and the string extra key set to the control key shown below that setting. Broadcasts without the current key are ignored. "</string>
     <string name="with_let_other_apps_control_the">"With Let other apps control the connection on in Settings &gt; General, apps such as Tasker can send an explicit broadcast to package %1$s, "</string>
     <string name="automation_apps">Automation apps</string>
-    <string name="copy_link">Copy %1$s link</string>
+    <string name="copy_connect_link">Copy connect link</string>
+    <string name="copy_disconnect_link">Copy disconnect link</string>
+    <string name="copy_toggle_link">Copy toggle link</string>
+    <string name="copy_status_link">Copy status link</string>
     <string name="opening_your_catalog">Opening your catalog</string>
     <string name="choose_qr_image">Choose QR image</string>
     <string name="new_profile">New profile</string>
@@ -365,6 +378,10 @@
     <string name="shortcuts">Shortcuts</string>
     <string name="per_app_routing">Per-app routing</string>
     <string name="connection_recovery">Connection recovery</string>
+    <string name="recovery_stopped">Stopped</string>
+    <string name="recovery_healthy">Healthy</string>
+    <string name="recovery_retrying">Retrying</string>
+    <string name="recovery_exhausted">Exhausted</string>
     <string name="proxy_login">Proxy login</string>
     <string name="export_encrypted_backup">Export encrypted backup</string>
     <string name="subscription_servers">Subscription servers</string>
