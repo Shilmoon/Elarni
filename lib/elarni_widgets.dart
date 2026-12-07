@@ -966,7 +966,7 @@ class ElarniSettings extends StatelessWidget {
           onChanged: onSearch,
           decoration: InputDecoration(
             hintText: l10n.searchSettings,
-            prefixIcon: const Icon(CupertinoIcons.search, size: 19),
+            prefixIcon: const Icon(CupertinoIcons.search, size: 18),
             suffixIcon: results == null
                 ? null
                 : IconButton(
@@ -1637,11 +1637,9 @@ class DetailNotice extends StatelessWidget {
                 children: [
                   Text(
                     title,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: warning ? foreground : scheme.onSurface,
-                    ),
+                    style: elarniGroupStyle(
+                      context,
+                    ).copyWith(color: warning ? foreground : scheme.onSurface),
                   ),
                   if (body case final body?) ...[
                     const SizedBox(height: 2),
@@ -1754,10 +1752,7 @@ class _ProviderNoticeState extends State<ProviderNotice> {
                 builder: (context, constraints) {
                   final title = Text(
                     l10n.messageFrom(widget.group.name),
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
+                    style: elarniSectionStyle(context),
                   );
                   if (!widget.compact || _expanded) return title;
                   final narrow =

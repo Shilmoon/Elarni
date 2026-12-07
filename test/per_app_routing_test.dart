@@ -2208,7 +2208,12 @@ void main() {
       );
       await _tapAll(tester, ['Add apps']);
       expect(find.byType(ChoiceChip), findsNothing);
-      expect(find.byWidgetPredicate((w) => w is SegmentSwitch), findsNothing);
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is SegmentSwitch && w.keyPrefix == 'per-app-group',
+        ),
+        findsNothing,
+      );
       for (final group in names.keys) {
         expect(chip(group), findsNothing);
       }
@@ -3416,6 +3421,73 @@ void main() {
     ]);
   });
 
+  testWidgets('presets use single-choice SegmentSwitch and fit at 800 px', (
+    tester,
+  ) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(800, 900));
+    await _showEditor(
+      tester,
+      'linux',
+      const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
+      apps: const [
+        {'name': 'Firefox', 'process': '/usr/lib/firefox/firefox'},
+        {'name': 'Claude', 'process': '/opt/claude/claude'},
+      ],
+    );
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(FilterChip), findsNothing);
+    final presets = find.byKey(const Key('per-app-presets'));
+    expect(presets, findsOneWidget);
+    expect(tester.widget<SegmentSwitch<String?>>(presets).selected, isNull);
+
+    // All preset segments fit on one line at 800 px width without scrolling.
+    final scroll = tester.widget<SingleChildScrollView>(
+      find.descendant(
+        of: presets,
+        matching: find.byType(SingleChildScrollView),
+      ),
+    );
+    expect(scroll.scrollDirection, Axis.horizontal);
+    final firstRect = tester.getRect(
+      find.byKey(const Key('per-app-preset:discord')),
+    );
+    final lastRect = tester.getRect(
+      find.byKey(const Key('per-app-preset:browsers')),
+    );
+    expect(firstRect.top, lastRect.top);
+    expect(lastRect.right, lessThanOrEqualTo(tester.getRect(presets).right));
+
+    // Selecting one preset selects only it; choosing another replaces it.
+    await tester.tap(find.byKey(const Key('per-app-preset:browsers')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SegmentSwitch<String?>>(presets).selected, 'browsers');
+    expect(
+      find.byKey(const Key('per-app-preset-app:/usr/lib/firefox/firefox')),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(const Key('per-app-preset:claude')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SegmentSwitch<String?>>(presets).selected, 'claude');
+    expect(
+      find.byKey(const Key('per-app-preset-app:/usr/lib/firefox/firefox')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const Key('per-app-preset-app:children:/opt/claude/claude')),
+      findsOneWidget,
+    );
+
+    // Tapping the selected preset again clears the selection.
+    await tester.tap(find.byKey(const Key('per-app-preset:claude')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SegmentSwitch<String?>>(presets).selected, isNull);
+    expect(find.byKey(const Key('per-app-preset-add')), findsNothing);
+  });
+
   testWidgets('a selected app keeps its name on one line in a narrow window', (
     tester,
   ) async {
@@ -3674,7 +3746,10 @@ void main() {
     await tester.scrollUntilVisible(
       find.text(name(199)),
       400,
-      scrollable: find.byType(Scrollable).last,
+      scrollable: find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Scrollable),
+      ),
     );
     await tester.pumpAndSettle();
     expect(asked.expand((ids) => ids), contains(1199));

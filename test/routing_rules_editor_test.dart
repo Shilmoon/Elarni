@@ -39,6 +39,11 @@ final class _CountingOverlapList extends ListBase<OverlapView> {
       throw UnsupportedError('read-only');
 }
 
+Finder _tab(String label) => find.descendant(
+  of: find.byKey(const Key('routing-editor-tabs')),
+  matching: find.text(label),
+);
+
 Map<String, Object?> _fixtureResponse(String name) =>
     jsonDecode(
           jsonEncode(
@@ -695,7 +700,7 @@ void main() {
         ],
       }, const Size(432, 900));
       for (final tab in [0, 1, 2]) {
-        await tester.tap(find.byType(Tab).at(tab));
+        await tester.tap(find.byKey(ValueKey('routing-tab:$tab')));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull, reason: '$language tab $tab');
       }
@@ -716,7 +721,7 @@ void main() {
         },
       ],
     });
-    await tester.tap(find.widgetWithText(Tab, 'DNS'));
+    await tester.tap(_tab('DNS'));
     await tester.pumpAndSettle();
     expect(find.text('For List from lists.example'), findsOneWidget);
     expect(
@@ -848,7 +853,7 @@ void main() {
     expect(_changes('− win-spy · 2 sites, from Block'), findsNothing);
     expect(_changes('− whitelist · 2 sites, from Direct'), findsOneWidget);
     // A setting's field shows its value again.
-    await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+    await tester.tap(_tab('Advanced'));
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const ValueKey('routing-field:Name')),
@@ -875,7 +880,7 @@ void main() {
       ..._profile(),
       'DomesticDNSIP': '77.88.8.8',
     });
-    await tester.tap(find.widgetWithText(Tab, 'DNS'));
+    await tester.tap(_tab('DNS'));
     await tester.pumpAndSettle();
     String goes(String role) => tester
         .widget<RuleOutcome>(
@@ -943,7 +948,7 @@ void main() {
     expect(find.text('whitelist · 2 sites'), findsOneWidget);
     await tester.tap(find.byKey(const Key('routing-fake-dns')));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+    await tester.tap(_tab('Advanced'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('routing-strategy:AsIs')));
     await tester.pumpAndSettle();
@@ -1079,7 +1084,7 @@ void main() {
       expect(find.byType(OverlapBadge), findsOneWidget);
 
       // Rapid edits within 150 ms coalesce into one routingOverview request.
-      await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+      await tester.tap(_tab('Advanced'));
       await tester.pump();
       await tester.enterText(
         find.byKey(const ValueKey('routing-field:Name')),
@@ -1102,7 +1107,7 @@ void main() {
       );
 
       // DNS tab reads resolver routes and second-resolver state from DTO.
-      await tester.tap(find.widgetWithText(Tab, 'DNS'));
+      await tester.tap(_tab('DNS'));
       await tester.pumpAndSettle();
       expect(
         find.descendant(
@@ -1164,7 +1169,7 @@ void main() {
       });
       expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
 
-      await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+      await tester.tap(_tab('Advanced'));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('routing-field:Geositeurl')),
@@ -1175,20 +1180,20 @@ void main() {
       expect(editor.fake.explainCalls.last.payload['files'], {
         'networks': '@networks',
       });
-      await tester.tap(find.widgetWithText(Tab, 'Rules'));
+      await tester.tap(_tab('Rules'));
       await tester.pumpAndSettle();
       expect(_inLane('proxy', 'YouTube · sites'), findsOneWidget);
       expect(_inLane('direct', 'direct · 2 networks'), findsOneWidget);
 
       // Restoring the saved URL brings @sites and the list count back.
-      await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+      await tester.tap(_tab('Advanced'));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('routing-field:Geositeurl')),
         'https://a.example/geosite.dat',
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(Tab, 'Rules'));
+      await tester.tap(_tab('Rules'));
       await tester.pumpAndSettle();
       expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
     },
@@ -1217,7 +1222,7 @@ void main() {
 
         // Edit draft while explain fails with errorCode.
         fail = true;
-        await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+        await tester.tap(_tab('Advanced'));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('routing-field:Name')),
@@ -1226,7 +1231,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Rules tab: accumulated chip labels stay; overlaps hide; unreadable shown.
-        await tester.tap(find.widgetWithText(Tab, 'Rules'));
+        await tester.tap(_tab('Rules'));
         await tester.pumpAndSettle();
         expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
         expect(_inLane('direct', 'All .ru sites'), findsOneWidget);
@@ -1239,7 +1244,7 @@ void main() {
         expect(find.text(l10n.checkUnreadable), findsOneWidget);
 
         // DNS tab: resolver routes hide, unreadable shown, DNS site chip keeps label.
-        await tester.tap(find.widgetWithText(Tab, 'DNS'));
+        await tester.tap(_tab('DNS'));
         await tester.pumpAndSettle();
         expect(
           find.descendant(
@@ -1263,21 +1268,21 @@ void main() {
 
         // Fixing the draft restores overlaps and DNS routes.
         fail = false;
-        await tester.tap(find.widgetWithText(Tab, 'Advanced'));
+        await tester.tap(_tab('Advanced'));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('routing-field:Name')),
           'Fixed $errorCode',
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(Tab, 'Rules'));
+        await tester.tap(_tab('Rules'));
         await tester.pumpAndSettle();
         expect(find.byType(OverlapBadge), findsOneWidget);
         expect(
           find.byKey(const Key('routing-rules-unreadable')),
           findsNothing,
         );
-        await tester.tap(find.widgetWithText(Tab, 'DNS'));
+        await tester.tap(_tab('DNS'));
         await tester.pumpAndSettle();
         expect(
           find.descendant(
@@ -1320,7 +1325,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
 
-      await tester.tap(find.widgetWithText(Tab, 'DNS'));
+      await tester.tap(_tab('DNS'));
       await tester.pumpAndSettle();
       expect(
         find.descendant(
@@ -1563,7 +1568,7 @@ void main() {
       await enter(find.byKey(const ValueKey('routing-add:block')), 'domain:ads.example');
       await tester.tap(find.byKey(const ValueKey('routing-add-button:block')));
       await tester.pump();
-      await tester.tap(find.widgetWithText(Tab, 'DNS'));
+      await tester.tap(_tab('DNS'));
       await tester.pumpAndSettle();
       expect(find.byType(RuleLanes), findsNothing);
       expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Validate and save')).onPressed, isNull);

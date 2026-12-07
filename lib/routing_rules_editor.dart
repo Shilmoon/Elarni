@@ -407,7 +407,7 @@ class _RuleLanesState extends State<RuleLanes> {
               Expanded(
                 child: Text(
                   l10n.routingStepOther,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
+                  style: elarniSectionStyle(context),
                 ),
               ),
               ElarniSelect<bool>(
@@ -478,7 +478,7 @@ class _RuleLanesState extends State<RuleLanes> {
               ),
             ),
             child: Icon(
-              Icons.drag_indicator,
+              CupertinoIcons.line_horizontal_3,
               key: ValueKey('routing-drag:${action.name}'),
               size: 18,
               color: scheme.outline,
@@ -500,7 +500,6 @@ class _RuleLanesState extends State<RuleLanes> {
           row,
     ];
     if (rows.isEmpty) return null;
-    final scheme = Theme.of(context).colorScheme;
     // Runs of lists that go the same way.
     final runs = <(RuleAction, List<ManagedRow>)>[];
     for (final row in rows) {
@@ -542,11 +541,7 @@ class _RuleLanesState extends State<RuleLanes> {
         children: [
           Text(
             l10n.routingManagedSection,
-            style: TextStyle(
-              color: scheme.onSurfaceVariant,
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-            ),
+            style: elarniGroupStyle(context),
           ),
           for (final (action, items) in runs)
             Padding(
@@ -819,7 +814,7 @@ class _RuleLanesState extends State<RuleLanes> {
                     child: Text.rich(
                       TextSpan(
                         text: name,
-                        style: const TextStyle(fontWeight: FontWeight.w600),
+                        style: elarniSectionStyle(context),
                         children: [
                           if (size != null)
                             TextSpan(
@@ -938,11 +933,7 @@ class _RuleLanesState extends State<RuleLanes> {
         children: [
           Text(
             heading,
-            style: TextStyle(
-              color: foreground,
-              fontWeight: FontWeight.w600,
-              fontSize: 12.5,
-            ),
+            style: elarniGroupStyle(context).copyWith(color: foreground),
           ),
           for (final example in overlap.examples)
             Padding(
@@ -1276,7 +1267,7 @@ class _ListPickerState extends State<_ListPicker> {
           padding: const EdgeInsets.fromLTRB(8, 10, 8, 2),
           child: Text(
             heading,
-            style: subtle.copyWith(fontWeight: FontWeight.w600),
+            style: elarniGroupStyle(context),
           ),
         ),
       );
@@ -1325,7 +1316,7 @@ class _ListPickerState extends State<_ListPicker> {
                 autofocus: true,
                 decoration: InputDecoration(
                   hintText: l10n.searchLists,
-                  prefixIcon: const Icon(CupertinoIcons.search, size: 16),
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 18),
                 ),
                 onChanged: (_) => setState(() {}),
               ),

@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Desktop headings and icons use one set of sizes; the routing editor's tabs and the per-app presets use the same choice control as the rest of the app.
 - Desktop dialogs, labels and monospace text follow the single element style (confirmations are no wider than 480 px; labels sit above their fields; JSON, logs and the route table use one monospace font).
 - Desktop on/off settings now consistently use a single compact switch control (`ElarniSwitch`) across Settings, Routing, App rule details, and Connection recovery, keeping checkboxes for multi-item pickers only.
 - Desktop single-choice selectors now share one look: the server list filter and per-app picker groups use the restyled `SegmentSwitch`, all radio option lists use compact `ElarniRadioTile`, the log level selector uses `ElarniSelect`, and the Settings sidebar selection tint matches navigation and menus (14%).

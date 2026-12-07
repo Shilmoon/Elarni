@@ -2221,7 +2221,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     children: [
       Expanded(
         child: DefaultTextStyle.merge(
-          style: elarniTitleStyle(context),
+          style: elarniSectionStyle(context),
           child: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
         ),
       ),
@@ -2566,15 +2566,18 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ElarniHelpLabel(
-              l10n.perAppRouting,
-              // What the mode does, then what an app's target can be.
-              help:
-                  '${switch (mode) {
-                    'bypass' => l10n.perAppBypassHelp,
-                    'proxyOnly' => l10n.perAppOnlyHelp,
-                    _ => l10n.perAppOffHelp,
-                  }}\n\n${l10n.perAppTargetsHelp}',
+            DefaultTextStyle.merge(
+              style: elarniFieldLabelStyle(context),
+              child: ElarniHelpLabel(
+                l10n.perAppRouting,
+                // What the mode does, then what an app's target can be.
+                help:
+                    '${switch (mode) {
+                      'bypass' => l10n.perAppBypassHelp,
+                      'proxyOnly' => l10n.perAppOnlyHelp,
+                      _ => l10n.perAppOffHelp,
+                    }}\n\n${l10n.perAppTargetsHelp}',
+              ),
             ),
             // The help label above names the control for screen readers too.
             Semantics(
@@ -2817,7 +2820,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         else
           Text(
             l10n.installedAndRunningApps,
-            style: Theme.of(context).textTheme.labelLarge,
+            style: elarniGroupStyle(context),
           ),
         const SizedBox(height: 8),
         if (loading) const LinearProgressIndicator(),
@@ -2955,30 +2958,29 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         DefaultTextStyle.merge(
-          style: Theme.of(context).textTheme.labelLarge,
+          style: elarniGroupStyle(context),
           child: ElarniHelpLabel(
             l10n.perAppPresets,
             help: l10n.perAppPresetsHelp,
           ),
         ),
         const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          children: [
+        SegmentSwitch<String?>(
+          key: const Key('per-app-presets'),
+          keyPrefix: 'per-app-preset',
+          segments: [
             for (final preset in appPresets)
-              FilterChip(
-                key: Key('per-app-preset:${preset.id}'),
-                label: Text(_presetName(preset.id)),
-                selected: preset.id == _preset,
-                onSelected: enabled && !loading
-                    ? (on) => setState(() {
-                        _preset = on ? preset.id : null;
-                        _presetChosen = null;
-                      })
-                    : null,
-              ),
+              (value: preset.id, label: _presetName(preset.id)),
           ],
+          selected: _preset,
+          reselect: true,
+          disabled: enabled && !loading
+              ? const {}
+              : {for (final preset in appPresets) preset.id},
+          onSelected: (id) => setState(() {
+            _preset = _preset == id ? null : id;
+            _presetChosen = null;
+          }),
         ),
         if (open != null) ...[
           const SizedBox(height: 8),

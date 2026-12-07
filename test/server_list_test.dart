@@ -934,9 +934,12 @@ void main() {
       await tester.tap(find.text('Add apps'));
       await tester.pumpAndSettle();
       expect(
-        find.byWidgetPredicate((w) => w is SegmentSwitch),
+        find.byWidgetPredicate(
+          (w) => w is SegmentSwitch && w.keyPrefix == 'per-app-group',
+        ),
         findsOneWidget,
       );
+      expect(find.byKey(const Key('per-app-presets')), findsOneWidget);
       expect(find.byType(ChoiceChip), findsNothing);
       expect(find.byKey(const Key('per-app-group:apps')), findsOneWidget);
       expect(find.byKey(const Key('per-app-group:running')), findsOneWidget);

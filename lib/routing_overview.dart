@@ -963,7 +963,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               controller: _check,
               decoration: InputDecoration(
                 hintText: l10n.routingCheckHintApps,
-                prefixIcon: const Icon(CupertinoIcons.search, size: 16),
+                prefixIcon: const Icon(CupertinoIcons.search, size: 18),
                 prefixIconConstraints: const BoxConstraints(
                   minWidth: 36,
                   minHeight: 36,
@@ -1853,8 +1853,8 @@ class _DnsPanelState extends State<_DnsPanel> {
                       ),
                       Icon(
                         _showHosts
-                            ? Icons.expand_less_rounded
-                            : Icons.expand_more_rounded,
+                            ? CupertinoIcons.chevron_up
+                            : CupertinoIcons.chevron_down,
                         size: 18,
                         color: subtle.color,
                       ),

@@ -322,13 +322,13 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
               btn(
                 'backup-up:$id',
                 l10n.moveGroupUp,
-                Icons.arrow_upward,
+                CupertinoIcons.arrow_up,
                 _saving || i == 0 ? null : () => _moveBackup(i, -1),
               ),
               btn(
                 'backup-down:$id',
                 l10n.moveGroupDown,
-                Icons.arrow_downward,
+                CupertinoIcons.arrow_down,
                 _saving || i == _backups.length - 1
                     ? null
                     : () => _moveBackup(i, 1),
@@ -336,7 +336,7 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
               btn(
                 'backup-remove:$id',
                 l10n.recoveryRemoveBackup,
-                Icons.close,
+                CupertinoIcons.xmark,
                 _saving ? null : () => setState(() => _backups.removeAt(i)),
               ),
             ],
@@ -422,7 +422,11 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
             style: subtle,
           ),
           const SizedBox(width: 4),
-          Icon(_checksExpanded ? Icons.expand_less : Icons.expand_more),
+          Icon(
+            _checksExpanded
+                ? CupertinoIcons.chevron_up
+                : CupertinoIcons.chevron_down,
+          ),
         ],
       ),
       onTap: () => setState(() => _checksExpanded = !_checksExpanded),

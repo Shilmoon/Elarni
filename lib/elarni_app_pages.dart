@@ -735,10 +735,7 @@ extension _HomePages on _ElarniHomeState {
                           group.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
+                          style: elarniSectionStyle(context),
                         ),
                       ),
                     ),
@@ -1084,7 +1081,7 @@ extension _HomePages on _ElarniHomeState {
   /// A search field as tall as the toolbar buttons beside it.
   static InputDecoration _searchDecoration() => InputDecoration(
     hintText: l10n.searchServers,
-    prefixIcon: const Icon(CupertinoIcons.search, size: 19),
+    prefixIcon: const Icon(CupertinoIcons.search, size: 18),
     prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
   );
 
@@ -1790,10 +1787,10 @@ extension _HomePages on _ElarniHomeState {
                               onPressed: _busy
                                   ? null
                                   : () => _toggleFavorite(node),
-                              icon: const Icon(CupertinoIcons.star, size: 19),
+                              icon: const Icon(CupertinoIcons.star, size: 18),
                               selectedIcon: const Icon(
                                 CupertinoIcons.star_fill,
-                                size: 19,
+                                size: 18,
                               ),
                             ),
                       // A table row keeps its name on one line and marks
@@ -1815,7 +1812,7 @@ extension _HomePages on _ElarniHomeState {
                                     child: Icon(
                                       CupertinoIcons.checkmark_circle_fill,
                                       key: const ValueKey('selected-server'),
-                                      size: 17,
+                                      size: 18,
                                       color: scheme.primary,
                                     ),
                                   ),
@@ -2095,7 +2092,7 @@ extension _HomePages on _ElarniHomeState {
             header: true,
             child: Text(
               l10n.onboardingTitle,
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+              style: elarniSectionStyle(context),
             ),
           ),
           const SizedBox(height: 16),
@@ -2190,10 +2187,12 @@ extension _HomePages on _ElarniHomeState {
               key: ValueKey('refresh-subscription:${group.id}'),
               tooltip: l10n.refreshNamed(group.name),
               onPressed: _busy ? null : () => _refreshSubscription(group.id),
-              icon: const Icon(CupertinoIcons.arrow_clockwise, size: 20),
+              icon: const Icon(CupertinoIcons.arrow_clockwise, size: 18),
             ),
           // Matches the country tiles' expansion arrow.
-          Icon(open ? Icons.expand_less : Icons.expand_more),
+          Icon(
+            open ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down,
+          ),
         ],
       ),
     ),
@@ -2502,7 +2501,11 @@ extension _HomePages on _ElarniHomeState {
             l10n.serverCount(country.nodes.length),
             style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
           ),
-          trailing: Icon(country.open ? Icons.expand_less : Icons.expand_more),
+          trailing: Icon(
+            country.open
+                ? CupertinoIcons.chevron_up
+                : CupertinoIcons.chevron_down,
+          ),
         ),
       ),
     );
@@ -2548,7 +2551,7 @@ extension _HomePages on _ElarniHomeState {
               child: OutlinedButton.icon(
                 key: startKey,
                 onPressed: start,
-                icon: const Icon(CupertinoIcons.gauge, size: 17),
+                icon: const Icon(CupertinoIcons.gauge, size: 18),
                 label: Text(l10n.testAll),
               ),
             );
@@ -2564,7 +2567,7 @@ extension _HomePages on _ElarniHomeState {
             key: startKey,
             tooltip: startTip,
             onPressed: start,
-            icon: const Icon(CupertinoIcons.gauge, size: 20),
+            icon: const Icon(CupertinoIcons.gauge, size: 18),
           );
   }
 
@@ -2842,7 +2845,7 @@ extension _HomePages on _ElarniHomeState {
             _subscriptionFavorites
                 ? CupertinoIcons.star_fill
                 : CupertinoIcons.star,
-            size: 16,
+            size: 18,
           ),
           label: Text(l10n.filterFavorites),
         ),
@@ -2930,7 +2933,7 @@ extension _HomePages on _ElarniHomeState {
               key: ValueKey('refresh-subscription:${group.id}'),
               tooltip: l10n.refreshNamed(group.name),
               onPressed: _busy ? null : () => _refreshSubscription(group.id),
-              icon: const Icon(CupertinoIcons.arrow_clockwise, size: 19),
+              icon: const Icon(CupertinoIcons.arrow_clockwise, size: 18),
             ),
           _subscriptionActions(group),
         ],
@@ -3364,7 +3367,7 @@ extension _HomePages on _ElarniHomeState {
         ),
         TextButton.icon(
           onPressed: _markRecording,
-          icon: const Icon(Icons.flag_outlined, size: 18),
+          icon: const Icon(CupertinoIcons.flag, size: 18),
           label: Text(l10n.markProblem),
         ),
       ],

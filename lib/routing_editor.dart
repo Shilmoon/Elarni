@@ -599,7 +599,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           key: const Key('routing-preset:Direct'),
           onPressed: () =>
               controller.isOpen ? controller.close() : controller.open(),
-          icon: const Icon(Icons.add, size: 18),
+          icon: const Icon(CupertinoIcons.plus, size: 18),
           label: Text(l10n.addPreset),
         ),
       ),
@@ -949,7 +949,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                     address: TextEditingController(),
                   )),
                 ),
-                icon: const Icon(Icons.add, size: 18),
+                icon: const Icon(CupertinoIcons.plus, size: 18),
                 label: Text(l10n.addDnsHost),
               ),
             ),
@@ -1091,7 +1091,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                       url: TextEditingController(),
                     )),
                   ),
-            icon: const Icon(Icons.add, size: 18),
+            icon: const Icon(CupertinoIcons.plus, size: 18),
             label: Text(l10n.addList),
           ),
           children: [
@@ -1174,19 +1174,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
   }
 
   @override
-  Widget build(BuildContext context) => DefaultTabController(
-    length: 3,
-    initialIndex: widget.initialSection,
-    child: ListenableBuilder(
-      // Each edit updates the check and the changes.
-      listenable: Listenable.merge([
-        ..._fields.values,
-        ..._geofileFields.values,
-        for (final row in _sources) row.url,
-        for (final row in _hosts) ...[row.host, row.address],
-      ]),
-      builder: (context, _) => _page(context),
-    ),
+  Widget build(BuildContext context) => ListenableBuilder(
+    // Each edit updates the check and the changes.
+    listenable: Listenable.merge([
+      ..._fields.values,
+      ..._geofileFields.values,
+      for (final row in _sources) row.url,
+      for (final row in _hosts) ...[row.host, row.address],
+    ]),
+    builder: (context, _) => _page(context),
   );
 
   Widget _page(BuildContext context) {
@@ -1269,15 +1265,19 @@ class _RoutingEditorState extends State<RoutingEditor> {
           },
         ),
         const SizedBox(height: 4),
-        TabBar(
-          isScrollable: true,
-          tabAlignment: TabAlignment.start,
-          onTap: (index) => setState(() => _section = index),
-          tabs: [
-            Tab(text: l10n.rulesTab),
-            Tab(text: SettingsCategory.dns.label),
-            Tab(text: l10n.settingsAdvanced),
-          ],
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: SegmentSwitch<int>(
+            key: const Key('routing-editor-tabs'),
+            keyPrefix: 'routing-tab',
+            segments: [
+              (value: 0, label: l10n.rulesTab),
+              (value: 1, label: SettingsCategory.dns.label),
+              (value: 2, label: l10n.settingsAdvanced),
+            ],
+            selected: _section,
+            onSelected: (index) => setState(() => _section = index),
+          ),
         ),
         if (_error != null)
           Padding(
