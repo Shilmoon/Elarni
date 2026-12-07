@@ -144,7 +144,7 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
         Text(buildAnnotatedString {
             append(chip.label)
             chip.detail?.let { withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append(" · $it") } }
-        }, Modifier.weight(1f, fill = false), fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }, Modifier.weight(1f, fill = false), fontSize = 12.5.sp, maxLines = if (chip.tail) 2 else 1, overflow = TextOverflow.Ellipsis)
         chip.overlap?.let { overlap ->
             val (background, foreground) = cautionColors()
             Spacer(Modifier.width(5.dp))
@@ -253,12 +253,14 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 
 /** The toolbar of the Routing tab: Import, a refresh of the shown profile's routing data and the menu of what else can be
  *  done to it. Without a shown profile, New profile in the menu's place. */
-@Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, activity: MainActivity,
+@Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, expanded: Boolean, activity: MainActivity,
     navigate: (String, String) -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
     val shown = remember(catalog, viewed) { RoutingShown(catalog, viewed) }.shown
     if (shown == null) {
-        TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
+        if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
             RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
+        } else IconButton({ navigate("route", "") }, enabled = !busy) {
+            RouteIcon("add", tr(R.string.new_profile), MaterialTheme.colorScheme.primary)
         }
         return
     }
@@ -749,8 +751,8 @@ private fun problemOf(route: JSONObject) = when {
     val dns = overview.dns
     @Composable fun Fact(label: String, tag: String, content: @Composable ColumnScope.() -> Unit) =
         Row(Modifier.fillMaxWidth().testTag(tag).padding(top = 4.dp)) {
-            Text(label, Modifier.width(76.dp), style = MaterialTheme.typography.bodyMedium, color = subtle)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
+            Text(label, Modifier.width(76.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
+            Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
         }
     val second = dns.second
     val directNames = second?.let { it.sites.map(::ruleName) + it.lists.map(::listName) } ?: emptyList()

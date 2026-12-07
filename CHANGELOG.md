@@ -307,6 +307,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: pinned the Share servers confirm button and subscription selection bar, matched snackbar and routing change-bar colours to the active theme, prefilled the saved Proxy login, titled share dialogs by content, unwrapped prose in open-source notices, formatted JSON editors in monospace without escaped slashes, highlighted destructive confirmation buttons in red, fixed row spacing, input dialog labels, DNS baseline alignment, clipped Russian and narrow-screen labels, and refined Russian settings wording.
 - Android: localized raw connection, recovery, geofile, approval-risk and shortcut labels, aligned Troubleshooting's Reset connection confirmation and routing profile wording, prevented provider link and DNS host fields from clipping, made long settings choice dialogs scrollable, added loading, failure and empty states for routing cards, server lists and the route table, and added accessibility roles and expand state on clickable rows.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes

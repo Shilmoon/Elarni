@@ -76,6 +76,13 @@ class AndroidUIE2E {
         ui.waitForIdle()
         ui.onNode(match).assertIsDisplayed().performClick()
     }
+    // On a phone-width screen New profile is an icon button with a content description; on wider screens it keeps its text.
+    private fun clickNewProfile() {
+        dismissKeyboard()
+        val match = (hasText("New profile") or hasContentDescription("New profile")) and hasClickAction() and isEnabled()
+        ui.waitUntil(5000) { ui.onAllNodes(match).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(match).assertIsDisplayed().performClick()
+    }
     /** Shows the routing profile [name] on the Routing tab, picked from its sheet; [line] is what the sheet says under the name. */
     private fun viewRouting(name: String, line: String? = null) {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
@@ -207,7 +214,7 @@ class AndroidUIE2E {
 
     @Test fun rawRoutingSaveUsesVisibleTextAndRefreshesForm() {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
-        click("New profile")
+        clickNewProfile()
         click("Advanced")
         ui.onNodeWithText("Profile name").performTextReplacement("JSON fixture")
         saveRoutingEditor()
@@ -700,6 +707,12 @@ class AndroidUIE2E {
             assertEquals("synthetic proxy password", clip.getItemAt(0).text.toString())
             assertTrue(clip.description.extras!!.getBoolean("android.content.extra.IS_SENSITIVE"))
         }
+        // The Proxy login editor opens with the saved username rather than empty.
+        click("Proxy login")
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Username").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasText("Username") and hasSetTextAction()).assertTextContains("proxyuser")
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Allow apps without a login").fetchSemanticsNodes().isNotEmpty() }
         // Dropping the login needs a warning.
         click("Allow apps without a login")
         ui.onNodeWithText("Allow apps without a login?").assertExists()
@@ -2698,7 +2711,7 @@ class AndroidUIE2E {
         ui.onNodeWithContentDescription("Back").performClick()
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
         audit("Routing")
-        click("New profile")
+        clickNewProfile()
         audit("routing editor")
         click("DNS")
         audit("routing editor DNS")

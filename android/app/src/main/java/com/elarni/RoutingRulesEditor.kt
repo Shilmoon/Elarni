@@ -328,7 +328,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         val action = PathAction.valueOf(name)
         var sites by rememberSaveable(name) { mutableStateOf(draft.text(action, false)) }
         var networks by rememberSaveable(name) { mutableStateOf(draft.text(action, true)) }
-        AlertDialog({ asText = null }, title = { Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(tr(R.string.edit_as_text)); Outcome(action) } },
+        AlertDialog({ asText = null }, title = { Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(tr(R.string.edit_as_text), Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis); Outcome(action) } },
             text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(sites, { sites = it }, Modifier.fillMaxWidth().testTag("routing-text-sites"), label = { Text(tr(R.string.domains)) },
                     supportingText = { Text(tr(R.string.domain_rules_hint)) }, minLines = 3, maxLines = 10, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))

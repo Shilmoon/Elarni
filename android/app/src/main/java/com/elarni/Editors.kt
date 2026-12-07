@@ -121,7 +121,7 @@ fun segmentShape(index: Int, count: Int): Shape {
         } } })
 }
 // Like Android's text preferences: the value is the summary and the dialog edits it.
-@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", change: (String) -> Unit) {
+@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", change: (String) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     // The cursor starts after the value, as in Android's EditTextPreference.
@@ -130,7 +130,8 @@ fun segmentShape(index: Int, count: Int): Shape {
         val focus = remember { FocusRequester() }
         AlertDialog(onDismissRequest = { open = false }, title = { Text(title) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus), singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
+                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus),
+                    label = if (label.isEmpty()) null else {{ Text(label) }}, singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
                     keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text, autoCorrectEnabled = false))
                 if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 // The dialog composes in its own window, so focus is requested from inside it.
@@ -159,7 +160,7 @@ fun segmentShape(index: Int, count: Int): Shape {
             trusted.forEach { name ->
                 SettingsTile(name, icon = "wifi", trailing = { IconButton({ save(trusted - name) }, enabled = !busy) { RouteIcon("clear", tr(R.string.remove_name, name)) } })
             }
-            SettingsText(tr(R.string.add_by_name), "", tr(R.string.for_a_network_that_is_not), icon = "add") { typed ->
+            SettingsText(tr(R.string.add_by_name), "", tr(R.string.for_a_network_that_is_not), detail = tr(R.string.for_a_network_that_is_not), icon = "add", label = tr(R.string.network_name)) { typed ->
                 val name = typed.trim()
                 if (name.isNotEmpty() && name !in trusted) save(trusted + name)
             }
@@ -303,7 +304,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             }
             else -> SettingsText(field.title, value, if (field.key == "subscriptionAutoUpdateHours") (if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value))
                 else if (field.key == "updateFeedURL") value.ifEmpty { tr(R.string.off) } else value,
-                field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1) { values[field.key] = it }
+                field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1,
+                label = when (field.key) { "subscriptionAutoUpdateHours" -> tr(R.string.hours); "updateFeedURL" -> tr(R.string.address); else -> "" }) { values[field.key] = it }
         }
     }
     // App-wide addressing; each server's own choice lives in its details.
@@ -405,14 +407,18 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     }
 }
 
-@Composable fun CredentialsEditor(busy: Boolean, activity: MainActivity, done: () -> Unit) {
+@Composable fun CredentialsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     SecureWindow(activity)
-    var user by rememberDraft(activity, "proxy-user") { "" }; var password by rememberDraft(activity, "proxy-password") { "" }
+    val saved = catalog.data.optJSONObject("inboundCredentials")
+    val savedUser = saved?.string("username").orEmpty()
+    val savedPassword = saved?.string("password").orEmpty()
+    var user by rememberDraft(activity, "proxy-user") { savedUser }
+    var password by rememberDraft(activity, "proxy-password") { savedPassword }
     FormColumn {
         TextField(tr(R.string.username), user) { user = it }
         OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
         fun save(move: String? = null) = activity.saveReviewed("credentials", obj("username" to user, "password" to password), move)
-        SaveOnLeave(activity, user.isNotEmpty() || password.isNotEmpty()) { move -> save(move) }
+        SaveOnLeave(activity, user != savedUser || password != savedPassword) { move -> save(move) }
         EditorActions(busy, done, { save() })
     }
 }
@@ -453,7 +459,7 @@ val APP_PRESETS = listOf("discord" to listOf("com.discord" to "Discord"),
         val available = enabled && name in candidates
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("preset-app-$name")
             .toggleable(name in chosen || name in packages, enabled = available, role = Role.Checkbox) { chosen = if (it) chosen + name else chosen - name },
-            verticalAlignment = Alignment.CenterVertically) {
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Checkbox(name in chosen || name in packages, null, enabled = available)
             Text(label, Modifier.weight(1f))
             Text(when { name in packages -> tr(R.string.added); name in installed -> tr(R.string.installed); else -> tr(R.string.not_installed) },
@@ -710,7 +716,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
             confirmButton = { Column(horizontalAlignment = Alignment.End) {
                 TextButton({ leaving = null; save(move, turnOnVpn = true) }, enabled = !busy, modifier = Modifier.testTag("per-app-leave-turn-on")) { Text(tr(R.string.turn_system_vpn_on_and_save)) }
                 // AppUI makes the move as after a save: the editor closes and its draft goes.
-                TextButton({ leaving = null; activity.interaction.leave = move }, modifier = Modifier.testTag("per-app-leave-discard")) { Text(tr(R.string.discard_changes)) }
+                TextButton({ leaving = null; activity.interaction.leave = move }, modifier = Modifier.testTag("per-app-leave-discard"),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard_changes)) }
                 TextButton({ leaving = null }, modifier = Modifier.testTag("per-app-leave-keep")) { Text(tr(R.string.keep_editing)) }
             } })
     }
@@ -873,15 +880,19 @@ fun withSites(text: String, sites: List<String>): String {
     return (current + sites.filter { it !in current }).joinToString("\n")
 }
 
+internal fun prettyJson(value: JSONObject): String =
+    Regex("""\\(.)""").replace(value.toString(2)) { if (it.groupValues[1] == "/") "/" else it.value }
+
 /** The routing profile's JSON, as on the desktop; Rules, DNS and Advanced are in [RoutingRulesEditor]. */
 @Composable fun RoutingJsonEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val original = record?.mapObject("profile") ?: RoutingDraft.DEFAULTS
     val id = record?.string("id") ?: ""
-    var raw by rememberDraft(activity, "routing-json-$id") { original.toString(2) }
+    var raw by rememberDraft(activity, "routing-json-$id") { prettyJson(original) }
     val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
     Column(Modifier.fillMaxSize()) {
         FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
-            TextField(tr(R.string.routing_json), raw, 10) { raw = it }
+            OutlinedTextField(raw, { raw = it }, Modifier.fillMaxWidth(), label = { Text(tr(R.string.routing_json)) }, minLines = 12, maxLines = 22,
+                textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
         }
         Surface {
             Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
@@ -898,7 +909,7 @@ fun withSites(text: String, sites: List<String>): String {
     SecureWindow(activity)
     // A refresh can take the server away, or its provider can start hiding it, while this is open.
     if (catalog.nodeOrNull(id) == null || catalog.configRefusal(id) != null) { EmptyDetail(); return }
-    val original = remember(id) { catalog.node(id).getJSONObject("config").toString(2) }
+    val original = remember(id) { prettyJson(catalog.node(id).getJSONObject("config")) }
     var text by rememberDraft(activity, "node-config-$id") { original }
     FormColumn {
         OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().testTag("node-config-json"), label = { Text("Xray JSON") }, minLines = 12, maxLines = 22,
