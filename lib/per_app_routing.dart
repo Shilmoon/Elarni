@@ -2825,6 +2825,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 ),
             ],
             selected: shown,
+            reselect: true,
             disabled: {
               for (final group in present)
                 if (!enabled || counts[group]! == 0) group,

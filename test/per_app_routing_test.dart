@@ -2100,7 +2100,7 @@ void main() {
       expect(semantics.properties.enabled, enabled, reason: group);
       expect(
         tester.widget<InkWell>(chip(group)).onTap != null,
-        enabled && !selected,
+        enabled,
         reason: group,
       );
     }
@@ -2159,6 +2159,22 @@ void main() {
       expectChip(tester, 'apps', 2, selected: true);
       expectChip(tester, 'services', 1, selected: false);
     });
+
+    testWidgets(
+      'tapping the group a search fell back to keeps it when the search clears',
+      (tester) async {
+        await _showEditor(tester, 'windows', settings, apps: hosted);
+        await _tapAll(tester, ['Add apps']);
+        await enter(tester, 'delivery');
+        expect(rows(tester), ['Delivery Optimization']);
+        expectChip(tester, 'services', 1, selected: true);
+        await tap(tester, chip('services'));
+        await enter(tester, '');
+        expect(rows(tester), ['Delivery Optimization']);
+        expectChip(tester, 'services', 1, selected: true);
+        expectChip(tester, 'apps', 2, selected: false);
+      },
+    );
 
     testWidgets('a search that the chosen group matches stays on it', (
       tester,

@@ -16,12 +16,13 @@ import 'server_browser_test.dart'
     show NoticeControl, closedGroups, countryFixture, server;
 import 'support/subscriptions_page.dart';
 
-PingResult reply(String id, {int latency = 30}) => PingResult(
-  nodeId: id,
-  status: 'success',
-  latencyMs: latency,
-  timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
-);
+PingResult reply(String id, {int latency = 30, Duration age = Duration.zero}) =>
+    PingResult(
+      nodeId: id,
+      status: 'success',
+      latencyMs: latency,
+      timestamp: DateTime.now().subtract(age).millisecondsSinceEpoch / 1000,
+    );
 
 Future<void> openServers(WidgetTester tester, String id, String name) async {
   await tester.tap(find.byKey(const Key('nav-subscriptions')));
@@ -405,6 +406,56 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('tapping the active favorites filter refreshes stale probes', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final fixture = countryFixture();
+    const favorites = {'nl-trojan', 'unknown'};
+    final control = NoticeControl()
+      ..snapshot = SubscriptionSnapshot(
+        selectedNodeId: fixture.selectedNodeId,
+        subscriptions: [
+          for (final group in fixture.subscriptions)
+            SubscriptionGroup(
+              id: group.id,
+              name: group.name,
+              status: group.status,
+              nodes: [
+                for (final node in group.nodes)
+                  SubscriptionNode(
+                    id: node.id,
+                    name: node.name,
+                    protocol: node.protocol,
+                    transport: node.transport,
+                    security: node.security,
+                    selected: node.selected,
+                    favorite: favorites.contains(node.id),
+                  ),
+              ],
+            ),
+        ],
+      );
+    control.onPing = (id) async => reply(
+      id,
+      age: id == 'nl-trojan' ? const Duration(minutes: 6) : Duration.zero,
+    );
+    closedGroups(tester, ['daily:NL', 'travel:NL']);
+    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('server-filter:favorites')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('node:nl-trojan')), findsOneWidget);
+    control.pingCalls.clear();
+    control.onPing = (id) async => reply(id);
+    await tester.tap(find.byKey(const ValueKey('server-filter:favorites')));
+    await tester.pumpAndSettle();
+    expect(control.pingCalls.map((call) => call.nodeId), ['nl-trojan']);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'every group starts open, and a closed one stays closed after a restart',

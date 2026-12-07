@@ -473,6 +473,7 @@ class SegmentSwitch<T> extends StatelessWidget {
     required this.onSelected,
     required this.keyPrefix,
     this.disabled = const <Never>{},
+    this.reselect = false,
   });
 
   final List<({T value, String label})> segments;
@@ -480,6 +481,7 @@ class SegmentSwitch<T> extends StatelessWidget {
   final ValueChanged<T> onSelected;
   final String keyPrefix;
   final Set<T> disabled;
+  final bool reselect;
 
   static String _name(Object? value) => value is Enum ? value.name : '$value';
 
@@ -501,7 +503,7 @@ class SegmentSwitch<T> extends StatelessWidget {
               : Colors.transparent,
           child: InkWell(
             key: ValueKey('$keyPrefix:${_name(segment.value)}'),
-            onTap: isSelected || isDisabled
+            onTap: isDisabled || (isSelected && !reselect)
                 ? null
                 : () => onSelected(segment.value),
             child: Container(

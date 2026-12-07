@@ -3287,6 +3287,7 @@ extension _HomePages on _ElarniHomeState {
                 (value: 'country', label: l10n.filterByCountry),
               ],
               selected: _nodeFilter,
+              reselect: true,
               onSelected: (value) {
                 _set(() => _nodeFilter = value);
                 // These lists show servers that the groups of All may hide,
