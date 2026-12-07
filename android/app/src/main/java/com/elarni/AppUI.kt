@@ -60,6 +60,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -416,7 +417,12 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 "backupSupport" -> BackupSupportScreen(state, activity, ::navigate)
                                 "shortcuts" -> SettingsColumn {
                                     SettingsGroup {
-                                        listOf("connect", "disconnect", "toggle", "status").forEach { action -> SettingsTile(tr(R.string.copy_link, action), "elarni://$action") { activity.copy("elarni://$action") } }
+                                        listOf(
+                                            "connect" to R.string.copy_connect_link,
+                                            "disconnect" to R.string.copy_disconnect_link,
+                                            "toggle" to R.string.copy_toggle_link,
+                                            "status" to R.string.copy_status_link,
+                                        ).forEach { (action, label) -> SettingsTile(tr(label), "elarni://$action") { activity.copy("elarni://$action") } }
                                     }
                                     SettingsGroup(tr(R.string.automation_apps), tr(R.string.with_let_other_apps_control_the, activity.packageName) +
                                         tr(R.string.receiver_com_elarni_remotecontrol_with_the) +
@@ -466,7 +472,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                 Text(tr(R.string.this_download_needs_your_approval_before))
                 // "chain" holds approval fingerprints; the core names each hop's origin beside them.
                 warning.strings("destinations").forEach { Text(it) }
-                warning.strings("riskCodes").forEach { Text(it.replace('_', ' ')) }
+                warning.strings("riskCodes").forEach { code -> Text(approvalRiskRes(code)?.let(::tr) ?: code.replace('_', ' ')) }
             } }, confirmButton = { TextButton({ activity.run(if (warning.string("mode") == "resource") "approveResource" else "approveSource", obj("token" to warning.getString("token"))) }, enabled = !state.busy) { Text(tr(R.string.approve_destination)) } },
             dismissButton = { TextButton({ activity.run("reject") }, enabled = !state.busy) { Text(tr(R.string.cancel)) } }) }
         activity.interaction.share?.let { result -> ShareDialog(result, activity) { activity.interaction.share = null } }
@@ -826,7 +832,7 @@ fun updatedAgo(seconds: Double): String = when {
                                     IconButton({ menu = true }) { RouteIcon("more", tr(R.string.server_actions)) }
                                     DropdownMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text(tr(R.string.details)) }, { menu = false; navigate("node", node.string("id")) })
-                                        DropdownMenuItem({ Text(if (node.optBoolean("favorite")) tr(R.string.remove_favorite) else tr(R.string.favorite)) }, { menu = false; activity.run("favorite", obj("id" to node.string("id"), "value" to !node.optBoolean("favorite"))) }, enabled = !state.busy)
+                                        DropdownMenuItem({ Text(if (node.optBoolean("favorite")) tr(R.string.remove_favorite) else tr(R.string.add_favorite)) }, { menu = false; activity.run("favorite", obj("id" to node.string("id"), "value" to !node.optBoolean("favorite"))) }, enabled = !state.busy)
                                         if (node.string("format") != "telegram") DropdownMenuItem({ Text(tr(R.string.test_server)) }, { menu = false; activity.testServers(listOf(node.string("id"))) }, enabled = !state.busy)
                                         if (node.string("format") != "telegram") DropdownMenuItem({ Text(tr(R.string.check_exit)) }, { menu = false; activity.checkExit(node.string("id")) }, enabled = !state.busy)
                                         DropdownMenuItem({ Text(tr(R.string.share)) }, { menu = false; activity.run("share", obj("id" to node.string("id"))) { activity.interaction.share = it } }, enabled = !state.busy)
@@ -859,7 +865,9 @@ fun updatedAgo(seconds: Double): String = when {
                             },
                             trailingContent = { RouteIcon(if (isOpen) "collapse" else "expand") },
                             colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-                            modifier = Modifier.clip(segmentShape(0, count)).testTag("country-$key").clickable { toggle(key) })
+                            modifier = Modifier.clip(segmentShape(0, count)).testTag("country-$key")
+                                .semantics { stateDescription = tr(if (isOpen) R.string.state_expanded else R.string.state_collapsed) }
+                                .clickable(role = Role.Button) { toggle(key) })
                     } }
                     if (isOpen) serverItems(entries, 1, count, provider)
                 }
@@ -891,7 +899,11 @@ fun updatedAgo(seconds: Double): String = when {
                     if (isOpen) groups.forEach { countryItems(it, provider = false) }
                 }
                 byCountry.forEach { countryItems(it, provider = sourceId.isEmpty()) }
-                if (rows.isEmpty()) item { Text(tr(R.string.no_servers_match_this_filter), Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (rows.isEmpty()) item {
+                    val hasServers = sources.any { it.objects("nodes").isNotEmpty() }
+                    val hasFavorites = sources.any { s -> s.objects("nodes").any { it.optBoolean("favorite") } }
+                    Text(tr(serverListEmptyRes(filter, search, country, hasServers, hasFavorites)), Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 item { Row(Modifier.fillMaxWidth().padding(24.dp)) {
                     Text(if (search.isNotEmpty()) tr(R.string.search_results) else when (filter) { "favorites" -> tr(R.string.favorites); "country" -> tr(R.string.by_country); else -> tr(R.string.all_servers) }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(trPlural(R.plurals.server_count, rows.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1127,9 +1139,9 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                     } })
             }
         }
-        // Provider links sit side by side, like the action buttons on Android's App info.
-        if (links.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            links.forEach { (title, url) -> FilledTonalButton({ activity.openURL(url) }, Modifier.weight(1f).heightIn(min = 48.dp)) { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) } }
+        // Provider links sit side by side, wrapping when a title does not fit.
+        if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            links.forEach { (title, url) -> FilledTonalButton({ activity.openURL(url) }, Modifier.heightIn(min = 48.dp)) { Text(title) } }
         }
         SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity) }
         SettingsGroup {
@@ -1320,7 +1332,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             if (provider.isNotEmpty()) SettingsTile(tr(R.string.provider), (catalog.sources.firstOrNull { it.string("id") == provider }?.string("name") ?: tr(R.string.unavailable)) + if (route.optBoolean("edited")) " · " + tr(R.string.local_override) else "")
         }
         SettingsGroup {
-            SettingsTile(tr(R.string.edit_rules_and_dns), icon = "settings", enabled = !busy) { navigate("route", id) }
+            SettingsTile(tr(R.string.edit_routing_and_dns), icon = "settings", enabled = !busy) { navigate("route", id) }
             SettingsTile(tr(R.string.edit_json), icon = "code", enabled = !busy) { navigate("routeJSON", id) }
             SettingsTile(tr(R.string.share_routing_profile), enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
             SettingsTile(tr(R.string.duplicate), enabled = !busy) { activity.run("duplicateRouting", obj("id" to id)) }
@@ -1341,7 +1353,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             }
         }
         SettingsGroup(tr(R.string.routing_data), route.strings("skippedGeodata").takeIf { it.isNotEmpty() }?.let { tr(R.string.direct_block_and_domestic_dns_rules, it.joinToString(", ")) }.orEmpty()) {
-            SettingsTile(tr(R.string.status), route.string("geofileStatus", tr(R.string.not_downloaded)))
+            val geoStatus = route.string("geofileStatus")
+            SettingsTile(tr(R.string.status), geofileStatusRes(geoStatus)?.let(::tr) ?: geoStatus)
             if (!route.isNull("geofileError")) SettingsTile(errorMessage(route.string("geofileError")), titleColor = MaterialTheme.colorScheme.error)
             route.objects("geofiles").forEach { file ->
                 SettingsTile(file.string("name", tr(R.string.file)), listOfNotNull(file.string("source", tr(R.string.not_configured)), if (file.has("bytes")) bytes(file.optLong("bytes")) else null, if (file.has("updatedAt")) date(file.optDouble("updatedAt")) else tr(R.string.never)).joinToString("\n"),
@@ -1361,7 +1374,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             SettingsTile(tr(R.string.refresh_lists), icon = "refresh", enabled = !busy) { activity.run("refreshManaged", obj("id" to id)) }
         }
         SettingsGroup {
-            if (provider.isNotEmpty() || route.optBoolean("edited")) SettingsTile(if (provider.isNotEmpty()) tr(R.string.reset_to_provider_version) else tr(R.string.reset_to_original), enabled = !busy) { reset = true }
+            if (provider.isNotEmpty() || route.optBoolean("edited")) SettingsTile(if (provider.isNotEmpty()) tr(R.string.reset_to_subscription_version) else tr(R.string.reset_to_original), enabled = !busy) { reset = true }
             SettingsTile(tr(R.string.delete_routing_profile), enabled = !busy, titleColor = MaterialTheme.colorScheme.error) { confirm(tr(R.string.delete_this_routing_profile), tr(R.string.subscriptions_using_it_return_to_their)) { activity.run("deleteRouting", obj("id" to id)) { navigate("", "") } } }
         }
     }
@@ -1388,26 +1401,32 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
+// The reset stops a running tunnel, so it waits until the connection is down.
+internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy && connection !in listOf("connected", "connecting", "paused", "disconnecting")
+
+@Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "") {
+    var confirm by rememberSaveable { mutableStateOf(false) }
+    SettingsTile(tr(R.string.reset_connection), summary, enabled = resetConnectionAllowed(state.connection, state.busy), titleColor = MaterialTheme.colorScheme.error) { confirm = true }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(tr(R.string.reset_connection_2)) },
+        text = { Text(tr(R.string.automatic_recovery_will_stop_your_saved)) },
+        confirmButton = { TextButton({ confirm = false; activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } }) { Text(tr(R.string.reset)) } },
+        dismissButton = { TextButton({ confirm = false }) { Text(tr(R.string.cancel)) } })
+}
+
 @Composable private fun BackupSupportScreen(state: AppState, activity: MainActivity, navigate: (String, String) -> Unit) {
     val active = state.connection in listOf("connected", "connecting", "paused", "disconnecting")
-    var repair by remember { mutableStateOf(false) }
     SettingsColumn {
         SettingsGroup(tr(R.string.encrypted_backup), tr(R.string.backups_contain_subscriptions_servers_and_routing)) {
             SettingsTile(tr(R.string.create_encrypted_backup), enabled = !state.busy) { navigate("backup", "") }
             SettingsTile(tr(R.string.restore_backup), tr(R.string.replaces_the_catalog_disables_automatic_recovery), enabled = !state.busy && !active) { activity.pick("restore") }
         }
         SettingsGroup(tr(R.string.connection_repair)) {
-            SettingsTile(tr(R.string.reset_connection), tr(R.string.stops_automatic_recovery_and_clears_the),
-                enabled = !state.busy && !active, titleColor = MaterialTheme.colorScheme.error) { repair = true }
+            ResetConnectionTile(state, activity, tr(R.string.stops_automatic_recovery_and_clears_the))
             SettingsTile(tr(R.string.troubleshooting)) { navigate("diagnostics", "") }
             SettingsTile(tr(R.string.logs), tr(R.string.the_core_s_own_messages_with)) { navigate("logs", "") }
             SettingsTile(tr(R.string.export_diagnostics), enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
         }
     }
-    if (repair) AlertDialog(onDismissRequest = { repair = false }, title = { Text(tr(R.string.reset_connection_2)) },
-        text = { Text(tr(R.string.automatic_recovery_will_stop_your_saved)) },
-        confirmButton = { TextButton({ repair = false; activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } }) { Text(tr(R.string.reset)) } },
-        dismissButton = { TextButton({ repair = false }) { Text(tr(R.string.cancel)) } })
 }
 
 @Composable private fun NoticesScreen(activity: MainActivity) {
@@ -1473,17 +1492,68 @@ fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean
     val code = result.string("error")
     return code !in pingNotRun && !code.startsWith("invalid_") && !code.startsWith("storage_")
 }
-fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> tr(R.string.direct_tcp); "icmp" -> tr(R.string.direct_icmp); "activeProxy" -> tr(R.string.active_proxy); else -> "proxy" }
+internal fun connectionStatusRes(connection: String): Int? = when (connection) {
+    "connected" -> R.string.connected
+    "connecting" -> R.string.connecting_2
+    "paused" -> R.string.paused
+    "disconnecting" -> R.string.disconnecting_2
+    "failed" -> R.string.connection_failed
+    "disconnected" -> R.string.disconnected
+    else -> null
+}
+
+internal fun recoveryStatusRes(status: String): Int? = when (status) {
+    "disabled" -> R.string.disabled
+    "stopped" -> R.string.recovery_stopped
+    "healthy" -> R.string.recovery_healthy
+    "retrying" -> R.string.recovery_retrying
+    "exhausted" -> R.string.recovery_exhausted
+    else -> null
+}
+
+internal fun geofileStatusRes(status: String): Int? = when (status) {
+    "" -> R.string.not_downloaded
+    "ready" -> R.string.geofile_status_ready
+    "pending" -> R.string.geofile_status_pending
+    "failed" -> R.string.failed
+    else -> null
+}
+
+internal fun approvalRiskRes(code: String): Int? = when (code) {
+    "cleartext_http" -> R.string.risk_cleartext_http
+    "loopback_target" -> R.string.risk_loopback_target
+    "private_target" -> R.string.risk_private_target
+    else -> null
+}
+
+internal fun pingScopeRes(protocol: String): Int = when (protocol) {
+    "tcp" -> R.string.direct_tcp
+    "icmp" -> R.string.direct_icmp
+    "activeProxy" -> R.string.active_proxy
+    else -> R.string.proxy_scope
+}
+
+internal fun serverListEmptyRes(filter: String, search: String, country: String, hasServers: Boolean, hasFavorites: Boolean): Int = when {
+    filter == "favorites" && !hasFavorites -> R.string.no_favorites_yet
+    !hasServers && filter != "favorites" && search.isEmpty() && country.isEmpty() -> R.string.no_servers
+    else -> R.string.no_servers_match_this_filter
+}
+
+fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
 
 @Composable private fun DiagnosticsScreen(page: String, state: AppState, activity: MainActivity, navigate: (String, String) -> Unit, reset: () -> Unit) {
     var info by remember(page) { mutableStateOf<JSONObject?>(null) }
-    fun refresh() { activity.run(if (page == "diagnostics") "read" else page) { info = it } }
+    var loadFailed by remember(page) { mutableStateOf(false) }
+    fun refresh() {
+        loadFailed = false
+        activity.run(if (page == "diagnostics") "read" else page, failed = { loadFailed = true }) { info = it; loadFailed = false }
+    }
     LaunchedEffect(page) { refresh() }
     SettingsColumn {
         if (page == "diagnostics") {
             SettingsGroup {
-                SettingsTile(tr(R.string.connection_2), state.connection)
-                SettingsTile(tr(R.string.connection_recovery), state.automationStatus)
+                SettingsTile(tr(R.string.connection_2), connectionStatusRes(state.connection)?.let(::tr) ?: state.connection)
+                SettingsTile(tr(R.string.connection_recovery), recoveryStatusRes(state.automationStatus)?.let(::tr) ?: state.automationStatus)
                 if (state.whitelistMode) SettingsTile(tr(R.string.whitelist_mode_russian_entry_servers_first))
                 // As on the error's snackbar: only an unreadable catalog needs it.
                 val unreadable = state.error in Repository.unreadable && activity.repository.catalogUnreadable
@@ -1503,7 +1573,7 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
             SettingsGroup {
                 SettingsTile(tr(R.string.retry_selected_server), enabled = !state.busy) { activity.connect() }
                 SettingsTile(tr(R.string.check_selected_server)) { navigate("ping", Catalog(state.catalog).selected) }
-                SettingsTile(tr(R.string.reset_connection), enabled = !state.busy) { activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } }
+                ResetConnectionTile(state, activity)
                 SettingsTile(tr(R.string.open_android_vpn_settings)) { activity.vpnSettings() }
             }
             SettingsGroup(tr(R.string.recent_issues)) {
@@ -1522,7 +1592,11 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
             }
         } else {
             val value = info
-            if (value == null) Text(tr(R.string.loading), Modifier.padding(horizontal = 20.dp))
+            if (value == null) Text(
+                tr(if (loadFailed) R.string.could_not_load_try_again else R.string.loading),
+                Modifier.padding(horizontal = 20.dp),
+                color = if (loadFailed) MaterialTheme.colorScheme.error else Color.Unspecified,
+            )
             else if (page == "systemInfo") {
                 SettingsGroup { listOf("platform" to tr(R.string.system), "sdk" to tr(R.string.api_level), "device" to tr(R.string.device), "app" to "Elarni", "core" to "Xray", "cores" to tr(R.string.cpu_cores)).forEach { (key, title) -> SettingsTile(title, value.opt(key).toString()) } }
                 SettingsGroup {
@@ -1537,10 +1611,14 @@ fun pingScope(result: JSONObject) = when (result.string("protocol")) { "tcp" -> 
                     SettingsTile(tr(R.string.export_diagnostics)) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
                     SettingsTile(tr(R.string.licenses_and_notices)) { navigate("notices", "") }
                 }
-            } else value.objects("networks").forEach { network ->
-                SettingsGroup("${network.string("interface")} · ${if (network.optBoolean("vpn")) "VPN" else tr(R.string.physical_network)}") {
-                    network.objects("routes").forEach { SettingsTile(it.string("destination") + it.string("gateway").takeIf { address -> address.isNotEmpty() }?.let { address -> tr(R.string.route_via, address) }.orEmpty()) }
-                    SettingsTile(tr(R.string.dns_label), network.strings("dns").joinToString().ifEmpty { tr(R.string.none) })
+            } else {
+                val networks = value.objects("networks")
+                if (networks.isEmpty()) SettingsGroup { SettingsTile(tr(R.string.none)) }
+                else networks.forEach { network ->
+                    SettingsGroup("${network.string("interface")} · ${if (network.optBoolean("vpn")) "VPN" else tr(R.string.physical_network)}") {
+                        network.objects("routes").forEach { SettingsTile(it.string("destination") + it.string("gateway").takeIf { address -> address.isNotEmpty() }?.let { address -> tr(R.string.route_via, address) }.orEmpty()) }
+                        SettingsTile(tr(R.string.dns_label), network.strings("dns").joinToString().ifEmpty { tr(R.string.none) })
+                    }
                 }
             }
             SettingsGroup { SettingsTile(tr(R.string.refresh_status), enabled = !state.busy, onClick = ::refresh) }

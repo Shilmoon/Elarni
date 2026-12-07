@@ -311,6 +311,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: localized raw connection, recovery, geofile, approval-risk and shortcut labels, aligned Troubleshooting's Reset connection confirmation and routing profile wording, prevented provider link and DNS host fields from clipping, made long settings choice dialogs scrollable, added loading, failure and empty states for routing cards, server lists and the route table, and added accessibility roles and expand state on clickable rows.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
   now check the new one: a share confirms in its dialog, a save whose key is gone reports

@@ -91,7 +91,7 @@ import org.json.JSONObject
     modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp), trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
     val alpha = if (enabled) 1f else 0.38f
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-        .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else modifier)
+        .then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         if (icon.isNotEmpty()) RouteIcon(icon, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -115,7 +115,7 @@ fun segmentShape(index: Int, count: Int): Shape {
     var open by rememberSaveable { mutableStateOf(false) }
     SettingsTile(title, labels.getOrNull(choices.indexOf(selected)) ?: selected, enabled = enabled, modifier = Modifier.clickable(enabled = enabled, role = Role.DropdownList) { open = true }, below = below)
     if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(title) }, confirmButton = {}, dismissButton = { TextButton({ open = false }) { Text(tr(R.string.cancel)) } },
-        text = { Column(Modifier.selectableGroup()) { choices.forEachIndexed { index, value ->
+        text = { Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) { choices.forEachIndexed { index, value ->
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(value == selected, role = Role.RadioButton) { open = false; change(value) },
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 RadioButton(value == selected, null); Text(labels.getOrElse(index) { value }, style = MaterialTheme.typography.bodyLarge)

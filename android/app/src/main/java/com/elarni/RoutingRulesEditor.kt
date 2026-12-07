@@ -551,9 +551,11 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
         delay(150)
         meaning = typed to withContext(Dispatchers.IO) { runCatching { RoutingExplain.meaning(RoutingExplain.describeRequest(typed, files)) { Native.domain("routingDescribe", it) } }.getOrNull() }
     }
-    val lists by produceState<PathLists?>(null, files.toString()) {
-        value = withContext(Dispatchers.IO) { runCatching { RoutingExplain.lists(RoutingExplain.listsRequest(files)) { Native.domain("routingLists", it) } }.getOrNull() }
+    val listsState by produceState<Pair<Boolean, PathLists?>>(false to null, files.toString()) {
+        value = false to null
+        value = true to withContext(Dispatchers.IO) { runCatching { RoutingExplain.lists(RoutingExplain.listsRequest(files)) { Native.domain("routingLists", it) } }.getOrNull() }
     }
+    val (listsDone, lists) = listsState
     // The lists already in a group, by rule.
     val used = remember(draft) { PathAction.entries.flatMap { group -> draft.rules(group).map { it to group } }.toMap() }
     fun addTyped() {
@@ -600,7 +602,8 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 Button(::addTyped, Modifier.align(Alignment.End).testTag("routing-add-confirm"), enabled = typed.isNotEmpty()) { Text(tr(R.string.add_rule)) }
             }
         }
-        if (lists != null && lists?.sites == null && lists?.networks == null) item(key = "unread") { Subtle(tr(R.string.lists_not_read), Modifier.padding(top = 12.dp)) }
+        if (listsDone && lists == null) item(key = "failed") { Text(tr(R.string.could_not_load_try_again), Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodyMedium, color = scheme.error) }
+        else if (lists != null && lists.sites == null && lists.networks == null) item(key = "unread") { Subtle(tr(R.string.lists_not_read), Modifier.padding(top = 12.dp)) }
         for ((kind, found) in listOf("sites" to sites, "networks" to networks)) {
             if (found.isEmpty()) continue
             item(key = "header:$kind") {
@@ -686,10 +689,10 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                         if (added.isNotEmpty()) update(draft.dnsSites(sites + added.filter { it !in sites }))
                         siteAdd = ""
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(siteAdd, { siteAdd = it }, Modifier.weight(1f).testTag("routing-dns-add-field"), label = { Text(tr(R.string.dns_add_site_hint)) }, singleLine = true,
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(siteAdd, { siteAdd = it }, Modifier.fillMaxWidth().testTag("routing-dns-add-field"), label = { Text(tr(R.string.dns_add_site_hint)) }, singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done, autoCorrectEnabled = false))
-                        FilledTonalButton(::addSites, Modifier.testTag("routing-dns-add"), enabled = !busy && siteAdd.isNotBlank()) { Text(tr(R.string.add_rule)) }
+                        FilledTonalButton(::addSites, Modifier.align(Alignment.End).testTag("routing-dns-add"), enabled = !busy && siteAdd.isNotBlank()) { Text(tr(R.string.add_rule)) }
                     }
                 }
             }
@@ -697,11 +700,14 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
         EditorSection(tr(R.string.dns_fixed_addresses), tr(R.string.dns_fixed_hint), tag = "routing-dns-hosts") {
             draft.hosts.forEachIndexed { index, (host, address) ->
                 fun row(value: Pair<String, String>) = update(draft.hosts(draft.hosts.mapIndexed { at, it -> if (at == index) value else it }))
+                if (index > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(host, { row(it to address) }, Modifier.weight(1f).testTag("routing-host:$index"), label = { Text(tr(R.string.hostname)) }, singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
-                    OutlinedTextField(address, { row(host to it) }, Modifier.weight(1f).testTag("routing-host-address:$index"), label = { Text(tr(R.string.ipv4_or_ipv6_address)) }, singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(host, { row(it to address) }, Modifier.fillMaxWidth().testTag("routing-host:$index"), label = { Text(tr(R.string.hostname)) }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+                        OutlinedTextField(address, { row(host to it) }, Modifier.fillMaxWidth().testTag("routing-host-address:$index"), label = { Text(tr(R.string.ipv4_or_ipv6_address)) }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+                    }
                     IconButton({ update(draft.hosts(draft.hosts.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-host-remove:$index"), enabled = !busy) {
                         RouteIcon("close", tr(R.string.remove_host), scheme.onSurfaceVariant, 18.dp)
                     }
