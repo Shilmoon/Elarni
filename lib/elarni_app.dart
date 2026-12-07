@@ -2052,11 +2052,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          title,
-                          style: Theme.of(context).textTheme.headlineMedium
-                              ?.copyWith(fontWeight: FontWeight.w600),
-                        ),
+                        Text(title, style: elarniTitleStyle(context)),
                         if (caption != null)
                           Padding(
                             padding: const EdgeInsets.only(top: 2),

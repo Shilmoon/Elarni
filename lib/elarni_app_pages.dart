@@ -679,15 +679,8 @@ extension _HomePages on _ElarniHomeState {
     Widget heading(String text, {String? help}) => Padding(
       padding: const EdgeInsets.only(top: 20, bottom: 6),
       child: DefaultTextStyle.merge(
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          letterSpacing: .5,
-          color: scheme.onSurfaceVariant,
-        ),
-        child: help == null
-            ? Text(text.toUpperCase())
-            : ElarniHelpLabel(text.toUpperCase(), help: help),
+        style: elarniGroupStyle(context),
+        child: help == null ? Text(text) : ElarniHelpLabel(text, help: help),
       ),
     );
     List<Widget> divided(List<Widget> rows) => [
@@ -1210,14 +1203,10 @@ extension _HomePages on _ElarniHomeState {
     bool severe = false,
     bool progress = false,
   }) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final (foreground, background) = severe
-        ? dark
-              ? (const Color(0xfffca5a5), const Color(0xff492326))
-              : (const Color(0xff991b1b), const Color(0xfffee2e2))
-        : dark
-        ? (const Color(0xfffde047), const Color(0xff453810))
-        : (const Color(0xff854d0e), const Color(0xfffef9c3));
+    final (foreground, background) = statusToneColors(
+      context,
+      severe ? StatusTone.bad : StatusTone.warning,
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
       child: Semantics(

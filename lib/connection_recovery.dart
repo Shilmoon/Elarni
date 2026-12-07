@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'connection_support.dart';
+import 'elarni_widgets.dart';
 import 'server_locations.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart';
@@ -487,12 +488,7 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
           if (note != null) ...[const SizedBox(height: 12), Text(note)],
           if (_enabled) ...[
             const SizedBox(height: 16),
-            Text(
-              l10n.recoveryIfDrops,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: s.onSurfaceVariant,
-              ),
-            ),
+            Text(l10n.recoveryIfDrops, style: elarniGroupStyle(context)),
             const SizedBox(height: 8),
             _planCard(s, subtle, policyUnsupported),
             if (_backups.isNotEmpty) ...[
@@ -586,7 +582,7 @@ Future<List<String>?> _showBackupPicker(
               ],
               for (final (name, nodes) in sections) ...[
                 const SizedBox(height: 12),
-                Text(name, style: Theme.of(context).textTheme.labelLarge),
+                Text(name, style: elarniGroupStyle(context)),
                 for (final n in nodes)
                   CheckboxListTile(
                     key: ValueKey('backup:${n.id}'),

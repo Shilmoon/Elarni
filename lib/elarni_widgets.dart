@@ -51,6 +51,11 @@ ThemeData elarniTheme({
     scaffoldBackgroundColor: surface,
     visualDensity: VisualDensity.standard,
   );
+  final titleLarge = base.textTheme.titleLarge?.copyWith(
+    fontSize: 20,
+    fontWeight: FontWeight.w600,
+    color: scheme.onSurface,
+  );
   return base.copyWith(
     textTheme: base.textTheme.copyWith(
       bodyLarge: base.textTheme.bodyLarge?.copyWith(fontSize: 15),
@@ -59,10 +64,7 @@ ThemeData elarniTheme({
         fontSize: 16,
         fontWeight: FontWeight.w500,
       ),
-      titleLarge: base.textTheme.titleLarge?.copyWith(
-        fontSize: 22,
-        fontWeight: FontWeight.w600,
-      ),
+      titleLarge: titleLarge,
     ),
     appBarTheme: AppBarTheme(
       backgroundColor: scheme.surfaceContainerLow,
@@ -156,6 +158,7 @@ ThemeData elarniTheme({
     dialogTheme: DialogThemeData(
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
+      titleTextStyle: titleLarge,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
     menuTheme: MenuThemeData(
@@ -185,6 +188,27 @@ ThemeData elarniTheme({
     ),
   );
 }
+
+/// Page and dialog titles: 20 / w600, onSurface.
+TextStyle elarniTitleStyle(BuildContext context) => TextStyle(
+  fontSize: 20,
+  fontWeight: FontWeight.w600,
+  color: Theme.of(context).colorScheme.onSurface,
+);
+
+/// Card, step, panel and settings section headings: 15 / w600, onSurface.
+TextStyle elarniSectionStyle(BuildContext context) => TextStyle(
+  fontSize: 15,
+  fontWeight: FontWeight.w600,
+  color: Theme.of(context).colorScheme.onSurface,
+);
+
+/// Group and sub-list headings: 12.5 / w600, onSurfaceVariant.
+TextStyle elarniGroupStyle(BuildContext context) => TextStyle(
+  fontSize: 12.5,
+  fontWeight: FontWeight.w600,
+  color: Theme.of(context).colorScheme.onSurfaceVariant,
+);
 
 enum DesktopPage { home, subscriptions, routing, settings }
 
@@ -320,7 +344,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                     ),
                     shape: WidgetStatePropertyAll(
                       RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(5),
+                        borderRadius: BorderRadius.circular(6),
                       ),
                     ),
                   ),
@@ -532,9 +556,16 @@ class _ElarniHelpLabelState extends State<ElarniHelpLabel> {
         message: widget.help,
         child: IconButton(
           onPressed: () => _tooltip.currentState?.ensureTooltipVisible(),
+          style: IconButton.styleFrom(
+            minimumSize: const Size(24, 24),
+            fixedSize: const Size(24, 24),
+            padding: EdgeInsets.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            visualDensity: VisualDensity.compact,
+          ),
           icon: Icon(
             CupertinoIcons.question_circle,
-            size: 18,
+            size: 16,
             semanticLabel: l10n.helpFor(widget.title),
           ),
         ),
@@ -644,10 +675,7 @@ class ElarniSettingsSection extends StatelessWidget {
     padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
     child: Semantics(
       header: true,
-      child: Text(
-        title,
-        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-      ),
+      child: Text(title, style: elarniSectionStyle(context)),
     ),
   );
 }
@@ -769,12 +797,8 @@ class ElarniSettings extends StatelessWidget {
                   child: Semantics(
                     header: true,
                     child: Text(
-                      found.label.toUpperCase(),
-                      style: TextStyle(
-                        fontSize: 12,
-                        letterSpacing: .6,
-                        color: scheme.onSurfaceVariant,
-                      ),
+                      found.label,
+                      style: elarniGroupStyle(context),
                     ),
                   ),
                 ),
@@ -783,14 +807,11 @@ class ElarniSettings extends StatelessWidget {
             ] else ...[
               if (help case final help?)
                 DefaultTextStyle.merge(
-                  style: Theme.of(context).textTheme.titleLarge,
+                  style: elarniTitleStyle(context),
                   child: ElarniHelpLabel(category.label, help: help),
                 )
               else
-                Text(
-                  category.label,
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
+                Text(category.label, style: elarniTitleStyle(context)),
               const SizedBox(height: 24),
               ...children,
             ],
@@ -867,10 +888,7 @@ class ElarniSettings extends StatelessWidget {
                           header: true,
                           child: Text(
                             group.key,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: scheme.onSurfaceVariant,
-                            ),
+                            style: elarniGroupStyle(context),
                           ),
                         ),
                       ),
@@ -1238,7 +1256,7 @@ class ProtocolTag extends StatelessWidget {
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(4),
+          borderRadius: BorderRadius.circular(6),
         ),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -1392,7 +1410,7 @@ class DetailNotice extends StatelessWidget {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: background,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
