@@ -8,6 +8,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - Desktop Settings > Server tests now uses standard settings rows and a Server list action row, Routing sub-pages use a single top back link and title, the Troubleshoot dialog caps at 548 px with a two-column action grid, and dropdown menus cap at nine rows with a Servers heading in per-app target menus.
 - Desktop dark-theme selected controls now use higher-contrast fills and text, tooltips match the theme, side navigation uses an outlined Home icon, transient messages appear at top centre, and the Routing viewing banner uses a neutral info box.
+- Desktop labels now use one consistent name for the same action or dialog across English and Russian ("Contact provider", "Paste from clipboard", "Download options", "Proxy login", "SOCKS5 and HTTP ports", "Edit", "Close", and "Save and enable").
 - Desktop headings and icons use one set of sizes; the routing editor's tabs and the per-app presets use the same choice control as the rest of the app.
 - Desktop dialogs, labels and monospace text follow the single element style (confirmations are no wider than 480 px; labels sit above their fields; JSON, logs and the route table use one monospace font).
 - Desktop on/off settings now consistently use a single compact switch control (`ElarniSwitch`) across Settings, Routing, App rule details, and Connection recovery, keeping checkboxes for multi-item pickers only.

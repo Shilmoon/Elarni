@@ -1014,7 +1014,7 @@ extension _HomePages on _ElarniHomeState {
           _edgeButton(
             key: ValueKey('change-refresh:${group.id}'),
             onPressed: _busy ? null : () => _editSubscriptionFetch(group),
-            label: l10n.change,
+            label: l10n.edit,
           ),
         ],
       ),
@@ -2107,7 +2107,7 @@ extension _HomePages on _ElarniHomeState {
                 for (final (source, label, icon) in [
                   (
                     'clipboard',
-                    l10n.pasteLink,
+                    l10n.importFromClipboard,
                     CupertinoIcons.doc_on_clipboard,
                   ),
                   ('camera', l10n.scanQrCode, CupertinoIcons.viewfinder),
@@ -2645,7 +2645,7 @@ extension _HomePages on _ElarniHomeState {
           value: action,
           enabled: !_busy,
           child: Text(
-            action == 'account' ? l10n.accountDetails : l10n.providerSupport,
+            action == 'account' ? l10n.accountDetails : l10n.contactProvider,
           ),
         ),
       if (!group.isLocal && group.metadata['hideURL'] != true)
@@ -2926,7 +2926,7 @@ extension _HomePages on _ElarniHomeState {
               onPressed: _busy
                   ? null
                   : () => _openProviderLink(group.id, 'support'),
-              child: Text(l10n.settingsGroupSupport),
+              child: Text(l10n.contactProvider),
             ),
           if (!group.isLocal)
             IconButton(

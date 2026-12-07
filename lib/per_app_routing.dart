@@ -2455,7 +2455,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 // Closing changes nothing; a save holds only the switches.
                 TextButton(
                   onPressed: () => Navigator.pop(context),
-                  child: Text(l10n.done),
+                  child: Text(l10n.close),
                 ),
               ],
             );

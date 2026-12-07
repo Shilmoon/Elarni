@@ -401,7 +401,11 @@ void main() {
       await selectCategory(tester, SettingsCategory.general);
       await reveal(tester, find.text('Update feed'));
       expect(find.text('Off'), findsOneWidget);
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Change'));
+      final editFeed = find.descendant(
+        of: find.widgetWithText(ElarniSelectTile, 'Update feed'),
+        matching: find.widgetWithText(OutlinedButton, 'Edit'),
+      );
+      await tester.tap(editFeed);
       await tester.pumpAndSettle();
       final field = find.byKey(const Key('update-feed-url'));
       await tester.enterText(field, 'http://mirror.example/feed.json');
@@ -425,7 +429,7 @@ void main() {
       expect(find.text('https://mirror.example/feed.json'), findsOneWidget);
       expect(find.text('Elarni 0.4.0 is available'), findsOneWidget);
       // Clearing the address turns the check and its notice off.
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Change'));
+      await tester.tap(editFeed);
       await tester.pumpAndSettle();
       await tester.enterText(field, '');
       await tester.tap(find.widgetWithText(FilledButton, 'Save'));

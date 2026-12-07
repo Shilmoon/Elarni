@@ -571,7 +571,7 @@ class AppLocalizationsRu extends AppLocalizations {
   String get importFromQrImage => 'Из изображения QR';
 
   @override
-  String get importFromClipboard => 'Из буфера обмена';
+  String get importFromClipboard => 'Вставить из буфера обмена';
 
   @override
   String get importFromFile => 'Из файла';
@@ -2042,9 +2042,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get set => 'Задать';
 
   @override
-  String get change => 'Изменить';
-
-  @override
   String get hide => 'Скрыть';
 
   @override
@@ -2304,9 +2301,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get recoveryOffSummary => 'Выключено. Выбор сервера сохраняется.';
 
   @override
-  String get configure => 'Настроить';
-
-  @override
   String get none => 'Нет';
 
   @override
@@ -2536,9 +2530,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get accountDetails => 'Данные аккаунта';
 
   @override
-  String get providerSupport => 'Поддержка провайдера';
-
-  @override
   String get pinSubscription => 'Закрепить подписку';
 
   @override
@@ -2602,9 +2593,6 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get openFile => 'Открыть файл';
-
-  @override
-  String get pasteLink => 'Вставить ссылку';
 
   @override
   String get onboardingStep2 => 'Добавьте её здесь.';
@@ -3545,9 +3533,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get hoursRange => 'Часы (1–168)';
 
   @override
-  String get subscriptionDownloads => 'Загрузка подписки';
-
-  @override
   String get sharingUnavailable =>
       'Обмен недоступен. Обновите подписку и проверьте, разрешает ли провайдер обмен.';
 
@@ -3763,9 +3748,6 @@ class AppLocalizationsRu extends AppLocalizations {
       'Хранятся в защищённом хранилище вашей учётной записи. Сохранённые учётные данные никогда не показываются.';
 
   @override
-  String get proxyAuthentication => 'Аутентификация прокси';
-
-  @override
   String get useValidRanges =>
       'Укажите корректные возрастающие диапазоны в показанных пределах.';
 
@@ -3806,9 +3788,6 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get socksPort => 'Порт SOCKS5';
-
-  @override
-  String get listenerPorts => 'Порты прослушивания';
 
   @override
   String get retrySelectedServer => 'Повторить с выбранным сервером';

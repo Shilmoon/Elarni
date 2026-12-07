@@ -30,6 +30,24 @@ void main() {
     }
   });
 
+  test('retired duplicate naming keys stay absent from both arb files', () {
+    const removed = {
+      'providerSupport',
+      'pasteLink',
+      'subscriptionDownloads',
+      'proxyAuthentication',
+      'listenerPorts',
+      'change',
+      'configure',
+    };
+    for (final locale in ['en', 'ru']) {
+      final messages = _messages(locale);
+      for (final key in removed) {
+        expect(messages.containsKey(key), isFalse, reason: '$locale: $key');
+      }
+    }
+  });
+
   test('the interface words every subscription download failure', () {
     for (final MapEntry(:key, :value) in subscriptionFailures.entries)
       expect(subscriptionFailureText(key, 'The provider'), value, reason: key);

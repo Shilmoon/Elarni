@@ -459,14 +459,17 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(control.refreshes, ['daily']);
-        expect(
-          find.text(
-            'boVPN’s server reported an error. Nothing is wrong with Elarni or this device; retry later. '
-            'The last working servers were kept.',
-          ),
-          findsOneWidget,
+        final notice = find.text(
+          'boVPN’s server reported an error. Nothing is wrong with Elarni or this device; retry later. '
+          'The last working servers were kept.',
         );
-        await tester.tap(find.text('Contact provider'));
+        expect(notice, findsOneWidget);
+        final toast = find
+            .ancestor(of: notice, matching: find.byType(Material))
+            .first;
+        await tester.tap(
+          find.descendant(of: toast, matching: find.text('Contact provider')),
+        );
         await tester.pumpAndSettle();
         expect(control.links, ['daily:support']);
         await tester.tap(find.byTooltip('Dismiss message'));
@@ -478,9 +481,17 @@ void main() {
           ),
           findsOneWidget,
         );
-        await tester.tap(
-          find.byKey(const ValueKey('subscription-support:daily')),
+        final rowSupport = find.byKey(
+          const ValueKey('subscription-support:daily'),
         );
+        expect(
+          find.descendant(
+            of: rowSupport,
+            matching: find.text('Contact provider'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(rowSupport);
         await tester.pumpAndSettle();
         expect(control.links, ['daily:support', 'daily:support']);
         // The other subscription did not fail and says nothing.

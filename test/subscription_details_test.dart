@@ -255,10 +255,10 @@ void main() {
       expect(control.resetDeviceIDs, ['acme']);
       expect(find.text('00000000…0001'), findsOneWidget);
 
-      // Change opens the download settings, where the user's override wins.
+      // Edit opens the download settings, where the user's override wins.
       await tester.tap(find.byKey(const ValueKey('change-refresh:acme')));
       await tester.pumpAndSettle();
-      expect(find.text('Subscription downloads'), findsOneWidget);
+      expect(find.text('Download options'), findsOneWidget);
       await tester.tap(find.widgetWithText(TextButton, 'Cancel').last);
       await tester.pumpAndSettle();
       control.snapshot = _subscriptions(options: const {'refreshHours': '3'});
@@ -916,7 +916,7 @@ void main() {
     for (final (label, within) in [
       ('No expiry', null),
       ('1h ago', null),
-      ('Change', find.byKey(const ValueKey('change-refresh:acme'))),
+      ('Edit', find.byKey(const ValueKey('change-refresh:acme'))),
       ('Reset', find.byKey(const ValueKey('reset-device-id:acme'))),
     ]) {
       expect(
