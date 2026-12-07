@@ -968,70 +968,121 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
 
 @Composable fun AutomationEditor(catalog: Catalog, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val saved = catalog.data.optJSONObject("automation") ?: Automation.defaults()
-    var enabled by rememberSaveable { mutableStateOf(saved.optBoolean("enabled")) }
-    var policy by rememberSaveable { mutableStateOf(saved.string("policy", "fixed")) }
-    var selected by rememberSaveable { mutableStateOf(saved.strings("nodeIDs").ifEmpty { listOf(catalog.selected).filter(String::isNotEmpty) }) }
-    var targetsJSON by rememberDraft(activity, "automation-targets") { JSONArray(saved.objects("targets")).toString() }
-    val targets = remember(targetsJSON) { JSONArray(targetsJSON).objects().map { it.toString() } }
-    fun setTargets(values: List<String>) { targetsJSON = JSONArray(values.map(::JSONObject)).toString() }
-    val locations = remember { ServerLocations(activity) }
-    // The switch saves itself with the page as it stands: turning recovery on alone would save it without its servers.
-    var opened by rememberDraft(activity, "automation-opened") { listOf(enabled, policy, selected, targetsJSON).toString() }
+    val savedTargets = remember(saved) { saved.objects("targets") }
+    val initialAutomatic = remember(savedTargets) { Automation.targetsAreAutomatic(savedTargets) }
     val available = remember(catalog) { catalog.nodes.filter { it.string("format") == "xrayProfile" }.map { it.string("id") }.toSet() }
+    var enabled by rememberSaveable { mutableStateOf(saved.optBoolean("enabled")) }
+    var fastest by rememberSaveable { mutableStateOf(saved.string("policy") == "lowestLatency") }
+    var chosen by rememberSaveable { mutableStateOf(saved.strings("nodeIDs").filter { it != catalog.selected && it in available }) }
+    var automatic by rememberSaveable { mutableStateOf(initialAutomatic) }
+    val customId = rememberDraft(activity, "automation-target-id") { if (initialAutomatic) newId() else savedTargets.first().string("id") }.value
+    var customUrl by rememberDraft(activity, "automation-target-url") { if (initialAutomatic) "" else savedTargets.first().string("url") }
+    var customStatus by rememberDraft(activity, "automation-target-status") { if (initialAutomatic) "204" else savedTargets.first().opt("expectedStatus")?.toString() ?: "204" }
+    var customBody by rememberDraft(activity, "automation-target-body") { if (initialAutomatic) "" else savedTargets.first().string("expectedBody") }
+    val keptSecondJSON = rememberDraft(activity, "automation-kept-second") { if (initialAutomatic) "" else savedTargets.getOrNull(1)?.toString() ?: "" }.value
+    val keptSecond = remember(keptSecondJSON) { keptSecondJSON.takeIf(String::isNotEmpty)?.let(::JSONObject) }
+    var pickingBackup by rememberSaveable { mutableStateOf(false) }
+    val locations = remember { ServerLocations(activity) }
     // A provider refresh can remove a chosen server, which then has no row to clear it with.
-    val chosen = selected.filter { it in available }
+    val backups = chosen.filter { it in available && it != catalog.selected }
+    val primaryTarget = obj("id" to customId, "url" to customUrl, "expectedStatus" to (customStatus.toIntOrNull() ?: customStatus), "expectedBody" to customBody)
+    val planned = remember(automatic, backups.isNotEmpty(), customId, customUrl, customStatus, customBody, keptSecondJSON) {
+        Automation.planTargets(automatic, backups.isNotEmpty(), primaryTarget, keptSecond)
+    }
+    fun draftState() = listOf(enabled, fastest, chosen, automatic, customUrl, customStatus, customBody).toString()
+    // The switch saves itself with the page as it stands: turning recovery on alone would save it without its servers.
+    var opened by rememberDraft(activity, "automation-opened") { draftState() }
     fun save(move: String? = null, stay: Boolean = false) {
         val source = catalog.sources.firstOrNull { it.objects("nodes").any { n -> n.string("id") == catalog.selected } }?.string("id") ?: ""
-        val russian = chosen.filter { locations.russianEntry(catalog.node(it).string("name")) }
+        val ids = listOf(catalog.selected).filter { it in available } + backups
+        val policy = when {
+            !enabled && backups.isEmpty() -> saved.string("policy", "fixed")
+            backups.isEmpty() -> "fixed"
+            fastest -> "lowestLatency"
+            else -> "orderedFallback"
+        }
+        val russian = ids.filter { locations.russianEntry(catalog.node(it).string("name")) }
+        val targets = if (enabled) planned.targets else savedTargets
         val args = obj("configuration" to obj("schemaVersion" to 1, "enabled" to enabled, "policy" to policy, "subscriptionID" to source,
-            "nodeIDs" to JSONArray(chosen), "russianEntryNodeIDs" to JSONArray(russian), "targets" to JSONArray(targets.map(::JSONObject))))
-        val sent = listOf(enabled, policy, selected, targetsJSON).toString(); val flippedTo = enabled
+            "nodeIDs" to JSONArray(ids), "russianEntryNodeIDs" to JSONArray(russian), "targets" to JSONArray(targets)))
+        val sent = draftState(); val flippedTo = enabled
         // A refused switch goes back; the rest of the page stays to be corrected.
         if (stay) activity.runShown("automation", args, failed = { if (enabled == flippedTo) enabled = !flippedTo }) { opened = sent }
         else activity.saveReviewed("automation", args, move)
     }
     val flipped = rememberAutoApply(activity) {
-        if (listOf(enabled, policy, selected, targetsJSON).toString() != opened) save(stay = true)
+        if (draftState() != opened) save(stay = true)
         else if (activity.interaction.saveStatus == "saving") activity.interaction.saveStatus = ""
     }
-    SaveOnLeave(activity, listOf(enabled, policy, selected, targetsJSON).toString() != opened) { move -> save(move) }
+    SaveOnLeave(activity, draftState() != opened) { move -> save(move) }
     FormColumn {
-        ToggleField(tr(R.string.enable_automatic_selection), enabled) { enabled = it; flipped() }
-        ChoiceField(tr(R.string.policy), policy, listOf("fixed", "orderedFallback", "lowestLatency"), listOf(tr(R.string.keep_selected_server), tr(R.string.ordered_fallback), tr(R.string.lowest_latency))) { policy = it }
-        Text(tr(R.string.allowed_servers_listed_in_fallback_order), style = MaterialTheme.typography.titleMedium)
-        Text(tr(R.string.servers_may_come_from_any_subscription), style = MaterialTheme.typography.bodySmall)
-        val listed = chosen.toSet()
-        chosen.forEachIndexed { position, id ->
-            Row(Modifier.toggleable(true, role = Role.Checkbox) { selected = chosen - id }, verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(true, null)
+        ToggleField(tr(R.string.restore_connection_automatically), enabled, tr(R.string.stop_always_cancels_it)) { enabled = it; flipped() }
+        if (enabled) {
+            Text(tr(R.string.if_the_connection_drops), style = MaterialTheme.typography.titleMedium)
+            val selectedName = catalog.nodeOrNull(catalog.selected)?.string("name") ?: tr(R.string.no_server_selected)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("1", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 Column(Modifier.weight(1f)) {
-                    Text(catalog.node(id).string("name"))
-                    Text(catalog.sourceFor(id).string("name"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (position > 0) TextButton({ val items = chosen.toMutableList(); val index = items.indexOf(id); items[index] = items[index-1]; items[index-1] = id; selected = items }) { Text(tr(R.string.up)) }
-            }
-        }
-        catalog.sources.forEach { source ->
-            val rest = source.objects("nodes").filter { it.string("format") == "xrayProfile" && it.string("id") !in listed }
-            if (rest.isNotEmpty()) Text(source.string("name"), style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
-            rest.forEach { node ->
-                Row(Modifier.toggleable(false, role = Role.Checkbox) { selected = chosen + node.string("id") }, verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(false, null)
-                    Text(node.string("name"), Modifier.weight(1f))
+                    Text(tr(R.string.reconnect_to_server, selectedName))
+                    Text(tr(R.string.your_selected_server), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-        }
-        Text(tr(R.string.health_targets), style = MaterialTheme.typography.titleMedium)
-        targets.forEachIndexed { index, encoded ->
-            val target = JSONObject(encoded)
-            fun update(key: String, value: Any) { val items = targets.toMutableList(); items[index] = target.copy().put(key, value).toString(); setTargets(items) }
-            TextField(tr(R.string.target_url), target.string("url")) { update("url", it) }
-            TextField(tr(R.string.expected_http_status), target.opt("expectedStatus")?.toString() ?: "204") { update("expectedStatus", it.toIntOrNull() ?: it) }
-            TextField(tr(R.string.expected_response_body), target.string("expectedBody"), 2) { update("expectedBody", it) }
-            TextButton({ setTargets(targets.filterIndexed { i, _ -> i != index }) }) { Text(tr(R.string.remove_target)) }
+            backups.forEachIndexed { position, id ->
+                Column(Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("${position + 2}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Column(Modifier.weight(1f)) {
+                            Text(tr(R.string.then_try_server, catalog.node(id).string("name")))
+                            Text(catalog.sourceFor(id).string("name"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (position > 0) TextButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; chosen = items }) { Text(tr(R.string.move_group_up)) }
+                        if (position < backups.lastIndex) TextButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; chosen = items }) { Text(tr(R.string.move_group_down)) }
+                        TextButton({ chosen = backups - id }) { Text(tr(R.string.remove_backup)) }
+                    }
+                }
+            }
+            val listed = backups.toSet() + catalog.selected
+            val unlisted = catalog.sources.mapNotNull { source ->
+                val rest = source.objects("nodes").filter { it.string("format") == "xrayProfile" && it.string("id") !in listed }
+                rest.takeIf { it.isNotEmpty() }?.let { source to it }
+            }
+            if (unlisted.isNotEmpty()) {
+                TextButton({ pickingBackup = !pickingBackup }) { Text(tr(R.string.add_a_backup_server)) }
+                if (pickingBackup) {
+                    unlisted.forEach { (source, rest) ->
+                        Text(source.string("name"), style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
+                        rest.forEach { node ->
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { chosen = backups + node.string("id"); pickingBackup = false },
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text(node.string("name"), Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+            if (backups.isNotEmpty()) {
+                Text(tr(R.string.if_none_works_elarni_stops), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(tr(R.string.servers_may_come_from_any_subscription), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ToggleField(tr(R.string.use_fastest_backup_instead_of_order), fastest) { fastest = it }
+            }
             HorizontalDivider()
+            ChoiceField(tr(R.string.how_the_connection_is_checked), if (automatic) "auto" else "custom",
+                listOf("auto", "custom"), listOf(tr(R.string.automatic), tr(R.string.my_own_address))) { automatic = it == "auto" }
+            if (automatic) {
+                Text(tr(if (backups.isEmpty()) R.string.check_automatic_single else R.string.check_automatic_pair),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                TextField(tr(R.string.target_url), customUrl) { customUrl = it }
+                TextField(tr(R.string.expected_http_status), customStatus) { customStatus = it }
+                TextField(tr(R.string.expected_response_body), customBody, 2) { customBody = it }
+                planned.secondHost?.let { host ->
+                    Text(tr(if (planned.secondAutomatic) R.string.second_check_added_automatically else R.string.second_check_host, host),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
         }
-        if (targets.size < 2) TextButton({ setTargets(targets + obj("id" to newId(), "url" to "", "expectedStatus" to 204, "expectedBody" to "").toString()) }) { Text(tr(R.string.add_target)) }
         EditorActions(busy, done, { save() })
     }
 }

@@ -130,6 +130,47 @@ class Automation(saved: JSONObject) {
         val defaultTargets: JSONArray get() = JSONArray(listOf(
             obj("id" to "gstatic", "url" to "https://www.gstatic.com/generate_204", "expectedStatus" to 204, "expectedBody" to ""),
             obj("id" to "cloudflare", "url" to "https://cp.cloudflare.com/generate_204", "expectedStatus" to 204, "expectedBody" to "")))
+        /** Normalized host of a check target [url], matching [validate]; null when [url] has no host. */
+        fun targetHost(url: String): String? = runCatching {
+            URI(url).host?.lowercase()?.trimEnd('.')?.takeIf(String::isNotEmpty)
+        }.getOrNull()
+        private fun sameTarget(a: JSONObject, b: JSONObject) =
+            a.string("url") == b.string("url") &&
+                a.opt("expectedStatus") == b.opt("expectedStatus") &&
+                a.string("expectedBody") == b.string("expectedBody")
+        /** Whether saved [targets] open in Automatic mode: empty, or default primary alone or with default second. */
+        fun targetsAreAutomatic(targets: List<JSONObject>): Boolean {
+            if (targets.isEmpty()) return true
+            val defaults = defaultTargets.objects()
+            return targets.size <= 2 && sameTarget(targets[0], defaults[0]) &&
+                (targets.size == 1 || sameTarget(targets[1], defaults[1]))
+        }
+        /** Resolved check targets for the recovery plan editor, plus the second check's host when one will be sent. */
+        fun planTargets(
+            automatic: Boolean,
+            hasBackups: Boolean,
+            primary: JSONObject? = null,
+            keptSecond: JSONObject? = null,
+            nextId: () -> String = ::newId,
+        ): PlannedTargets {
+            val defaults = defaultTargets.objects()
+            if (automatic) return PlannedTargets(if (hasBackups) defaults else listOf(defaults[0]))
+            val typed = primary ?: obj("id" to "", "url" to "", "expectedStatus" to 204, "expectedBody" to "")
+            val primaryHost = targetHost(typed.string("url"))
+            val keptHost = keptSecond?.let { targetHost(it.string("url")) }
+            val (second, secondHost, secondAutomatic) = when {
+                keptSecond != null && keptHost != null && keptHost != primaryHost ->
+                    Triple(keptSecond.copy(), keptHost, false)
+                hasBackups -> {
+                    val auto = if (primaryHost == targetHost(defaults[1].string("url"))) defaults[0] else defaults[1]
+                    Triple(auto, targetHost(auto.string("url")), true)
+                }
+                else -> Triple(null, null, false)
+            }
+            val secondId = second?.string("id")
+            val primaryId = typed.string("id").takeIf { it.isNotEmpty() && it != secondId } ?: nextId()
+            return PlannedTargets(listOfNotNull(typed.copy().put("id", primaryId), second), secondHost, secondAutomatic)
+        }
         /** Liveness targets when failover names none; instrumentation points them at its fixture. */
         @Volatile var livenessTargets: JSONArray = defaultTargets
         fun clock() = SystemClock.elapsedRealtime() / 1000.0
@@ -468,6 +509,9 @@ class CorePlan(val spec: JSONObject, val nodes: Map<String, String>)
 /** The server a core that changes servers by itself uses ([Automation.coreState]), and whether it [selects]: with no server
  *  left that answers it stays where it is, and recovery is this app's again. */
 data class CoreState(val active: String, val selects: Boolean)
+
+/** Resolved recovery check targets ([Automation.planTargets]), with the second check's host when one will be sent. */
+data class PlannedTargets(val targets: List<JSONObject>, val secondHost: String? = null, val secondAutomatic: Boolean = false)
 
 /** Restarts of a core that stopped by itself while recovery is off: two in ten minutes at most, so one that keeps
  *  stopping cannot loop. Times are [Automation.clock] seconds. */

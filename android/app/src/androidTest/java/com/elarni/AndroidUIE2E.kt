@@ -1531,7 +1531,7 @@ class AndroidUIE2E {
             assertFalse(snapshot().data.mapObject("automation").optBoolean("enabled"))
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("General"); click("Connection recovery")
-            click("Enable automatic selection")
+            click("Restore the connection automatically")
             // The last error stays in the state across tests; only a new report counts.
             val reported = repo.state.value.event
             click("Save changes")
@@ -1555,8 +1555,9 @@ class AndroidUIE2E {
                 .put("targets", JSONArray(listOf(obj("id" to "ui-health", "url" to "http://127.0.0.1:9/health", "expectedStatus" to 204, "expectedBody" to ""))))))
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("General"); click("Connection recovery")
+            click("Add a backup server")
             ui.onNodeWithText("Second provider").performScrollTo().assertIsDisplayed()
-            ui.onNode(isToggleable() and hasText(b.string("name"))).performScrollTo().performClick()
+            click(b.string("name"))
             val reported = repo.state.value.event
             click("Save changes")
             ui.waitUntil(5000) { snapshot().data.mapObject("automation").strings("nodeIDs").size == 2 || repo.state.value.event != reported }
@@ -2581,7 +2582,9 @@ class AndroidUIE2E {
         assertEquals(7, snapshot().settings.getInt("probeTimeout"))
         // An editor that closes on Save changes closes the same way when left.
         click("General"); click("Connection recovery")
-        ui.onNode(isToggleable() and hasText("Leave B")).performScrollTo().performClick()
+        click("Restore the connection automatically")
+        click("Add a backup server")
+        click("Leave B")
         ui.onNodeWithContentDescription("Back").performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithText("Refresh interval").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(listOf(first, second), snapshot().data.mapObject("automation").strings("nodeIDs"))
