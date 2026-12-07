@@ -380,7 +380,7 @@ struct SubscriptionFetchView: View {
   var body: some View {
     let providerHours = (source.metadata["updateIntervalHours"] as? Int).flatMap { $0 > 0 ? $0 : nil }
     AppForm {
-      Section("Refresh") {
+      Section("Refreshes") {
         choiceRow(providerHours != nil ? "Provider's schedule" : "App's schedule",
                   subtitle: String(localized: "Every \(providerHours ?? model.preferences.autoUpdateHours) h"),
                   selected: !draft.ownRefresh) { draft.ownRefresh = false }
