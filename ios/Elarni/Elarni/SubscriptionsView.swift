@@ -118,7 +118,7 @@ struct SubscriptionDetailView: View {
             }
           }
         } header: { Text(source.local ? "Import" : "Provider") } footer: {
-          if !source.local { Text("Each provider gets its own device ID, so providers cannot link you across subscriptions.") }
+          if !source.local { Text("Each provider gets its own device ID, made from a random key on this device.") }
         } }
         Section {
           RoutingAssignment(sourceID: source.id)

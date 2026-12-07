@@ -1079,16 +1079,6 @@
         }
       }
     },
-    "A passed check does not mean all traffic uses the VPN: routing may send some directly." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Успешная проверка не значит, что весь трафик идёт через VPN: часть может идти напрямую."
-          }
-        }
-      }
-    },
     "A previous update was interrupted. Disconnect to finish catalog recovery." : {
       "localizations" : {
         "ru" : {
@@ -1389,12 +1379,12 @@
         }
       }
     },
-    "Allow the VPN configuration when iOS asks. The camera is used only to scan QR codes." : {
+    "Allow the VPN configuration when iOS asks. The camera only scans QR codes." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Разрешите конфигурацию VPN, когда iOS спросит. Камера нужна только для QR-кодов."
+            "value" : "Разрешите VPN, когда iOS спросит. Камера нужна только для QR-кодов."
           }
         }
       }
@@ -1813,6 +1803,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Блокировать"
+          }
+        }
+      }
+    },
+    "Blocks traffic outside the tunnel, even while reconnecting. iOS exempts some." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Без утечек мимо туннеля и при переподключении. Кроме служб iOS."
           }
         }
       }
@@ -3094,12 +3094,12 @@
         }
       }
     },
-    "Each provider gets its own device ID, so providers cannot link you across subscriptions." : {
+    "Each provider gets its own device ID, made from a random key on this device." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "У каждого провайдера свой ID устройства: связать ваши подписки они не могут."
+            "value" : "У каждого провайдера свой ID устройства, созданный из случайного ключа."
           }
         }
       }
@@ -3336,6 +3336,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ошибки"
+          }
+        }
+      }
+    },
+    "Even after a passed check, routing may send some traffic directly." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Даже после успешной проверки часть трафика может идти напрямую."
           }
         }
       }
@@ -4200,7 +4210,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "В «Командах» добавьте действие «URL» с одной из этих ссылок, затем «Открыть URL»."
+            "value" : "В Командах: действие «URL» с одной из ссылок, затем «Открыть URL»."
           }
         }
       }
@@ -5152,7 +5162,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Имя без двоеточия. Сохранение включает аутентификацию и переподключает VPN."
+            "value" : "Имя без двоеточия. Сохранение включает вход по паролю и переподключает активный VPN."
           }
         }
       }
@@ -5417,16 +5427,6 @@
         }
       }
     },
-    "Nothing leaves the tunnel except push, iMessage, Wi-Fi Calling and AirPlay." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Всё идёт через туннель, кроме push, iMessage, звонков по Wi-Fi и AirPlay."
-          }
-        }
-      }
-    },
     "Notice" : {
       "localizations" : {
         "ru" : {
@@ -5492,7 +5492,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Вкл.: отвечает только этим сайтам. Выкл.: опрашивается, если первый не ответил."
+            "value" : "Вкл.: только для этих сайтов. Выкл.: запасной, если первый не ответил или медлит."
           }
         }
       }
@@ -6343,7 +6343,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Обновляются раз в день. Изменить: «Дополнительно» в «Изменить правила и DNS»."
+            "value" : "Обновляются раз в день, пока приложение открыто. Правка: «Изменить правила и DNS»."
           }
         }
       }
@@ -7408,7 +7408,7 @@
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Подписки, серверы и маршрутизация в одном файле. Перед восстановлением отключитесь."
+            "value" : "Подписки, серверы и маршрутизация в файле. Восстановление заменит их: отключитесь."
           }
         }
       }

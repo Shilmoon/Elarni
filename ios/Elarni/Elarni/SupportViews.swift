@@ -115,8 +115,8 @@ struct TroubleshootingView: View {
       } footer: { Text("Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward.") }
       Section("If a connection fails") {
         Text("Check that the subscription is current, then try another server.")
-        Text("Allow the VPN configuration when iOS asks. The camera is used only to scan QR codes.")
-        Text("A passed check does not mean all traffic uses the VPN: routing may send some directly.")
+        Text("Allow the VPN configuration when iOS asks. The camera only scans QR codes.")
+        Text("Even after a passed check, routing may send some traffic directly.")
       }
     }.navigationTitle("Troubleshooting").navigationBarTitleDisplayMode(.inline)
     .sheet(item: $diagnostics) { ShareView(item: $0) }

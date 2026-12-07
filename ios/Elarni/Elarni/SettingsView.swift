@@ -239,7 +239,7 @@ struct ConnectionEditor: View {
       Toggle(isOn: $value.includeAllNetworks) {
         VStack(alignment: .leading, spacing: 2) {
           Text("Kill switch")
-          Text("Nothing leaves the tunnel except push, iMessage, Wi-Fi Calling and AirPlay.")
+          Text("Blocks traffic outside the tunnel, even while reconnecting. iOS exempts some.")
             .font(.footnote).foregroundStyle(AppPalette.secondary)
         }
       }
