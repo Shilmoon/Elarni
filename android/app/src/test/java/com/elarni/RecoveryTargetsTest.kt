@@ -110,7 +110,7 @@ class RecoveryTargetsTest {
         val defaults = Automation.defaultTargets.objects()
         val saved = Automation.defaults().put("enabled", true).put("policy", "orderedFallback")
             .put("nodeIDs", JSONArray(listOf("a", "b"))).put("targets", JSONArray(defaults))
-        val draftNodes = saved.strings("nodeIDs").filter { it in available }
+        val draftNodes = Automation.planDraftNodes(saved, available)
         assertEquals(listOf("b"), Automation.planBackups(draftNodes, "a", available))
         // The running core moves to b while the editor is open: a stays in the draft as the visible backup.
         val backupsAfterMove = Automation.planBackups(draftNodes, "b", available)
@@ -151,13 +151,41 @@ class RecoveryTargetsTest {
         val savedTarget = target("own-1", "https://saved.example/204")
         val saved = Automation.defaults().put("enabled", false).put("policy", "fixed")
             .put("nodeIDs", JSONArray(listOf("a", "removed"))).put("targets", JSONArray(listOf(savedTarget)))
-        val draftNodes = saved.strings("nodeIDs").filter { it in available }
-        val planned = Automation.planTargets(automatic = false, hasBackups = true, primary = savedTarget)
+        val draftNodes = Automation.planDraftNodes(saved, available)
+        val planned = Automation.planTargets(automatic = false, hasBackups = Automation.planBackups(draftNodes, "b", available).isNotEmpty(), primary = savedTarget)
         // User selected b elsewhere, opened the editor and pressed Save without editing.
         val result = Automation.planSave(saved, enabled = false, fastest = false, draftNodes = draftNodes,
             selected = "b", available = available, plannedTargets = planned.targets, planEdited = false)
         assertEquals(listOf("a"), result.nodeIDs)
         assertEquals("fixed", result.policy)
         assertEquals(listOf("https://saved.example/204"), result.targets.map { it.string("url") })
+    }
+
+    @Test fun savedFixedPlanDoesNotTurnOldServerIntoBackupWhenEnabled() {
+        val available = setOf("a", "b", "c")
+        val defaults = Automation.defaultTargets.objects()
+        val fixedSaved = Automation.defaults().put("enabled", false).put("policy", "fixed")
+            .put("nodeIDs", JSONArray(listOf("a"))).put("targets", JSONArray(listOf(defaults[0])))
+        val fixedDraft = Automation.planDraftNodes(fixedSaved, available)
+        val fixedBackups = Automation.planBackups(fixedDraft, "b", available)
+        assertEquals(emptyList<String>(), fixedBackups)
+        val fixedTargets = Automation.planTargets(automatic = true, hasBackups = fixedBackups.isNotEmpty())
+        val fixedResult = Automation.planSave(fixedSaved, enabled = true, fastest = false, draftNodes = fixedDraft,
+            selected = "b", available = available, plannedTargets = fixedTargets.targets, planEdited = false)
+        assertEquals(listOf("b"), fixedResult.nodeIDs)
+        assertEquals("fixed", fixedResult.policy)
+        assertEquals(listOf("gstatic"), fixedResult.targets.map { it.string("id") })
+
+        val fallbackSaved = Automation.defaults().put("enabled", false).put("policy", "orderedFallback")
+            .put("nodeIDs", JSONArray(listOf("a", "c"))).put("targets", JSONArray(defaults))
+        val fallbackDraft = Automation.planDraftNodes(fallbackSaved, available)
+        val fallbackBackups = Automation.planBackups(fallbackDraft, "b", available)
+        assertEquals(listOf("a", "c"), fallbackBackups)
+        val fallbackTargets = Automation.planTargets(automatic = true, hasBackups = fallbackBackups.isNotEmpty())
+        val fallbackResult = Automation.planSave(fallbackSaved, enabled = true, fastest = false, draftNodes = fallbackDraft,
+            selected = "b", available = available, plannedTargets = fallbackTargets.targets, planEdited = false)
+        assertEquals(listOf("b", "a", "c"), fallbackResult.nodeIDs)
+        assertEquals("orderedFallback", fallbackResult.policy)
+        assertEquals(listOf("gstatic", "cloudflare"), fallbackResult.targets.map { it.string("id") })
     }
 }

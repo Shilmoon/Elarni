@@ -973,7 +973,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     val available = remember(catalog) { catalog.nodes.filter { it.string("format") == "xrayProfile" }.map { it.string("id") }.toSet() }
     var enabled by rememberSaveable { mutableStateOf(saved.optBoolean("enabled")) }
     var fastest by rememberSaveable { mutableStateOf(saved.string("policy") == "lowestLatency") }
-    var chosen by rememberSaveable { mutableStateOf(saved.strings("nodeIDs").filter { it in available }) }
+    var chosen by rememberSaveable { mutableStateOf(Automation.planDraftNodes(saved, available)) }
     var automatic by rememberSaveable { mutableStateOf(initialAutomatic) }
     val customId = rememberDraft(activity, "automation-target-id") { if (initialAutomatic) newId() else savedTargets.first().string("id") }.value
     var customUrl by rememberDraft(activity, "automation-target-url") { if (initialAutomatic) "" else savedTargets.first().string("url") }
@@ -1003,8 +1003,10 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
         val sent = draftState(); val flippedTo = enabled
         // A refused switch goes back; the rest of the page stays to be corrected.
         if (stay) activity.runShown("automation", args, failed = { if (enabled == flippedTo) enabled = !flippedTo }) {
-            if (draftState() == sent) { chosen = result.nodeIDs; opened = draftState(result.nodeIDs) }
-            else opened = sent
+            if (draftState() == sent) {
+                val nextNodes = if (result.policy == "fixed") emptyList() else result.nodeIDs
+                chosen = nextNodes; opened = draftState(nextNodes)
+            } else opened = sent
         }
         else activity.saveReviewed("automation", args, move)
     }

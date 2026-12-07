@@ -171,6 +171,10 @@ class Automation(saved: JSONObject) {
             val primaryId = typed.string("id").takeIf { it.isNotEmpty() && it != secondId } ?: nextId()
             return PlannedTargets(listOfNotNull(typed.copy().put("id", primaryId), second), secondHost, secondAutomatic)
         }
+        /** Initial draft server list loaded from [saved] for the recovery plan editor; a fixed plan has no backups. */
+        fun planDraftNodes(saved: JSONObject, available: Set<String>): List<String> =
+            if (saved.string("policy", "fixed") == "fixed") emptyList()
+            else saved.strings("nodeIDs").filter { it in available }
         /** Visible backup servers from the editor's draft server list [draftNodes] for the current [selected] server. */
         fun planBackups(draftNodes: List<String>, selected: String, available: Set<String>): List<String> =
             draftNodes.filter { it in available && it != selected }
