@@ -539,7 +539,7 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
+            ElarniDangerButton(
               onPressed: () => Navigator.pop(context, true),
               child: Text(l10n.continueAction),
             ),
@@ -787,20 +787,30 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () => Navigator.pop(context),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
-              onPressed: () {
-                final bytes = utf8.encode(password.text).length;
-                if (password.text.runes.length < 12 ||
-                    bytes > 1024 ||
-                    !restore && password.text != confirmation.text) {
-                  update(() => error = l10n.backupPasswordRules);
-                } else {
-                  Navigator.pop(context, password.text);
+            Builder(
+              builder: (context) {
+                void submit() {
+                  final bytes = utf8.encode(password.text).length;
+                  if (password.text.runes.length < 12 ||
+                      bytes > 1024 ||
+                      !restore && password.text != confirmation.text) {
+                    update(() => error = l10n.backupPasswordRules);
+                  } else {
+                    Navigator.pop(context, password.text);
+                  }
                 }
+
+                // Restoring replaces the catalog; saving a backup changes nothing.
+                return restore
+                    ? ElarniDangerButton(
+                        onPressed: submit,
+                        child: Text(l10n.chooseBackupAndRestore),
+                      )
+                    : FilledButton(
+                        onPressed: submit,
+                        child: Text(l10n.saveBackup),
+                      );
               },
-              child: Text(
-                restore ? l10n.chooseBackupAndRestore : l10n.saveBackup,
-              ),
             ),
           ],
         ),

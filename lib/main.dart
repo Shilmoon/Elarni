@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'elarni_app.dart';
+import 'elarni_widgets.dart' show ElarniDangerButton;
 import 'desktop_integration.dart' show DesktopIntegration;
 import 'desktop_proxy.dart';
 import 'desktop_camera.dart';
@@ -343,10 +344,16 @@ Future<bool> _confirmLink(
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(action),
-            ),
+            if (prompt == 'disconnect')
+              ElarniDangerButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(action),
+              )
+            else
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(action),
+              ),
           ],
         ),
       ) ==
