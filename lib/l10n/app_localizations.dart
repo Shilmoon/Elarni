@@ -2030,6 +2030,18 @@ abstract class AppLocalizations {
   /// **'Also routes the programs this app starts, and theirs, such as helpers, updaters and command-line tools. A program listed on its own keeps its own target. A browser the app starts is included too, but not one that was already running.'**
   String get perAppIncludeChildrenHelp;
 
+  /// No description provided for @perAppIncludeChildrenSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Helpers, updaters, command-line tools'**
+  String get perAppIncludeChildrenSubtitle;
+
+  /// No description provided for @ruleOnPlatform.
+  ///
+  /// In en, this message translates to:
+  /// **'Rule on {platform}'**
+  String ruleOnPlatform(String platform);
+
   /// No description provided for @perAppWithChildren.
   ///
   /// In en, this message translates to:
@@ -5558,17 +5570,23 @@ abstract class AppLocalizations {
   /// **'Fragment TLS ClientHello'**
   String get fragmentClientHello;
 
+  /// No description provided for @fragmentClientHelloHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Splits the first TLS packet of the download so filters that match on it miss the hostname.'**
+  String get fragmentClientHelloHelp;
+
   /// No description provided for @httpHostHelp.
   ///
   /// In en, this message translates to:
   /// **'Provider host for domain fronting. HTTPS subscriptions only.'**
   String get httpHostHelp;
 
-  /// No description provided for @httpHostOptional.
+  /// No description provided for @httpHost.
   ///
   /// In en, this message translates to:
-  /// **'HTTP Host (optional)'**
-  String get httpHostOptional;
+  /// **'HTTP Host'**
+  String get httpHost;
 
   /// No description provided for @connectAddressHelp.
   ///
@@ -5576,11 +5594,11 @@ abstract class AppLocalizations {
   /// **'Provider host or IP; TLS still verifies the subscription hostname.'**
   String get connectAddressHelp;
 
-  /// No description provided for @connectAddressOptional.
+  /// No description provided for @connectAddress.
   ///
   /// In en, this message translates to:
-  /// **'Connect address (optional)'**
-  String get connectAddressOptional;
+  /// **'Connect address'**
+  String get connectAddress;
 
   /// No description provided for @userAgentHelp.
   ///
@@ -5588,22 +5606,58 @@ abstract class AppLocalizations {
   /// **'For providers that serve only the clients they recognize.'**
   String get userAgentHelp;
 
-  /// No description provided for @userAgentOptional.
+  /// No description provided for @userAgent.
   ///
   /// In en, this message translates to:
-  /// **'User agent (optional)'**
-  String get userAgentOptional;
+  /// **'User agent'**
+  String get userAgent;
 
-  /// No description provided for @fallbackHostsWarning.
+  /// No description provided for @appDefault.
   ///
   /// In en, this message translates to:
-  /// **'Tried in order after download failures. The subscription path and token are sent to these hosts. Only add hosts supplied by your provider. HTTP 404 and 410 stop retries.'**
-  String get fallbackHostsWarning;
+  /// **'App default'**
+  String get appDefault;
+
+  /// No description provided for @sameAsLink.
+  ///
+  /// In en, this message translates to:
+  /// **'Same as the link'**
+  String get sameAsLink;
+
+  /// No description provided for @subscriptionAdvancedSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'If downloads are blocked or filtered'**
+  String get subscriptionAdvancedSubtitle;
+
+  /// No description provided for @noneSet.
+  ///
+  /// In en, this message translates to:
+  /// **'None set'**
+  String get noneSet;
+
+  /// No description provided for @countSet.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} set'**
+  String countSet(int count);
+
+  /// No description provided for @fallbackHostsTokenWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Your subscription link and token are sent to these hosts. Add only hosts your provider gave you.'**
+  String get fallbackHostsTokenWarning;
+
+  /// No description provided for @oneHostPerLine.
+  ///
+  /// In en, this message translates to:
+  /// **'One host per line'**
+  String get oneHostPerLine;
 
   /// No description provided for @fallbackHostsHelp.
   ///
   /// In en, this message translates to:
-  /// **'One host per line, up to eight. No scheme, port or path.'**
+  /// **'Tried in order when the download fails. One host per line, up to eight, without scheme, port or path. HTTP 404 and 410 stop retries.'**
   String get fallbackHostsHelp;
 
   /// No description provided for @fallbackHosts.
@@ -5612,29 +5666,41 @@ abstract class AppLocalizations {
   /// **'Fallback hosts'**
   String get fallbackHosts;
 
-  /// No description provided for @refreshFollowAppHelp.
+  /// No description provided for @subscriptionRefresh.
   ///
   /// In en, this message translates to:
-  /// **'Leave empty to follow the app setting ({hours} h). 1–168.'**
-  String refreshFollowAppHelp(Object hours);
+  /// **'Refresh'**
+  String get subscriptionRefresh;
 
-  /// No description provided for @refreshFollowProviderHelp.
+  /// No description provided for @providerSchedule.
   ///
   /// In en, this message translates to:
-  /// **'Leave empty to follow the provider. 1–168.'**
-  String get refreshFollowProviderHelp;
+  /// **'Provider\'s schedule'**
+  String get providerSchedule;
 
-  /// No description provided for @providerHours.
+  /// No description provided for @appSchedule.
   ///
   /// In en, this message translates to:
-  /// **'Provider: {hours} h'**
-  String providerHours(Object hours);
+  /// **'App\'s schedule'**
+  String get appSchedule;
 
-  /// No description provided for @refreshEveryHoursOverride.
+  /// No description provided for @everyHoursFull.
   ///
   /// In en, this message translates to:
-  /// **'Refresh every (hours) · override'**
-  String get refreshEveryHoursOverride;
+  /// **'{hours, plural, =1{Every hour} other{Every {hours} hours}}'**
+  String everyHoursFull(int hours);
+
+  /// No description provided for @myOwn.
+  ///
+  /// In en, this message translates to:
+  /// **'My own'**
+  String get myOwn;
+
+  /// No description provided for @hoursRange.
+  ///
+  /// In en, this message translates to:
+  /// **'Hours (1–168)'**
+  String get hoursRange;
 
   /// No description provided for @subscriptionDownloads.
   ///
@@ -5822,16 +5888,34 @@ abstract class AppLocalizations {
   /// **'Backup password'**
   String get backupPassword;
 
-  /// No description provided for @createBackupHelp.
+  /// No description provided for @createBackupSummary.
   ///
   /// In en, this message translates to:
-  /// **'Saves subscriptions, servers, group choices and routing in a password-protected file. It leaves out subscriptions whose provider disables sharing and ones never updated. Keep the password: it cannot be recovered.'**
-  String get createBackupHelp;
+  /// **'Subscriptions, servers and routing in one file'**
+  String get createBackupSummary;
+
+  /// No description provided for @createBackupDetails.
+  ///
+  /// In en, this message translates to:
+  /// **'Also group choices. Leaves out subscriptions whose provider disables sharing and ones never updated.'**
+  String get createBackupDetails;
+
+  /// No description provided for @backupPasswordWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Keep this password. It cannot be recovered.'**
+  String get backupPasswordWarning;
+
+  /// No description provided for @restoreBackupWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Replaces subscriptions, servers and routing on this computer.'**
+  String get restoreBackupWarning;
 
   /// No description provided for @restoreBackupReplacesHelp.
   ///
   /// In en, this message translates to:
-  /// **'Replaces subscriptions, servers and routing. Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.'**
+  /// **'Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.'**
   String get restoreBackupReplacesHelp;
 
   /// No description provided for @trustedWifiRules.

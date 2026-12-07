@@ -1249,6 +1249,15 @@ class AppLocalizationsRu extends AppLocalizations {
       'Направляет и программы, которые запускает это приложение, и запущенные ими: вспомогательные процессы, обновления, инструменты командной строки. Программа, добавленная в список отдельно, сохраняет свою цель. Браузер, который запустит приложение, тоже попадёт под правило, а уже запущенный — нет.';
 
   @override
+  String get perAppIncludeChildrenSubtitle =>
+      'Помощники, программы обновления, консольные утилиты';
+
+  @override
+  String ruleOnPlatform(String platform) {
+    return 'Правило в $platform';
+  }
+
+  @override
   String get perAppWithChildren => 'вместе с запущенными им программами';
 
   @override
@@ -3406,54 +3415,89 @@ class AppLocalizationsRu extends AppLocalizations {
   String get fragmentClientHello => 'Фрагментировать TLS ClientHello';
 
   @override
+  String get fragmentClientHelloHelp =>
+      'Делит первый TLS-пакет загрузки, чтобы фильтры, которые ищут в нём имя хоста, его не нашли.';
+
+  @override
   String get httpHostHelp =>
       'Хост провайдера для domain fronting. Только для подписок по HTTPS.';
 
   @override
-  String get httpHostOptional => 'HTTP Host (необязательно)';
+  String get httpHost => 'HTTP Host';
 
   @override
   String get connectAddressHelp =>
       'Хост или IP провайдера; TLS всё равно проверяет имя хоста подписки.';
 
   @override
-  String get connectAddressOptional => 'Адрес подключения (необязательно)';
+  String get connectAddress => 'Адрес подключения';
 
   @override
   String get userAgentHelp =>
       'Для провайдеров, которые обслуживают только знакомые им клиенты.';
 
   @override
-  String get userAgentOptional => 'User agent (необязательно)';
+  String get userAgent => 'User agent';
 
   @override
-  String get fallbackHostsWarning =>
-      'Пробуются по порядку после ошибок загрузки. Этим хостам отправляются путь и токен подписки. Добавляйте только хосты, которые дал провайдер. HTTP 404 и 410 останавливают повторы.';
+  String get appDefault => 'По умолчанию';
+
+  @override
+  String get sameAsLink => 'Как в ссылке';
+
+  @override
+  String get subscriptionAdvancedSubtitle =>
+      'Если загрузка блокируется или фильтруется';
+
+  @override
+  String get noneSet => 'Не задано';
+
+  @override
+  String countSet(int count) {
+    return 'Задано: $count';
+  }
+
+  @override
+  String get fallbackHostsTokenWarning =>
+      'Ссылка подписки и токен отправляются на эти хосты. Добавляйте только хосты, которые дал провайдер.';
+
+  @override
+  String get oneHostPerLine => 'По одному хосту в строке';
 
   @override
   String get fallbackHostsHelp =>
-      'Один хост на строку, не больше восьми. Без схемы, порта и пути.';
+      'Используются по порядку, когда загрузка не удалась. По одному хосту в строке, не больше восьми, без схемы, порта и пути. Ответы HTTP 404 и 410 прекращают попытки.';
 
   @override
   String get fallbackHosts => 'Резервные хосты';
 
   @override
-  String refreshFollowAppHelp(Object hours) {
-    return 'Оставьте пустым, чтобы следовать настройке приложения ($hours ч). 1–168.';
+  String get subscriptionRefresh => 'Обновление';
+
+  @override
+  String get providerSchedule => 'Расписание провайдера';
+
+  @override
+  String get appSchedule => 'Расписание приложения';
+
+  @override
+  String everyHoursFull(int hours) {
+    String _temp0 = intl.Intl.pluralLogic(
+      hours,
+      locale: localeName,
+      other: 'Каждые $hours часа',
+      many: 'Каждые $hours часов',
+      few: 'Каждые $hours часа',
+      one: 'Каждый $hours час',
+    );
+    return '$_temp0';
   }
 
   @override
-  String get refreshFollowProviderHelp =>
-      'Оставьте пустым, чтобы следовать провайдеру. 1–168.';
+  String get myOwn => 'Своё';
 
   @override
-  String providerHours(Object hours) {
-    return 'Провайдер: $hours ч';
-  }
-
-  @override
-  String get refreshEveryHoursOverride =>
-      'Обновлять каждые (часы) · своё значение';
+  String get hoursRange => 'Часы (1–168)';
 
   @override
   String get subscriptionDownloads => 'Загрузка подписки';
@@ -3607,12 +3651,24 @@ class AppLocalizationsRu extends AppLocalizations {
   String get backupPassword => 'Пароль копии';
 
   @override
-  String get createBackupHelp =>
-      'Сохраняет подписки, серверы, выбор в группах и маршрутизацию в файл, защищённый паролем. Подписки, провайдер которых запрещает обмен, и ещё ни разу не обновлённые подписки в копию не попадают. Сохраните пароль: восстановить его нельзя.';
+  String get createBackupSummary =>
+      'Подписки, серверы и маршрутизация в одном файле';
+
+  @override
+  String get createBackupDetails =>
+      'Также выбор в группах. Не включает подписки, провайдер которых запрещает делиться, и ни разу не обновлённые.';
+
+  @override
+  String get backupPasswordWarning =>
+      'Сохраните этот пароль. Восстановить его нельзя.';
+
+  @override
+  String get restoreBackupWarning =>
+      'Заменяет подписки, серверы и маршрутизацию на этом компьютере.';
 
   @override
   String get restoreBackupReplacesHelp =>
-      'Заменяет подписки, серверы и маршрутизацию. Автоматическое переключение выключается. После этого обновите подписки и загруженные данные маршрутизации. Настройки туннеля и учётные данные входа остаются на этом устройстве.';
+      'Автоматическое переключение выключается. После этого обновите подписки и загруженные данные маршрутизации. Настройки туннеля и учётные данные входа остаются на этом устройстве.';
 
   @override
   String get trustedWifiRules =>

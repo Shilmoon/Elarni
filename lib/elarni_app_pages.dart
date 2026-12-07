@@ -676,16 +676,18 @@ extension _HomePages on _ElarniHomeState {
     final info = group.metadata;
     final warning = statusToneColors(context, StatusTone.warning).$1;
     final fetched = _fetchedAt(group);
-    Widget heading(String text) => Padding(
+    Widget heading(String text, {String? help}) => Padding(
       padding: const EdgeInsets.only(top: 20, bottom: 6),
-      child: Text(
-        text.toUpperCase(),
+      child: DefaultTextStyle.merge(
         style: TextStyle(
           fontSize: 12,
           fontWeight: FontWeight.w600,
           letterSpacing: .5,
           color: scheme.onSurfaceVariant,
         ),
+        child: help == null
+            ? Text(text.toUpperCase())
+            : ElarniHelpLabel(text.toUpperCase(), help: help),
       ),
     );
     List<Widget> divided(List<Widget> rows) => [
@@ -910,7 +912,10 @@ extension _HomePages on _ElarniHomeState {
                             ],
                           ],
                           if (updates.isNotEmpty) ...[
-                            heading(l10n.detailsUpdatesDevice),
+                            heading(
+                              l10n.detailsUpdatesDevice,
+                              help: group.isLocal ? null : l10n.deviceIdHelp,
+                            ),
                             ...updates,
                           ],
                         ],
@@ -973,7 +978,6 @@ extension _HomePages on _ElarniHomeState {
 
   /// The refresh interval and the device ID, which the user can change.
   List<Widget> _providerDetailRows(SubscriptionGroup group) {
-    final scheme = Theme.of(context).colorScheme;
     final info = group.metadata;
     final (hours, caption) = switch ((
       int.tryParse(group.fetchOptions['refreshHours'] ?? ''),
@@ -1084,13 +1088,6 @@ extension _HomePages on _ElarniHomeState {
             ],
           );
         },
-      ),
-      Padding(
-        padding: const EdgeInsets.only(top: 12),
-        child: Text(
-          l10n.deviceIdHelp,
-          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
-        ),
       ),
     ];
   }

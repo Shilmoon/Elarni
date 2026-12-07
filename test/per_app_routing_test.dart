@@ -4602,12 +4602,24 @@ void main() {
 
     await tester.tap(find.text('Details').at(2));
     await tester.pumpAndSettle();
+    const childrenHelp =
+        'Also routes the programs this app starts, and theirs, such as helpers, '
+        'updaters and command-line tools. A program listed on its own keeps its '
+        'own target. A browser the app starts is included too, but not one that '
+        'was already running.';
+    const followHelp =
+        "Also match this app's other versions. Off: only this exact path.";
+    expect(find.text(childrenHelp), findsNothing);
+    expect(find.byTooltip(childrenHelp), findsOneWidget);
+    expect(find.text('Helpers, updaters, command-line tools'), findsOneWidget);
+    expect(find.text(followHelp), findsNothing);
+    expect(find.byTooltip(followHelp), findsOneWidget);
     expect(on(), isTrue);
     expect(
       find.text('Matches now: Python/3.12/bin/python, Python/3.13/bin/python'),
       findsOneWidget,
     );
-    await tester.tap(find.byKey(follow));
+    await tester.tap(find.text('Follow updates'));
     await tester.pumpAndSettle();
     expect(on(), isFalse);
     expect(find.text('exact:$python'), findsOneWidget);
@@ -4624,7 +4636,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(on(), isTrue);
     expect(find.text('Matches now: java/jdk-22/bin/java'), findsOneWidget);
-    await tester.tap(find.byKey(follow));
+    await tester.tap(find.text('Follow updates'));
     await tester.pumpAndSettle();
     expect(find.text('exact:/opt/java/jdk-22/bin/java'), findsOneWidget);
     await tester.tap(find.text('Done').last);
@@ -4634,7 +4646,7 @@ void main() {
     await tester.tap(find.text('Details').at(2));
     await tester.pumpAndSettle();
     expect(on(), isFalse);
-    await tester.tap(find.byKey(follow));
+    await tester.tap(find.text('Follow updates'));
     await tester.pumpAndSettle();
     expect(on(), isTrue);
     expect(find.text('children:$python'), findsOneWidget);
@@ -5135,12 +5147,14 @@ void main() {
 
       await details('Unidentified traffic');
       expect(find.text(caseText), findsNothing);
+      expect(find.byTooltip(caseText), findsNothing);
       expect(find.byKey(children), findsNothing);
       await tester.tap(find.text('Done').last);
       await tester.pumpAndSettle();
       // A program's rule keeps both.
       await details('curl');
-      expect(find.text(caseText), findsOneWidget);
+      expect(find.text(caseText), findsNothing);
+      expect(find.byTooltip(caseText), findsOneWidget);
       expect(find.byKey(children), findsOneWidget);
     },
   );

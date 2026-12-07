@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Desktop dialogs for Subscription downloads, App rule details, and Create/Restore backup now move long help text into `?` tooltips, hide field character counters, show the fallback-host token warning only when hosts are entered, and collapse advanced subscription download options until used; intro paragraphs for Recent connections, subscription device IDs, and app presets also move into `?` tooltips.
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL
   on the LAN PC can take them beside the Linux server; a pull request's Swift and iPhone part runs on the
   owner's Mac when its runner is idle. Pull requests no longer run the iPhone UI tests or the Flutter tests on

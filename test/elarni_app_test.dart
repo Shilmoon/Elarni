@@ -512,6 +512,21 @@ void main() {
         await reveal(tester, find.text('Create encrypted backup'));
         await tester.tap(find.text('Create encrypted backup'));
         await tester.pumpAndSettle();
+        expect(
+          find.text('Subscriptions, servers and routing in one file'),
+          findsOneWidget,
+        );
+        expect(
+          find.byTooltip(
+            'Also group choices. Leaves out subscriptions whose provider '
+            'disables sharing and ones never updated.',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.text('Keep this password. It cannot be recovered.'),
+          findsOneWidget,
+        );
         final fields = find.descendant(
           of: find.byType(AlertDialog),
           matching: find.byType(TextField),
@@ -533,6 +548,20 @@ void main() {
         await reveal(tester, find.text('Restore backup'));
         await tester.tap(find.text('Restore backup'));
         await tester.pumpAndSettle();
+        expect(
+          find.text(
+            'Replaces subscriptions, servers and routing on this computer.',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.byTooltip(
+            'Automatic failover is disabled. Refresh subscriptions and '
+            'downloaded routing data afterward. Tunnel settings and login '
+            'credentials stay on this device.',
+          ),
+          findsOneWidget,
+        );
         await tester.enterText(fields, 'synthetic backup password');
         await tester.tap(find.text('Choose backup and restore'));
         await tester.pumpAndSettle();
@@ -1442,36 +1471,55 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Download options'));
         await tester.pumpAndSettle();
+        const tokenWarning =
+            'Your subscription link and token are sent to these hosts. Add '
+            'only hosts your provider gave you.';
+        // Without a provider interval, the default radio follows the app setting.
+        expect(find.text("App's schedule"), findsOneWidget);
+        expect(find.text('Every 4 hours'), findsOneWidget);
+        expect(find.text('None set'), findsOneWidget);
+        expect(find.text('Connect address'), findsNothing);
+        expect(find.text(tokenWarning), findsNothing);
         await tester.enterText(
-          find.widgetWithText(TextField, 'Fallback hosts'),
+          find.byKey(const Key('subscription-fallback-hosts')),
           'https://invalid/path',
         );
+        await tester.pumpAndSettle();
+        expect(find.text(tokenWarning), findsOneWidget);
         await tester.tap(find.text('Save'));
         await tester.pumpAndSettle();
         expect(control.savedFetchOptions, isEmpty);
         await tester.enterText(
-          find.widgetWithText(TextField, 'Fallback hosts'),
+          find.byKey(const Key('subscription-fallback-hosts')),
+          '',
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(tokenWarning), findsNothing);
+        await tester.enterText(
+          find.byKey(const Key('subscription-fallback-hosts')),
           'fallback.example\nfallback.example',
         );
+        await tester.pumpAndSettle();
+        expect(find.text(tokenWarning), findsOneWidget);
         await tester.enterText(
-          find.widgetWithText(TextField, 'Connect address (optional)'),
+          find.byKey(const Key('subscription-connect-address')),
           '192.0.2.1',
         );
         await tester.enterText(
-          find.widgetWithText(TextField, 'HTTP Host (optional)'),
+          find.byKey(const Key('subscription-http-host')),
           'provider.example',
         );
         await tester.ensureVisible(find.text('Fragment TLS ClientHello'));
         await tester.tap(find.text('Fragment TLS ClientHello'));
         await tester.pumpAndSettle();
-        // Without a provider interval, an empty override follows the app setting.
-        expect(
-          find.text('Leave empty to follow the app setting (4 h). 1–168.'),
-          findsOneWidget,
+        await tester.ensureVisible(
+          find.byKey(const Key('subscription-refresh-own')),
         );
+        await tester.tap(find.byKey(const Key('subscription-refresh-own')));
+        await tester.pumpAndSettle();
         for (final hours in ['0', '169', '1.5', '02']) {
           await tester.enterText(
-            find.widgetWithText(TextField, 'Refresh every (hours) · override'),
+            find.byKey(const Key('subscription-refresh-hours')),
             hours,
           );
           await tester.tap(find.text('Save'));
@@ -1483,7 +1531,7 @@ void main() {
           );
         }
         await tester.enterText(
-          find.widgetWithText(TextField, 'Refresh every (hours) · override'),
+          find.byKey(const Key('subscription-refresh-hours')),
           '2',
         );
         await tester.tap(find.text('Save'));
@@ -1497,6 +1545,111 @@ void main() {
           'fragmentLength': '80-250',
           'fragmentInterval': '10-100',
         });
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+
+    testWidgets(
+      'subscription downloads handles provider schedule, saved options, and closed advanced errors on ${platform.name}',
+      (tester) async {
+        SubscriptionSnapshot feed([Map<String, String> opts = const {}]) =>
+            SubscriptionSnapshot(
+              selectedNodeId: 'a',
+              subscriptions: [
+                SubscriptionGroup(
+                  id: 'group',
+                  name: 'Fixture',
+                  status: 'ready',
+                  metadata: const {'updateIntervalHours': 12},
+                  fetchOptions: opts,
+                  nodes: fixtureSubscriptions.subscriptions.single.nodes,
+                ),
+              ],
+            );
+        Future<void> tap(Finder target) async {
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+        }
+        Future<void> openEditor() async {
+          await tap(find.byKey(const ValueKey('subscription-actions:group')));
+          await tap(find.text('Download options'));
+        }
+
+        final control = FakeTunnelControl()..snapshot = feed();
+        await tester.binding.setSurfaceSize(const Size(900, 1100));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.pumpWidget(
+          ElarniApp(
+            tunnelControl: control,
+            windows: platform == TargetPlatform.windows,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await openSubscriptions(tester);
+        await reveal(tester, find.text('Fixture'));
+        await tap(find.text('Fixture'));
+
+        // 1. Provider's schedule and Advanced closed; Save sends no refreshHours.
+        await openEditor();
+        expect(find.text("Provider's schedule"), findsOneWidget);
+        expect(find.text('Every 12 hours'), findsOneWidget);
+        expect(find.text('None set'), findsOneWidget);
+        expect(find.byKey(const Key('subscription-refresh-hours')), findsNothing);
+        expect(find.byKey(const Key('subscription-user-agent')), findsNothing);
+        await tap(find.text('Save'));
+        expect(control.savedFetchOptions.last, {
+          'id': 'group',
+          'fallbackHosts': <String>[],
+          'connectAddress': '',
+          'httpHost': '',
+          'fragmentLength': '',
+          'fragmentInterval': '',
+        });
+
+        // 2. "My own" with 6 saves refreshHours: '6'; 0 and 169 fail validation.
+        await openEditor();
+        await tap(find.byKey(const Key('subscription-refresh-own')));
+        final hoursField = find.byKey(const Key('subscription-refresh-hours'));
+        for (final bad in ['0', '169']) {
+          await tester.enterText(hoursField, bad);
+          await tap(find.text('Save'));
+          expect(control.savedFetchOptions.length, 1);
+          expect(
+            find.text('Refresh takes whole hours from 1 to 168.'),
+            findsOneWidget,
+          );
+        }
+        await tester.enterText(hoursField, '6');
+        await tap(find.text('Save'));
+        expect(control.savedFetchOptions.last['refreshHours'], '6');
+
+        // 5. Invalid connect address with Advanced closed opens Advanced on Save.
+        await openEditor();
+        final advanced = find.byKey(const Key('subscription-advanced'));
+        final addr = find.byKey(const Key('subscription-connect-address'));
+        await tap(advanced);
+        await tester.enterText(addr, 'https://bad/host');
+        await tester.pumpAndSettle();
+        await tap(advanced);
+        expect(addr, findsNothing);
+        await tap(find.text('Save'));
+        expect(control.savedFetchOptions.length, 2);
+        expect(
+          find.text('Check the host names and fragmentation ranges.'),
+          findsOneWidget,
+        );
+        expect(addr, findsOneWidget);
+        await tap(find.text('Cancel'));
+
+        // 3. Saved user agent opens Advanced open with "1 set" and keeps it.
+        control.snapshot = feed(const {'userAgent': 'CustomClient/1.0'});
+        await tap(find.byKey(const ValueKey('refresh-subscription:group')));
+        await openEditor();
+        expect(find.text('1 set'), findsOneWidget);
+        expect(find.byKey(const Key('subscription-user-agent')), findsOneWidget);
+        await tap(find.text('Save'));
+        expect(control.savedFetchOptions.last['userAgent'], 'CustomClient/1.0');
         expect(tester.takeException(), isNull);
       },
       variant: TargetPlatformVariant.only(platform),

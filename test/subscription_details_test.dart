@@ -224,14 +224,12 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(
-        find.text(
+      const deviceHelp =
           'Elarni sends each provider a different device ID, made from a random key on this device. '
           "Providers can't link your IDs to each other. A renamed subscription, a changed refresh "
-          'interval and your routing choice stay after a refresh.',
-        ),
-        findsOneWidget,
-      );
+          'interval and your routing choice stay after a refresh.';
+      expect(find.text(deviceHelp), findsNothing);
+      expect(find.byTooltip(deviceHelp), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('copy-device-id:acme')));
       await tester.pumpAndSettle();
