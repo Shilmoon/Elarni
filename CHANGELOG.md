@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Desktop text fields now share one 40 px bordered box style with above-field labels (`ElarniField`), and search fields use hint text with a leading search icon instead of floating labels.
 - Connection recovery settings on desktop now use a switch and ordered plan list with a searchable backup picker, reorder/remove controls, and automatic check targets by default (with an expandable custom-address option).
 - Desktop dialogs for Subscription downloads, App rule details, and Create/Restore backup now move long help text into `?` tooltips, hide field character counters, show the fallback-host token warning only when hosts are entered, and collapse advanced subscription download options until used; intro paragraphs for Recent connections, subscription device IDs, and app presets also move into `?` tooltips.
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL

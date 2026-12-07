@@ -212,14 +212,16 @@ extension _HomeEditors on _ElarniHomeState {
                 }.entries)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 18),
-                    child: TextField(
-                      controller: entry.key,
-                      keyboardType: TextInputType.number,
-                      inputFormatters: [
-                        FilteringTextInputFormatter.digitsOnly,
-                        LengthLimitingTextInputFormatter(5),
-                      ],
-                      decoration: InputDecoration(labelText: entry.value),
+                    child: ElarniField(
+                      label: entry.value,
+                      child: TextField(
+                        controller: entry.key,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(5),
+                        ],
+                      ),
                     ),
                   ),
                 if (error != null) Text(error!),
@@ -277,17 +279,19 @@ extension _HomeEditors on _ElarniHomeState {
           title: Text(l10n.updateFeed),
           content: SizedBox(
             width: 420,
-            child: TextField(
-              key: const Key('update-feed-url'),
-              controller: controller,
-              autofocus: true,
-              keyboardType: TextInputType.url,
-              decoration: InputDecoration(
-                labelText: l10n.feedAddress,
-                hintText: 'https://',
-                helperText: l10n.feedEmptyTurnsOff,
-                errorText: error,
-                errorMaxLines: 3,
+            child: ElarniField(
+              label: l10n.feedAddress,
+              child: TextField(
+                key: const Key('update-feed-url'),
+                controller: controller,
+                autofocus: true,
+                keyboardType: TextInputType.url,
+                decoration: InputDecoration(
+                  hintText: 'https://',
+                  helperText: l10n.feedEmptyTurnsOff,
+                  errorText: error,
+                  errorMaxLines: 3,
+                ),
               ),
             ),
           ),
@@ -338,30 +342,36 @@ extension _HomeEditors on _ElarniHomeState {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                TextField(
-                  controller: packets,
-                  maxLength: 11,
-                  decoration: InputDecoration(
-                    labelText: l10n.fragmentPackets,
-                    helperText: l10n.fragmentPacketsHelp,
+                ElarniField(
+                  label: l10n.fragmentPackets,
+                  child: TextField(
+                    controller: packets,
+                    maxLength: 11,
+                    decoration: InputDecoration(
+                      helperText: l10n.fragmentPacketsHelp,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 18),
-                TextField(
-                  controller: length,
-                  maxLength: 11,
-                  decoration: InputDecoration(
-                    labelText: l10n.fragmentLengthBytes,
-                    helperText: l10n.fragmentLengthHelp,
+                ElarniField(
+                  label: l10n.fragmentLengthBytes,
+                  child: TextField(
+                    controller: length,
+                    maxLength: 11,
+                    decoration: InputDecoration(
+                      helperText: l10n.fragmentLengthHelp,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 18),
-                TextField(
-                  controller: interval,
-                  maxLength: 11,
-                  decoration: InputDecoration(
-                    labelText: l10n.intervalMs,
-                    helperText: l10n.fragmentIntervalHelp,
+                ElarniField(
+                  label: l10n.intervalMs,
+                  child: TextField(
+                    controller: interval,
+                    maxLength: 11,
+                    decoration: InputDecoration(
+                      helperText: l10n.fragmentIntervalHelp,
+                    ),
                   ),
                 ),
                 if (error != null) Text(error!),
@@ -593,7 +603,6 @@ extension _HomeEditors on _ElarniHomeState {
             minLines: 6,
             maxLines: 12,
             decoration: InputDecoration(
-              border: const OutlineInputBorder(),
               hintText: l10n.oneCidrPerLine,
               errorText: error,
               errorMaxLines: 4,
@@ -665,7 +674,6 @@ extension _HomeEditors on _ElarniHomeState {
               minLines: 6,
               maxLines: 12,
               decoration: InputDecoration(
-                border: const OutlineInputBorder(),
                 hintText: l10n.oneNetworkPerLine,
                 errorText: error,
               ),
@@ -745,25 +753,27 @@ extension _HomeEditors on _ElarniHomeState {
                       ),
                     ),
                   const SizedBox(height: 14),
-                  TextField(
-                    controller: password,
-                    obscureText: true,
-                    maxLength: 1024,
-                    buildCounter: _noCounter,
-                    decoration: InputDecoration(
-                      labelText: l10n.backupPassword,
-                      helperText: l10n.atLeast12Characters,
-                    ),
-                  ),
-                  if (!restore) ...[
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: confirmation,
+                  ElarniField(
+                    label: l10n.backupPassword,
+                    child: TextField(
+                      controller: password,
                       obscureText: true,
                       maxLength: 1024,
                       buildCounter: _noCounter,
                       decoration: InputDecoration(
-                        labelText: l10n.confirmPassword,
+                        helperText: l10n.atLeast12Characters,
+                      ),
+                    ),
+                  ),
+                  if (!restore) ...[
+                    const SizedBox(height: 12),
+                    ElarniField(
+                      label: l10n.confirmPassword,
+                      child: TextField(
+                        controller: confirmation,
+                        obscureText: true,
+                        maxLength: 1024,
+                        buildCounter: _noCounter,
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -1174,11 +1184,13 @@ extension _HomeEditors on _ElarniHomeState {
                   if (customRefresh)
                     Padding(
                       padding: const EdgeInsets.only(left: 36, top: 4),
-                      child: TextField(
-                        key: const Key('subscription-refresh-hours'),
-                        controller: refresh,
-                        keyboardType: TextInputType.number,
-                        decoration: InputDecoration(labelText: l10n.hoursRange),
+                      child: ElarniField(
+                        label: l10n.hoursRange,
+                        child: TextField(
+                          key: const Key('subscription-refresh-hours'),
+                          controller: refresh,
+                          keyboardType: TextInputType.number,
+                        ),
                       ),
                     ),
                   const SizedBox(height: 14),
@@ -1329,20 +1341,25 @@ extension _HomeEditors on _ElarniHomeState {
                                       update(() => fragment = value),
                                 ),
                                 if (fragment) ...[
-                                  TextField(
-                                    controller: length,
-                                    decoration: InputDecoration(
-                                      labelText: l10n.fragmentLengthBytes,
-                                      helperText: l10n.fragmentLengthRangeHelp,
+                                  ElarniField(
+                                    label: l10n.fragmentLengthBytes,
+                                    child: TextField(
+                                      controller: length,
+                                      decoration: InputDecoration(
+                                        helperText:
+                                            l10n.fragmentLengthRangeHelp,
+                                      ),
                                     ),
                                   ),
                                   const SizedBox(height: 12),
-                                  TextField(
-                                    controller: interval,
-                                    decoration: InputDecoration(
-                                      labelText: l10n.fragmentIntervalMs,
-                                      helperText:
-                                          l10n.fragmentIntervalRangeHelp,
+                                  ElarniField(
+                                    label: l10n.fragmentIntervalMs,
+                                    child: TextField(
+                                      controller: interval,
+                                      decoration: InputDecoration(
+                                        helperText:
+                                            l10n.fragmentIntervalRangeHelp,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -1550,20 +1567,19 @@ extension _HomeEditors on _ElarniHomeState {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              TextField(
-                key: const Key('node-config-json'),
-                controller: controller,
-                maxLines: 22,
-                minLines: 12,
-                // Windows has no generic 'monospace' family; Linux resolves it.
-                style: const TextStyle(
-                  fontFamily: 'monospace',
-                  fontFamilyFallback: ['Consolas'],
-                  fontSize: 13,
-                ),
-                decoration: const InputDecoration(
-                  border: OutlineInputBorder(),
-                  labelText: 'Xray JSON',
+              ElarniField(
+                label: 'Xray JSON',
+                child: TextField(
+                  key: const Key('node-config-json'),
+                  controller: controller,
+                  maxLines: 22,
+                  minLines: 12,
+                  // Windows has no generic 'monospace' family; Linux resolves it.
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontFamilyFallback: ['Consolas'],
+                    fontSize: 13,
+                  ),
                 ),
               ),
               if (!group.isLocal) ...[
@@ -2003,13 +2019,12 @@ extension _HomeEditors on _ElarniHomeState {
         title: Text(l10n.editNamed(profile.name)),
         content: SizedBox(
           width: 720,
-          child: TextField(
-            controller: controller,
-            maxLines: 22,
-            minLines: 12,
-            decoration: InputDecoration(
-              border: OutlineInputBorder(),
-              labelText: l10n.happRoutingJson,
+          child: ElarniField(
+            label: l10n.happRoutingJson,
+            child: TextField(
+              controller: controller,
+              maxLines: 22,
+              minLines: 12,
             ),
           ),
         ),

@@ -684,17 +684,19 @@ class _RuleLanesState extends State<RuleLanes> {
             ])
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
-                child: TextField(
-                  key: ValueKey(
-                    'routing-field:${_key(action, network: network)}',
-                  ),
-                  controller: widget.fields[_key(action, network: network)],
-                  minLines: 2,
-                  maxLines: 8,
-                  decoration: InputDecoration(
-                    labelText: label,
-                    helperText: hint,
-                    helperMaxLines: 3,
+                child: ElarniField(
+                  label: label,
+                  child: TextField(
+                    key: ValueKey(
+                      'routing-field:${_key(action, network: network)}',
+                    ),
+                    controller: widget.fields[_key(action, network: network)],
+                    minLines: 2,
+                    maxLines: 8,
+                    decoration: InputDecoration(
+                      helperText: hint,
+                      helperMaxLines: 3,
+                    ),
                   ),
                 ),
               ),
@@ -1014,11 +1016,6 @@ class _RuleLanesState extends State<RuleLanes> {
                 minLines: 1,
                 maxLines: 4,
                 decoration: InputDecoration(
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 10,
-                  ),
                   hintText: l10n.addRuleHint,
                   errorText: error,
                 ),
@@ -1332,7 +1329,6 @@ class _ListPickerState extends State<_ListPicker> {
                 controller: _search,
                 autofocus: true,
                 decoration: InputDecoration(
-                  isDense: true,
                   hintText: l10n.searchLists,
                   prefixIcon: const Icon(CupertinoIcons.search, size: 16),
                 ),
@@ -1668,7 +1664,7 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
         TextField(
           key: const Key('routing-check'),
           controller: _input,
-          decoration: InputDecoration(isDense: true, hintText: l10n.checkHint),
+          decoration: InputDecoration(hintText: l10n.checkHint),
           onChanged: (_) => setState(() => _sync(notify: false)),
         ),
         if (text.isNotEmpty && _request.pending)

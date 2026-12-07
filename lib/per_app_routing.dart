@@ -305,19 +305,21 @@ class _ProxyDialogState extends State<_ProxyDialog> {
         children: [
           Text(l10n.localProxyHelp),
           const SizedBox(height: 12),
-          TextField(
-            controller: address,
-            autofocus: true,
-            // Xray's HTTP client takes no UDP. An edit clears the last
-            // refusal, which would hide that hint and may no longer hold.
-            onChanged: (_) => setState(() => error = null),
-            decoration: InputDecoration(
-              labelText: l10n.proxyAddress,
-              errorText: error,
-              helperText: Uri.tryParse(address.text.trim())?.scheme == 'http'
-                  ? l10n.proxyHttpNoUdp
-                  : null,
-              helperMaxLines: 3,
+          ElarniField(
+            label: l10n.proxyAddress,
+            child: TextField(
+              controller: address,
+              autofocus: true,
+              // Xray's HTTP client takes no UDP. An edit clears the last
+              // refusal, which would hide that hint and may no longer hold.
+              onChanged: (_) => setState(() => error = null),
+              decoration: InputDecoration(
+                errorText: error,
+                helperText: Uri.tryParse(address.text.trim())?.scheme == 'http'
+                    ? l10n.proxyHttpNoUdp
+                    : null,
+                helperMaxLines: 3,
+              ),
             ),
           ),
         ],
@@ -1927,8 +1929,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           controller: connectionSearch,
           onChanged: (_) => setState(() {}),
           decoration: InputDecoration(
-            labelText: l10n.perAppConnectionsSearch,
-            prefixIcon: const Icon(CupertinoIcons.search),
+            hintText: l10n.perAppConnectionsSearch,
+            prefixIcon: const Icon(CupertinoIcons.search, size: 18),
           ),
         ),
         const SizedBox(height: 8),
@@ -2795,8 +2797,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 enabled: enabled,
                 onChanged: (_) => setState(() {}),
                 decoration: InputDecoration(
-                  labelText: l10n.searchApps,
-                  prefixIcon: Icon(CupertinoIcons.search),
+                  hintText: l10n.searchApps,
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 18),
                 ),
               ),
             ),
@@ -3102,23 +3104,25 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 : l10n.loadRoutingProfileHelp(platformName),
           ),
           const SizedBox(height: 16),
-          TextField(
-            controller: input,
-            enabled: enabled,
-            minLines: 5,
-            maxLines: 10,
-            maxLength: rules ? 262400 : PerAppProfile.maxBytes,
-            decoration: InputDecoration(
-              labelText: rules
-                  ? l10n.executableNamesOrPaths
-                  : l10n.routingProfileJson,
-              hintText: rules
-                  ? widget.linux
-                        ? '/usr/bin/example'
-                        : widget.windows
-                        ? r'C:\Apps\Example.exe'
-                        : '/Applications/Example.app/'
-                  : null,
+          ElarniField(
+            label: rules
+                ? l10n.executableNamesOrPaths
+                : l10n.routingProfileJson,
+            child: TextField(
+              controller: input,
+              enabled: enabled,
+              minLines: 5,
+              maxLines: 10,
+              maxLength: rules ? 262400 : PerAppProfile.maxBytes,
+              decoration: InputDecoration(
+                hintText: rules
+                    ? widget.linux
+                          ? '/usr/bin/example'
+                          : widget.windows
+                          ? r'C:\Apps\Example.exe'
+                          : '/Applications/Example.app/'
+                    : null,
+              ),
             ),
           ),
         ],

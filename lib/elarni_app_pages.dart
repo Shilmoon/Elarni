@@ -1097,8 +1097,6 @@ extension _HomePages on _ElarniHomeState {
     hintText: l10n.searchServers,
     prefixIcon: const Icon(CupertinoIcons.search, size: 19),
     prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-    constraints: const BoxConstraints.tightFor(height: 40),
-    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
   );
 
   Widget _providerNotice(SubscriptionGroup group, {bool compact = false}) =>

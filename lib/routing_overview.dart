@@ -962,11 +962,6 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               key: const Key('routing-check'),
               controller: _check,
               decoration: InputDecoration(
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
                 hintText: l10n.routingCheckHintApps,
                 prefixIcon: const Icon(CupertinoIcons.search, size: 16),
                 prefixIconConstraints: const BoxConstraints(

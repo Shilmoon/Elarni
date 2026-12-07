@@ -1,6 +1,8 @@
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 
 import 'connection_support.dart';
+import 'elarni_widgets.dart';
 import 'server_locations.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart';
@@ -373,17 +375,19 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
 
   Widget _ownFields(TextStyle? subtle) {
     final secondNote = _secondCheckNote();
-    TextField field(
+    Widget field(
       TextEditingController c,
       String label, [
       String? key,
       TextInputType? type,
-    ]) => TextField(
-      key: key == null ? null : ValueKey(key),
-      controller: c,
-      enabled: !_saving,
-      keyboardType: type,
-      decoration: InputDecoration(labelText: label),
+    ]) => ElarniField(
+      label: label,
+      child: TextField(
+        key: key == null ? null : ValueKey(key),
+        controller: c,
+        enabled: !_saving,
+        keyboardType: type,
+      ),
     );
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
@@ -576,8 +580,8 @@ Future<List<String>?> _showBackupPicker(
                 key: const Key('recovery-backup-search'),
                 onChanged: (v) => setDialog(() => query = v),
                 decoration: InputDecoration(
-                  labelText: l10n.searchServers,
-                  prefixIcon: const Icon(Icons.search),
+                  hintText: l10n.searchServers,
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 18),
                 ),
               ),
               if (sections.isEmpty) ...[
