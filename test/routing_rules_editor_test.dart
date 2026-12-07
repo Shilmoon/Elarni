@@ -800,6 +800,12 @@ void main() {
     await tester.tap(youtube);
     await tester.pumpAndSettle();
     final details = find.byKey(const Key('routing-overlap-details'));
+    // A notice's corners, as every other filled explanation has.
+    expect(
+      (tester.widget<Container>(details).decoration! as BoxDecoration)
+          .borderRadius,
+      BorderRadius.circular(10),
+    );
     expect(
       find.descendant(
         of: details,
