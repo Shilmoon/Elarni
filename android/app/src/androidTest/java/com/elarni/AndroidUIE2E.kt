@@ -468,7 +468,7 @@ class AndroidUIE2E {
         ui.onNodeWithText("Elarni has no servers of its own", substring = true).assertExists()
         ui.onNodeWithText("Android asks once to allow the VPN connection", substring = true).assertExists()
         call("settings", obj("settings" to obj("xrayTunEnabled" to false)))
-        ui.onNodeWithText("turn on System VPN in Settings > Connection", substring = true).assertExists()
+        ui.onNodeWithText("turn on System VPN in Settings", substring = true).assertExists()
         ui.onNode(hasText("Open file") and hasClickAction()).assertExists()
         click("Scan QR code")
         ui.onNodeWithText("Scan a connection QR code").assertExists()
@@ -1458,7 +1458,7 @@ class AndroidUIE2E {
             ui.onNode(hasTestTag("preset-app-${apps[0]}") and hasText("Installed")).assertExists()
             ui.onNode(hasTestTag("preset-app-ru.example.missing") and hasText("Not installed")).assertIsNotEnabled()
             ui.onNode(hasTestTag("preset-app-${apps[1]}") and hasText("Added")).assertIsNotEnabled()
-            ui.onNodeWithText("These apps connect directly, but they can still see that a VPN is on: 13 of the 30 most popular Russian apps check network interfaces.").assertExists()
+            ui.onNodeWithText("These apps connect directly but can still see that a VPN is on.").assertExists()
             ui.onNodeWithTag("preset-app-${apps[2]}").performScrollTo().performClick()
             click("Add 1 app")
             ui.onNodeWithText("Bypass listed apps").assertExists()
@@ -1635,7 +1635,7 @@ class AndroidUIE2E {
             click("Northwind")
             ui.onNodeWithText(short(sent)).assertExists()
             ui.onNodeWithText("Registered · set by your provider").assertExists()
-            ui.onNode(hasText("Elarni sends each provider a different device ID", substring = true)).assertExists()
+            ui.onNode(hasText("Each provider gets its own device ID", substring = true)).assertExists()
             click("Copy")
             ui.runOnIdle { assertEquals(sent, ui.activity.getSystemService(android.content.ClipboardManager::class.java).primaryClip!!.getItemAt(0).text.toString()) }
             click("Reset")
@@ -2086,12 +2086,12 @@ class AndroidUIE2E {
     // A rotation must not stack a second Restore screen behind the first.
     @Test fun rotationOnRestoreKeepsOneScreen() {
         ui.runOnUiThread { ui.activity.interaction.restore = "{}" }
-        ui.waitUntil(5000) { ui.onAllNodesWithText("Restore replaces this device", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Replaces subscriptions and routing", substring = true).fetchSemanticsNodes().isNotEmpty() }
         ui.activityRule.scenario.recreate()
-        ui.onNodeWithText("Restore replaces this device", substring = true).assertExists()
+        ui.onNodeWithText("Replaces subscriptions and routing", substring = true).assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         ui.waitForIdle()
-        ui.onAllNodesWithText("Restore replaces this device", substring = true).assertCountEquals(0)
+        ui.onAllNodesWithText("Replaces subscriptions and routing", substring = true).assertCountEquals(0)
     }
     // An import whose destination review vanished unanswered must not move a later, unrelated save.
     @Test fun abandonedImportDoesNotMoveALaterSave() {

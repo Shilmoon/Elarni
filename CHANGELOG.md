@@ -7,6 +7,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Changed
 
 - Android's Connection recovery settings editor now shows a numbered recovery plan with automatic default check targets (or a single custom check address) instead of a policy picker and manual target list.
+- Android: shortened long always-visible help texts across settings, subscriptions, backup, per-app routing, troubleshooting and onboarding to one or two lines.
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL
   on the LAN PC can take them beside the Linux server; a pull request's Swift and iPhone part runs on the
   owner's Mac when its runner is idle. Pull requests no longer run the iPhone UI tests or the Flutter tests on
