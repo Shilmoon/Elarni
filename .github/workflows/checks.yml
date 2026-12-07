@@ -107,13 +107,18 @@ jobs:
           if printf '%s\n' "$idle" | grep -qx elarni-linux-native; then linux_runner='["self-hosted","elarni-linux-native"]'; fi
           mac=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && printf '%s\n' "$idle" | grep -qx elarni-mac; then mac=true; fi
+          # The macOS checks and release build go to the Mac's runner too when it is idle, on every event: hosted
+          # macOS runners can queue for 20 minutes and then drop the job. The parts run one after another there.
+          macos=false
+          if printf '%s\n' "$idle" | grep -qx elarni-mac; then macos=true; fi
           {
             echo "linux=$linux"
             echo "linux_runner=$linux_runner"
             echo "matrix=$(jq -c --arg jobs "$jobs" --argjson external "$( [ "$FORK" = true ] || [ "$HOSTED" = true ] && echo true || echo false)" \
-              --argjson mac "$mac" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
+              --argjson mac "$mac" --argjson macos "$macos" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
                 | .runner = (if .job == "windows" and ($external | not) then ["self-hosted", "elarni-windows"]
                              elif .job == "apple" and $mac then ["self-hosted", "elarni-mac"]
+                             elif (.job == "macos" or .job == "macos-release") and $macos then ["self-hosted", "elarni-mac"]
                              else .os end)]' <<< "$MATRIX")"
             echo "server_cores=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$SERVER_CORES_MATRIX")"
             echo "ios_ui=$ios_ui"

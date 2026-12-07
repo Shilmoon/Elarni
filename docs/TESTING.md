@@ -28,7 +28,7 @@ online and idle (it lists them with the `RUNNER_HEALTH_TOKEN` secret):
 | Linux server | `elarni-linux`, `elarni-linux-docker` | Linux checks in the Docker container when the WSL runner is busy; always the Linux and Android release builds and, on `main`, the Android emulators |
 | WSL on the LAN PC | `elarni-linux-native` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`) |
 | Windows VM on the server | `elarni-windows` | Windows checks and release |
-| The owner's Mac | `elarni-mac` | a pull request's Swift and iPhone part; otherwise a hosted macOS 26 runner takes it |
+| The owner's Mac | `elarni-mac` | when idle: the macOS checks and release build, and a pull request's Swift and iPhone part; otherwise hosted macOS runners take them |
 
 Pull requests from forks, and runs with the repository variable `ELARNI_HOSTED=true`, use only GitHub-hosted
 runners. A fork's run needs approval, and its own workflow file runs: check that it leaves `.github/` alone first.
