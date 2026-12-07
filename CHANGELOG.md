@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- On Android, editors for settings and configuration drafts pin a shared Cancel / Save bar above the bottom edge and keyboard, showing it only while there are unsaved changes.
 - On Android, action rows use tinted icons and labels (red for destructive actions), the selected server's details show a Selected indicator instead of a button, favourite servers show a filled star, section headings and help text use consistent muted styling, and Shortcuts lists Tasker broadcast fields as individual copyable rows.
 - On Android, the dark theme uses richer accent fills with white labels on filled buttons and switches, brighter accent tints on text, icons, and selected navigation items, a subtle border on selected server and routing profile rows, and elevated outlined dropdown menus.
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL

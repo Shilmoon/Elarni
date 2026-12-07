@@ -712,7 +712,6 @@
     <string name="traffic_rates">↓ %1$s/s · ↑ %2$s/s</string>
     <string name="item_no_longer_in_catalog">This item is no longer in your catalog.</string>
     <string name="ok">OK</string>
-    <string name="save_changes">Save changes</string>
     <string name="saving">Saving…</string>
     <string name="saved">Saved</string>
     <string name="import_profiles">Import profiles</string>

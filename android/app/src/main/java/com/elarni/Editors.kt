@@ -74,8 +74,8 @@ import org.json.JSONObject
     }
 }
 // Settings pages use Android Settings' grouped look: a tile per row, rounder at each group's ends.
-@Composable fun SettingsColumn(content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+@Composable fun SettingsColumn(modifier: Modifier = Modifier, bottomPadding: androidx.compose.ui.unit.Dp = 100.dp, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = bottomPadding), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 @Composable fun SectionHeading(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -176,10 +176,18 @@ fun segmentShape(index: Int, count: Int): Shape {
         }
     }
 }
-@Composable private fun EditorActions(busy: Boolean, cancel: () -> Unit, save: () -> Unit, label: String = tr(R.string.save_changes)) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
+@Composable private fun EditorActions(busy: Boolean, cancel: () -> Unit, save: () -> Unit, label: String, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
         TextButton(cancel, enabled = !busy) { Text(tr(R.string.cancel)) }
         Button(save, enabled = !busy, colors = accentButtonColors()) { Text(label) }
+    }
+}
+@Composable private fun SaveBar(busy: Boolean, cancel: () -> Unit, save: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider()
+            EditorActions(busy, cancel, save, tr(R.string.save), Modifier.padding(horizontal = 24.dp, vertical = 12.dp))
+        }
     }
 }
 @Composable private fun TextField(label: String, value: String, lines: Int = 1, change: (String) -> Unit) {
@@ -242,7 +250,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     // Back from Android's notification dialog or its notification settings, the reminders tile reads them again.
     var remindersShown by remember { mutableStateOf(true) }
     LifecycleResumeEffect(activity.notificationAnswers) { remindersShown = ElarniApplication.instance.canShowReminders(); onPauseOrDispose {} }
-    /** Saves the edits: only the flipped switches after their pause, or the whole draft for Save changes and for leaving ([move]). */
+    /** Saves the edits: only the flipped switches after their pause, or the whole draft for Save and for leaving ([move]). */
     fun apply(switchesOnly: Boolean, move: String? = null) {
         val edits = fields.filter { it.key !in immediate && edited(it.key) && (!switchesOnly || it.initial is Boolean) }
         val lists = if (switchesOnly) emptyList() else when (section) { "Apps & routes" -> listOf("includedRoutes", "excludedRoutes"); else -> emptyList() }.filter(::edited)
@@ -273,7 +281,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
         }
     }
     val flipped = rememberAutoApply(activity) { apply(switchesOnly = true) }
-    SaveOnLeave(activity, values.keys.any(::edited)) { move -> apply(switchesOnly = false, move = move) }
+    val dirty = values.keys.any(::edited)
+    SaveOnLeave(activity, dirty) { move -> apply(switchesOnly = false, move = move) }
     @Composable fun toggle(item: SettingField) = SettingsSwitch(item.title, saved.optBoolean(item.key), item.detail, enabled = !busy) {
         activity.runShown("settings", obj("settings" to obj(item.key to it)))
         if (item.key == "connectOnUntrustedWiFi" && it && !WiFiRule.namesAllowed(activity)) activity.allowWiFiNames()
@@ -323,7 +332,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
         !(item.key == "httpPort" && values["httpInboundEnabled"] != "true" ||
             item.key in listOf("fragmentPackets", "fragmentLength", "fragmentInterval") && values["fragmentationEnabled"] != "true" ||
             section == "Server tests" && item.key in listOf("probeMethod", "probeVariant", "probeURL", "probeExpectedStatus", "probeExpectedBody") && values["probeMode"] != "proxy") }
-    SettingsColumn {
+    Column(Modifier.fillMaxSize()) {
+    SettingsColumn(Modifier.weight(1f), bottomPadding = if (dirty) 24.dp else 100.dp) {
         if (section == "General") SettingsGroup(tr(R.string.connection_2)) {
             SettingsTile(tr(R.string.connection_recovery), if (catalog.data.mapObject("automation").optBoolean("enabled")) tr(R.string.on) else tr(R.string.off)) { navigate("automation", "") }
             SettingsTile(tr(R.string.run_in_the_background), if (batteryExempt) tr(R.string.allowed) else tr(R.string.android_may_stop_the_vpn_while),
@@ -410,9 +420,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.allow_without_login)) } },
                 dismissButton = { TextButton({ askOpenProxy = false }) { Text(tr(R.string.cancel)) } })
         }
-        // Switches save themselves; the buttons are for what is typed or picked. Apps & routes has that only in its open route section.
-        val typed = if (section == "Apps & routes") routesOpen else fields.any { it.key !in immediate && it.initial !is Boolean }
-        if (typed) EditorActions(busy, done, { apply(switchesOnly = false) })
+    }
+    if (dirty) SaveBar(busy, done) { apply(switchesOnly = false) }
     }
 }
 
@@ -423,12 +432,15 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     val savedPassword = saved?.string("password").orEmpty()
     var user by rememberDraft(activity, "proxy-user") { savedUser }
     var password by rememberDraft(activity, "proxy-password") { savedPassword }
-    FormColumn {
-        TextField(tr(R.string.username), user) { user = it }
-        OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-        fun save(move: String? = null) = activity.saveReviewed("credentials", obj("username" to user, "password" to password), move)
-        SaveOnLeave(activity, user != savedUser || password != savedPassword) { move -> save(move) }
-        EditorActions(busy, done, { save() })
+    val dirty = user != savedUser || password != savedPassword
+    fun save(move: String? = null) = activity.saveReviewed("credentials", obj("username" to user, "password" to password), move)
+    SaveOnLeave(activity, dirty) { move -> save(move) }
+    Column(Modifier.fillMaxSize()) {
+        FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
+            TextField(tr(R.string.username), user) { user = it }
+            OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+        }
+        if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
@@ -519,7 +531,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     val scope = rememberCoroutineScope()
-    // Save changes never turns System VPN on: with it off, an active mode is refused here, and the line above the controls says why.
+    // Save never turns System VPN on: with it off, an active mode is refused here, and the line above the controls says why.
     val needsVpn = mode != "off" && !saved.optBoolean("xrayTunEnabled")
     // A move away from such a draft (Back, a tab, the top bar's back) asks whether to turn System VPN on and save, or to
     // discard the draft: a move that did nothing kept the user in the editor whose line sent them to Settings.
@@ -536,7 +548,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
     fun edits() = listOf(mode, packages, targets.filterKeys { it in packages }.toSortedMap()).toString()
     val opened = rememberSaveable { edits() }
-    SaveOnLeave(activity, edits() != opened) { move -> save(move) }
+    val dirty = edits() != opened
+    SaveOnLeave(activity, dirty) { move -> save(move) }
     // The vendor's permission to read the installed apps, denied: the list holds few apps, often only the system's own.
     var appsHidden by remember { mutableStateOf(false) }
     var reads by remember { mutableIntStateOf(0) }
@@ -711,11 +724,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
         }
         }
     }
-        Surface {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
-                EditorActions(busy, done, { save() })
-            }
-        }
+        if (dirty) SaveBar(busy, done) { save() }
     }
     if (showConnections) ConnectionsDialog(apps, packages, saved, servers, serverNames, { select(it, true) }) { showConnections = false }
     leaving?.let { move ->
@@ -898,18 +907,15 @@ internal fun prettyJson(value: JSONObject): String =
     val id = record?.string("id") ?: ""
     var raw by rememberDraft(activity, "routing-json-$id") { prettyJson(original) }
     val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
+    val dirty = raw != openedText
+    fun save(move: String? = null) = activity.saveReviewed("saveRouting", obj("id" to id, "text" to raw), move)
+    SaveOnLeave(activity, dirty) { move -> save(move) }
     Column(Modifier.fillMaxSize()) {
         FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
             OutlinedTextField(raw, { raw = it }, Modifier.fillMaxWidth(), label = { Text(tr(R.string.routing_json)) }, minLines = 12, maxLines = 22,
                 textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
         }
-        Surface {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
-                fun save(move: String? = null) = activity.saveReviewed("saveRouting", obj("id" to id, "text" to raw), move)
-                SaveOnLeave(activity, raw != openedText) { move -> save(move) }
-                EditorActions(busy, done, { save() })
-            }
-        }
+        if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
@@ -920,16 +926,19 @@ internal fun prettyJson(value: JSONObject): String =
     if (catalog.nodeOrNull(id) == null || catalog.configRefusal(id) != null) { EmptyDetail(); return }
     val original = remember(id) { prettyJson(catalog.node(id).getJSONObject("config")) }
     var text by rememberDraft(activity, "node-config-$id") { original }
-    FormColumn {
-        OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().testTag("node-config-json"), label = { Text("Xray JSON") }, minLines = 12, maxLines = 22,
-            textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
-        val source = catalog.sourceFor(id)
-        if (source.has("url")) Text(tr(R.string.next_refresh_replaces_your_edits, source.string("name")), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        // It holds the server's keys, so Android 13 and later keep it out of the clipboard preview.
-        TextButton({ activity.copy(text, sensitive = true) }) { Text(tr(R.string.copy)) }
-        fun save(move: String? = null) = activity.saveReviewed("updateNodeConfig", obj("id" to id, "text" to text), move)
-        SaveOnLeave(activity, text != original) { move -> save(move) }
-        EditorActions(busy, done, { save() })
+    val dirty = text != original
+    fun save(move: String? = null) = activity.saveReviewed("updateNodeConfig", obj("id" to id, "text" to text), move)
+    SaveOnLeave(activity, dirty) { move -> save(move) }
+    Column(Modifier.fillMaxSize()) {
+        FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
+            OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().testTag("node-config-json"), label = { Text("Xray JSON") }, minLines = 12, maxLines = 22,
+                textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
+            val source = catalog.sourceFor(id)
+            if (source.has("url")) Text(tr(R.string.next_refresh_replaces_your_edits, source.string("name")), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // It holds the server's keys, so Android 13 and later keep it out of the clipboard preview.
+            TextButton({ activity.copy(text, sensitive = true) }) { Text(tr(R.string.copy)) }
+        }
+        if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
@@ -968,21 +977,24 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     val fields = listOf("refreshHours" to tr(R.string.refresh_every_hours_override), "userAgent" to tr(R.string.user_agent), "connectAddress" to tr(R.string.connect_address_override), "httpHost" to tr(R.string.http_host_override), "fragmentLength" to tr(R.string.tls_fragment_length), "fragmentInterval" to tr(R.string.tls_fragment_interval))
     val values = remember(id, activity.interaction) { activity.interaction.fields("source-options-$id") { fields.associate { it.first to options.string(it.first) } } }
     var fallback by rememberDraft(activity, "source-fallback-$id") { source.strings("fallbackHosts").joinToString("\n") }
-    FormColumn {
-        val provider = source.mapObject("metadata").optInt("updateIntervalHours")
-        fields.forEach { (key, label) ->
-            TextField(label, values[key] ?: "") { values[key] = it }
-            if (key == "refreshHours") Text(if (provider > 0) tr(R.string.leave_empty_to_follow_the_provider, provider) else tr(R.string.leave_empty_to_follow_the_app, catalog.settings.getInt("subscriptionAutoUpdateHours")),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    fun save(move: String? = null) {
+        val value = JSONObject(); fields.forEach { if (!values[it.first].isNullOrEmpty()) value.put(it.first, values[it.first]) }
+        activity.saveReviewed("sourceOptions", obj("id" to id, "options" to value, "fallbackHosts" to JSONArray(lines(fallback))), move)
+    }
+    val opened = rememberDraft(activity, "source-options-$id-opened") { values.toSortedMap().toString() + fallback }.value
+    val dirty = values.toSortedMap().toString() + fallback != opened
+    SaveOnLeave(activity, dirty) { move -> save(move) }
+    Column(Modifier.fillMaxSize()) {
+        FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
+            val provider = source.mapObject("metadata").optInt("updateIntervalHours")
+            fields.forEach { (key, label) ->
+                TextField(label, values[key] ?: "") { values[key] = it }
+                if (key == "refreshHours") Text(if (provider > 0) tr(R.string.leave_empty_to_follow_the_provider, provider) else tr(R.string.leave_empty_to_follow_the_app, catalog.settings.getInt("subscriptionAutoUpdateHours")),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            TextField(tr(R.string.fallback_hosts_one_per_line), fallback, 3) { fallback = it }
         }
-        TextField(tr(R.string.fallback_hosts_one_per_line), fallback, 3) { fallback = it }
-        fun save(move: String? = null) {
-            val value = JSONObject(); fields.forEach { if (!values[it.first].isNullOrEmpty()) value.put(it.first, values[it.first]) }
-            activity.saveReviewed("sourceOptions", obj("id" to id, "options" to value, "fallbackHosts" to JSONArray(lines(fallback))), move)
-        }
-        val opened = rememberDraft(activity, "source-options-$id-opened") { values.toSortedMap().toString() + fallback }.value
-        SaveOnLeave(activity, values.toSortedMap().toString() + fallback != opened) { move -> save(move) }
-        EditorActions(busy, done, { save() })
+        if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
@@ -1014,8 +1026,10 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
         if (listOf(enabled, policy, selected, targetsJSON).toString() != opened) save(stay = true)
         else if (activity.interaction.saveStatus == "saving") activity.interaction.saveStatus = ""
     }
-    SaveOnLeave(activity, listOf(enabled, policy, selected, targetsJSON).toString() != opened) { move -> save(move) }
-    FormColumn {
+    val dirty = listOf(enabled, policy, selected, targetsJSON).toString() != opened
+    SaveOnLeave(activity, dirty) { move -> save(move) }
+    Column(Modifier.fillMaxSize()) {
+    FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
         ToggleField(tr(R.string.enable_automatic_selection), enabled) { enabled = it; flipped() }
         ChoiceField(tr(R.string.policy), policy, listOf("fixed", "orderedFallback", "lowestLatency"), listOf(tr(R.string.keep_selected_server), tr(R.string.ordered_fallback), tr(R.string.lowest_latency))) { policy = it }
         Text(tr(R.string.allowed_servers_listed_in_fallback_order), style = MaterialTheme.typography.titleMedium)
@@ -1052,7 +1066,8 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
             HorizontalDivider()
         }
         if (targets.size < 2) TextButton({ setTargets(targets + obj("id" to newId(), "url" to "", "expectedStatus" to 204, "expectedBody" to "").toString()) }) { Text(tr(R.string.add_target)) }
-        EditorActions(busy, done, { save() })
+    }
+    if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
