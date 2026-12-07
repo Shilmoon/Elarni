@@ -35,6 +35,11 @@ ThemeData elarniTheme({
             : const Color(0xffe8eaf0),
       );
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(8));
+  OutlineInputBorder fieldBorder(Color color, [double width = 1]) =>
+      OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: color, width: width),
+      );
   final base = ThemeData(
     useMaterial3: true,
     platform: linux
@@ -126,21 +131,17 @@ ThemeData elarniTheme({
       filled: true,
       fillColor: scheme.surfaceContainerLow,
       isDense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8.5),
+      prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+      suffixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
       hintStyle: TextStyle(color: secondary, fontSize: 14),
       labelStyle: TextStyle(color: secondary),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(8),
-        borderSide: BorderSide(color: border),
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(8),
-        borderSide: BorderSide(color: border),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(8),
-        borderSide: BorderSide(color: accent, width: 2),
-      ),
+      border: fieldBorder(border),
+      enabledBorder: fieldBorder(border),
+      disabledBorder: fieldBorder(border),
+      focusedBorder: fieldBorder(accent, 2),
+      errorBorder: fieldBorder(scheme.error),
+      focusedErrorBorder: fieldBorder(scheme.error, 2),
     ),
     listTileTheme: ListTileThemeData(
       iconColor: secondary,
@@ -222,6 +223,33 @@ class ElarniDangerButton extends StatelessWidget {
       child: child,
     );
   }
+}
+
+/// A text field with its label above it rather than floating inside the box.
+class ElarniField extends StatelessWidget {
+  const ElarniField({required this.label, required this.child, super.key});
+
+  final String label;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      ExcludeSemantics(
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 13,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+      const SizedBox(height: 4),
+      Semantics(label: label, child: child),
+    ],
+  );
 }
 
 /// Shared desktop single-choice control. Values stay owned by the caller so a
@@ -827,6 +855,7 @@ String settingSearchText(Widget? row) => switch (row) {
     subtitle: final Widget? subtitle,
   ) => '${settingSearchText(title)} ${settingSearchText(subtitle)}',
   ElarniSelect(:final label?) => label,
+  ElarniField(:final label) => label,
   TextField(:final decoration?) => decoration.labelText ?? '',
   ButtonStyleButton(:final child) ||
   SingleChildRenderObjectWidget(:final child) => settingSearchText(child),

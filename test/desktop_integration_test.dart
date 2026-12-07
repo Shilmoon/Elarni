@@ -12,6 +12,7 @@ import 'package:elarni/strings.dart' show appLocale;
 import 'elarni_app_test.dart' show openNetworkRoutes, selectCategory, reveal;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
+import 'support/field_finder.dart';
 import 'support/subscriptions_page.dart';
 
 void main() {
@@ -847,11 +848,11 @@ void main() {
         await tester.tap(find.text('Fragmentation options'));
         await tester.pumpAndSettle();
         await tester.enterText(
-          find.widgetWithText(TextField, 'Packets'),
+          fieldLabeled('Packets'),
           '1-3',
         );
         await tester.enterText(
-          find.widgetWithText(TextField, 'Fragment length (bytes)'),
+          fieldLabeled('Fragment length (bytes)'),
           '200-100',
         );
         await tester.tap(find.text('Save'));
@@ -861,11 +862,11 @@ void main() {
           findsOneWidget,
         );
         await tester.enterText(
-          find.widgetWithText(TextField, 'Fragment length (bytes)'),
+          fieldLabeled('Fragment length (bytes)'),
           '50-150',
         );
         await tester.enterText(
-          find.widgetWithText(TextField, 'Interval (ms)'),
+          fieldLabeled('Interval (ms)'),
           '2-5',
         );
         await tester.tap(find.text('Save'));

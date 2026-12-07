@@ -12,6 +12,7 @@ import 'package:elarni/elarni_app.dart';
 import 'package:elarni/strings.dart' show appLocale;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
+import 'support/field_finder.dart';
 
 const reservedPort10890 =
     'Windows refused local port 10890: it is in a reserved port range '
@@ -1442,8 +1443,8 @@ void main() {
         expect(find.text('SOCKS5 and HTTP ports'), findsOneWidget);
         await tester.tap(find.text('SOCKS5 and HTTP ports'));
         await tester.pumpAndSettle();
-        expect(find.widgetWithText(TextField, 'SOCKS5 port'), findsOneWidget);
-        expect(find.widgetWithText(TextField, 'HTTP port'), findsOneWidget);
+        expect(fieldLabeled('SOCKS5 port'), findsOneWidget);
+        expect(fieldLabeled('HTTP port'), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.tap(find.text('Cancel'));
         await tester.pumpAndSettle();
@@ -2717,7 +2718,7 @@ void main() {
         await tester.tap(find.text('Edit executable rules'));
         await tester.pumpAndSettle();
         await tester.enterText(
-          find.widgetWithText(TextField, 'Executable names or full paths'),
+          fieldLabeled('Executable names or full paths'),
           'curl\nbrowser.exe',
         );
         await tester.tap(find.text('Update draft'));
@@ -2989,7 +2990,7 @@ void main() {
         await tester.tap(find.text('Edit executable rules'));
         await tester.pumpAndSettle();
         await tester.enterText(
-          find.widgetWithText(TextField, 'Executable names or full paths'),
+          fieldLabeled('Executable names or full paths'),
           'curl',
         );
         await tester.tap(find.text('Update draft'));
@@ -4961,6 +4962,39 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets(
+    'listener ports dialog renders labels above 40px text fields',
+    (tester) async {
+      await pumpApp(tester, FakeTunnelControl());
+      await openSettings(tester);
+      await selectCategory(tester, SettingsCategory.connection);
+      await tester.pumpAndSettle();
+      await reveal(tester, find.text('SOCKS5 and HTTP ports'));
+      await tester.tap(find.text('SOCKS5 and HTTP ports'));
+      await tester.pumpAndSettle();
+      final dialog = find.byType(AlertDialog);
+      expect(dialog, findsOneWidget);
+      for (final label in const ['SOCKS5 port', 'HTTP port']) {
+        final labelRect = tester.getRect(
+          find.descendant(of: dialog, matching: find.text(label)),
+        );
+        final fieldRect = tester.getRect(fieldLabeled(label));
+        expect(labelRect.bottom, lessThanOrEqualTo(fieldRect.top));
+        expect(fieldRect.height, 40);
+      }
+      for (final element
+          in find
+              .descendant(of: dialog, matching: find.byType(TextField))
+              .evaluate()) {
+        expect(
+          tester.getSize(find.byElementPredicate((e) => e == element)).height,
+          40,
+        );
+      }
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 // A desktop core whose catalog does not load: every read fails with [code]

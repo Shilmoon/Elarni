@@ -17,6 +17,7 @@ import 'elarni_app_test.dart'
         selectCategory,
         reveal;
 import 'support/fake_tunnel_control.dart';
+import 'support/field_finder.dart';
 
 class RejectableEditors extends FakeTunnelControl {
   bool reject = true;
@@ -113,10 +114,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Edit executable rules'));
         await tester.pumpAndSettle();
-        final rules = find.widgetWithText(
-          TextField,
-          'Executable names or full paths',
-        );
+        final rules = fieldLabeled('Executable names or full paths');
         await tester.enterText(rules, 'browser.exe');
         // Another page and another view both save first; the rejected draft
         // keeps this page open with what was typed and the reason.
@@ -880,8 +878,7 @@ void main() {
           await reveal(tester, find.text(title));
           await tester.tap(find.text(title));
           await tester.pumpAndSettle();
-          final field = find.widgetWithText(
-            TextField,
+          final field = fieldLabeled(
             fragmentation ? 'Fragment length (bytes)' : 'SOCKS5 port',
           );
           final value = fragmentation ? '90-200' : '12080';

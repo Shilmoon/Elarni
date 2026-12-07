@@ -348,14 +348,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     child: TextField(
       key: fieldKey ?? ValueKey('routing-field:$key'),
       controller: controller ?? _fields[key],
-      decoration: InputDecoration(
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 14,
-          vertical: 10,
-        ),
-        hintText: hint,
-      ),
+      decoration: InputDecoration(hintText: hint),
       onSubmitted: onSubmitted,
     ),
   );
@@ -915,14 +908,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         child: TextField(
                           key: ValueKey('routing-host:$index'),
                           controller: row.host,
-                          decoration: InputDecoration(
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            hintText: l10n.hostname,
-                          ),
+                          decoration: InputDecoration(hintText: l10n.hostname),
                         ),
                       ),
                     ),
@@ -934,11 +920,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           key: ValueKey('routing-host-address:$index'),
                           controller: row.address,
                           decoration: InputDecoration(
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
                             hintText: l10n.ipv4OrIpv6Address,
                           ),
                         ),

@@ -1981,33 +1981,37 @@ class _ElarniHomeState extends State<ElarniHome> {
         ),
         if (_pingProtocol == 'proxy') ...[
           section(l10n.httpRequest),
-          TextField(
-            key: const Key('ping-url'),
-            controller: _pingURL,
-            enabled: !_pingControlsDisabled,
-            onChanged: (_) => _savePingSettings(),
-            decoration: InputDecoration(
-              labelText: l10n.testUrl,
-              hintText: 'https://www.gstatic.com/generate_204',
+          ElarniField(
+            label: l10n.testUrl,
+            child: TextField(
+              key: const Key('ping-url'),
+              controller: _pingURL,
+              enabled: !_pingControlsDisabled,
+              onChanged: (_) => _savePingSettings(),
+              decoration: const InputDecoration(
+                hintText: 'https://www.gstatic.com/generate_204',
+              ),
             ),
           ),
           const SizedBox(height: 16),
-          TextField(
-            key: const Key('ping-expected-status'),
-            controller: _pingExpectedStatus,
-            enabled: !_pingControlsDisabled,
-            onChanged: (_) => _savePingSettings(),
-            keyboardType: TextInputType.number,
-            decoration: InputDecoration(labelText: l10n.expectedHttpStatus),
+          ElarniField(
+            label: l10n.expectedHttpStatus,
+            child: TextField(
+              key: const Key('ping-expected-status'),
+              controller: _pingExpectedStatus,
+              enabled: !_pingControlsDisabled,
+              onChanged: (_) => _savePingSettings(),
+              keyboardType: TextInputType.number,
+            ),
           ),
           const SizedBox(height: 16),
-          TextField(
-            controller: _pingExpectedBody,
-            enabled: !_pingControlsDisabled,
-            onChanged: (_) => _savePingSettings(),
-            decoration: InputDecoration(
-              labelText: l10n.expectedResponseBody,
-              helperText: l10n.expectedBodyHelp,
+          ElarniField(
+            label: l10n.expectedResponseBody,
+            child: TextField(
+              controller: _pingExpectedBody,
+              enabled: !_pingControlsDisabled,
+              onChanged: (_) => _savePingSettings(),
+              decoration: InputDecoration(helperText: l10n.expectedBodyHelp),
             ),
           ),
           const SizedBox(height: 8),

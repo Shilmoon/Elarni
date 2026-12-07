@@ -10,6 +10,7 @@ import 'package:elarni/per_app_presets.dart';
 import 'package:elarni/per_app_routing.dart';
 import 'package:elarni/strings.dart' show lookupAppLocalizations;
 import 'package:elarni/tunnel_channel.dart';
+import 'support/field_finder.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -215,7 +216,7 @@ void main() {
     await choose('game.exe', 'Block');
     await choose('telegram.exe', 'Server · NL-4');
     await choose('browser.exe', 'Local proxy…');
-    final address = find.widgetWithText(TextField, 'Proxy address');
+    final address = fieldLabeled('Proxy address');
     await tester.enterText(address, 'socks5://192.0.2.1:1080');
     await tester.tap(find.text('Use proxy'));
     await tester.pumpAndSettle();
@@ -882,10 +883,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Edit executable rules'));
         await tester.pumpAndSettle();
-        final input = find.widgetWithText(
-          TextField,
-          'Executable names or full paths',
-        );
+        final input = fieldLabeled('Executable names or full paths');
         expect(tester.widget<TextField>(input).controller!.text, helper);
         final foreignPath = windows
             ? '/Applications/Other.app/'
@@ -971,7 +969,7 @@ void main() {
     await tester.tap(find.text('Edit executable rules'));
     await tester.pumpAndSettle();
     await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
+      fieldLabeled('Executable names or full paths'),
       ' "C:\\Program Files\\Example App\\app.exe" \n'
       '"existing.exe"\n'
       '  "tool.exe"  ',
@@ -1081,7 +1079,7 @@ void main() {
     // A rule written again in other letter case is the same rule.
     await _tapAll(tester, ['Add apps', 'Edit executable rules']);
     await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
+      fieldLabeled('Executable names or full paths'),
       'BROWSER.EXE\nmail.exe',
     );
     await _tapAll(tester, ['Update draft', 'Done', 'Save changes']);
@@ -1238,7 +1236,7 @@ void main() {
     await _tapAll(tester, ['Add apps', 'Paste routing profile']);
     // Typed or pasted into the field, the text is cut at its limit.
     await tester.enterText(
-      find.widgetWithText(TextField, 'Routing profile JSON'),
+      fieldLabeled('Routing profile JSON'),
       PerAppProfile('linux', 'proxyOnly', rules, targets).encode(),
     );
     await _tapAll(tester, ['Load profile', 'Done', 'Save changes']);
@@ -3228,7 +3226,7 @@ void main() {
     const hint =
         "An HTTP proxy carries no UDP: this app's UDP traffic (calls, QUIC) is "
         'dropped.';
-    final address = find.widgetWithText(TextField, 'Proxy address');
+    final address = fieldLabeled('Proxy address');
     expect(
       tester.widget<TextField>(address).controller!.text,
       startsWith('socks5:'),
@@ -4965,7 +4963,7 @@ void main() {
       expect(target('/usr/bin/curl'), 'block');
       await _tapAll(tester, ['Add apps', 'Edit executable rules']);
       await tester.enterText(
-        find.widgetWithText(TextField, 'Executable names or full paths'),
+        fieldLabeled('Executable names or full paths'),
         '/usr/bin/wget',
       );
       await _tapAll(tester, ['Update draft', 'Curl', 'Done']);
@@ -4994,7 +4992,7 @@ void main() {
     const own = "the proxy address is Elarni's own proxy port";
     await _tapAll(tester, ['Add apps', 'Edit executable rules']);
     await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
+      fieldLabeled('Executable names or full paths'),
       'game.exe\ntool.exe',
     );
     await _tapAll(tester, ['Update draft']);
@@ -5503,7 +5501,7 @@ Future<void> _chooseProxy(
   await tester.tap(find.widgetWithText(MenuItemButton, 'Local proxy…').last);
   await tester.pumpAndSettle();
   await tester.enterText(
-    find.widgetWithText(TextField, 'Proxy address'),
+    fieldLabeled('Proxy address'),
     address,
   );
   await tester.tap(find.text('Use proxy'));
