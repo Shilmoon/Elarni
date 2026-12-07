@@ -391,7 +391,16 @@ struct SubscriptionFetchView: View {
           }
         }
       }
-      Section { LinesEditor(title: "One host per line", text: $draft.hosts) } header: { Text("Fallback hosts") } footer: {
+      Section {
+        ZStack(alignment: .topLeading) {
+          TextEditor(text: $draft.hosts).font(.body.monospaced()).frame(minHeight: 100)
+            .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityLabel("Fallback hosts")
+          if draft.hosts.isEmpty {
+            Text("One host per line").font(.body).foregroundStyle(AppPalette.secondary.opacity(0.6))
+              .padding(.top, 8).padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
+          }
+        }
+      } header: { Text("Fallback hosts") } footer: {
         Text("Tried when the main address fails. Your subscription token is sent to them.")
       }
       Section {

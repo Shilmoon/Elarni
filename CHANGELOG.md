@@ -309,6 +309,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone: shortened and corrected Russian copy across Settings, Backup, Route table, Routing, and Server details, hid the Advanced network routes footer while collapsed, and dimmed the fallback hosts placeholder in Download options.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
   now check the new one: a share confirms in its dialog, a save whose key is gone reports

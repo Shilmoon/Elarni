@@ -827,7 +827,11 @@ final class ElarniUITests: XCTestCase {
       ("System info", "Operating system"), ("Route table", "Configured included routes")
     ] {
       settingsCategory(app, category)
-      if category == "Apps & routes" { app.buttons["Advanced network routes"].tap() }
+      let enforceNote = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Enforce routes is for specific networks")).firstMatch
+      if category == "Apps & routes" {
+        XCTAssertFalse(enforceNote.exists)
+        app.buttons["Advanced network routes"].tap()
+      }
       let field = app.descendants(matching: .any).matching(identifier: content).firstMatch
       for _ in 0..<12 where !field.exists {
         let list = app.collectionViews.firstMatch
@@ -836,6 +840,10 @@ final class ElarniUITests: XCTestCase {
       }
       XCTAssertTrue(field.waitForExistence(timeout: 5), "Missing \(content) in \(category)")
       let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Settings - \(category)"; image.lifetime = .keepAlways; add(image)
+      if category == "Apps & routes" {
+        reveal(enforceNote, in: app)
+        XCTAssertTrue(enforceNote.waitForExistence(timeout: 5))
+      }
     }
     settingsCategory(app, "General")
     XCTAssertFalse(app.switches["Launch app at login"].exists)
