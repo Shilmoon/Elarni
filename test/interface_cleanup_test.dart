@@ -411,7 +411,7 @@ void main() {
         await openRoutingOverview(tester);
         expect(find.byKey(const ValueKey('routing-list')), findsOneWidget);
         expect(find.text('Everyday routing'), findsOneWidget);
-        expect(find.textContaining('363273'), findsNothing);
+        expect(find.textContaining('354.8 KB'), findsNothing);
         expect(find.textContaining('https://example.com'), findsNothing);
         // Refresh sits on the title's row.
         expect(
@@ -442,7 +442,7 @@ void main() {
         expect(control.routingActions, ['enable:route:false']);
 
         await action('Profile details');
-        expect(find.textContaining('363273'), findsOneWidget);
+        expect(find.textContaining('354.8 KB'), findsOneWidget);
         expect(find.text('https://example.com/geoip.dat'), findsOneWidget);
         await tester.tap(find.byTooltip('Refresh geoip'));
         await tester.pumpAndSettle();

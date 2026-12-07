@@ -448,7 +448,7 @@ void main() {
         expect(control.disconnectCalls, 1);
         expect(control.selectedIDs, ['a']);
         expect(control.connectCalls, 1);
-        expect(find.text('Connection: connected'), findsOneWidget);
+        expect(find.text('Connection: Connected'), findsOneWidget);
       },
     );
 

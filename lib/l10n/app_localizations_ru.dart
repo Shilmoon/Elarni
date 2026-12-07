@@ -1835,7 +1835,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String secondsTimeout(Object seconds) {
-    return 'Тайм-аут $seconds с';
+    return '$seconds с';
   }
 
   @override
@@ -3256,6 +3256,21 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String get routingDataReady => 'Готовы';
+
+  @override
+  String get routingDataPending => 'Ожидание';
+
+  @override
+  String get routingDataFailed => 'Ошибка';
+
+  @override
+  String get reductionReady => 'Сокращено до используемых кодов';
+
+  @override
+  String get reductionFullFileFallback => 'Используются полные файлы';
+
+  @override
   String get routingProfileGone => 'Этого профиля маршрутизации больше нет.';
 
   @override
@@ -3841,7 +3856,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String geofileDetails(String bytes, String original, String updated) {
-    return '$bytes Б · исходный размер $original Б\nОбновлено $updated';
+    return '$bytes · исходный размер $original\nОбновлено $updated';
   }
 
   @override

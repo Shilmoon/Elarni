@@ -4859,12 +4859,12 @@ void main() {
       expect(control.pingCalls.single.expectedStatus, 200);
       await openSettings(tester);
       await selectCategory(tester, SettingsCategory.ping);
-      for (final label in ['Proxy', 'Proxy HEAD', 'Double', '12 s timeout']) {
+      for (final label in ['Proxy', 'Proxy HEAD', 'Double', '12 s']) {
         expect(find.text(label), findsOneWidget);
       }
-      await tester.tap(find.text('12 s timeout'));
+      await tester.tap(find.text('12 s'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(MenuItemButton, '5 s timeout'));
+      await tester.tap(find.widgetWithText(MenuItemButton, '5 s'));
       await tester.pumpAndSettle();
       await tester.pump(settingsAutoApplyDelay);
       await tester.pumpAndSettle();

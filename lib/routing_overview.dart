@@ -1145,17 +1145,20 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               detail: _targetLabel(_appTarget(rule)),
               tooltip: rule,
               ring: marked.contains(rule),
+              wrap: true,
             ),
           if (apps.length > shown)
             _Chip(
               label: l10n.routingMoreApps(apps.length - shown),
               ring: apps.skip(shown).any(marked.contains),
+              wrap: true,
             ),
           _Chip(
             key: const Key('routing-overview-other-apps'),
             label: l10n.otherApps,
             detail: _targetLabel(mode == 'bypass' ? 'routing' : 'direct'),
             ring: others,
+            wrap: true,
           ),
         ],
       ),
@@ -2273,6 +2276,7 @@ class _Chip extends StatelessWidget {
     this.overlap,
     this.overview,
     this.ring = false,
+    this.wrap = false,
   });
 
   final String label;
@@ -2287,13 +2291,15 @@ class _Chip extends StatelessWidget {
 
   /// Whether a checked connection stops at it.
   final bool ring;
+  final bool wrap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final chip = Container(
-      height: _chipHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 9),
+      height: wrap ? null : _chipHeight,
+      constraints: wrap ? const BoxConstraints(minHeight: _chipHeight) : null,
+      padding: EdgeInsets.symmetric(horizontal: 9, vertical: wrap ? 4 : 0),
       decoration: BoxDecoration(
         color: scheme.surfaceContainerLow,
         border: Border.all(
@@ -2325,8 +2331,8 @@ class _Chip extends StatelessWidget {
                     ),
                 ],
               ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+              maxLines: wrap ? null : 1,
+              overflow: wrap ? TextOverflow.clip : TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 12.5),
             ),
           ),

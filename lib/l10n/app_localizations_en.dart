@@ -1805,7 +1805,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String secondsTimeout(Object seconds) {
-    return '$seconds s timeout';
+    return '$seconds s';
   }
 
   @override
@@ -3206,6 +3206,21 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get routingDataReady => 'Ready';
+
+  @override
+  String get routingDataPending => 'Pending';
+
+  @override
+  String get routingDataFailed => 'Failed';
+
+  @override
+  String get reductionReady => 'Reduced to the codes in use';
+
+  @override
+  String get reductionFullFileFallback => 'Using complete files';
+
+  @override
   String get routingProfileGone => 'This routing profile no longer exists.';
 
   @override
@@ -3770,7 +3785,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String geofileDetails(String bytes, String original, String updated) {
-    return '$bytes bytes · Original $original bytes\nUpdated $updated';
+    return '$bytes · Original $original\nUpdated $updated';
   }
 
   @override

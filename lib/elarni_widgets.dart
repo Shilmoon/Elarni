@@ -1193,11 +1193,17 @@ class ElarniShell extends StatelessWidget {
                               if (labels) ...[
                                 const SizedBox(width: 10),
                                 Flexible(
-                                  child: Text(
-                                    label,
-                                    style: TextStyle(
-                                      color: scheme.onSurface,
-                                      fontSize: 14,
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Text(
+                                      label,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: TextStyle(
+                                        color: scheme.onSurface,
+                                        fontSize: 14,
+                                      ),
                                     ),
                                   ),
                                 ),

@@ -78,7 +78,9 @@ extension _HomeEditors on _ElarniHomeState {
                 children: [
                   Text(
                     _stateAvailable
-                        ? l10n.connectionStateLine(_state.name)
+                        ? l10n.connectionStateLine(
+                            _connectionStateLabel(_state.name),
+                          )
                         : l10n.connectionStatusUnavailable,
                   ),
                   if (_healthLabel.isNotEmpty) Text(_healthLabel),
@@ -1533,7 +1535,7 @@ extension _HomeEditors on _ElarniHomeState {
               maxLength: 256,
               buildCounter: _noCounter,
               decoration: InputDecoration(
-                helperText: l10n.emptyUsesProviderName,
+                helper: Text(l10n.emptyUsesProviderName),
               ),
             ),
           ),
@@ -2223,8 +2225,16 @@ extension _HomeEditors on _ElarniHomeState {
                       '${profile.fromSubscription ? l10n.subscriptionProfile : l10n.customProfile} · ${profile.edited ? l10n.profileEdited : l10n.originalVersion}',
                     ),
                     const SizedBox(height: 16),
-                    Text(l10n.routingDataStatus(profile.geofileStatus)),
-                    Text(l10n.reductionStatus(profile.reductionStatus)),
+                    Text(
+                      l10n.routingDataStatus(
+                        _geofileStatusLabel(profile.geofileStatus),
+                      ),
+                    ),
+                    Text(
+                      l10n.reductionStatus(
+                        _reductionStatusLabel(profile.reductionStatus),
+                      ),
+                    ),
                     if (profile.skippedGeodata.isNotEmpty)
                       Text(
                         l10n.skippedGeodata(profile.skippedGeodata.join(', ')),
@@ -2259,9 +2269,9 @@ extension _HomeEditors on _ElarniHomeState {
                         title: Text('${file['name']}'),
                         subtitle: Text(
                           l10n.geofileDetails(
-                            '${file['bytes']}',
-                            '${file['originalBytes']}',
-                            '${file['updatedAt'] ?? l10n.unknown}',
+                            _geofileBytes(file['bytes']),
+                            _geofileBytes(file['originalBytes']),
+                            _geofileTimestamp(file['updatedAt']),
                           ),
                         ),
                         trailing: IconButton(

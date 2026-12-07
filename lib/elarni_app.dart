@@ -45,6 +45,54 @@ String byteSize(num bytes) {
   return l10n.bytesValue('${bytes.round()}');
 }
 
+String _connectionStateLabel(Object? state) => switch (state) {
+  null => l10n.unavailable,
+  'disconnected' => l10n.stateDisconnected,
+  'prepared' => l10n.stateReadyToConnect,
+  'preparing' => l10n.statePreparing,
+  'connecting' => l10n.stateConnecting,
+  'connected' => l10n.stateConnected,
+  'disconnecting' => l10n.stateDisconnecting,
+  'reasserting' || 'reconnecting' => l10n.stateReconnecting,
+  'invalid' ||
+  'failed' ||
+  'protectedFailure' ||
+  'quarantinedFailClosed' => l10n.stateConnectionFailed,
+  final other => '$other',
+};
+
+String _geofileStatusLabel(String status) => switch (status) {
+  'ready' => l10n.routingDataReady,
+  'pending' => l10n.routingDataPending,
+  'failed' => l10n.routingDataFailed,
+  final other => other,
+};
+
+String _reductionStatusLabel(String status) => switch (status) {
+  'ready' || 'reduced' => l10n.reductionReady,
+  'disabled' => l10n.off,
+  'pending' => l10n.routingDataPending,
+  'fullFileFallback' => l10n.reductionFullFileFallback,
+  final other => other,
+};
+
+String _geofileBytes(Object? value) => switch (value) {
+  final num count => byteSize(count),
+  final String text when num.tryParse(text) != null => byteSize(num.parse(text)),
+  null => l10n.unknown,
+  final other => '$other',
+};
+
+String _geofileTimestamp(Object? value) {
+  if (value is num && value.isFinite && value > 0) return _HomePages._dayAndTime(value.toDouble());
+  if (value is String) {
+    final parsed = DateTime.tryParse(value);
+    if (parsed != null) return _HomePages._dayAndTime(parsed.millisecondsSinceEpoch / 1000);
+    if (value.isNotEmpty) return value;
+  }
+  return l10n.unknown;
+}
+
 bool _noticesRegistered = false;
 
 /// Adds the third-party notices desktop packages ship beside the app to
@@ -1507,15 +1555,17 @@ class _ElarniHomeState extends State<ElarniHome> {
             help: l10n.listenersHelp,
           ),
           subtitle: Text(
-            l10n.listenersSummary(
-              _settings.listeners.allowLAN
-                  ? l10n.listenLan
-                  : l10n.listenLoopback,
-              _settings.socksPort,
-              _settings.listeners.httpInboundEnabled
-                  ? '${_settings.httpPort}'
-                  : l10n.httpOff,
-            ),
+            l10n
+                .listenersSummary(
+                  _settings.listeners.allowLAN
+                      ? l10n.listenLan
+                      : l10n.listenLoopback,
+                  _settings.socksPort,
+                  _settings.listeners.httpInboundEnabled
+                      ? '${_settings.httpPort}'
+                      : l10n.httpOff,
+                )
+                .replaceFirst(RegExp(r'\.\.$'), '.'),
           ),
           onPressed: _busy ? null : _editListenerPorts,
         ),
@@ -1831,7 +1881,14 @@ class _ElarniHomeState extends State<ElarniHome> {
               if (_systemInfo['appVersion'] case final String version)
                 'Elarni $version',
               if (_systemInfo['coreVersion'] case final String version)
-                l10n.xrayCoreVersion(version),
+                l10n
+                    .xrayCoreVersion(
+                      version.trim().replaceFirst(
+                        RegExp(r'^xray(?:\s+|$)', caseSensitive: false),
+                        '',
+                      ),
+                    )
+                    .trim(),
             ]
             case final versions when versions.isNotEmpty)
           ListTile(
@@ -1888,9 +1945,15 @@ class _ElarniHomeState extends State<ElarniHome> {
               ),
             ),
           ),
-        TextButton(
-          onPressed: _routesBusy ? null : _refreshRouteTable,
-          child: Text(_routesBusy ? l10n.refreshingEllipsis : l10n.refresh),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: OutlinedButton(
+              onPressed: _routesBusy ? null : _refreshRouteTable,
+              child: Text(_routesBusy ? l10n.refreshingEllipsis : l10n.refresh),
+            ),
+          ),
         ),
       ],
       SettingsCategory.ping: () => [
@@ -2350,30 +2413,53 @@ class _ElarniHomeState extends State<ElarniHome> {
                       ),
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(16, 8, 4, 8),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Semantics(
-                                liveRegion: true,
-                                child: Text(_message!),
-                              ),
-                            ),
-                            if (_messageAction case final action?
-                                when action.message == _message)
-                              TextButton(
-                                onPressed: action.onPressed,
-                                child: Text(action.label),
-                              ),
-                            IconButton(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final action = _messageAction?.message == _message ? _messageAction : null;
+                            var stackAction = false;
+                            if (action != null) {
+                              final painter = TextPainter(
+                                text: TextSpan(text: action.label, style: Theme.of(context).textTheme.labelLarge),
+                                maxLines: 1,
+                                textDirection: Directionality.of(context),
+                                textScaler: MediaQuery.textScalerOf(context),
+                              )..layout();
+                              stackAction = painter.width + 24 > constraints.maxWidth * 0.25;
+                              painter.dispose();
+                            }
+                            final message = Semantics(liveRegion: true, child: Text(_message!));
+                            final actionButton = action == null
+                                ? null
+                                : TextButton(onPressed: action.onPressed, child: Text(action.label));
+                            final dismiss = IconButton(
                               tooltip: l10n.dismissMessage,
                               icon: const Icon(CupertinoIcons.xmark, size: 18),
-                              // A dismissed notice is not shown again by the
-                              // Connect it arrived in.
-                              onPressed: () => setState(
-                                () => _message = _connectNotice = null,
-                              ),
-                            ),
-                          ],
+                              // A dismissed notice is not shown again by the Connect it arrived in.
+                              onPressed: () => setState(() => _message = _connectNotice = null),
+                            );
+                            if (stackAction && actionButton != null) {
+                              return Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Expanded(child: Padding(padding: const EdgeInsets.only(top: 6), child: message)),
+                                      dismiss,
+                                    ],
+                                  ),
+                                  Align(
+                                    alignment: AlignmentDirectional.centerEnd,
+                                    child: Padding(padding: const EdgeInsets.only(right: 8), child: actionButton),
+                                  ),
+                                ],
+                              );
+                            }
+                            return Row(
+                              children: [Expanded(child: message), if (actionButton != null) actionButton, dismiss],
+                            );
+                          },
                         ),
                       ),
                     ),

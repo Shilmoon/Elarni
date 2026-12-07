@@ -791,9 +791,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
               hint: l10n.dnsAddSiteHint,
               onSubmitted: addSites,
             );
-            final add = FilledButton.tonal(
-              key: const Key('routing-dns-add'),
-              onPressed: () => addSites(_dnsAdd.text),
+            final add = ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _dnsAdd,
+              builder: (context, value, child) => FilledButton.tonal(
+                key: const Key('routing-dns-add'),
+                onPressed: value.text.trim().isEmpty
+                    ? null
+                    : () => addSites(_dnsAdd.text),
+                child: child,
+              ),
               child: Text(l10n.addRule),
             );
             final list = OutlinedButton(

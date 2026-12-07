@@ -2951,7 +2951,7 @@ abstract class AppLocalizations {
   /// No description provided for @secondsTimeout.
   ///
   /// In en, this message translates to:
-  /// **'{seconds} s timeout'**
+  /// **'{seconds} s'**
   String secondsTimeout(Object seconds);
 
   /// No description provided for @timeout.
@@ -5330,6 +5330,36 @@ abstract class AppLocalizations {
   /// **'Routing data: {status}'**
   String routingDataStatus(Object status);
 
+  /// No description provided for @routingDataReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Ready'**
+  String get routingDataReady;
+
+  /// No description provided for @routingDataPending.
+  ///
+  /// In en, this message translates to:
+  /// **'Pending'**
+  String get routingDataPending;
+
+  /// No description provided for @routingDataFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Failed'**
+  String get routingDataFailed;
+
+  /// No description provided for @reductionReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Reduced to the codes in use'**
+  String get reductionReady;
+
+  /// No description provided for @reductionFullFileFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'Using complete files'**
+  String get reductionFullFileFallback;
+
   /// No description provided for @routingProfileGone.
   ///
   /// In en, this message translates to:
@@ -6221,7 +6251,7 @@ abstract class AppLocalizations {
   /// No description provided for @geofileDetails.
   ///
   /// In en, this message translates to:
-  /// **'{bytes} bytes · Original {original} bytes\nUpdated {updated}'**
+  /// **'{bytes} · Original {original}\nUpdated {updated}'**
   String geofileDetails(String bytes, String original, String updated);
 
   /// No description provided for @unknown.

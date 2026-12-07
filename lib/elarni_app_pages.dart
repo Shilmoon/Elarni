@@ -3347,21 +3347,7 @@ extension _HomePages on _ElarniHomeState {
           _settings.systemProxy ? l10n.systemProxy : l10n.localProxyOnly,
         final other => '$other',
       };
-      final state = switch (_metrics['state']) {
-        null => l10n.unavailable,
-        'disconnected' => l10n.stateDisconnected,
-        'prepared' => l10n.stateReadyToConnect,
-        'preparing' => l10n.statePreparing,
-        'connecting' => l10n.stateConnecting,
-        'connected' => l10n.stateConnected,
-        'disconnecting' => l10n.stateDisconnecting,
-        'reasserting' || 'reconnecting' => l10n.stateReconnecting,
-        'invalid' ||
-        'failed' ||
-        'protectedFailure' ||
-        'quarantinedFailClosed' => l10n.stateConnectionFailed,
-        final other => '$other',
-      };
+      final state = _connectionStateLabel(_metrics['state']);
       return Padding(
         padding: const EdgeInsets.all(24),
         child: Text(

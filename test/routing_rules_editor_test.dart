@@ -909,9 +909,18 @@ void main() {
       find.text('Used for no site: its site list is empty'),
       findsOneWidget,
     );
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('routing-dns-add'))).onPressed,
+      isNull,
+    );
     await tester.enterText(
       find.byKey(const ValueKey('routing-field:DomesticDNSDomains:add')),
       'domain:ru',
+    );
+    await tester.pump();
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('routing-dns-add'))).onPressed,
+      isNotNull,
     );
     await tester.tap(find.byKey(const Key('routing-dns-add')));
     await tester.pumpAndSettle();

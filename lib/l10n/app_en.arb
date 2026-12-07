@@ -967,7 +967,7 @@
   "expectedResponseBody": "Expected response body",
   "testUrl": "Test URL",
   "httpRequest": "HTTP request",
-  "secondsTimeout": "{seconds} s timeout",
+  "secondsTimeout": "{seconds} s",
   "@secondsTimeout": {
     "placeholders": {
       "seconds": {
@@ -1860,6 +1860,11 @@
       }
     }
   },
+  "routingDataReady": "Ready",
+  "routingDataPending": "Pending",
+  "routingDataFailed": "Failed",
+  "reductionReady": "Reduced to the codes in use",
+  "reductionFullFileFallback": "Using complete files",
   "routingProfileGone": "This routing profile no longer exists.",
   "routingProfileRemoved": "Routing profile removed",
   "happRoutingJson": "Happ routing JSON",
@@ -2164,7 +2169,7 @@
       }
     }
   },
-  "geofileDetails": "{bytes} bytes · Original {original} bytes\nUpdated {updated}",
+  "geofileDetails": "{bytes} · Original {original}\nUpdated {updated}",
   "@geofileDetails": {
     "placeholders": {
       "bytes": {
