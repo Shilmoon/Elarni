@@ -154,6 +154,16 @@ internal fun accentColors(name: String, dark: Boolean): AccentColors = if (dark)
     else -> AccentColors(Color(0xFF205BB5), Color(0xFF205BB5))
 }
 
+// The accent on the light theme's dark bars (snackbar, routing changes). It keeps the values the light theme had
+// before the dark accents were retuned, so the light theme looks as it did.
+internal fun lightInversePrimary(name: String): Color = when (name) {
+    "evergreen" -> Color(0xFF89A69A)
+    "teal" -> Color(0xFF68DBCB)
+    "purple" -> Color(0xFFD2BCFF)
+    "orange" -> Color(0xFFFFB685)
+    else -> Color(0xFFA8C7FF)
+}
+
 internal val LocalAccentFill = staticCompositionLocalOf { Color(0xFF284D42) }
 internal val LocalDarkTheme = staticCompositionLocalOf { false }
 
@@ -182,7 +192,7 @@ internal val LocalDarkTheme = staticCompositionLocalOf { false }
         surface = surface, onSurface = foreground, background = surface, onBackground = foreground,
         inverseSurface = if (dark) Color(0xFFE8EAF0) else Color(0xFF303238),
         inverseOnSurface = if (dark) Color(0xFF111827) else Color(0xFFF3F4F7),
-        inversePrimary = accentColors(accentName, !dark).tint,
+        inversePrimary = if (dark) accentColors(accentName, false).tint else lightInversePrimary(accentName),
         surfaceDim = if (dark) Color(0xFF191A1D) else Color(0xFFE8EAF0),
         surfaceBright = if (dark) Color(0xFF3B3E45) else Color.White,
         surfaceContainerLowest = if (dark) Color(0xFF191A1D) else Color.White,

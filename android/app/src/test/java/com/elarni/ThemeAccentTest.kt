@@ -50,4 +50,10 @@ class ThemeAccentTest {
             assertEquals("$name light fill", expected, colors.fill)
         }
     }
+
+    @Test fun lightInversePrimaryKeepsTheValuesTheLightThemeHad() {
+        val expected = mapOf("evergreen" to Color(0xFF89A69A), "teal" to Color(0xFF68DBCB), "purple" to Color(0xFFD2BCFF),
+            "orange" to Color(0xFFFFB685), "blue" to Color(0xFFA8C7FF))
+        for ((name, color) in expected) assertEquals("$name light inversePrimary", color, lightInversePrimary(name))
+    }
 }
