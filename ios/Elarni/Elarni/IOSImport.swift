@@ -191,7 +191,7 @@ struct ShareView: View {
         }
       }
       .navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
-      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.appConfirmButton() } }
       .onAppear {
         if !qrLoaded {
           qr = IOSImport.qr(item.text)
@@ -211,6 +211,7 @@ struct ShareView: View {
 
 struct QRScannerView: View {
   let completion: (String) -> Void
+  @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var message: String?
   @State private var photo: PhotosPickerItem?
@@ -225,7 +226,7 @@ struct QRScannerView: View {
           Spacer()
           Text(message ?? String(localized: "Point the camera at a configuration QR code."))
             .font(.callout).multilineTextAlignment(.center).padding().background(.regularMaterial, in: .rect(cornerRadius: 16)).padding()
-          if message != nil { Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!).buttonStyle(.borderedProminent).padding(.bottom) }
+          if message != nil { Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!).buttonStyle(.borderedProminent).tint(appFill(model.preferences.accent)).foregroundStyle(AppPalette.onAccent).padding(.bottom) }
         }
       }
       .navigationTitle("Scan QR code").navigationBarTitleDisplayMode(.inline)

@@ -6,6 +6,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- iPhone: dark mode now uses separate fill and tint accent shades with cards lighter than the page, top-bar
+  confirmation buttons use a filled accent button with white text, and server selection marks show a white
+  checkmark on the accent fill without animating through grey.
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL
   on the LAN PC can take them beside the Linux server; a pull request's Swift and iPhone part runs on the
   owner's Mac when its runner is idle. Pull requests no longer run the iPhone UI tests or the Flutter tests on

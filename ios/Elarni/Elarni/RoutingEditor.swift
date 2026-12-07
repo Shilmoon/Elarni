@@ -79,7 +79,7 @@ struct RoutingEditor: View {
           }.accessibilityIdentifier("routing.editor.back")
         }
       }
-      ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(model.busy).accessibilityIdentifier("routing.editor.save") }
+      ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.editor.save") }
     }
     .safeAreaInset(edge: .bottom) {
       if !changes.isEmpty {
@@ -92,7 +92,7 @@ struct RoutingEditor: View {
           }
           .padding(.horizontal, 16).padding(.vertical, 12)
           .foregroundStyle(AppPalette.onAccent)
-          .background(appTint(model.preferences.accent), in: RoundedRectangle(cornerRadius: 14))
+          .background(appFill(model.preferences.accent), in: RoundedRectangle(cornerRadius: 14))
           .contentShape(RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8)

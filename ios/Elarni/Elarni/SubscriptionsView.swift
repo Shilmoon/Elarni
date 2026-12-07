@@ -171,8 +171,7 @@ struct SubscriptionDetailView: View {
                 if chosen.remove(node.id) == nil { chosen.insert(node.id) }
               } label: {
                 HStack(spacing: 12) {
-                  Image(systemName: chosen.contains(node.id) ? "checkmark.circle.fill" : "circle").font(.title3)
-                    .foregroundStyle(chosen.contains(node.id) ? appTint(model.preferences.accent) : AppPalette.secondary)
+                  SelectionMark(selected: chosen.contains(node.id)).font(.title3)
                   ServerRow(node: node, selected: model.selectedID == node.id)
                 }
               }.buttonStyle(.plain).disabled(model.selectedID == node.id)
@@ -295,8 +294,7 @@ struct ShareServersView: View {
               if chosen.remove(node.id) == nil { chosen.insert(node.id) }
             } label: {
               HStack(spacing: 12) {
-                Image(systemName: chosen.contains(node.id) ? "checkmark.circle.fill" : "circle").font(.title3)
-                  .foregroundStyle(chosen.contains(node.id) ? appTint(model.preferences.accent) : AppPalette.secondary)
+                SelectionMark(selected: chosen.contains(node.id)).font(.title3)
                 Text(node.name).foregroundStyle(AppPalette.text)
                 Spacer()
                 Text(node.protocolName.uppercased()).font(.caption).foregroundStyle(AppPalette.secondary)
@@ -316,7 +314,7 @@ struct ShareServersView: View {
         ToolbarItem(placement: .confirmationAction) {
           Button(chosen.count == 1 ? String(localized: "Share 1 link") : String(localized: "Share \(chosen.count) links")) {
             do { share = SharedText(title: source.name, text: try model.shareLinks(source, nodeIDs: Array(chosen))) } catch { model.show(error) }
-          }.disabled(chosen.isEmpty)
+          }.appConfirmButton().disabled(chosen.isEmpty)
         }
       }
       .onAppear { linkable = model.linkableNodeIDs(source) }

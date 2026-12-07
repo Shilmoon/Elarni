@@ -2,13 +2,28 @@ import SwiftUI
 
 // The desktop palette in lib/elarni_widgets.dart, resolved for iOS appearance.
 enum AppPalette {
-  static let surface = adaptive(0xffffff, 0x202124)
-  static let inset = adaptive(0xf6f7f9, 0x25272c)
+  struct AccentHex: Equatable {
+    let light: UInt32
+    let darkFill: UInt32
+    let darkTint: UInt32
+  }
+  static let accentNames = ["evergreen", "teal", "purple", "orange", "blue"]
+  static func accentHex(_ name: String) -> AccentHex {
+    switch name {
+    case "evergreen": AccentHex(light: 0x284d42, darkFill: 0x2f7a5e, darkTint: 0x7fdcb2)
+    case "teal": AccentHex(light: 0x006b60, darkFill: 0x00796b, darkTint: 0x5fd6c6)
+    case "purple": AccentHex(light: 0x5546e8, darkFill: 0x5546e8, darkTint: 0xa79cff)
+    case "orange": AccentHex(light: 0x8c5000, darkFill: 0xa65f00, darkTint: 0xf0a94a)
+    default: AccentHex(light: 0x006ef0, darkFill: 0x006ef0, darkTint: 0x6fb0ff)
+    }
+  }
+  static let surface = adaptive(0xffffff, 0x25272c)
+  static let inset = adaptive(0xf6f7f9, 0x18191c)
   static let field = adaptive(0xe8eaf0, 0x34373e)
   static let text = adaptive(0x111827, 0xf3f4f7)
   static let secondary = adaptive(0x626a7c, 0xaeb3bf)
   static let border = adaptive(0xdfe2e9, 0x3b3e45)
-  static let onAccent = adaptive(0xffffff, 0x10151d)
+  static let onAccent = adaptive(0xffffff, 0xffffff)
   static let warning = adaptive(0x854d0e, 0xfde047)
 
   static func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
@@ -17,14 +32,6 @@ enum AppPalette {
   static func uiColor(_ hex: UInt32) -> UIColor {
     UIColor(red: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
             blue: CGFloat(hex & 255) / 255, alpha: 1)
-  }
-  static func accent(_ hex: UInt32) -> Color {
-    Color(uiColor: UIColor { traits in
-      let mix: CGFloat = traits.userInterfaceStyle == .dark ? 0.45 : 0
-      return UIColor(red: CGFloat((hex >> 16) & 255) / 255 * (1 - mix) + mix,
-                     green: CGFloat((hex >> 8) & 255) / 255 * (1 - mix) + mix,
-                     blue: CGFloat(hex & 255) / 255 * (1 - mix) + mix, alpha: 1)
-    })
   }
 }
 
@@ -63,7 +70,7 @@ struct AppPrimaryButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .foregroundStyle(enabled ? AppPalette.onAccent : AppPalette.secondary)
-      .background(enabled ? appTint(model.preferences.accent) : AppPalette.field, in: RoundedRectangle(cornerRadius: 8))
+      .background(enabled ? appFill(model.preferences.accent) : AppPalette.field, in: RoundedRectangle(cornerRadius: 8))
       .opacity(configuration.isPressed ? 0.8 : 1)
       .contentShape(RoundedRectangle(cornerRadius: 8))
   }
@@ -304,12 +311,42 @@ private struct ErrorPresentation: ViewModifier {
 }
 extension View { func appErrors() -> some View { modifier(ErrorPresentation()) } }
 func appTint(_ name: String) -> Color {
-  switch name {
-  case "evergreen": AppPalette.accent(0x284d42)
-  case "teal": AppPalette.accent(0x006b60)
-  case "purple": AppPalette.accent(0x5546e8)
-  case "orange": AppPalette.accent(0x8c5000)
-  default: AppPalette.accent(0x006ef0)
+  let hex = AppPalette.accentHex(name)
+  return AppPalette.adaptive(hex.light, hex.darkTint)
+}
+func appFill(_ name: String) -> Color {
+  let hex = AppPalette.accentHex(name)
+  return AppPalette.adaptive(hex.light, hex.darkFill)
+}
+struct AppSwitchToggleStyle: ToggleStyle {
+  let color: Color
+  func makeBody(configuration: Configuration) -> some View {
+    Toggle(configuration).toggleStyle(.switch).tint(color)
+  }
+}
+private struct AppConfirmButton: ViewModifier {
+  @Environment(IOSAppModel.self) private var model
+  func body(content: Content) -> some View {
+    content.buttonStyle(.borderedProminent).tint(appFill(model.preferences.accent))
+  }
+}
+extension View { func appConfirmButton() -> some View { modifier(AppConfirmButton()) } }
+struct SelectionMark: View {
+  @Environment(IOSAppModel.self) private var model
+  let selected: Bool
+  var body: some View {
+    Group {
+      if selected {
+        Image(systemName: "checkmark.circle.fill")
+          .symbolRenderingMode(.palette)
+          .foregroundStyle(AppPalette.onAccent, appFill(model.preferences.accent))
+      } else {
+        Image(systemName: "circle")
+          .foregroundStyle(AppPalette.secondary.opacity(0.6))
+      }
+    }
+    .transition(.identity)
+    .transaction { $0.animation = nil }
   }
 }
 func approvalText(_ warning: SubscriptionSafetyWarning?) -> String {
@@ -360,7 +397,7 @@ private struct DraftPage: ViewModifier {
         // Always present: a toolbar item added while the page is open does not reach the bar.
         ToolbarItem(placement: .principal) { PageTitle(title: title) }
         if dirty { ToolbarItem(placement: .topBarTrailing) { Button("Cancel", action: cancel).disabled(model.busy) } }
-        ToolbarItem(placement: .confirmationAction) { Button("Save") { save(false) }.disabled(model.busy || !canSave) }
+        ToolbarItem(placement: .confirmationAction) { Button("Save") { save(false) }.appConfirmButton().disabled(model.busy || !canSave) }
       }
       .onDisappear {
         if dirty && valid { save(true) }

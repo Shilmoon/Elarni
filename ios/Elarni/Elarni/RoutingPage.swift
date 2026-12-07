@@ -300,6 +300,7 @@ struct RoutingView: View {
         Text(profile.name)
         Text(([problem(profile) ?? line(profile)] + menuTag(profile)).joined(separator: " · "))
       }
+      .toggleStyle(.automatic)
       .accessibilityIdentifier("routing.profile.\(profile.name)")
     }
   }

@@ -110,7 +110,7 @@ struct RoutingJSONEditor: View {
         .navigationTitle("Routing JSON").navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-          ToolbarItem(placement: .confirmationAction) { Button("Save") { model.launch { try await model.editRouting { _ = try $0.update(id: profile.id, content: text) }; dismiss() } }.disabled(model.busy) }
+          ToolbarItem(placement: .confirmationAction) { Button("Save") { model.launch { try await model.editRouting { _ = try $0.update(id: profile.id, content: text) }; dismiss() } }.appConfirmButton().disabled(model.busy) }
         }.interactiveDismissDisabled(model.busy).appErrors()
     }
   }
