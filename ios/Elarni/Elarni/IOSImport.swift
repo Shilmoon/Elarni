@@ -178,20 +178,20 @@ struct ShareView: View {
           } else if qrLoaded { Text("This configuration is too large for a single QR code. Copy it or save it to Files.").foregroundStyle(AppPalette.secondary) }
         } footer: { Text("This export may contain private server credentials. Share it only with people you trust.") }
         Section {
-          Button(copied ? String(localized: "Copied") : String(localized: "Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: item.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]); copied = true }
-          ShareLink(item: item.text) { Label("Share", systemImage: "square.and.arrow.up") }
+          AppActionRow(copied ? String(localized: "Copied") : String(localized: "Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: item.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]); copied = true }
+          ShareLink(item: item.text) { Label("Share", systemImage: "square.and.arrow.up") }.appActionTint()
           if let qr {
             // Scanners need a light margin around the code.
             let image = Image(uiImage: UIGraphicsImageRenderer(size: CGSize(width: qr.size.width + 64, height: qr.size.height + 64)).image { context in
               UIColor.white.setFill(); context.fill(context.format.bounds); qr.draw(at: CGPoint(x: 32, y: 32))
             })
-            ShareLink(item: image, preview: SharePreview(item.title, image: image)) { Label("Share QR code", systemImage: "qrcode") }
+            ShareLink(item: image, preview: SharePreview(item.title, image: image)) { Label("Share QR code", systemImage: "qrcode") }.appActionTint()
           }
-          Button("Save to Files", systemImage: "folder") { exporting = true }
+          AppActionRow("Save to Files", systemImage: "folder") { exporting = true }
         }
       }
       .navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
-      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.appConfirmButton() } }
       .onAppear {
         if !qrLoaded {
           qr = IOSImport.qr(item.text)
@@ -210,9 +210,18 @@ struct ShareView: View {
 }
 
 struct QRScannerView: View {
+  static var cameraUnavailable: String { String(localized: "The camera is unavailable. Import a QR image instead.") }
+  /// Only a denial is something the user can change in Settings; a restricted camera is not.
+  static func accessFailure(_ status: AVAuthorizationStatus) -> (message: String, openSettings: Bool) {
+    status == .denied
+      ? (String(localized: "Allow camera access in Settings to scan a QR code, or import an image."), true)
+      : (cameraUnavailable, false)
+  }
   let completion: (String) -> Void
+  @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var message: String?
+  @State private var permissionDenied = false
   @State private var photo: PhotosPickerItem?
   @State private var decoding = false
   @State private var delivered = false
@@ -220,12 +229,12 @@ struct QRScannerView: View {
   var body: some View {
     NavigationStack {
       ZStack {
-        CameraScanner(message: $message) { value in finish(value) }.ignoresSafeArea(edges: .bottom)
+        CameraScanner(message: $message, permissionDenied: $permissionDenied) { value in finish(value) }.ignoresSafeArea(edges: .bottom)
         VStack {
           Spacer()
           Text(message ?? String(localized: "Point the camera at a configuration QR code."))
             .font(.callout).multilineTextAlignment(.center).padding().background(.regularMaterial, in: .rect(cornerRadius: 16)).padding()
-          if message != nil { Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!).buttonStyle(.borderedProminent).padding(.bottom) }
+          if permissionDenied { Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!).buttonStyle(.borderedProminent).tint(appFill(model.preferences.accent)).foregroundStyle(AppPalette.onAccent).padding(.bottom) }
         }
       }
       .navigationTitle("Scan QR code").navigationBarTitleDisplayMode(.inline)
@@ -261,10 +270,12 @@ struct QRScannerView: View {
 
 private struct CameraScanner: UIViewControllerRepresentable {
   @Binding var message: String?
+  @Binding var permissionDenied: Bool
   let completion: (String) -> Void
   func makeUIViewController(context: Context) -> ScannerController {
     let controller = ScannerController()
-    controller.onMessage = { message = $0 }; controller.onValue = completion
+    controller.onMessage = { text, denied in message = text; permissionDenied = denied }
+    controller.onValue = completion
     return controller
   }
   func updateUIViewController(_ uiViewController: ScannerController, context: Context) {}
@@ -274,7 +285,7 @@ private struct CameraScanner: UIViewControllerRepresentable {
 private final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
   let session = AVCaptureSession()
   let queue = DispatchQueue(label: "elarni.ios.camera")
-  var onMessage: ((String) -> Void)?
+  var onMessage: ((String, Bool) -> Void)?
   var onValue: ((String) -> Void)?
   var preview: AVCaptureVideoPreviewLayer?
   private var stopped = false // Main thread, including permission callbacks.
@@ -284,7 +295,10 @@ private final class ScannerController: UIViewController, AVCaptureMetadataOutput
     AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
       DispatchQueue.main.async {
         guard let self, !self.stopped else { return }
-        guard allowed else { self.onMessage?(String(localized: "Allow camera access in Settings to scan a QR code, or import an image.")); return }
+        guard allowed else {
+          let failure = QRScannerView.accessFailure(AVCaptureDevice.authorizationStatus(for: .video))
+          self.onMessage?(failure.message, failure.openSettings); return
+        }
         self.configure()
       }
     }
@@ -300,7 +314,7 @@ private final class ScannerController: UIViewController, AVCaptureMetadataOutput
       let layer = AVCaptureVideoPreviewLayer(session: session); layer.videoGravity = .resizeAspectFill
       layer.frame = view.bounds; view.layer.addSublayer(layer); preview = layer
       queue.async { [session] in session.startRunning() }
-    } catch { onMessage?(String(localized: "The camera is unavailable. Import a QR image instead.")) }
+    } catch { onMessage?(QRScannerView.cameraUnavailable, false) }
   }
   override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); preview?.frame = view.bounds }
   func stop() { stopped = true; queue.async { [session] in session.stopRunning() } }

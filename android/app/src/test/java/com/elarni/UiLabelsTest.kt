@@ -1,0 +1,142 @@
+package com.elarni
+
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class UiLabelsTest {
+    @Test fun connectionStatusMapsKnownStates() {
+        assertEquals(R.string.connected, connectionStatusRes("connected"))
+        assertEquals(R.string.connecting_2, connectionStatusRes("connecting"))
+        assertEquals(R.string.paused, connectionStatusRes("paused"))
+        assertEquals(R.string.disconnecting_2, connectionStatusRes("disconnecting"))
+        assertEquals(R.string.connection_failed, connectionStatusRes("failed"))
+        assertEquals(R.string.disconnected, connectionStatusRes("disconnected"))
+        assertNull(connectionStatusRes("unknown_state"))
+    }
+
+    @Test fun recoveryStatusMapsKnownStates() {
+        assertEquals(R.string.off, recoveryStatusRes("disabled"))
+        assertEquals(R.string.recovery_stopped, recoveryStatusRes("stopped"))
+        assertEquals(R.string.recovery_healthy, recoveryStatusRes("healthy"))
+        assertEquals(R.string.recovery_retrying, recoveryStatusRes("retrying"))
+        assertEquals(R.string.recovery_exhausted, recoveryStatusRes("exhausted"))
+        assertNull(recoveryStatusRes("unknown_recovery"))
+    }
+
+    @Test fun geofileStatusMapsKnownStates() {
+        assertEquals(R.string.not_downloaded, geofileStatusRes(""))
+        assertEquals(R.string.geofile_status_ready, geofileStatusRes("ready"))
+        assertEquals(R.string.geofile_status_pending, geofileStatusRes("pending"))
+        assertEquals(R.string.failed, geofileStatusRes("failed"))
+        assertNull(geofileStatusRes("custom_status"))
+    }
+
+    @Test fun approvalRiskMapsCoreCodesAndLeavesUnknownNull() {
+        assertEquals(R.string.risk_cleartext_http, approvalRiskRes("cleartext_http"))
+        assertEquals(R.string.risk_loopback_target, approvalRiskRes("loopback_target"))
+        assertEquals(R.string.risk_private_target, approvalRiskRes("private_target"))
+        assertNull(approvalRiskRes("future_risk_code"))
+    }
+
+    @Test fun pingScopeMapsProtocolsAndDefaultProxy() {
+        assertEquals(R.string.direct_tcp, pingScopeRes("tcp"))
+        assertEquals(R.string.direct_icmp, pingScopeRes("icmp"))
+        assertEquals(R.string.active_proxy, pingScopeRes("activeProxy"))
+        assertEquals(R.string.proxy_scope, pingScopeRes("proxy"))
+        assertEquals(R.string.proxy_scope, pingScopeRes(""))
+    }
+
+    @Test fun serverListEmptyDistinguishesFavoritesEmptyAndFiltered() {
+        assertEquals(R.string.no_favorites_yet, serverListEmptyRes("favorites", "", "", hasServers = true, hasFavorites = false))
+        assertEquals(R.string.no_favorites_yet, serverListEmptyRes("favorites", "", "", hasServers = false, hasFavorites = false))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("favorites", "de", "", hasServers = true, hasFavorites = true))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("favorites", "", "NL", hasServers = true, hasFavorites = true))
+        assertEquals(R.string.no_servers, serverListEmptyRes("all", "", "", hasServers = false, hasFavorites = false))
+        assertEquals(R.string.no_servers, serverListEmptyRes("country", "", "", hasServers = false, hasFavorites = false))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("all", "ams", "", hasServers = true, hasFavorites = false))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("all", "ams", "", hasServers = false, hasFavorites = false))
+        assertEquals(R.string.no_servers_match_this_filter, serverListEmptyRes("all", "", "DE", hasServers = true, hasFavorites = false))
+    }
+
+    @Test fun resetConnectionWaitsUntilTheConnectionIsDown() {
+        for (state in listOf("connected", "connecting", "paused", "disconnecting")) assertFalse(state, resetConnectionAllowed(state, busy = false))
+        for (state in listOf("disconnected", "failed", "")) assertTrue(state, resetConnectionAllowed(state, busy = false))
+        assertFalse(resetConnectionAllowed("disconnected", busy = true))
+    }
+
+    @Test fun noticeParagraphsUnwrapsProseAndPreservesStructuredBlocks() {
+        val text = "First line of prose, as long as a wrapped line is\nsecond line of prose.\n\n    indented line one\n    indented line two\n\n- bullet one\n- bullet two\n\n* star item\n* second star\n\n| col | val |\n| --- | --- |\n\n# Heading\nSubtitle\n\ncol1  col2\nval1  val2\n"
+        assertEquals(
+            listOf(
+                "First line of prose, as long as a wrapped line is second line of prose.",
+                "    indented line one\n    indented line two",
+                "- bullet one\n- bullet two",
+                "* star item\n* second star",
+                "| col | val |\n| --- | --- |",
+                "# Heading\nSubtitle",
+                "col1  col2\nval1  val2",
+            ),
+            noticeParagraphs(text),
+        )
+    }
+
+    @Test fun noticeParagraphsUnwrapsLicenceTextAndKeepsWhatIsLaidOutByHand() {
+        // The GPL indents a paragraph's first line and puts two spaces after a sentence.
+        assertEquals(
+            listOf("The licenses for most software and other practical works are designed to take away your freedom to share and change the works.  By contrast, the GNU General Public License is intended."),
+            noticeParagraphs("  The licenses for most software and other practical works are designed\nto take away your freedom to share and change the works.  By contrast,\nthe GNU General Public License is intended."),
+        )
+        // One list item with its later lines hanging under the text.
+        assertEquals(
+            listOf("2. Grant of Copyright License. Subject to the terms and conditions of this License, each Contributor grants a license."),
+            noticeParagraphs("   2. Grant of Copyright License. Subject to the terms and conditions of\n      this License, each Contributor grants a license."),
+        )
+        for (kept in listOf(
+            "                    GNU GENERAL PUBLIC LICENSE\n                       Version 3, 29 June 2007",
+            "Elarni\nCopyright 2026 Elarni contributors",
+            "Module: example.com/some/module\nCopyright (c) 2016 the authors of the module. Licensed under MIT.\nSource snapshot with changes.",
+            "    <program>  Copyright (C) <year>  <name of author>\n    This program comes with ABSOLUTELY NO WARRANTY; for details type it.",
+        )) assertEquals(listOf(kept), noticeParagraphs(kept))
+    }
+
+    @Test fun prettyJsonUnescapesSlashesAndRoundTripsBackslashSlash() {
+        val withSlash = JSONObject().put("url", "https://example.com/a/b").put("htmlTag", "</script>")
+        val renderedSlash = prettyJson(withSlash)
+        assertFalse(renderedSlash.contains("\\/"))
+        assertTrue(renderedSlash.contains("https://example.com/a/b"))
+        assertTrue(renderedSlash.contains("</script>"))
+
+        val withBackslashSlash = JSONObject().put("escaped", "a\\/b").put("double", "a\\\\/b").put("tag", "<\\/script>")
+        val parsed = JSONObject(prettyJson(withBackslashSlash))
+        assertEquals("a\\/b", parsed.getString("escaped"))
+        assertEquals("a\\\\/b", parsed.getString("double"))
+        assertEquals("<\\/script>", parsed.getString("tag"))
+    }
+
+    @Test fun settingUnitSummaryFormatsSecondsAndMemoryLimit() {
+        assertEquals("Automatic", settingUnitSummary("memoryLimitMB", "0"))
+        assertEquals("64 MB", settingUnitSummary("memoryLimitMB", "64"))
+        assertEquals("5 s", settingUnitSummary("probeTimeout", "5"))
+        assertEquals("1800 s", settingUnitSummary("idleTimeoutSeconds", "1800"))
+        assertEquals("Автоматически", settingUnitSummary("memoryLimitMB", "0", { "$it с" }, { "$it МБ" }, "Автоматически"))
+        assertEquals("64 МБ", settingUnitSummary("memoryLimitMB", "64", { "$it с" }, { "$it МБ" }, "Автоматически"))
+        assertEquals("5 с", settingUnitSummary("probeTimeout", "5", { "$it с" }, { "$it МБ" }, "Автоматически"))
+        assertEquals("", settingUnitSummary("probeTimeout", ""))
+        assertEquals("abc", settingUnitSummary("memoryLimitMB", "abc"))
+        assertNull(settingUnitSummary("socksPort", "10890"))
+    }
+
+    @Test fun protocolPartsOmitsRawAndTcpTransport() {
+        fun node(protocol: String, network: String, security: String = "none") = obj(
+            "config" to obj("outbounds" to org.json.JSONArray(listOf(obj(
+                "protocol" to protocol,
+                "streamSettings" to obj("network" to network, "security" to security),
+            )))),
+        )
+        assertEquals(listOf("socks", "", ""), protocolParts(node("socks", "raw")))
+        assertEquals(listOf("vless", "", "tls"), protocolParts(node("vless", "tcp", "tls")))
+        assertEquals(listOf("vless", "ws", "tls"), protocolParts(node("vless", "ws", "tls")))
+        assertEquals(listOf("tuic", "QUIC", "TLS"), protocolParts(node("tuic", "raw")))
+    }
+}

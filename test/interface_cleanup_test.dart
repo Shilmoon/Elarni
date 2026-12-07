@@ -7,10 +7,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/routing_editor.dart' show RoutingEditor;
 import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
-import 'package:elarni/elarni_widgets.dart' show SettingsCategory;
+import 'package:elarni/elarni_widgets.dart'
+    show ElarniDangerButton, SettingsCategory;
 import 'package:elarni/tunnel_channel.dart';
 import 'elarni_app_test.dart'
-    show openRoutingOverview, openSettings, selectCategory, showRoutingProfile;
+    show
+        openRoutingOverview,
+        openSettings,
+        openSubscriptions,
+        selectCategory,
+        showRoutingProfile;
 import 'support/fake_tunnel_control.dart';
 import 'support/routing_explain_fixture.dart';
 
@@ -370,6 +376,34 @@ void main() {
     );
 
     testWidgets(
+      'a long routing JSON scrolls inside its dialog in a small window ($windows)',
+      (tester) async {
+        final control = FakeTunnelControl()..routingSnapshot = routingFixture;
+        await mount(tester, control);
+        await tester.binding.setSurfaceSize(const Size(800, 600));
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Edit JSON'));
+        await tester.pumpAndSettle();
+        final dialog = find.byType(AlertDialog);
+        await tester.enterText(
+          find.descendant(of: dialog, matching: find.byType(TextField)),
+          [for (var line = 0; line < 30; line++) '"line$line": 0,'].join('\n'),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        // The field scrolls with the dialog; Save stays inside the window.
+        final save = find.widgetWithText(FilledButton, 'Validate and save');
+        expect(tester.getRect(save).bottom, lessThanOrEqualTo(600));
+        await tester.tap(find.text('Cancel').last);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
       'routing stays compact while every action and file detail is available ($windows)',
       (tester) async {
         final control = FakeTunnelControl()..routingSnapshot = routingFixture;
@@ -377,7 +411,7 @@ void main() {
         await openRoutingOverview(tester);
         expect(find.byKey(const ValueKey('routing-list')), findsOneWidget);
         expect(find.text('Everyday routing'), findsOneWidget);
-        expect(find.textContaining('363273'), findsNothing);
+        expect(find.textContaining('354.8 KB'), findsNothing);
         expect(find.textContaining('https://example.com'), findsNothing);
         // Refresh sits on the title's row.
         expect(
@@ -408,11 +442,11 @@ void main() {
         expect(control.routingActions, ['enable:route:false']);
 
         await action('Profile details');
-        expect(find.textContaining('363273'), findsOneWidget);
+        expect(find.textContaining('354.8 KB'), findsOneWidget);
         expect(find.text('https://example.com/geoip.dat'), findsOneWidget);
         await tester.tap(find.byTooltip('Refresh geoip'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Done'));
+        await tester.tap(find.text('Close'));
         await tester.pumpAndSettle();
         // Refresh sits beside the picker, as a subscription's does.
         await tester.tap(find.byKey(const Key('routing-refresh-profile')));
@@ -522,7 +556,7 @@ void main() {
               .data,
           json,
         );
-        await tester.tap(find.widgetWithText(TextButton, 'Copy'));
+        await tester.tap(find.widgetWithText(FilledButton, 'Copy'));
         await tester.pumpAndSettle();
         // The same text Android and iOS share: the profile as JSON.
         expect(copied, [json]);
@@ -694,7 +728,7 @@ void main() {
         // A profile without managed lists has nothing to refresh.
         await details('plain', 'Plain routing');
         expect(find.text('Refresh lists'), findsNothing);
-        await tester.tap(find.text('Done'));
+        await tester.tap(find.text('Close'));
         await tester.pumpAndSettle();
         await details('route', 'Everyday routing');
         final refresh = find.byKey(
@@ -1199,6 +1233,73 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'delete subscription uses ElarniDangerButton and Share dialog orders Close, Save to file, Save QR, Copy',
+    (tester) async {
+      final png = File('test/windows_profile_qr.png').readAsBytesSync();
+      final control = FakeTunnelControl()
+        ..routingSnapshot = routingFixture
+        ..qrReply = base64Encode(png);
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      await openSubscriptions(tester);
+      await tester.tap(find.byKey(const ValueKey('subscription-actions:group')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete').last);
+      await tester.pumpAndSettle();
+      final dialog = find.byType(AlertDialog);
+      expect(
+        find.descendant(
+          of: dialog,
+          matching: find.widgetWithText(ElarniDangerButton, 'Delete'),
+        ),
+        findsOneWidget,
+      );
+      // A long list of affected apps scrolls instead of pushing the buttons out of a short window.
+      expect(tester.widget<AlertDialog>(dialog).scrollable, isTrue);
+      await tester.tap(
+        find.descendant(
+          of: dialog,
+          matching: find.widgetWithText(TextButton, 'Cancel'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await openRoutingOverview(tester);
+      await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Share routing profile'));
+      await tester.pumpAndSettle();
+      final close = find.descendant(
+        of: dialog,
+        matching: find.widgetWithText(TextButton, 'Close'),
+      );
+      final saveFile = find.descendant(
+        of: dialog,
+        matching: find.byKey(const Key('shared-save-text')),
+      );
+      final saveQr = find.descendant(
+        of: dialog,
+        matching: find.byKey(const Key('shared-save-qr')),
+      );
+      final copy = find.descendant(
+        of: dialog,
+        matching: find.widgetWithText(FilledButton, 'Copy'),
+      );
+      expect(close, findsOneWidget);
+      expect(tester.widget<Widget>(saveFile), isA<OutlinedButton>());
+      expect(tester.widget<Widget>(saveQr), isA<OutlinedButton>());
+      expect(copy, findsOneWidget);
+      expect(tester.getRect(close).left, lessThan(tester.getRect(saveFile).left));
+      expect(tester.getRect(saveFile).left, lessThan(tester.getRect(saveQr).left));
+      expect(tester.getRect(saveQr).left, lessThan(tester.getRect(copy).left));
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
 
 /// The core saves why a routing data download failed, then reports it.

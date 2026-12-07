@@ -17,6 +17,7 @@ import 'elarni_app_test.dart'
         selectCategory,
         reveal;
 import 'support/fake_tunnel_control.dart';
+import 'support/field_finder.dart';
 
 class RejectableEditors extends FakeTunnelControl {
   bool reject = true;
@@ -113,10 +114,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Edit executable rules'));
         await tester.pumpAndSettle();
-        final rules = find.widgetWithText(
-          TextField,
-          'Executable names or full paths',
-        );
+        final rules = fieldLabeled('Executable names or full paths');
         await tester.enterText(rules, 'browser.exe');
         // Another page and another view both save first; the rejected draft
         // keeps this page open with what was typed and the reason.
@@ -126,7 +124,7 @@ void main() {
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
         // The editor says it, once; nothing is said over the page.
         expect(find.byTooltip('Dismiss message'), findsNothing);
-        await tester.tap(find.byKey(const Key('routing-back')));
+        await tester.tap(find.byKey(const Key('nav-routing')));
         await tester.pumpAndSettle();
         expect(control.writes, 2);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
@@ -209,7 +207,7 @@ void main() {
         expect(control.importedSources, isEmpty);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(find.byTooltip('Dismiss message'), findsNothing);
-        expect(find.byKey(const Key('routing-back')), findsOneWidget);
+        expect(find.byKey(const Key('per-app-back')), findsOneWidget);
         expect(find.text('Example Browser'), findsOneWidget);
         // A draft that saves is saved before the import, which lands on Home.
         control.reject = false;
@@ -220,7 +218,7 @@ void main() {
         expect(control.importedProfiles, ['synthetic profile']);
         expect(writesAtImport, 3);
         expect(savedAtImport, ['browser.exe']);
-        expect(find.byKey(const Key('routing-back')), findsNothing);
+        expect(find.byKey(const Key('per-app-back')), findsNothing);
         await tester.pumpWidget(const SizedBox());
       },
     );
@@ -426,7 +424,9 @@ void main() {
         await tester.pump(settingsAutoApplyDelay);
         expect(control.writes, 1);
         // Confirm the dialog while the Enforce save is in flight.
-        await tester.tap(find.widgetWithText(FilledButton, 'Continue'));
+        await tester.tap(
+          find.widgetWithText(ElarniDangerButton, 'Continue'),
+        );
         await tester.pump();
         // Start quit BEFORE the debounce timer fires; advance past the debounce
         // window while the first write is still held so the old timer would have
@@ -478,7 +478,9 @@ void main() {
         await tester.pump(settingsAutoApplyDelay);
         expect(control.writes, 1);
         // While Enforce is in flight, confirm Compatibility route exclusions.
-        await tester.tap(find.widgetWithText(FilledButton, 'Continue'));
+        await tester.tap(
+          find.widgetWithText(ElarniDangerButton, 'Continue'),
+        );
         await tester.pump();
         // Finish the Enforce write; hideVPNIcon must NOT be cleared and must flush.
         control.pending = null;
@@ -519,7 +521,7 @@ void main() {
         expect(control.writes, 1);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(find.byTooltip('Dismiss message'), findsNothing);
-        expect(find.byKey(const Key('routing-back')), findsOneWidget);
+        expect(find.byKey(const Key('per-app-back')), findsOneWidget);
         expect(find.text('Example Browser'), findsOneWidget);
         control.reject = false;
         expect(await quit(), isTrue);
@@ -539,8 +541,8 @@ void main() {
         await mount(tester, control);
         await openNetworkRoutes(tester);
         bool checked(String title) => tester
-            .widget<ElarniCheckboxTile>(
-              find.widgetWithText(ElarniCheckboxTile, title),
+            .widget<ElarniSwitchTile>(
+              find.widgetWithText(ElarniSwitchTile, title),
             )
             .value;
         Finder inDialog(Finder finder) =>
@@ -733,7 +735,7 @@ void main() {
         }
         await tester.pumpAndSettle();
         final field = kind == 'download'
-            ? find.widgetWithText(TextField, 'Fallback hosts')
+            ? find.byKey(const Key('subscription-fallback-hosts'))
             // The dialog's own first field: Settings has a search field behind it.
             : find
                   .descendant(
@@ -752,7 +754,7 @@ void main() {
           );
         final save = find.widgetWithText(
           FilledButton,
-          kind == 'credentials' ? 'Save & enable' : 'Save',
+          kind == 'credentials' ? 'Save and enable' : 'Save',
         );
         await tester.tap(save);
         await tester.pumpAndSettle();
@@ -876,8 +878,7 @@ void main() {
           await reveal(tester, find.text(title));
           await tester.tap(find.text(title));
           await tester.pumpAndSettle();
-          final field = find.widgetWithText(
-            TextField,
+          final field = fieldLabeled(
             fragmentation ? 'Fragment length (bytes)' : 'SOCKS5 port',
           );
           final value = fragmentation ? '90-200' : '12080';

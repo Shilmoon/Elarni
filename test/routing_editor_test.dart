@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -322,7 +323,12 @@ void main() {
     expect(find.text('geosite:youtube'), findsOneWidget);
     expect(find.text('geosite:category-ads'), findsOneWidget);
     for (final tab in ['DNS', 'Advanced', 'DNS']) {
-      await tester.tap(find.widgetWithText(Tab, tab));
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('routing-editor-tabs')),
+          matching: find.text(tab),
+        ),
+      );
       await tester.pumpAndSettle();
     }
     expect(find.text('https://77.88.8.8/dns-query'), findsOneWidget);
@@ -340,7 +346,12 @@ void main() {
   });
 
   Future<void> section(WidgetTester tester, String tab) async {
-    await tester.tap(find.widgetWithText(Tab, tab));
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('routing-editor-tabs')),
+        matching: find.text(tab),
+      ),
+    );
     await tester.pumpAndSettle();
   }
 
@@ -665,4 +676,37 @@ void main() {
       expect(result['UseChunkFiles'], 'true');
     },
   );
+
+  testWidgets('section tabs use SegmentSwitch and show each body on tap', (
+    tester,
+  ) async {
+    await openEditor(tester, profile(), (_) {});
+    expect(find.byType(TabBar), findsNothing);
+    final tabs = find.byKey(const Key('routing-editor-tabs'));
+    expect(tabs, findsOneWidget);
+    final switcher = tester.widget<SegmentSwitch<int>>(tabs);
+    expect(switcher.segments.map((s) => s.label).toList(), [
+      'Rules',
+      'DNS',
+      'Advanced',
+    ]);
+    expect(switcher.selected, 0);
+    expect(find.byKey(const ValueKey('routing-section:0')), findsOneWidget);
+    expect(find.byKey(const Key('routing-fallback-row')), findsOneWidget);
+
+    await section(tester, 'DNS');
+    expect(tester.widget<SegmentSwitch<int>>(tabs).selected, 1);
+    expect(find.byKey(const ValueKey('routing-section:1')), findsOneWidget);
+    expect(find.byKey(const Key('routing-fake-dns')), findsOneWidget);
+
+    await section(tester, 'Advanced');
+    expect(tester.widget<SegmentSwitch<int>>(tabs).selected, 2);
+    expect(find.byKey(const ValueKey('routing-section:2')), findsOneWidget);
+    expect(find.byKey(const ValueKey('routing-field:Name')), findsOneWidget);
+
+    await section(tester, 'Rules');
+    expect(tester.widget<SegmentSwitch<int>>(tabs).selected, 0);
+    expect(find.byKey(const ValueKey('routing-section:0')), findsOneWidget);
+    expect(find.byKey(const Key('routing-fallback-row')), findsOneWidget);
+  });
 }

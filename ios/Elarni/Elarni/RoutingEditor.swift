@@ -79,7 +79,7 @@ struct RoutingEditor: View {
           }.accessibilityIdentifier("routing.editor.back")
         }
       }
-      ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(model.busy).accessibilityIdentifier("routing.editor.save") }
+      ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.editor.save") }
     }
     .safeAreaInset(edge: .bottom) {
       if !changes.isEmpty {
@@ -92,7 +92,7 @@ struct RoutingEditor: View {
           }
           .padding(.horizontal, 16).padding(.vertical, 12)
           .foregroundStyle(AppPalette.onAccent)
-          .background(appTint(model.preferences.accent), in: RoundedRectangle(cornerRadius: 14))
+          .background(appFill(model.preferences.accent), in: RoundedRectangle(cornerRadius: 14))
           .contentShape(RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8)
@@ -280,7 +280,7 @@ struct RoutingEditor: View {
           .padding(.bottom, 2)
         }
       }
-      Button { adding = GroupSelection(action: action) } label: { Label("Add", systemImage: "plus") }
+      AppActionRow("Add", systemImage: "plus") { adding = GroupSelection(action: action) }
         .accessibilityIdentifier("routing.editor.add.\(action.rawValue)")
     }
   }
@@ -316,7 +316,7 @@ struct RoutingEditor: View {
       if draft.explicitDNS { directSites }
     } header: {
       HStack(spacing: 6) { Text("Lookups"); Text("asked in this order").foregroundStyle(AppPalette.secondary) }.textCase(nil)
-    } footer: { Text("On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.") }
+    } footer: { Text("On: answers only these sites. Off: asked when the first server fails or is slow.") }
     .textInputAutocapitalization(.never).autocorrectionDisabled()
     Section {
       ForEach($draft.hosts) { $entry in
@@ -327,7 +327,7 @@ struct RoutingEditor: View {
             .buttonStyle(.borderless).accessibilityLabel(Text("Remove host"))
         }
       }
-      Button("Add DNS host", systemImage: "plus") { draft.hosts.append(DNSHostDraft(host: "", address: "")) }
+      AppActionRow("Add DNS host", systemImage: "plus") { draft.hosts.append(DNSHostDraft(host: "", address: "")) }
     } header: {
       HStack(spacing: 6) { Text("Fixed addresses"); Text("answered without a lookup").foregroundStyle(AppPalette.secondary) }.textCase(nil)
     }
@@ -336,7 +336,7 @@ struct RoutingEditor: View {
       Toggle("Fake DNS", isOn: Binding(get: { draft.flag("FakeDNS") }, set: { draft["FakeDNS"] = $0 }))
         .accessibilityIdentifier("routing.editor.fakeDNS")
     } footer: {
-      Text("\(String(localized: "Apps get stand-in addresses, so the rules always see the site's name.")) \(String(localized: "Uses Fake DNS. With real DNS, domain rules depend on supported HTTP/TLS/QUIC sniffing; encrypted hostnames and other protocols may require IP rules."))")
+      Text("Apps get stand-in addresses, so the rules always see the site's name.")
     }
   }
 
@@ -443,14 +443,14 @@ struct RoutingEditor: View {
       }
       .pickerStyle(.inline).labelsHidden().accessibilityIdentifier("routing.editor.strategy")
     } header: { Text("Network lists").textCase(nil) } footer: {
-      Text("Network lists (geoip: lists, addresses and networks) see a connection's address. A site's name has none until it is looked up; this says when that happens.")
+      Text("Network rules need an address. This sets when a site’s name is looked up to get one.")
     }
     Section {
       LabeledContent("Sites") { TextField("List URL", text: geofile("Geositeurl", alias: "GeositeUrl")).keyboardType(.URL).multilineTextAlignment(.trailing) }
       LabeledContent("Networks") { TextField("List URL", text: geofile("Geoipurl", alias: "GeoipUrl")).keyboardType(.URL).multilineTextAlignment(.trailing) }
       Toggle("Reduce routing-data size", isOn: Binding(get: { draft.flag("UseChunkFiles") }, set: { draft["UseChunkFiles"] = $0 }))
     } header: { Text("List files").textCase(nil) } footer: {
-      Text("Applied when routing data refreshes. Keeps complete matching records and preserves originals; falls back to full files on failure.")
+      Text("Applied at the next routing data refresh. Full files are used if it fails.")
     }
     .textInputAutocapitalization(.never).autocorrectionDisabled()
     Section {
@@ -470,9 +470,9 @@ struct RoutingEditor: View {
             .pickerStyle(.segmented)
         }.padding(.vertical, 4)
       }
-      Button("Add a list", systemImage: "plus") { draft.addSource(destination: "block") }.disabled(draft.sources.count >= RoutingDraft.maxSources)
+      AppActionRow("Add a list", systemImage: "plus") { draft.addSource(destination: "block") }.disabled(draft.sources.count >= RoutingDraft.maxSources)
     } header: { Text("Downloaded domain lists").textCase(nil) } footer: {
-      Text("Use a trusted public HTTPS source with one domain per line, a hosts file, or supported domain rules. A DNS list chooses domains for direct DNS. Private-network URLs are rejected.")
+      Text("A public HTTPS list: one domain per line, a hosts file or domain rules. Use sources you trust.")
     }
     Section { Text("Other provider fields are preserved. Edit JSON is available for the complete profile.").font(.footnote).foregroundStyle(AppPalette.secondary) }
   }

@@ -45,12 +45,20 @@ struct SubscriptionDetailView: View {
   @State private var search = ""
   @State private var showingHidden = false
   @State private var deviceID: String?
+  @State private var deviceIDFailed = false
   /// The provider's account page, asked when the details open and after each refresh, never stored (D-4).
   @State private var accountInfo: [String: Any]?
   @State private var resettingDevice = false
   @State private var selecting = false
   @State private var chosen = Set<String>()
   @State private var removingChosen = false
+  static func actionTitle(_ action: String) -> String {
+    switch action {
+    case "support": String(localized: "Support")
+    case "account": String(localized: "Account")
+    default: action.capitalized
+    }
+  }
   private var source: ServerSubscription? { model.subscriptions.first { $0.id == sourceID } }
   private var chosenCount: Int { source?.nodes.filter { chosen.contains($0.id) }.count ?? 0 }
   private func servers(_ count: Int) -> String { String(localized: "\(count) servers") }
@@ -70,7 +78,13 @@ struct SubscriptionDetailView: View {
         Section {
           LabeledContent("Servers", value: source.nodes.count.formatted())
           LabeledContent("Status", value: source.statusText)
-          if let last = source.lastRefresh { LabeledContent("Updated") { Text(last, style: .relative) } }
+          if let last = source.lastRefresh {
+            LabeledContent("Updated") {
+              TimelineView(.periodic(from: .now, by: 30)) { _ in
+                Text(last, format: .relative(presentation: .numeric))
+              }
+            }
+          }
           if let due = source.raw["nextRefreshAt"] as? Double { LabeledContent("Next refresh") { Text(Date(timeIntervalSince1970: due), style: .relative) } }
           if !source.local {
             let interval = refreshes(source)
@@ -85,7 +99,7 @@ struct SubscriptionDetailView: View {
         }
         // A file or pasted import has no provider, but its import can leave the same notices.
         if !source.local || hasNotices(source) { Section {
-          ForEach([("announcement", String(localized: "Notice")), ("directiveNotice", String(localized: "Configuration notice")), ("dnsNotice", "DNS"), ("bannerText", String(localized: "Message"))], id: \.0) { key, title in
+          ForEach([("announcement", String(localized: "Provider notice")), ("directiveNotice", String(localized: "Configuration notice")), ("dnsNotice", "DNS"), ("bannerText", String(localized: "Message"))], id: \.0) { key, title in
             if let text = source.metadata[key] as? String, !text.isEmpty { VStack(alignment: .leading, spacing: 4) { Text(title).font(.caption).foregroundStyle(AppPalette.secondary); Text(text) } }
           }
           if let skipped = source.metadata["skippedServers"] as? Int, skipped > 0 {
@@ -98,7 +112,7 @@ struct SubscriptionDetailView: View {
           if !source.local {
             LabeledContent("Device ID") {
               VStack(alignment: .trailing) {
-                Text(deviceID.map { "\($0.prefix(8))…\($0.suffix(4))" } ?? String(localized: "Loading")).monospaced()
+                Text(deviceID.map { "\($0.prefix(8))…\($0.suffix(4))" } ?? (deviceIDFailed ? String(localized: "Unavailable") : String(localized: "Loading"))).monospaced()
                 if source.metadata["deviceRegistered"] as? Bool == true { Text("Registered · set by your provider").font(.caption) }
               }
             }
@@ -107,44 +121,44 @@ struct SubscriptionDetailView: View {
                 if let deviceID { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: deviceID]], options: [.localOnly: true]) }
               }.disabled(deviceID == nil)
               Spacer()
-              Button("Reset device ID", role: .destructive) { resettingDevice = true }.disabled(model.busy)
+              Button("Reset device ID", role: .destructive) { resettingDevice = true }.foregroundStyle(.red).disabled(model.busy)
             }.buttonStyle(.borderless)
           }
           if source.metadata["routingEnabled"] as? Bool == false { LabeledContent("Provider routing", value: String(localized: "Disabled")) }
           if source.metadata["hideSettings"] as? Bool == true { Text("Your provider asks you to keep its settings. You can still change them.").font(.footnote).foregroundStyle(AppPalette.secondary) }
           ForEach(source.actions.filter { ["support", "account", "banner"].contains($0) }, id: \.self) { action in
-            Button(action == "banner" ? source.metadata["bannerButtonText"] as? String ?? String(localized: "Open provider page") : action.capitalized, systemImage: "arrow.up.right") {
+            AppActionRow(action == "banner" ? source.metadata["bannerButtonText"] as? String ?? String(localized: "Open provider page") : Self.actionTitle(action), systemImage: "arrow.up.right") {
               do { openURL(try model.providerURL(source, action: action)) } catch { model.show(error) }
             }
           }
         } header: { Text(source.local ? "Import" : "Provider") } footer: {
-          if !source.local { Text("Elarni sends each provider a different device ID, made from a random key on this device. Providers can't link your IDs to each other. A renamed subscription, a changed refresh interval and your routing choice stay after a refresh.") }
+          if !source.local { Text("Each provider gets its own device ID, made from a random key on this device.") }
         } }
         Section {
-          RoutingAssignment(sourceID: source.id)
+          RoutingAssignment(sourceID: source.id, local: source.local)
         } header: { Text("Routing") } footer: {
           if model.routingProfiles.first(where: { $0.id == model.assignments[source.id] })?.owner == source.id { Text("Set by your provider") }
         }
         Section {
           if !source.local {
-            Button("Refresh", systemImage: "arrow.clockwise") { model.launch { try await model.refresh(source.id) } }
+            AppActionRow("Refresh", systemImage: "arrow.clockwise") { model.launch { try await model.refresh(source.id) } }
             Picker("Download format", selection: Binding(get: { source.format }, set: { value in model.launch { try await model.refresh(source.id, format: value) } })) {
               // As on Android: only formats the provider offers, and the one in use.
               ForEach([("source", String(localized: "Original")), ("raw", String(localized: "Share links")), ("json", "Xray JSON"), ("clash", "Clash")].filter { $0.0 == "source" || $0.0 == source.format || source.actions.contains($0.0) }, id: \.0) { Text($0.1).tag($0.0) }
             }
             NavigationLink("Download options") { SubscriptionFetchView(source: source) }
           }
-          Toggle("Pin subscription", isOn: Binding(get: { model.preferences.pinned.contains(source.id) }, set: { value in
+          Toggle("Pin", isOn: Binding(get: { model.preferences.pinned.contains(source.id) }, set: { value in
             var next = model.preferences; next.pinned.removeAll { $0 == source.id }; if value { next.pinned.append(source.id) }
             do { try model.savePreferences(next) } catch { model.show(error) }
           }))
-          Button("Rename", systemImage: "pencil") { name = source.name; renaming = true }
-          Button("Share", systemImage: "square.and.arrow.up") {
+          AppActionRow("Rename", systemImage: "pencil") { name = source.name; renaming = true }
+          AppActionRow("Share", systemImage: "square.and.arrow.up") {
             // A local group has no subscription link; its servers are shared as links instead.
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button("Delete subscription", role: .destructive) { deleting = true }
+          AppActionRow(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }
         }.disabled(model.busy)
         Section {
           let visible = source.nodes.filter { $0.matches(search, provider: source.name) }
@@ -155,24 +169,23 @@ struct SubscriptionDetailView: View {
               Button("Cancel") { selecting = false; chosen = [] }.buttonStyle(.borderless).frame(minHeight: 44)
             }
             // A current test that failed to reach the server. The selected server stays, as the store requires.
-            Button("Select unreachable") {
+            AppActionRow("Select unreachable", systemImage: "exclamationmark.circle") {
               let now = Date()
               chosen.formUnion(visible.filter { $0.id != model.selectedID && model.probes[$0.id]?.unreachable(for: $0, now: now) == true }.map(\.id))
             }
-            Button(source.local ? String(localized: "Delete \(servers(chosenCount))") : String(localized: "Hide \(servers(chosenCount))"), role: .destructive) { removingChosen = true }
+            AppActionRow(source.local ? String(localized: "Delete \(servers(chosenCount))") : String(localized: "Hide \(servers(chosenCount))"), systemImage: source.local ? "trash" : "eye.slash", role: .destructive) { removingChosen = true }
               .disabled(model.busy || chosenCount == 0 || chosenCount >= source.nodes.count)
           } else if model.testingIDs.isEmpty {
-            Button("Test servers", systemImage: "waveform.path.ecg") { model.testServers(visible) }.disabled(model.busy || model.vpn.active || visible.isEmpty)
-            if source.nodes.count > 1 { Button("Select servers", systemImage: "checkmark.circle") { selecting = true; chosen = [] }.disabled(model.busy) }
-          } else { Button("Cancel tests", role: .cancel) { model.cancelTests() } }
+            AppActionRow("Test servers", systemImage: "waveform.path.ecg") { model.testServers(visible) }.disabled(model.busy || model.vpn.active || visible.isEmpty)
+            if source.nodes.count > 1 { AppActionRow("Select servers", systemImage: "checkmark.circle") { selecting = true; chosen = [] }.disabled(model.busy) }
+          } else { AppActionRow("Cancel tests", systemImage: "xmark.circle", role: .cancel) { model.cancelTests() } }
           ForEach(visible) { node in
             if selecting {
               Button {
                 if chosen.remove(node.id) == nil { chosen.insert(node.id) }
               } label: {
                 HStack(spacing: 12) {
-                  Image(systemName: chosen.contains(node.id) ? "checkmark.circle.fill" : "circle").font(.title3)
-                    .foregroundStyle(chosen.contains(node.id) ? appTint(model.preferences.accent) : AppPalette.secondary)
+                  SelectionMark(selected: chosen.contains(node.id)).font(.title3)
                   ServerRow(node: node, selected: model.selectedID == node.id)
                 }
               }.buttonStyle(.plain).disabled(model.selectedID == node.id)
@@ -183,7 +196,7 @@ struct SubscriptionDetailView: View {
             }
           }
           if !source.hiddenNodes.isEmpty {
-            LabeledContent("Hidden servers · \(source.hiddenNodes.count)") { Button("Show again") { showingHidden = true }.disabled(model.busy) }
+            LabeledContent("Hidden servers · \(source.hiddenNodes.count)") { Button("Show again") { showingHidden = true }.appActionTint().disabled(model.busy) }
           }
         } header: { Text("Servers") } footer: { if model.vpn.active { Text("Disconnect to test these servers.") } }
       }
@@ -191,7 +204,10 @@ struct SubscriptionDetailView: View {
     .navigationTitle(source?.name ?? String(localized: "Subscription")).navigationBarTitleDisplayMode(.inline)
     // The HTTP host override is part of the ID.
     .task(id: (source?.raw["fetchOptions"] as? [String: String])?["httpHost"] ?? "") {
-      if source?.local == false { deviceID = try? model.deviceID(subscriptionID: sourceID) }
+      if source?.local == false {
+        deviceID = nil; deviceIDFailed = false
+        do { deviceID = try model.deviceID(subscriptionID: sourceID) } catch { deviceIDFailed = true }
+      }
     }
     // Nothing shows while it loads or when the provider has no account page.
     .task(id: "\(sourceID)|\(source?.lastRefresh?.timeIntervalSince1970 ?? 0)") {
@@ -200,7 +216,11 @@ struct SubscriptionDetailView: View {
     }
     .alert("Reset device ID for \(source?.name ?? "this subscription")?", isPresented: $resettingDevice) {
       Button("Reset", role: .destructive) {
-        model.launch { try model.resetDeviceID(subscriptionID: sourceID); deviceID = try model.deviceID(subscriptionID: sourceID) }
+        model.launch {
+          try model.resetDeviceID(subscriptionID: sourceID)
+          do { deviceID = try model.deviceID(subscriptionID: sourceID); deviceIDFailed = false }
+          catch { deviceID = nil; deviceIDFailed = true; throw error }
+        }
       }
       Button("Cancel", role: .cancel) {}
     } message: {
@@ -208,7 +228,7 @@ struct SubscriptionDetailView: View {
       Text("\(name) will see this device as new. If it limits devices, the new ID needs a free slot, and the old one may hold a slot until \(name) removes it. Your other subscriptions keep their IDs.")
     }
     .searchable(text: $search, prompt: "Search servers")
-    .alert("Rename subscription", isPresented: $renaming) {
+    .alert(source?.local == true ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
       TextField("Name", text: $name)
       Button("Save") { if let source { model.launch { try model.rename(source, name: name) } } }
       Button("Cancel", role: .cancel) {}
@@ -225,9 +245,9 @@ struct SubscriptionDetailView: View {
     .confirmationDialog("Hidden servers", isPresented: $showingHidden, titleVisibility: .visible) {
       ForEach(source?.hiddenNodes ?? []) { hidden in Button(hidden.name) { model.launch { try model.showNode(id: hidden.id) } } }
     } message: { Text("Choose a server to show again.") }
-    .confirmationDialog("Delete this subscription and its servers?", isPresented: $deleting, titleVisibility: .visible) {
-      Button("Delete subscription", role: .destructive) { if let source { model.launch { try await model.delete(source); dismiss() } } }
-    } message: { Text("If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.") }
+    .confirmationDialog(source?.local == true ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
+      Button(source?.local == true ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { if let source { model.launch { try await model.delete(source); dismiss() } } }
+    } message: { Text(source?.local == true ? String(localized: "If it contains the selected server, the VPN will disconnect.") : String(localized: "If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.")) }
     .sheet(item: $share) { ShareView(item: $0) }
     .sheet(isPresented: $pickingShare) { if let source { ShareServersView(source: source) } }
   }
@@ -258,17 +278,17 @@ private struct SubscriptionMenu: ViewModifier {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button("Delete subscription", systemImage: "trash", role: .destructive) { deleting = true }
+          Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(.red)
         }.disabled(model.busy)
       }
-      .alert("Rename subscription", isPresented: $renaming) {
+      .alert(source.local ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
         TextField("Name", text: $name)
         Button("Save") { model.launch { try model.rename(source, name: name) } }
         Button("Cancel", role: .cancel) {}
       }
-      .confirmationDialog("Delete this subscription and its servers?", isPresented: $deleting, titleVisibility: .visible) {
-        Button("Delete subscription", role: .destructive) { model.launch { try await model.delete(source) } }
-      } message: { Text("If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.") }
+      .confirmationDialog(source.local ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
+        Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { model.launch { try await model.delete(source) } }
+      } message: { Text(source.local ? String(localized: "If it contains the selected server, the VPN will disconnect.") : String(localized: "If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.")) }
       .sheet(item: $share) { ShareView(item: $0) }
       .sheet(isPresented: $pickingShare) { ShareServersView(source: source) }
   }
@@ -295,8 +315,7 @@ struct ShareServersView: View {
               if chosen.remove(node.id) == nil { chosen.insert(node.id) }
             } label: {
               HStack(spacing: 12) {
-                Image(systemName: chosen.contains(node.id) ? "checkmark.circle.fill" : "circle").font(.title3)
-                  .foregroundStyle(chosen.contains(node.id) ? appTint(model.preferences.accent) : AppPalette.secondary)
+                SelectionMark(selected: chosen.contains(node.id)).font(.title3)
                 Text(node.name).foregroundStyle(AppPalette.text)
                 Spacer()
                 Text(node.protocolName.uppercased()).font(.caption).foregroundStyle(AppPalette.secondary)
@@ -316,7 +335,7 @@ struct ShareServersView: View {
         ToolbarItem(placement: .confirmationAction) {
           Button(chosen.count == 1 ? String(localized: "Share 1 link") : String(localized: "Share \(chosen.count) links")) {
             do { share = SharedText(title: source.name, text: try model.shareLinks(source, nodeIDs: Array(chosen))) } catch { model.show(error) }
-          }.disabled(chosen.isEmpty)
+          }.appConfirmButton().disabled(chosen.isEmpty)
         }
       }
       .onAppear { linkable = model.linkableNodeIDs(source) }
@@ -326,69 +345,140 @@ struct ShareServersView: View {
   }
 }
 
+struct SubscriptionFetchDraft: Equatable {
+  var ownRefresh = false
+  var hosts = "", refresh = "", agent = "", address = "", httpHost = "", length = "", interval = ""
+
+  init(ownRefresh: Bool = false, hosts: String = "", refresh: String = "", agent: String = "", address: String = "", httpHost: String = "", length: String = "", interval: String = "") {
+    self.ownRefresh = ownRefresh; self.hosts = hosts; self.refresh = refresh
+    self.agent = agent; self.address = address; self.httpHost = httpHost; self.length = length; self.interval = interval
+  }
+
+  init(source: ServerSubscription) {
+    let options = source.raw["fetchOptions"] as? [String: String] ?? [:]
+    let refresh = options["refreshHours"] ?? ""
+    self.init(
+      ownRefresh: !refresh.isEmpty,
+      hosts: (source.raw["fallbackHosts"] as? [String] ?? []).joined(separator: "\n"),
+      refresh: refresh, agent: options["userAgent"] ?? "", address: options["connectAddress"] ?? "",
+      httpHost: options["httpHost"] ?? "", length: options["fragmentLength"] ?? "", interval: options["fragmentInterval"] ?? ""
+    )
+  }
+
+  var valid: Bool {
+    !ownRefresh || refresh.range(of: "^([1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])$", options: .regularExpression) != nil
+  }
+
+  var advancedCount: Int { [agent, address, httpHost, length, interval].filter { !$0.isEmpty }.count }
+
+  var options: [String: Any] {
+    var result: [String: Any] = ["fallbackHosts": lines(hosts)]
+    if ownRefresh, !refresh.isEmpty { result["refreshHours"] = refresh }
+    for (key, value) in [("userAgent", agent), ("connectAddress", address), ("httpHost", httpHost), ("fragmentLength", length), ("fragmentInterval", interval)] where !value.isEmpty {
+      result[key] = value
+    }
+    return result
+  }
+}
+
 struct SubscriptionFetchView: View {
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   let source: ServerSubscription
-  @State private var hosts: String
-  @State private var refresh: String
-  @State private var agent: String
-  @State private var address: String
-  @State private var httpHost: String
-  @State private var length: String
-  @State private var interval: String
-  private var fields: [String] { [hosts, refresh, agent, address, httpHost, length, interval] }
+  @State private var draft: SubscriptionFetchDraft
+  @State private var advancedOpen: Bool
   // What the page opened with, moved along by each save: leaving saves only when the page differs from it.
-  @State private var opened: [String]?
-  private var dirty: Bool { opened != nil && fields != opened }
+  @State private var opened: SubscriptionFetchDraft?
+  private var dirty: Bool { opened != nil && draft != opened }
   init(source: ServerSubscription) {
     self.source = source
-    let options = source.raw["fetchOptions"] as? [String: String] ?? [:]
-    _hosts = State(initialValue: (source.raw["fallbackHosts"] as? [String] ?? []).joined(separator: "\n"))
-    _refresh = State(initialValue: options["refreshHours"] ?? "")
-    _agent = State(initialValue: options["userAgent"] ?? "")
-    _address = State(initialValue: options["connectAddress"] ?? "")
-    _httpHost = State(initialValue: options["httpHost"] ?? "")
-    _length = State(initialValue: options["fragmentLength"] ?? "")
-    _interval = State(initialValue: options["fragmentInterval"] ?? "")
+    let initial = SubscriptionFetchDraft(source: source)
+    _draft = State(initialValue: initial)
+    _advancedOpen = State(initialValue: initial.advancedCount > 0)
   }
   var body: some View {
+    let providerHours = (source.metadata["updateIntervalHours"] as? Int).flatMap { $0 > 0 ? $0 : nil }
     AppForm {
-      Section {
-        TextField("Refresh every (hours) · override", text: $refresh).keyboardType(.numberPad)
-      } footer: {
-        Text((source.metadata["updateIntervalHours"] as? Int).map { String(localized: "Leave empty to follow the provider (\($0) h). 1–168.") }
-          ?? String(localized: "Leave empty to follow the app setting (\(model.preferences.autoUpdateHours) h). 1–168."))
+      Section("Refreshes") {
+        choiceRow(providerHours != nil ? "Provider's schedule" : "App's schedule",
+                  subtitle: String(localized: "Every \(providerHours ?? model.preferences.autoUpdateHours) h"),
+                  selected: !draft.ownRefresh) { draft.ownRefresh = false }
+        choiceRow("My own", selected: draft.ownRefresh) { draft.ownRefresh = true }
+        if draft.ownRefresh {
+          LabeledContent("Hours") {
+            TextField("Hours", text: $draft.refresh, prompt: Text(verbatim: "1–168")).keyboardType(.numberPad).multilineTextAlignment(.trailing)
+          }
+        }
       }
-      Section { LinesEditor(title: "Fallback hosts", text: $hosts) } footer: { Text("One hostname per line, up to 8. Your subscription token will also be sent to these hosts. Add only hosts you trust.") }
       Section {
-        TextField("User agent", text: $agent)
-      } footer: { Text("Leave empty to identify as Elarni. Some providers serve only the clients they recognize.") }
-      .textInputAutocapitalization(.never).autocorrectionDisabled()
-      Section("Transport overrides") {
-        TextField("Connect address", text: $address); TextField("HTTP Host", text: $httpHost)
-        TextField("Fragment length", text: $length); TextField("Fragment interval", text: $interval)
-      }.textInputAutocapitalization(.never).autocorrectionDisabled()
-    }.onAppear { if opened == nil { opened = fields } }
-    .draftPage("Download options", dirty: dirty, valid: true, cancel: { opened = fields; dismiss() }) { leaving in
-      let sent = fields
+        ZStack(alignment: .topLeading) {
+          TextEditor(text: $draft.hosts).font(.body.monospaced()).frame(minHeight: 100)
+            .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityLabel("Fallback hosts")
+          if draft.hosts.isEmpty {
+            Text("One host per line").font(.body).foregroundStyle(AppPalette.secondary.opacity(0.6))
+              .padding(.top, 8).padding(.leading, 5).allowsHitTesting(false).accessibilityHidden(true)
+          }
+        }
+      } header: { Text("Fallback hosts") } footer: {
+        Text("Tried when the main address fails. Your subscription token is sent to them.")
+      }
+      Section {
+        DisclosureGroup(isExpanded: $advancedOpen) {
+          fieldRow("User agent", prompt: "App default", text: $draft.agent)
+          fieldRow("Connect address", prompt: "Same as the link", text: $draft.address)
+          fieldRow("HTTP Host", prompt: "Same as the link", text: $draft.httpHost)
+          fieldRow("Fragment length", prompt: "Off", text: $draft.length)
+          fieldRow("Fragment interval", prompt: "Off", text: $draft.interval)
+        } label: {
+          HStack {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("Advanced")
+              Text("If downloads are blocked or filtered").font(.footnote).foregroundStyle(AppPalette.secondary)
+            }
+            Spacer()
+            Text(draft.advancedCount == 0 ? String(localized: "None set") : String(localized: "\(draft.advancedCount) set"))
+              .foregroundStyle(AppPalette.secondary)
+          }
+        }.accessibilityIdentifier("source-advanced")
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+      }
+    }.onAppear { if opened == nil { opened = draft } }
+    .draftPage("Download options", dirty: dirty, valid: draft.valid, canSave: draft.valid, cancel: { opened = draft; dismiss() }) { leaving in
+      let sent = draft
       model.launch {
-        var options: [String: Any] = ["fallbackHosts": lines(hosts)]
-        for (key, value) in [("refreshHours", refresh), ("userAgent", agent), ("connectAddress", address), ("httpHost", httpHost), ("fragmentLength", length), ("fragmentInterval", interval)] where !value.isEmpty { options[key] = value }
-        try model.updateFetch(source.id, options: options); opened = sent; if !leaving { dismiss() }
+        try model.updateFetch(source.id, options: sent.options); opened = sent
+        if sent.advancedCount > 0 { advancedOpen = true }
+        if !leaving { dismiss() }
       }
     }
+  }
+  private func choiceRow(_ title: LocalizedStringKey, subtitle: String? = nil, selected: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).foregroundStyle(AppPalette.text)
+          if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(AppPalette.secondary) }
+        }
+        Spacer()
+        if selected { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(appTint(model.preferences.accent)).accessibilityHidden(true) }
+      }.contentShape(.rect)
+    }.buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+  private func fieldRow(_ title: LocalizedStringKey, prompt: LocalizedStringKey, text: Binding<String>) -> some View {
+    LabeledContent(title) { TextField(title, text: text, prompt: Text(prompt)).multilineTextAlignment(.trailing) }
   }
 }
 
 struct RoutingAssignment: View {
   @Environment(IOSAppModel.self) private var model
   let sourceID: String
+  var local = false
   var body: some View {
     Picker("Routing profile", selection: Binding(get: { model.assignments[sourceID] ?? "" }, set: { value in
       model.launch { try await model.editRouting { _ = try $0.assign(subscriptionID: sourceID, profileID: value.isEmpty ? nil : value) } }
     })) {
-      Text("Provider defaults").tag("")
+      Text(local ? String(localized: "App default") : String(localized: "Provider defaults")).tag("")
       ForEach(model.routingProfiles) { Text($0.name).tag($0.id) }
     }.disabled(model.busy)
   }

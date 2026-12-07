@@ -1362,14 +1362,15 @@ final class RoutingStore {
             : nil
         }
         let originalFile = originalAssetURL(for: profile, name: name)
-        var url = source.flatMap { URLComponents(string: $0) }
+        var url = source.flatMap { $0.isEmpty ? nil : URLComponents(string: $0) }
         url?.user = nil; url?.password = nil; url?.query = nil; url?.fragment = nil
+        let sourceText = url?.string.flatMap { $0.isEmpty ? nil : $0 }
         // The interface reads the complete lists from the original.
-        return ["name": name, "source": url?.string ?? "Not configured",
+        return ["name": name, "source": sourceText ?? NSNull(),
                 "bytes": fileBytes(runtimeFile),
                 "originalBytes": fileBytes(originalFile),
                 "original": originalFile?.path ?? NSNull(),
-                "updatedAt": updated.map { ISO8601DateFormatter().string(from: $0) } ?? "Never"] as [String: Any]
+                "updatedAt": updated.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()] as [String: Any]
       },
       "json": json,
     ]

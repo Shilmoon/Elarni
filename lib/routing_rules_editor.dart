@@ -407,7 +407,7 @@ class _RuleLanesState extends State<RuleLanes> {
               Expanded(
                 child: Text(
                   l10n.routingStepOther,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
+                  style: elarniSectionStyle(context),
                 ),
               ),
               ElarniSelect<bool>(
@@ -478,7 +478,7 @@ class _RuleLanesState extends State<RuleLanes> {
               ),
             ),
             child: Icon(
-              Icons.drag_indicator,
+              CupertinoIcons.line_horizontal_3,
               key: ValueKey('routing-drag:${action.name}'),
               size: 18,
               color: scheme.outline,
@@ -500,7 +500,6 @@ class _RuleLanesState extends State<RuleLanes> {
           row,
     ];
     if (rows.isEmpty) return null;
-    final scheme = Theme.of(context).colorScheme;
     // Runs of lists that go the same way.
     final runs = <(RuleAction, List<ManagedRow>)>[];
     for (final row in rows) {
@@ -542,11 +541,7 @@ class _RuleLanesState extends State<RuleLanes> {
         children: [
           Text(
             l10n.routingManagedSection,
-            style: TextStyle(
-              color: scheme.onSurfaceVariant,
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-            ),
+            style: elarniGroupStyle(context),
           ),
           for (final (action, items) in runs)
             Padding(
@@ -684,17 +679,19 @@ class _RuleLanesState extends State<RuleLanes> {
             ])
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
-                child: TextField(
-                  key: ValueKey(
-                    'routing-field:${_key(action, network: network)}',
-                  ),
-                  controller: widget.fields[_key(action, network: network)],
-                  minLines: 2,
-                  maxLines: 8,
-                  decoration: InputDecoration(
-                    labelText: label,
-                    helperText: hint,
-                    helperMaxLines: 3,
+                child: ElarniField(
+                  label: label,
+                  child: TextField(
+                    key: ValueKey(
+                      'routing-field:${_key(action, network: network)}',
+                    ),
+                    controller: widget.fields[_key(action, network: network)],
+                    minLines: 2,
+                    maxLines: 8,
+                    decoration: InputDecoration(
+                      helperText: hint,
+                      helperMaxLines: 3,
+                    ),
                   ),
                 ),
               ),
@@ -734,23 +731,14 @@ class _RuleLanesState extends State<RuleLanes> {
     required Widget Function(VoidCallback open) chip,
     required Widget Function(VoidCallback close) details,
   }) {
-    final scheme = Theme.of(context).colorScheme;
     final key = (action: action, rule: rule);
     // Keyed by its rule: after a move, the next chip must not take over
     // this one's open popover.
     return MenuAnchor(
       key: ValueKey('routing-popover:$rule'),
       alignmentOffset: const Offset(0, 6),
-      style: MenuStyle(
-        padding: const WidgetStatePropertyAll(EdgeInsets.zero),
-        backgroundColor: WidgetStatePropertyAll(scheme.surfaceContainerHigh),
-        elevation: const WidgetStatePropertyAll(3),
-        shape: WidgetStatePropertyAll(
-          RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: BorderSide(color: scheme.outlineVariant),
-          ),
-        ),
+      style: const MenuStyle(
+        padding: WidgetStatePropertyAll(EdgeInsets.zero),
       ),
       onOpen: () => setState(() => _selected = key),
       onClose: () {
@@ -826,7 +814,7 @@ class _RuleLanesState extends State<RuleLanes> {
                     child: Text.rich(
                       TextSpan(
                         text: name,
-                        style: const TextStyle(fontWeight: FontWeight.w600),
+                        style: elarniSectionStyle(context),
                         children: [
                           if (size != null)
                             TextSpan(
@@ -912,7 +900,10 @@ class _RuleLanesState extends State<RuleLanes> {
 
   /// What groups checked earlier take of a rule, with where each goes.
   Widget _overlapBox(BuildContext context, OverlapView overlap) {
-    final colors = cautionColors(context);
+    final (foreground, background) = statusToneColors(
+      context,
+      StatusTone.warning,
+    );
     final (:heading, lines: _) = overlapText(overlap);
     final exampleField = overlap.sites ? RuleField.sites : RuleField.ips;
     String exampleLabel(RuleAction action, String rule) {
@@ -934,19 +925,15 @@ class _RuleLanesState extends State<RuleLanes> {
       margin: const EdgeInsetsDirectional.only(top: 8, end: 10),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: colors.background.withValues(alpha: 0.6),
-        borderRadius: BorderRadius.circular(8),
+        color: background.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             heading,
-            style: TextStyle(
-              color: colors.foreground,
-              fontWeight: FontWeight.w600,
-              fontSize: 12.5,
-            ),
+            style: elarniGroupStyle(context).copyWith(color: foreground),
           ),
           for (final example in overlap.examples)
             Padding(
@@ -1014,11 +1001,6 @@ class _RuleLanesState extends State<RuleLanes> {
                 minLines: 1,
                 maxLines: 4,
                 decoration: InputDecoration(
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 10,
-                  ),
                   hintText: l10n.addRuleHint,
                   errorText: error,
                 ),
@@ -1075,7 +1057,7 @@ class _RuleLanesState extends State<RuleLanes> {
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
               color: Theme.of(context).colorScheme.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(10),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1188,7 +1170,7 @@ class _RuleMeaningSectionState extends State<_RuleMeaningSection> {
         if (suggestion != null)
           TextButton(
             key: const Key('routing-use-domain'),
-            style: TextButton.styleFrom(padding: EdgeInsets.zero, visualDensity: VisualDensity.compact),
+            style: elarniCompactButton(context),
             onPressed: () => widget.onReplace(suggestion),
             child: Text(l10n.useRule(suggestion)),
           ),
@@ -1285,7 +1267,7 @@ class _ListPickerState extends State<_ListPicker> {
           padding: const EdgeInsets.fromLTRB(8, 10, 8, 2),
           child: Text(
             heading,
-            style: subtle.copyWith(fontWeight: FontWeight.w600),
+            style: elarniGroupStyle(context),
           ),
         ),
       );
@@ -1319,6 +1301,7 @@ class _ListPickerState extends State<_ListPicker> {
         ((widget.kinds.contains(ListKind.sites) && data.sites != null) ||
             (widget.kinds.contains(ListKind.networks) && data.networks != null));
     return AlertDialog(
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
       title: Text(widget.title),
       content: SizedBox(
         width: 460,
@@ -1332,9 +1315,8 @@ class _ListPickerState extends State<_ListPicker> {
                 controller: _search,
                 autofocus: true,
                 decoration: InputDecoration(
-                  isDense: true,
                   hintText: l10n.searchLists,
-                  prefixIcon: const Icon(CupertinoIcons.search, size: 16),
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 18),
                 ),
                 onChanged: (_) => setState(() {}),
               ),
@@ -1356,84 +1338,6 @@ class _ListPickerState extends State<_ListPicker> {
           child: Text(l10n.cancel),
         ),
       ],
-    );
-  }
-}
-
-/// A row of choices with one chosen, such as Block | Direct | Proxy: a tap on
-/// another chooses it. Each choice's key is [keyPrefix]:its value's name.
-class SegmentSwitch<T> extends StatelessWidget {
-  const SegmentSwitch({
-    super.key,
-    required this.segments,
-    required this.selected,
-    required this.onSelected,
-    required this.keyPrefix,
-  });
-
-  final List<({T value, String label})> segments;
-  final T selected;
-  final ValueChanged<T> onSelected;
-  final String keyPrefix;
-
-  static String _name(Object? value) => value is Enum ? value.name : '$value';
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final radius = BorderRadius.circular(8);
-    return Container(
-      decoration: BoxDecoration(
-        border: Border.all(color: scheme.outlineVariant),
-        borderRadius: radius,
-      ),
-      child: ClipRRect(
-        borderRadius: radius,
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final (index, segment) in segments.indexed) ...[
-                if (index > 0)
-                  Container(width: 1, height: 30, color: scheme.outlineVariant),
-                Semantics(
-                  button: true,
-                  selected: segment.value == selected,
-                  child: Material(
-                    color: segment.value == selected
-                        ? scheme.secondaryContainer
-                        : Colors.transparent,
-                    child: InkWell(
-                      key: ValueKey('$keyPrefix:${_name(segment.value)}'),
-                      onTap: segment.value == selected
-                          ? null
-                          : () => onSelected(segment.value),
-                      child: Container(
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        alignment: Alignment.center,
-                        child: Text(
-                          segment.label,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: segment.value == selected
-                                ? FontWeight.w600
-                                : FontWeight.normal,
-                            color: segment.value == selected
-                                ? scheme.onSecondaryContainer
-                                : scheme.onSurface,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
     );
   }
 }
@@ -1495,14 +1399,17 @@ class RuleChip extends StatelessWidget {
           color: selected
               ? scheme.primary
               : overlap != null
-              ? cautionColors(context).foreground.withValues(alpha: 0.45)
+              ? statusToneColors(
+                  context,
+                  StatusTone.warning,
+                ).$1.withValues(alpha: 0.45)
               : scheme.outlineVariant,
         ),
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(6),
       ),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(6),
         child: Container(
           height: 26,
           padding: const EdgeInsetsDirectional.fromSTEB(9, 0, 3, 0),
@@ -1573,10 +1480,7 @@ class EditorPanel extends StatelessWidget {
       children: [
         Semantics(
           header: true,
-          child: Text(
-            title,
-            style: const TextStyle(fontWeight: FontWeight.w600),
-          ),
+          child: Text(title, style: elarniSectionStyle(context)),
         ),
         const SizedBox(height: 8),
         ...children,
@@ -1668,7 +1572,7 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
         TextField(
           key: const Key('routing-check'),
           controller: _input,
-          decoration: InputDecoration(isDense: true, hintText: l10n.checkHint),
+          decoration: InputDecoration(hintText: l10n.checkHint),
           onChanged: (_) => setState(() => _sync(notify: false)),
         ),
         if (text.isNotEmpty && _request.pending)

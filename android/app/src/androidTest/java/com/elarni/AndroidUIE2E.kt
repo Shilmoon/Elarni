@@ -76,6 +76,13 @@ class AndroidUIE2E {
         ui.waitForIdle()
         ui.onNode(match).assertIsDisplayed().performClick()
     }
+    // On a phone-width screen New profile is an icon button with a content description; on wider screens it keeps its text.
+    private fun clickNewProfile() {
+        dismissKeyboard()
+        val match = (hasText("New profile") or hasContentDescription("New profile")) and hasClickAction() and isEnabled()
+        ui.waitUntil(5000) { ui.onAllNodes(match).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(match).assertIsDisplayed().performClick()
+    }
     /** Shows the routing profile [name] on the Routing tab, picked from its sheet; [line] is what the sheet says under the name. */
     private fun viewRouting(name: String, line: String? = null) {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
@@ -186,9 +193,9 @@ class AndroidUIE2E {
         ui.onNodeWithText(source.getString("name")).performClick()
         ui.waitUntil(5000) { snapshot().assignments.string(source.getString("id")) == id }
         ui.onNodeWithText("Assigned to ${source.getString("name")}").assertExists()
-        click("Edit rules and DNS")
+        click("Edit routing and DNS")
         click("DNS")
-        click("Add DNS host")
+        click("Add address")
         ui.onNodeWithText("Hostname").performScrollTo().performTextInput("fixture.test")
         ui.onNodeWithText("IPv4 or IPv6 address").performScrollTo().performTextInput("192.0.2.81")
         ui.activityRule.scenario.recreate()
@@ -207,7 +214,7 @@ class AndroidUIE2E {
 
     @Test fun rawRoutingSaveUsesVisibleTextAndRefreshesForm() {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
-        click("New profile")
+        clickNewProfile()
         click("Advanced")
         ui.onNodeWithText("Profile name").performTextReplacement("JSON fixture")
         saveRoutingEditor()
@@ -221,7 +228,7 @@ class AndroidUIE2E {
         val profile = obj("Name" to "JSON fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "DirectSites" to JSONArray(listOf("domain:example.test")))
         profile.put("Name", "Saved raw fixture")
         jsonField.performTextReplacement(profile.toString())
-        click("Save changes")
+        click("Save")
         ui.waitUntil(5000) { snapshot().routes.singleOrNull()?.string("name") == "Saved raw fixture" }
         // The Rules card opens the editor of the profile shown.
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-step-rules"))
@@ -278,6 +285,9 @@ class AndroidUIE2E {
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         click("Backup and repair"); click("Troubleshooting")
         click("Reset connection")
+        ui.onNodeWithText("Reset connection?").assertExists()
+        ui.onNodeWithText("Connection reset. Tap Connect when you are ready.").assertDoesNotExist()
+        ui.onNode(hasText("Reset") and hasAnyAncestor(isDialog())).performClick()
         ui.waitUntil(5000) { !repo.state.value.busy }
         assertEquals("disconnected", repo.state.value.connection)
         ui.onAllNodesWithContentDescription("Dismiss").fetchSemanticsNodes().takeIf { it.isNotEmpty() }?.let { ui.onNodeWithContentDescription("Dismiss").performClick() }
@@ -285,7 +295,7 @@ class AndroidUIE2E {
         ui.onNodeWithText("Create encrypted backup").assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         click("General")
-        click("Open-source notices")
+        click("Licenses and notices")
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Copyright 2026 Elarni contributors", substring = true))
         click("Android components")
         ui.waitUntil(5000) { ui.onAllNodesWithText("Android runtime components", substring = true).fetchSemanticsNodes().isNotEmpty() }
@@ -341,13 +351,13 @@ class AndroidUIE2E {
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("General")
             editSetting("Update feed", "http://mirror.example/feed.json")
-            click("Save changes")
+            click("Save")
             ui.waitUntil(5000) { ui.onAllNodesWithText("Use an https:// address for the update feed, or leave it empty.").fetchSemanticsNodes().isNotEmpty() }
             assertEquals("", snapshot().settings.getString("updateFeedURL"))
-            // The error stays until dismissed and covers Save changes.
+            // The error stays until dismissed and covers Save.
             ui.onNodeWithContentDescription("Dismiss").performClick()
             editSetting("Update feed", "https://mirror.example/feed.json")
-            click("Save changes")
+            click("Save")
             ui.waitUntil(5000) { snapshot().settings.getString("updateFeedURL") == "https://mirror.example/feed.json" }
             assertFalse("The running core does not read the feed", Settings.runtime(snapshot().settings).has("updateFeedURL"))
             ui.onNode(hasText("Home") and hasClickAction()).performClick()
@@ -468,13 +478,13 @@ class AndroidUIE2E {
         ui.onNodeWithText("Elarni has no servers of its own", substring = true).assertExists()
         ui.onNodeWithText("Android asks once to allow the VPN connection", substring = true).assertExists()
         call("settings", obj("settings" to obj("xrayTunEnabled" to false)))
-        ui.onNodeWithText("turn on System VPN in Settings > Connection", substring = true).assertExists()
+        ui.onNodeWithText("turn on System VPN in Settings", substring = true).assertExists()
         ui.onNode(hasText("Open file") and hasClickAction()).assertExists()
         click("Scan QR code")
         ui.onNodeWithText("Scan a connection QR code").assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         ui.runOnIdle { ui.activity.copy("vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Onboarding%20fixture") }
-        click("Paste link")
+        click("Paste from clipboard")
         ui.waitUntil(10_000) { snapshot().nodes.size == 1 }
         ui.onNode(steps).assertDoesNotExist()
     }
@@ -531,13 +541,15 @@ class AndroidUIE2E {
         val link = "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Document%20fixture"
         ui.runOnIdle { ui.activity.copy("") }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        click("Import from clipboard")
+        // The first-run button behind the menu has the same text.
+        ui.onNode(hasText("Paste from clipboard") and hasAnyAncestor(isPopup())).performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithText("The clipboard is empty. Copy a link or configuration first.").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText("The clipboard is empty. Copy a link or configuration first.").assertExists()
         ui.onNodeWithContentDescription("Dismiss").performClick()
         ui.runOnIdle { ui.activity.copy(link) }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        click("Import from clipboard")
+        // The first-run button behind the menu has the same text.
+        ui.onNode(hasText("Paste from clipboard") and hasAnyAncestor(isPopup())).performClick()
         ui.waitUntil(10_000) { snapshot().nodes.size == 1 }
         ui.onNodeWithText("Link or configuration").assertDoesNotExist()
         ui.activityRule.scenario.recreate()
@@ -553,7 +565,7 @@ class AndroidUIE2E {
         ui.waitUntil(10_000) { ui.activity.interaction.notice == "File saved." }
         ui.onNodeWithContentDescription("Dismiss").performClick()
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        click("Import file")
+        click("Open file")
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         ui.waitUntil(5000) { automation.rootInActiveWindow?.packageName?.toString()?.contains("documentsui") == true }
         // The picker shows its window before its list; give the list time before looking elsewhere.
@@ -582,7 +594,7 @@ class AndroidUIE2E {
         ui.onNodeWithTag("source-$source").performTouchInput { longClick() }
         // A local group has no feed to refresh.
         ui.onNode(hasText("Refresh") and inMenu).assertDoesNotExist()
-        listOf("Pin", "Rename", "Share", "Delete subscription").forEach { ui.onNode(hasText(it) and inMenu).assertExists() }
+        listOf("Pin", "Rename", "Share", "Delete group").forEach { ui.onNode(hasText(it) and inMenu).assertExists() }
         ui.onNode(hasText("Pin") and inMenu).performClick()
         ui.waitUntil(5000) { snapshot().source(source).optBoolean("pinned") }
         // The long press did not fold the group: the connection panel names the server, and so does its row.
@@ -600,8 +612,8 @@ class AndroidUIE2E {
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app.string("package"))),
             "perAppTargets" to obj(app.string("package") to "node:${snapshot().nodes.single().string("id")}"))))
         ui.onNode(hasText("Held group") and hasClickAction()).performTouchInput { longClick() }
-        ui.onNode(hasText("Delete subscription") and inMenu).performClick()
-        ui.onNodeWithText("Delete this subscription and its servers?").assertExists()
+        ui.onNode(hasText("Delete group") and inMenu).performClick()
+        ui.onNodeWithText("Delete this group and its servers?").assertExists()
         ui.onNode(hasText("Per-app routing sends 1 app through it (${app.string("name")}). That app will follow the routing rules.", substring = true) and hasAnyAncestor(isDialog())).assertExists()
         ui.onNode(hasText("Delete") and hasAnyAncestor(isDialog())).performClick()
         ui.waitUntil(5000) { snapshot().sources.isEmpty() }
@@ -667,7 +679,7 @@ class AndroidUIE2E {
         // A subscription's server list keeps the search, which finds a country by its name.
         call("renameSource", obj("id" to source, "name" to "Filter group"))
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
-        click("Filter group"); click("Browse subscription servers")
+        click("Filter group"); click("Browse servers")
         ui.onNodeWithText("By country").assertDoesNotExist()
         ui.onNodeWithText("Search servers").performTextInput("Netherlands")
         // The country closed on Home is the same group here; a search shows what it found in it.
@@ -697,6 +709,12 @@ class AndroidUIE2E {
             assertEquals("synthetic proxy password", clip.getItemAt(0).text.toString())
             assertTrue(clip.description.extras!!.getBoolean("android.content.extra.IS_SENSITIVE"))
         }
+        // The Proxy login editor opens with the saved username rather than empty.
+        click("Proxy login")
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Username").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasText("Username") and hasSetTextAction()).assertTextContains("proxyuser")
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Allow apps without a login").fetchSemanticsNodes().isNotEmpty() }
         // Dropping the login needs a warning.
         click("Allow apps without a login")
         ui.onNodeWithText("Allow apps without a login?").assertExists()
@@ -704,7 +722,6 @@ class AndroidUIE2E {
         ui.onNode(hasText("Allow apps without a login") and hasClickAction()).assertIsOff()
         click("Allow apps without a login")
         click("Allow without login")
-        click("Save changes")
         ui.waitUntil(5000) { !snapshot().settings.getBoolean("inboundAuthEnabled") }
         // Home warns, and can require the login again or wait.
         ui.onNode(hasText("Home") and hasClickAction()).performClick()
@@ -783,14 +800,14 @@ class AndroidUIE2E {
             assertEquals(12345, snapshot().settings.getInt("socksPort"))
             click("Server tests")
             click("Proxy"); click("Direct TCP")
-            editSetting("Timeout in seconds · 1–15", "7")
-            click("Save changes")
+            editSetting("Timeout", "7")
+            click("Save")
             ui.waitUntil(5000) { snapshot().settings.optInt("probeTimeout") == 7 }
             ui.onNodeWithContentDescription("Back").assertExists()
             ui.activityRule.scenario.recreate()
-            ui.onNodeWithText("Timeout in seconds · 1–15").assertTextContains("7")
-            editSetting("Timeout in seconds · 1–15", "0")
-            click("Save changes")
+            ui.onNodeWithText("Timeout").assertTextContains("7 s")
+            editSetting("Timeout", "0")
+            click("Save")
             ui.waitUntil(5000) { repo.state.value.error == "invalid_settings" }
             assertEquals(7, snapshot().settings.getInt("probeTimeout"))
             ui.onNodeWithContentDescription("Dismiss").performClick()
@@ -800,10 +817,10 @@ class AndroidUIE2E {
             val rejected = repo.state.value.event
             click("Open server list")
             ui.waitUntil(5000) { repo.state.value.event != rejected }
-            ui.onNodeWithText("Timeout in seconds · 1–15").assertTextContains("0")
+            ui.onNodeWithText("Timeout").assertTextContains("0 s")
             assertEquals(7, snapshot().settings.getInt("probeTimeout"))
             ui.onNodeWithContentDescription("Dismiss").performClick()
-            editSetting("Timeout in seconds · 1–15", "7")
+            editSetting("Timeout", "7")
             click("Open server list")
             // The servers on screen are those of the open groups: a closed country is not tested.
             ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Netherlands"))
@@ -826,8 +843,11 @@ class AndroidUIE2E {
                 .put("subscriptionID", group).put("nodeIDs", JSONArray(listOf(visible, hidden)))
                 .put("targets", JSONArray(listOf(obj("id" to "ui-health", "url" to "http://127.0.0.1:${endpoint.localPort}/health", "expectedStatus" to 200, "expectedBody" to ""))))))
             ui.onNodeWithContentDescription("Server actions").performClick()
-            ui.onNodeWithText("Details").performClick()
-            click(if (snapshot().selected == visible) "Selected server" else "Use server")
+            ui.onNodeWithText("Server details").performClick()
+            if (snapshot().selected == visible) {
+                ui.onNodeWithText("Selected").assertExists()
+                ui.onNodeWithContentDescription("Back").performClick()
+            } else click("Use server")
             ui.onNodeWithContentDescription("Test visible servers").assertExists()
             assertEquals(visible, snapshot().selected)
             val recovery = snapshot().data.mapObject("automation")
@@ -940,15 +960,13 @@ class AndroidUIE2E {
         click("Per-app routing")
         val list = ui.onNodeWithTag("per-app-list")
         ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 1").fetchSemanticsNodes().isNotEmpty() }
-        ui.onNodeWithText("Save changes").assertIsDisplayed()
+        ui.onNodeWithText("Save").assertDoesNotExist()
         list.performScrollToNode(hasTestTag("per-app-${selected.string("package")}"))
         ui.onNodeWithContentDescription("${selected.string("name")} icon").assertExists()
         list.performScrollToNode(hasText("Showing 8 of ${available.size} apps"))
-        ui.onNodeWithText("Save changes").assertIsDisplayed()
         capture("per-app-initial")
         click("Show more")
         list.performScrollToNode(hasText("Showing 16 of ${available.size} apps"))
-        ui.onNodeWithText("Save changes").assertIsDisplayed()
         capture("per-app-more")
         list.performScrollToNode(hasText("Search installed apps"))
         val next = available.last()
@@ -961,15 +979,16 @@ class AndroidUIE2E {
         list.performScrollToNode(hasTestTag("per-app-${next.string("package")}"))
         ui.onNodeWithTag("per-app-${next.string("package")}").performClick()
         list.performScrollToNode(hasText("Selected apps · 2"))
+        ui.onNodeWithText("Save").assertIsDisplayed()
         list.performScrollToNode(hasText("Search installed apps"))
         ui.onNodeWithText("Search installed apps").performTextClearance()
         ui.activityRule.scenario.recreate()
-        ui.onNodeWithText("Save changes").assertIsDisplayed()
+        ui.onNodeWithText("Save").assertIsDisplayed()
         // The recreated editor lists the draft only after it reloads the installed apps.
         ui.waitUntil(10_000) { runCatching { list.performScrollToNode(hasText("Selected apps · 2")) }.isSuccess }
         capture("per-app-selected")
         click("Off"); click("Only listed apps")
-        click("Save changes")
+        click("Save")
         ui.waitUntil(10_000) { snapshot().settings.string("perAppMode") == "proxyOnly" }
         assertEquals(setOf(selected.string("package"), next.string("package")), snapshot().settings.strings("perAppProcesses").toSet())
         click("Per-app routing")
@@ -991,7 +1010,7 @@ class AndroidUIE2E {
         ui.onNodeWithText("Not installed on this device, so this rule matches nothing.").assertIsDisplayed()
         ui.onNodeWithTag("per-app-missing-$missing").performClick()
         ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 1").fetchSemanticsNodes().isNotEmpty() }
-        click("Save changes")
+        click("Save")
         ui.waitUntil(10_000) { snapshot().settings.strings("perAppProcesses") == listOf(installed) }
         // Its target, perhaps a server that is gone, could be changed only by unticking it; a row without one stays as it was.
         val bare = "com.example.elarni.notinstalled.bare"
@@ -1014,7 +1033,7 @@ class AndroidUIE2E {
         ui.onNode(hasText("Follow routing rules") and hasAnyAncestor(hasTestTag("per-app-target-$missing"))).assertExists()
         list.performScrollToNode(hasTestTag("per-app-missing-$bare"))
         ui.onAllNodesWithTag("per-app-target-$bare").assertCountEquals(0)
-        click("Save changes")
+        click("Save")
         ui.waitUntil(10_000) { snapshot().settings.getJSONObject("perAppTargets").let { it.length() == 1 && it.optString(missing) == "routing" } }
         assertEquals(listOf(installed, missing, bare), snapshot().settings.strings("perAppProcesses"))
     }
@@ -1050,7 +1069,7 @@ class AndroidUIE2E {
         ui.onNode(noMatch).assertIsDisplayed()
         list.performScrollToNode(note)
         ui.onNode(note).assertIsDisplayed()
-        click("Cancel")
+        ui.onNodeWithContentDescription("Back").performClick()
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(shared.string("package"), alone.string("package"))), "xrayTunEnabled" to true)))
         click("Per-app routing")
         ui.waitUntil(10_000) { ui.onAllNodesWithText("Selected apps · 2").fetchSemanticsNodes().isNotEmpty() }
@@ -1234,7 +1253,7 @@ class AndroidUIE2E {
         click("Use proxy")
         ui.onNode(hasText("Local proxy · 127.0.0.1:1080") and target(second)).assertExists()
         capture("per-app-targets")
-        click("Save changes")
+        click("Save")
         ui.waitUntil(10_000) { snapshot().settings.mapObject("perAppTargets").length() == 2 }
         assertEquals(obj(first to "block", second to "proxy:socks5://127.0.0.1:1080").toString(), snapshot().settings.getJSONObject("perAppTargets").toString())
         // Only listed apps sends the other apps directly; an app that goes back to the mode's target keeps no entry.
@@ -1243,7 +1262,7 @@ class AndroidUIE2E {
         list.performScrollToNode(hasTestTag("per-app-other-apps"))
         ui.onNode(hasText("Direct") and hasAnyAncestor(hasTestTag("per-app-other-apps"))).assertExists()
         choose(first, "Follow routing rules")
-        click("Save changes")
+        click("Save")
         ui.waitUntil(10_000) { snapshot().settings.string("perAppMode") == "proxyOnly" }
         assertEquals(obj(second to "proxy:socks5://127.0.0.1:1080").toString(), snapshot().settings.getJSONObject("perAppTargets").toString())
     }
@@ -1271,7 +1290,7 @@ class AndroidUIE2E {
             ui.onAllNodesWithText("Server · Germany 1").assertCountEquals(0)
             click("Server · Germany 1 (Southwind)")
             ui.onNode(hasText("Server · Germany 1 (Southwind)") and target).assertExists()
-            click("Save changes")
+            click("Save")
             ui.waitUntil(10_000) { snapshot().settings.mapObject("perAppTargets").length() == 1 }
             assertEquals("What is saved names the server", "node:$southern", snapshot().settings.getJSONObject("perAppTargets").getString(app))
         } }
@@ -1342,7 +1361,7 @@ class AndroidUIE2E {
         ui.onNodeWithText(line).assertIsDisplayed()
         // Saved from further down the list, the refusal brings the line into view.
         ui.onNodeWithTag("per-app-list").performScrollToNode(hasText("Package & profile tools", substring = true))
-        click("Save changes")
+        click("Save")
         ui.waitUntil(5000) { runCatching { ui.onNodeWithText(line).assertIsDisplayed() }.isSuccess }
         ui.waitForIdle()
         assertEquals("Nothing was sent", "off", snapshot().settings.getString("perAppMode"))
@@ -1351,9 +1370,11 @@ class AndroidUIE2E {
         // Off saves as before, and leaves System VPN alone.
         click("Bypass listed apps"); click("Off")
         ui.onNodeWithText(line).assertDoesNotExist()
-        click("Save changes")
+        ui.onNodeWithTag("per-app-list").performScrollToNode(hasTestTag("per-app-$app"))
+        ui.onNodeWithTag("per-app-$app").performClick()
+        click("Save")
         ui.waitUntil(10_000) { ui.onAllNodesWithTag("per-app-list").fetchSemanticsNodes().isEmpty() }
-        assertEquals(listOf(app), snapshot().settings.strings("perAppProcesses"))
+        assertEquals(emptyList<String>(), snapshot().settings.strings("perAppProcesses"))
         assertFalse(snapshot().settings.getBoolean("xrayTunEnabled"))
     }
 
@@ -1458,11 +1479,11 @@ class AndroidUIE2E {
             ui.onNode(hasTestTag("preset-app-${apps[0]}") and hasText("Installed")).assertExists()
             ui.onNode(hasTestTag("preset-app-ru.example.missing") and hasText("Not installed")).assertIsNotEnabled()
             ui.onNode(hasTestTag("preset-app-${apps[1]}") and hasText("Added")).assertIsNotEnabled()
-            ui.onNodeWithText("These apps connect directly, but they can still see that a VPN is on: 13 of the 30 most popular Russian apps check network interfaces.").assertExists()
+            ui.onNodeWithText("These apps connect directly but can still see that a VPN is on.").assertExists()
             ui.onNodeWithTag("preset-app-${apps[2]}").performScrollTo().performClick()
             click("Add 1 app")
             ui.onNodeWithText("Bypass listed apps").assertExists()
-            click("Save changes")
+            click("Save")
             ui.waitUntil(10_000) { snapshot().settings.string("perAppMode") == "bypass" }
             assertEquals(setOf(apps[0], apps[1]), snapshot().settings.strings("perAppProcesses").toSet())
             // Only listed apps already sends unlisted apps directly, so it offers no preset.
@@ -1492,7 +1513,7 @@ class AndroidUIE2E {
             ui.onNodeWithText("These apps connect directly", substring = true).assertDoesNotExist()
             click("Add 1 app")
             ui.onNodeWithText("Only listed apps").assertExists()
-            click("Save changes")
+            click("Save")
             ui.waitUntil(10_000) { snapshot().settings.strings("perAppProcesses").toSet() == setOf(apps[0], apps[1]) }
             assertEquals("proxyOnly", snapshot().settings.string("perAppMode"))
         } finally { appPresets = APP_PRESETS }
@@ -1531,10 +1552,10 @@ class AndroidUIE2E {
             assertFalse(snapshot().data.mapObject("automation").optBoolean("enabled"))
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("General"); click("Connection recovery")
-            click("Enable automatic selection")
             // The last error stays in the state across tests; only a new report counts.
             val reported = repo.state.value.event
-            click("Save changes")
+            // The switch saves at once: no Save bar follows it.
+            click("Restore the connection automatically")
             ui.waitUntil(5000) { snapshot().data.mapObject("automation").optBoolean("enabled") || repo.state.value.event != reported }
             assertEquals("The save reported ${repo.state.value.error}", reported, repo.state.value.event)
             assertEquals(listOf(kept), snapshot().data.mapObject("automation").strings("nodeIDs"))
@@ -1555,10 +1576,17 @@ class AndroidUIE2E {
                 .put("targets", JSONArray(listOf(obj("id" to "ui-health", "url" to "http://127.0.0.1:9/health", "expectedStatus" to 204, "expectedBody" to ""))))))
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("General"); click("Connection recovery")
-            ui.onNodeWithText("Second provider").performScrollTo().assertIsDisplayed()
-            ui.onNode(isToggleable() and hasText(b.string("name"))).performScrollTo().performClick()
+            click("Add a backup server")
+            ui.onNode(hasText("Add a backup server") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+            ui.onNode(hasText("Second provider") and hasAnyAncestor(isDialog())).performScrollTo().assertIsDisplayed()
+            ui.onNode(hasText(b.string("name")) and hasAnyAncestor(isDialog()) and hasClickAction()).performScrollTo().performClick()
+            ui.onNodeWithText("Then try ${b.string("name")}").performScrollTo().assertIsDisplayed()
+            ui.onNodeWithContentDescription("Remove").performScrollTo().performClick()
+            ui.onAllNodesWithText("Then try ${b.string("name")}").assertCountEquals(0)
+            click("Add a backup server")
+            ui.onNode(hasText(b.string("name")) and hasAnyAncestor(isDialog()) and hasClickAction()).performScrollTo().performClick()
             val reported = repo.state.value.event
-            click("Save changes")
+            click("Save")
             ui.waitUntil(5000) { snapshot().data.mapObject("automation").strings("nodeIDs").size == 2 || repo.state.value.event != reported }
             assertEquals("The save reported ${repo.state.value.error}", reported, repo.state.value.event)
             val saved = snapshot().data.mapObject("automation")
@@ -1613,12 +1641,22 @@ class AndroidUIE2E {
             ui.onNodeWithText("Every 6 h").assertExists()
             ui.onNodeWithText("Set by your provider").assertExists()
             click("Change")
-            ui.onNodeWithText("Leave empty to follow the provider (6 h). 1–168.").assertExists()
-            ui.onNodeWithText("Refresh every (hours) · override").performTextInput("2")
-            click("Save changes")
+            ui.onNode(hasText("Provider's schedule") and hasText("Every 6 h") and isSelected()).assertExists()
+            ui.onNode(hasTestTag("source-advanced") and hasText("None set") and hasStateDescription("Collapsed")).assertExists()
+            ui.onAllNodesWithText("User agent").assertCountEquals(0)
+            click("My own")
+            ui.onNodeWithText("Hours (1–168)").performScrollTo().performTextInput("2")
+            click("Save")
             ui.waitUntil(5000) { snapshot().source(id).mapObject("fetchOptions").string("refreshHours") == "2" }
             ui.waitUntil(5000) { ui.onAllNodesWithText("Every 2 h").fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithText("Your override").assertExists()
+            click("Change")
+            ui.onNode(hasText("My own") and isSelected()).assertExists()
+            click("Provider's schedule")
+            click("Save")
+            ui.waitUntil(5000) { !snapshot().source(id).mapObject("fetchOptions").has("refreshHours") }
+            ui.waitUntil(5000) { ui.onAllNodesWithText("Every 6 h").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("Set by your provider").assertExists()
         }
     }
     @Test fun deviceIDIsCopiedAndResetForOneSubscription() {
@@ -1634,7 +1672,7 @@ class AndroidUIE2E {
             click("Northwind")
             ui.onNodeWithText(short(sent)).assertExists()
             ui.onNodeWithText("Registered · set by your provider").assertExists()
-            ui.onNode(hasText("Elarni sends each provider a different device ID", substring = true)).assertExists()
+            ui.onNode(hasText("Each provider gets its own device ID", substring = true)).assertExists()
             click("Copy")
             ui.runOnIdle { assertEquals(sent, ui.activity.getSystemService(android.content.ClipboardManager::class.java).primaryClip!!.getItemAt(0).text.toString()) }
             click("Reset")
@@ -1881,7 +1919,7 @@ class AndroidUIE2E {
             ui.onNodeWithContentDescription("Data remaining").assertExists()
             capture("subscriptions-parity")
             click("Pinned local")
-            click("Pin subscription")
+            click("Pin group")
             ui.waitUntil(5000) { snapshot().source(local.string("id")).optBoolean("pinned") }
             click("Rename")
             ui.onNodeWithText("Name").performTextReplacement("Renamed local")
@@ -1905,12 +1943,12 @@ class AndroidUIE2E {
             routingMenu("Profile details")
             ui.onNodeWithText("Assignments").performScrollTo()
             ui.onNodeWithText("Assigned to Parity provider").assertExists()
-            ui.onNodeWithText("Edit rules and DNS").assertExists()
+            ui.onNodeWithText("Edit routing and DNS").assertExists()
             ui.onNodeWithText("Edit JSON").assertExists()
             ui.onNodeWithText("Duplicate").assertExists()
             ui.onNodeWithText("Routing data").performScrollTo()
             capture("routing-detail-parity")
-            click("Edit rules and DNS")
+            click("Edit routing and DNS")
             capture("routing-rules-parity")
             click("DNS")
             ui.onNodeWithTag("routing-fake-dns").performScrollTo().assertExists()
@@ -2004,10 +2042,10 @@ class AndroidUIE2E {
                 call("renameSource", obj("id" to other.getString("id"), "name" to "Other group"))
                 call("settings", obj("settings" to obj("probeURL" to origin.url, "probeExpectedStatus" to 200)))
                 ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
-                click("Scoped group"); click("Browse subscription servers")
+                click("Scoped group"); click("Browse servers")
                 ui.onNodeWithText("Scoped server").assertExists()
                 ui.onNodeWithText("Other group server").assertDoesNotExist()
-                click("Test subscription servers")
+                click("Test servers")
                 click("Proxy"); ui.onNodeWithText("Direct TCP").performClick()
                 click("Run test")
                 ui.waitUntil(10_000) { repo.state.value.pings.values.any { it.string("status") == "success" } }
@@ -2022,7 +2060,7 @@ class AndroidUIE2E {
                 assertEquals("success", repo.state.value.pings.getValue(nodeId).string("status"))
                 // The core accepts at most 15 s.
                 val tested = repo.state.value.pings.getValue(nodeId).getDouble("timestamp")
-                ui.onNodeWithText("Timeout in seconds · 1–15").performTextReplacement("30")
+                ui.onNodeWithText("Timeout, 1–15 s").performTextReplacement("30")
                 click("Run test")
                 ui.waitUntil(20_000) { !repo.state.value.busy && repo.state.value.pings.getValue(nodeId).getDouble("timestamp") > tested }
                 assertEquals("success", repo.state.value.pings.getValue(nodeId).string("status"))
@@ -2059,7 +2097,7 @@ class AndroidUIE2E {
         click("Appearance")
         click("Evergreen"); click("Blue")
         click("Follow system"); click("Dark")
-        click("Save changes")
+        click("Save")
         ui.waitUntil(5000) { snapshot().settings.string("accent") == "blue" && snapshot().settings.string("theme") == "dark" }
         ui.activityRule.scenario.recreate()
         assertEquals("blue", snapshot().settings.getString("accent"))
@@ -2068,7 +2106,7 @@ class AndroidUIE2E {
         call("settings", obj("settings" to obj("accent" to "evergreen")))
         capture("home-dark")
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        ui.onNodeWithText("Import from clipboard").assertExists()
+        ui.onNodeWithText("Paste from clipboard").assertExists()
         capture("import-dark")
         click("Scan QR code")
         ui.onNodeWithContentDescription("Choose QR image").assertExists()
@@ -2085,12 +2123,12 @@ class AndroidUIE2E {
     // A rotation must not stack a second Restore screen behind the first.
     @Test fun rotationOnRestoreKeepsOneScreen() {
         ui.runOnUiThread { ui.activity.interaction.restore = "{}" }
-        ui.waitUntil(5000) { ui.onAllNodesWithText("Restore replaces this device", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Replaces subscriptions and routing", substring = true).fetchSemanticsNodes().isNotEmpty() }
         ui.activityRule.scenario.recreate()
-        ui.onNodeWithText("Restore replaces this device", substring = true).assertExists()
+        ui.onNodeWithText("Replaces subscriptions and routing", substring = true).assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         ui.waitForIdle()
-        ui.onAllNodesWithText("Restore replaces this device", substring = true).assertCountEquals(0)
+        ui.onAllNodesWithText("Replaces subscriptions and routing", substring = true).assertCountEquals(0)
     }
     // An import whose destination review vanished unanswered must not move a later, unrelated save.
     @Test fun abandonedImportDoesNotMoveALaterSave() {
@@ -2106,11 +2144,11 @@ class AndroidUIE2E {
             assertNotNull(repo.state.value.approval)
             call("reject")
             ui.waitUntil(5000) { repo.state.value.approval == null }
-            editSetting("Timeout in seconds · 1–15", "7")
-            click("Save changes")
+            editSetting("Timeout", "7")
+            click("Save")
             ui.waitUntil(5000) { snapshot().settings.optInt("probeTimeout") == 7 }
             Thread.sleep(1000); ui.waitForIdle()
-            ui.onNodeWithText("Timeout in seconds · 1–15").assertExists()
+            ui.onNodeWithText("Timeout").assertExists()
         }
     }
     // A General draft left open must not revert a sort chosen on a server list since.
@@ -2120,13 +2158,15 @@ class AndroidUIE2E {
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
         click("General")
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
-        click("Sort group"); click("Browse subscription servers")
+        click("Sort group"); click("Browse servers")
         ui.onNodeWithContentDescription("Server options").performClick()
         ui.onNode(hasText("Lowest latency") and hasAnyAncestor(isPopup())).performClick()
         ui.waitUntil(5000) { snapshot().settings.string("sort") == "latency" }
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-        click("Save changes")
-        Thread.sleep(1000); ui.waitUntil(5000) { !repo.state.value.busy }
+        val hours = snapshot().settings.getInt("subscriptionAutoUpdateHours")
+        editSetting("Refresh interval", "${hours + 1}")
+        click("Save")
+        ui.waitUntil(5000) { snapshot().settings.getInt("subscriptionAutoUpdateHours") == hours + 1 }
         assertEquals("latency", snapshot().settings.string("sort"))
     }
     // Leaving a server test drops its unsent expected body, as it drops the other fields there.
@@ -2135,10 +2175,10 @@ class AndroidUIE2E {
         call("renameSource", obj("id" to snapshot().sources.single().getString("id"), "name" to "Body group"))
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
         click("Body group")
-        click("Test subscription servers")
+        click("Test servers")
         ui.onNodeWithText("Expected response body").performScrollTo().performTextInput("stale")
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
-        click("Test subscription servers")
+        click("Test servers")
         ui.onNodeWithText("Expected response body").performScrollTo().assert(!hasText("stale", substring = true))
     }
     // The compiler falls back to a legacy bootstrap key, which must not bring back an IP the form cleared.
@@ -2427,9 +2467,12 @@ class AndroidUIE2E {
         ui.onNodeWithText(snapshot().data.string("externalControlKey")).assertExists()
         click("Hide")
         ui.onNodeWithText(snapshot().data.string("externalControlKey")).assertDoesNotExist()
-        // Shortcuts names what an automation app sends.
+        // Shortcuts names what an automation app sends, including the masked control key while on.
         click("Shortcuts")
-        ui.onNode(hasText("com.elarni.action.CONNECT", substring = true) and hasText(ui.activity.packageName, substring = true)).assertExists()
+        ui.onNodeWithText(ui.activity.packageName).assertExists()
+        ui.onNodeWithText("com.elarni.action.CONNECT").assertExists()
+        ui.onNode(hasText("Control key") and hasText("••••••••")).assertExists()
+        ui.onNodeWithText(snapshot().data.string("externalControlKey")).assertDoesNotExist()
     }
 
     @Test fun untrustedWiFiKeepsTrustedNamesAndAsksForLocation() {
@@ -2505,15 +2548,17 @@ class AndroidUIE2E {
         val opened = snapshot().settings.getInt("subscriptionAutoUpdateHours")
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
         click("General")
+        ui.onNodeWithText("Save").assertDoesNotExist()
         editSetting(field, "${opened + 4}")
-        click("Save changes")
+        ui.onNodeWithText("Save").assertIsDisplayed()
+        click("Save")
         ui.waitUntil(5000) { snapshot().settings.getInt("subscriptionAutoUpdateHours") == opened + 4 }
         editSetting(field, "$opened")
-        click("Save changes")
+        click("Save")
         Thread.sleep(1000); ui.waitUntil(5000) { !repo.state.value.busy }
         assertEquals(opened, snapshot().settings.getInt("subscriptionAutoUpdateHours"))
     }
-    // A switch saves itself after a short pause; what is typed on its page still waits for Save changes or for leaving.
+    // A switch saves itself after a short pause; what is typed on its page still waits for Save or for leaving.
     @Test fun switchesSaveThemselvesAndTypedValuesWait() {
         call("saveRouting", obj("text" to obj("Name" to "Switch fixture", "GlobalProxy" to "true", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8").toString()))
         val id = snapshot().routes.single().getString("id")
@@ -2523,7 +2568,13 @@ class AndroidUIE2E {
         try {
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("Advanced")
-            editSetting("Idle timeout (seconds)", "${idle + 60}")
+            // A flipped switch alone shows no Save bar while it waits to save itself.
+            autoApplyMillis = 60_000
+            click("Multiplexing"); ui.waitForIdle()
+            ui.onNodeWithText("Save").assertDoesNotExist()
+            click("Multiplexing")
+            autoApplyMillis = 100
+            editSetting("Idle timeout", "${idle + 60}")
             click("Multiplexing")
             ui.waitUntil(5000) { snapshot().settings.getBoolean("muxEnabled") }
             ui.waitUntil(5000) { ui.onAllNodesWithText("Saved").fetchSemanticsNodes().isNotEmpty() }
@@ -2563,25 +2614,27 @@ class AndroidUIE2E {
         ui.waitUntil(5000) { ui.onAllNodesWithText("Appearance").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(hours + 4, snapshot().settings.getInt("subscriptionAutoUpdateHours"))
         click("Server tests")
-        editSetting("Timeout in seconds · 1–15", "7")
+        editSetting("Timeout", "7")
         ui.onNode(hasText("Home") and hasClickAction()).performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("Test visible servers").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(7, snapshot().settings.getInt("probeTimeout"))
         // A value the app rejects keeps its page open with the error; Cancel is the way out without it.
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-        editSetting("Timeout in seconds · 1–15", "0")
+        editSetting("Timeout", "0")
         val rejected = repo.state.value.event
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         ui.waitUntil(5000) { repo.state.value.event != rejected }
         assertEquals("invalid_settings", repo.state.value.error)
-        ui.onNodeWithText("Timeout in seconds · 1–15").assertTextContains("0")
+        ui.onNodeWithText("Timeout").assertTextContains("0 s")
         ui.onNodeWithContentDescription("Dismiss").performClick()
         click("Cancel")
         ui.waitUntil(5000) { ui.onAllNodesWithText("Appearance").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(7, snapshot().settings.getInt("probeTimeout"))
-        // An editor that closes on Save changes closes the same way when left.
+        // An editor that closes on Save closes the same way when left.
         click("General"); click("Connection recovery")
-        ui.onNode(isToggleable() and hasText("Leave B")).performScrollTo().performClick()
+        click("Restore the connection automatically")
+        click("Add a backup server")
+        ui.onNode(hasText("Leave B") and hasAnyAncestor(isDialog()) and hasClickAction()).performScrollTo().performClick()
         ui.onNodeWithContentDescription("Back").performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithText("Refresh interval").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(listOf(first, second), snapshot().data.mapObject("automation").strings("nodeIDs"))
@@ -2685,7 +2738,7 @@ class AndroidUIE2E {
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription("Server actions"))
         ui.onAllNodesWithContentDescription("Server actions").onFirst().performClick()
         audit("server actions")
-        ui.onNode(hasText("Details") and hasAnyAncestor(isPopup())).performClick()
+        ui.onNode(hasText("Server details") and hasAnyAncestor(isPopup())).performClick()
         audit("server details")
         back()
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
@@ -2695,7 +2748,7 @@ class AndroidUIE2E {
         ui.onNodeWithContentDescription("Back").performClick()
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
         audit("Routing")
-        click("New profile")
+        clickNewProfile()
         audit("routing editor")
         click("DNS")
         audit("routing editor DNS")

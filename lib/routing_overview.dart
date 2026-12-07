@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -962,13 +962,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               key: const Key('routing-check'),
               controller: _check,
               decoration: InputDecoration(
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
                 hintText: l10n.routingCheckHintApps,
-                prefixIcon: const Icon(CupertinoIcons.search, size: 16),
+                prefixIcon: const Icon(CupertinoIcons.search, size: 18),
                 prefixIconConstraints: const BoxConstraints(
                   minWidth: 36,
                   minHeight: 36,
@@ -993,7 +988,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
                 color: Theme.of(context).colorScheme.surfaceContainerLow,
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(10),
               ),
               child: DefaultTextStyle.merge(
                 style: const TextStyle(fontSize: 13, height: 1.4),
@@ -1150,17 +1145,20 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               detail: _targetLabel(_appTarget(rule)),
               tooltip: rule,
               ring: marked.contains(rule),
+              wrap: true,
             ),
           if (apps.length > shown)
             _Chip(
               label: l10n.routingMoreApps(apps.length - shown),
               ring: apps.skip(shown).any(marked.contains),
+              wrap: true,
             ),
           _Chip(
             key: const Key('routing-overview-other-apps'),
             label: l10n.otherApps,
             detail: _targetLabel(mode == 'bypass' ? 'routing' : 'direct'),
             ring: others,
+            wrap: true,
           ),
         ],
       ),
@@ -1254,32 +1252,19 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final toggle = enabled
         ? () => act(profile, on ? ProfileAction.disable : ProfileAction.enable)
         : null;
-    return Tooltip(
-      message: on ? l10n.turnOffProfile : l10n.turnOnProfile,
-      child: MergeSemantics(
+    final label = on ? l10n.turnOffProfile : l10n.turnOnProfile;
+    return MergeSemantics(
+      child: Tooltip(
+        message: label,
         child: InkWell(
           key: const Key('routing-profile-enabled'),
           borderRadius: BorderRadius.circular(8),
           onTap: toggle,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox(
-                  width: 40,
-                  height: 24,
-                  child: FittedBox(
-                    child: CupertinoSwitch(
-                      value: on,
-                      activeTrackColor: Theme.of(context).colorScheme.primary,
-                      onChanged: toggle == null ? null : (_) => toggle(),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(on ? l10n.profileOn : l10n.profileOff),
-              ],
+            child: ElarniSwitch(
+              value: on,
+              onChanged: toggle == null ? null : (_) => toggle(),
             ),
           ),
         ),
@@ -1343,10 +1328,10 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final shown = _shown;
     final problem = shown == null ? null : _problem(shown);
     if (shown == null || problem == null) return null;
-    final colors = failureColors(context);
+    final (foreground, background) = statusToneColors(context, StatusTone.bad);
     final act = widget.onProfileAction;
     final style = TextButton.styleFrom(
-      foregroundColor: colors.foreground,
+      foregroundColor: foreground,
       visualDensity: VisualDensity.compact,
     );
     return Container(
@@ -1354,8 +1339,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       margin: const EdgeInsets.only(top: 10),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
       decoration: BoxDecoration(
-        color: colors.background,
-        borderRadius: BorderRadius.circular(8),
+        color: background,
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Wrap(
         spacing: 12,
@@ -1365,7 +1350,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           Text(
             problem,
             style: TextStyle(
-              color: colors.foreground,
+              color: foreground,
               fontWeight: FontWeight.w600,
             ),
           ),
@@ -1540,11 +1525,19 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           ),
         ] else if (assigned) ...[
           const SizedBox(width: 8),
-          _Tag(
-            key: const Key('routing-profile-off-tag'),
-            label: l10n.profileOff,
-            background: cautionColors(context).background,
-            foreground: cautionColors(context).foreground,
+          Builder(
+            builder: (context) {
+              final (foreground, background) = statusToneColors(
+                context,
+                StatusTone.warning,
+              );
+              return _Tag(
+                key: const Key('routing-profile-off-tag'),
+                label: l10n.profileOff,
+                background: background,
+                foreground: foreground,
+              );
+            },
           ),
         ],
       ],
@@ -1556,53 +1549,72 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   Widget? _viewingStrip(BuildContext context) {
     if (!_viewing) return null;
     final shown = _shown!;
-    final colors = cautionColors(context);
+    final scheme = Theme.of(context).colorScheme;
     return Container(
       key: const Key('routing-viewing'),
       margin: const EdgeInsets.only(top: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: colors.background,
-        borderRadius: BorderRadius.circular(8),
+        color: scheme.surfaceContainerHighest.withValues(alpha: .5),
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: BorderRadius.circular(10),
       ),
-      child: Wrap(
-        spacing: 12,
-        runSpacing: 6,
-        crossAxisAlignment: WrapCrossAlignment.center,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(switch (_assigned) {
-            final active? when active.enabled => l10n.routingViewing(
-              shown.name,
-              subscriptionName!,
-              active.name,
-            ),
-            final off? => l10n.routingViewingOff(
-              shown.name,
-              subscriptionName!,
-              off.name,
-            ),
-            null => l10n.routingViewingNone(shown.name, subscriptionName!),
-          }, style: TextStyle(color: colors.foreground)),
-          FilledButton.tonal(
-            key: const Key('routing-use-profile'),
-            onPressed: enabled ? () => widget.onAssign(shown.id) : null,
-            // A turned-off profile would run for no one: using it turns it on.
-            child: Text(
-              shown.enabled
-                  ? l10n.routingUseFor(subscriptionName!)
-                  : l10n.routingTurnOnAndUseFor(subscriptionName!),
-            ),
-          ),
-          if (widget.onView case final view?)
-            TextButton(
-              key: const Key('routing-view-current'),
-              style: TextButton.styleFrom(foregroundColor: colors.foreground),
-              onPressed: () => view(null),
-              child: Text(
-                l10n.routingBackToCurrent,
-                style: const TextStyle(decoration: TextDecoration.underline),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(
+                  CupertinoIcons.info_circle,
+                  size: 18,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
-            ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(switch (_assigned) {
+                  final active? when active.enabled => l10n.routingViewing(
+                    shown.name,
+                    subscriptionName!,
+                    active.name,
+                  ),
+                  final off? => l10n.routingViewingOff(
+                    shown.name,
+                    subscriptionName!,
+                    off.name,
+                  ),
+                  null => l10n.routingViewingNone(shown.name, subscriptionName!),
+                }, style: TextStyle(color: scheme.onSurface)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.tonal(
+                key: const Key('routing-use-profile'),
+                onPressed: enabled ? () => widget.onAssign(shown.id) : null,
+                // A turned-off profile would run for no one: using it turns it on.
+                child: Text(
+                  shown.enabled
+                      ? l10n.routingUseFor(subscriptionName!)
+                      : l10n.routingTurnOnAndUseFor(subscriptionName!),
+                ),
+              ),
+              if (widget.onView case final view?)
+                TextButton(
+                  key: const Key('routing-view-current'),
+                  onPressed: () => view(null),
+                  child: Text(l10n.routingBackToCurrent),
+                ),
+            ],
+          ),
         ],
       ),
     );
@@ -1857,8 +1869,8 @@ class _DnsPanelState extends State<_DnsPanel> {
                       ),
                       Icon(
                         _showHosts
-                            ? Icons.expand_less_rounded
-                            : Icons.expand_more_rounded,
+                            ? CupertinoIcons.chevron_up
+                            : CupertinoIcons.chevron_down,
                         size: 18,
                         color: subtle.color,
                       ),
@@ -2044,7 +2056,7 @@ class _Step extends StatelessWidget {
                                   Semantics(
                                     header: true,
                                     child: DefaultTextStyle.merge(
-                                      style: _titleStyle,
+                                      style: elarniSectionStyle(context),
                                       child: help == null
                                           ? Text(title)
                                           : ElarniHelpLabel(title, help: help!),
@@ -2071,16 +2083,11 @@ class _Step extends StatelessWidget {
                               padding: const EdgeInsetsDirectional.only(
                                 start: 8,
                               ),
-                              // As tall as the row on every platform, so
-                              // the number lines up with the title.
                               child: OutlinedButton(
                                 key: editKey,
-                                style: OutlinedButton.styleFrom(
-                                  minimumSize: Size(0, row),
-                                  maximumSize: Size.fromHeight(row),
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                ),
+                                style: compact
+                                    ? elarniCompactButton(context)
+                                    : null,
                                 onPressed: onEdit,
                                 child: Text(l10n.edit),
                               ),
@@ -2099,11 +2106,6 @@ class _Step extends StatelessWidget {
       ],
     );
   }
-
-  static const _titleStyle = TextStyle(
-    fontSize: 15,
-    fontWeight: FontWeight.w600,
-  );
 }
 
 class _StepLine extends StatelessWidget {
@@ -2128,19 +2130,23 @@ class _Card extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final border = Theme.of(context).colorScheme.outlineVariant;
+    final scheme = Theme.of(context).colorScheme;
+    final border = scheme.outlineVariant;
     return TweenAnimationBuilder<double>(
       tween: Tween(end: dim ? faded : 1),
       duration: fading,
-      builder: (context, opacity, child) => Container(
-        padding: const EdgeInsets.fromLTRB(14, _Step._cardTop, 14, 10),
-        decoration: BoxDecoration(
-          border: Border.all(
+      builder: (context, opacity, child) => Material(
+        color: scheme.surface,
+        shape: RoundedRectangleBorder(
+          side: BorderSide(
             color: border.withValues(alpha: border.a * opacity),
           ),
           borderRadius: BorderRadius.circular(10),
         ),
-        child: child,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, _Step._cardTop, 14, 10),
+          child: child,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2165,10 +2171,7 @@ class _Panel extends StatelessWidget {
           Expanded(
             child: Semantics(
               header: true,
-              child: Text(
-                title,
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
+              child: Text(title, style: elarniSectionStyle(context)),
             ),
           ),
           if (onEdit != null)
@@ -2289,6 +2292,7 @@ class _Chip extends StatelessWidget {
     this.overlap,
     this.overview,
     this.ring = false,
+    this.wrap = false,
   });
 
   final String label;
@@ -2303,24 +2307,29 @@ class _Chip extends StatelessWidget {
 
   /// Whether a checked connection stops at it.
   final bool ring;
+  final bool wrap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final chip = Container(
-      height: _chipHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 9),
+      height: wrap ? null : _chipHeight,
+      constraints: wrap ? const BoxConstraints(minHeight: _chipHeight) : null,
+      padding: EdgeInsets.symmetric(horizontal: 9, vertical: wrap ? 4 : 0),
       decoration: BoxDecoration(
         color: scheme.surfaceContainerLow,
         border: Border.all(
           color: ring
               ? scheme.primary
               : overlap != null
-              ? cautionColors(context).foreground.withValues(alpha: 0.45)
+              ? statusToneColors(
+                  context,
+                  StatusTone.warning,
+                ).$1.withValues(alpha: 0.45)
               : scheme.outlineVariant,
           width: ring ? 2 : 1,
         ),
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(6),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -2338,8 +2347,8 @@ class _Chip extends StatelessWidget {
                     ),
                 ],
               ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+              maxLines: wrap ? null : 1,
+              overflow: wrap ? TextOverflow.clip : TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 12.5),
             ),
           ),
@@ -2409,24 +2418,6 @@ class RuleOutcome extends StatelessWidget {
   }
 }
 
-/// The colours of a warning that is not an error.
-({Color background, Color foreground}) cautionColors(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark
-    ? (background: const Color(0xff4a3a12), foreground: const Color(0xffffd88a))
-    : (
-        background: const Color(0xfffff0c2),
-        foreground: const Color(0xff6b4e00),
-      );
-
-/// The colours of a failure, as Home's notices show one.
-({Color background, Color foreground}) failureColors(BuildContext context) =>
-    Theme.of(context).brightness == Brightness.dark
-    ? (background: const Color(0xff492326), foreground: const Color(0xfffca5a5))
-    : (
-        background: const Color(0xfffee2e2),
-        foreground: const Color(0xff991b1b),
-      );
-
 /// On a rule's chip: how many of its sites or networks a group checked
 /// earlier takes, or that it never applies.
 class OverlapBadge extends StatelessWidget {
@@ -2444,7 +2435,10 @@ class OverlapBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = cautionColors(context);
+    final (foreground, background) = statusToneColors(
+      context,
+      StatusTone.warning,
+    );
     return Semantics(
       label: never ? l10n.overlapNeverShort : l10n.overlapLabel(taken),
       child: ExcludeSemantics(
@@ -2452,7 +2446,7 @@ class OverlapBadge extends StatelessWidget {
           height: 16,
           padding: const EdgeInsets.symmetric(horizontal: 5),
           decoration: BoxDecoration(
-            color: colors.background,
+            color: background,
             borderRadius: BorderRadius.circular(99),
           ),
           child: Row(
@@ -2461,7 +2455,7 @@ class OverlapBadge extends StatelessWidget {
               Icon(
                 CupertinoIcons.exclamationmark_triangle_fill,
                 size: 10,
-                color: colors.foreground,
+                color: foreground,
               ),
               const SizedBox(width: 3),
               Text(
@@ -2469,7 +2463,7 @@ class OverlapBadge extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
-                  color: colors.foreground,
+                  color: foreground,
                   height: 1.1,
                 ),
               ),

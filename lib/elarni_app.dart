@@ -45,6 +45,54 @@ String byteSize(num bytes) {
   return l10n.bytesValue('${bytes.round()}');
 }
 
+String _connectionStateLabel(Object? state) => switch (state) {
+  null => l10n.unavailable,
+  'disconnected' => l10n.stateDisconnected,
+  'prepared' => l10n.stateReadyToConnect,
+  'preparing' => l10n.statePreparing,
+  'connecting' => l10n.stateConnecting,
+  'connected' => l10n.stateConnected,
+  'disconnecting' => l10n.stateDisconnecting,
+  'reasserting' || 'reconnecting' => l10n.stateReconnecting,
+  'invalid' ||
+  'failed' ||
+  'protectedFailure' ||
+  'quarantinedFailClosed' => l10n.stateConnectionFailed,
+  final other => '$other',
+};
+
+String _geofileStatusLabel(String status) => switch (status) {
+  'ready' => l10n.routingDataReady,
+  'pending' => l10n.routingDataPending,
+  'failed' => l10n.routingDataFailed,
+  final other => other,
+};
+
+String _reductionStatusLabel(String status) => switch (status) {
+  'ready' || 'reduced' => l10n.reductionReady,
+  'disabled' => l10n.off,
+  'pending' => l10n.routingDataPending,
+  'fullFileFallback' => l10n.reductionFullFileFallback,
+  final other => other,
+};
+
+String _geofileBytes(Object? value) => switch (value) {
+  final num count => byteSize(count),
+  final String text when num.tryParse(text) != null => byteSize(num.parse(text)),
+  null => l10n.unknown,
+  final other => '$other',
+};
+
+String _geofileTimestamp(Object? value) {
+  if (value is num && value.isFinite && value > 0) return _HomePages._dayAndTime(value.toDouble());
+  if (value is String) {
+    final parsed = DateTime.tryParse(value);
+    if (parsed != null) return _HomePages._dayAndTime(parsed.millisecondsSinceEpoch / 1000);
+    if (value.isNotEmpty) return value;
+  }
+  return l10n.unknown;
+}
+
 bool _noticesRegistered = false;
 
 /// Adds the third-party notices desktop packages ship beside the app to
@@ -86,16 +134,14 @@ Future<T?> _showEditorDialog<T>({
 
 // Cancel cannot hide a save that is still being applied.
 class _EditorCancelButton extends StatelessWidget {
-  const _EditorCancelButton({required this.saving, this.style});
+  const _EditorCancelButton({required this.saving});
 
   final ValueListenable<bool> saving;
-  final ButtonStyle? style;
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<bool>(
     valueListenable: saving,
     builder: (context, value, _) => TextButton(
-      style: style,
       onPressed: value ? null : () => Navigator.pop(context),
       child: Text(l10n.cancel),
     ),
@@ -553,6 +599,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   // profiles, else 1 per-app routing, 2 the network routes, 3 a profile's
   // editor ([_routingEditing]).
   int? _routingTab;
+  bool _perAppSubView = false;
   // The profile the editor view shows, and the view it goes back to.
   _RoutingEditing? _routingEditing;
   // The profile the Routing page shows, picked to look at; null shows the
@@ -808,7 +855,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       TunnelSettings Function(bool) update, {
       String? help,
       Future<void> Function(TunnelSettings)? save,
-    }) => ElarniCheckboxTile(
+    }) => ElarniSwitchTile(
       title: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
       value: value,
       onChanged: _busy
@@ -852,6 +899,14 @@ class _ElarniHomeState extends State<ElarniHome> {
       onTap: onPressed,
       trailing: OutlinedButton(onPressed: onPressed, child: Text(label)),
     );
+    Widget errorNotice(String text) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: DetailNotice(
+        icon: CupertinoIcons.exclamationmark_triangle,
+        title: text,
+        warning: true,
+      ),
+    );
     final perAppSettings = _perAppSettings;
     if (_page == DesktopPage.routing) {
       _perAppDraft ??= PerAppRoutingDraft(perAppSettings);
@@ -865,7 +920,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       bool value,
       TunnelSettings Function(TunnelSettings, bool) update, {
       String? help,
-    }) => ElarniCheckboxTile(
+    }) => ElarniSwitchTile(
       contentPadding: routeRowPadding,
       title: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
       value: value,
@@ -919,6 +974,9 @@ class _ElarniHomeState extends State<ElarniHome> {
         if (mounted) setState(() => _perAppDraft!.reset(_perAppSettings));
       },
       onShowNetworkRoutes: () => unawaited(_openRoutingTab(2)),
+      onSubView: (open) {
+        if (_perAppSubView != open) setState(() => _perAppSubView = open);
+      },
     );
     // The rules are those of the chosen server's subscription.
     final routedGroup = _selectedNode == null ? null : _selectedSubscription;
@@ -996,13 +1054,16 @@ class _ElarniHomeState extends State<ElarniHome> {
       children: [
         Align(
           alignment: AlignmentDirectional.centerStart,
-          child: ElarniHelpLabel(
-            l10n.networkRoutes,
-            // Windows and Linux use the routes in one connection mode only.
-            help: widget.desktopCore
-                ? '${l10n.networkRoutesHelp} '
-                      '${l10n.networkRoutesInMode(l10n.systemWideVpn)}'
-                : l10n.networkRoutesHelp,
+          child: DefaultTextStyle.merge(
+            style: elarniTitleStyle(context),
+            child: ElarniHelpLabel(
+              l10n.networkRoutes,
+              // Windows and Linux use the routes in one connection mode only.
+              help: widget.desktopCore
+                  ? '${l10n.networkRoutesHelp} '
+                        '${l10n.networkRoutesInMode(l10n.systemWideVpn)}'
+                  : l10n.networkRoutesHelp,
+            ),
           ),
         ),
         const SizedBox(height: 8),
@@ -1043,7 +1104,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             help: l10n.includeAllNetworksHelp,
           ),
         if (!widget.linux)
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             contentPadding: routeRowPadding,
             title: ElarniHelpLabel(
               l10n.compatibilityRouteExclusions,
@@ -1096,7 +1157,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         ),
         section(l10n.settingsConnection),
         action(
-          label: l10n.configure,
+          label: l10n.edit,
           title: Text(l10n.connectionRecovery),
           subtitle: Text(
             _automation['enabled'] != true
@@ -1139,7 +1200,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           if (_automation['wifi'] == 'nameUnreadable')
             ListTile(subtitle: Text(l10n.linuxWifiNameHelp)),
         ],
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: Text(l10n.launchAtLogin),
           subtitle: Text(switch (_systemInfo['launchAtLoginStatus']) {
             'enabled' => l10n.loginRegistered,
@@ -1156,7 +1217,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         // The login entry carries the choice on Windows and Linux; a macOS login
         // item cannot, so macOS starts with its window.
         if (widget.desktopCore)
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: Text(l10n.startHiddenInTray),
             value: _systemInfo['launchHidden'] == true,
             onChanged: _systemBusy || !loginOn
@@ -1166,7 +1227,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                     launchHidden: value,
                   ),
           ),
-        if (_systemError != null) ListTile(subtitle: Text(_systemError!)),
+        if (_systemError != null) errorNotice(_systemError!),
         toggle(
           l10n.disconnectOnSleep,
           _settings.disconnectOnSleep,
@@ -1183,7 +1244,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           (value) => _settings.copyWith(subscriptionAutoUpdateHours: value),
           help: l10n.subscriptionAutoUpdateHelp,
         ),
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.subscriptionExpiryReminders,
             help: l10n.subscriptionExpiryRemindersHelp,
@@ -1220,7 +1281,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             ),
           ),
         if (widget.desktop.available)
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: Text(l10n.favoritesFirst),
             value: widget.desktop.favoritesFirst,
             onChanged: widget.desktop.saving
@@ -1253,12 +1314,12 @@ class _ElarniHomeState extends State<ElarniHome> {
                   ),
               ],
             ),
-            label: l10n.change,
+            label: l10n.edit,
             onPressed: widget.desktop.saving ? null : _editUpdateFeed,
           ),
           // Only where the core can replace this install.
           if (widget.desktop.updateSupport != null)
-            ElarniCheckboxTile(
+            ElarniSwitchTile(
               title: ElarniHelpLabel(
                 l10n.autoUpdate,
                 help: l10n.autoUpdateHelp,
@@ -1298,7 +1359,14 @@ class _ElarniHomeState extends State<ElarniHome> {
               for (final color in DesktopIntegration.accents.keys)
                 DropdownMenuItem(
                   value: color,
-                  child: Text('${color[0].toUpperCase()}${color.substring(1)}'),
+                  child: Text(switch (color) {
+                    'evergreen' => l10n.accentEvergreen,
+                    'blue' => l10n.accentBlue,
+                    'teal' => l10n.accentTeal,
+                    'purple' => l10n.accentPurple,
+                    'orange' => l10n.accentOrange,
+                    _ => '${color[0].toUpperCase()}${color.substring(1)}',
+                  }),
                 ),
             ],
             onChanged: !widget.desktop.available || widget.desktop.saving
@@ -1308,8 +1376,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   },
           ),
         ),
-        if (widget.desktop.error != null)
-          ListTile(title: Text(widget.desktop.error!)),
+        if (widget.desktop.error != null) errorNotice(widget.desktop.error!),
       ],
       SettingsCategory.connection: () => [
         section('VPN'),
@@ -1359,7 +1426,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             save: _saveVpnMode,
           ),
         if (widget.windows) ...[
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: ElarniHelpLabel(
               l10n.connectWithoutAdminApproval,
               help: l10n.connectWithoutAdminApprovalHelp,
@@ -1369,10 +1436,10 @@ class _ElarniHomeState extends State<ElarniHome> {
                 ? null
                 : (value) => _refreshSystemInfo(vpnService: value),
           ),
-          if (_systemError != null) ListTile(subtitle: Text(_systemError!)),
+          if (_systemError != null) errorNotice(_systemError!),
         ],
         // macOS has no guard of its own: the switch is Include all networks.
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.killSwitch,
             help: widget.desktopCore
@@ -1484,7 +1551,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         section(l10n.localProxy),
         if (_settings.systemProxy)
           ListTile(subtitle: Text(l10n.systemProxyListeners)),
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: Text(l10n.httpInbound),
           value: _settings.listeners.httpInboundEnabled,
           onChanged: _busy || _settings.systemProxy
@@ -1500,15 +1567,17 @@ class _ElarniHomeState extends State<ElarniHome> {
             help: l10n.listenersHelp,
           ),
           subtitle: Text(
-            l10n.listenersSummary(
-              _settings.listeners.allowLAN
-                  ? l10n.listenLan
-                  : l10n.listenLoopback,
-              _settings.socksPort,
-              _settings.listeners.httpInboundEnabled
-                  ? '${_settings.httpPort}'
-                  : l10n.httpOff,
-            ),
+            l10n
+                .listenersSummary(
+                  _settings.listeners.allowLAN
+                      ? l10n.listenLan
+                      : l10n.listenLoopback,
+                  _settings.socksPort,
+                  _settings.listeners.httpInboundEnabled
+                      ? '${_settings.httpPort}'
+                      : l10n.httpOff,
+                )
+                .replaceFirst(RegExp(r'\.\.$'), '.'),
           ),
           onPressed: _busy ? null : _editListenerPorts,
         ),
@@ -1537,13 +1606,13 @@ class _ElarniHomeState extends State<ElarniHome> {
               ],
               OutlinedButton(
                 onPressed: _busy ? null : _editInboundCredentials,
-                child: Text(_inboundLogin.isEmpty ? l10n.set : l10n.change),
+                child: Text(_inboundLogin.isEmpty ? l10n.set : l10n.edit),
               ),
             ],
           ),
         ),
         if (widget.desktopCore)
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: ElarniHelpLabel(
               l10n.allowAppsWithoutLoginToggle,
               help: l10n.allowAppsWithoutLoginHelp,
@@ -1554,7 +1623,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                 : (allow) => allow ? _allowAppsWithoutLogin() : _requireLogin(),
           )
         else
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: ElarniHelpLabel(
               l10n.requireProxyAuth,
               help: l10n.requireProxyAuthHelp,
@@ -1569,7 +1638,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                     ),
                   ),
           ),
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(l10n.allowLan, help: l10n.allowLanHelp),
           value: _settings.listeners.allowLAN,
           onChanged:
@@ -1622,7 +1691,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           if (!_routing.profiles.any((profile) => profile.enabled))
             ListTile(subtitle: Text(l10n.noEnabledRoutingProfiles)),
         ],
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.resolveServerBeforeConnecting,
             help: l10n.resolveServerHelp,
@@ -1636,7 +1705,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       ],
       SettingsCategory.advanced: () => [
         section(l10n.transport),
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.enableFragmentation,
             help: l10n.fragmentationHelp,
@@ -1824,7 +1893,14 @@ class _ElarniHomeState extends State<ElarniHome> {
               if (_systemInfo['appVersion'] case final String version)
                 'Elarni $version',
               if (_systemInfo['coreVersion'] case final String version)
-                l10n.xrayCoreVersion(version),
+                l10n
+                    .xrayCoreVersion(
+                      version.trim().replaceFirst(
+                        RegExp(r'^xray(?:\s+|$)', caseSensitive: false),
+                        '',
+                      ),
+                    )
+                    .trim(),
             ]
             case final versions when versions.isNotEmpty)
           ListTile(
@@ -1837,7 +1913,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           trailing: const Icon(CupertinoIcons.chevron_right),
           onTap: _openLicenses,
         ),
-        if (_systemError != null) ListTile(subtitle: Text(_systemError!)),
+        if (_systemError != null) errorNotice(_systemError!),
         Padding(
           padding: const EdgeInsets.all(16),
           child: Wrap(
@@ -1864,7 +1940,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         ),
       ],
       SettingsCategory.routes: () => [
-        if (_routesError != null) ListTile(subtitle: Text(_routesError!)),
+        if (_routesError != null) errorNotice(_routesError!),
         if (_routeTable != null)
           SizedBox(
             height: 320,
@@ -1875,157 +1951,157 @@ class _ElarniHomeState extends State<ElarniHome> {
                   padding: const EdgeInsets.all(16),
                   child: Text(
                     _routeTable!,
-                    style: const TextStyle(fontFamily: 'monospace'),
+                    style: elarniMonoStyle,
                   ),
                 ),
               ),
             ),
           ),
-        TextButton(
-          onPressed: _routesBusy ? null : _refreshRouteTable,
-          child: Text(_routesBusy ? l10n.refreshingEllipsis : l10n.refresh),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: OutlinedButton(
+              onPressed: _routesBusy ? null : _refreshRouteTable,
+              child: Text(_routesBusy ? l10n.refreshingEllipsis : l10n.refresh),
+            ),
+          ),
         ),
       ],
       SettingsCategory.ping: () => [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            ElarniSelect<String>(
-              isExpanded: true,
-              label: l10n.testType,
-              value: _pingProtocol,
+        ElarniSelectTile(
+          title: Text(l10n.testType),
+          trailing: ElarniSelect<String>(
+            value: _pingProtocol,
+            items: <DropdownMenuItem<String>>[
+              DropdownMenuItem(
+                value: 'proxy',
+                child: Text(l10n.testThroughProxy),
+              ),
+              DropdownMenuItem(value: 'tcp', child: Text(l10n.directTcp)),
+              DropdownMenuItem(value: 'icmp', child: Text(l10n.directIcmp)),
+            ],
+            onChanged: _pingControlsDisabled
+                ? null
+                : (value) {
+                    setState(() => _pingProtocol = value!);
+                    _savePingSettings();
+                  },
+          ),
+        ),
+        if (_pingProtocol == 'proxy') ...[
+          ElarniSelectTile(
+            title: Text(l10n.httpMethod),
+            trailing: ElarniSelect<String>(
+              value: _pingMethod,
+              items: <DropdownMenuItem<String>>[
+                DropdownMenuItem(value: 'GET', child: Text(l10n.proxyGet)),
+                DropdownMenuItem(value: 'HEAD', child: Text(l10n.proxyHead)),
+              ],
+              onChanged: _pingControlsDisabled || _pingProtocol != 'proxy'
+                  ? null
+                  : (value) {
+                      setState(() => _pingMethod = value!);
+                      _savePingSettings();
+                    },
+            ),
+          ),
+          ElarniSelectTile(
+            title: Text(l10n.testMode),
+            trailing: ElarniSelect<String>(
+              value: _pingMode,
               items: <DropdownMenuItem<String>>[
                 DropdownMenuItem(
-                  value: 'proxy',
-                  child: Text(l10n.testThroughProxy),
+                  value: 'default',
+                  child: Text(l10n.testModeDefault),
                 ),
-                DropdownMenuItem(value: 'tcp', child: Text(l10n.directTcp)),
-                DropdownMenuItem(value: 'icmp', child: Text(l10n.directIcmp)),
+                DropdownMenuItem(
+                  value: 'double',
+                  child: Text(l10n.testModeDouble),
+                ),
+                DropdownMenuItem(
+                  value: 'keepalive',
+                  child: Text('Keep-alive'),
+                ),
               ],
-              onChanged: _pingControlsDisabled
+              onChanged: _pingControlsDisabled || _pingProtocol != 'proxy'
                   ? null
                   : (value) {
-                      setState(() => _pingProtocol = value!);
+                      setState(() => _pingMode = value!);
                       _savePingSettings();
                     },
             ),
-            const SizedBox(height: 12),
-            if (_pingProtocol == 'proxy') ...[
-              ElarniSelect<String>(
-                isExpanded: true,
-                label: l10n.httpMethod,
-                value: _pingMethod,
-                items: <DropdownMenuItem<String>>[
-                  DropdownMenuItem(value: 'GET', child: Text(l10n.proxyGet)),
-                  DropdownMenuItem(value: 'HEAD', child: Text(l10n.proxyHead)),
-                ],
-                onChanged:
-                    _pingControlsDisabled ||
-                        _pingProtocol != 'proxy'
-                    ? null
-                    : (value) {
-                        setState(() => _pingMethod = value!);
-                        _savePingSettings();
-                      },
-              ),
-              const SizedBox(height: 12),
-              ElarniSelect<String>(
-                isExpanded: true,
-                label: l10n.testMode,
-                value: _pingMode,
-                items: <DropdownMenuItem<String>>[
-                  DropdownMenuItem(
-                    value: 'default',
-                    child: Text(l10n.testModeDefault),
+          ),
+        ],
+        ElarniSelectTile(
+          title: Text(l10n.timeout),
+          trailing: ElarniSelect<int>(
+            value: _pingTimeout,
+            items: DesktopIntegration.pingTimeouts
+                .map(
+                  (value) => DropdownMenuItem<int>(
+                    value: value,
+                    child: Text(l10n.secondsTimeout(value)),
                   ),
-                  DropdownMenuItem(
-                    value: 'double',
-                    child: Text(l10n.testModeDouble),
-                  ),
-                  DropdownMenuItem(
-                    value: 'keepalive',
-                    child: Text('Keep-alive'),
-                  ),
-                ],
-                onChanged:
-                    _pingControlsDisabled ||
-                        _pingProtocol != 'proxy'
-                    ? null
-                    : (value) {
-                        setState(() => _pingMode = value!);
-                        _savePingSettings();
-                      },
-              ),
-              const SizedBox(height: 12),
-            ],
-            ElarniSelect<int>(
-              isExpanded: true,
-              label: l10n.timeout,
-              value: _pingTimeout,
-              items: DesktopIntegration.pingTimeouts
-                  .map(
-                    (value) => DropdownMenuItem<int>(
-                      value: value,
-                      child: Text(l10n.secondsTimeout(value)),
-                    ),
-                  )
-                  .toList(growable: false),
-              onChanged: _pingControlsDisabled
-                  ? null
-                  : (value) {
-                      setState(() => _pingTimeout = value!);
-                      _savePingSettings();
-                    },
-            ),
-          ],
+                )
+                .toList(growable: false),
+            onChanged: _pingControlsDisabled
+                ? null
+                : (value) {
+                    setState(() => _pingTimeout = value!);
+                    _savePingSettings();
+                  },
+          ),
         ),
         if (_pingProtocol == 'proxy') ...[
           section(l10n.httpRequest),
-          TextField(
-            key: const Key('ping-url'),
-            controller: _pingURL,
-            enabled: !_pingControlsDisabled,
-            onChanged: (_) => _savePingSettings(),
-            decoration: InputDecoration(
-              labelText: l10n.testUrl,
-              hintText: 'https://www.gstatic.com/generate_204',
+          ElarniField(
+            label: l10n.testUrl,
+            child: TextField(
+              key: const Key('ping-url'),
+              controller: _pingURL,
+              enabled: !_pingControlsDisabled,
+              onChanged: (_) => _savePingSettings(),
+              decoration: const InputDecoration(
+                hintText: 'https://www.gstatic.com/generate_204',
+              ),
             ),
           ),
           const SizedBox(height: 16),
-          TextField(
-            key: const Key('ping-expected-status'),
-            controller: _pingExpectedStatus,
-            enabled: !_pingControlsDisabled,
-            onChanged: (_) => _savePingSettings(),
-            keyboardType: TextInputType.number,
-            decoration: InputDecoration(labelText: l10n.expectedHttpStatus),
+          ElarniField(
+            label: l10n.expectedHttpStatus,
+            child: TextField(
+              key: const Key('ping-expected-status'),
+              controller: _pingExpectedStatus,
+              enabled: !_pingControlsDisabled,
+              onChanged: (_) => _savePingSettings(),
+              keyboardType: TextInputType.number,
+            ),
           ),
           const SizedBox(height: 16),
-          TextField(
-            controller: _pingExpectedBody,
-            enabled: !_pingControlsDisabled,
-            onChanged: (_) => _savePingSettings(),
-            decoration: InputDecoration(
-              labelText: l10n.expectedResponseBody,
-              helperText: l10n.expectedBodyHelp,
+          ElarniField(
+            label: l10n.expectedResponseBody,
+            child: TextField(
+              controller: _pingExpectedBody,
+              enabled: !_pingControlsDisabled,
+              onChanged: (_) => _savePingSettings(),
+              decoration: InputDecoration(helperText: l10n.expectedBodyHelp),
             ),
           ),
           const SizedBox(height: 8),
         ],
-        const SizedBox(height: 16),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: OutlinedButton(
-            onPressed: () => setState(() => _page = DesktopPage.home),
-            child: Text(l10n.openServerList),
-          ),
+        action(
+          title: Text(l10n.serverList),
+          subtitle: Text(l10n.runTestsThere),
+          label: l10n.open,
+          onPressed: () => setState(() => _page = DesktopPage.home),
         ),
       ],
     };
     // As the shell and the settings, a narrow window keeps its width for content.
     Widget pageList(
       String key,
-      String title,
+      String? title,
       List<Widget> children, {
       required bool narrowPage,
       Widget? action,
@@ -2042,6 +2118,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             controller: controller,
             padding: EdgeInsets.all(narrowPage ? 16 : 24),
             children: [
+              if (title != null)
               Row(
                 // The action sits by the title, not by the caption under it.
                 crossAxisAlignment: caption == null
@@ -2052,11 +2129,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          title,
-                          style: Theme.of(context).textTheme.headlineMedium
-                              ?.copyWith(fontWeight: FontWeight.w600),
-                        ),
+                        Text(title, style: elarniTitleStyle(context)),
                         if (caption != null)
                           Padding(
                             padding: const EdgeInsets.only(top: 2),
@@ -2076,7 +2149,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   ?action,
                 ],
               ),
-              SizedBox(height: caption == null ? 20 : 16),
+              if (title != null) SizedBox(height: caption == null ? 20 : 16),
               for (final child in children)
                 if (child is Card)
                   Padding(
@@ -2184,7 +2257,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                       ),
                     DesktopPage.routing => pageList(
                       'routing-list',
-                      l10n.routing,
+                      _routingTab == null ? l10n.routing : null,
                       [
                         if (_routingTab == null)
                           Padding(
@@ -2196,7 +2269,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                             ),
                             child: routingOverview(),
                           )
-                        else
+                        else if (!(_routingTab == 1 && _perAppSubView))
                           Align(
                             alignment: AlignmentDirectional.centerStart,
                             child: Padding(
@@ -2227,9 +2300,12 @@ class _ElarniHomeState extends State<ElarniHome> {
                           )
                         else if (_routingTab == 1)
                           Padding(
+                            // The back link above comes and goes; the key
+                            // keeps the editor's state across that.
+                            key: const ValueKey('per-app-editor-pane'),
                             padding: EdgeInsets.fromLTRB(
                               narrowPage ? 0 : 20,
-                              8,
+                              _perAppSubView ? 0 : 8,
                               narrowPage ? 0 : 20,
                               0,
                             ),
@@ -2326,11 +2402,11 @@ class _ElarniHomeState extends State<ElarniHome> {
               Positioned.fill(child: _subscriptionDetailsOverlay(group)),
             if (_message != null)
               Positioned(
+                top: 8,
                 left: 16,
                 right: 16,
-                bottom: 16,
                 child: Align(
-                  alignment: Alignment.bottomRight,
+                  alignment: Alignment.topCenter,
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 420),
                     child: Material(
@@ -2343,30 +2419,53 @@ class _ElarniHomeState extends State<ElarniHome> {
                       ),
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(16, 8, 4, 8),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Semantics(
-                                liveRegion: true,
-                                child: Text(_message!),
-                              ),
-                            ),
-                            if (_messageAction case final action?
-                                when action.message == _message)
-                              TextButton(
-                                onPressed: action.onPressed,
-                                child: Text(action.label),
-                              ),
-                            IconButton(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final action = _messageAction?.message == _message ? _messageAction : null;
+                            var stackAction = false;
+                            if (action != null) {
+                              final painter = TextPainter(
+                                text: TextSpan(text: action.label, style: Theme.of(context).textTheme.labelLarge),
+                                maxLines: 1,
+                                textDirection: Directionality.of(context),
+                                textScaler: MediaQuery.textScalerOf(context),
+                              )..layout();
+                              stackAction = painter.width + 24 > constraints.maxWidth * 0.25;
+                              painter.dispose();
+                            }
+                            final message = Semantics(liveRegion: true, child: Text(_message!));
+                            final actionButton = action == null
+                                ? null
+                                : TextButton(onPressed: action.onPressed, child: Text(action.label));
+                            final dismiss = IconButton(
                               tooltip: l10n.dismissMessage,
                               icon: const Icon(CupertinoIcons.xmark, size: 18),
-                              // A dismissed notice is not shown again by the
-                              // Connect it arrived in.
-                              onPressed: () => setState(
-                                () => _message = _connectNotice = null,
-                              ),
-                            ),
-                          ],
+                              // A dismissed notice is not shown again by the Connect it arrived in.
+                              onPressed: () => setState(() => _message = _connectNotice = null),
+                            );
+                            if (stackAction && actionButton != null) {
+                              return Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Expanded(child: Padding(padding: const EdgeInsets.only(top: 6), child: message)),
+                                      dismiss,
+                                    ],
+                                  ),
+                                  Align(
+                                    alignment: AlignmentDirectional.centerEnd,
+                                    child: Padding(padding: const EdgeInsets.only(right: 8), child: actionButton),
+                                  ),
+                                ],
+                              );
+                            }
+                            return Row(
+                              children: [Expanded(child: message), if (actionButton != null) actionButton, dismiss],
+                            );
+                          },
                         ),
                       ),
                     ),

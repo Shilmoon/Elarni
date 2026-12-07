@@ -644,23 +644,11 @@ abstract class AppLocalizations {
   /// **'Cancel'**
   String get cancel;
 
-  /// No description provided for @expectedResponseBodyOptional.
-  ///
-  /// In en, this message translates to:
-  /// **'Expected response body (optional)'**
-  String get expectedResponseBodyOptional;
-
   /// No description provided for @expectedHttpStatus.
   ///
   /// In en, this message translates to:
   /// **'Expected HTTP status'**
   String get expectedHttpStatus;
-
-  /// No description provided for @recoverySecondUrlOptional.
-  ///
-  /// In en, this message translates to:
-  /// **'Optional for same-server recovery'**
-  String get recoverySecondUrlOptional;
 
   /// No description provided for @checkUrl.
   ///
@@ -668,41 +656,11 @@ abstract class AppLocalizations {
   /// **'Check URL'**
   String get checkUrl;
 
-  /// No description provided for @secondCheckUrl.
-  ///
-  /// In en, this message translates to:
-  /// **'Second check URL'**
-  String get secondCheckUrl;
-
-  /// No description provided for @recoveryChecksHelp.
-  ///
-  /// In en, this message translates to:
-  /// **'Connection checks send a small request through the connection while recovery is enabled. Choose trusted URLs with a predictable response. Backups require two different check hosts.'**
-  String get recoveryChecksHelp;
-
   /// No description provided for @recoveryTcpFirstHelp.
   ///
   /// In en, this message translates to:
   /// **'When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.'**
   String get recoveryTcpFirstHelp;
-
-  /// No description provided for @recoveryBackupNumber.
-  ///
-  /// In en, this message translates to:
-  /// **'Backup {number}'**
-  String recoveryBackupNumber(Object number);
-
-  /// No description provided for @recoveryLatencyHelp.
-  ///
-  /// In en, this message translates to:
-  /// **'Allowed servers from any subscription to compare. Recovery uses the fastest healthy one and switches only after a meaningful improvement. Choosing another server by hand makes it the primary and keeps these servers.'**
-  String get recoveryLatencyHelp;
-
-  /// No description provided for @recoveryOrderedHelp.
-  ///
-  /// In en, this message translates to:
-  /// **'Allowed backups from any subscription, tried in the order you select them. Choosing another server by hand makes it the primary and keeps these backups.'**
-  String get recoveryOrderedHelp;
 
   /// No description provided for @lowestLatency.
   ///
@@ -710,47 +668,107 @@ abstract class AppLocalizations {
   /// **'Lowest latency'**
   String get lowestLatency;
 
-  /// No description provided for @recoveryUseAllowedBackups.
-  ///
-  /// In en, this message translates to:
-  /// **'Use allowed backups'**
-  String get recoveryUseAllowedBackups;
-
-  /// No description provided for @recoveryReconnectThisServer.
-  ///
-  /// In en, this message translates to:
-  /// **'Reconnect to this server'**
-  String get recoveryReconnectThisServer;
-
-  /// No description provided for @recovery.
-  ///
-  /// In en, this message translates to:
-  /// **'Recovery'**
-  String get recovery;
-
-  /// No description provided for @recoveryIntro.
-  ///
-  /// In en, this message translates to:
-  /// **'Your selected server stays selected. Switching to a backup requires your permission below. Stop cancels recovery.'**
-  String get recoveryIntro;
-
   /// No description provided for @connectionRecovery.
   ///
   /// In en, this message translates to:
   /// **'Connection recovery'**
   String get connectionRecovery;
 
-  /// No description provided for @recoveryChooseBackup.
+  /// No description provided for @recoveryRestoreAutomatically.
   ///
   /// In en, this message translates to:
-  /// **'Choose at least one allowed backup server.'**
-  String get recoveryChooseBackup;
+  /// **'Restore the connection automatically'**
+  String get recoveryRestoreAutomatically;
 
-  /// No description provided for @recoveryTargetsSameHost.
+  /// No description provided for @recoveryStopCancels.
   ///
   /// In en, this message translates to:
-  /// **'Use two different check hosts for independent results.'**
-  String get recoveryTargetsSameHost;
+  /// **'Stop always cancels it.'**
+  String get recoveryStopCancels;
+
+  /// No description provided for @recoveryIfDrops.
+  ///
+  /// In en, this message translates to:
+  /// **'If the connection drops'**
+  String get recoveryIfDrops;
+
+  /// No description provided for @recoveryReconnectTo.
+  ///
+  /// In en, this message translates to:
+  /// **'Reconnect to {server}'**
+  String recoveryReconnectTo(String server);
+
+  /// No description provided for @recoverySelectedServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Your selected server'**
+  String get recoverySelectedServer;
+
+  /// No description provided for @recoveryThenTry.
+  ///
+  /// In en, this message translates to:
+  /// **'Then try {server}'**
+  String recoveryThenTry(String server);
+
+  /// No description provided for @recoveryAddBackup.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a backup server'**
+  String get recoveryAddBackup;
+
+  /// No description provided for @recoveryIfNoneWorks.
+  ///
+  /// In en, this message translates to:
+  /// **'If none works, Elarni stops and tells you'**
+  String get recoveryIfNoneWorks;
+
+  /// No description provided for @recoveryUseFastestBackup.
+  ///
+  /// In en, this message translates to:
+  /// **'Use the fastest backup instead of this order'**
+  String get recoveryUseFastestBackup;
+
+  /// No description provided for @recoveryHowChecked.
+  ///
+  /// In en, this message translates to:
+  /// **'How the connection is checked'**
+  String get recoveryHowChecked;
+
+  /// No description provided for @recoveryCheckAutoSingle.
+  ///
+  /// In en, this message translates to:
+  /// **'A small request to Google through the connection.'**
+  String get recoveryCheckAutoSingle;
+
+  /// No description provided for @recoveryCheckAutoPair.
+  ///
+  /// In en, this message translates to:
+  /// **'Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering.'**
+  String get recoveryCheckAutoPair;
+
+  /// No description provided for @recoveryCheckOwnAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'My own address'**
+  String get recoveryCheckOwnAddress;
+
+  /// No description provided for @recoverySecondCheckAuto.
+  ///
+  /// In en, this message translates to:
+  /// **'Second check, added automatically: {host}'**
+  String recoverySecondCheckAuto(String host);
+
+  /// No description provided for @recoverySecondCheckSaved.
+  ///
+  /// In en, this message translates to:
+  /// **'Second check: {host}'**
+  String recoverySecondCheckSaved(String host);
+
+  /// No description provided for @recoveryRemoveBackup.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove'**
+  String get recoveryRemoveBackup;
 
   /// No description provided for @recoveryTargetInvalid.
   ///
@@ -1001,7 +1019,7 @@ abstract class AppLocalizations {
   /// No description provided for @importFromClipboard.
   ///
   /// In en, this message translates to:
-  /// **'From clipboard'**
+  /// **'Paste from clipboard'**
   String get importFromClipboard;
 
   /// No description provided for @importFromFile.
@@ -1261,6 +1279,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Back to apps'**
   String get backToApps;
+
+  /// No description provided for @backToAddApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to Add apps'**
+  String get backToAddApps;
 
   /// No description provided for @routingProfileJson.
   ///
@@ -1555,12 +1579,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Turn on profile'**
   String get turnOnProfile;
-
-  /// No description provided for @profileOn.
-  ///
-  /// In en, this message translates to:
-  /// **'On'**
-  String get profileOn;
 
   /// No description provided for @profileOff.
   ///
@@ -1868,12 +1886,6 @@ abstract class AppLocalizations {
   /// **'The app list is unavailable. Choose an app file or edit executable rules.'**
   String get appListUnavailable;
 
-  /// No description provided for @closeAppChooser.
-  ///
-  /// In en, this message translates to:
-  /// **'Close app chooser'**
-  String get closeAppChooser;
-
   /// No description provided for @localProxyEllipsis.
   ///
   /// In en, this message translates to:
@@ -2029,6 +2041,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Also routes the programs this app starts, and theirs, such as helpers, updaters and command-line tools. A program listed on its own keeps its own target. A browser the app starts is included too, but not one that was already running.'**
   String get perAppIncludeChildrenHelp;
+
+  /// No description provided for @perAppIncludeChildrenSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Helpers, updaters, command-line tools'**
+  String get perAppIncludeChildrenSubtitle;
+
+  /// No description provided for @ruleOnPlatform.
+  ///
+  /// In en, this message translates to:
+  /// **'Rule on {platform}'**
+  String ruleOnPlatform(String platform);
 
   /// No description provided for @perAppWithChildren.
   ///
@@ -2894,11 +2918,17 @@ abstract class AppLocalizations {
   /// **'Current numeric IPv4 and IPv6 routes.'**
   String get routeTableHelp;
 
-  /// No description provided for @openServerList.
+  /// No description provided for @serverList.
   ///
   /// In en, this message translates to:
-  /// **'Open server list'**
-  String get openServerList;
+  /// **'Server list'**
+  String get serverList;
+
+  /// No description provided for @runTestsThere.
+  ///
+  /// In en, this message translates to:
+  /// **'Run the tests there'**
+  String get runTestsThere;
 
   /// No description provided for @expectedBodyHelp.
   ///
@@ -2927,7 +2957,7 @@ abstract class AppLocalizations {
   /// No description provided for @secondsTimeout.
   ///
   /// In en, this message translates to:
-  /// **'{seconds} s timeout'**
+  /// **'{seconds} s'**
   String secondsTimeout(Object seconds);
 
   /// No description provided for @timeout.
@@ -3302,12 +3332,6 @@ abstract class AppLocalizations {
   /// **'Set'**
   String get set;
 
-  /// No description provided for @change.
-  ///
-  /// In en, this message translates to:
-  /// **'Change'**
-  String get change;
-
   /// No description provided for @hide.
   ///
   /// In en, this message translates to:
@@ -3427,6 +3451,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Accent color'**
   String get accentColor;
+
+  /// No description provided for @accentEvergreen.
+  ///
+  /// In en, this message translates to:
+  /// **'Evergreen'**
+  String get accentEvergreen;
+
+  /// No description provided for @accentBlue.
+  ///
+  /// In en, this message translates to:
+  /// **'Blue'**
+  String get accentBlue;
+
+  /// No description provided for @accentTeal.
+  ///
+  /// In en, this message translates to:
+  /// **'Teal'**
+  String get accentTeal;
+
+  /// No description provided for @accentPurple.
+  ///
+  /// In en, this message translates to:
+  /// **'Purple'**
+  String get accentPurple;
+
+  /// No description provided for @accentOrange.
+  ///
+  /// In en, this message translates to:
+  /// **'Orange'**
+  String get accentOrange;
+
+  /// No description provided for @name.
+  ///
+  /// In en, this message translates to:
+  /// **'Name'**
+  String get name;
 
   /// No description provided for @dark.
   ///
@@ -3727,12 +3787,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Off. Your server choice is preserved.'**
   String get recoveryOffSummary;
-
-  /// No description provided for @configure.
-  ///
-  /// In en, this message translates to:
-  /// **'Configure'**
-  String get configure;
 
   /// No description provided for @none.
   ///
@@ -4118,12 +4172,6 @@ abstract class AppLocalizations {
   /// **'Account details'**
   String get accountDetails;
 
-  /// No description provided for @providerSupport.
-  ///
-  /// In en, this message translates to:
-  /// **'Provider support'**
-  String get providerSupport;
-
   /// No description provided for @pinSubscription.
   ///
   /// In en, this message translates to:
@@ -4225,12 +4273,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Open file'**
   String get openFile;
-
-  /// No description provided for @pasteLink.
-  ///
-  /// In en, this message translates to:
-  /// **'Paste link'**
-  String get pasteLink;
 
   /// No description provided for @onboardingStep2.
   ///
@@ -5270,6 +5312,36 @@ abstract class AppLocalizations {
   /// **'Routing data: {status}'**
   String routingDataStatus(Object status);
 
+  /// No description provided for @routingDataReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Ready'**
+  String get routingDataReady;
+
+  /// No description provided for @routingDataPending.
+  ///
+  /// In en, this message translates to:
+  /// **'Pending'**
+  String get routingDataPending;
+
+  /// No description provided for @routingDataFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Failed'**
+  String get routingDataFailed;
+
+  /// No description provided for @reductionReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Reduced to the codes in use'**
+  String get reductionReady;
+
+  /// No description provided for @reductionFullFileFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'Using complete files'**
+  String get reductionFullFileFallback;
+
   /// No description provided for @routingProfileGone.
   ///
   /// In en, this message translates to:
@@ -5558,17 +5630,23 @@ abstract class AppLocalizations {
   /// **'Fragment TLS ClientHello'**
   String get fragmentClientHello;
 
+  /// No description provided for @fragmentClientHelloHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Splits the first TLS packet of the download so filters that match on it miss the hostname.'**
+  String get fragmentClientHelloHelp;
+
   /// No description provided for @httpHostHelp.
   ///
   /// In en, this message translates to:
   /// **'Provider host for domain fronting. HTTPS subscriptions only.'**
   String get httpHostHelp;
 
-  /// No description provided for @httpHostOptional.
+  /// No description provided for @httpHost.
   ///
   /// In en, this message translates to:
-  /// **'HTTP Host (optional)'**
-  String get httpHostOptional;
+  /// **'HTTP Host'**
+  String get httpHost;
 
   /// No description provided for @connectAddressHelp.
   ///
@@ -5576,11 +5654,11 @@ abstract class AppLocalizations {
   /// **'Provider host or IP; TLS still verifies the subscription hostname.'**
   String get connectAddressHelp;
 
-  /// No description provided for @connectAddressOptional.
+  /// No description provided for @connectAddress.
   ///
   /// In en, this message translates to:
-  /// **'Connect address (optional)'**
-  String get connectAddressOptional;
+  /// **'Connect address'**
+  String get connectAddress;
 
   /// No description provided for @userAgentHelp.
   ///
@@ -5588,22 +5666,58 @@ abstract class AppLocalizations {
   /// **'For providers that serve only the clients they recognize.'**
   String get userAgentHelp;
 
-  /// No description provided for @userAgentOptional.
+  /// No description provided for @userAgent.
   ///
   /// In en, this message translates to:
-  /// **'User agent (optional)'**
-  String get userAgentOptional;
+  /// **'User agent'**
+  String get userAgent;
 
-  /// No description provided for @fallbackHostsWarning.
+  /// No description provided for @appDefault.
   ///
   /// In en, this message translates to:
-  /// **'Tried in order after download failures. The subscription path and token are sent to these hosts. Only add hosts supplied by your provider. HTTP 404 and 410 stop retries.'**
-  String get fallbackHostsWarning;
+  /// **'App default'**
+  String get appDefault;
+
+  /// No description provided for @sameAsLink.
+  ///
+  /// In en, this message translates to:
+  /// **'Same as the link'**
+  String get sameAsLink;
+
+  /// No description provided for @subscriptionAdvancedSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'If downloads are blocked or filtered'**
+  String get subscriptionAdvancedSubtitle;
+
+  /// No description provided for @noneSet.
+  ///
+  /// In en, this message translates to:
+  /// **'None set'**
+  String get noneSet;
+
+  /// No description provided for @countSet.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} set'**
+  String countSet(int count);
+
+  /// No description provided for @fallbackHostsTokenWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Your subscription link and token are sent to these hosts. Add only hosts your provider gave you.'**
+  String get fallbackHostsTokenWarning;
+
+  /// No description provided for @oneHostPerLine.
+  ///
+  /// In en, this message translates to:
+  /// **'One host per line'**
+  String get oneHostPerLine;
 
   /// No description provided for @fallbackHostsHelp.
   ///
   /// In en, this message translates to:
-  /// **'One host per line, up to eight. No scheme, port or path.'**
+  /// **'Tried in order when the download fails. One host per line, up to eight, without scheme, port or path. HTTP 404 and 410 stop retries.'**
   String get fallbackHostsHelp;
 
   /// No description provided for @fallbackHosts.
@@ -5612,35 +5726,41 @@ abstract class AppLocalizations {
   /// **'Fallback hosts'**
   String get fallbackHosts;
 
-  /// No description provided for @refreshFollowAppHelp.
+  /// No description provided for @subscriptionRefresh.
   ///
   /// In en, this message translates to:
-  /// **'Leave empty to follow the app setting ({hours} h). 1–168.'**
-  String refreshFollowAppHelp(Object hours);
+  /// **'Refresh'**
+  String get subscriptionRefresh;
 
-  /// No description provided for @refreshFollowProviderHelp.
+  /// No description provided for @providerSchedule.
   ///
   /// In en, this message translates to:
-  /// **'Leave empty to follow the provider. 1–168.'**
-  String get refreshFollowProviderHelp;
+  /// **'Provider\'s schedule'**
+  String get providerSchedule;
 
-  /// No description provided for @providerHours.
+  /// No description provided for @appSchedule.
   ///
   /// In en, this message translates to:
-  /// **'Provider: {hours} h'**
-  String providerHours(Object hours);
+  /// **'App\'s schedule'**
+  String get appSchedule;
 
-  /// No description provided for @refreshEveryHoursOverride.
+  /// No description provided for @everyHoursFull.
   ///
   /// In en, this message translates to:
-  /// **'Refresh every (hours) · override'**
-  String get refreshEveryHoursOverride;
+  /// **'{hours, plural, =1{Every hour} other{Every {hours} hours}}'**
+  String everyHoursFull(int hours);
 
-  /// No description provided for @subscriptionDownloads.
+  /// No description provided for @myOwn.
   ///
   /// In en, this message translates to:
-  /// **'Subscription downloads'**
-  String get subscriptionDownloads;
+  /// **'My own'**
+  String get myOwn;
+
+  /// No description provided for @hoursRange.
+  ///
+  /// In en, this message translates to:
+  /// **'Hours (1–168)'**
+  String get hoursRange;
 
   /// No description provided for @sharingUnavailable.
   ///
@@ -5822,16 +5942,34 @@ abstract class AppLocalizations {
   /// **'Backup password'**
   String get backupPassword;
 
-  /// No description provided for @createBackupHelp.
+  /// No description provided for @createBackupSummary.
   ///
   /// In en, this message translates to:
-  /// **'Saves subscriptions, servers, group choices and routing in a password-protected file. It leaves out subscriptions whose provider disables sharing and ones never updated. Keep the password: it cannot be recovered.'**
-  String get createBackupHelp;
+  /// **'Subscriptions, servers and routing in one file'**
+  String get createBackupSummary;
+
+  /// No description provided for @createBackupDetails.
+  ///
+  /// In en, this message translates to:
+  /// **'Also group choices. Leaves out subscriptions whose provider disables sharing and ones never updated.'**
+  String get createBackupDetails;
+
+  /// No description provided for @backupPasswordWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Keep this password. It cannot be recovered.'**
+  String get backupPasswordWarning;
+
+  /// No description provided for @restoreBackupWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Replaces subscriptions, servers and routing on this computer.'**
+  String get restoreBackupWarning;
 
   /// No description provided for @restoreBackupReplacesHelp.
   ///
   /// In en, this message translates to:
-  /// **'Replaces subscriptions, servers and routing. Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.'**
+  /// **'Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.'**
   String get restoreBackupReplacesHelp;
 
   /// No description provided for @trustedWifiRules.
@@ -5873,7 +6011,7 @@ abstract class AppLocalizations {
   /// No description provided for @saveAndEnable.
   ///
   /// In en, this message translates to:
-  /// **'Save & enable'**
+  /// **'Save and enable'**
   String get saveAndEnable;
 
   /// No description provided for @credentialRules.
@@ -5917,12 +6055,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Stored securely for your account. Existing credentials are never displayed.'**
   String get proxyCredentialsStored;
-
-  /// No description provided for @proxyAuthentication.
-  ///
-  /// In en, this message translates to:
-  /// **'Proxy authentication'**
-  String get proxyAuthentication;
 
   /// No description provided for @useValidRanges.
   ///
@@ -6001,12 +6133,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'SOCKS5 port'**
   String get socksPort;
-
-  /// No description provided for @listenerPorts.
-  ///
-  /// In en, this message translates to:
-  /// **'Listener ports'**
-  String get listenerPorts;
 
   /// No description provided for @retrySelectedServer.
   ///
@@ -6089,7 +6215,7 @@ abstract class AppLocalizations {
   /// No description provided for @geofileDetails.
   ///
   /// In en, this message translates to:
-  /// **'{bytes} bytes · Original {original} bytes\nUpdated {updated}'**
+  /// **'{bytes} · Original {original}\nUpdated {updated}'**
   String geofileDetails(String bytes, String original, String updated);
 
   /// No description provided for @unknown.

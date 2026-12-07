@@ -24,14 +24,14 @@ Future<void> search(WidgetTester tester, String text) async {
 void main() {
   test('a settings row is found by its label, help, value text and heading', () {
     final rows = <Widget>[
-      const ElarniCheckboxTile(
+      const ElarniSwitchTile(
         title: Text('Launch app at login'),
         subtitle: Text('Registered'),
         value: true,
         onChanged: null,
       ),
       const ElarniSettingsSection('Local proxy'),
-      const ElarniCheckboxTile(
+      const ElarniSwitchTile(
         title: ElarniHelpLabel('Allow LAN', help: 'Other devices may connect.'),
         value: false,
         onChanged: null,
@@ -72,12 +72,15 @@ void main() {
   ) async {
     final control = await pumpSettings(tester, const Size(1200, 900));
     expect(find.text('Language'), findsOneWidget);
+    final searchList = find.byKey(const Key('settings-list-search'));
+    Finder groupHeading(String label) =>
+        find.descendant(of: searchList, matching: find.text(label));
     await search(tester, 'sniff');
     // "Enable sniffing" is under Advanced; General was open.
-    expect(find.text('ADVANCED'), findsOneWidget);
+    expect(groupHeading('Advanced'), findsOneWidget);
     expect(find.text('Enable sniffing'), findsOneWidget);
     expect(find.text('Language'), findsNothing);
-    expect(find.text('GENERAL'), findsNothing);
+    expect(groupHeading('General'), findsNothing);
     final before = control.settings.sniffingEnabled;
     await tester.tap(find.text('Enable sniffing'));
     await tester.pumpAndSettle();
@@ -86,8 +89,8 @@ void main() {
 
     // Several categories at once, in the order of the category list.
     await search(tester, 'connect');
-    final general = tester.getTopLeft(find.text('GENERAL')).dy;
-    final connection = tester.getTopLeft(find.text('CONNECTION')).dy;
+    final general = tester.getTopLeft(groupHeading('General')).dy;
+    final connection = tester.getTopLeft(groupHeading('Connection')).dy;
     expect(general, lessThan(connection));
     expect(find.text('Connection recovery'), findsOneWidget);
     expect(find.text('Connection mode'), findsOneWidget);

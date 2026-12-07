@@ -61,6 +61,7 @@ struct RoutingChipSheet: View {
       .toolbar { ToolbarItem(placement: .topBarTrailing) { Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel(Text("Close")) } }
     }
     .presentationDetents([fitted, .large], selection: $detent)
+    .presentationBackground(AppPalette.inset)
     .accessibilityIdentifier("routing.chipSheet")
     .task(id: view?.plain) {
       // A read list shows its first entries; what is outside a list is said in words.
@@ -147,7 +148,7 @@ struct RoutingAddSheet: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Add") { Task { await addTyped() } }.disabled(typed.isEmpty).accessibilityIdentifier("routing.add.confirm")
+          Button("Add") { Task { await addTyped() } }.appConfirmButton().disabled(typed.isEmpty).accessibilityIdentifier("routing.add.confirm")
         }
       }
     }
@@ -244,7 +245,7 @@ struct RoutingTextSheet: View {
       .navigationTitle(RoutingWords.action(action)).navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-        ToolbarItem(placement: .confirmationAction) { Button("Done") { done(sites, ips); dismiss() }.accessibilityIdentifier("routing.text.done") }
+        ToolbarItem(placement: .confirmationAction) { Button("Done") { done(sites, ips); dismiss() }.appConfirmButton().accessibilityIdentifier("routing.text.done") }
       }
     }
   }
@@ -274,12 +275,13 @@ struct RoutingChangesSheet: View {
       }
       .navigationTitle(Text("\(changes.count) changes")).navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Discard", role: .destructive) { discard(); dismiss() }.accessibilityIdentifier("routing.changes.discard") }
-        ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(model.busy).accessibilityIdentifier("routing.changes.save") }
+        ToolbarItem(placement: .cancellationAction) { Button("Discard", role: .destructive) { discard(); dismiss() }.foregroundStyle(.red).accessibilityIdentifier("routing.changes.discard") }
+        ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.changes.save") }
       }
       // The last change undone leaves nothing to show.
       .onChange(of: changes.isEmpty) { _, empty in if empty { dismiss() } }
     }
     .presentationDetents([.medium, .large])
+    .presentationBackground(AppPalette.inset)
   }
 }

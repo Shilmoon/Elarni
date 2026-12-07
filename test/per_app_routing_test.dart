@@ -10,6 +10,7 @@ import 'package:elarni/per_app_presets.dart';
 import 'package:elarni/per_app_routing.dart';
 import 'package:elarni/strings.dart' show lookupAppLocalizations;
 import 'package:elarni/tunnel_channel.dart';
+import 'support/field_finder.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -213,9 +214,9 @@ void main() {
     expect(find.text('Other apps'), findsOneWidget);
     expect(find.text('Follow routing rules'), findsOneWidget);
     await choose('game.exe', 'Block');
-    await choose('telegram.exe', 'Server · NL-4');
+    await choose('telegram.exe', 'NL-4');
     await choose('browser.exe', 'Local proxy…');
-    final address = find.widgetWithText(TextField, 'Proxy address');
+    final address = fieldLabeled('Proxy address');
     await tester.enterText(address, 'socks5://192.0.2.1:1080');
     await tester.tap(find.text('Use proxy'));
     await tester.pumpAndSettle();
@@ -377,19 +378,16 @@ void main() {
       connections: [sentThrough(1, '/usr/bin/curl', 'elarni-app-0')],
     );
     expect(
-      targetLabels(
-        tester,
-        '/usr/bin/curl',
-      ).where((label) => label.startsWith('Server · ')),
+      targetLabels(tester, '/usr/bin/curl').skip(4),
       [
-        'Server · NL-1 (Daily, vless)',
-        'Server · NL-1 (Backup)',
-        'Server · DE-Vision',
-        'Server · NL-1 (Daily, trojan, #1)',
-        'Server · NL-1 (Daily, trojan, #2)',
+        'NL-1 (Daily, vless)',
+        'NL-1 (Backup)',
+        'DE-Vision',
+        'NL-1 (Daily, trojan, #1)',
+        'NL-1 (Daily, trojan, #2)',
       ],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1 (Backup)');
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1 (Backup)');
     await tester.tap(find.byKey(const Key('per-app-connections')));
     await tester.pumpAndSettle();
     await expectRoute(tester, 1, 'Through NL-1 (Backup) · Per-app rule');
@@ -440,7 +438,7 @@ void main() {
       settings: settings,
       servers: const [('nl-a', 'NL-1', 'Daily', 'vless')],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1');
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1');
     await pumpTargets(
       tester,
       settings: settings,
@@ -449,13 +447,13 @@ void main() {
         ('nl-b', 'NL-1', 'Backup', 'vless'),
       ],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1 (Daily)');
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1 (Daily)');
     await pumpTargets(
       tester,
       settings: settings,
       servers: const [('nl-a', 'Amsterdam', 'Daily', 'vless')],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · Amsterdam');
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'Amsterdam');
   });
 
   // Block, server and local proxy targets act only on what enters the VPN.
@@ -874,18 +872,15 @@ void main() {
           findsOneWidget,
         );
         expect(saved, isNull);
-        await tester.tap(find.text('Back to apps'));
+        await tester.tap(find.text('Back to Add apps'));
         await tester.pumpAndSettle();
         await paste('{"version":999}');
         expect(saved, isNull);
-        await tester.tap(find.text('Back to apps'));
+        await tester.tap(find.text('Back to Add apps'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Edit executable rules'));
         await tester.pumpAndSettle();
-        final input = find.widgetWithText(
-          TextField,
-          'Executable names or full paths',
-        );
+        final input = fieldLabeled('Executable names or full paths');
         expect(tester.widget<TextField>(input).controller!.text, helper);
         final foreignPath = windows
             ? '/Applications/Other.app/'
@@ -971,7 +966,7 @@ void main() {
     await tester.tap(find.text('Edit executable rules'));
     await tester.pumpAndSettle();
     await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
+      fieldLabeled('Executable names or full paths'),
       ' "C:\\Program Files\\Example App\\app.exe" \n'
       '"existing.exe"\n'
       '  "tool.exe"  ',
@@ -1081,7 +1076,7 @@ void main() {
     // A rule written again in other letter case is the same rule.
     await _tapAll(tester, ['Add apps', 'Edit executable rules']);
     await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
+      fieldLabeled('Executable names or full paths'),
       'BROWSER.EXE\nmail.exe',
     );
     await _tapAll(tester, ['Update draft', 'Done', 'Save changes']);
@@ -1238,7 +1233,7 @@ void main() {
     await _tapAll(tester, ['Add apps', 'Paste routing profile']);
     // Typed or pasted into the field, the text is cut at its limit.
     await tester.enterText(
-      find.widgetWithText(TextField, 'Routing profile JSON'),
+      fieldLabeled('Routing profile JSON'),
       PerAppProfile('linux', 'proxyOnly', rules, targets).encode(),
     );
     await _tapAll(tester, ['Load profile', 'Done', 'Save changes']);
@@ -1528,9 +1523,17 @@ void main() {
     ]);
     expect(find.textContaining('2 programs running'), findsOneWidget);
     expect(find.textContaining('Not running now'), findsNWidgets(2));
+    final folderWarning = find.byKey(
+      const Key('per-app-warning:/opt/tools:folder'),
+    );
+    expect(folderWarning, findsOneWidget);
+    // Every warning shares one amber.
     expect(
-      find.byKey(const Key('per-app-warning:/opt/tools:folder')),
-      findsOneWidget,
+      tester.widget<Text>(folderWarning).style?.color,
+      statusToneColors(
+        tester.element(folderWarning),
+        StatusTone.warning,
+      ).$1,
     );
     // A rule for one version matches the next one too, so it is no problem:
     // the host's rule for it is only what "Add to list" saves.
@@ -1925,7 +1928,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('per-app-include-children')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
     // The app keeps its name, icon and target; its rule says what it takes.
     expect(find.text('Claude'), findsOneWidget);
@@ -2086,18 +2089,23 @@ void main() {
       bool enabled = true,
     }) {
       expect(
-        find.descendant(of: chip(group), matching: find.text(names[group]!)),
+        find.descendant(
+          of: chip(group),
+          matching: find.text('${names[group]!} $count'),
+        ),
         findsOneWidget,
         reason: group,
       );
+      final semantics = tester.widget<Semantics>(
+        find.ancestor(of: chip(group), matching: find.byType(Semantics)).first,
+      );
+      expect(semantics.properties.selected, selected, reason: group);
+      expect(semantics.properties.enabled, enabled, reason: group);
       expect(
-        find.descendant(of: chip(group), matching: find.text('$count')),
-        findsOneWidget,
+        tester.widget<InkWell>(chip(group)).onTap != null,
+        enabled,
         reason: group,
       );
-      final widget = tester.widget<ChoiceChip>(chip(group));
-      expect(widget.selected, selected, reason: group);
-      expect(widget.onSelected != null, enabled, reason: group);
     }
 
     Future<void> tap(WidgetTester tester, Finder target) async {
@@ -2155,6 +2163,22 @@ void main() {
       expectChip(tester, 'services', 1, selected: false);
     });
 
+    testWidgets(
+      'tapping the group a search fell back to keeps it when the search clears',
+      (tester) async {
+        await _showEditor(tester, 'windows', settings, apps: hosted);
+        await _tapAll(tester, ['Add apps']);
+        await enter(tester, 'delivery');
+        expect(rows(tester), ['Delivery Optimization']);
+        expectChip(tester, 'services', 1, selected: true);
+        await tap(tester, chip('services'));
+        await enter(tester, '');
+        expect(rows(tester), ['Delivery Optimization']);
+        expectChip(tester, 'services', 1, selected: true);
+        expectChip(tester, 'apps', 2, selected: false);
+      },
+    );
+
     testWidgets('a search that the chosen group matches stays on it', (
       tester,
     ) async {
@@ -2181,6 +2205,12 @@ void main() {
       );
       await _tapAll(tester, ['Add apps']);
       expect(find.byType(ChoiceChip), findsNothing);
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is SegmentSwitch && w.keyPrefix == 'per-app-group',
+        ),
+        findsNothing,
+      );
       for (final group in names.keys) {
         expect(chip(group), findsNothing);
       }
@@ -2494,7 +2524,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('per-app-target:$curl')));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(MenuItemButton, 'Server · NL-1').last);
+    await tester.tap(find.widgetWithText(MenuItemButton, 'NL-1').last);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -3009,7 +3039,7 @@ void main() {
     await tester.tap(find.byTooltip('Refresh app list'));
     await tester.pumpAndSettle();
     expect(find.text(over), findsOneWidget);
-    await _tapAll(tester, ['Edit executable rules', 'Back to apps', 'Done']);
+    await _tapAll(tester, ['Edit executable rules', 'Back to Add apps', 'Done']);
     expect(find.text(over), findsOneWidget);
     expect(find.byKey(warning), findsOneWidget);
     await _tapAll(tester, ['Save changes']);
@@ -3181,7 +3211,7 @@ void main() {
     ]);
     expect(find.text(ownPort), findsOneWidget);
     // The list was not replaced: what Save saves has no such target.
-    await _tapAll(tester, ['Back to apps', 'Done', 'Save changes']);
+    await _tapAll(tester, ['Back to Add apps', 'Done', 'Save changes']);
     expect(saved()?.perAppMode, 'bypass');
     expect(saved()?.perAppTargets, isEmpty);
   });
@@ -3206,7 +3236,7 @@ void main() {
     const hint =
         "An HTTP proxy carries no UDP: this app's UDP traffic (calls, QUIC) is "
         'dropped.';
-    final address = find.widgetWithText(TextField, 'Proxy address');
+    final address = fieldLabeled('Proxy address');
     expect(
       tester.widget<TextField>(address).controller!.text,
       startsWith('socks5:'),
@@ -3386,6 +3416,73 @@ void main() {
       '/opt/google/chrome/chrome',
       'children:/opt/claude/claude',
     ]);
+  });
+
+  testWidgets('presets use single-choice SegmentSwitch and fit at 800 px', (
+    tester,
+  ) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(800, 900));
+    await _showEditor(
+      tester,
+      'linux',
+      const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
+      apps: const [
+        {'name': 'Firefox', 'process': '/usr/lib/firefox/firefox'},
+        {'name': 'Claude', 'process': '/opt/claude/claude'},
+      ],
+    );
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(FilterChip), findsNothing);
+    final presets = find.byKey(const Key('per-app-presets'));
+    expect(presets, findsOneWidget);
+    expect(tester.widget<SegmentSwitch<String?>>(presets).selected, isNull);
+
+    // All preset segments fit on one line at 800 px width without scrolling.
+    final scroll = tester.widget<SingleChildScrollView>(
+      find.descendant(
+        of: presets,
+        matching: find.byType(SingleChildScrollView),
+      ),
+    );
+    expect(scroll.scrollDirection, Axis.horizontal);
+    final firstRect = tester.getRect(
+      find.byKey(const Key('per-app-preset:discord')),
+    );
+    final lastRect = tester.getRect(
+      find.byKey(const Key('per-app-preset:browsers')),
+    );
+    expect(firstRect.top, lastRect.top);
+    expect(lastRect.right, lessThanOrEqualTo(tester.getRect(presets).right));
+
+    // Selecting one preset selects only it; choosing another replaces it.
+    await tester.tap(find.byKey(const Key('per-app-preset:browsers')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SegmentSwitch<String?>>(presets).selected, 'browsers');
+    expect(
+      find.byKey(const Key('per-app-preset-app:/usr/lib/firefox/firefox')),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(const Key('per-app-preset:claude')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SegmentSwitch<String?>>(presets).selected, 'claude');
+    expect(
+      find.byKey(const Key('per-app-preset-app:/usr/lib/firefox/firefox')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const Key('per-app-preset-app:children:/opt/claude/claude')),
+      findsOneWidget,
+    );
+
+    // Tapping the selected preset again clears the selection.
+    await tester.tap(find.byKey(const Key('per-app-preset:claude')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SegmentSwitch<String?>>(presets).selected, isNull);
+    expect(find.byKey(const Key('per-app-preset-add')), findsNothing);
   });
 
   testWidgets('a selected app keeps its name on one line in a narrow window', (
@@ -3646,7 +3743,10 @@ void main() {
     await tester.scrollUntilVisible(
       find.text(name(199)),
       400,
-      scrollable: find.byType(Scrollable).last,
+      scrollable: find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Scrollable),
+      ),
     );
     await tester.pumpAndSettle();
     expect(asked.expand((ids) => ids), contains(1199));
@@ -4591,23 +4691,35 @@ void main() {
     // Nothing runs from two versions: the rows say nothing.
     expect(find.byKey(const Key('per-app-also:$python')), findsNothing);
     const follow = Key('per-app-follow-updates');
-    bool on() => tester.widget<SwitchListTile>(find.byKey(follow)).value;
+    bool on() => tester.widget<ElarniSwitchTile>(find.byKey(follow)).value;
 
     // The rows are in their names' order: curl, java, python.
     await tester.tap(find.text('Details').first);
     await tester.pumpAndSettle();
     expect(find.byKey(follow), findsNothing);
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Details').at(2));
     await tester.pumpAndSettle();
+    const childrenHelp =
+        'Also routes the programs this app starts, and theirs, such as helpers, '
+        'updaters and command-line tools. A program listed on its own keeps its '
+        'own target. A browser the app starts is included too, but not one that '
+        'was already running.';
+    const followHelp =
+        "Also match this app's other versions. Off: only this exact path.";
+    expect(find.text(childrenHelp), findsNothing);
+    expect(find.byTooltip(childrenHelp), findsOneWidget);
+    expect(find.text('Helpers, updaters, command-line tools'), findsOneWidget);
+    expect(find.text(followHelp), findsNothing);
+    expect(find.byTooltip(followHelp), findsOneWidget);
     expect(on(), isTrue);
     expect(
       find.text('Matches now: Python/3.12/bin/python, Python/3.13/bin/python'),
       findsOneWidget,
     );
-    await tester.tap(find.byKey(follow));
+    await tester.tap(find.text('Follow updates'));
     await tester.pumpAndSettle();
     expect(on(), isFalse);
     expect(find.text('exact:$python'), findsOneWidget);
@@ -4616,7 +4728,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(on(), isFalse);
     expect(find.text('children:exact:$python'), findsOneWidget);
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
 
     // The path that is there now, not the one the update removed.
@@ -4624,21 +4736,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(on(), isTrue);
     expect(find.text('Matches now: java/jdk-22/bin/java'), findsOneWidget);
-    await tester.tap(find.byKey(follow));
+    await tester.tap(find.text('Follow updates'));
     await tester.pumpAndSettle();
     expect(find.text('exact:/opt/java/jdk-22/bin/java'), findsOneWidget);
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
 
     // And back.
     await tester.tap(find.text('Details').at(2));
     await tester.pumpAndSettle();
     expect(on(), isFalse);
-    await tester.tap(find.byKey(follow));
+    await tester.tap(find.text('Follow updates'));
     await tester.pumpAndSettle();
     expect(on(), isTrue);
     expect(find.text('children:$python'), findsOneWidget);
-    await tester.tap(find.text('Done').last);
+    await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Save changes'));
@@ -4931,7 +5043,7 @@ void main() {
       expect(target('/usr/bin/curl'), 'block');
       await _tapAll(tester, ['Add apps', 'Edit executable rules']);
       await tester.enterText(
-        find.widgetWithText(TextField, 'Executable names or full paths'),
+        fieldLabeled('Executable names or full paths'),
         '/usr/bin/wget',
       );
       await _tapAll(tester, ['Update draft', 'Curl', 'Done']);
@@ -4960,7 +5072,7 @@ void main() {
     const own = "the proxy address is Elarni's own proxy port";
     await _tapAll(tester, ['Add apps', 'Edit executable rules']);
     await tester.enterText(
-      find.widgetWithText(TextField, 'Executable names or full paths'),
+      fieldLabeled('Executable names or full paths'),
       'game.exe\ntool.exe',
     );
     await _tapAll(tester, ['Update draft']);
@@ -5135,12 +5247,14 @@ void main() {
 
       await details('Unidentified traffic');
       expect(find.text(caseText), findsNothing);
+      expect(find.byTooltip(caseText), findsNothing);
       expect(find.byKey(children), findsNothing);
-      await tester.tap(find.text('Done').last);
+      await tester.tap(find.text('Close'));
       await tester.pumpAndSettle();
       // A program's rule keeps both.
       await details('curl');
-      expect(find.text(caseText), findsOneWidget);
+      expect(find.text(caseText), findsNothing);
+      expect(find.byTooltip(caseText), findsOneWidget);
       expect(find.byKey(children), findsOneWidget);
     },
   );
@@ -5210,28 +5324,28 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(follow), findsOneWidget);
       // A save, such as the one a quit asks for, holds the switches until
-      // it ends; Done, which changes nothing, still closes the dialog.
+      // it ends; Close, which changes nothing, still closes the dialog.
       final saved = draft.save!();
       await tester.pump();
       await tester.pump();
-      SwitchListTile tile(Key key) =>
-          tester.widget<SwitchListTile>(find.byKey(key));
-      TextButton done() =>
-          tester.widget<TextButton>(find.widgetWithText(TextButton, 'Done'));
+      ElarniSwitchTile tile(Key key) =>
+          tester.widget<ElarniSwitchTile>(find.byKey(key));
+      TextButton close() =>
+          tester.widget<TextButton>(find.widgetWithText(TextButton, 'Close'));
       expect(tile(children).onChanged, isNull);
       expect(tile(follow).onChanged, isNull);
-      expect(done().onPressed, isNotNull);
+      expect(close().onPressed, isNotNull);
       saving.complete();
       await tester.pumpAndSettle();
       expect(await saved, isTrue);
       expect(tile(children).onChanged, isNotNull);
       expect(tile(follow).onChanged, isNotNull);
-      expect(done().onPressed, isNotNull);
+      expect(close().onPressed, isNotNull);
       // A page busy with another change holds them as well, until it is not.
       await tester.pumpWidget(page(enabled: false));
       await tester.pump();
       expect(tile(children).onChanged, isNull);
-      expect(done().onPressed, isNotNull);
+      expect(close().onPressed, isNotNull);
       await tester.pumpWidget(page());
       await tester.pump();
       expect(tile(children).onChanged, isNotNull);
@@ -5467,7 +5581,7 @@ Future<void> _chooseProxy(
   await tester.tap(find.widgetWithText(MenuItemButton, 'Local proxy…').last);
   await tester.pumpAndSettle();
   await tester.enterText(
-    find.widgetWithText(TextField, 'Proxy address'),
+    fieldLabeled('Proxy address'),
     address,
   );
   await tester.tap(find.text('Use proxy'));

@@ -459,16 +459,21 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(control.refreshes, ['daily']);
-        expect(
-          find.text(
-            'boVPN’s server reported an error. Nothing is wrong with Elarni or this device; retry later. '
-            'The last working servers were kept.',
-          ),
-          findsOneWidget,
+        final notice = find.text(
+          'boVPN’s server reported an error. Nothing is wrong with Elarni or this device; retry later. '
+          'The last working servers were kept.',
         );
-        await tester.tap(find.text('Contact provider'));
+        expect(notice, findsOneWidget);
+        final toast = find
+            .ancestor(of: notice, matching: find.byType(Material))
+            .first;
+        await tester.tap(
+          find.descendant(of: toast, matching: find.text('Contact provider')),
+        );
         await tester.pumpAndSettle();
         expect(control.links, ['daily:support']);
+        await tester.tap(find.byTooltip('Dismiss message'));
+        await tester.pumpAndSettle();
         final expires = DateTime.fromMillisecondsSinceEpoch(2000000000000);
         expect(
           find.text(
@@ -476,9 +481,17 @@ void main() {
           ),
           findsOneWidget,
         );
-        await tester.tap(
-          find.byKey(const ValueKey('subscription-support:daily')),
+        final rowSupport = find.byKey(
+          const ValueKey('subscription-support:daily'),
         );
+        expect(
+          find.descendant(
+            of: rowSupport,
+            matching: find.text('Contact provider'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(rowSupport);
         await tester.pumpAndSettle();
         expect(control.links, ['daily:support', 'daily:support']);
         // The other subscription did not fail and says nothing.
@@ -701,7 +714,7 @@ void main() {
         await tester.tap(find.text('Download options'));
         await tester.pumpAndSettle();
         expect(
-          find.widgetWithText(TextField, 'Fallback hosts'),
+          find.byKey(const Key('subscription-fallback-hosts')),
           findsOneWidget,
         );
         await tester.tap(find.text('Cancel'));
@@ -1187,7 +1200,7 @@ void main() {
     await reveal(tester, find.byKey(const ValueKey('node:nl-trojan')));
     expect(tester.takeException(), isNull);
     // A phone switches to the countries of every subscription as a desktop does.
-    final byCountry = find.widgetWithText(ChoiceChip, 'By country');
+    final byCountry = find.byKey(const ValueKey('server-filter:country'));
     // The chips are above the rows the list has scrolled to.
     await tester.scrollUntilVisible(
       byCountry,

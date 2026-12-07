@@ -129,13 +129,19 @@ void main() {
         await tester.pumpAndSettle();
         expect(control.favorites, ['a:true']);
         expect(control.selectedIDs, isEmpty);
-        await tester.tap(find.widgetWithText(ChoiceChip, 'Favorites'));
+        await tester.tap(find.byKey(const ValueKey('server-filter:favorites')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('node:a')), findsOneWidget);
         expect(find.byKey(const ValueKey('node:b')), findsNothing);
         // The third list needs no desktop host: a phone has it too.
-        expect(find.widgetWithText(ChoiceChip, 'Recent'), findsNothing);
-        await tester.tap(find.widgetWithText(ChoiceChip, 'By country'));
+        expect(
+          find.descendant(
+            of: find.byType(SegmentSwitch<String>),
+            matching: find.text('Recent'),
+          ),
+          findsNothing,
+        );
+        await tester.tap(find.byKey(const ValueKey('server-filter:country')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('node:a')), findsOneWidget);
         expect(find.byKey(const ValueKey('node:b')), findsOneWidget);
@@ -479,17 +485,44 @@ void main() {
         findsOneWidget,
       );
     }
-    expect(tester.widget<ListTile>(choice('default')).selected, isTrue);
+    expect(
+      tester.widget<RadioGroup<String>>(find.byType(RadioGroup<String>)).groupValue,
+      'default',
+    );
     await tester.tap(choice('ipv6'));
     await tester.pumpAndSettle();
     expect(control.nodeIPPreferences, [('b', 'ipv6')]);
-    // Keeping the current choice changes nothing.
+    // Keeping the current choice closes the picker and changes nothing.
     await openServerMenu(tester, 'b');
     await tester.tap(find.text('Server IP type'));
     await tester.pumpAndSettle();
     await tester.tap(choice('default'));
     await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
     expect(control.nodeIPPreferences, [('b', 'ipv6')]);
+    // So does Cancel.
+    await openServerMenu(tester, 'b');
+    await tester.tap(find.text('Server IP type'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(control.nodeIPPreferences, [('b', 'ipv6')]);
+    // In a short window the last choice is reached by scrolling.
+    await openServerMenu(tester, 'b');
+    await tester.tap(find.text('Server IP type'));
+    await tester.pumpAndSettle();
+    await tester.binding.setSurfaceSize(const Size(1280, 320));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.ensureVisible(choice('ipv4'));
+    await tester.pumpAndSettle();
+    await tester.tap(choice('ipv4'));
+    await tester.pumpAndSettle();
+    expect(control.nodeIPPreferences, [('b', 'ipv6'), ('b', 'ipv4')]);
+    expect(tester.takeException(), isNull);
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    await tester.pumpAndSettle();
     expect(control.selectedIDs, isEmpty);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());

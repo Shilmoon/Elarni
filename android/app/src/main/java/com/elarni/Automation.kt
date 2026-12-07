@@ -130,6 +130,85 @@ class Automation(saved: JSONObject) {
         val defaultTargets: JSONArray get() = JSONArray(listOf(
             obj("id" to "gstatic", "url" to "https://www.gstatic.com/generate_204", "expectedStatus" to 204, "expectedBody" to ""),
             obj("id" to "cloudflare", "url" to "https://cp.cloudflare.com/generate_204", "expectedStatus" to 204, "expectedBody" to "")))
+        /** Normalized host of a check target [url], matching [validate]; null when [url] has no host. */
+        fun targetHost(url: String): String? = runCatching {
+            URI(url).host?.lowercase()?.trimEnd('.')?.takeIf(String::isNotEmpty)
+        }.getOrNull()
+        private fun sameTarget(a: JSONObject, b: JSONObject) =
+            a.string("url") == b.string("url") &&
+                a.opt("expectedStatus") == b.opt("expectedStatus") &&
+                a.string("expectedBody") == b.string("expectedBody")
+        /** Whether saved [targets] open in Automatic mode: empty, or default primary alone or with default second. */
+        fun targetsAreAutomatic(targets: List<JSONObject>): Boolean {
+            if (targets.isEmpty()) return true
+            val defaults = defaultTargets.objects()
+            return targets.size <= 2 && sameTarget(targets[0], defaults[0]) &&
+                (targets.size == 1 || sameTarget(targets[1], defaults[1]))
+        }
+        /** Resolved check targets for the recovery plan editor, plus the second check's host when one will be sent. */
+        fun planTargets(
+            automatic: Boolean,
+            hasBackups: Boolean,
+            primary: JSONObject? = null,
+            keptSecond: JSONObject? = null,
+            nextId: () -> String = ::newId,
+        ): PlannedTargets {
+            val defaults = defaultTargets.objects()
+            if (automatic) return PlannedTargets(if (hasBackups) defaults else listOf(defaults[0]))
+            val typed = primary ?: obj("id" to "", "url" to "", "expectedStatus" to 204, "expectedBody" to "")
+            val primaryHost = targetHost(typed.string("url"))
+            val keptHost = keptSecond?.let { targetHost(it.string("url")) }
+            val (second, secondHost, secondAutomatic) = when {
+                keptSecond != null && keptHost != null && keptHost != primaryHost ->
+                    Triple(keptSecond.copy(), keptHost, false)
+                hasBackups -> {
+                    val auto = if (primaryHost == targetHost(defaults[1].string("url"))) defaults[0] else defaults[1]
+                    Triple(auto, targetHost(auto.string("url")), true)
+                }
+                else -> Triple(null, null, false)
+            }
+            val secondId = second?.string("id")
+            val primaryId = typed.string("id").takeIf { it.isNotEmpty() && it != secondId } ?: nextId()
+            return PlannedTargets(listOfNotNull(typed.copy().put("id", primaryId), second), secondHost, secondAutomatic)
+        }
+        /** Initial draft server list loaded from [saved] for the recovery plan editor; a fixed plan has no backups. */
+        fun planDraftNodes(saved: JSONObject, available: Set<String>): List<String> =
+            if (saved.string("policy", "fixed") == "fixed") emptyList()
+            else saved.strings("nodeIDs").filter { it in available }
+        /** Visible backup servers from the editor's draft server list [draftNodes] for the current [selected] server. */
+        fun planBackups(draftNodes: List<String>, selected: String, available: Set<String>): List<String> =
+            draftNodes.filter { it in available && it != selected }
+        /** Server IDs, policy and check targets written when the recovery plan editor saves. When recovery is off and
+         *  nothing besides the switch changed ([planEdited] is false), the saved plan stays intact (minus removed
+         *  servers); otherwise the values are derived from the draft just as an enabled save does, keeping the saved
+         *  targets when recovery is off and [plannedTargets] is not valid. */
+        fun planSave(
+            saved: JSONObject,
+            enabled: Boolean,
+            fastest: Boolean,
+            draftNodes: List<String>,
+            selected: String,
+            available: Set<String>,
+            plannedTargets: List<JSONObject>,
+            planEdited: Boolean,
+        ): PlannedSave {
+            if (!enabled && !planEdited) {
+                return PlannedSave(
+                    nodeIDs = saved.strings("nodeIDs").filter { it in available },
+                    policy = saved.string("policy", "fixed"),
+                    targets = saved.objects("targets"),
+                )
+            }
+            val backups = planBackups(draftNodes, selected, available)
+            val ids = listOf(selected).filter { it in available } + backups
+            val policy = when {
+                backups.isEmpty() -> "fixed"
+                fastest -> "lowestLatency"
+                else -> "orderedFallback"
+            }
+            val targets = if (!enabled && runCatching { validateTargets(plannedTargets) }.isFailure) saved.objects("targets") else plannedTargets
+            return PlannedSave(nodeIDs = ids, policy = policy, targets = targets)
+        }
         /** Liveness targets when failover names none; instrumentation points them at its fixture. */
         @Volatile var livenessTargets: JSONArray = defaultTargets
         fun clock() = SystemClock.elapsedRealtime() / 1000.0
@@ -434,22 +513,25 @@ class Automation(saved: JSONObject) {
             val status = reply.optJSONObject("status")?.takeIf { reply.optBoolean("running") } ?: return null
             return nodes[status.string("active")]?.let { CoreState(it, selects = !status.optBoolean("exhausted")) }
         }
+        private fun validateTargets(targets: List<JSONObject>) {
+            require(targets.size <= 2 && targets.map { it.getString("id") }.distinct().size == targets.size)
+            val hosts = mutableSetOf<String>()
+            targets.forEach {
+                val url = it.getString("url"); val uri = URI(url)
+                require(Regex("^[A-Za-z0-9._-]{1,64}$").matches(it.getString("id")))
+                require(Catalog.safeURL(url) != null && url.toByteArray().size <= 4096 && url.none { c -> c.code <= 32 || c.code == 127 })
+                require(uri.port == -1 || uri.port in 1..65535)
+                require(it.getInt("expectedStatus") in 200..299 && it.getString("expectedBody").toByteArray().size <= 4096)
+                require(hosts.add(uri.host.lowercase().trimEnd('.')))
+            }
+        }
         fun validate(value: JSONObject, catalog: Catalog) {
             try {
                 val ids = value.strings("nodeIDs"); val targets = value.objects("targets"); val enabled = value.getBoolean("enabled")
                 require(value.getInt("schemaVersion") == 1 && value.get("enabled") is Boolean)
                 require(value.getString("policy") in listOf("fixed", "lowestLatency", "orderedFallback"))
                 require(value.getString("subscriptionID").length <= 128 && ids.size <= 1000 && ids.distinct().size == ids.size && ids.all { it.length in 1..128 })
-                require(targets.size <= 2 && targets.map { it.getString("id") }.distinct().size == targets.size)
-                val hosts = mutableSetOf<String>()
-                targets.forEach {
-                    val url = it.getString("url"); val uri = URI(url)
-                    require(Regex("^[A-Za-z0-9._-]{1,64}$").matches(it.getString("id")))
-                    require(Catalog.safeURL(url) != null && url.toByteArray().size <= 4096 && url.none { c -> c.code <= 32 || c.code == 127 })
-                    require(uri.port == -1 || uri.port in 1..65535)
-                    require(it.getInt("expectedStatus") in 200..299 && it.getString("expectedBody").toByteArray().size <= 4096)
-                    require(hosts.add(uri.host.lowercase().trimEnd('.')))
-                }
+                validateTargets(targets)
                 // Backups may come from any subscription; subscriptionID names the selected server's.
                 require(value.opt("russianEntryNodeIDs").let { it == null || it is JSONArray } && value.strings("russianEntryNodeIDs").all(ids::contains))
                 if (enabled) {
@@ -468,6 +550,12 @@ class CorePlan(val spec: JSONObject, val nodes: Map<String, String>)
 /** The server a core that changes servers by itself uses ([Automation.coreState]), and whether it [selects]: with no server
  *  left that answers it stays where it is, and recovery is this app's again. */
 data class CoreState(val active: String, val selects: Boolean)
+
+/** Resolved recovery check targets ([Automation.planTargets]), with the second check's host when one will be sent. */
+data class PlannedTargets(val targets: List<JSONObject>, val secondHost: String? = null, val secondAutomatic: Boolean = false)
+
+/** Server IDs, policy and check targets written when the recovery plan editor saves ([Automation.planSave]). */
+data class PlannedSave(val nodeIDs: List<String>, val policy: String, val targets: List<JSONObject>)
 
 /** Restarts of a core that stopped by itself while recovery is off: two in ten minutes at most, so one that keeps
  *  stopping cannot loop. Times are [Automation.clock] seconds. */

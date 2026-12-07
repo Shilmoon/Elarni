@@ -365,7 +365,13 @@ extension _HomePages on _ElarniHomeState {
         ),
       if (_staleDetails(group))
         DetailNotice(
-          icon: CupertinoIcons.exclamationmark_triangle,
+          icon: failed || group.status == 'refresh_failed'
+              ? CupertinoIcons.exclamationmark_triangle
+              : group.status == 'refreshing'
+              ? CupertinoIcons.arrow_2_circlepath
+              : group.status == 'pending'
+              ? CupertinoIcons.info
+              : CupertinoIcons.exclamationmark_triangle,
           title: failed || group.status == 'refresh_failed'
               ? l10n.refreshFailedLastReported
               : group.status == 'refreshing'
@@ -374,7 +380,9 @@ extension _HomePages on _ElarniHomeState {
               ? l10n.notDownloadedYet
               : l10n.providerAttentionLastReported,
           body: fetched == null ? null : l10n.valuesFrom(_dayAndTime(fetched)),
-          warning: true,
+          warning:
+              failed ||
+              (group.status != 'refreshing' && group.status != 'pending'),
         ),
       // The stored text is English; its presence says which notice (H-10).
       if (info['directiveNotice'] is String)
@@ -676,16 +684,11 @@ extension _HomePages on _ElarniHomeState {
     final info = group.metadata;
     final warning = statusToneColors(context, StatusTone.warning).$1;
     final fetched = _fetchedAt(group);
-    Widget heading(String text) => Padding(
+    Widget heading(String text, {String? help}) => Padding(
       padding: const EdgeInsets.only(top: 20, bottom: 6),
-      child: Text(
-        text.toUpperCase(),
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          letterSpacing: .5,
-          color: scheme.onSurfaceVariant,
-        ),
+      child: DefaultTextStyle.merge(
+        style: elarniGroupStyle(context),
+        child: help == null ? Text(text) : ElarniHelpLabel(text, help: help),
       ),
     );
     List<Widget> divided(List<Widget> rows) => [
@@ -732,10 +735,7 @@ extension _HomePages on _ElarniHomeState {
                           group.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
+                          style: elarniSectionStyle(context),
                         ),
                       ),
                     ),
@@ -910,7 +910,10 @@ extension _HomePages on _ElarniHomeState {
                             ],
                           ],
                           if (updates.isNotEmpty) ...[
-                            heading(l10n.detailsUpdatesDevice),
+                            heading(
+                              l10n.detailsUpdatesDevice,
+                              help: group.isLocal ? null : l10n.deviceIdHelp,
+                            ),
                             ...updates,
                           ],
                         ],
@@ -973,7 +976,6 @@ extension _HomePages on _ElarniHomeState {
 
   /// The refresh interval and the device ID, which the user can change.
   List<Widget> _providerDetailRows(SubscriptionGroup group) {
-    final scheme = Theme.of(context).colorScheme;
     final info = group.metadata;
     final (hours, caption) = switch ((
       int.tryParse(group.fetchOptions['refreshHours'] ?? ''),
@@ -1012,7 +1014,7 @@ extension _HomePages on _ElarniHomeState {
           _edgeButton(
             key: ValueKey('change-refresh:${group.id}'),
             onPressed: _busy ? null : () => _editSubscriptionFetch(group),
-            label: l10n.change,
+            label: l10n.edit,
           ),
         ],
       ),
@@ -1029,11 +1031,7 @@ extension _HomePages on _ElarniHomeState {
               message: l10n.copy,
               child: OutlinedButton(
                 key: ValueKey('copy-device-id:${group.id}'),
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 30),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
+                style: elarniCompactButton(context),
                 onPressed: id == null
                     ? null
                     : () => Clipboard.setData(ClipboardData(text: id)),
@@ -1052,15 +1050,7 @@ extension _HomePages on _ElarniHomeState {
                         overflow: TextOverflow.ellipsis,
                         style: id == null
                             ? null
-                            : const TextStyle(
-                                fontSize: 12.5,
-                                fontFamily: 'monospace',
-                                fontFamilyFallback: [
-                                  'Menlo',
-                                  'Consolas',
-                                  'DejaVu Sans Mono',
-                                ],
-                              ),
+                            : elarniMonoStyle.copyWith(fontSize: 12.5),
                       ),
                     ),
                     if (id != null) ...[
@@ -1085,23 +1075,14 @@ extension _HomePages on _ElarniHomeState {
           );
         },
       ),
-      Padding(
-        padding: const EdgeInsets.only(top: 12),
-        child: Text(
-          l10n.deviceIdHelp,
-          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
-        ),
-      ),
     ];
   }
 
   /// A search field as tall as the toolbar buttons beside it.
   static InputDecoration _searchDecoration() => InputDecoration(
     hintText: l10n.searchServers,
-    prefixIcon: const Icon(CupertinoIcons.search, size: 19),
+    prefixIcon: const Icon(CupertinoIcons.search, size: 18),
     prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-    constraints: const BoxConstraints.tightFor(height: 40),
-    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
   );
 
   Widget _providerNotice(SubscriptionGroup group, {bool compact = false}) =>
@@ -1213,14 +1194,10 @@ extension _HomePages on _ElarniHomeState {
     bool severe = false,
     bool progress = false,
   }) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final (foreground, background) = severe
-        ? dark
-              ? (const Color(0xfffca5a5), const Color(0xff492326))
-              : (const Color(0xff991b1b), const Color(0xfffee2e2))
-        : dark
-        ? (const Color(0xfffde047), const Color(0xff453810))
-        : (const Color(0xff854d0e), const Color(0xfffef9c3));
+    final (foreground, background) = statusToneColors(
+      context,
+      severe ? StatusTone.bad : StatusTone.warning,
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
       child: Semantics(
@@ -1344,7 +1321,10 @@ extension _HomePages on _ElarniHomeState {
           TunnelState.reconnecting,
           TunnelState.reasserting,
         }.contains(_state);
-    final running = l10n.youHaveVersion('${_systemInfo['appVersion']}');
+    final currentVersion = '${_systemInfo['appVersion'] ?? ''}'.trim();
+    final running = currentVersion.isEmpty
+        ? null
+        : l10n.youHaveVersion(currentVersion);
     Widget notNow(String version) => TextButton(
       onPressed: desktop.saving
           ? null
@@ -1409,7 +1389,11 @@ extension _HomePages on _ElarniHomeState {
         title: ready
             ? l10n.updateReady(version)
             : l10n.updateAvailable(version),
-        body: reconnect ? '$running ${l10n.updateReconnects}' : running,
+        body: reconnect
+            ? (running == null
+                  ? l10n.updateReconnects
+                  : '$running ${l10n.updateReconnects}')
+            : running,
         actions: [
           TextButton(
             onPressed: () =>
@@ -1442,9 +1426,7 @@ extension _HomePages on _ElarniHomeState {
         _connectFailed ||
         _stateAvailable &&
             const {TunnelState.failed, TunnelState.invalid}.contains(_state);
-    final warning = Theme.of(context).brightness == Brightness.dark
-        ? const Color(0xfffde047)
-        : const Color(0xff854d0e);
+    final warning = statusToneColors(context, StatusTone.warning).$1;
     final iconColor = failed
         ? scheme.error
         : _noTraffic || _stalled
@@ -1664,7 +1646,6 @@ extension _HomePages on _ElarniHomeState {
         ? null
         : ServerLocation.fromCode(exit.exitCountry!);
     final named = ServerLocation.of(node);
-    final dark = Theme.of(context).brightness == Brightness.dark;
     void toggleSelected() => _set(() {
       if (!_selectedServers.remove(node.id)) _selectedServers.add(node.id);
     });
@@ -1716,7 +1697,12 @@ extension _HomePages on _ElarniHomeState {
           if (!node.selected && group.nodes.length > 1)
             PopupMenuItem(
               value: 'delete',
-              child: Text(group.isLocal ? l10n.deleteServer : l10n.hideServer),
+              child: Text(
+                group.isLocal ? l10n.deleteServer : l10n.hideServer,
+                style: group.isLocal
+                    ? TextStyle(color: Theme.of(context).colorScheme.error)
+                    : null,
+              ),
             ),
         ],
       );
@@ -1801,10 +1787,10 @@ extension _HomePages on _ElarniHomeState {
                               onPressed: _busy
                                   ? null
                                   : () => _toggleFavorite(node),
-                              icon: const Icon(CupertinoIcons.star, size: 19),
+                              icon: const Icon(CupertinoIcons.star, size: 18),
                               selectedIcon: const Icon(
                                 CupertinoIcons.star_fill,
-                                size: 19,
+                                size: 18,
                               ),
                             ),
                       // A table row keeps its name on one line and marks
@@ -1826,7 +1812,7 @@ extension _HomePages on _ElarniHomeState {
                                     child: Icon(
                                       CupertinoIcons.checkmark_circle_fill,
                                       key: const ValueKey('selected-server'),
-                                      size: 17,
+                                      size: 18,
                                       color: scheme.primary,
                                     ),
                                   ),
@@ -1920,9 +1906,10 @@ extension _HomePages on _ElarniHomeState {
                                   ),
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: dark
-                                        ? const Color(0xfffde047)
-                                        : const Color(0xff854d0e),
+                                    color: statusToneColors(
+                                      context,
+                                      StatusTone.warning,
+                                    ).$1,
                                   ),
                                 ),
                               ),
@@ -1975,8 +1962,6 @@ extension _HomePages on _ElarniHomeState {
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 6,
                                   ),
-                                  // Room for the actions button without narrowing the name.
-                                  minimumSize: const Size(36, 40),
                                 ),
                                 child:
                                     node.isVPN &&
@@ -2107,7 +2092,7 @@ extension _HomePages on _ElarniHomeState {
             header: true,
             child: Text(
               l10n.onboardingTitle,
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+              style: elarniSectionStyle(context),
             ),
           ),
           const SizedBox(height: 16),
@@ -2122,7 +2107,7 @@ extension _HomePages on _ElarniHomeState {
                 for (final (source, label, icon) in [
                   (
                     'clipboard',
-                    l10n.pasteLink,
+                    l10n.importFromClipboard,
                     CupertinoIcons.doc_on_clipboard,
                   ),
                   ('camera', l10n.scanQrCode, CupertinoIcons.viewfinder),
@@ -2202,10 +2187,12 @@ extension _HomePages on _ElarniHomeState {
               key: ValueKey('refresh-subscription:${group.id}'),
               tooltip: l10n.refreshNamed(group.name),
               onPressed: _busy ? null : () => _refreshSubscription(group.id),
-              icon: const Icon(CupertinoIcons.arrow_clockwise, size: 20),
+              icon: const Icon(CupertinoIcons.arrow_clockwise, size: 18),
             ),
           // Matches the country tiles' expansion arrow.
-          Icon(open ? Icons.expand_less : Icons.expand_more),
+          Icon(
+            open ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down,
+          ),
         ],
       ),
     ),
@@ -2514,15 +2501,15 @@ extension _HomePages on _ElarniHomeState {
             l10n.serverCount(country.nodes.length),
             style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
           ),
-          trailing: Icon(country.open ? Icons.expand_less : Icons.expand_more),
+          trailing: Icon(
+            country.open
+                ? CupertinoIcons.chevron_up
+                : CupertinoIcons.chevron_down,
+          ),
         ),
       ),
     );
   }
-
-  /// The three buttons beside the Subscriptions search share one line of a
-  /// narrow window.
-  static const _toolbarButtonPadding = EdgeInsets.symmetric(horizontal: 12);
 
   // A running test turns the button into one that cancels it. The
   // Subscriptions page names its button; Home has room for an icon only.
@@ -2554,7 +2541,6 @@ extension _HomePages on _ElarniHomeState {
               message: l10n.cancelTests,
               child: OutlinedButton.icon(
                 key: cancelKey,
-                style: OutlinedButton.styleFrom(padding: _toolbarButtonPadding),
                 onPressed: _busy ? null : _cancelPings,
                 icon: const Icon(CupertinoIcons.stop_fill, size: 16),
                 label: Text(l10n.cancel),
@@ -2564,9 +2550,8 @@ extension _HomePages on _ElarniHomeState {
               message: startTip,
               child: OutlinedButton.icon(
                 key: startKey,
-                style: OutlinedButton.styleFrom(padding: _toolbarButtonPadding),
                 onPressed: start,
-                icon: const Icon(CupertinoIcons.gauge, size: 17),
+                icon: const Icon(CupertinoIcons.gauge, size: 18),
                 label: Text(l10n.testAll),
               ),
             );
@@ -2582,7 +2567,7 @@ extension _HomePages on _ElarniHomeState {
             key: startKey,
             tooltip: startTip,
             onPressed: start,
-            icon: const Icon(CupertinoIcons.gauge, size: 20),
+            icon: const Icon(CupertinoIcons.gauge, size: 18),
           );
   }
 
@@ -2660,7 +2645,7 @@ extension _HomePages on _ElarniHomeState {
           value: action,
           enabled: !_busy,
           child: Text(
-            action == 'account' ? l10n.accountDetails : l10n.providerSupport,
+            action == 'account' ? l10n.accountDetails : l10n.contactProvider,
           ),
         ),
       if (!group.isLocal && group.metadata['hideURL'] != true)
@@ -2850,7 +2835,6 @@ extension _HomePages on _ElarniHomeState {
         child: OutlinedButton.icon(
           key: const Key('subscription-favorites'),
           style: OutlinedButton.styleFrom(
-            padding: _toolbarButtonPadding,
             backgroundColor: _subscriptionFavorites
                 ? scheme.primary.withValues(alpha: .14)
                 : null,
@@ -2861,7 +2845,7 @@ extension _HomePages on _ElarniHomeState {
             _subscriptionFavorites
                 ? CupertinoIcons.star_fill
                 : CupertinoIcons.star,
-            size: 16,
+            size: 18,
           ),
           label: Text(l10n.filterFavorites),
         ),
@@ -2942,14 +2926,14 @@ extension _HomePages on _ElarniHomeState {
               onPressed: _busy
                   ? null
                   : () => _openProviderLink(group.id, 'support'),
-              child: Text(l10n.settingsGroupSupport),
+              child: Text(l10n.contactProvider),
             ),
           if (!group.isLocal)
             IconButton(
               key: ValueKey('refresh-subscription:${group.id}'),
               tooltip: l10n.refreshNamed(group.name),
               onPressed: _busy ? null : () => _refreshSubscription(group.id),
-              icon: const Icon(CupertinoIcons.arrow_clockwise, size: 19),
+              icon: const Icon(CupertinoIcons.arrow_clockwise, size: 18),
             ),
           _subscriptionActions(group),
         ],
@@ -3178,7 +3162,6 @@ extension _HomePages on _ElarniHomeState {
         : ExcludeFocus(
             child: AbsorbPointer(
               child: OutlinedButton(
-                style: OutlinedButton.styleFrom(padding: _toolbarButtonPadding),
                 onPressed: widget.desktop.saving ? null : () {},
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -3280,23 +3263,25 @@ extension _HomePages on _ElarniHomeState {
         Wrap(
           spacing: 8,
           runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            for (final entry in {
-              'all': l10n.filterAll,
-              'favorites': l10n.filterFavorites,
-              'country': l10n.filterByCountry,
-            }.entries)
-              ChoiceChip(
-                label: Text(entry.value),
-                selected: _nodeFilter == entry.key,
-                onSelected: (_) {
-                  _set(() => _nodeFilter = entry.key);
-                  // These lists show servers that the groups of All may hide,
-                  // and opening a group is what tests a server.
-                  if (entry.key == 'favorites' || entry.key == 'country')
-                    _pingOpened(_shownServers());
-                },
-              ),
+            SegmentSwitch<String>(
+              keyPrefix: 'server-filter',
+              segments: [
+                (value: 'all', label: l10n.filterAll),
+                (value: 'favorites', label: l10n.filterFavorites),
+                (value: 'country', label: l10n.filterByCountry),
+              ],
+              selected: _nodeFilter,
+              reselect: true,
+              onSelected: (value) {
+                _set(() => _nodeFilter = value);
+                // These lists show servers that the groups of All may hide,
+                // and opening a group is what tests a server.
+                if (value == 'favorites' || value == 'country')
+                  _pingOpened(_shownServers());
+              },
+            ),
             if (_locationFilter case final location?)
               InputChip(
                 key: const Key('server-location-chip'),
@@ -3349,17 +3334,27 @@ extension _HomePages on _ElarniHomeState {
 
   Widget _homeContent(String memory, String activity) {
     final scheme = Theme.of(context).colorScheme;
-    Widget monitoring() => Padding(
-      padding: const EdgeInsets.all(24),
-      child: Text(
-        '${l10n.runtime}: ${_metrics['backend'] ?? 'disconnected'} · ${_metrics['state'] ?? 'unavailable'}\n$memory\n$activity',
-        style: TextStyle(
-          color: scheme.onSurfaceVariant,
-          fontSize: 12,
-          height: 1.5,
+    Widget monitoring() {
+      final backend = switch (_metrics['backend']) {
+        null || 'none' => l10n.stateDisconnected,
+        'xrayTun' || 'nativeTun2Proxy' => l10n.systemWideVpn,
+        'xrayProxy' =>
+          _settings.systemProxy ? l10n.systemProxy : l10n.localProxyOnly,
+        final other => '$other',
+      };
+      final state = _connectionStateLabel(_metrics['state']);
+      return Padding(
+        padding: const EdgeInsets.all(24),
+        child: Text(
+          '${l10n.runtime}: $backend · $state\n$memory\n$activity',
+          style: TextStyle(
+            color: scheme.onSurfaceVariant,
+            fontSize: 12,
+            height: 1.5,
+          ),
         ),
-      ),
-    );
+      );
+    }
     // Marking from Home catches the moment a problem shows.
     Widget recording() => Wrap(
       alignment: WrapAlignment.center,
@@ -3372,7 +3367,7 @@ extension _HomePages on _ElarniHomeState {
         ),
         TextButton.icon(
           onPressed: _markRecording,
-          icon: const Icon(Icons.flag_outlined, size: 18),
+          icon: const Icon(CupertinoIcons.flag, size: 18),
           label: Text(l10n.markProblem),
         ),
       ],

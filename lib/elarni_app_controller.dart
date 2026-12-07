@@ -98,6 +98,7 @@ extension _HomeController on _ElarniHomeState {
     final confirmed = await _showEditorDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
         title: Text(l10n.resetElarniQuestion),
         content: SizedBox(width: 460, child: Text(l10n.resetElarniBody)),
         actions: [
@@ -105,7 +106,7 @@ extension _HomeController on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.reset),
           ),
@@ -382,10 +383,7 @@ extension _HomeController on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(context).colorScheme.error,
-            ),
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.allowWithoutLogin),
           ),
@@ -1363,7 +1361,7 @@ extension _HomeController on _ElarniHomeState {
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
+            ElarniDangerButton(
               onPressed: () => Navigator.pop(context, true),
               child: Text(l10n.continueAction),
             ),
@@ -1470,7 +1468,7 @@ extension _HomeController on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.repair),
           ),
@@ -1581,9 +1579,11 @@ extension _HomeController on _ElarniHomeState {
         context: context,
         builder: (context) => AlertDialog(
           title: Text(l10n.approveUnsafeSubscription),
+          scrollable: true,
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 6,
             children: [
               for (final risk in warning.risks) Text(_riskMessage(risk)),
               // What the approval is for: each address this download goes to.
@@ -1600,7 +1600,7 @@ extension _HomeController on _ElarniHomeState {
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
+            ElarniDangerButton(
               onPressed: () => Navigator.pop(context, true),
               child: Text(l10n.continueAction),
             ),

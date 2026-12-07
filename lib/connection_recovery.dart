@@ -1,10 +1,94 @@
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 
 import 'connection_support.dart';
 import 'elarni_widgets.dart';
 import 'server_locations.dart';
-import 'tunnel_channel.dart';
 import 'strings.dart';
+import 'tunnel_channel.dart';
+
+const defaultRecoveryPrimaryTarget = AutomationTarget(
+  id: 'target1',
+  url: 'https://www.gstatic.com/generate_204',
+  expectedStatus: 204,
+  expectedBody: '',
+);
+const defaultRecoverySecondTarget = AutomationTarget(
+  id: 'target2',
+  url: 'https://cp.cloudflare.com/generate_204',
+  expectedStatus: 204,
+  expectedBody: '',
+);
+
+String _host(String url) {
+  final h = Uri.tryParse(url)?.host.toLowerCase() ?? '';
+  return h.endsWith('.') ? h.substring(0, h.length - 1) : h;
+}
+
+bool _sameTarget(AutomationTarget a, AutomationTarget b) =>
+    a.url == b.url &&
+    a.expectedStatus == b.expectedStatus &&
+    a.expectedBody == b.expectedBody;
+
+bool recoveryTargetsAreAutomatic(List<AutomationTarget> saved) =>
+    saved.isEmpty ||
+    (_sameTarget(saved.first, defaultRecoveryPrimaryTarget) &&
+        (saved.length == 1 ||
+            (saved.length == 2 &&
+                _sameTarget(saved[1], defaultRecoverySecondTarget))));
+
+bool _keepsSavedSecond(String primaryUrl, List<AutomationTarget> saved) {
+  if (recoveryTargetsAreAutomatic(saved) || saved.length < 2) return false;
+  final savedHost = _host(saved[1].url);
+  return savedHost.isNotEmpty && savedHost != _host(primaryUrl);
+}
+
+AutomationTarget _target(
+  String id,
+  String url, [
+  int status = 204,
+  String body = '',
+]) => AutomationTarget(
+  id: id,
+  url: url,
+  expectedStatus: status,
+  expectedBody: body,
+);
+
+AutomationTarget _withId(String id, AutomationTarget t) =>
+    _target(id, t.url, t.expectedStatus, t.expectedBody);
+
+List<AutomationTarget> resolveRecoveryTargets({
+  required bool ownAddress,
+  AutomationTarget? typedTarget,
+  List<AutomationTarget> savedTargets = const [],
+  required bool hasBackups,
+}) {
+  if (!ownAddress) {
+    return [
+      defaultRecoveryPrimaryTarget,
+      if (hasBackups) defaultRecoverySecondTarget,
+    ];
+  }
+  final primary = _withId(
+    'target1',
+    typedTarget ?? defaultRecoveryPrimaryTarget,
+  );
+  if (_keepsSavedSecond(primary.url, savedTargets)) {
+    return [primary, _withId('target2', savedTargets[1])];
+  }
+  if (!hasBackups) return [primary];
+  final second = _host(primary.url) == 'cp.cloudflare.com'
+      ? defaultRecoveryPrimaryTarget
+      : defaultRecoverySecondTarget;
+  return [primary, _withId('target2', second)];
+}
+
+Column _col(List<Widget> children) => Column(
+  mainAxisSize: MainAxisSize.min,
+  crossAxisAlignment: CrossAxisAlignment.start,
+  children: children,
+);
 
 class ConnectionRecoveryDialog extends StatefulWidget {
   const ConnectionRecoveryDialog({
@@ -25,139 +109,157 @@ class ConnectionRecoveryDialog extends StatefulWidget {
 }
 
 class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
-  late String _mode;
-  late final List<String> _nodes;
-  late final List<TextEditingController> _urls, _statuses, _bodies;
-  bool _saving = false;
+  late bool _enabled, _fastest, _ownAddress;
+  late final List<String> _backups;
+  late final List<AutomationTarget> _savedTargets;
+  late final TextEditingController _url, _status, _body;
+  bool _checksExpanded = false, _saving = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
     final config = widget.snapshot['configuration'] as Map? ?? {};
-    _mode = config['enabled'] != true
-        ? 'off'
-        : const {'fixed', 'lowestLatency'}.contains(config['policy'])
-        ? config['policy'] as String
-        : 'orderedFallback';
+    final policy = config['policy'];
+    _enabled = config['enabled'] == true;
+    _fastest = policy == 'lowestLatency';
     final available = {
-      for (final group in widget.groups) ...group.nodes.map((n) => n.id),
+      for (final g in widget.groups) ...g.nodes.map((n) => n.id),
     };
-    _nodes = [
-      widget.selectedId,
-      ...((config['nodeIDs'] as List?) ?? []).whereType<String>().where(
-        (id) => id != widget.selectedId && available.contains(id),
-      ),
+    final seen = {widget.selectedId};
+    _backups = [
+      if (policy != 'fixed')
+        for (final id
+            in ((config['nodeIDs'] as List?) ?? []).whereType<String>())
+          if (available.contains(id) && seen.add(id)) id,
     ];
-    final targets = ((config['targets'] as List?) ?? [])
-        .whereType<Map>()
-        .toList();
-    _urls = List.generate(
-      2,
-      (i) => TextEditingController(
-        text: i < targets.length
-            ? targets[i]['url'] as String? ?? ''
-            : i == 0
-            ? 'https://www.gstatic.com/generate_204'
-            : '',
-      ),
-    );
-    _statuses = List.generate(
-      2,
-      (i) => TextEditingController(
-        text: i < targets.length
-            ? '${targets[i]['expectedStatus'] ?? 204}'
-            : '204',
-      ),
-    );
-    _bodies = List.generate(
-      2,
-      (i) => TextEditingController(
-        text: i < targets.length
-            ? targets[i]['expectedBody'] as String? ?? ''
-            : '',
-      ),
-    );
+    final raw = ((config['targets'] as List?) ?? []).whereType<Map>().toList();
+    _savedTargets = [
+      for (final (i, m) in raw.indexed)
+        _target(
+          'target${i + 1}',
+          m['url'] as String? ?? '',
+          (m['expectedStatus'] as num?)?.toInt() ?? 204,
+          m['expectedBody'] as String? ?? '',
+        ),
+    ];
+    _ownAddress = !recoveryTargetsAreAutomatic(_savedTargets);
+    final first = _ownAddress ? _savedTargets.first : null;
+    _url = TextEditingController(text: first?.url ?? '')
+      ..addListener(_onUrlChanged);
+    _status = TextEditingController(text: '${first?.expectedStatus ?? 204}');
+    _body = TextEditingController(text: first?.expectedBody ?? '');
   }
+
+  void _onUrlChanged() => setState(() {});
 
   @override
   void dispose() {
-    for (final controller in [..._urls, ..._statuses, ..._bodies]) {
-      controller.dispose();
-    }
+    _url
+      ..removeListener(_onUrlChanged)
+      ..dispose();
+    _status.dispose();
+    _body.dispose();
     super.dispose();
   }
 
+  List<AutomationTarget> _ownTargets(
+    String url, [
+    int status = 204,
+    String body = '',
+  ]) => resolveRecoveryTargets(
+    ownAddress: true,
+    typedTarget: _target('target1', url, status, body),
+    savedTargets: _savedTargets,
+    hasBackups: _backups.isNotEmpty,
+  );
+
+  String? _secondCheckNote() {
+    final primaryUrl = _url.text.trim();
+    final targets = _ownTargets(primaryUrl);
+    if (targets.length < 2) return null;
+    final host = _host(targets[1].url);
+    return _keepsSavedSecond(primaryUrl, _savedTargets)
+        ? l10n.recoverySecondCheckSaved(host)
+        : l10n.recoverySecondCheckAuto(host);
+  }
+
+  void _moveBackup(int i, int delta) {
+    final to = i + delta;
+    if (to < 0 || to >= _backups.length) return;
+    setState(() => _backups.insert(to, _backups.removeAt(i)));
+  }
+
+  void _update(VoidCallback fn) => setState(() {
+    fn();
+    _error = null;
+  });
+
+  Future<void> _pickBackups() async {
+    final result = await _showBackupPicker(context, widget.groups, {
+      widget.selectedId,
+      ..._backups,
+    });
+    if (result != null && result.isNotEmpty && mounted) {
+      _update(() => _backups.addAll(result));
+    }
+  }
+
   Future<void> _save() async {
-    final targets = <AutomationTarget>[];
-    if (_mode != 'off') {
-      for (var i = 0; i < 2; i++) {
-        final text = _urls[i].text.trim();
-        if (text.isEmpty && i == 1 && _mode == 'fixed') continue;
-        final url = Uri.tryParse(text);
-        final status = int.tryParse(_statuses[i].text);
-        if (url == null ||
-            !{'https', 'http'}.contains(url.scheme) ||
-            url.host.isEmpty ||
-            url.userInfo.isNotEmpty ||
-            url.hasFragment ||
-            status == null ||
-            status < 200 ||
-            status > 299) {
-          setState(() => _error = l10n.recoveryTargetInvalid(i + 1));
-          return;
-        }
-        if (targets.any(
-          (target) =>
-              Uri.parse(target.url).host.toLowerCase() ==
-              url.host.toLowerCase(),
-        )) {
-          setState(() => _error = l10n.recoveryTargetsSameHost);
-          return;
-        }
-        targets.add(
-          AutomationTarget(
-            id: 'target${i + 1}',
-            url: text,
-            expectedStatus: status,
-            expectedBody: _bodies[i].text,
-          ),
-        );
-      }
-      if (_mode != 'fixed' && _nodes.length < 2) {
-        setState(() => _error = l10n.recoveryChooseBackup);
+    List<AutomationTarget> targets = const [];
+    if (_enabled && !_ownAddress) {
+      targets = resolveRecoveryTargets(
+        ownAddress: false,
+        hasBackups: _backups.isNotEmpty,
+      );
+    } else if (_enabled) {
+      final text = _url.text.trim();
+      final url = Uri.tryParse(text);
+      final status = int.tryParse(_status.text.trim());
+      if (url == null ||
+          !{'https', 'http'}.contains(url.scheme) ||
+          _host(text).isEmpty ||
+          url.userInfo.isNotEmpty ||
+          url.hasFragment ||
+          status == null ||
+          status < 200 ||
+          status > 299) {
+        setState(() {
+          _checksExpanded = true;
+          _error = l10n.recoveryTargetInvalid(1);
+        });
         return;
       }
+      targets = _ownTargets(text, status, _body.text);
     }
-    setState(() {
-      _saving = true;
-      _error = null;
-    });
-    final nodeIds = _mode == 'fixed' || _mode == 'off'
-        ? [widget.selectedId]
-        : List.of(_nodes);
+    _update(() => _saving = true);
+    final hasBackups = _enabled && _backups.isNotEmpty;
+    final nodeIds = hasBackups
+        ? [widget.selectedId, ..._backups]
+        : [widget.selectedId];
     final nodes = {
-      for (final group in widget.groups)
-        for (final node in group.nodes) node.id: node,
+      for (final g in widget.groups)
+        for (final n in g.nodes) n.id: n,
     };
     try {
       await widget.save(
         AutomationConfiguration(
-          enabled: _mode != 'off',
-          policy: AutomationSelectionPolicy.values.byName(
-            _mode == 'off' ? 'fixed' : _mode,
-          ),
+          enabled: _enabled,
+          policy: !hasBackups
+              ? AutomationSelectionPolicy.fixed
+              : _fastest
+              ? AutomationSelectionPolicy.lowestLatency
+              : AutomationSelectionPolicy.orderedFallback,
           subscriptionId: widget.groups
               .firstWhere(
-                (group) => group.nodes.any((n) => n.id == widget.selectedId),
+                (g) => g.nodes.any((n) => n.id == widget.selectedId),
                 orElse: () => widget.groups.first,
               )
               .id,
           nodeIds: nodeIds,
           russianEntryNodeIds: [
             for (final id in nodeIds)
-              if (nodes[id] case final node?
-                  when ServerLocation.isRussianEntry(node))
+              if (nodes[id] case final n? when ServerLocation.isRussianEntry(n))
                 id,
           ],
           targets: targets,
@@ -165,160 +267,365 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
       );
       if (mounted) Navigator.pop(context);
     } on Object catch (error) {
-      if (mounted)
+      if (mounted) {
         setState(() => _error = ConnectionIssue.from(error).description);
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
 
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(l10n.connectionRecovery),
-    scrollable: true,
-    content: SizedBox(
-      width: 500,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(l10n.recoveryIntro),
-          const SizedBox(height: 16),
-          ElarniSelect<String>(
-            key: const Key('recovery-mode'),
-            value: _mode,
-            isExpanded: true,
-            label: l10n.recovery,
-            items: [
-              DropdownMenuItem(value: 'off', child: Text(l10n.off)),
-              DropdownMenuItem(
-                value: 'fixed',
-                child: Text(l10n.recoveryReconnectThisServer),
+  Widget _card(List<Widget> children) => Card(
+    clipBehavior: Clip.antiAlias,
+    child: Column(mainAxisSize: MainAxisSize.min, children: children),
+  );
+
+  Widget _badge(ColorScheme s, String text, {bool muted = false}) =>
+      CircleAvatar(
+        radius: 12,
+        backgroundColor: muted ? s.surfaceContainerHighest : s.primary,
+        foregroundColor: muted ? s.onSurfaceVariant : s.onPrimary,
+        child: Text(
+          text,
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+        ),
+      );
+
+  Widget _planCard(ColorScheme s, TextStyle? subtle, bool unsupported) {
+    final info = {
+      for (final g in widget.groups)
+        for (final n in g.nodes) n.id: (n.name, g.name),
+    };
+    final selected = info[widget.selectedId]?.$1 ?? widget.selectedId;
+    IconButton btn(String k, String tip, IconData i, VoidCallback? fn) =>
+        IconButton(
+          key: ValueKey(k),
+          tooltip: tip,
+          icon: Icon(i, size: 18),
+          onPressed: fn,
+        );
+    return _card([
+      ListTile(
+        leading: _badge(s, '1'),
+        title: Text(l10n.recoveryReconnectTo(selected)),
+        subtitle: Text(l10n.recoverySelectedServer, style: subtle),
+      ),
+      for (final (i, id) in _backups.indexed) ...[
+        const Divider(height: 1),
+        ListTile(
+          leading: _badge(s, '${i + 2}'),
+          title: Text(l10n.recoveryThenTry(info[id]?.$1 ?? id)),
+          subtitle: info[id] == null ? null : Text(info[id]!.$2, style: subtle),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              btn(
+                'backup-up:$id',
+                l10n.moveGroupUp,
+                CupertinoIcons.arrow_up,
+                _saving || i == 0 ? null : () => _moveBackup(i, -1),
               ),
-              DropdownMenuItem(
-                value: 'orderedFallback',
-                child: Text(l10n.recoveryUseAllowedBackups),
+              btn(
+                'backup-down:$id',
+                l10n.moveGroupDown,
+                CupertinoIcons.arrow_down,
+                _saving || i == _backups.length - 1
+                    ? null
+                    : () => _moveBackup(i, 1),
               ),
-              DropdownMenuItem(
-                value: 'lowestLatency',
-                child: Text(l10n.lowestLatency),
+              btn(
+                'backup-remove:$id',
+                l10n.recoveryRemoveBackup,
+                CupertinoIcons.xmark,
+                _saving ? null : () => setState(() => _backups.removeAt(i)),
               ),
             ],
-            onChanged: _saving
-                ? null
-                : (value) => setState(() => _mode = value!),
           ),
-          if (widget.snapshot['policySupported'] == false) ...[
-            const SizedBox(height: 12),
-            Text(ConnectionIssue.forCode('unsupportedPolicy').description),
-          ] else if (widget.snapshot['checksSupported'] == false) ...[
-            const SizedBox(height: 12),
-            Text(l10n.recoveryBackupsWithoutChecks),
-          ],
-          if (_mode == 'orderedFallback' || _mode == 'lowestLatency') ...[
-            const SizedBox(height: 16),
-            Text(
-              _mode == 'orderedFallback'
-                  ? l10n.recoveryOrderedHelp
-                  : l10n.recoveryLatencyHelp,
-            ),
-            for (final group in widget.groups)
-              // Recovery runs VPN servers only; a Telegram proxy fails on save.
-              if (group.nodes
-                      .where((n) => n.id != widget.selectedId && n.isVPN)
-                      .toList()
-                  case final nodes when nodes.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                Text(group.name, style: Theme.of(context).textTheme.labelLarge),
-                for (final node in nodes)
-                  CheckboxListTile(
-                    key: ValueKey('backup:${node.id}'),
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(node.name),
-                    subtitle: _nodes.contains(node.id)
-                        ? Text(
-                            l10n.recoveryBackupNumber(_nodes.indexOf(node.id)),
-                          )
-                        : null,
-                    value: _nodes.contains(node.id),
-                    onChanged: _saving
-                        ? null
-                        : (value) => setState(() {
-                            if (value == true) {
-                              _nodes.add(node.id);
-                            } else {
-                              _nodes.remove(node.id);
-                            }
-                          }),
-                  ),
-              ],
-            const SizedBox(height: 8),
-            Text(
-              l10n.recoveryTcpFirstHelp,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ],
-          if (_mode != 'off') ...[
-            const SizedBox(height: 16),
-            Text(l10n.recoveryChecksHelp),
-            for (var i = 0; i < 2; i++) ...[
-              const SizedBox(height: 12),
-              TextField(
-                key: ValueKey('recovery-url:$i'),
-                controller: _urls[i],
-                enabled: !_saving,
-                decoration: InputDecoration(
-                  labelText: i == 0 ? l10n.checkUrl : l10n.secondCheckUrl,
-                  helperText: i == 1 ? l10n.recoverySecondUrlOptional : null,
-                  helperMaxLines: 2,
-                ),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _statuses[i],
-                enabled: !_saving,
-                keyboardType: TextInputType.number,
-                decoration: InputDecoration(labelText: l10n.expectedHttpStatus),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _bodies[i],
-                enabled: !_saving,
-                decoration: InputDecoration(
-                  labelText: l10n.expectedResponseBodyOptional,
-                ),
-              ),
-            ],
-          ],
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 16),
-              child: Semantics(
-                liveRegion: true,
-                child: Text(
-                  _error!,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
-                ),
-              ),
-            ),
+        ),
+      ],
+      const Divider(height: 1),
+      ListTile(
+        key: const Key('recovery-add-backup'),
+        enabled: !_saving && !unsupported,
+        tileColor: s.surfaceContainerLow,
+        leading: _badge(s, '+', muted: true),
+        title: Text(
+          l10n.recoveryAddBackup,
+          style: TextStyle(
+            color: unsupported
+                ? s.onSurface.withValues(alpha: 0.38)
+                : s.primary,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        onTap: _saving || unsupported ? null : _pickBackups,
+      ),
+      if (_backups.isNotEmpty) ...[
+        const Divider(height: 1),
+        ListTile(
+          leading: _badge(s, '!', muted: true),
+          title: Text(
+            l10n.recoveryIfNoneWorks,
+            style: TextStyle(color: s.onSurfaceVariant),
+          ),
+        ),
+      ],
+    ]);
+  }
+
+  Widget _ownFields(TextStyle? subtle) {
+    final secondNote = _secondCheckNote();
+    Widget field(
+      TextEditingController c,
+      String label, [
+      String? key,
+      TextInputType? type,
+    ]) => ElarniField(
+      label: label,
+      child: TextField(
+        key: key == null ? null : ValueKey(key),
+        controller: c,
+        enabled: !_saving,
+        keyboardType: type,
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+      child: _col([
+        field(_url, l10n.checkUrl, 'recovery-url:0'),
+        const SizedBox(height: 8),
+        field(
+          _status,
+          l10n.expectedHttpStatus,
+          'recovery-status:0',
+          TextInputType.number,
+        ),
+        const SizedBox(height: 8),
+        field(_body, l10n.expectedResponseBody),
+        if (secondNote != null) ...[
+          const SizedBox(height: 10),
+          Text(secondNote, style: subtle),
+        ],
+      ]),
+    );
+  }
+
+  Widget _checksCard(TextStyle? subtle) => _card([
+    ListTile(
+      key: const Key('recovery-checks'),
+      title: Text(l10n.recoveryHowChecked),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            _ownAddress ? l10n.recoveryCheckOwnAddress : l10n.automatic,
+            style: subtle,
+          ),
+          const SizedBox(width: 4),
+          Icon(
+            _checksExpanded
+                ? CupertinoIcons.chevron_up
+                : CupertinoIcons.chevron_down,
+          ),
         ],
       ),
+      onTap: () => setState(() => _checksExpanded = !_checksExpanded),
     ),
-    actions: [
-      TextButton(
-        onPressed: _saving ? null : () => Navigator.pop(context),
-        child: Text(l10n.cancel),
-      ),
-      FilledButton(
-        onPressed:
-            _saving ||
-                (_mode != 'off' &&
-                    _mode != 'fixed' &&
-                    widget.snapshot['policySupported'] == false)
-            ? null
-            : _save,
-        child: Text(_saving ? l10n.savingEllipsis : l10n.save),
+    if (_checksExpanded) ...[
+      const Divider(height: 1),
+      RadioGroup<bool>(
+        groupValue: _ownAddress,
+        onChanged: _saving
+            ? (_) {}
+            : (v) {
+                if (v != null) _update(() => _ownAddress = v);
+              },
+        child: _col([
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: _col([
+              ElarniRadioTile<bool>(
+                key: const Key('recovery-check-auto'),
+                value: false,
+                enabled: !_saving,
+                title: l10n.automatic,
+                subtitle: _backups.isEmpty
+                    ? l10n.recoveryCheckAutoSingle
+                    : l10n.recoveryCheckAutoPair,
+              ),
+              ElarniRadioTile<bool>(
+                key: const Key('recovery-check-own'),
+                value: true,
+                enabled: !_saving,
+                title: l10n.recoveryCheckOwnAddress,
+              ),
+            ]),
+          ),
+          if (_ownAddress) _ownFields(subtle),
+        ]),
       ),
     ],
+  ]);
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final s = theme.colorScheme;
+    final subtle = theme.textTheme.bodySmall?.copyWith(
+      color: s.onSurfaceVariant,
+    );
+    final policyUnsupported = widget.snapshot['policySupported'] == false;
+    final note = policyUnsupported
+        ? ConnectionIssue.forCode('unsupportedPolicy').description
+        : widget.snapshot['checksSupported'] == false
+        ? l10n.recoveryBackupsWithoutChecks
+        : null;
+
+    return AlertDialog(
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 548),
+      title: Text(l10n.connectionRecovery),
+      scrollable: true,
+      content: SizedBox(
+        width: 500,
+        child: _col([
+          ElarniSwitchTile(
+            key: const Key('recovery-enabled'),
+            contentPadding: EdgeInsets.zero,
+            title: Text(l10n.recoveryRestoreAutomatically),
+            subtitle: Text(l10n.recoveryStopCancels),
+            value: _enabled,
+            onChanged: _saving ? null : (v) => _update(() => _enabled = v),
+          ),
+          if (note != null) ...[
+            const SizedBox(height: 12),
+            DetailNotice(
+              icon: CupertinoIcons.exclamationmark_triangle,
+              title: note,
+              warning: true,
+            ),
+          ],
+          if (_enabled) ...[
+            const SizedBox(height: 16),
+            Text(l10n.recoveryIfDrops, style: elarniGroupStyle(context)),
+            const SizedBox(height: 8),
+            _planCard(s, subtle, policyUnsupported),
+            if (_backups.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              ElarniSwitchTile(
+                key: const Key('recovery-fastest'),
+                contentPadding: EdgeInsets.zero,
+                title: Text(l10n.recoveryUseFastestBackup),
+                value: _fastest,
+                onChanged: _saving
+                    ? null
+                    : (v) => setState(() => _fastest = v),
+              ),
+              Text(l10n.recoveryTcpFirstHelp, style: subtle),
+            ],
+            const SizedBox(height: 16),
+            _checksCard(subtle),
+          ],
+          if (_error != null) ...[
+            const SizedBox(height: 16),
+            Semantics(
+              liveRegion: true,
+              child: Text(_error!, style: TextStyle(color: s.error)),
+            ),
+          ],
+        ]),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+        FilledButton(
+          onPressed:
+              _saving || (_enabled && _backups.isNotEmpty && policyUnsupported)
+              ? null
+              : _save,
+          child: Text(_saving ? l10n.savingEllipsis : l10n.save),
+        ),
+      ],
+    );
+  }
+}
+
+Future<List<String>?> _showBackupPicker(
+  BuildContext context,
+  List<SubscriptionGroup> groups,
+  Set<String> excluded,
+) {
+  var query = '';
+  final picked = <String>[];
+  return showDialog<List<String>>(
+    context: context,
+    builder: (context) => StatefulBuilder(
+      builder: (context, setDialog) {
+        final q = query.trim().toLowerCase();
+        final sections = [
+          for (final g in groups)
+            // Recovery runs VPN servers only; a Telegram proxy fails on save.
+            if (g.nodes
+                    .where(
+                      (n) =>
+                          n.isVPN &&
+                          !excluded.contains(n.id) &&
+                          (q.isEmpty ||
+                              n.name.toLowerCase().contains(q) ||
+                              g.name.toLowerCase().contains(q)),
+                    )
+                    .toList()
+                case final nodes when nodes.isNotEmpty)
+              (g.name, nodes),
+        ];
+        return AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
+          title: Text(l10n.recoveryAddBackup),
+          scrollable: true,
+          content: SizedBox(
+            width: 460,
+            child: _col([
+              TextField(
+                key: const Key('recovery-backup-search'),
+                onChanged: (v) => setDialog(() => query = v),
+                decoration: InputDecoration(
+                  hintText: l10n.searchServers,
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 18),
+                ),
+              ),
+              if (sections.isEmpty) ...[
+                const SizedBox(height: 16),
+                Text(l10n.noMatchingServers),
+              ],
+              for (final (name, nodes) in sections) ...[
+                const SizedBox(height: 12),
+                Text(name, style: elarniGroupStyle(context)),
+                for (final n in nodes)
+                  CheckboxListTile(
+                    key: ValueKey('backup:${n.id}'),
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(n.name),
+                    value: picked.contains(n.id),
+                    onChanged: (v) => setDialog(
+                      () => v == true ? picked.add(n.id) : picked.remove(n.id),
+                    ),
+                  ),
+              ],
+            ]),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(l10n.cancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, List.of(picked)),
+              child: Text(l10n.done),
+            ),
+          ],
+        );
+      },
+    ),
   );
 }

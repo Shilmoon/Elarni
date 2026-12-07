@@ -347,69 +347,81 @@ class AppLocalizationsRu extends AppLocalizations {
   String get cancel => 'Отмена';
 
   @override
-  String get expectedResponseBodyOptional =>
-      'Ожидаемое тело ответа (необязательно)';
-
-  @override
   String get expectedHttpStatus => 'Ожидаемый HTTP-статус';
 
   @override
-  String get recoverySecondUrlOptional =>
-      'Необязательно для восстановления того же сервера';
-
-  @override
   String get checkUrl => 'Адрес проверки';
-
-  @override
-  String get secondCheckUrl => 'Второй адрес проверки';
-
-  @override
-  String get recoveryChecksHelp =>
-      'Пока восстановление включено, проверки соединения отправляют через подключение небольшой запрос. Выбирайте надёжные адреса с предсказуемым ответом. Для резервных серверов нужны два разных хоста проверки.';
 
   @override
   String get recoveryTcpFirstHelp =>
       'Когда сервер на UDP или на порту, отличном от 443, перестаёт отвечать, первыми идут резервные на TCP 443. Если проходят только серверы с российским входом, первыми идут они.';
 
   @override
-  String recoveryBackupNumber(Object number) {
-    return 'Резервный $number';
-  }
-
-  @override
-  String get recoveryLatencyHelp =>
-      'Разрешённые серверы из любой подписки для сравнения. Восстановление берёт самый быстрый рабочий и переключается только при заметном улучшении. Если выбрать другой сервер вручную, он станет основным, а эти серверы останутся.';
-
-  @override
-  String get recoveryOrderedHelp =>
-      'Разрешённые резервные серверы из любой подписки пробуются в порядке, в котором вы их выбрали. Если выбрать другой сервер вручную, он станет основным, а эти резервные останутся.';
-
-  @override
   String get lowestLatency => 'Наименьшая задержка';
-
-  @override
-  String get recoveryUseAllowedBackups => 'Использовать разрешённые резервные';
-
-  @override
-  String get recoveryReconnectThisServer => 'Переподключаться к этому серверу';
-
-  @override
-  String get recovery => 'Восстановление';
-
-  @override
-  String get recoveryIntro =>
-      'Выбранный сервер остаётся выбранным. Переход на резервный сервер требует вашего разрешения ниже. «Стоп» отменяет восстановление.';
 
   @override
   String get connectionRecovery => 'Восстановление подключения';
 
   @override
-  String get recoveryChooseBackup =>
-      'Выберите хотя бы один разрешённый резервный сервер.';
+  String get recoveryRestoreAutomatically =>
+      'Восстанавливать подключение автоматически';
 
   @override
-  String get recoveryTargetsSameHost =>
-      'Используйте два разных хоста проверки, чтобы результаты были независимыми.';
+  String get recoveryStopCancels => 'Остановка всегда отменяет восстановление.';
+
+  @override
+  String get recoveryIfDrops => 'Если подключение пропадёт';
+
+  @override
+  String recoveryReconnectTo(String server) {
+    return 'Переподключиться к $server';
+  }
+
+  @override
+  String get recoverySelectedServer => 'Выбранный вами сервер';
+
+  @override
+  String recoveryThenTry(String server) {
+    return 'Затем попробовать $server';
+  }
+
+  @override
+  String get recoveryAddBackup => 'Добавить резервный сервер';
+
+  @override
+  String get recoveryIfNoneWorks =>
+      'Если ни один не заработает, Elarni остановится и сообщит вам';
+
+  @override
+  String get recoveryUseFastestBackup =>
+      'Использовать самый быстрый резервный сервер вместо этого порядка';
+
+  @override
+  String get recoveryHowChecked => 'Как проверяется подключение';
+
+  @override
+  String get recoveryCheckAutoSingle =>
+      'Небольшой запрос к Google через подключение.';
+
+  @override
+  String get recoveryCheckAutoPair =>
+      'Небольшие запросы к Google и Cloudflare через подключение. Сервер заменяется, только когда не отвечают оба.';
+
+  @override
+  String get recoveryCheckOwnAddress => 'Свой адрес';
+
+  @override
+  String recoverySecondCheckAuto(String host) {
+    return 'Вторая проверка, добавлена автоматически: $host';
+  }
+
+  @override
+  String recoverySecondCheckSaved(String host) {
+    return 'Вторая проверка: $host';
+  }
+
+  @override
+  String get recoveryRemoveBackup => 'Убрать';
 
   @override
   String recoveryTargetInvalid(Object number) {
@@ -559,7 +571,7 @@ class AppLocalizationsRu extends AppLocalizations {
   String get importFromQrImage => 'Из изображения QR';
 
   @override
-  String get importFromClipboard => 'Из буфера обмена';
+  String get importFromClipboard => 'Вставить из буфера обмена';
 
   @override
   String get importFromFile => 'Из файла';
@@ -715,6 +727,9 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get backToApps => 'Назад к приложениям';
+
+  @override
+  String get backToAddApps => 'Назад к добавлению приложений';
 
   @override
   String get routingProfileJson => 'JSON профиля маршрутизации';
@@ -887,9 +902,6 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get turnOnProfile => 'Включить профиль';
-
-  @override
-  String get profileOn => 'Включён';
 
   @override
   String get profileOff => 'Выключен';
@@ -1143,9 +1155,6 @@ class AppLocalizationsRu extends AppLocalizations {
       'Список приложений недоступен. Выберите файл приложения или измените правила исполняемых файлов.';
 
   @override
-  String get closeAppChooser => 'Закрыть выбор приложений';
-
-  @override
   String get localProxyEllipsis => 'Локальный прокси…';
 
   @override
@@ -1247,6 +1256,15 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get perAppIncludeChildrenHelp =>
       'Направляет и программы, которые запускает это приложение, и запущенные ими: вспомогательные процессы, обновления, инструменты командной строки. Программа, добавленная в список отдельно, сохраняет свою цель. Браузер, который запустит приложение, тоже попадёт под правило, а уже запущенный — нет.';
+
+  @override
+  String get perAppIncludeChildrenSubtitle =>
+      'Помощники, программы обновления, консольные утилиты';
+
+  @override
+  String ruleOnPlatform(String platform) {
+    return 'Правило в $platform';
+  }
 
   @override
   String get perAppWithChildren => 'вместе с запущенными им программами';
@@ -1800,7 +1818,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get routeTableHelp => 'Текущие числовые маршруты IPv4 и IPv6.';
 
   @override
-  String get openServerList => 'Открыть список серверов';
+  String get serverList => 'Список серверов';
+
+  @override
+  String get runTestsThere => 'Проверки запускаются там';
 
   @override
   String get expectedBodyHelp =>
@@ -1817,7 +1838,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String secondsTimeout(Object seconds) {
-    return 'Тайм-аут $seconds с';
+    return '$seconds с';
   }
 
   @override
@@ -1887,7 +1908,7 @@ class AppLocalizationsRu extends AppLocalizations {
   String get restoreBackup => 'Восстановить копию';
 
   @override
-  String get restore => 'Восстановление';
+  String get restore => 'Восстановить';
 
   @override
   String get createEncryptedBackup => 'Создать зашифрованную копию';
@@ -2021,9 +2042,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get set => 'Задать';
 
   @override
-  String get change => 'Изменить';
-
-  @override
   String get hide => 'Скрыть';
 
   @override
@@ -2088,6 +2106,24 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get accentColor => 'Цвет акцента';
+
+  @override
+  String get accentEvergreen => 'Вечнозелёный';
+
+  @override
+  String get accentBlue => 'Синий';
+
+  @override
+  String get accentTeal => 'Бирюзовый';
+
+  @override
+  String get accentPurple => 'Фиолетовый';
+
+  @override
+  String get accentOrange => 'Оранжевый';
+
+  @override
+  String get name => 'Название';
 
   @override
   String get dark => 'Тёмная';
@@ -2263,9 +2299,6 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get recoveryOffSummary => 'Выключено. Выбор сервера сохраняется.';
-
-  @override
-  String get configure => 'Настроить';
 
   @override
   String get none => 'Нет';
@@ -2497,9 +2530,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get accountDetails => 'Данные аккаунта';
 
   @override
-  String get providerSupport => 'Поддержка провайдера';
-
-  @override
   String get pinSubscription => 'Закрепить подписку';
 
   @override
@@ -2563,9 +2593,6 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get openFile => 'Открыть файл';
-
-  @override
-  String get pasteLink => 'Вставить ссылку';
 
   @override
   String get onboardingStep2 => 'Добавьте её здесь.';
@@ -3220,6 +3247,21 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String get routingDataReady => 'Готовы';
+
+  @override
+  String get routingDataPending => 'Ожидание';
+
+  @override
+  String get routingDataFailed => 'Ошибка';
+
+  @override
+  String get reductionReady => 'Сокращено до используемых кодов';
+
+  @override
+  String get reductionFullFileFallback => 'Используются полные файлы';
+
+  @override
   String get routingProfileGone => 'Этого профиля маршрутизации больше нет.';
 
   @override
@@ -3406,57 +3448,89 @@ class AppLocalizationsRu extends AppLocalizations {
   String get fragmentClientHello => 'Фрагментировать TLS ClientHello';
 
   @override
+  String get fragmentClientHelloHelp =>
+      'Делит первый TLS-пакет загрузки, чтобы фильтры, которые ищут в нём имя хоста, его не нашли.';
+
+  @override
   String get httpHostHelp =>
       'Хост провайдера для domain fronting. Только для подписок по HTTPS.';
 
   @override
-  String get httpHostOptional => 'HTTP Host (необязательно)';
+  String get httpHost => 'HTTP Host';
 
   @override
   String get connectAddressHelp =>
       'Хост или IP провайдера; TLS всё равно проверяет имя хоста подписки.';
 
   @override
-  String get connectAddressOptional => 'Адрес подключения (необязательно)';
+  String get connectAddress => 'Адрес подключения';
 
   @override
   String get userAgentHelp =>
       'Для провайдеров, которые обслуживают только знакомые им клиенты.';
 
   @override
-  String get userAgentOptional => 'User agent (необязательно)';
+  String get userAgent => 'User agent';
 
   @override
-  String get fallbackHostsWarning =>
-      'Пробуются по порядку после ошибок загрузки. Этим хостам отправляются путь и токен подписки. Добавляйте только хосты, которые дал провайдер. HTTP 404 и 410 останавливают повторы.';
+  String get appDefault => 'По умолчанию';
+
+  @override
+  String get sameAsLink => 'Как в ссылке';
+
+  @override
+  String get subscriptionAdvancedSubtitle =>
+      'Если загрузка блокируется или фильтруется';
+
+  @override
+  String get noneSet => 'Не задано';
+
+  @override
+  String countSet(int count) {
+    return 'Задано: $count';
+  }
+
+  @override
+  String get fallbackHostsTokenWarning =>
+      'Ссылка подписки и токен отправляются на эти хосты. Добавляйте только хосты, которые дал провайдер.';
+
+  @override
+  String get oneHostPerLine => 'По одному хосту в строке';
 
   @override
   String get fallbackHostsHelp =>
-      'Один хост на строку, не больше восьми. Без схемы, порта и пути.';
+      'Используются по порядку, когда загрузка не удалась. По одному хосту в строке, не больше восьми, без схемы, порта и пути. Ответы HTTP 404 и 410 прекращают попытки.';
 
   @override
   String get fallbackHosts => 'Резервные хосты';
 
   @override
-  String refreshFollowAppHelp(Object hours) {
-    return 'Оставьте пустым, чтобы следовать настройке приложения ($hours ч). 1–168.';
+  String get subscriptionRefresh => 'Обновление';
+
+  @override
+  String get providerSchedule => 'Расписание провайдера';
+
+  @override
+  String get appSchedule => 'Расписание приложения';
+
+  @override
+  String everyHoursFull(int hours) {
+    String _temp0 = intl.Intl.pluralLogic(
+      hours,
+      locale: localeName,
+      other: 'Каждые $hours часа',
+      many: 'Каждые $hours часов',
+      few: 'Каждые $hours часа',
+      one: 'Каждый $hours час',
+    );
+    return '$_temp0';
   }
 
   @override
-  String get refreshFollowProviderHelp =>
-      'Оставьте пустым, чтобы следовать провайдеру. 1–168.';
+  String get myOwn => 'Своё';
 
   @override
-  String providerHours(Object hours) {
-    return 'Провайдер: $hours ч';
-  }
-
-  @override
-  String get refreshEveryHoursOverride =>
-      'Обновлять каждые (часы) · своё значение';
-
-  @override
-  String get subscriptionDownloads => 'Загрузка подписки';
+  String get hoursRange => 'Часы (1–168)';
 
   @override
   String get sharingUnavailable =>
@@ -3607,12 +3681,24 @@ class AppLocalizationsRu extends AppLocalizations {
   String get backupPassword => 'Пароль копии';
 
   @override
-  String get createBackupHelp =>
-      'Сохраняет подписки, серверы, выбор в группах и маршрутизацию в файл, защищённый паролем. Подписки, провайдер которых запрещает обмен, и ещё ни разу не обновлённые подписки в копию не попадают. Сохраните пароль: восстановить его нельзя.';
+  String get createBackupSummary =>
+      'Подписки, серверы и маршрутизация в одном файле';
+
+  @override
+  String get createBackupDetails =>
+      'Также выбор в группах. Не включает подписки, провайдер которых запрещает делиться, и ни разу не обновлённые.';
+
+  @override
+  String get backupPasswordWarning =>
+      'Сохраните этот пароль. Восстановить его нельзя.';
+
+  @override
+  String get restoreBackupWarning =>
+      'Заменяет подписки, серверы и маршрутизацию на этом компьютере.';
 
   @override
   String get restoreBackupReplacesHelp =>
-      'Заменяет подписки, серверы и маршрутизацию. Автоматическое переключение выключается. После этого обновите подписки и загруженные данные маршрутизации. Настройки туннеля и учётные данные входа остаются на этом устройстве.';
+      'Автоматическое переключение выключается. После этого обновите подписки и загруженные данные маршрутизации. Настройки туннеля и учётные данные входа остаются на этом устройстве.';
 
   @override
   String get trustedWifiRules =>
@@ -3662,9 +3748,6 @@ class AppLocalizationsRu extends AppLocalizations {
       'Хранятся в защищённом хранилище вашей учётной записи. Сохранённые учётные данные никогда не показываются.';
 
   @override
-  String get proxyAuthentication => 'Аутентификация прокси';
-
-  @override
   String get useValidRanges =>
       'Укажите корректные возрастающие диапазоны в показанных пределах.';
 
@@ -3705,9 +3788,6 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get socksPort => 'Порт SOCKS5';
-
-  @override
-  String get listenerPorts => 'Порты прослушивания';
 
   @override
   String get retrySelectedServer => 'Повторить с выбранным сервером';
@@ -3758,7 +3838,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String geofileDetails(String bytes, String original, String updated) {
-    return '$bytes Б · исходный размер $original Б\nОбновлено $updated';
+    return '$bytes · исходный размер $original\nОбновлено $updated';
   }
 
   @override

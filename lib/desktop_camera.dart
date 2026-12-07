@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'elarni_widgets.dart';
 import 'strings.dart';
 
 // Frames live only in memory and the native camera closes with the dialog.
@@ -152,12 +154,19 @@ class _CameraDialogState extends State<_CameraDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    constraints: const BoxConstraints(minWidth: 280, maxWidth: 528),
     title: Text(l10n.scanQrCode),
     content: SizedBox(
       width: 480,
       height: 360,
       child: _error != null
-          ? Center(child: Text(_error!))
+          ? Center(
+              child: DetailNotice(
+                icon: CupertinoIcons.exclamationmark_triangle,
+                title: _error!,
+                warning: true,
+              ),
+            )
           : _frame == null
           ? const Center(child: CircularProgressIndicator())
           : Image.memory(

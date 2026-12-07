@@ -305,19 +305,21 @@ class _ProxyDialogState extends State<_ProxyDialog> {
         children: [
           Text(l10n.localProxyHelp),
           const SizedBox(height: 12),
-          TextField(
-            controller: address,
-            autofocus: true,
-            // Xray's HTTP client takes no UDP. An edit clears the last
-            // refusal, which would hide that hint and may no longer hold.
-            onChanged: (_) => setState(() => error = null),
-            decoration: InputDecoration(
-              labelText: l10n.proxyAddress,
-              errorText: error,
-              helperText: Uri.tryParse(address.text.trim())?.scheme == 'http'
-                  ? l10n.proxyHttpNoUdp
-                  : null,
-              helperMaxLines: 3,
+          ElarniField(
+            label: l10n.proxyAddress,
+            child: TextField(
+              controller: address,
+              autofocus: true,
+              // Xray's HTTP client takes no UDP. An edit clears the last
+              // refusal, which would hide that hint and may no longer hold.
+              onChanged: (_) => setState(() => error = null),
+              decoration: InputDecoration(
+                errorText: error,
+                helperText: Uri.tryParse(address.text.trim())?.scheme == 'http'
+                    ? l10n.proxyHttpNoUdp
+                    : null,
+                helperMaxLines: 3,
+              ),
             ),
           ),
         ],
@@ -755,6 +757,7 @@ class PerAppRoutingEditor extends StatefulWidget {
     this.enabled = true,
     this.settingsLoaded = true,
     this.onShowNetworkRoutes,
+    this.onSubView,
     this.draft,
     this.onCancel,
     this.servers = const [],
@@ -779,6 +782,9 @@ class PerAppRoutingEditor extends StatefulWidget {
 
   /// Opens the tab where the included and excluded routes are set.
   final VoidCallback? onShowNetworkRoutes;
+
+  /// Tells the parent when a sub-view (Add apps, Recent connections, tools) opens or closes.
+  final ValueChanged<bool>? onSubView;
   final PerAppRoutingDraft? draft;
   final VoidCallback? onCancel;
 
@@ -826,7 +832,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   late final input = TextEditingController(text: draft.input);
   List<_RoutingApp> apps = [];
   _AppView get view => draft.view;
-  set view(_AppView value) => draft.view = value;
+  set view(_AppView value) {
+    final before = draft.view != _AppView.selected;
+    draft.view = value;
+    final after = value != _AppView.selected;
+    if (after != before) widget.onSubView?.call(after);
+  }
   String? notice;
   bool loading = true, working = false, appListFailed = false;
   ProcessRuleChecks? checks;
@@ -904,6 +915,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     _detailsChanged();
     _loadApps();
     if (view == _AppView.connections) _watchConnections();
+    if (view != _AppView.selected) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onSubView?.call(view != _AppView.selected);
+      });
+    }
   }
 
   @override
@@ -1372,10 +1388,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             for (final version in used.skip(hasOwn ? 0 : 1))
               if (!version.own) version.path,
           ]);
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final warningColor = dark
-        ? const Color(0xFFF5D08A)
-        : const Color(0xFF6B4300);
+    final warningColor = statusToneColors(context, StatusTone.warning).$1;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1394,7 +1407,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       padding: const EdgeInsets.only(top: 2),
                       child: Icon(
                         CupertinoIcons.info,
-                        size: 14,
+                        size: 16,
                         color: muted.color,
                       ),
                     ),
@@ -1895,9 +1908,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _heading(l10n.perAppConnections),
-        const SizedBox(height: 8),
-        Text(l10n.perAppConnectionsHelp, style: subtle),
+        _heading(l10n.perAppConnections, help: l10n.perAppConnectionsHelp),
         if (restart.isNotEmpty) ...[
           const SizedBox(height: 8),
           Text(
@@ -1929,8 +1940,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           controller: connectionSearch,
           onChanged: (_) => setState(() {}),
           decoration: InputDecoration(
-            labelText: l10n.perAppConnectionsSearch,
-            prefixIcon: const Icon(CupertinoIcons.search),
+            hintText: l10n.perAppConnectionsSearch,
+            prefixIcon: const Icon(CupertinoIcons.search, size: 18),
           ),
         ),
         const SizedBox(height: 8),
@@ -2029,12 +2040,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final value when value.startsWith('proxy:') => l10n.targetLocalProxy(
       _proxyAddress(value),
     ),
-    final value when value.startsWith('node:') => switch (_serverName(
-      value.substring(5),
-    )) {
-      final name? => l10n.targetServer(name),
-      null => l10n.targetMissingServer,
-    },
+    final value when value.startsWith('node:') =>
+      _serverName(value.substring(5)) ?? l10n.targetMissingServer,
     _ => target,
   };
 
@@ -2122,12 +2129,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   Widget _targetSelect(String process, {double? width = 240}) {
     final current = targets[process] ?? _modeTarget;
-    final values = [
+    final base = [
       'direct',
       'routing',
       'block',
-      for (final server in widget.servers) 'node:${server.$1}',
       if (current.startsWith('proxy:')) current,
+    ];
+    final serverValues = [
+      for (final server in widget.servers) 'node:${server.$1}',
       // A deleted server stays visible until another target replaces it.
       if (current.startsWith('node:') &&
           !widget.servers.any((server) => 'node:${server.$1}' == current))
@@ -2139,13 +2148,18 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         key: Key('per-app-target:$process'),
         value: current,
         isExpanded: true,
+        headings: {
+          if (serverValues.isNotEmpty) base.length + 1: l10n.servers,
+        },
         items: [
-          for (final value in values)
+          for (final value in base)
             DropdownMenuItem(value: value, child: Text(_targetLabel(value))),
           DropdownMenuItem(
             value: _askProxy,
             child: Text(l10n.localProxyEllipsis),
           ),
+          for (final value in serverValues)
+            DropdownMenuItem(value: value, child: Text(_targetLabel(value))),
         ],
         onChanged: enabled && mode != 'off'
             ? (value) async {
@@ -2220,41 +2234,35 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
   }
 
-  Widget _heading(String title, {bool back = false}) => Row(
+  Widget _heading(String title, {bool back = false, String? help}) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Expanded(
-        child: Text(
-          title,
-          style: Theme.of(context).textTheme.titleLarge?.copyWith(
-            fontSize: 20,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-      ),
-      IconButton(
-        tooltip: back ? l10n.backToApps : l10n.closeAppChooser,
+      TextButton.icon(
+        key: const Key('per-app-back'),
         onPressed: enabled
             ? () => _show(back ? _AppView.picker : _AppView.selected)
             : null,
-        icon: Icon(
-          back ? CupertinoIcons.arrow_left : CupertinoIcons.xmark,
-          size: 18,
-        ),
+        icon: const Icon(CupertinoIcons.chevron_left, size: 16),
+        label: Text(back ? l10n.backToAddApps : l10n.backToApps),
+      ),
+      const SizedBox(height: 8),
+      DefaultTextStyle.merge(
+        style: elarniTitleStyle(context),
+        child: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
       ),
     ],
   );
 
   Widget _appListNotice() {
     if (!appListFailed) return const SizedBox.shrink();
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final color = dark ? const Color(0xFFF5D08A) : const Color(0xFF6B4300);
+    final (color, background) = statusToneColors(context, StatusTone.warning);
     return Padding(
       padding: const EdgeInsets.only(top: 12),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
-          color: dark ? const Color(0xFF3A2E14) : const Color(0xFFFBF2E4),
-          borderRadius: BorderRadius.circular(8),
+          color: background,
+          borderRadius: BorderRadius.circular(10),
         ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -2350,6 +2358,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 check?.follows == true ||
                 versions.any((version) => !version.own);
             return AlertDialog(
+              constraints: const BoxConstraints(minWidth: 280, maxWidth: 528),
               title: Text(app.name),
               content: SizedBox(
                 width: 480,
@@ -2357,31 +2366,53 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      platformName,
-                      style: Theme.of(context).textTheme.labelLarge,
+                    DefaultTextStyle.merge(
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                      child: current == unknownOwnerRule
+                          ? Text(l10n.ruleOnPlatform(platformName))
+                          : ElarniHelpLabel(
+                              l10n.ruleOnPlatform(platformName),
+                              help: widget.linux
+                                  ? l10n.linuxRulesCaseSensitive
+                                  : widget.windows
+                                  ? l10n.windowsRulesCaseInsensitive
+                                  : current.endsWith('.app/')
+                                  ? l10n.macBundleRuleHelp
+                                  : l10n.macRulesCaseSensitive,
+                            ),
                     ),
-                    const SizedBox(height: 12),
-                    SelectableText(current),
+                    const SizedBox(height: 6),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: Theme.of(context).colorScheme.outlineVariant,
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: SelectableText(
+                        current,
+                        style: elarniMonoStyle.copyWith(fontSize: 12.5),
+                      ),
+                    ),
                     // Unidentified traffic has no name or path to spell and
                     // starts no programs.
                     if (current != unknownOwnerRule) ...[
                       const SizedBox(height: 12),
-                      Text(
-                        widget.linux
-                            ? l10n.linuxRulesCaseSensitive
-                            : widget.windows
-                            ? l10n.windowsRulesCaseInsensitive
-                            : current.endsWith('.app/')
-                            ? l10n.macBundleRuleHelp
-                            : l10n.macRulesCaseSensitive,
-                      ),
-                      const SizedBox(height: 12),
-                      SwitchListTile(
+                      ElarniSwitchTile(
                         key: const Key('per-app-include-children'),
                         contentPadding: EdgeInsets.zero,
-                        title: Text(l10n.perAppIncludeChildren),
-                        subtitle: Text(l10n.perAppIncludeChildrenHelp),
+                        title: ElarniHelpLabel(
+                          l10n.perAppIncludeChildren,
+                          help: l10n.perAppIncludeChildrenHelp,
+                        ),
+                        subtitle: Text(l10n.perAppIncludeChildrenSubtitle),
                         value: included,
                         onChanged: enabled
                             ? (value) =>
@@ -2389,25 +2420,23 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                             : null,
                       ),
                       if (followable)
-                        SwitchListTile(
+                        ElarniSwitchTile(
                           key: const Key('per-app-follow-updates'),
                           contentPadding: EdgeInsets.zero,
-                          title: Text(l10n.perAppFollowUpdates),
-                          subtitle: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(l10n.perAppFollowUpdatesHelp),
-                              if (!exact && versions.isNotEmpty)
-                                Text(
+                          title: ElarniHelpLabel(
+                            l10n.perAppFollowUpdates,
+                            help: l10n.perAppFollowUpdatesHelp,
+                          ),
+                          subtitle: !exact && versions.isNotEmpty
+                              ? Text(
                                   l10n.perAppMatchesNow(
                                     _versionLabels(rulePath(current), [
                                       for (final version in versions)
                                         version.path,
                                     ]).join(', '),
                                   ),
-                                ),
-                            ],
-                          ),
+                                )
+                              : null,
                           value: !exact,
                           onChanged: enabled
                               ? (value) => replace(
@@ -2426,7 +2455,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 // Closing changes nothing; a save holds only the switches.
                 TextButton(
                   onPressed: () => Navigator.pop(context),
-                  child: Text(l10n.done),
+                  child: Text(l10n.close),
                 ),
               ],
             );
@@ -2444,10 +2473,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         );
     final heading = Text(
       l10n.selectedApps,
-      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-        fontSize: 18,
-        fontWeight: FontWeight.w600,
-      ),
+      style: elarniSectionStyle(context),
     );
     final connections = widget.readConnections == null
         ? null
@@ -2555,15 +2581,18 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ElarniHelpLabel(
-              l10n.perAppRouting,
-              // What the mode does, then what an app's target can be.
-              help:
-                  '${switch (mode) {
-                    'bypass' => l10n.perAppBypassHelp,
-                    'proxyOnly' => l10n.perAppOnlyHelp,
-                    _ => l10n.perAppOffHelp,
-                  }}\n\n${l10n.perAppTargetsHelp}',
+            DefaultTextStyle.merge(
+              style: elarniFieldLabelStyle(context),
+              child: ElarniHelpLabel(
+                l10n.perAppRouting,
+                // What the mode does, then what an app's target can be.
+                help:
+                    '${switch (mode) {
+                      'bypass' => l10n.perAppBypassHelp,
+                      'proxyOnly' => l10n.perAppOnlyHelp,
+                      _ => l10n.perAppOffHelp,
+                    }}\n\n${l10n.perAppTargetsHelp}',
+              ),
             ),
             // The help label above names the control for screen readers too.
             Semantics(
@@ -2671,10 +2700,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                         if (widget.onShowNetworkRoutes case final show?)
                           TextButton.icon(
                             key: const Key('per-app-open-network-routes'),
-                            style: TextButton.styleFrom(
-                              padding: EdgeInsets.zero,
-                              visualDensity: VisualDensity.compact,
-                            ),
+                            style: elarniCompactButton(context),
                             onPressed: show,
                             icon: const Icon(
                               CupertinoIcons.chevron_right,
@@ -2769,8 +2795,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 enabled: enabled,
                 onChanged: (_) => setState(() {}),
                 decoration: InputDecoration(
-                  labelText: l10n.searchApps,
-                  prefixIcon: Icon(CupertinoIcons.search),
+                  hintText: l10n.searchApps,
+                  prefixIcon: const Icon(CupertinoIcons.search, size: 18),
                 ),
               ),
             ),
@@ -2784,41 +2810,32 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         ),
         const SizedBox(height: 16),
         if (grouped)
-          Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            children: [
+          SegmentSwitch<_AppGroup>(
+            keyPrefix: 'per-app-group',
+            segments: [
               for (final group in present)
-                ChoiceChip(
-                  key: Key('per-app-group:${group.name}'),
-                  selected: group == shown,
-                  label: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(switch (group) {
+                (
+                  value: group,
+                  label:
+                      '${switch (group) {
                         _AppGroup.apps => l10n.perAppGroupApps,
                         _AppGroup.running => l10n.perAppGroupRunning,
                         _AppGroup.services => l10n.perAppGroupServices,
-                      }),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${counts[group]}',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                  onSelected: enabled && counts[group]! > 0
-                      ? (_) => setState(() => _group = group)
-                      : null,
+                      }} ${counts[group]}',
                 ),
             ],
+            selected: shown,
+            reselect: true,
+            disabled: {
+              for (final group in present)
+                if (!enabled || counts[group]! == 0) group,
+            },
+            onSelected: (group) => setState(() => _group = group),
           )
         else
           Text(
             l10n.installedAndRunningApps,
-            style: Theme.of(context).textTheme.labelLarge,
+            style: elarniGroupStyle(context),
           ),
         const SizedBox(height: 8),
         if (loading) const LinearProgressIndicator(),
@@ -2955,25 +2972,30 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(l10n.perAppPresets, style: Theme.of(context).textTheme.labelLarge),
+        DefaultTextStyle.merge(
+          style: elarniGroupStyle(context),
+          child: ElarniHelpLabel(
+            l10n.perAppPresets,
+            help: l10n.perAppPresetsHelp,
+          ),
+        ),
         const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          children: [
+        SegmentSwitch<String?>(
+          key: const Key('per-app-presets'),
+          keyPrefix: 'per-app-preset',
+          segments: [
             for (final preset in appPresets)
-              FilterChip(
-                key: Key('per-app-preset:${preset.id}'),
-                label: Text(_presetName(preset.id)),
-                selected: preset.id == _preset,
-                onSelected: enabled && !loading
-                    ? (on) => setState(() {
-                        _preset = on ? preset.id : null;
-                        _presetChosen = null;
-                      })
-                    : null,
-              ),
+              (value: preset.id, label: _presetName(preset.id)),
           ],
+          selected: _preset,
+          reselect: true,
+          disabled: enabled && !loading
+              ? const {}
+              : {for (final preset in appPresets) preset.id},
+          onSelected: (id) => setState(() {
+            _preset = _preset == id ? null : id;
+            _presetChosen = null;
+          }),
         ),
         if (open != null) ...[
           const SizedBox(height: 8),
@@ -3007,10 +3029,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       : null,
                 ),
           const SizedBox(height: 8),
-          Text(
-            l10n.perAppPresetsHelp,
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
           Align(
             alignment: Alignment.centerRight,
             child: FilledButton(
@@ -3074,32 +3092,30 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 : l10n.loadRoutingProfileHelp(platformName),
           ),
           const SizedBox(height: 16),
-          TextField(
-            controller: input,
-            enabled: enabled,
-            minLines: 5,
-            maxLines: 10,
-            maxLength: rules ? 262400 : PerAppProfile.maxBytes,
-            decoration: InputDecoration(
-              labelText: rules
-                  ? l10n.executableNamesOrPaths
-                  : l10n.routingProfileJson,
-              hintText: rules
-                  ? widget.linux
-                        ? '/usr/bin/example'
-                        : widget.windows
-                        ? r'C:\Apps\Example.exe'
-                        : '/Applications/Example.app/'
-                  : null,
+          ElarniField(
+            label: rules
+                ? l10n.executableNamesOrPaths
+                : l10n.routingProfileJson,
+            child: TextField(
+              controller: input,
+              enabled: enabled,
+              minLines: 5,
+              maxLines: 10,
+              maxLength: rules ? 262400 : PerAppProfile.maxBytes,
+              decoration: InputDecoration(
+                hintText: rules
+                    ? widget.linux
+                          ? '/usr/bin/example'
+                          : widget.windows
+                          ? r'C:\Apps\Example.exe'
+                          : '/Applications/Example.app/'
+                    : null,
+              ),
             ),
           ),
         ],
-        _footer([
-          TextButton(
-            onPressed: enabled ? () => _show(_AppView.picker) : null,
-            child: Text(l10n.backToApps),
-          ),
-          if (!help)
+        if (!help)
+          _footer([
             FilledButton(
               onPressed: enabled
                   ? rules
@@ -3131,7 +3147,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   : null,
               child: Text(rules ? l10n.updateDraft : l10n.loadProfile),
             ),
-        ]),
+          ]),
       ],
     );
   }

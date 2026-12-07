@@ -119,31 +119,55 @@
   "savingEllipsis": "Saving…",
   "save": "Save",
   "cancel": "Cancel",
-  "expectedResponseBodyOptional": "Expected response body (optional)",
   "expectedHttpStatus": "Expected HTTP status",
-  "recoverySecondUrlOptional": "Optional for same-server recovery",
   "checkUrl": "Check URL",
-  "secondCheckUrl": "Second check URL",
-  "recoveryChecksHelp": "Connection checks send a small request through the connection while recovery is enabled. Choose trusted URLs with a predictable response. Backups require two different check hosts.",
   "recoveryTcpFirstHelp": "When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.",
-  "recoveryBackupNumber": "Backup {number}",
-  "@recoveryBackupNumber": {
+  "lowestLatency": "Lowest latency",
+  "connectionRecovery": "Connection recovery",
+  "recoveryRestoreAutomatically": "Restore the connection automatically",
+  "recoveryStopCancels": "Stop always cancels it.",
+  "recoveryIfDrops": "If the connection drops",
+  "recoveryReconnectTo": "Reconnect to {server}",
+  "@recoveryReconnectTo": {
     "placeholders": {
-      "number": {
-        "type": "Object"
+      "server": {
+        "type": "String"
       }
     }
   },
-  "recoveryLatencyHelp": "Allowed servers from any subscription to compare. Recovery uses the fastest healthy one and switches only after a meaningful improvement. Choosing another server by hand makes it the primary and keeps these servers.",
-  "recoveryOrderedHelp": "Allowed backups from any subscription, tried in the order you select them. Choosing another server by hand makes it the primary and keeps these backups.",
-  "lowestLatency": "Lowest latency",
-  "recoveryUseAllowedBackups": "Use allowed backups",
-  "recoveryReconnectThisServer": "Reconnect to this server",
-  "recovery": "Recovery",
-  "recoveryIntro": "Your selected server stays selected. Switching to a backup requires your permission below. Stop cancels recovery.",
-  "connectionRecovery": "Connection recovery",
-  "recoveryChooseBackup": "Choose at least one allowed backup server.",
-  "recoveryTargetsSameHost": "Use two different check hosts for independent results.",
+  "recoverySelectedServer": "Your selected server",
+  "recoveryThenTry": "Then try {server}",
+  "@recoveryThenTry": {
+    "placeholders": {
+      "server": {
+        "type": "String"
+      }
+    }
+  },
+  "recoveryAddBackup": "Add a backup server",
+  "recoveryIfNoneWorks": "If none works, Elarni stops and tells you",
+  "recoveryUseFastestBackup": "Use the fastest backup instead of this order",
+  "recoveryHowChecked": "How the connection is checked",
+  "recoveryCheckAutoSingle": "A small request to Google through the connection.",
+  "recoveryCheckAutoPair": "Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering.",
+  "recoveryCheckOwnAddress": "My own address",
+  "recoverySecondCheckAuto": "Second check, added automatically: {host}",
+  "@recoverySecondCheckAuto": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverySecondCheckSaved": "Second check: {host}",
+  "@recoverySecondCheckSaved": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      }
+    }
+  },
+  "recoveryRemoveBackup": "Remove",
   "recoveryTargetInvalid": "Enter a valid check URL and a successful HTTP status for target {number}.",
   "@recoveryTargetInvalid": {
     "placeholders": {
@@ -237,7 +261,7 @@
   "importAction": "Import",
   "importScanQr": "Scan QR",
   "importFromQrImage": "From QR image",
-  "importFromClipboard": "From clipboard",
+  "importFromClipboard": "Paste from clipboard",
   "importFromFile": "From file",
   "liveCameraPreview": "Live camera preview",
   "scanQrCode": "Scan QR code",
@@ -309,6 +333,7 @@
     }
   },
   "backToApps": "Back to apps",
+  "backToAddApps": "Back to Add apps",
   "routingProfileJson": "Routing profile JSON",
   "executableNamesOrPaths": "Executable names or full paths",
   "loadRoutingProfileHelp": "Load a {platform} routing profile into this draft. Save changes applies it.",
@@ -405,7 +430,6 @@
   "profileTurnedOff": "turned off",
   "turnOffProfile": "Turn off profile",
   "turnOnProfile": "Turn on profile",
-  "profileOn": "On",
   "profileOff": "Off",
   "profileRuleCount": "{count, plural, =0{no rules} =1{1 rule} other{{count} rules}}",
   "@profileRuleCount": {"placeholders": {"count": {"type": "int"}}},
@@ -565,7 +589,6 @@
   "windowsRulesCaseInsensitive": "Executable names and paths are case-insensitive. Select other helper executables separately.",
   "linuxRulesCaseSensitive": "Names and paths are case-sensitive. Select any helper executables separately.",
   "appListUnavailable": "The app list is unavailable. Choose an app file or edit executable rules.",
-  "closeAppChooser": "Close app chooser",
   "localProxyEllipsis": "Local proxy…",
   "targetMissingServer": "Missing server",
   "targetServer": "Server · {name}",
@@ -654,6 +677,15 @@
   "perAppKindService": "Windows service",
   "perAppIncludeChildren": "Include programs it starts",
   "perAppIncludeChildrenHelp": "Also routes the programs this app starts, and theirs, such as helpers, updaters and command-line tools. A program listed on its own keeps its own target. A browser the app starts is included too, but not one that was already running.",
+  "perAppIncludeChildrenSubtitle": "Helpers, updaters, command-line tools",
+  "ruleOnPlatform": "Rule on {platform}",
+  "@ruleOnPlatform": {
+    "placeholders": {
+      "platform": {
+        "type": "String"
+      }
+    }
+  },
   "perAppWithChildren": "with the programs it starts",
   "perAppPresets": "Presets",
   "perAppPresetSteam": "Steam and games",
@@ -930,12 +962,13 @@
   "noSubscriptionsYet": "No subscriptions yet",
   "refreshProfiles": "Refresh profiles",
   "routeTableHelp": "Current numeric IPv4 and IPv6 routes.",
-  "openServerList": "Open server list",
+  "serverList": "Server list",
+  "runTestsThere": "Run the tests there",
   "expectedBodyHelp": "Exact text; leave empty for HTTP 204 or HEAD.",
   "expectedResponseBody": "Expected response body",
   "testUrl": "Test URL",
   "httpRequest": "HTTP request",
-  "secondsTimeout": "{seconds} s timeout",
+  "secondsTimeout": "{seconds} s",
   "@secondsTimeout": {
     "placeholders": {
       "seconds": {
@@ -1025,7 +1058,6 @@
   "allowAppsWithoutLoginHelp": "In local-proxy mode, any program on this device could then use your proxy and your server. With the VPN on, the listeners still need a login. Also disables LAN access.",
   "allowAppsWithoutLoginToggle": "Allow apps without a login",
   "set": "Set",
-  "change": "Change",
   "hide": "Hide",
   "show": "Show",
   "notConfigured": "Not configured",
@@ -1046,6 +1078,12 @@
   "connectWithoutAdminApprovalHelp": "The Elarni VPN service starts the VPN helper for this Windows account, so connecting asks for no approval. Turning this on or off asks for approval once.",
   "connectWithoutAdminApproval": "Connect without administrator approval",
   "accentColor": "Accent color",
+  "accentEvergreen": "Evergreen",
+  "accentBlue": "Blue",
+  "accentTeal": "Teal",
+  "accentPurple": "Purple",
+  "accentOrange": "Orange",
+  "name": "Name",
   "dark": "Dark",
   "light": "Light",
   "followSystem": "Follow system",
@@ -1141,7 +1179,6 @@
   "recoveryBackupsSummary": "Use only your allowed backup servers.",
   "recoveryFixedSummary": "Reconnect to the selected server only.",
   "recoveryOffSummary": "Off. Your server choice is preserved.",
-  "configure": "Configure",
   "none": "None",
   "excludedRoutes": "Excluded routes",
   "includedRoutes": "Included routes",
@@ -1308,7 +1345,6 @@
   "downloadOptions": "Download options",
   "shareSubscription": "Share subscription",
   "accountDetails": "Account details",
-  "providerSupport": "Provider support",
   "pinSubscription": "Pin subscription",
   "unpinSubscription": "Unpin subscription",
   "subscriptionActions": "Subscription actions",
@@ -1333,7 +1369,6 @@
   "onboardingStep3Vpn": "Press Connect. Administrator approval is requested on the first VPN connection in this app session.",
   "onboardingStep3Mac": "Press Connect. macOS asks once to allow the VPN configuration.",
   "openFile": "Open file",
-  "pasteLink": "Paste link",
   "onboardingStep2": "Add it here.",
   "onboardingStep1": "Get a subscription link or QR code from your provider. Elarni has no servers of its own.",
   "onboardingTitle": "Get connected in three steps",
@@ -1822,6 +1857,11 @@
       }
     }
   },
+  "routingDataReady": "Ready",
+  "routingDataPending": "Pending",
+  "routingDataFailed": "Failed",
+  "reductionReady": "Reduced to the codes in use",
+  "reductionFullFileFallback": "Using complete files",
   "routingProfileGone": "This routing profile no longer exists.",
   "routingProfileRemoved": "Routing profile removed",
   "happRoutingJson": "Happ routing JSON",
@@ -1961,34 +2001,42 @@
   "fragmentLengthRangeHelp": "1–65535, or a range such as 80-250",
   "fragmentLengthBytes": "Fragment length (bytes)",
   "fragmentClientHello": "Fragment TLS ClientHello",
+  "fragmentClientHelloHelp": "Splits the first TLS packet of the download so filters that match on it miss the hostname.",
   "httpHostHelp": "Provider host for domain fronting. HTTPS subscriptions only.",
-  "httpHostOptional": "HTTP Host (optional)",
+  "httpHost": "HTTP Host",
   "connectAddressHelp": "Provider host or IP; TLS still verifies the subscription hostname.",
-  "connectAddressOptional": "Connect address (optional)",
+  "connectAddress": "Connect address",
   "userAgentHelp": "For providers that serve only the clients they recognize.",
-  "userAgentOptional": "User agent (optional)",
-  "fallbackHostsWarning": "Tried in order after download failures. The subscription path and token are sent to these hosts. Only add hosts supplied by your provider. HTTP 404 and 410 stop retries.",
-  "fallbackHostsHelp": "One host per line, up to eight. No scheme, port or path.",
+  "userAgent": "User agent",
+  "appDefault": "App default",
+  "sameAsLink": "Same as the link",
+  "subscriptionAdvancedSubtitle": "If downloads are blocked or filtered",
+  "noneSet": "None set",
+  "countSet": "{count} set",
+  "@countSet": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "fallbackHostsTokenWarning": "Your subscription link and token are sent to these hosts. Add only hosts your provider gave you.",
+  "oneHostPerLine": "One host per line",
+  "fallbackHostsHelp": "Tried in order when the download fails. One host per line, up to eight, without scheme, port or path. HTTP 404 and 410 stop retries.",
   "fallbackHosts": "Fallback hosts",
-  "refreshFollowAppHelp": "Leave empty to follow the app setting ({hours} h). 1–168.",
-  "@refreshFollowAppHelp": {
+  "subscriptionRefresh": "Refresh",
+  "providerSchedule": "Provider's schedule",
+  "appSchedule": "App's schedule",
+  "everyHoursFull": "{hours, plural, =1{Every hour} other{Every {hours} hours}}",
+  "@everyHoursFull": {
     "placeholders": {
       "hours": {
-        "type": "Object"
+        "type": "int"
       }
     }
   },
-  "refreshFollowProviderHelp": "Leave empty to follow the provider. 1–168.",
-  "providerHours": "Provider: {hours} h",
-  "@providerHours": {
-    "placeholders": {
-      "hours": {
-        "type": "Object"
-      }
-    }
-  },
-  "refreshEveryHoursOverride": "Refresh every (hours) · override",
-  "subscriptionDownloads": "Subscription downloads",
+  "myOwn": "My own",
+  "hoursRange": "Hours (1–168)",
   "sharingUnavailable": "Sharing unavailable. Refresh the subscription and check whether the provider allows sharing.",
   "copyDetailsFailed": "Could not copy connection details.",
   "anyoneCanUseDetails": "Anyone with this code or copied text can use these connection details.",
@@ -2056,15 +2104,18 @@
   "confirmPassword": "Confirm password",
   "atLeast12Characters": "At least 12 characters",
   "backupPassword": "Backup password",
-  "createBackupHelp": "Saves subscriptions, servers, group choices and routing in a password-protected file. It leaves out subscriptions whose provider disables sharing and ones never updated. Keep the password: it cannot be recovered.",
-  "restoreBackupReplacesHelp": "Replaces subscriptions, servers and routing. Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.",
+  "createBackupSummary": "Subscriptions, servers and routing in one file",
+  "createBackupDetails": "Also group choices. Leaves out subscriptions whose provider disables sharing and ones never updated.",
+  "backupPasswordWarning": "Keep this password. It cannot be recovered.",
+  "restoreBackupWarning": "Replaces subscriptions, servers and routing on this computer.",
+  "restoreBackupReplacesHelp": "Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.",
   "trustedWifiRules": "Use up to 64 names of at most 32 bytes each, without tabs.",
   "oneNetworkPerLine": "One network name per line",
   "oneCidrPerLine": "One CIDR per line",
   "icmpDisconnectsTunnel": "Elarni will disconnect the tunnel for this test and restore it afterward.",
   "runIcmpTestQuestion": "Run ICMP test?",
   "credentialsNotApplied": "Credentials could not be applied.",
-  "saveAndEnable": "Save & enable",
+  "saveAndEnable": "Save and enable",
   "credentialRules": "Use 1–255 bytes per field, without control characters; usernames cannot contain a colon.",
   "enterPassword": "Enter password",
   "password": "Password",
@@ -2072,7 +2123,6 @@
   "username": "Username",
   "setProxyCredentials": "Set credentials for SOCKS5 and HTTP connections.",
   "proxyCredentialsStored": "Stored securely for your account. Existing credentials are never displayed.",
-  "proxyAuthentication": "Proxy authentication",
   "useValidRanges": "Use valid increasing ranges within the displayed limits.",
   "fragmentIntervalHelp": "A value or range from 0 to 1000",
   "intervalMs": "Interval (ms)",
@@ -2086,7 +2136,6 @@
   "useDifferentPorts": "Use different ports between 1 and 65535.",
   "httpPort": "HTTP port",
   "socksPort": "SOCKS5 port",
-  "listenerPorts": "Listener ports",
   "retrySelectedServer": "Retry selected server",
   "checkConnection": "Check connection",
   "refreshStatus": "Refresh status",
@@ -2114,7 +2163,7 @@
       }
     }
   },
-  "geofileDetails": "{bytes} bytes · Original {original} bytes\nUpdated {updated}",
+  "geofileDetails": "{bytes} · Original {original}\nUpdated {updated}",
   "@geofileDetails": {
     "placeholders": {
       "bytes": {

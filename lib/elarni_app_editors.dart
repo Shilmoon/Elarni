@@ -28,16 +28,115 @@ String? _backupLeftOut(List<BackupExclusion> excluded) {
   return text.isEmpty ? null : text;
 }
 
+/// Hides a [TextField]'s counter while keeping [TextField.maxLength].
+Widget? _noCounter(
+  BuildContext context, {
+  required int currentLength,
+  required bool isFocused,
+  required int? maxLength,
+}) => null;
+
+Widget _warningNote(BuildContext context, Widget child) {
+  final (foreground, background) = statusToneColors(
+    context,
+    StatusTone.warning,
+  );
+  return Container(
+    width: double.infinity,
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+    decoration: BoxDecoration(
+      color: background,
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: IconTheme(
+      data: IconThemeData(color: foreground, size: 18),
+      child: DefaultTextStyle.merge(
+        style: TextStyle(fontSize: 12.5, color: foreground),
+        child: child,
+      ),
+    ),
+  );
+}
+
 extension _HomeEditors on _ElarniHomeState {
   Future<void> _troubleshoot() async {
     await _showEditorDialog<void>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, refresh) {
+      builder: (context) => LayoutBuilder(
+        builder: (context, constraints) {
+          final narrow =
+              (constraints.maxWidth - 80).clamp(280.0, 548.0) - 48 < 360;
+          return StatefulBuilder(
+            builder: (context, refresh) {
           _troubleshootRefresh = (update) {
             if (context.mounted) refresh(update);
           };
+          final refreshButton = OutlinedButton(
+            key: const Key('troubleshoot-refresh'),
+            onPressed: () async {
+              await _refreshState();
+              await _refreshAutomation();
+              if (context.mounted) refresh(() {});
+            },
+            child: Text(l10n.refreshStatus),
+          );
+          final checkButton = OutlinedButton(
+            key: const Key('troubleshoot-check'),
+            onPressed:
+                _stateAvailable &&
+                    _state == TunnelState.connected &&
+                    !_busy &&
+                    (_health != 'checking' ||
+                        _healthNodeId != _selectedNode?.id)
+                ? () async {
+                    final check = _checkConnection();
+                    refresh(() {});
+                    await check;
+                    if (context.mounted) refresh(() {});
+                  }
+                : null,
+            child: Text(l10n.checkConnection),
+          );
+          final retryButton = OutlinedButton(
+            key: const Key('troubleshoot-retry'),
+            onPressed:
+                !_busy &&
+                    _stateAvailable &&
+                    _selectedNode != null &&
+                    (_canConnect || _state == TunnelState.connected)
+                ? () async {
+                    final retry = _connect(retrySelected: true);
+                    refresh(() {});
+                    await retry;
+                    if (context.mounted) refresh(() {});
+                  }
+                : null,
+            child: Text(l10n.retrySelectedServer),
+          );
+          final exportButton = OutlinedButton(
+            key: const Key('troubleshoot-export'),
+            onPressed: _exportDiagnostics,
+            child: Text(l10n.exportDiagnostics),
+          );
+          final logsButton = OutlinedButton(
+            key: const Key('troubleshoot-logs'),
+            onPressed: _openLogs,
+            child: Text(l10n.logs),
+          );
+          Widget pair(Widget left, Widget right) => narrow
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [left, const SizedBox(height: 8), right],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: left),
+                    const SizedBox(width: 8),
+                    Expanded(child: right),
+                  ],
+                );
           return AlertDialog(
+            constraints: const BoxConstraints(minWidth: 280, maxWidth: 548),
             title: Text(l10n.connectionTroubleshooting),
             scrollable: true,
             content: SizedBox(
@@ -48,7 +147,9 @@ extension _HomeEditors on _ElarniHomeState {
                 children: [
                   Text(
                     _stateAvailable
-                        ? l10n.connectionStateLine(_state.name)
+                        ? l10n.connectionStateLine(
+                            _connectionStateLabel(_state.name),
+                          )
                         : l10n.connectionStatusUnavailable,
                   ),
                   if (_healthLabel.isNotEmpty) Text(_healthLabel),
@@ -83,59 +184,28 @@ extension _HomeEditors on _ElarniHomeState {
                     ),
                   const SizedBox(height: 16),
                   Text(l10n.diagnosticsContents),
+                  const SizedBox(height: 16),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      pair(refreshButton, checkButton),
+                      const SizedBox(height: 8),
+                      retryButton,
+                      const SizedBox(height: 8),
+                      pair(exportButton, logsButton),
+                    ],
+                  ),
                 ],
               ),
             ),
             actions: [
               TextButton(
-                onPressed: () async {
-                  await _refreshState();
-                  await _refreshAutomation();
-                  if (context.mounted) refresh(() {});
-                },
-                child: Text(l10n.refreshStatus),
-              ),
-              TextButton(
-                onPressed:
-                    _stateAvailable &&
-                        _state == TunnelState.connected &&
-                        !_busy &&
-                        (_health != 'checking' ||
-                            _healthNodeId != _selectedNode?.id)
-                    ? () async {
-                        final check = _checkConnection();
-                        refresh(() {});
-                        await check;
-                        if (context.mounted) refresh(() {});
-                      }
-                    : null,
-                child: Text(l10n.checkConnection),
-              ),
-              TextButton(
-                onPressed:
-                    !_busy &&
-                        _stateAvailable &&
-                        _selectedNode != null &&
-                        (_canConnect || _state == TunnelState.connected)
-                    ? () async {
-                        final retry = _connect(retrySelected: true);
-                        refresh(() {});
-                        await retry;
-                        if (context.mounted) refresh(() {});
-                      }
-                    : null,
-                child: Text(l10n.retrySelectedServer),
-              ),
-              TextButton(
-                onPressed: _exportDiagnostics,
-                child: Text(l10n.exportDiagnostics),
-              ),
-              TextButton(onPressed: _openLogs, child: Text(l10n.logs)),
-              TextButton(
                 onPressed: () => Navigator.pop(context),
                 child: Text(l10n.close),
               ),
             ],
+          );
+            },
           );
         },
       ),
@@ -169,7 +239,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: Text(l10n.listenerPorts),
+          title: Text(l10n.socksAndHttpPorts),
           scrollable: true,
           content: SizedBox(
             width: 360,
@@ -182,17 +252,25 @@ extension _HomeEditors on _ElarniHomeState {
                 }.entries)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 18),
-                    child: TextField(
-                      controller: entry.key,
-                      keyboardType: TextInputType.number,
-                      inputFormatters: [
-                        FilteringTextInputFormatter.digitsOnly,
-                        LengthLimitingTextInputFormatter(5),
-                      ],
-                      decoration: InputDecoration(labelText: entry.value),
+                    child: ElarniField(
+                      label: entry.value,
+                      child: TextField(
+                        controller: entry.key,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(5),
+                        ],
+                      ),
                     ),
                   ),
-                if (error != null) Text(error!),
+                if (error != null)
+                  Text(
+                    error!,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
               ],
             ),
           ),
@@ -247,17 +325,19 @@ extension _HomeEditors on _ElarniHomeState {
           title: Text(l10n.updateFeed),
           content: SizedBox(
             width: 420,
-            child: TextField(
-              key: const Key('update-feed-url'),
-              controller: controller,
-              autofocus: true,
-              keyboardType: TextInputType.url,
-              decoration: InputDecoration(
-                labelText: l10n.feedAddress,
-                hintText: 'https://',
-                helperText: l10n.feedEmptyTurnsOff,
-                errorText: error,
-                errorMaxLines: 3,
+            child: ElarniField(
+              label: l10n.feedAddress,
+              child: TextField(
+                key: const Key('update-feed-url'),
+                controller: controller,
+                autofocus: true,
+                keyboardType: TextInputType.url,
+                decoration: InputDecoration(
+                  hintText: 'https://',
+                  helperText: l10n.feedEmptyTurnsOff,
+                  errorText: error,
+                  errorMaxLines: 3,
+                ),
               ),
             ),
           ),
@@ -301,6 +381,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 488),
           title: Text(l10n.fragmentationOptions),
           scrollable: true,
           content: SizedBox(
@@ -308,33 +389,50 @@ extension _HomeEditors on _ElarniHomeState {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                TextField(
-                  controller: packets,
-                  maxLength: 11,
-                  decoration: InputDecoration(
-                    labelText: l10n.fragmentPackets,
-                    helperText: l10n.fragmentPacketsHelp,
+                ElarniField(
+                  label: l10n.fragmentPackets,
+                  child: TextField(
+                    controller: packets,
+                    maxLength: 11,
+                    buildCounter: _noCounter,
+                    decoration: InputDecoration(
+                      helperText: l10n.fragmentPacketsHelp,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 18),
-                TextField(
-                  controller: length,
-                  maxLength: 11,
-                  decoration: InputDecoration(
-                    labelText: l10n.fragmentLengthBytes,
-                    helperText: l10n.fragmentLengthHelp,
+                ElarniField(
+                  label: l10n.fragmentLengthBytes,
+                  child: TextField(
+                    controller: length,
+                    maxLength: 11,
+                    buildCounter: _noCounter,
+                    decoration: InputDecoration(
+                      helperText: l10n.fragmentLengthHelp,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 18),
-                TextField(
-                  controller: interval,
-                  maxLength: 11,
-                  decoration: InputDecoration(
-                    labelText: l10n.intervalMs,
-                    helperText: l10n.fragmentIntervalHelp,
+                ElarniField(
+                  label: l10n.intervalMs,
+                  child: TextField(
+                    controller: interval,
+                    maxLength: 11,
+                    buildCounter: _noCounter,
+                    decoration: InputDecoration(
+                      helperText: l10n.fragmentIntervalHelp,
+                    ),
                   ),
                 ),
-                if (error != null) Text(error!),
+                if (error != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    error!,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -376,13 +474,9 @@ extension _HomeEditors on _ElarniHomeState {
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           title: ElarniHelpLabel(
-            l10n.proxyAuthentication,
+            l10n.proxyLogin,
             help: l10n.proxyCredentialsStored,
           ),
-          titleTextStyle: Theme.of(context).textTheme.titleLarge,
-          titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 8),
-          contentPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-          actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
           actionsOverflowButtonSpacing: 8,
           scrollable: true,
           content: SizedBox(
@@ -398,8 +492,8 @@ extension _HomeEditors on _ElarniHomeState {
                     height: 1.4,
                   ),
                 ),
-                const SizedBox(height: 24),
-                Semantics(
+                const SizedBox(height: 16),
+                ElarniField(
                   label: l10n.username,
                   child: TextField(
                     controller: username,
@@ -409,8 +503,8 @@ extension _HomeEditors on _ElarniHomeState {
                     decoration: InputDecoration(hintText: l10n.enterUsername),
                   ),
                 ),
-                const SizedBox(height: 20),
-                Semantics(
+                const SizedBox(height: 16),
+                ElarniField(
                   label: l10n.password,
                   child: TextField(
                     controller: password,
@@ -437,12 +531,7 @@ extension _HomeEditors on _ElarniHomeState {
             ),
           ),
           actions: [
-            _EditorCancelButton(
-              saving: _editorSaving,
-              style: TextButton.styleFrom(
-                foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
-            ),
+            _EditorCancelButton(saving: _editorSaving),
             FilledButton(
               onPressed: () async {
                 if (_busy) return;
@@ -509,7 +598,7 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
+            ElarniDangerButton(
               onPressed: () => Navigator.pop(context, true),
               child: Text(l10n.continueAction),
             ),
@@ -552,21 +641,24 @@ extension _HomeEditors on _ElarniHomeState {
         .toSet()
         .toList(growable: false);
 
+    final title = included ? l10n.includedRoutes : l10n.excludedRoutes;
     String? error;
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: Text(included ? l10n.includedRoutes : l10n.excludedRoutes),
-          content: TextField(
-            controller: controller,
-            minLines: 6,
-            maxLines: 12,
-            decoration: InputDecoration(
-              border: const OutlineInputBorder(),
-              hintText: l10n.oneCidrPerLine,
-              errorText: error,
-              errorMaxLines: 4,
+          title: Text(title),
+          content: Semantics(
+            label: title,
+            child: TextField(
+              controller: controller,
+              minLines: 6,
+              maxLines: 12,
+              decoration: InputDecoration(
+                hintText: l10n.oneCidrPerLine,
+                errorText: error,
+                errorMaxLines: 4,
+              ),
             ),
           ),
           actions: <Widget>[
@@ -627,17 +719,20 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
           title: Text(l10n.trustedWifiNetworks),
           content: SizedBox(
             width: 460,
-            child: TextField(
-              controller: controller,
-              minLines: 6,
-              maxLines: 12,
-              decoration: InputDecoration(
-                border: const OutlineInputBorder(),
-                hintText: l10n.oneNetworkPerLine,
-                errorText: error,
+            child: Semantics(
+              label: l10n.trustedWifiNetworks,
+              child: TextField(
+                controller: controller,
+                minLines: 6,
+                maxLines: 12,
+                decoration: InputDecoration(
+                  hintText: l10n.oneNetworkPerLine,
+                  errorText: error,
+                ),
               ),
             ),
           ),
@@ -686,6 +781,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
           title: Text(
             restore ? l10n.restoreBackup : l10n.createEncryptedBackup,
           ),
@@ -694,31 +790,62 @@ extension _HomeEditors on _ElarniHomeState {
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    restore
-                        ? l10n.restoreBackupReplacesHelp
-                        : l10n.createBackupHelp,
-                  ),
-                  TextField(
-                    controller: password,
-                    obscureText: true,
-                    maxLength: 1024,
-                    decoration: InputDecoration(
-                      labelText: l10n.backupPassword,
-                      helperText: l10n.atLeast12Characters,
-                    ),
-                  ),
-                  if (!restore)
-                    TextField(
-                      controller: confirmation,
-                      obscureText: true,
-                      maxLength: 1024,
-                      decoration: InputDecoration(
-                        labelText: l10n.confirmPassword,
+                  if (restore)
+                    _warningNote(
+                      context,
+                      ElarniHelpLabel(
+                        l10n.restoreBackupWarning,
+                        help: l10n.restoreBackupReplacesHelp,
+                      ),
+                    )
+                  else
+                    DefaultTextStyle.merge(
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                      child: ElarniHelpLabel(
+                        l10n.createBackupSummary,
+                        help: l10n.createBackupDetails,
                       ),
                     ),
-                  if (error != null) Text(error!),
+                  const SizedBox(height: 14),
+                  ElarniField(
+                    label: l10n.backupPassword,
+                    child: TextField(
+                      controller: password,
+                      obscureText: true,
+                      maxLength: 1024,
+                      buildCounter: _noCounter,
+                      decoration: InputDecoration(
+                        helperText: l10n.atLeast12Characters,
+                      ),
+                    ),
+                  ),
+                  if (!restore) ...[
+                    const SizedBox(height: 12),
+                    ElarniField(
+                      label: l10n.confirmPassword,
+                      child: TextField(
+                        controller: confirmation,
+                        obscureText: true,
+                        maxLength: 1024,
+                        buildCounter: _noCounter,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    _warningNote(context, Text(l10n.backupPasswordWarning)),
+                  ],
+                  if (error != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -728,20 +855,30 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () => Navigator.pop(context),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
-              onPressed: () {
-                final bytes = utf8.encode(password.text).length;
-                if (password.text.runes.length < 12 ||
-                    bytes > 1024 ||
-                    !restore && password.text != confirmation.text) {
-                  update(() => error = l10n.backupPasswordRules);
-                } else {
-                  Navigator.pop(context, password.text);
+            Builder(
+              builder: (context) {
+                void submit() {
+                  final bytes = utf8.encode(password.text).length;
+                  if (password.text.runes.length < 12 ||
+                      bytes > 1024 ||
+                      !restore && password.text != confirmation.text) {
+                    update(() => error = l10n.backupPasswordRules);
+                  } else {
+                    Navigator.pop(context, password.text);
+                  }
                 }
+
+                // Restoring replaces the catalog; saving a backup changes nothing.
+                return restore
+                    ? ElarniDangerButton(
+                        onPressed: submit,
+                        child: Text(l10n.chooseBackupAndRestore),
+                      )
+                    : FilledButton(
+                        onPressed: submit,
+                        child: Text(l10n.saveBackup),
+                      );
               },
-              child: Text(
-                restore ? l10n.chooseBackupAndRestore : l10n.saveBackup,
-              ),
             ),
           ],
         ),
@@ -893,7 +1030,7 @@ extension _HomeEditors on _ElarniHomeState {
       SelectableText(
         profile.json,
         key: const Key('shared-routing-json'),
-        style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+        style: elarniMonoStyle.copyWith(fontSize: 12),
       ),
     ], png: png);
   }
@@ -932,6 +1069,8 @@ extension _HomeEditors on _ElarniHomeState {
       return AlertDialog(
         title: Text(title),
         scrollable: true,
+        // The four actions stay on one row: they are wider than the QR code and the 480 limit.
+        constraints: const BoxConstraints(minWidth: 280),
         content: SizedBox(
           width: 384,
           child: Column(mainAxisSize: MainAxisSize.min, children: content),
@@ -941,18 +1080,18 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context),
             child: Text(l10n.close),
           ),
-          TextButton(
+          OutlinedButton(
             key: const Key('shared-save-text'),
             onPressed: () => save('text', utf8.encode(text)),
             child: Text(l10n.saveToFile),
           ),
           if (png != null)
-            TextButton(
+            OutlinedButton(
               key: const Key('shared-save-qr'),
               onPressed: () => save('png', png),
               child: Text(l10n.saveQrImage),
             ),
-          TextButton(
+          FilledButton(
             onPressed: () async {
               try {
                 await Clipboard.setData(ClipboardData(text: text));
@@ -986,29 +1125,39 @@ extension _HomeEditors on _ElarniHomeState {
     final current = node.ipPreference ?? 'default';
     final choice = await showDialog<String>(
       context: context,
-      builder: (context) => SimpleDialog(
+      builder: (context) => AlertDialog(
         title: Text(l10n.serverIpType),
-        children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Text(ServerLocation.displayNameOf(node)),
+        scrollable: true,
+        content: RadioGroup<String>(
+          groupValue: current,
+          // Any choice closes the picker; the selected row reports null.
+          onChanged: (value) => Navigator.pop(context, value ?? current),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(ServerLocation.displayNameOf(node)),
+              const SizedBox(height: 8),
+              for (final (value, label) in [
+                ('default', l10n.useAppDefault),
+                ('automatic', l10n.automatic),
+                ('ipv4', 'IPv4'),
+                ('ipv6', 'IPv6'),
+              ])
+                ElarniRadioTile<String>(
+                  key: ValueKey('server-ip-choice:$value'),
+                  value: value,
+                  title: label,
+                  toggleable: true,
+                ),
+            ],
           ),
-          const SizedBox(height: 8),
-          for (final (value, label) in [
-            ('default', l10n.useAppDefault),
-            ('automatic', l10n.automatic),
-            ('ipv4', 'IPv4'),
-            ('ipv6', 'IPv6'),
-          ])
-            ListTile(
-              key: ValueKey('server-ip-choice:$value'),
-              title: Text(label),
-              trailing: value == current
-                  ? const Icon(CupertinoIcons.checkmark_alt)
-                  : null,
-              selected: value == current,
-              onTap: () => Navigator.pop(context, value),
-            ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(l10n.cancel),
+          ),
         ],
       ),
     );
@@ -1022,6 +1171,9 @@ extension _HomeEditors on _ElarniHomeState {
       text: group.fetchOptions['refreshHours'] ?? '',
     );
     final providerHours = group.metadata['updateIntervalHours'];
+    final scheduleHours = providerHours is int
+        ? providerHours
+        : _settings.subscriptionAutoUpdateHours;
     final agent = TextEditingController(
       text: group.fetchOptions['userAgent'] ?? '',
     );
@@ -1037,97 +1189,269 @@ extension _HomeEditors on _ElarniHomeState {
     final interval = TextEditingController(
       text: group.fetchOptions['fragmentInterval'] ?? '10-100',
     );
+    var customRefresh = (group.fetchOptions['refreshHours'] ?? '').isNotEmpty;
     var fragment = (group.fetchOptions['fragmentLength'] ?? '').isNotEmpty;
+    int advancedCount() =>
+        (agent.text.trim().isNotEmpty ? 1 : 0) +
+        (address.text.trim().isNotEmpty ? 1 : 0) +
+        (httpHost.text.trim().isNotEmpty ? 1 : 0) +
+        (fragment ? 1 : 0);
+    var advancedOpen = advancedCount() > 0;
     String? error;
+    Widget labelled(
+      BuildContext ctx,
+      String title,
+      String help,
+      TextField field,
+    ) => Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        DefaultTextStyle.merge(
+          style: elarniFieldLabelStyle(ctx),
+          child: ElarniHelpLabel(title, help: help),
+        ),
+        const SizedBox(height: elarniFieldLabelGap),
+        Semantics(label: title, child: field),
+      ],
+    );
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: Text(l10n.subscriptionDownloads),
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
+          title: Text(l10n.downloadOptions),
           content: SizedBox(
             width: 460,
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  TextField(
-                    controller: refresh,
-                    keyboardType: TextInputType.number,
-                    decoration: InputDecoration(
-                      labelText: l10n.refreshEveryHoursOverride,
-                      suffixText: providerHours is int
-                          ? l10n.providerHours(providerHours)
-                          : null,
-                      helperText: providerHours is int
-                          ? l10n.refreshFollowProviderHelp
-                          : l10n.refreshFollowAppHelp(
-                              _settings.subscriptionAutoUpdateHours,
-                            ),
-                      helperMaxLines: 2,
+                  Text(
+                    l10n.subscriptionRefresh,
+                    style: elarniGroupStyle(context),
+                  ),
+                  RadioGroup<bool>(
+                    groupValue: customRefresh,
+                    onChanged: (value) {
+                      if (value != null) update(() => customRefresh = value);
+                    },
+                    child: Column(
+                      children: [
+                        ElarniRadioTile<bool>(
+                          key: const Key('subscription-refresh-default'),
+                          value: false,
+                          title: providerHours is int
+                              ? l10n.providerSchedule
+                              : l10n.appSchedule,
+                          subtitle: l10n.everyHoursFull(scheduleHours),
+                        ),
+                        ElarniRadioTile<bool>(
+                          key: const Key('subscription-refresh-own'),
+                          value: true,
+                          title: l10n.myOwn,
+                        ),
+                      ],
                     ),
                   ),
-                  TextField(
-                    controller: hosts,
-                    minLines: 3,
-                    maxLines: 8,
-                    maxLength: 2048,
-                    decoration: InputDecoration(
-                      labelText: l10n.fallbackHosts,
-                      helperText: l10n.fallbackHostsHelp,
-                      helperMaxLines: 3,
-                    ),
-                  ),
-                  Text(l10n.fallbackHostsWarning),
-                  TextField(
-                    controller: agent,
-                    maxLength: 256,
-                    decoration: InputDecoration(
-                      labelText: l10n.userAgentOptional,
-                      helperText: l10n.userAgentHelp,
-                      helperMaxLines: 3,
-                    ),
-                  ),
-                  TextField(
-                    controller: address,
-                    maxLength: 253,
-                    decoration: InputDecoration(
-                      labelText: l10n.connectAddressOptional,
-                      helperText: l10n.connectAddressHelp,
-                      helperMaxLines: 3,
-                    ),
-                  ),
-                  TextField(
-                    controller: httpHost,
-                    maxLength: 253,
-                    decoration: InputDecoration(
-                      labelText: l10n.httpHostOptional,
-                      helperText: l10n.httpHostHelp,
-                      helperMaxLines: 3,
-                    ),
-                  ),
-                  ElarniSwitchTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(l10n.fragmentClientHello),
-                    value: fragment,
-                    onChanged: (value) => update(() => fragment = value),
-                  ),
-                  if (fragment) ...[
-                    TextField(
-                      controller: length,
-                      decoration: InputDecoration(
-                        labelText: l10n.fragmentLengthBytes,
-                        helperText: l10n.fragmentLengthRangeHelp,
+                  if (customRefresh)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 36, top: 4),
+                      child: ElarniField(
+                        label: l10n.hoursRange,
+                        child: TextField(
+                          key: const Key('subscription-refresh-hours'),
+                          controller: refresh,
+                          keyboardType: TextInputType.number,
+                        ),
                       ),
                     ),
+                  const SizedBox(height: 14),
+                  labelled(
+                    context,
+                    l10n.fallbackHosts,
+                    l10n.fallbackHostsHelp,
                     TextField(
-                      controller: interval,
+                      key: const Key('subscription-fallback-hosts'),
+                      controller: hosts,
+                      minLines: 3,
+                      maxLines: 8,
+                      maxLength: 2048,
+                      buildCounter: _noCounter,
+                      onChanged: (_) => update(() {}),
                       decoration: InputDecoration(
-                        labelText: l10n.fragmentIntervalMs,
-                        helperText: l10n.fragmentIntervalRangeHelp,
+                        hintText: l10n.oneHostPerLine,
+                      ),
+                    ),
+                  ),
+                  if (hosts.text.trim().isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    _warningNote(context, Text(l10n.fallbackHostsTokenWarning)),
+                  ],
+                  const SizedBox(height: 16),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      border: Border.all(
+                        color: Theme.of(context).colorScheme.outlineVariant,
+                      ),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ListTile(
+                          key: const Key('subscription-advanced'),
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 2,
+                          ),
+                          onTap: () =>
+                              update(() => advancedOpen = !advancedOpen),
+                          title: Text(l10n.settingsAdvanced),
+                          subtitle: Text(l10n.subscriptionAdvancedSubtitle),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                decoration: ShapeDecoration(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.surfaceContainerHighest,
+                                  shape: const StadiumBorder(),
+                                ),
+                                child: Text(
+                                  advancedCount() == 0
+                                      ? l10n.noneSet
+                                      : l10n.countSet(advancedCount()),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Icon(
+                                advancedOpen
+                                    ? CupertinoIcons.chevron_down
+                                    : CupertinoIcons.chevron_right,
+                                size: 16,
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (advancedOpen) ...[
+                          const Divider(height: 1),
+                          Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                for (final (
+                                  key,
+                                  title,
+                                  help,
+                                  ctrl,
+                                  limit,
+                                  hint,
+                                ) in [
+                                  (
+                                    'subscription-user-agent',
+                                    l10n.userAgent,
+                                    l10n.userAgentHelp,
+                                    agent,
+                                    256,
+                                    l10n.appDefault,
+                                  ),
+                                  (
+                                    'subscription-connect-address',
+                                    l10n.connectAddress,
+                                    l10n.connectAddressHelp,
+                                    address,
+                                    253,
+                                    l10n.sameAsLink,
+                                  ),
+                                  (
+                                    'subscription-http-host',
+                                    l10n.httpHost,
+                                    l10n.httpHostHelp,
+                                    httpHost,
+                                    253,
+                                    l10n.sameAsLink,
+                                  ),
+                                ]) ...[
+                                  labelled(
+                                    context,
+                                    title,
+                                    help,
+                                    TextField(
+                                      key: Key(key),
+                                      controller: ctrl,
+                                      maxLength: limit,
+                                      buildCounter: _noCounter,
+                                      onChanged: (_) => update(() {}),
+                                      decoration: InputDecoration(
+                                        hintText: hint,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                ],
+                                ElarniSwitchTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  title: ElarniHelpLabel(
+                                    l10n.fragmentClientHello,
+                                    help: l10n.fragmentClientHelloHelp,
+                                  ),
+                                  value: fragment,
+                                  onChanged: (value) =>
+                                      update(() => fragment = value),
+                                ),
+                                if (fragment) ...[
+                                  ElarniField(
+                                    label: l10n.fragmentLengthBytes,
+                                    child: TextField(
+                                      controller: length,
+                                      decoration: InputDecoration(
+                                        helperText:
+                                            l10n.fragmentLengthRangeHelp,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  ElarniField(
+                                    label: l10n.fragmentIntervalMs,
+                                    child: TextField(
+                                      controller: interval,
+                                      decoration: InputDecoration(
+                                        helperText:
+                                            l10n.fragmentIntervalRangeHelp,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (error != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
                       ),
                     ),
                   ],
-                  if (error != null) Text(error!),
                 ],
               ),
             ),
@@ -1143,8 +1467,8 @@ extension _HomeEditors on _ElarniHomeState {
                     .where((host) => host.isNotEmpty)
                     .toSet()
                     .toList();
-                final hours = refresh.text.trim();
-                if (hours.isNotEmpty &&
+                final hours = customRefresh ? refresh.text.trim() : '';
+                if (customRefresh &&
                     !RegExp(
                       r'^([1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])$',
                     ).hasMatch(hours)) {
@@ -1164,7 +1488,10 @@ extension _HomeEditors on _ElarniHomeState {
                               fragmentInterval: interval.text.trim(),
                             )
                             .validFragmentation) {
-                  update(() => error = l10n.checkHostsAndRanges);
+                  update(() {
+                    error = l10n.checkHostsAndRanges;
+                    advancedOpen = true;
+                  });
                 } else {
                   final options = <String, Object?>{
                     'fallbackHosts': values,
@@ -1212,10 +1539,17 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.renameSubscription),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 256,
+        content: SizedBox(
+          width: 360,
+          child: ElarniField(
+            label: l10n.name,
+            child: TextField(
+              controller: controller,
+              autofocus: true,
+              maxLength: 256,
+              buildCounter: _noCounter,
+            ),
+          ),
         ),
         actions: <Widget>[
           _EditorCancelButton(saving: _editorSaving),
@@ -1244,13 +1578,21 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.renameServer),
-        content: Semantics(
-          label: l10n.serverName,
-          child: TextField(
-            controller: controller,
-            autofocus: true,
-            maxLength: 256,
-            decoration: InputDecoration(helperText: l10n.emptyUsesProviderName),
+        content: SizedBox(
+          width: 360,
+          child: ElarniField(
+            label: l10n.name,
+            child: TextField(
+              controller: controller,
+              autofocus: true,
+              maxLength: 256,
+              buildCounter: _noCounter,
+              decoration: InputDecoration(
+                // helperText keeps the muted helper colour in both themes.
+                helperText: l10n.emptyUsesProviderName,
+                helperMaxLines: 3,
+              ),
+            ),
           ),
         ),
         actions: <Widget>[
@@ -1305,6 +1647,7 @@ extension _HomeEditors on _ElarniHomeState {
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
         title: Text(ServerLocation.displayNameOf(node)),
         scrollable: true,
         content: SizedBox(
@@ -1313,20 +1656,14 @@ extension _HomeEditors on _ElarniHomeState {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              TextField(
-                key: const Key('node-config-json'),
-                controller: controller,
-                maxLines: 22,
-                minLines: 12,
-                // Windows has no generic 'monospace' family; Linux resolves it.
-                style: const TextStyle(
-                  fontFamily: 'monospace',
-                  fontFamilyFallback: ['Consolas'],
-                  fontSize: 13,
-                ),
-                decoration: const InputDecoration(
-                  border: OutlineInputBorder(),
-                  labelText: 'Xray JSON',
+              ElarniField(
+                label: 'Xray JSON',
+                child: TextField(
+                  key: const Key('node-config-json'),
+                  controller: controller,
+                  maxLines: 22,
+                  minLines: 12,
+                  style: elarniMonoStyle.copyWith(fontSize: 13),
                 ),
               ),
               if (!group.isLocal) ...[
@@ -1342,7 +1679,8 @@ extension _HomeEditors on _ElarniHomeState {
           ),
         ),
         actions: <Widget>[
-          TextButton(
+          _EditorCancelButton(saving: _editorSaving),
+          OutlinedButton(
             onPressed: () async {
               try {
                 await Clipboard.setData(ClipboardData(text: controller.text));
@@ -1352,7 +1690,6 @@ extension _HomeEditors on _ElarniHomeState {
             },
             child: Text(l10n.copy),
           ),
-          _EditorCancelButton(saving: _editorSaving),
           FilledButton(
             onPressed: () {
               final content = controller.text;
@@ -1495,6 +1832,7 @@ extension _HomeEditors on _ElarniHomeState {
         title: Text(
           group.isLocal ? l10n.deleteServerQuestion : l10n.hideServerQuestion,
         ),
+        scrollable: true,
         content: _deleteQuestion(
           group.isLocal
               ? l10n.deleteNamedQuestion(node.name)
@@ -1506,7 +1844,7 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(group.isLocal ? l10n.delete : l10n.hide),
           ),
@@ -1540,6 +1878,7 @@ extension _HomeEditors on _ElarniHomeState {
               ? l10n.deleteCountQuestion(count)
               : l10n.hideCountQuestion(count),
         ),
+        scrollable: true,
         content: _deleteQuestion(
           group.isLocal
               ? l10n.serversRemovedFrom(group.name)
@@ -1551,7 +1890,7 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(group.isLocal ? l10n.delete : l10n.hide),
           ),
@@ -1641,7 +1980,7 @@ extension _HomeEditors on _ElarniHomeState {
         child: SelectableText(
           text,
           key: const Key('shared-links'),
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          style: elarniMonoStyle.copyWith(fontSize: 12),
         ),
       ),
       const SizedBox(height: 12),
@@ -1660,7 +1999,7 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.reset),
           ),
@@ -1723,6 +2062,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.deleteSubscriptionQuestion),
+        scrollable: true,
         content: _deleteQuestion(
           l10n.deleteSubscriptionNamedQuestion(group.name),
           _perAppRulesThrough(ids),
@@ -1732,7 +2072,7 @@ extension _HomeEditors on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.delete),
           ),
@@ -1763,16 +2103,19 @@ extension _HomeEditors on _ElarniHomeState {
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
+        constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
         title: Text(l10n.editNamed(profile.name)),
+        // The label above the field leaves it no height limit of its own.
+        scrollable: true,
         content: SizedBox(
           width: 720,
-          child: TextField(
-            controller: controller,
-            maxLines: 22,
-            minLines: 12,
-            decoration: InputDecoration(
-              border: OutlineInputBorder(),
-              labelText: l10n.happRoutingJson,
+          child: ElarniField(
+            label: l10n.happRoutingJson,
+            child: TextField(
+              controller: controller,
+              maxLines: 22,
+              minLines: 12,
+              style: elarniMonoStyle.copyWith(fontSize: 13),
             ),
           ),
         ),
@@ -1876,7 +2219,7 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
+            ElarniDangerButton(
               onPressed: () => Navigator.pop(context, true),
               child: Text(action),
             ),
@@ -1920,6 +2263,7 @@ extension _HomeEditors on _ElarniHomeState {
             _ => false,
           };
           return AlertDialog(
+            constraints: const BoxConstraints(minWidth: 280, maxWidth: 568),
             title: Text(profile.name),
             content: SizedBox(
               width: 520,
@@ -1938,8 +2282,16 @@ extension _HomeEditors on _ElarniHomeState {
                       '${profile.fromSubscription ? l10n.subscriptionProfile : l10n.customProfile} · ${profile.edited ? l10n.profileEdited : l10n.originalVersion}',
                     ),
                     const SizedBox(height: 16),
-                    Text(l10n.routingDataStatus(profile.geofileStatus)),
-                    Text(l10n.reductionStatus(profile.reductionStatus)),
+                    Text(
+                      l10n.routingDataStatus(
+                        _geofileStatusLabel(profile.geofileStatus),
+                      ),
+                    ),
+                    Text(
+                      l10n.reductionStatus(
+                        _reductionStatusLabel(profile.reductionStatus),
+                      ),
+                    ),
                     if (profile.skippedGeodata.isNotEmpty)
                       Text(
                         l10n.skippedGeodata(profile.skippedGeodata.join(', ')),
@@ -1974,9 +2326,9 @@ extension _HomeEditors on _ElarniHomeState {
                         title: Text('${file['name']}'),
                         subtitle: Text(
                           l10n.geofileDetails(
-                            '${file['bytes']}',
-                            '${file['originalBytes']}',
-                            '${file['updatedAt'] ?? l10n.unknown}',
+                            _geofileBytes(file['bytes']),
+                            _geofileBytes(file['originalBytes']),
+                            _geofileTimestamp(file['updatedAt']),
                           ),
                         ),
                         trailing: IconButton(
@@ -2012,8 +2364,12 @@ extension _HomeEditors on _ElarniHomeState {
               ),
             ),
             actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(l10n.close),
+              ),
               if (managed)
-                TextButton(
+                OutlinedButton(
                   key: ValueKey('routing-refresh-lists:$id'),
                   onPressed: _busy
                       ? null
@@ -2028,10 +2384,6 @@ extension _HomeEditors on _ElarniHomeState {
                         },
                   child: Text(l10n.refreshLists),
                 ),
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: Text(l10n.done),
-              ),
             ],
           );
         },

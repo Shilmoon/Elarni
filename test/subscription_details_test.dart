@@ -224,14 +224,12 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(
-        find.text(
+      const deviceHelp =
           'Elarni sends each provider a different device ID, made from a random key on this device. '
           "Providers can't link your IDs to each other. A renamed subscription, a changed refresh "
-          'interval and your routing choice stay after a refresh.',
-        ),
-        findsOneWidget,
-      );
+          'interval and your routing choice stay after a refresh.';
+      expect(find.text(deviceHelp), findsNothing);
+      expect(find.byTooltip(deviceHelp), findsOneWidget);
 
       await tester.tap(find.byKey(const ValueKey('copy-device-id:acme')));
       await tester.pumpAndSettle();
@@ -257,10 +255,10 @@ void main() {
       expect(control.resetDeviceIDs, ['acme']);
       expect(find.text('00000000…0001'), findsOneWidget);
 
-      // Change opens the download settings, where the user's override wins.
+      // Edit opens the download settings, where the user's override wins.
       await tester.tap(find.byKey(const ValueKey('change-refresh:acme')));
       await tester.pumpAndSettle();
-      expect(find.text('Subscription downloads'), findsOneWidget);
+      expect(find.text('Download options'), findsOneWidget);
       await tester.tap(find.widgetWithText(TextButton, 'Cancel').last);
       await tester.pumpAndSettle();
       control.snapshot = _subscriptions(options: const {'refreshHours': '3'});
@@ -918,7 +916,7 @@ void main() {
     for (final (label, within) in [
       ('No expiry', null),
       ('1h ago', null),
-      ('Change', find.byKey(const ValueKey('change-refresh:acme'))),
+      ('Edit', find.byKey(const ValueKey('change-refresh:acme'))),
       ('Reset', find.byKey(const ValueKey('reset-device-id:acme'))),
     ]) {
       expect(

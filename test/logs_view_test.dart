@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/logs_view.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
@@ -62,7 +63,7 @@ void main() {
     expect(control.settings.logLevel, 'debug');
     expect(
       tester
-          .widget<DropdownButton<String>>(
+          .widget<ElarniSelect<String>>(
             find.byKey(const ValueKey('logLevel')),
           )
           .onChanged,
@@ -135,4 +136,37 @@ void main() {
     final debug = const TunnelSettings().copyWith(logLevel: 'debug');
     expect(TunnelSettings.fromMap(debug.toMap()).logLevel, 'debug');
   });
+
+  testWidgets('a failed log save draws its status in the bad tone', (
+    tester,
+  ) async {
+    final control = _FailingSaveLogsControl()
+      ..logLines.add({'seq': 1, 'time': 0, 'level': 'warning', 'text': 'core: Xray started'});
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: elarniTheme(
+          brightness: Brightness.light,
+          accent: const Color(0xff284d42),
+          windows: true,
+        ),
+        home: Scaffold(body: LogsView(control: control)),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('Save…'));
+    await tester.pump();
+    final status = find.text('The log could not be saved.');
+    expect(status, findsOneWidget);
+    expect(
+      tester.widget<Text>(status).style?.color,
+      statusToneColors(tester.element(status), StatusTone.bad).$1,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+class _FailingSaveLogsControl extends FakeTunnelControl {
+  @override
+  Future<void> saveLogs(String text) =>
+      Future.error(PlatformException(code: 'io_error'));
 }

@@ -35,6 +35,11 @@ ThemeData elarniTheme({
             : const Color(0xffe8eaf0),
       );
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(8));
+  OutlineInputBorder fieldBorder(Color color, [double width = 1]) =>
+      OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: color, width: width),
+      );
   final base = ThemeData(
     useMaterial3: true,
     platform: linux
@@ -51,6 +56,11 @@ ThemeData elarniTheme({
     scaffoldBackgroundColor: surface,
     visualDensity: VisualDensity.standard,
   );
+  final titleLarge = base.textTheme.titleLarge?.copyWith(
+    fontSize: 20,
+    fontWeight: FontWeight.w600,
+    color: scheme.onSurface,
+  );
   return base.copyWith(
     textTheme: base.textTheme.copyWith(
       bodyLarge: base.textTheme.bodyLarge?.copyWith(fontSize: 15),
@@ -59,10 +69,7 @@ ThemeData elarniTheme({
         fontSize: 16,
         fontWeight: FontWeight.w500,
       ),
-      titleLarge: base.textTheme.titleLarge?.copyWith(
-        fontSize: 22,
-        fontWeight: FontWeight.w600,
-      ),
+      titleLarge: titleLarge,
     ),
     appBarTheme: AppBarTheme(
       backgroundColor: scheme.surfaceContainerLow,
@@ -82,6 +89,7 @@ ThemeData elarniTheme({
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         minimumSize: const Size(44, 40),
+        padding: const EdgeInsets.symmetric(horizontal: 16),
         shape: shape,
         textStyle: base.textTheme.labelLarge?.copyWith(
           fontSize: 14,
@@ -92,13 +100,14 @@ ThemeData elarniTheme({
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
         minimumSize: const Size(44, 40),
+        padding: const EdgeInsets.symmetric(horizontal: 16),
         shape: shape,
         foregroundColor: scheme.onSurface,
         backgroundColor: scheme.surfaceContainerLow,
         side: BorderSide(color: border),
         textStyle: base.textTheme.labelLarge?.copyWith(
           fontSize: 14,
-          fontWeight: FontWeight.w400,
+          fontWeight: FontWeight.w500,
         ),
       ),
     ),
@@ -124,21 +133,17 @@ ThemeData elarniTheme({
       filled: true,
       fillColor: scheme.surfaceContainerLow,
       isDense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8.5),
+      prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+      suffixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 40),
       hintStyle: TextStyle(color: secondary, fontSize: 14),
       labelStyle: TextStyle(color: secondary),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(8),
-        borderSide: BorderSide(color: border),
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(8),
-        borderSide: BorderSide(color: border),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(8),
-        borderSide: BorderSide(color: accent, width: 2),
-      ),
+      border: fieldBorder(border),
+      enabledBorder: fieldBorder(border),
+      disabledBorder: fieldBorder(border),
+      focusedBorder: fieldBorder(accent, 2),
+      errorBorder: fieldBorder(scheme.error),
+      focusedErrorBorder: fieldBorder(scheme.error, 2),
     ),
     listTileTheme: ListTileThemeData(
       iconColor: secondary,
@@ -156,6 +161,8 @@ ThemeData elarniTheme({
     dialogTheme: DialogThemeData(
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
+      titleTextStyle: titleLarge,
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 480),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
     menuTheme: MenuThemeData(
@@ -183,10 +190,136 @@ ThemeData elarniTheme({
       linearTrackColor: scheme.surfaceContainerHighest,
       borderRadius: BorderRadius.circular(8),
     ),
+    tooltipTheme: TooltipThemeData(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      textStyle: TextStyle(fontSize: 12.5, color: scheme.onSurface),
+      decoration: BoxDecoration(
+        color: dark ? scheme.surfaceContainerHighest : scheme.surface,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: scheme.outlineVariant),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? .35 : .12),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+    ),
   );
 }
 
+/// Fill and foreground for selected segments, sidebar items, and menu choices.
+({Color fill, Color foreground}) elarniSelectedColors(BuildContext context) {
+  final theme = Theme.of(context);
+  final scheme = theme.colorScheme;
+  final dark = theme.brightness == Brightness.dark;
+  return (
+    fill: scheme.primary.withValues(alpha: dark ? .24 : .14),
+    foreground: dark ? scheme.onSurface : scheme.primary,
+  );
+}
+
+/// Page and dialog titles: 20 / w600, onSurface.
+TextStyle elarniTitleStyle(BuildContext context) => TextStyle(
+  fontSize: 20,
+  fontWeight: FontWeight.w600,
+  color: Theme.of(context).colorScheme.onSurface,
+);
+
+/// Card, step, panel and settings section headings: 15 / w600, onSurface.
+TextStyle elarniSectionStyle(BuildContext context) => TextStyle(
+  fontSize: 15,
+  fontWeight: FontWeight.w600,
+  color: Theme.of(context).colorScheme.onSurface,
+);
+
+/// Group and sub-list headings: 12.5 / w600, onSurfaceVariant.
+TextStyle elarniGroupStyle(BuildContext context) => TextStyle(
+  fontSize: 12.5,
+  fontWeight: FontWeight.w600,
+  color: Theme.of(context).colorScheme.onSurfaceVariant,
+);
+
+/// Shared monospace style for JSON, logs, route tables, links, and rule details.
+const elarniMonoStyle = TextStyle(
+  fontFamily: 'monospace',
+  fontFamilyFallback: ['Menlo', 'Consolas', 'DejaVu Sans Mono'],
+);
+
+/// Vertical gap between a field or selector label and its control.
+const double elarniFieldLabelGap = 4;
+
+/// Shared label text style above desktop fields and selectors: 13, onSurfaceVariant.
+TextStyle elarniFieldLabelStyle(BuildContext context) => TextStyle(
+  fontSize: 13,
+  color: Theme.of(context).colorScheme.onSurfaceVariant,
+);
+
 enum DesktopPage { home, subscriptions, routing, settings }
+
+/// Compact button sizing for buttons placed inline inside a text or list row.
+ButtonStyle elarniCompactButton(BuildContext context) => const ButtonStyle(
+  minimumSize: WidgetStatePropertyAll(Size(0, 28)),
+  padding: WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 8)),
+  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+  visualDensity: VisualDensity.compact,
+);
+
+/// Red filled confirmation button for actions that delete, hide, remove, reset,
+/// or lower protection.
+class ElarniDangerButton extends StatelessWidget {
+  const ElarniDangerButton({
+    required this.onPressed,
+    required this.child,
+    super.key,
+  });
+
+  final VoidCallback? onPressed;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return FilledButton(
+      style: FilledButton.styleFrom(
+        backgroundColor: scheme.error,
+        foregroundColor: scheme.onError,
+      ),
+      onPressed: onPressed,
+      child: child,
+    );
+  }
+}
+
+/// A text field with its label above it rather than floating inside the box.
+class ElarniField extends StatelessWidget {
+  const ElarniField({
+    required this.label,
+    required this.child,
+    this.semanticLabel,
+    super.key,
+  });
+
+  final String label;
+
+  /// What a screen reader says when the visible label alone is ambiguous.
+  final String? semanticLabel;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      ExcludeSemantics(
+        child: Text(label, style: elarniFieldLabelStyle(context)),
+      ),
+      const SizedBox(height: elarniFieldLabelGap),
+      Semantics(label: semanticLabel ?? label, child: child),
+    ],
+  );
+}
 
 /// Shared desktop single-choice control. Values stay owned by the caller so a
 /// failed save or refreshed profile is immediately reflected in the menu.
@@ -195,6 +328,7 @@ class ElarniSelect<T> extends StatefulWidget {
     required this.value,
     required this.items,
     required this.onChanged,
+    this.headings = const {},
     this.label,
     this.hint,
     this.selectedChild,
@@ -205,6 +339,9 @@ class ElarniSelect<T> extends StatefulWidget {
   final T? value;
   final List<DropdownMenuItem<T>> items;
   final ValueChanged<T?>? onChanged;
+
+  /// Non-selectable group headings inserted before the item at each index.
+  final Map<int, String> headings;
   final String? label;
   final Widget? hint;
 
@@ -221,6 +358,8 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
   final _focus = FocusNode();
   final _anchorKey = GlobalKey();
   final _menuStorage = PageStorageBucket();
+  static const double _menuPadding = 5;
+  static const double _maxMenuHeight = 9 * 40 + _menuPadding * 2;
   double _menuWidth = 210;
 
   bool get _enabled =>
@@ -255,6 +394,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final selectedColors = elarniSelectedColors(context);
     final selected = widget.items
         .where((item) => item.value == widget.value)
         .firstOrNull;
@@ -276,10 +416,13 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
           alignmentOffset: const Offset(0, 5),
           style: MenuStyle(
             alignment: AlignmentDirectional.bottomStart,
-            fixedSize: WidgetStatePropertyAll(
-              Size(_menuWidth, double.infinity),
+            // The width is fixed by min and max; a fixed height would
+            // stretch a short menu to the maximum.
+            minimumSize: WidgetStatePropertyAll(Size(_menuWidth, 0)),
+            maximumSize: WidgetStatePropertyAll(
+              Size(_menuWidth, _maxMenuHeight),
             ),
-            padding: const WidgetStatePropertyAll(EdgeInsets.all(5)),
+            padding: const WidgetStatePropertyAll(EdgeInsets.all(_menuPadding)),
             backgroundColor: WidgetStatePropertyAll(scheme.surface),
             surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
             elevation: const WidgetStatePropertyAll(2),
@@ -292,7 +435,19 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
             ),
           ),
           menuChildren: [
-            for (final item in widget.items)
+            for (final (index, item) in widget.items.indexed) ...[
+              if (widget.headings[index] case final heading?) ...[
+                if (index > 0) const Divider(height: 9),
+                ExcludeFocus(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 6, 8, 4),
+                    child: Semantics(
+                      header: true,
+                      child: Text(heading, style: elarniGroupStyle(context)),
+                    ),
+                  ),
+                ),
+              ],
               Semantics(
                 selected: item == selected,
                 child: MenuItemButton(
@@ -315,12 +470,12 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                     ),
                     backgroundColor: WidgetStatePropertyAll(
                       item == selected
-                          ? scheme.primary.withValues(alpha: .14)
+                          ? selectedColors.fill
                           : Colors.transparent,
                     ),
                     shape: WidgetStatePropertyAll(
                       RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(5),
+                        borderRadius: BorderRadius.circular(6),
                       ),
                     ),
                   ),
@@ -344,6 +499,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                   ),
                 ),
               ),
+            ],
           ],
           builder: (context, controller, child) => CallbackShortcuts(
             bindings: {
@@ -401,11 +557,8 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          widget.label!,
-          style: textStyle.copyWith(color: scheme.onSurfaceVariant),
-        ),
-        const SizedBox(height: 8),
+        Text(widget.label!, style: elarniFieldLabelStyle(context)),
+        const SizedBox(height: elarniFieldLabelGap),
         control,
       ],
     );
@@ -461,6 +614,141 @@ class ElarniSelectTile extends StatelessWidget {
       );
     },
   );
+}
+
+/// A row of choices with one chosen, such as Block | Direct | Proxy: a tap on
+/// another chooses it. Each choice's key is [keyPrefix]:its value's name.
+class SegmentSwitch<T> extends StatelessWidget {
+  const SegmentSwitch({
+    super.key,
+    required this.segments,
+    required this.selected,
+    required this.onSelected,
+    required this.keyPrefix,
+    this.disabled = const <Never>{},
+    this.reselect = false,
+  });
+
+  final List<({T value, String label})> segments;
+  final T selected;
+  final ValueChanged<T> onSelected;
+  final String keyPrefix;
+  final Set<T> disabled;
+  final bool reselect;
+
+  static String _name(Object? value) => value is Enum ? value.name : '$value';
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final selectedColors = elarniSelectedColors(context);
+    final radius = BorderRadius.circular(8);
+    Widget segmentButton(({T value, String label}) segment) {
+      final isSelected = segment.value == selected;
+      final isDisabled = disabled.contains(segment.value);
+      return Semantics(
+        button: true,
+        selected: isSelected,
+        enabled: !isDisabled,
+        child: Material(
+          color: isSelected ? selectedColors.fill : Colors.transparent,
+          child: InkWell(
+            key: ValueKey('$keyPrefix:${_name(segment.value)}'),
+            onTap: isDisabled || (isSelected && !reselect)
+                ? null
+                : () => onSelected(segment.value),
+            child: Container(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              alignment: Alignment.center,
+              child: Text(
+                segment.label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
+                  color: isDisabled
+                      ? theme.disabledColor
+                      : isSelected
+                      ? selectedColors.foreground
+                      : dark
+                      ? scheme.onSurfaceVariant
+                      : scheme.onSurface,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: radius,
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (index, segment) in segments.indexed) ...[
+                if (index > 0)
+                  Container(width: 1, height: 32, color: scheme.outlineVariant),
+                segmentButton(segment),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact radio row for use inside a [RadioGroup].
+class ElarniRadioTile<T> extends StatelessWidget {
+  const ElarniRadioTile({
+    required this.value,
+    required this.title,
+    this.subtitle,
+    this.enabled = true,
+    this.toggleable = false,
+    super.key,
+  });
+
+  final T value;
+  final String title;
+  final String? subtitle;
+  final bool enabled;
+
+  /// Reports a tap on the selected row too (as null), for pickers that close on any choice.
+  final bool toggleable;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return RadioListTile<T>(
+      value: value,
+      enabled: enabled,
+      toggleable: toggleable,
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+      title: Text(title, style: const TextStyle(fontSize: 14)),
+      subtitle: subtitle == null
+          ? null
+          : Text(
+              subtitle!,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: enabled ? scheme.onSurfaceVariant : null,
+              ),
+            ),
+    );
+  }
 }
 
 class ElarniImportButton extends StatelessWidget {
@@ -532,14 +820,46 @@ class _ElarniHelpLabelState extends State<ElarniHelpLabel> {
         message: widget.help,
         child: IconButton(
           onPressed: () => _tooltip.currentState?.ensureTooltipVisible(),
+          style: IconButton.styleFrom(
+            minimumSize: const Size(24, 24),
+            fixedSize: const Size(24, 24),
+            padding: EdgeInsets.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            visualDensity: VisualDensity.compact,
+          ),
           icon: Icon(
             CupertinoIcons.question_circle,
-            size: 18,
+            size: 16,
             semanticLabel: l10n.helpFor(widget.title),
           ),
         ),
       ),
     ],
+  );
+}
+
+/// The one on/off switch in the desktop UI: Cupertino geometry scaled to ~38x22.
+class ElarniSwitch extends StatelessWidget {
+  const ElarniSwitch({
+    required this.value,
+    required this.onChanged,
+    super.key,
+  });
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: 44,
+    height: 28,
+    child: FittedBox(
+      child: CupertinoSwitch(
+        value: value,
+        activeTrackColor: Theme.of(context).colorScheme.primary,
+        onChanged: onChanged,
+      ),
+    ),
   );
 }
 
@@ -565,45 +885,13 @@ class ElarniSwitchTile extends StatelessWidget {
     title: title,
     subtitle: subtitle,
     onTap: onChanged == null ? null : () => onChanged!(!value),
-    trailing: CupertinoSwitch(
-      value: value,
-      activeTrackColor: Theme.of(context).colorScheme.primary,
-      onChanged: onChanged,
-    ),
-  );
-}
-
-/// Compact checkbox rows for Settings and the structured routing editor.
-class ElarniCheckboxTile extends StatelessWidget {
-  const ElarniCheckboxTile({
-    required this.title,
-    required this.value,
-    required this.onChanged,
-    this.subtitle,
-    this.contentPadding,
-    super.key,
-  });
-
-  final Widget title;
-  final Widget? subtitle;
-  final EdgeInsetsGeometry? contentPadding;
-  final bool value;
-  final ValueChanged<bool>? onChanged;
-
-  @override
-  Widget build(BuildContext context) => ListTile(
-    contentPadding: contentPadding,
-    title: title,
-    subtitle: subtitle,
-    onTap: onChanged == null ? null : () => onChanged!(!value),
-    trailing: Checkbox(
-      semanticLabel: switch (title) {
+    trailing: Semantics(
+      label: switch (title) {
         Text(:final data) => data,
         ElarniHelpLabel(:final title) => title,
         _ => null,
       },
-      value: value,
-      onChanged: onChanged == null ? null : (value) => onChanged!(value!),
+      child: ElarniSwitch(value: value, onChanged: onChanged),
     ),
   );
 }
@@ -644,10 +932,7 @@ class ElarniSettingsSection extends StatelessWidget {
     padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
     child: Semantics(
       header: true,
-      child: Text(
-        title,
-        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-      ),
+      child: Text(title, style: elarniSectionStyle(context)),
     ),
   );
 }
@@ -657,10 +942,6 @@ class ElarniSettingsSection extends StatelessWidget {
 String settingSearchText(Widget? row) => switch (row) {
   Text(:final data?) => data,
   ElarniHelpLabel(:final title, :final help) => '$title $help',
-  ElarniCheckboxTile(
-    title: final Widget? title,
-    subtitle: final Widget? subtitle,
-  ) ||
   ElarniSwitchTile(
     title: final Widget? title,
     subtitle: final Widget? subtitle,
@@ -674,6 +955,7 @@ String settingSearchText(Widget? row) => switch (row) {
     subtitle: final Widget? subtitle,
   ) => '${settingSearchText(title)} ${settingSearchText(subtitle)}',
   ElarniSelect(:final label?) => label,
+  ElarniField(:final label) => label,
   TextField(:final decoration?) => decoration.labelText ?? '',
   ButtonStyleButton(:final child) ||
   SingleChildRenderObjectWidget(:final child) => settingSearchText(child),
@@ -725,6 +1007,7 @@ class ElarniSettings extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final selectedColors = elarniSelectedColors(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact =
@@ -736,7 +1019,7 @@ class ElarniSettings extends StatelessWidget {
           onChanged: onSearch,
           decoration: InputDecoration(
             hintText: l10n.searchSettings,
-            prefixIcon: const Icon(CupertinoIcons.search, size: 19),
+            prefixIcon: const Icon(CupertinoIcons.search, size: 18),
             suffixIcon: results == null
                 ? null
                 : IconButton(
@@ -769,12 +1052,8 @@ class ElarniSettings extends StatelessWidget {
                   child: Semantics(
                     header: true,
                     child: Text(
-                      found.label.toUpperCase(),
-                      style: TextStyle(
-                        fontSize: 12,
-                        letterSpacing: .6,
-                        color: scheme.onSurfaceVariant,
-                      ),
+                      found.label,
+                      style: elarniGroupStyle(context),
                     ),
                   ),
                 ),
@@ -783,14 +1062,11 @@ class ElarniSettings extends StatelessWidget {
             ] else ...[
               if (help case final help?)
                 DefaultTextStyle.merge(
-                  style: Theme.of(context).textTheme.titleLarge,
+                  style: elarniTitleStyle(context),
                   child: ElarniHelpLabel(category.label, help: help),
                 )
               else
-                Text(
-                  category.label,
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
+                Text(category.label, style: elarniTitleStyle(context)),
               const SizedBox(height: 24),
               ...children,
             ],
@@ -867,10 +1143,7 @@ class ElarniSettings extends StatelessWidget {
                           header: true,
                           child: Text(
                             group.key,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: scheme.onSurfaceVariant,
-                            ),
+                            style: elarniGroupStyle(context),
                           ),
                         ),
                       ),
@@ -880,9 +1153,8 @@ class ElarniSettings extends StatelessWidget {
                           child: ListTile(
                             key: Key('settings-tab-${value.name}'),
                             selected: results == null && value == category,
-                            selectedTileColor: scheme.primary.withValues(
-                              alpha: .12,
-                            ),
+                            selectedTileColor: selectedColors.fill,
+                            selectedColor: selectedColors.foreground,
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(8),
                             ),
@@ -939,6 +1211,7 @@ class ElarniShell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final selectedColors = elarniSelectedColors(context);
     return Scaffold(
       body: SafeArea(
         child: LayoutBuilder(
@@ -963,7 +1236,7 @@ class ElarniShell extends StatelessWidget {
                     button: true,
                     child: Material(
                       color: selected
-                          ? scheme.primary.withValues(alpha: .14)
+                          ? selectedColors.fill
                           : Colors.transparent,
                       borderRadius: BorderRadius.circular(8),
                       child: InkWell(
@@ -987,17 +1260,23 @@ class ElarniShell extends StatelessWidget {
                                 icon,
                                 size: 23,
                                 color: selected
-                                    ? scheme.primary
+                                    ? selectedColors.foreground
                                     : scheme.onSurfaceVariant,
                               ),
                               if (labels) ...[
                                 const SizedBox(width: 10),
                                 Flexible(
-                                  child: Text(
-                                    label,
-                                    style: TextStyle(
-                                      color: scheme.onSurface,
-                                      fontSize: 14,
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Text(
+                                      label,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: TextStyle(
+                                        color: scheme.onSurface,
+                                        fontSize: 14,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -1113,9 +1392,7 @@ class ElarniShell extends StatelessWidget {
                                   const SizedBox(height: 12),
                                   destination(
                                     DesktopPage.home,
-                                    page == DesktopPage.home
-                                        ? CupertinoIcons.house_fill
-                                        : CupertinoIcons.house,
+                                    CupertinoIcons.house,
                                     l10n.home,
                                   ),
                                   destination(
@@ -1238,7 +1515,7 @@ class ProtocolTag extends StatelessWidget {
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(4),
+          borderRadius: BorderRadius.circular(6),
         ),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -1392,7 +1669,7 @@ class DetailNotice extends StatelessWidget {
     return DecoratedBox(
       decoration: BoxDecoration(
         color: background,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
@@ -1406,15 +1683,14 @@ class DetailNotice extends StatelessWidget {
             const SizedBox(width: 10),
             Expanded(
               child: Column(
+                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     title,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: warning ? foreground : scheme.onSurface,
-                    ),
+                    style: elarniGroupStyle(
+                      context,
+                    ).copyWith(color: warning ? foreground : scheme.onSurface),
                   ),
                   if (body case final body?) ...[
                     const SizedBox(height: 2),
@@ -1527,10 +1803,7 @@ class _ProviderNoticeState extends State<ProviderNotice> {
                 builder: (context, constraints) {
                   final title = Text(
                     l10n.messageFrom(widget.group.name),
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                    ),
+                    style: elarniSectionStyle(context),
                   );
                   if (!widget.compact || _expanded) return title;
                   final narrow =
@@ -1774,7 +2047,15 @@ class SubscriptionUsageIndicators extends StatelessWidget {
                   : group.status == 'pending'
                   ? l10n.notDownloadedYet
                   : l10n.providerAttentionLastReported,
-              style: TextStyle(color: scheme.error, fontSize: 13),
+              style: TextStyle(
+                color:
+                    !refreshFailed &&
+                        (group.status == 'refreshing' ||
+                            group.status == 'pending')
+                    ? scheme.onSurfaceVariant
+                    : statusToneColors(context, StatusTone.bad).$1,
+                fontSize: 13,
+              ),
             ),
           ],
         ],

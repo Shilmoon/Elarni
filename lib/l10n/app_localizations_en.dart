@@ -349,68 +349,80 @@ class AppLocalizationsEn extends AppLocalizations {
   String get cancel => 'Cancel';
 
   @override
-  String get expectedResponseBodyOptional =>
-      'Expected response body (optional)';
-
-  @override
   String get expectedHttpStatus => 'Expected HTTP status';
 
   @override
-  String get recoverySecondUrlOptional => 'Optional for same-server recovery';
-
-  @override
   String get checkUrl => 'Check URL';
-
-  @override
-  String get secondCheckUrl => 'Second check URL';
-
-  @override
-  String get recoveryChecksHelp =>
-      'Connection checks send a small request through the connection while recovery is enabled. Choose trusted URLs with a predictable response. Backups require two different check hosts.';
 
   @override
   String get recoveryTcpFirstHelp =>
       'When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.';
 
   @override
-  String recoveryBackupNumber(Object number) {
-    return 'Backup $number';
-  }
-
-  @override
-  String get recoveryLatencyHelp =>
-      'Allowed servers from any subscription to compare. Recovery uses the fastest healthy one and switches only after a meaningful improvement. Choosing another server by hand makes it the primary and keeps these servers.';
-
-  @override
-  String get recoveryOrderedHelp =>
-      'Allowed backups from any subscription, tried in the order you select them. Choosing another server by hand makes it the primary and keeps these backups.';
-
-  @override
   String get lowestLatency => 'Lowest latency';
-
-  @override
-  String get recoveryUseAllowedBackups => 'Use allowed backups';
-
-  @override
-  String get recoveryReconnectThisServer => 'Reconnect to this server';
-
-  @override
-  String get recovery => 'Recovery';
-
-  @override
-  String get recoveryIntro =>
-      'Your selected server stays selected. Switching to a backup requires your permission below. Stop cancels recovery.';
 
   @override
   String get connectionRecovery => 'Connection recovery';
 
   @override
-  String get recoveryChooseBackup =>
-      'Choose at least one allowed backup server.';
+  String get recoveryRestoreAutomatically =>
+      'Restore the connection automatically';
 
   @override
-  String get recoveryTargetsSameHost =>
-      'Use two different check hosts for independent results.';
+  String get recoveryStopCancels => 'Stop always cancels it.';
+
+  @override
+  String get recoveryIfDrops => 'If the connection drops';
+
+  @override
+  String recoveryReconnectTo(String server) {
+    return 'Reconnect to $server';
+  }
+
+  @override
+  String get recoverySelectedServer => 'Your selected server';
+
+  @override
+  String recoveryThenTry(String server) {
+    return 'Then try $server';
+  }
+
+  @override
+  String get recoveryAddBackup => 'Add a backup server';
+
+  @override
+  String get recoveryIfNoneWorks => 'If none works, Elarni stops and tells you';
+
+  @override
+  String get recoveryUseFastestBackup =>
+      'Use the fastest backup instead of this order';
+
+  @override
+  String get recoveryHowChecked => 'How the connection is checked';
+
+  @override
+  String get recoveryCheckAutoSingle =>
+      'A small request to Google through the connection.';
+
+  @override
+  String get recoveryCheckAutoPair =>
+      'Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering.';
+
+  @override
+  String get recoveryCheckOwnAddress => 'My own address';
+
+  @override
+  String recoverySecondCheckAuto(String host) {
+    return 'Second check, added automatically: $host';
+  }
+
+  @override
+  String recoverySecondCheckSaved(String host) {
+    return 'Second check: $host';
+  }
+
+  @override
+  String get recoveryRemoveBackup => 'Remove';
 
   @override
   String recoveryTargetInvalid(Object number) {
@@ -558,7 +570,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get importFromQrImage => 'From QR image';
 
   @override
-  String get importFromClipboard => 'From clipboard';
+  String get importFromClipboard => 'Paste from clipboard';
 
   @override
   String get importFromFile => 'From file';
@@ -711,6 +723,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get backToApps => 'Back to apps';
+
+  @override
+  String get backToAddApps => 'Back to Add apps';
 
   @override
   String get routingProfileJson => 'Routing profile JSON';
@@ -880,9 +895,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get turnOnProfile => 'Turn on profile';
-
-  @override
-  String get profileOn => 'On';
 
   @override
   String get profileOff => 'Off';
@@ -1129,9 +1141,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'The app list is unavailable. Choose an app file or edit executable rules.';
 
   @override
-  String get closeAppChooser => 'Close app chooser';
-
-  @override
   String get localProxyEllipsis => 'Local proxy…';
 
   @override
@@ -1232,6 +1241,15 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppIncludeChildrenHelp =>
       'Also routes the programs this app starts, and theirs, such as helpers, updaters and command-line tools. A program listed on its own keeps its own target. A browser the app starts is included too, but not one that was already running.';
+
+  @override
+  String get perAppIncludeChildrenSubtitle =>
+      'Helpers, updaters, command-line tools';
+
+  @override
+  String ruleOnPlatform(String platform) {
+    return 'Rule on $platform';
+  }
 
   @override
   String get perAppWithChildren => 'with the programs it starts';
@@ -1770,7 +1788,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get routeTableHelp => 'Current numeric IPv4 and IPv6 routes.';
 
   @override
-  String get openServerList => 'Open server list';
+  String get serverList => 'Server list';
+
+  @override
+  String get runTestsThere => 'Run the tests there';
 
   @override
   String get expectedBodyHelp =>
@@ -1787,7 +1808,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String secondsTimeout(Object seconds) {
-    return '$seconds s timeout';
+    return '$seconds s';
   }
 
   @override
@@ -1991,9 +2012,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get set => 'Set';
 
   @override
-  String get change => 'Change';
-
-  @override
   String get hide => 'Hide';
 
   @override
@@ -2058,6 +2076,24 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get accentColor => 'Accent color';
+
+  @override
+  String get accentEvergreen => 'Evergreen';
+
+  @override
+  String get accentBlue => 'Blue';
+
+  @override
+  String get accentTeal => 'Teal';
+
+  @override
+  String get accentPurple => 'Purple';
+
+  @override
+  String get accentOrange => 'Orange';
+
+  @override
+  String get name => 'Name';
 
   @override
   String get dark => 'Dark';
@@ -2230,9 +2266,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryOffSummary => 'Off. Your server choice is preserved.';
-
-  @override
-  String get configure => 'Configure';
 
   @override
   String get none => 'None';
@@ -2462,9 +2495,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get accountDetails => 'Account details';
 
   @override
-  String get providerSupport => 'Provider support';
-
-  @override
   String get pinSubscription => 'Pin subscription';
 
   @override
@@ -2524,9 +2554,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get openFile => 'Open file';
-
-  @override
-  String get pasteLink => 'Paste link';
 
   @override
   String get onboardingStep2 => 'Add it here.';
@@ -3170,6 +3197,21 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get routingDataReady => 'Ready';
+
+  @override
+  String get routingDataPending => 'Pending';
+
+  @override
+  String get routingDataFailed => 'Failed';
+
+  @override
+  String get reductionReady => 'Reduced to the codes in use';
+
+  @override
+  String get reductionFullFileFallback => 'Using complete files';
+
+  @override
   String get routingProfileGone => 'This routing profile no longer exists.';
 
   @override
@@ -3352,56 +3394,87 @@ class AppLocalizationsEn extends AppLocalizations {
   String get fragmentClientHello => 'Fragment TLS ClientHello';
 
   @override
+  String get fragmentClientHelloHelp =>
+      'Splits the first TLS packet of the download so filters that match on it miss the hostname.';
+
+  @override
   String get httpHostHelp =>
       'Provider host for domain fronting. HTTPS subscriptions only.';
 
   @override
-  String get httpHostOptional => 'HTTP Host (optional)';
+  String get httpHost => 'HTTP Host';
 
   @override
   String get connectAddressHelp =>
       'Provider host or IP; TLS still verifies the subscription hostname.';
 
   @override
-  String get connectAddressOptional => 'Connect address (optional)';
+  String get connectAddress => 'Connect address';
 
   @override
   String get userAgentHelp =>
       'For providers that serve only the clients they recognize.';
 
   @override
-  String get userAgentOptional => 'User agent (optional)';
+  String get userAgent => 'User agent';
 
   @override
-  String get fallbackHostsWarning =>
-      'Tried in order after download failures. The subscription path and token are sent to these hosts. Only add hosts supplied by your provider. HTTP 404 and 410 stop retries.';
+  String get appDefault => 'App default';
+
+  @override
+  String get sameAsLink => 'Same as the link';
+
+  @override
+  String get subscriptionAdvancedSubtitle =>
+      'If downloads are blocked or filtered';
+
+  @override
+  String get noneSet => 'None set';
+
+  @override
+  String countSet(int count) {
+    return '$count set';
+  }
+
+  @override
+  String get fallbackHostsTokenWarning =>
+      'Your subscription link and token are sent to these hosts. Add only hosts your provider gave you.';
+
+  @override
+  String get oneHostPerLine => 'One host per line';
 
   @override
   String get fallbackHostsHelp =>
-      'One host per line, up to eight. No scheme, port or path.';
+      'Tried in order when the download fails. One host per line, up to eight, without scheme, port or path. HTTP 404 and 410 stop retries.';
 
   @override
   String get fallbackHosts => 'Fallback hosts';
 
   @override
-  String refreshFollowAppHelp(Object hours) {
-    return 'Leave empty to follow the app setting ($hours h). 1–168.';
+  String get subscriptionRefresh => 'Refresh';
+
+  @override
+  String get providerSchedule => 'Provider\'s schedule';
+
+  @override
+  String get appSchedule => 'App\'s schedule';
+
+  @override
+  String everyHoursFull(int hours) {
+    String _temp0 = intl.Intl.pluralLogic(
+      hours,
+      locale: localeName,
+      other: 'Every $hours hours',
+      one: 'Every hour',
+    );
+    return '$_temp0';
   }
 
   @override
-  String get refreshFollowProviderHelp =>
-      'Leave empty to follow the provider. 1–168.';
+  String get myOwn => 'My own';
 
   @override
-  String providerHours(Object hours) {
-    return 'Provider: $hours h';
-  }
-
-  @override
-  String get refreshEveryHoursOverride => 'Refresh every (hours) · override';
-
-  @override
-  String get subscriptionDownloads => 'Subscription downloads';
+  String get hoursRange => 'Hours (1–168)';
 
   @override
   String get sharingUnavailable =>
@@ -3539,12 +3612,24 @@ class AppLocalizationsEn extends AppLocalizations {
   String get backupPassword => 'Backup password';
 
   @override
-  String get createBackupHelp =>
-      'Saves subscriptions, servers, group choices and routing in a password-protected file. It leaves out subscriptions whose provider disables sharing and ones never updated. Keep the password: it cannot be recovered.';
+  String get createBackupSummary =>
+      'Subscriptions, servers and routing in one file';
+
+  @override
+  String get createBackupDetails =>
+      'Also group choices. Leaves out subscriptions whose provider disables sharing and ones never updated.';
+
+  @override
+  String get backupPasswordWarning =>
+      'Keep this password. It cannot be recovered.';
+
+  @override
+  String get restoreBackupWarning =>
+      'Replaces subscriptions, servers and routing on this computer.';
 
   @override
   String get restoreBackupReplacesHelp =>
-      'Replaces subscriptions, servers and routing. Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.';
+      'Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.';
 
   @override
   String get trustedWifiRules =>
@@ -3567,7 +3652,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get credentialsNotApplied => 'Credentials could not be applied.';
 
   @override
-  String get saveAndEnable => 'Save & enable';
+  String get saveAndEnable => 'Save and enable';
 
   @override
   String get credentialRules =>
@@ -3592,9 +3677,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get proxyCredentialsStored =>
       'Stored securely for your account. Existing credentials are never displayed.';
-
-  @override
-  String get proxyAuthentication => 'Proxy authentication';
 
   @override
   String get useValidRanges =>
@@ -3636,9 +3718,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get socksPort => 'SOCKS5 port';
-
-  @override
-  String get listenerPorts => 'Listener ports';
 
   @override
   String get retrySelectedServer => 'Retry selected server';
@@ -3688,7 +3767,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String geofileDetails(String bytes, String original, String updated) {
-    return '$bytes bytes · Original $original bytes\nUpdated $updated';
+    return '$bytes · Original $original\nUpdated $updated';
   }
 
   @override

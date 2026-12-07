@@ -10,14 +10,15 @@ import 'elarni_app_test.dart' show openSettings, selectCategory;
 import 'support/fake_tunnel_control.dart';
 
 class VersionedControl extends FakeTunnelControl {
-  VersionedControl(this.version);
+  VersionedControl(this.version, {this.coreVersion = '26.7.28'});
   final String? version;
+  final String coreVersion;
 
   @override
   Future<Map<String, Object?>> systemInfo() async => {
     'os': 'Fixture OS',
     'appVersion': ?version,
-    'coreVersion': '26.7.28',
+    'coreVersion': coreVersion,
     'physicalMemoryBytes': 34230763520,
   };
 }
@@ -49,6 +50,28 @@ void main() {
       );
     });
   }
+
+  testWidgets('core version already starting with Xray prints Xray once', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ElarniApp(
+        tunnelControl: VersionedControl('0.6.6', coreVersion: 'Xray 26.11.9'),
+        windows: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.system);
+    await tester.pumpAndSettle();
+    final line = find.textContaining('26.11.9');
+    expect(line, findsOneWidget);
+    final text = tester.widget<Text>(line).data!;
+    expect('Xray'.allMatches(text).length, 1, reason: text);
+    expect(text, 'Elarni 0.6.6 · Xray core 26.11.9');
+  });
 
   // Regression: System info and diagnostics named Windows 11 "Windows 10".
   test('Windows 11 is named by its build number', () {

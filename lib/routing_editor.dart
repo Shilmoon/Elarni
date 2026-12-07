@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
-import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'elarni_widgets.dart';
 import 'latest_request.dart';
@@ -338,27 +338,20 @@ class _RoutingEditorState extends State<RoutingEditor> {
   /// says for it, as the hint is gone once the field holds text.
   Widget _field(
     String key, {
-    required String name,
+    String? name,
     String? hint,
     TextEditingController? controller,
     ValueChanged<String>? onSubmitted,
     Key? fieldKey,
-  }) => Semantics(
-    label: name,
-    child: TextField(
+  }) {
+    final field = TextField(
       key: fieldKey ?? ValueKey('routing-field:$key'),
       controller: controller ?? _fields[key],
-      decoration: InputDecoration(
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 14,
-          vertical: 10,
-        ),
-        hintText: hint,
-      ),
+      decoration: InputDecoration(hintText: hint),
       onSubmitted: onSubmitted,
-    ),
-  );
+    );
+    return name == null ? field : Semantics(label: name, child: field);
+  }
 
   /// The profile as Save writes it, before its checks.
   Map<String, dynamic> _compose() {
@@ -606,7 +599,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           key: const Key('routing-preset:Direct'),
           onPressed: () =>
               controller.isOpen ? controller.close() : controller.open(),
-          icon: const Icon(Icons.add, size: 18),
+          icon: const Icon(CupertinoIcons.plus, size: 18),
           label: Text(l10n.addPreset),
         ),
       ),
@@ -716,22 +709,16 @@ class _RoutingEditorState extends State<RoutingEditor> {
                 if (doh)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 120,
-                          child: Text(l10n.bootstrapIp, style: subtle),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 220),
+                        child: ElarniField(
+                          label: l10n.bootstrapIp,
+                          semanticLabel: '$caption, ${l10n.bootstrapIp}',
+                          child: _field('${role}DNSIP'),
                         ),
-                        Flexible(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 220),
-                            child: _field(
-                              '${role}DNSIP',
-                              name: '$caption, ${l10n.bootstrapIp}',
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ...more,
@@ -757,7 +744,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
 
     final explicit = [
-      ElarniCheckboxTile(
+      ElarniSwitchTile(
         key: const Key('routing-dns-explicit'),
         contentPadding: EdgeInsets.zero,
         title: ElarniHelpLabel(
@@ -798,9 +785,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
               hint: l10n.dnsAddSiteHint,
               onSubmitted: addSites,
             );
-            final add = FilledButton.tonal(
-              key: const Key('routing-dns-add'),
-              onPressed: () => addSites(_dnsAdd.text),
+            final add = ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _dnsAdd,
+              builder: (context, value, child) => FilledButton.tonal(
+                key: const Key('routing-dns-add'),
+                onPressed: value.text.trim().isEmpty
+                    ? null
+                    : () => addSites(_dnsAdd.text),
+                child: child,
+              ),
               child: Text(l10n.addRule),
             );
             final list = OutlinedButton(
@@ -915,14 +908,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         child: TextField(
                           key: ValueKey('routing-host:$index'),
                           controller: row.host,
-                          decoration: InputDecoration(
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            hintText: l10n.hostname,
-                          ),
+                          decoration: InputDecoration(hintText: l10n.hostname),
                         ),
                       ),
                     ),
@@ -934,11 +920,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           key: ValueKey('routing-host-address:$index'),
                           controller: row.address,
                           decoration: InputDecoration(
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
                             hintText: l10n.ipv4OrIpv6Address,
                           ),
                         ),
@@ -968,7 +949,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                     address: TextEditingController(),
                   )),
                 ),
-                icon: const Icon(Icons.add, size: 18),
+                icon: const Icon(CupertinoIcons.plus, size: 18),
                 label: Text(l10n.addDnsHost),
               ),
             ),
@@ -978,10 +959,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
           title: Text(l10n.routingDnsFake),
           trailing: Semantics(
             label: l10n.routingDnsFake,
-            child: CupertinoSwitch(
+            child: ElarniSwitch(
               key: const Key('routing-fake-dns'),
               value: _enabled('FakeDNS'),
-              activeTrackColor: Theme.of(context).colorScheme.primary,
               onChanged: (value) => setState(() {
                 _profile.remove('FakeDns');
                 _profile['FakeDNS'] = value.toString();
@@ -1021,13 +1001,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       fontSize: 12.5,
     );
     Widget labelled(String label, Widget field) => Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        children: [
-          SizedBox(width: 110, child: Text(label)),
-          Expanded(child: field),
-        ],
-      ),
+      padding: const EdgeInsets.only(bottom: 12),
+      child: ElarniField(label: label, child: field),
     );
     // The core resolves a name when no rule matches it unless told otherwise.
     final strategy = switch (_profile['DomainStrategy']) {
@@ -1038,11 +1013,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _Section(
-          children: [
-            labelled(l10n.profileName, _field('Name', name: l10n.profileName)),
-          ],
-        ),
+        _Section(children: [labelled(l10n.profileName, _field('Name'))]),
         _Section(
           title: ElarniHelpLabel(
             l10n.networkListsTitle,
@@ -1067,14 +1038,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
                     ),
                     ('IPOnDemand', l10n.strategyOnDemand, null),
                   ])
-                    RadioListTile<String>(
+                    ElarniRadioTile<String>(
                       key: ValueKey('routing-strategy:$value'),
                       value: value,
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      visualDensity: VisualDensity.compact,
-                      title: Text(label, style: const TextStyle(fontSize: 14)),
-                      subtitle: note == null ? null : Text(note, style: subtle),
+                      title: label,
+                      subtitle: note,
                     ),
                 ],
               ),
@@ -1092,12 +1060,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
                 label,
                 _field(
                   key,
-                  name: label,
                   controller: _geofileFields[key],
                   hint: l10n.listUrl,
                 ),
               ),
-            ElarniCheckboxTile(
+            ElarniSwitchTile(
               contentPadding: EdgeInsets.zero,
               title: ElarniHelpLabel(
                 l10n.reduceRoutingDataSize,
@@ -1124,7 +1091,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                       url: TextEditingController(),
                     )),
                   ),
-            icon: const Icon(Icons.add, size: 18),
+            icon: const Icon(CupertinoIcons.plus, size: 18),
             label: Text(l10n.addList),
           ),
           children: [
@@ -1207,19 +1174,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
   }
 
   @override
-  Widget build(BuildContext context) => DefaultTabController(
-    length: 3,
-    initialIndex: widget.initialSection,
-    child: ListenableBuilder(
-      // Each edit updates the check and the changes.
-      listenable: Listenable.merge([
-        ..._fields.values,
-        ..._geofileFields.values,
-        for (final row in _sources) row.url,
-        for (final row in _hosts) ...[row.host, row.address],
-      ]),
-      builder: (context, _) => _page(context),
-    ),
+  Widget build(BuildContext context) => ListenableBuilder(
+    // Each edit updates the check and the changes.
+    listenable: Listenable.merge([
+      ..._fields.values,
+      ..._geofileFields.values,
+      for (final row in _sources) row.url,
+      for (final row in _hosts) ...[row.host, row.address],
+    ]),
+    builder: (context, _) => _page(context),
   );
 
   Widget _page(BuildContext context) {
@@ -1263,10 +1226,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               header: true,
               child: Text(
                 _profile['Name']?.toString() ?? l10n.routingAndDns,
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w600,
-                ),
+                style: elarniTitleStyle(context),
               ),
             );
             final actions = [
@@ -1305,15 +1265,19 @@ class _RoutingEditorState extends State<RoutingEditor> {
           },
         ),
         const SizedBox(height: 4),
-        TabBar(
-          isScrollable: true,
-          tabAlignment: TabAlignment.start,
-          onTap: (index) => setState(() => _section = index),
-          tabs: [
-            Tab(text: l10n.rulesTab),
-            Tab(text: SettingsCategory.dns.label),
-            Tab(text: l10n.settingsAdvanced),
-          ],
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: SegmentSwitch<int>(
+            key: const Key('routing-editor-tabs'),
+            keyPrefix: 'routing-tab',
+            segments: [
+              (value: 0, label: l10n.rulesTab),
+              (value: 1, label: SettingsCategory.dns.label),
+              (value: 2, label: l10n.settingsAdvanced),
+            ],
+            selected: _section,
+            onSelected: (index) => setState(() => _section = index),
+          ),
         ),
         if (_error != null)
           Padding(
@@ -1383,56 +1347,58 @@ class _Section extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-      decoration: BoxDecoration(
-        border: Border.all(color: scheme.outlineVariant),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (title != null || trailing != null)
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 32),
-              child: Row(
-                children: [
-                  // A narrow section puts its hint under the title.
-                  Expanded(
-                    child: Wrap(
-                      spacing: 10,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (title case final title?)
-                          Semantics(
-                            header: true,
-                            child: DefaultTextStyle.merge(
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 14.5,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
+        color: scheme.surface,
+        shape: RoundedRectangleBorder(
+          side: BorderSide(color: scheme.outlineVariant),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (title != null || trailing != null)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 32),
+                  child: Row(
+                    children: [
+                      // A narrow section puts its hint under the title.
+                      Expanded(
+                        child: Wrap(
+                          spacing: 10,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            if (title case final title?)
+                              Semantics(
+                                header: true,
+                                child: DefaultTextStyle.merge(
+                                  style: elarniSectionStyle(context),
+                                  child: title,
+                                ),
                               ),
-                              child: title,
-                            ),
-                          ),
-                        if (hint != null)
-                          Text(
-                            hint!,
-                            style: TextStyle(
-                              color: scheme.onSurfaceVariant,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                      ],
-                    ),
+                            if (hint != null)
+                              Text(
+                                hint!,
+                                style: TextStyle(
+                                  color: scheme.onSurfaceVariant,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      ?trailing,
+                    ],
                   ),
-                  ?trailing,
-                ],
-              ),
-            ),
-          if (title != null || trailing != null) const SizedBox(height: 6),
-          ...children,
-        ],
+                ),
+              if (title != null || trailing != null) const SizedBox(height: 6),
+              ...children,
+            ],
+          ),
+        ),
       ),
     );
   }
