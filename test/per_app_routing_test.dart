@@ -4591,7 +4591,7 @@ void main() {
     // Nothing runs from two versions: the rows say nothing.
     expect(find.byKey(const Key('per-app-also:$python')), findsNothing);
     const follow = Key('per-app-follow-updates');
-    bool on() => tester.widget<SwitchListTile>(find.byKey(follow)).value;
+    bool on() => tester.widget<ElarniSwitchTile>(find.byKey(follow)).value;
 
     // The rows are in their names' order: curl, java, python.
     await tester.tap(find.text('Details').first);
@@ -5228,8 +5228,8 @@ void main() {
       final saved = draft.save!();
       await tester.pump();
       await tester.pump();
-      SwitchListTile tile(Key key) =>
-          tester.widget<SwitchListTile>(find.byKey(key));
+      ElarniSwitchTile tile(Key key) =>
+          tester.widget<ElarniSwitchTile>(find.byKey(key));
       TextButton done() =>
           tester.widget<TextButton>(find.widgetWithText(TextButton, 'Done'));
       expect(tile(children).onChanged, isNull);

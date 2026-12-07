@@ -2402,7 +2402,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                     // starts no programs.
                     if (current != unknownOwnerRule) ...[
                       const SizedBox(height: 12),
-                      SwitchListTile(
+                      ElarniSwitchTile(
                         key: const Key('per-app-include-children'),
                         contentPadding: EdgeInsets.zero,
                         title: ElarniHelpLabel(
@@ -2417,7 +2417,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                             : null,
                       ),
                       if (followable)
-                        SwitchListTile(
+                        ElarniSwitchTile(
                           key: const Key('per-app-follow-updates'),
                           contentPadding: EdgeInsets.zero,
                           title: ElarniHelpLabel(

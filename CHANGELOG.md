@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Desktop on/off settings now consistently use a single compact switch control (`ElarniSwitch`) across Settings, Routing, App rule details, and Connection recovery, keeping checkboxes for multi-item pickers only.
 - Connection recovery settings on desktop now use a switch and ordered plan list with a searchable backup picker, reorder/remove controls, and automatic check targets by default (with an expandable custom-address option).
 - Desktop dialogs for Subscription downloads, App rule details, and Create/Restore backup now move long help text into `?` tooltips, hide field character counters, show the fallback-host token warning only when hosts are entered, and collapse advanced subscription download options until used; intro paragraphs for Recent connections, subscription device IDs, and app presets also move into `?` tooltips.
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL

@@ -898,9 +898,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get turnOnProfile => 'Turn on profile';
 
   @override
-  String get profileOn => 'On';
-
-  @override
   String get profileOff => 'Off';
 
   @override

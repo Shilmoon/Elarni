@@ -808,7 +808,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       TunnelSettings Function(bool) update, {
       String? help,
       Future<void> Function(TunnelSettings)? save,
-    }) => ElarniCheckboxTile(
+    }) => ElarniSwitchTile(
       title: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
       value: value,
       onChanged: _busy
@@ -865,7 +865,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       bool value,
       TunnelSettings Function(TunnelSettings, bool) update, {
       String? help,
-    }) => ElarniCheckboxTile(
+    }) => ElarniSwitchTile(
       contentPadding: routeRowPadding,
       title: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
       value: value,
@@ -1043,7 +1043,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             help: l10n.includeAllNetworksHelp,
           ),
         if (!widget.linux)
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             contentPadding: routeRowPadding,
             title: ElarniHelpLabel(
               l10n.compatibilityRouteExclusions,
@@ -1139,7 +1139,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           if (_automation['wifi'] == 'nameUnreadable')
             ListTile(subtitle: Text(l10n.linuxWifiNameHelp)),
         ],
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: Text(l10n.launchAtLogin),
           subtitle: Text(switch (_systemInfo['launchAtLoginStatus']) {
             'enabled' => l10n.loginRegistered,
@@ -1156,7 +1156,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         // The login entry carries the choice on Windows and Linux; a macOS login
         // item cannot, so macOS starts with its window.
         if (widget.desktopCore)
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: Text(l10n.startHiddenInTray),
             value: _systemInfo['launchHidden'] == true,
             onChanged: _systemBusy || !loginOn
@@ -1183,7 +1183,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           (value) => _settings.copyWith(subscriptionAutoUpdateHours: value),
           help: l10n.subscriptionAutoUpdateHelp,
         ),
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.subscriptionExpiryReminders,
             help: l10n.subscriptionExpiryRemindersHelp,
@@ -1220,7 +1220,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             ),
           ),
         if (widget.desktop.available)
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: Text(l10n.favoritesFirst),
             value: widget.desktop.favoritesFirst,
             onChanged: widget.desktop.saving
@@ -1258,7 +1258,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           ),
           // Only where the core can replace this install.
           if (widget.desktop.updateSupport != null)
-            ElarniCheckboxTile(
+            ElarniSwitchTile(
               title: ElarniHelpLabel(
                 l10n.autoUpdate,
                 help: l10n.autoUpdateHelp,
@@ -1359,7 +1359,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             save: _saveVpnMode,
           ),
         if (widget.windows) ...[
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: ElarniHelpLabel(
               l10n.connectWithoutAdminApproval,
               help: l10n.connectWithoutAdminApprovalHelp,
@@ -1372,7 +1372,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           if (_systemError != null) ListTile(subtitle: Text(_systemError!)),
         ],
         // macOS has no guard of its own: the switch is Include all networks.
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.killSwitch,
             help: widget.desktopCore
@@ -1484,7 +1484,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         section(l10n.localProxy),
         if (_settings.systemProxy)
           ListTile(subtitle: Text(l10n.systemProxyListeners)),
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: Text(l10n.httpInbound),
           value: _settings.listeners.httpInboundEnabled,
           onChanged: _busy || _settings.systemProxy
@@ -1543,7 +1543,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           ),
         ),
         if (widget.desktopCore)
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: ElarniHelpLabel(
               l10n.allowAppsWithoutLoginToggle,
               help: l10n.allowAppsWithoutLoginHelp,
@@ -1554,7 +1554,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                 : (allow) => allow ? _allowAppsWithoutLogin() : _requireLogin(),
           )
         else
-          ElarniCheckboxTile(
+          ElarniSwitchTile(
             title: ElarniHelpLabel(
               l10n.requireProxyAuth,
               help: l10n.requireProxyAuthHelp,
@@ -1569,7 +1569,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                     ),
                   ),
           ),
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(l10n.allowLan, help: l10n.allowLanHelp),
           value: _settings.listeners.allowLAN,
           onChanged:
@@ -1622,7 +1622,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           if (!_routing.profiles.any((profile) => profile.enabled))
             ListTile(subtitle: Text(l10n.noEnabledRoutingProfiles)),
         ],
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.resolveServerBeforeConnecting,
             help: l10n.resolveServerHelp,
@@ -1636,7 +1636,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       ],
       SettingsCategory.advanced: () => [
         section(l10n.transport),
-        ElarniCheckboxTile(
+        ElarniSwitchTile(
           title: ElarniHelpLabel(
             l10n.enableFragmentation,
             help: l10n.fragmentationHelp,

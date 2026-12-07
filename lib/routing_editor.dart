@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 
-import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'elarni_widgets.dart';
 import 'latest_request.dart';
@@ -757,7 +757,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
 
     final explicit = [
-      ElarniCheckboxTile(
+      ElarniSwitchTile(
         key: const Key('routing-dns-explicit'),
         contentPadding: EdgeInsets.zero,
         title: ElarniHelpLabel(
@@ -978,10 +978,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
           title: Text(l10n.routingDnsFake),
           trailing: Semantics(
             label: l10n.routingDnsFake,
-            child: CupertinoSwitch(
+            child: ElarniSwitch(
               key: const Key('routing-fake-dns'),
               value: _enabled('FakeDNS'),
-              activeTrackColor: Theme.of(context).colorScheme.primary,
               onChanged: (value) => setState(() {
                 _profile.remove('FakeDns');
                 _profile['FakeDNS'] = value.toString();
@@ -1097,7 +1096,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                   hint: l10n.listUrl,
                 ),
               ),
-            ElarniCheckboxTile(
+            ElarniSwitchTile(
               contentPadding: EdgeInsets.zero,
               title: ElarniHelpLabel(
                 l10n.reduceRoutingDataSize,

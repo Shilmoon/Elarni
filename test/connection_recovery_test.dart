@@ -11,6 +11,7 @@ import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/desktop_proxy.dart'
     show desktopFailureCode, listenerFailureReason;
 import 'package:elarni/elarni_app.dart';
+import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/strings.dart' show appLocale;
 import 'package:elarni/tunnel_channel.dart';
 
@@ -573,7 +574,7 @@ void main() {
       tester,
       snapshot: _recoverySnapshot(policy: 'lowestLatency'),
     );
-    expect(_widget<CheckboxListTile>(tester, 'recovery-fastest').value, isTrue);
+    expect(_widget<ElarniSwitchTile>(tester, 'recovery-fastest').value, isTrue);
     await _tapText(tester, 'Save');
     _expectCfg(reloaded.single, lowest, ['a', 'b']);
   });

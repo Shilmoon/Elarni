@@ -1988,7 +1988,7 @@ void main() {
       await pumpApp(tester, control);
       await openSettings(tester);
       await selectCategory(tester, SettingsCategory.connection);
-      final tun = find.widgetWithText(ElarniCheckboxTile, 'Xray TUN');
+      final tun = find.widgetWithText(ElarniSwitchTile, 'Xray TUN');
       await reveal(tester, tun);
       await tester.tap(tun);
       await tester.pumpAndSettle();
@@ -3267,15 +3267,15 @@ void main() {
         await openSettings(tester);
         await selectCategory(tester, SettingsCategory.general);
         final login = find.widgetWithText(
-          ElarniCheckboxTile,
+          ElarniSwitchTile,
           'Launch app at login',
         );
         final hidden = find.widgetWithText(
-          ElarniCheckboxTile,
+          ElarniSwitchTile,
           'Start hidden in the tray',
         );
         await reveal(tester, hidden);
-        ElarniCheckboxTile row() => tester.widget<ElarniCheckboxTile>(hidden);
+        ElarniSwitchTile row() => tester.widget<ElarniSwitchTile>(hidden);
         expect(row().value, isFalse);
         expect(row().onChanged, isNull);
         await tester.tap(hidden);
@@ -3337,11 +3337,11 @@ void main() {
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.general);
     final hidden = find.widgetWithText(
-      ElarniCheckboxTile,
+      ElarniSwitchTile,
       'Start hidden in the tray',
     );
     await reveal(tester, hidden);
-    final row = tester.widget<ElarniCheckboxTile>(hidden);
+    final row = tester.widget<ElarniSwitchTile>(hidden);
     expect(row.value, isTrue);
     expect(row.onChanged, isNotNull);
   });
@@ -3401,13 +3401,13 @@ void main() {
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.general);
     final login = find.widgetWithText(
-      ElarniCheckboxTile,
+      ElarniSwitchTile,
       'Launch app at login',
     );
     await reveal(tester, login);
     expect(login, findsOneWidget);
     expect(
-      find.widgetWithText(ElarniCheckboxTile, 'Start hidden in the tray'),
+      find.widgetWithText(ElarniSwitchTile, 'Start hidden in the tray'),
       findsNothing,
     );
   });
@@ -3421,10 +3421,10 @@ void main() {
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.connection);
     final row = find.widgetWithText(
-      ElarniCheckboxTile,
+      ElarniSwitchTile,
       'Connect without administrator approval',
     );
-    bool checked() => tester.widget<ElarniCheckboxTile>(row).value;
+    bool checked() => tester.widget<ElarniSwitchTile>(row).value;
     await reveal(tester, row);
     expect(checked(), isFalse);
     await tester.tap(row);
@@ -3503,8 +3503,8 @@ void main() {
     // Publishing the failure must keep the settings panel open.
     expect(
       tester
-          .widget<ElarniCheckboxTile>(
-            find.widgetWithText(ElarniCheckboxTile, 'Enable fragmentation'),
+          .widget<ElarniSwitchTile>(
+            find.widgetWithText(ElarniSwitchTile, 'Enable fragmentation'),
           )
           .value,
       isFalse,
@@ -3936,14 +3936,14 @@ void main() {
       await openSettings(tester);
       await selectCategory(tester, SettingsCategory.advanced);
       final fragmentation = find.widgetWithText(
-        ElarniCheckboxTile,
+        ElarniSwitchTile,
         'Enable fragmentation',
       );
       await tester.tap(find.text('Enable fragmentation'));
       await tester.pumpAndSettle();
       // The defaults shown after the failed load must not replace the store.
       expect(updates, isEmpty);
-      expect(tester.widget<ElarniCheckboxTile>(fragmentation).value, isTrue);
+      expect(tester.widget<ElarniSwitchTile>(fragmentation).value, isTrue);
       await tester.tap(find.text('Enable fragmentation'));
       await tester.pumpAndSettle();
       expect(updates.single.fragmentationEnabled, isFalse);

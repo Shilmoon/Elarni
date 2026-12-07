@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoSwitch;
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -1254,32 +1254,19 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final toggle = enabled
         ? () => act(profile, on ? ProfileAction.disable : ProfileAction.enable)
         : null;
-    return Tooltip(
-      message: on ? l10n.turnOffProfile : l10n.turnOnProfile,
-      child: MergeSemantics(
+    final label = on ? l10n.turnOffProfile : l10n.turnOnProfile;
+    return MergeSemantics(
+      child: Tooltip(
+        message: label,
         child: InkWell(
           key: const Key('routing-profile-enabled'),
           borderRadius: BorderRadius.circular(8),
           onTap: toggle,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox(
-                  width: 40,
-                  height: 24,
-                  child: FittedBox(
-                    child: CupertinoSwitch(
-                      value: on,
-                      activeTrackColor: Theme.of(context).colorScheme.primary,
-                      onChanged: toggle == null ? null : (_) => toggle(),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(on ? l10n.profileOn : l10n.profileOff),
-              ],
+            child: ElarniSwitch(
+              value: on,
+              onChanged: toggle == null ? null : (_) => toggle(),
             ),
           ),
         ),

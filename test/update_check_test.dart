@@ -1273,18 +1273,18 @@ void main() {
         );
         await tester.pumpAndSettle();
         await openUpdates();
-        final checkbox = find.descendant(
-          of: find.widgetWithText(ElarniCheckboxTile, label),
-          matching: find.byType(Checkbox),
+        final toggle = find.descendant(
+          of: find.widgetWithText(ElarniSwitchTile, label),
+          matching: find.byType(ElarniSwitch),
         );
-        expect(tester.widget<Checkbox>(checkbox).value, isFalse);
+        expect(tester.widget<ElarniSwitch>(toggle).value, isFalse);
         expect(control.downloadedAssets, isEmpty);
         // Turning it on looks for the release at once.
         await tester.tap(find.text(label));
         await tester.pumpAndSettle();
         expect(saved()['autoUpdate'], isTrue);
         expect(control.downloadedAssets, [assets]);
-        expect(tester.widget<Checkbox>(checkbox).value, isTrue);
+        expect(tester.widget<ElarniSwitch>(toggle).value, isTrue);
         await tester.tap(find.text(label));
         await tester.pumpAndSettle();
         expect(saved()['autoUpdate'], isFalse);

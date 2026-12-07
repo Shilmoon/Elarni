@@ -247,7 +247,6 @@
   "profileTurnedOff": "выключен",
   "turnOffProfile": "Выключить профиль",
   "turnOnProfile": "Включить профиль",
-  "profileOn": "Включён",
   "profileOff": "Выключен",
   "profileRuleCount": "{count, plural, =0{без правил} one{{count} правило} few{{count} правила} other{{count} правил}}",
   "routingViewing": "Вы смотрите «{viewed}». Для «{subscription}» сейчас работает «{active}».",

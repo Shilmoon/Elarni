@@ -24,14 +24,14 @@ Future<void> search(WidgetTester tester, String text) async {
 void main() {
   test('a settings row is found by its label, help, value text and heading', () {
     final rows = <Widget>[
-      const ElarniCheckboxTile(
+      const ElarniSwitchTile(
         title: Text('Launch app at login'),
         subtitle: Text('Registered'),
         value: true,
         onChanged: null,
       ),
       const ElarniSettingsSection('Local proxy'),
-      const ElarniCheckboxTile(
+      const ElarniSwitchTile(
         title: ElarniHelpLabel('Allow LAN', help: 'Other devices may connect.'),
         value: false,
         onChanged: null,

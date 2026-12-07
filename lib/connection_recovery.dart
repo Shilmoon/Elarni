@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'connection_support.dart';
+import 'elarni_widgets.dart';
 import 'server_locations.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart';
@@ -476,7 +477,7 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
       content: SizedBox(
         width: 500,
         child: _col([
-          SwitchListTile(
+          ElarniSwitchTile(
             key: const Key('recovery-enabled'),
             contentPadding: EdgeInsets.zero,
             title: Text(l10n.recoveryRestoreAutomatically),
@@ -497,15 +498,14 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
             _planCard(s, subtle, policyUnsupported),
             if (_backups.isNotEmpty) ...[
               const SizedBox(height: 8),
-              CheckboxListTile(
+              ElarniSwitchTile(
                 key: const Key('recovery-fastest'),
-                controlAffinity: ListTileControlAffinity.leading,
                 contentPadding: EdgeInsets.zero,
                 title: Text(l10n.recoveryUseFastestBackup),
                 value: _fastest,
                 onChanged: _saving
                     ? null
-                    : (v) => setState(() => _fastest = v ?? false),
+                    : (v) => setState(() => _fastest = v),
               ),
               Text(l10n.recoveryTcpFirstHelp, style: subtle),
             ],

@@ -543,6 +543,31 @@ class _ElarniHelpLabelState extends State<ElarniHelpLabel> {
   );
 }
 
+/// The one on/off switch in the desktop UI: Cupertino geometry scaled to ~38x22.
+class ElarniSwitch extends StatelessWidget {
+  const ElarniSwitch({
+    required this.value,
+    required this.onChanged,
+    super.key,
+  });
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: 44,
+    height: 28,
+    child: FittedBox(
+      child: CupertinoSwitch(
+        value: value,
+        activeTrackColor: Theme.of(context).colorScheme.primary,
+        onChanged: onChanged,
+      ),
+    ),
+  );
+}
+
 /// The same Cupertino control on both desktop platforms, with a full row target.
 class ElarniSwitchTile extends StatelessWidget {
   const ElarniSwitchTile({
@@ -565,45 +590,13 @@ class ElarniSwitchTile extends StatelessWidget {
     title: title,
     subtitle: subtitle,
     onTap: onChanged == null ? null : () => onChanged!(!value),
-    trailing: CupertinoSwitch(
-      value: value,
-      activeTrackColor: Theme.of(context).colorScheme.primary,
-      onChanged: onChanged,
-    ),
-  );
-}
-
-/// Compact checkbox rows for Settings and the structured routing editor.
-class ElarniCheckboxTile extends StatelessWidget {
-  const ElarniCheckboxTile({
-    required this.title,
-    required this.value,
-    required this.onChanged,
-    this.subtitle,
-    this.contentPadding,
-    super.key,
-  });
-
-  final Widget title;
-  final Widget? subtitle;
-  final EdgeInsetsGeometry? contentPadding;
-  final bool value;
-  final ValueChanged<bool>? onChanged;
-
-  @override
-  Widget build(BuildContext context) => ListTile(
-    contentPadding: contentPadding,
-    title: title,
-    subtitle: subtitle,
-    onTap: onChanged == null ? null : () => onChanged!(!value),
-    trailing: Checkbox(
-      semanticLabel: switch (title) {
+    trailing: Semantics(
+      label: switch (title) {
         Text(:final data) => data,
         ElarniHelpLabel(:final title) => title,
         _ => null,
       },
-      value: value,
-      onChanged: onChanged == null ? null : (value) => onChanged!(value!),
+      child: ElarniSwitch(value: value, onChanged: onChanged),
     ),
   );
 }
@@ -657,10 +650,6 @@ class ElarniSettingsSection extends StatelessWidget {
 String settingSearchText(Widget? row) => switch (row) {
   Text(:final data?) => data,
   ElarniHelpLabel(:final title, :final help) => '$title $help',
-  ElarniCheckboxTile(
-    title: final Widget? title,
-    subtitle: final Widget? subtitle,
-  ) ||
   ElarniSwitchTile(
     title: final Widget? title,
     subtitle: final Widget? subtitle,

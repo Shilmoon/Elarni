@@ -539,8 +539,8 @@ void main() {
         await mount(tester, control);
         await openNetworkRoutes(tester);
         bool checked(String title) => tester
-            .widget<ElarniCheckboxTile>(
-              find.widgetWithText(ElarniCheckboxTile, title),
+            .widget<ElarniSwitchTile>(
+              find.widgetWithText(ElarniSwitchTile, title),
             )
             .value;
         Finder inDialog(Finder finder) =>

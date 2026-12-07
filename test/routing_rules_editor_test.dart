@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
+import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_editor.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
@@ -893,7 +894,7 @@ void main() {
     await tester.tap(
       find.descendant(
         of: find.byKey(const Key('routing-dns-explicit')),
-        matching: find.byType(Checkbox),
+        matching: find.byType(ElarniSwitch),
       ),
     );
     await tester.pumpAndSettle();

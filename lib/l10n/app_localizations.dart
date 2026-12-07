@@ -1580,12 +1580,6 @@ abstract class AppLocalizations {
   /// **'Turn on profile'**
   String get turnOnProfile;
 
-  /// No description provided for @profileOn.
-  ///
-  /// In en, this message translates to:
-  /// **'On'**
-  String get profileOn;
-
   /// No description provided for @profileOff.
   ///
   /// In en, this message translates to:

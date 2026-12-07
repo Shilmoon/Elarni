@@ -905,9 +905,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get turnOnProfile => 'Включить профиль';
 
   @override
-  String get profileOn => 'Включён';
-
-  @override
   String get profileOff => 'Выключен';
 
   @override

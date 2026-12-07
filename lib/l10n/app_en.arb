@@ -430,7 +430,6 @@
   "profileTurnedOff": "turned off",
   "turnOffProfile": "Turn off profile",
   "turnOnProfile": "Turn on profile",
-  "profileOn": "On",
   "profileOff": "Off",
   "profileRuleCount": "{count, plural, =0{no rules} =1{1 rule} other{{count} rules}}",
   "@profileRuleCount": {"placeholders": {"count": {"type": "int"}}},

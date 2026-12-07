@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
 import 'package:elarni/routing_rule_text.dart';
@@ -806,8 +807,12 @@ void main() {
     // Turning off is a switch of its own, not in the menu.
     final toggle = find.byKey(const Key('routing-profile-enabled'));
     expect(
-      find.descendant(of: toggle, matching: find.text('On')),
-      findsOneWidget,
+      tester
+          .widget<ElarniSwitch>(
+            find.descendant(of: toggle, matching: find.byType(ElarniSwitch)),
+          )
+          .value,
+      isTrue,
     );
     await tester.tap(toggle);
     await tester.pumpAndSettle();
@@ -853,8 +858,12 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     expect(
-      find.descendant(of: toggle, matching: find.text('Off')),
-      findsOneWidget,
+      tester
+          .widget<ElarniSwitch>(
+            find.descendant(of: toggle, matching: find.byType(ElarniSwitch)),
+          )
+          .value,
+      isFalse,
     );
     await tester.tap(toggle);
     await tester.pumpAndSettle();
