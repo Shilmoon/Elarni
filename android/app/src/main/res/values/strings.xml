@@ -138,13 +138,13 @@
     <string name="automatic_recovery_will_stop_your_saved">Automatic recovery will stop. Your saved catalog stays on this device.</string>
     <string name="reset_connection_2">Reset connection?</string>
     <string name="the_core_s_own_messages_with">The core\'s own messages, with keys and addresses hidden</string>
-    <string name="stops_automatic_recovery_and_clears_the">Stops automatic recovery and clears the connection intent. Saved subscriptions, routing and credentials remain.</string>
+    <string name="stops_automatic_recovery_and_clears_the">Stops automatic recovery. Subscriptions, routing and logins stay.</string>
     <string name="connection_repair">Connection repair</string>
     <string name="restore_backup">Restore backup</string>
-    <string name="replaces_the_catalog_disables_automatic_recovery">Replaces the catalog, disables automatic recovery and requires new source approvals. Disconnect first.</string>
+    <string name="replaces_the_catalog_disables_automatic_recovery">Replaces subscriptions, servers and routing. Disconnect first.</string>
     <string name="create_encrypted_backup">Create encrypted backup</string>
     <string name="encrypted_backup">Encrypted backup</string>
-    <string name="backups_contain_subscriptions_servers_and_routing">Backups contain subscriptions, servers and routing profiles. Keep the password safe; a lost password cannot be recovered.</string>
+    <string name="backups_contain_subscriptions_servers_and_routing">Subscriptions, servers and routing in one file. A lost password cannot be recovered.</string>
     <string name="route_table">Route table</string>
     <string name="system_info">System info</string>
     <string name="backup_and_repair">Backup and repair</string>
@@ -244,7 +244,7 @@
     <string name="no">No</string>
     <string name="account_enabled">Account enabled</string>
     <string name="online">Online</string>
-    <string name="elarni_sends_each_provider_a_different">Elarni sends each provider a different device ID, made from a random key on this device. Providers can\'t link your IDs to each other. A renamed subscription, a changed refresh interval and your routing choice stay after a refresh.</string>
+    <string name="elarni_sends_each_provider_a_different">Each provider gets its own device ID, so providers cannot link you across subscriptions.</string>
     <string name="reset_device_id_for">Reset device ID for %1$s?</string>
     <string name="will_see_this_device_as_new">%1$s will see this device as new. If it limits devices, the new ID needs a free slot, and the old one may hold a slot until %1$s removes it. Your other subscriptions keep their IDs.</string>
     <string name="registered_set_by_your_provider">Registered · set by your provider</string>
@@ -307,7 +307,7 @@
     <string name="country">Country</string>
     <string name="server_options">Server options</string>
     <string name="all">All</string>
-    <string name="press_connect_only_apps_set_to">Press Connect. Only apps set to use the local proxy go through it; turn on System VPN in Settings &gt; Connection to connect all apps.</string>
+    <string name="press_connect_only_apps_set_to">Only apps set to use the local proxy go through it. For all apps, turn on System VPN in Settings.</string>
     <string name="press_connect_android_asks_once_to">Press Connect. Android asks once to allow the VPN connection.</string>
     <string name="open_file">Open file</string>
     <string name="scan_qr_code">Scan QR code</string>
@@ -422,8 +422,8 @@
     <string name="use_at_least_12_characters">Use at least 12 characters.</string>
     <string name="repeat_password">Repeat password</string>
     <string name="backup_password">Backup password</string>
-    <string name="restore_replaces_this_device_s_subscriptions">Restore replaces this device\'s subscriptions and routing profiles. Device permissions, saved login details, and automation are not imported.</string>
-    <string name="the_encrypted_backup_contains_subscriptions_servers">The encrypted backup contains subscriptions, servers, and routing profiles. Keep its password somewhere safe. Provider sharing restrictions still apply.</string>
+    <string name="restore_replaces_this_device_s_subscriptions">Replaces this device\'s subscriptions and routing. Saved logins and automation are not imported.</string>
+    <string name="the_encrypted_backup_contains_subscriptions_servers">Subscriptions, servers and routing in one file. Keep the password: it cannot be recovered.</string>
     <string name="enter_a_unique_hostname_and_an">Enter a unique hostname and an IP address for each DNS host.</string>
     <string name="use_a_trusted_public_https_source">Use a trusted public HTTPS source with one domain per line, a hosts file, or supported domain rules. A DNS list chooses domains for direct DNS. Private-network URLs are rejected.</string>
     <string name="remove_list">Remove list</string>
@@ -473,7 +473,7 @@
     <string name="no_apps_match_your_search">No apps match your search.</string>
     <string name="show_more">Show more</string>
     <string name="installed_apps">Installed apps</string>
-    <string name="each_app_can_connect_directly_follow">Each app can connect directly, follow your routing rules, be blocked, use a server from any subscription, or use a local SOCKS5 or HTTP proxy such as ByeByeDPI. VPN traffic only; DNS and local proxy rules are unchanged.</string>
+    <string name="each_app_can_connect_directly_follow">Choose for each app: direct, your routing rules, blocked, a server or a local proxy.</string>
     <string name="apps_in_a_work_profile_or_private_space">Apps in a work profile or Private Space are outside this VPN: Android gives each profile its own.</string>
     <string name="follow_routing_rules">Follow routing rules</string>
     <string name="other_apps">Other apps</string>
@@ -493,7 +493,7 @@
     <string name="missing_server">Missing server</string>
     <string name="local_proxy">Local proxy · %1$s</string>
     <string name="couldn_t_load_installed_apps_reopen">Couldn’t load installed apps. Reopen this screen to try again.</string>
-    <string name="these_apps_connect_directly_but_they">These apps connect directly, but they can still see that a VPN is on: 13 of the 30 most popular Russian apps check network interfaces.</string>
+    <string name="these_apps_connect_directly_but_they">These apps connect directly but can still see that a VPN is on.</string>
     <string name="added">Added</string>
     <string name="installed">Installed</string>
     <string name="not_installed">Not installed</string>
@@ -515,14 +515,14 @@
     <string name="one_per_line">One per line.</string>
     <string name="included_cidrs">Included CIDRs</string>
     <string name="excluded_cidrs">Excluded CIDRs</string>
-    <string name="excluded_routes_bypass_this_vpn_always">Excluded routes bypass this VPN. Always-on VPN and Block connections without VPN are managed by Android.</string>
+    <string name="excluded_routes_bypass_this_vpn_always">Excluded routes bypass this VPN. Always-on VPN is set in Android\'s settings.</string>
     <string name="advanced_network_routes">Advanced network routes</string>
     <string name="included_and_excluded_ip_ranges">Included and excluded IP ranges</string>
     <string name="server_addressing">Server addressing</string>
     <string name="updates">Updates</string>
-    <string name="elarni_reads_this_address_once_a">Elarni reads this address once a day, through the tunnel while connected, and shows a notice on Home when it names a newer release. It installs only a release signed with Elarni\'s keys. Use a JSON file with \"version\" and \"url\", or a GitHub releases/latest API address.</string>
+    <string name="elarni_reads_this_address_once_a">Checked once a day. Only releases signed with Elarni\'s keys are installed.</string>
     <string name="install_updates_automatically">Install updates automatically</string>
-    <string name="elarni_downloads_a_new_release_on">Elarni downloads a new release on Wi-Fi and installs it while the VPN is off. Android asks you to allow the first one. When off, the notice on Home asks first.</string>
+    <string name="elarni_downloads_a_new_release_on">On Wi-Fi, while the VPN is off. Android asks you to allow the first install.</string>
     <string name="install">Install</string>
     <string name="downloading_the_update">Downloading the update…</string>
     <string name="installing_the_update">Installing the update…</string>
@@ -535,7 +535,7 @@
     <string name="show">Show</string>
     <string name="allow">Allow</string>
     <string name="allow_location_all_the_time">Allow location all the time</string>
-    <string name="android_shows_wi_fi_names_only">Android shows Wi-Fi names only to apps that may use location all the time, with location on. Until then Elarni treats every Wi-Fi network as untrusted and connects.</string>
+    <string name="android_shows_wi_fi_names_only">Needed to read Wi-Fi names. Until then Elarni treats every Wi-Fi as untrusted.</string>
     <string name="allow_notifications">Allow notifications</string>
     <string name="reminders_need_elarni_s_notifications">Reminders need Elarni\'s notifications. They are off in Android settings.</string>
     <string name="none_every_wi_fi_network_connects">None. Every Wi-Fi network connects.</string>
@@ -579,7 +579,7 @@
     <string name="memory_budget_mb_0_automatic">Memory budget (MB, 0 = automatic)</string>
     <string name="multiplexing">Multiplexing</string>
     <string name="tls_fingerprint">TLS fingerprint</string>
-    <string name="which_browser_a_connection_to_a">Which browser a connection to a server looks like. From the server uses what each server\'s link names, or Chrome when it names none. Choose another when a network blocks that one. For TLS and Reality servers over TCP.</string>
+    <string name="which_browser_a_connection_to_a">Which browser the connection looks like. Choose another if a network blocks it.</string>
     <string name="from_the_server">From the server</string>
     <string name="random_browser">Random browser</string>
     <string name="randomized">Randomized</string>
@@ -589,13 +589,13 @@
     <string name="tls_fragmentation">TLS fragmentation</string>
     <string name="traffic_sniffing">Traffic sniffing</string>
     <string name="bootstrap_dns_server">Bootstrap DNS server</string>
-    <string name="numeric_ipv4_or_ipv6_address_used">Numeric IPv4 or IPv6 address for lookups outside the tunnel. The core’s own lookups also ask your network’s DNS servers, in plain text outside the tunnel, but not while Android’s Private DNS is on. At first any other address you set is asked before them and the default 1.1.1.1 after them; from then on the server that answered last is asked first.</string>
+    <string name="numeric_ipv4_or_ipv6_address_used">A numeric IPv4 or IPv6 address, used for lookups outside the tunnel.</string>
     <string name="private_dns_on">Private DNS is on (%1$s)</string>
     <string name="private_dns_rule_notice">Apps use that DNS provider instead of Elarni for lookups. Elarni’s DNS settings and DNS-based rules do not apply to those lookups.</string>
     <string name="private_dns_open_settings">Open settings</string>
     <string name="dns_override">DNS override</string>
     <string name="let_other_apps_control_the_connection">Let other apps control the connection</string>
-    <string name="automation_apps_such_as_tasker_can">Automation apps such as Tasker can connect and disconnect with the control key. Shortcuts lists what they send.</string>
+    <string name="automation_apps_such_as_tasker_can">Apps such as Tasker can connect and disconnect with the control key.</string>
     <string name="control_key">Control key</string>
     <string name="new_key">New key</string>
     <string name="update_feed">Update feed</string>
@@ -603,7 +603,7 @@
     <string name="refresh_interval">Refresh interval</string>
     <string name="t_1_168_hours_background_work_follows">1–168 hours. Background work follows Android battery scheduling.</string>
     <string name="allow_apps_without_a_login_2">Allow apps without a login</string>
-    <string name="in_local_proxy_mode_any_app_2">In local proxy mode, any app on this device could use your proxy. With System VPN on, the proxy always needs a login.</string>
+    <string name="in_local_proxy_mode_any_app_2">In local proxy mode any app on this device could then use your proxy.</string>
     <string name="allow_lan_clients">Allow LAN clients</string>
     <string name="requires_inbound_authentication_hotspot_traffic_is">Requires inbound authentication. Hotspot traffic is not automatically routed.</string>
     <string name="http_port">HTTP port</string>
@@ -612,7 +612,7 @@
     <string name="profile_ip_override">Profile IP override</string>
     <string name="preferred_ip">Preferred IP</string>
     <string name="resolve_server_before_connecting">Resolve server before connecting</string>
-    <string name="joining_a_wi_fi_network_that">Joining a Wi-Fi network that is not on your trusted list connects. Trusted networks, mobile data and a connection you stopped stay as they are until the next network. While the VPN is off, Elarni keeps running to watch Wi-Fi and shows a notification.</string>
+    <string name="joining_a_wi_fi_network_that">When you join a network not on your list. Elarni keeps running to watch Wi-Fi.</string>
     <string name="connect_on_untrusted_wi_fi">Connect on untrusted Wi-Fi</string>
     <string name="watching_for_untrusted_wi_fi">Watching for untrusted Wi-Fi</string>
     <string name="pause_when_screen_turns_off">Pause when screen turns off</string>
@@ -769,14 +769,14 @@
         <item quantity="other">%d subscription(s) expire within three days or have expired.</item>
     </plurals>
     <string name="connection_recording">Connection recording</string>
-    <string name="turn_on_record_connection_diagnostics_in">Turn on Record connection diagnostics in Advanced settings, reproduce the problem, mark it, then save the recording for support.</string>
+    <string name="turn_on_record_connection_diagnostics_in">Turn on Record connection diagnostics in Advanced, repeat the problem, mark it and save.</string>
     <string name="mark_a_problem_now">Mark a problem now</string>
     <string name="save_recording_as_zip">Save recording as ZIP</string>
     <string name="nothing_is_recorded_yet_turn_on">Nothing is recorded yet. Turn on Record connection diagnostics, reproduce the problem, then export.</string>
     <string name="the_recording_could_not_be_updated">The recording could not be updated. Check free storage and try again.</string>
     <string name="problem_marked_at">Problem marked at %1$s. Export the recording when you are done.</string>
     <string name="record_connection_diagnostics">Record connection diagnostics</string>
-    <string name="records_connection_timing_byte_counts_and">Records connection timing, byte counts and errors while connected, so a problem can be traced. No sites, addresses, credentials or content. Uses little battery; changing it reconnects. Mark and export it in Troubleshooting.</string>
+    <string name="records_connection_timing_byte_counts_and">Records timing, traffic volume and errors, never sites or content. Changing it reconnects.</string>
     <string name="updated_just_now">Updated just now</string>
     <string name="updating_subscriptions">Updating subscriptions…</string>
     <string name="pull_down_to_update">Pull down to update</string>
@@ -798,7 +798,7 @@
         <item quantity="other">Updated %d days ago</item>
     </plurals>
     <string name="recent_connections">Recent connections</string>
-    <string name="recent_connections_help">Connections apps opened while Elarni is connected, newest first, with where each one went. Kept in memory until you disconnect.</string>
+    <string name="recent_connections_help">Connections apps opened while connected, newest first. Cleared when you disconnect.</string>
     <string name="connect_to_see_connections">Connect to see which apps open connections and where they go.</string>
     <string name="per_app_off_connections">Per-app routing is off, so apps are not named. Turn it on and save to see them.</string>
     <string name="no_connections_yet">No connections yet.</string>
