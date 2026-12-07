@@ -71,7 +71,16 @@ final class ElarniUITests: XCTestCase {
     // The info button opens the same details without a long press.
     app.buttons["details.Germany Demo"].tap()
     XCTAssertTrue(app.navigationBars["Germany Demo"].waitForExistence(timeout: 5))
-    app.buttons["Done"].tap()
+    let useServer = app.buttons["Use server"], testServer = app.buttons["Test server"], rename = app.buttons["Rename"]
+    reveal(useServer, in: app)
+    XCTAssertTrue(testServer.exists)
+    reveal(rename, in: app)
+    rename.tap()
+    XCTAssertTrue(app.alerts["Rename server"].waitForExistence(timeout: 5))
+    app.alerts["Rename server"].buttons["Cancel"].tap()
+    XCTAssertTrue(app.alerts["Rename server"].waitForNonExistence(timeout: 5))
+    useServer.tap()
+    XCTAssertTrue(app.navigationBars["Germany Demo"].waitForNonExistence(timeout: 5))
     serverFilter(app, "All")
     reveal(app.buttons["server.Fixture"], in: app)
     XCTAssertTrue(app.buttons["server.Fixture"].waitForExistence(timeout: 5))
@@ -201,7 +210,10 @@ final class ElarniUITests: XCTestCase {
     }
     defer { removeUIInterruptionMonitor(monitor) }
     UIPasteboard.general.string = "socks://127.0.0.1:1080#Onboarding"
-    app.buttons["Paste link"].tap()
+    let paste = app.buttons["Paste link"]
+    XCTAssertTrue(paste.exists)
+    XCTAssertLessThan(paste.frame.height, 60)
+    paste.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
@@ -477,6 +489,8 @@ final class ElarniUITests: XCTestCase {
     let addDirect = app.buttons["routing.editor.add.direct"]
     func addToDirect() {
       reach(addDirect)
+      // A row that does something has its title translated.
+      if language == "ru" { XCTAssertEqual(addDirect.label, "Добавить") }
       addDirect.tap()
       let field = element("routing.add.field")
       XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -639,6 +653,7 @@ final class ElarniUITests: XCTestCase {
     reveal(troubleshoot, in: app)
     troubleshoot.tap()
     XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Connection recovery"].waitForExistence(timeout: 5))
     let logs = app.buttons["Logs"]
     reveal(logs, in: app)
     logs.tap()
@@ -749,6 +764,25 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(app.buttons["Trust"].exists)
   }
 
+  // At the largest text sizes a label on the field's line would push the field off the screen.
+  @MainActor
+  func testServerTestFieldsStayUsableAtAccessibilityTextSize() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString, "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"]
+    app.launch()
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "Server tests")
+    let body = app.textFields["Expected response body"]
+    reveal(body, in: app)
+    let window = app.windows.firstMatch.frame
+    XCTAssertGreaterThanOrEqual(body.frame.width, 100, "\(body.frame)")
+    XCTAssertTrue(body.frame.minX >= window.minX && body.frame.maxX <= window.maxX, "\(body.frame) outside \(window)")
+    body.tap()
+    body.typeText("ok")
+    XCTAssertEqual(body.value as? String, "ok")
+  }
+
   // Switches save themselves after a short pause. What is picked or typed is saved by leaving the page as well as by Save;
   // Cancel drops it.
   @MainActor
@@ -766,10 +800,13 @@ final class ElarniUITests: XCTestCase {
     // The page title says so: "Saving…", then "Saved" for a moment.
     XCTAssertTrue(app.navigationBars["Advanced"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
     XCTAssertEqual(mux.value as? String, "1")
-    // Back saves a picked value.
+    // Back saves a picked value and a typed field.
     settingsCategory(app, "Server tests")
     app.buttons["probeTimeout"].tap()
-    menuChoice(app, "15 s timeout", forward: true)
+    menuChoice(app, "15 s", forward: true)
+    let testURL = app.textFields["Test URL"]
+    reveal(testURL, in: app)
+    replace(testURL, text: "https://example.com/204")
     settingsCategory(app, "Appearance")
     // So does another tab.
     app.buttons["themePicker"].tap()
@@ -792,7 +829,9 @@ final class ElarniUITests: XCTestCase {
     reveal(mux, in: app)
     XCTAssertEqual(mux.value as? String, "1")
     settingsCategory(app, "Server tests")
-    XCTAssertTrue(app.buttons["probeTimeout"].label.contains("15 s timeout"))
+    XCTAssertTrue(app.buttons["probeTimeout"].label.contains("15 s"))
+    reveal(testURL, in: app)
+    XCTAssertEqual(testURL.value as? String, "https://example.com/204")
     settingsCategory(app, "Appearance")
     XCTAssertTrue(app.buttons["themePicker"].label.contains("Dark"))
     settingsCategory(app, "Connection")
@@ -869,12 +908,12 @@ final class ElarniUITests: XCTestCase {
     let probeTimeout = app.buttons["probeTimeout"]
     XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing")
     probeTimeout.tap()
-    menuChoice(app, "15 s timeout", forward: true)
+    menuChoice(app, "15 s", forward: true)
     app.buttons["Save"].tap()
     settingsCategory(app, "General")
     settingsCategory(app, "Server tests")
     XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing after reopen")
-    XCTAssertTrue(probeTimeout.label.contains("15 s timeout"), "probeTimeout did not persist 15 s timeout: \(probeTimeout.label)")
+    XCTAssertTrue(probeTimeout.label.contains("15 s"), "probeTimeout did not persist 15 s: \(probeTimeout.label)")
     app.tabBars.buttons["Home"].tap()
     app.buttons["import"].tap()
     XCTAssertFalse(app.buttons["QR image"].exists)

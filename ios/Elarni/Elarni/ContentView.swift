@@ -165,11 +165,11 @@ struct HomeView: View {
   }
   @ViewBuilder private func connectionSections(scroll: ScrollViewProxy) -> some View {
         connectionSection(scroll: scroll)
-        if let notice = model.notice { Section { Text(notice); Button("Dismiss") { model.notice = nil } } }
+        if let notice = model.notice { Section { Text(notice); AppActionRow("Dismiss", systemImage: "xmark.circle") { model.notice = nil } } }
         if model.settings.monitoringEnabled && model.vpn.connected { TrafficSection() }
 #if ELARNI_RECORDING
         if model.settings.recordDiagnostics == true {
-          Section { Button("Mark a problem now", systemImage: "flag") { model.launch { try await model.markRecording() } } }
+          Section { AppActionRow("Mark a problem now", systemImage: "flag") { model.launch { try await model.markRecording() } } }
         }
 #endif
   }
@@ -288,8 +288,8 @@ struct HomeView: View {
             } label: {
               let label = VStack(alignment: .leading, spacing: 2) {
                 ViewThatFits(in: .horizontal) {
-                  HStack(spacing: 8) { sourceTitle(source); sourceCount(source) }
-                  VStack(alignment: .leading, spacing: 4) { sourceTitle(source); sourceCount(source) }
+                  HStack(spacing: 8) { sourceTitle(source); sourceCount(source, inline: true) }
+                  VStack(alignment: .leading, spacing: 4) { sourceTitle(source); sourceCount(source, inline: false) }
                 }
               }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
               if let subscription = model.subscriptions.first(where: { $0.id == source.id }) { label.subscriptionMenu(subscription) } else { label }
@@ -339,8 +339,12 @@ struct HomeView: View {
   private func sourceTitle(_ source: ServerListCache.Source) -> some View {
     Text(source.name).font(.headline).foregroundStyle(AppPalette.text).accessibilityIdentifier("source.\(source.name)")
   }
-  private func sourceCount(_ source: ServerListCache.Source) -> some View {
-    Text("· \(source.countries.reduce(0) { $0 + $1.nodes.count }) servers").font(.subheadline).foregroundStyle(AppPalette.secondary)
+  static func serverCountText(_ count: Int, inline: Bool) -> String {
+    let label = String(localized: "\(count) servers")
+    return inline ? "· \(label)" : label
+  }
+  private func sourceCount(_ source: ServerListCache.Source, inline: Bool) -> some View {
+    Text(Self.serverCountText(source.countries.reduce(0) { $0 + $1.nodes.count }, inline: inline)).font(.subheadline).foregroundStyle(AppPalette.secondary)
   }
   // Under a subscription a row leaves its name out; across subscriptions it tells them apart.
   private func countryGroup(_ group: ServerListCache.Country, provider: Bool) -> some View {
@@ -350,8 +354,8 @@ struct HomeView: View {
       HStack(spacing: 12) {
         LocationFlag(location: group.location)
         ViewThatFits(in: .horizontal) {
-          HStack(spacing: 8) { countryTitle(group); countryCount(group); countryPing(group) }
-          VStack(alignment: .leading, spacing: 4) { countryTitle(group); HStack(spacing: 8) { countryCount(group); countryPing(group) } }
+          HStack(spacing: 8) { countryTitle(group); countryCount(group, inline: true); countryPing(group) }
+          VStack(alignment: .leading, spacing: 4) { countryTitle(group); HStack(spacing: 8) { countryCount(group, inline: false); countryPing(group) } }
         }
       }.frame(minHeight: 44)
     }
@@ -382,14 +386,14 @@ struct HomeView: View {
     }
     .listRowBackground(AppPalette.surface.overlay(appTint(model.preferences.accent).opacity(model.selectedID == node.id ? 0.12 : 0)))
     .swipeActions(edge: .trailing, allowsFullSwipe: false) { Button("Details", systemImage: "info.circle") { details = node }.tint(.accentColor) }
-    .swipeActions(edge: .leading) { Button(node.favorite ? String(localized: "Unfavorite") : String(localized: "Favorite"), systemImage: "star") { model.launch { try model.setFavorite(node) } }.tint(.orange) }
+    .swipeActions(edge: .leading) { Button(node.favorite ? String(localized: "Remove favorite") : String(localized: "Favorite"), systemImage: "star") { model.launch { try model.setFavorite(node) } }.tint(.orange) }
   }
   private func countryTitle(_ group: ServerListCache.Country) -> some View {
     Text(group.location?.name ?? String(localized: "Other locations")).font(.headline).foregroundStyle(AppPalette.text)
       .accessibilityIdentifier("country.\(group.code)")
   }
-  private func countryCount(_ group: ServerListCache.Country) -> some View {
-    Text("· \(group.nodes.count) servers").font(.subheadline).foregroundStyle(AppPalette.secondary)
+  private func countryCount(_ group: ServerListCache.Country, inline: Bool) -> some View {
+    Text(Self.serverCountText(group.nodes.count, inline: inline)).font(.subheadline).foregroundStyle(AppPalette.secondary)
   }
   @ViewBuilder private func countryPing(_ group: ServerListCache.Country) -> some View {
     if let best = group.nodes.compactMap({ model.probes[$0.id]?.currentMilliseconds(for: $0) }).min() {
@@ -479,11 +483,19 @@ struct ServerDetailView: View {
   @State private var renaming = false
   @State private var deleting = false
   @State private var name = ""
+  static func securityLabel(_ security: String) -> String {
+    switch security.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "", "none": String(localized: "None")
+    case "tls": "TLS"
+    case "reality": "REALITY"
+    default: security
+    }
+  }
   private var local: Bool { model.subscriptions.first { $0.nodes.contains { $0.id == nodeID } }?.local ?? true }
   var body: some View {
     AppList {
       if let node = model.nodes.first(where: { $0.id == nodeID }) {
-        Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transport); LabeledContent("Security", value: node.security) }
+        Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transport); LabeledContent("Security", value: Self.securityLabel(node.security)) }
         Section {
           Picker("IP preference", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }
           Toggle("Favorite", isOn: Binding(get: { node.favorite }, set: { _ in model.launch { try model.setFavorite(node) } }))
@@ -512,19 +524,19 @@ struct ServerDetailView: View {
           }
         }
         Section {
-          Button("Use server") { model.launch { try await model.select(node); dismiss() } }
-          Button("Test server") { model.testServers([node]) }
-          if node.format != "telegram" { Button("Check exit") { model.checkExit(node) } }
-          Button("Share configuration") { do { share = SharedText(title: node.name, text: try model.share(id: node.id, subscription: false)) } catch { model.show(error) } }
+          AppActionRow("Use server", systemImage: "checkmark.circle") { model.launch { try await model.select(node); dismiss() } }
+          AppActionRow("Test server", systemImage: "waveform.path.ecg") { model.testServers([node]) }
+          if node.format != "telegram" { AppActionRow("Check exit", systemImage: "globe") { model.checkExit(node) } }
+          AppActionRow("Share configuration", systemImage: "square.and.arrow.up") { do { share = SharedText(title: node.name, text: try model.share(id: node.id, subscription: false)) } catch { model.show(error) } }
           // Refused where sharing is: a provider that hides its servers, or one not refreshed since it could say so.
           if node.format == "xrayProfile" {
-            Button("Configuration") { do { config = LoadedConfig(text: try model.nodeConfig(node)) } catch { model.show(error) } }
+            AppActionRow("Configuration", systemImage: "curlybraces") { do { config = LoadedConfig(text: try model.nodeConfig(node)) } catch { model.show(error) } }
               .accessibilityIdentifier("server-config")
           }
-          Button("Rename") { name = node.name; renaming = true }
+          AppActionRow("Rename", systemImage: "pencil") { name = node.name; renaming = true }
           // The selected server and a subscription's last one stay, as the store requires.
           if model.selectedID != node.id, (model.subscriptions.first { $0.id == node.subscriptionID }?.nodes.count ?? 0) > 1 {
-            Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { deleting = true }
+            AppActionRow(local ? String(localized: "Delete server") : String(localized: "Hide server"), systemImage: local ? "trash" : "eye.slash", role: .destructive) { deleting = true }
           }
         }.disabled(model.busy)
       }

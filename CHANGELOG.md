@@ -12,6 +12,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone: dark mode now uses separate fill and tint accent shades with cards lighter than the page, top-bar
   confirmation buttons use a filled accent button with white text, and server selection marks show a white
   checkmark on the accent fill without animating through grey.
+- iPhone rows that do something (Use server, Refresh, Share, Delete and others) share one look: an icon and the title in the accent colour, red for destructive ones; values on the right are grey; Settings > Server tests has its fields in label-left rows and "Expected status" instead of "Expected HTTP status".
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL
   on the LAN PC can take them beside the Linux server; a pull request's Swift and iPhone part runs on the
   owner's Mac when its runner is idle. Pull requests no longer run the iPhone UI tests or the Flutter tests on
@@ -316,6 +317,16 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - iPhone: every page has the same grey background with white groups; Home, Subscriptions and a few pages under
   them were white while Routing and Settings were grey, and the licence texts and the two JSON editors had the
   system's own background.
+- iOS: stacked the empty-Home import buttons vertically on single lines; restored red tint on destructive
+  list, form and toolbar actions; labeled Connection recovery and showed a disconnected note in
+  Troubleshooting Traffic; formatted server Security values (`None`, `TLS`, `REALITY`) and empty
+  network-path Gateways (`None`); shortened Server tests timeout choices to `N s`; added opaque
+  backgrounds to partial-height routing sheets; and formatted subscription Updated and Troubleshooting
+  Last check as relative "... ago" timestamps.
+- iOS: fixed raw and untranslated labels in Routing profile details, System info, Shortcuts, provider links,
+  and deep-link dialogs; formatted geofile timestamps; showed "Unavailable" when reading a device ID fails,
+  "None" for empty included routes, and "Open Settings" only when camera permission is denied; dropped the
+  leading bullet when Home server counts wrap; aligned Routing labels and profile card padding.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
   now check the new one: a share confirms in its dialog, a save whose key is gone reports

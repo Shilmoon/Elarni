@@ -61,6 +61,7 @@ struct RoutingChipSheet: View {
       .toolbar { ToolbarItem(placement: .topBarTrailing) { Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel(Text("Close")) } }
     }
     .presentationDetents([fitted, .large], selection: $detent)
+    .presentationBackground(AppPalette.inset)
     .accessibilityIdentifier("routing.chipSheet")
     .task(id: view?.plain) {
       // A read list shows its first entries; what is outside a list is said in words.
@@ -274,12 +275,13 @@ struct RoutingChangesSheet: View {
       }
       .navigationTitle(Text("\(changes.count) changes")).navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Discard", role: .destructive) { discard(); dismiss() }.accessibilityIdentifier("routing.changes.discard") }
+        ToolbarItem(placement: .cancellationAction) { Button("Discard", role: .destructive) { discard(); dismiss() }.foregroundStyle(.red).accessibilityIdentifier("routing.changes.discard") }
         ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.changes.save") }
       }
       // The last change undone leaves nothing to show.
       .onChange(of: changes.isEmpty) { _, empty in if empty { dismiss() } }
     }
     .presentationDetents([.medium, .large])
+    .presentationBackground(AppPalette.inset)
   }
 }

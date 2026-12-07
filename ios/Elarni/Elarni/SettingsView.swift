@@ -126,19 +126,19 @@ struct PreferencesEditor: View {
             Text("Proxy").tag("proxy"); Text("Direct TCP").tag("tcp"); Text("Direct ICMP").tag("icmp")
           }
           Picker("Timeout", selection: $value.probeTimeout) {
-            ForEach(Array(Set([5, 7, 9, 12, 15, value.probeTimeout])).sorted(), id: \.self) { Text("\($0) s timeout").tag($0) }
+            ForEach(Array(Set([5, 7, 9, 12, 15, value.probeTimeout])).sorted(), id: \.self) { Text("\($0) s").tag($0) }
           }.accessibilityIdentifier("probeTimeout")
         } footer: { Text("While connected, only the selected server is tested. Disconnect to test others.") }
         if value.probeMode == "proxy" {
           Section("HTTP request") {
             Picker("HTTP method", selection: $value.probeMethod) { Text("Proxy GET").tag("GET"); Text("Proxy HEAD").tag("HEAD") }
             Picker("Test mode", selection: $value.probeVariant) { Text("Default").tag("default"); Text("Double").tag("double"); Text("Keep-alive").tag("keepalive") }
-            StackedField(title: "Test URL", prompt: "https://", text: $value.probeURL).keyboardType(.URL)
-            NumberField(title: "Expected HTTP status", value: $value.probeExpectedStatus)
-            StackedField(title: "Expected response body", prompt: "Any", text: $value.probeExpectedBody, axis: .vertical)
+            InlineField(title: "Test URL", prompt: "https://", text: $value.probeURL).keyboardType(.URL)
+            NumberField(title: "Expected status", value: $value.probeExpectedStatus)
+            InlineField(title: "Expected response body", prompt: "Any", text: $value.probeExpectedBody)
           }.textInputAutocapitalization(.never).autocorrectionDisabled()
         }
-        Section { Button("Open server list") { model.selectedTab = 0 } }
+        Section { AppActionRow("Open server list", systemImage: "list.bullet") { model.selectedTab = 0 } }
       }
       if dirty && !valid { InvalidDraftNote() }
     }.draftPage(LocalizedStringKey(kind.rawValue), dirty: dirty, valid: valid, cancel: { value = model.preferences; base = value; dismiss() }, save: save)
@@ -286,7 +286,7 @@ struct ConnectionEditor: View {
         } footer: { Text("Default DNS is 1.1.1.1. Other DNS and domain rules are set in a routing profile.") }
         if value.profileDNSMode == "routing" {
           Section("Routing profiles") {
-            ForEach(model.routingProfiles.filter(\.enabled)) { profile in Button("Edit DNS: \(profile.name)") { editingDNS = profile } }
+            ForEach(model.routingProfiles.filter(\.enabled)) { profile in AppActionRow("Edit DNS: \(profile.name)", systemImage: "slider.horizontal.3") { editingDNS = profile } }
             if !model.routingProfiles.contains(where: \.enabled) { Text("No enabled routing profiles. Enable a profile in Routing.").foregroundStyle(AppPalette.secondary) }
           }
         }
@@ -417,7 +417,7 @@ struct TrustedWiFiEditor: View {
               Text("For a network that is not connected now").font(.footnote).foregroundStyle(AppPalette.secondary)
             }
           } icon: { Image(systemName: "plus") }
-        }.disabled(model.busy).accessibilityLabel("Add by name")
+        }.appActionTint().disabled(model.busy).accessibilityLabel("Add by name")
       } header: { Text("Trusted") } footer: { Text("Joining a trusted network leaves the VPN as it is.") }
     }
     .navigationTitle("Trusted Wi-Fi").navigationBarTitleDisplayMode(.inline)

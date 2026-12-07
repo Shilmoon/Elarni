@@ -44,23 +44,85 @@ struct ElarniBrand: View {
   }
 }
 
+private struct AppLabeledContentStyle: LabeledContentStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    LabeledContent {
+      configuration.content.foregroundStyle(AppPalette.secondary)
+    } label: {
+      configuration.label
+    }
+    .labeledContentStyle(.automatic)
+  }
+}
+
+private struct AppActionTint: ViewModifier {
+  @Environment(IOSAppModel.self) private var model
+  @Environment(\.isEnabled) private var enabled
+  var role: ButtonRole?
+  private var color: Color {
+    if !enabled { return AppPalette.secondary.opacity(0.6) }
+    return role == .destructive ? .red : appTint(model.preferences.accent)
+  }
+  func body(content: Content) -> some View {
+    content.foregroundStyle(color).tint(color)
+  }
+}
+
+extension View {
+  func appActionTint(role: ButtonRole? = nil) -> some View { modifier(AppActionTint(role: role)) }
+}
+
+struct AppActionRow: View {
+  private let title: Text
+  private let systemImage: String
+  private let role: ButtonRole?
+  private let action: () -> Void
+
+  init(_ title: LocalizedStringKey, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+    self.title = Text(title); self.systemImage = systemImage; self.role = role; self.action = action
+  }
+
+  /// For a title made at run time. Disfavoured, as SwiftUI's own Text does it, so a literal takes the localized initializer.
+  @_disfavoredOverload
+  init<S: StringProtocol>(_ title: S, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+    self.title = Text(title); self.systemImage = systemImage; self.role = role; self.action = action
+  }
+
+  var body: some View {
+    Button(role: role, action: action) {
+      Label { title } icon: { Image(systemName: systemImage) }
+    }
+    .appActionTint(role: role)
+  }
+}
+
 struct AppList<Content: View>: View {
   var sectionSpacing: CGFloat = 16
   @ViewBuilder var content: Content
   var body: some View {
-    List { content.listRowBackground(AppPalette.surface).listRowSeparatorTint(AppPalette.border) }
-      .listStyle(.insetGrouped).listSectionSpacing(sectionSpacing)
-      .scrollContentBackground(.hidden).background(AppPalette.inset)
-      .foregroundStyle(AppPalette.text)
+    List {
+      content
+        .listRowBackground(AppPalette.surface)
+        .listRowSeparatorTint(AppPalette.border)
+        .labeledContentStyle(AppLabeledContentStyle())
+    }
+    .listStyle(.insetGrouped).listSectionSpacing(sectionSpacing)
+    .scrollContentBackground(.hidden).background(AppPalette.inset)
+    .foregroundStyle(AppPalette.text)
   }
 }
 
 struct AppForm<Content: View>: View {
   @ViewBuilder var content: Content
   var body: some View {
-    Form { content.listRowBackground(AppPalette.surface).listRowSeparatorTint(AppPalette.border) }
-      .scrollContentBackground(.hidden).background(AppPalette.inset)
-      .foregroundStyle(AppPalette.text)
+    Form {
+      content
+        .listRowBackground(AppPalette.surface)
+        .listRowSeparatorTint(AppPalette.border)
+        .labeledContentStyle(AppLabeledContentStyle())
+    }
+    .scrollContentBackground(.hidden).background(AppPalette.inset)
+    .foregroundStyle(AppPalette.text)
   }
 }
 
@@ -131,19 +193,15 @@ struct GettingStarted: View {
       Text("Get connected in three steps").font(.headline).foregroundStyle(AppPalette.text).accessibilityAddTraits(.isHeader)
       step(1, "Get a subscription link or QR code from your provider. Elarni has no servers of its own.")
       step(2, "Add it here.")
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 8) { buttons }
-        VStack(alignment: .leading, spacing: 8) { buttons }
+      VStack(alignment: .leading, spacing: 8) {
+        Button("Paste link", systemImage: "doc.on.clipboard", action: actions.paste)
+        Button("Scan QR code", systemImage: "qrcode.viewfinder", action: actions.scan)
+        Button("Open file", systemImage: "doc", action: actions.file)
       }
-      .buttonStyle(.bordered).padding(.leading, 36)
+      .lineLimit(1).buttonStyle(.bordered).padding(.leading, 36)
       step(3, "Press Connect. iOS asks once to allow the VPN configuration.")
     }
     .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 12)
-  }
-  @ViewBuilder private var buttons: some View {
-    Button("Paste link", systemImage: "doc.on.clipboard", action: actions.paste)
-    Button("Scan QR code", systemImage: "qrcode.viewfinder", action: actions.scan)
-    Button("Open file", systemImage: "doc", action: actions.file)
   }
   private func step(_ number: Int, _ text: LocalizedStringKey) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -204,7 +262,10 @@ struct TrafficSection: View {
       ForEach([("activeTcpSessions", String(localized: "TCP sessions")), ("activeUdpSessions", String(localized: "UDP sessions")), ("droppedUdpSessions", String(localized: "UDP sessions refused at the limit")), ("packetsIn", String(localized: "Packets received")), ("packetsOut", String(localized: "Packets sent"))], id: \.0) { key, title in
         if let value = counters[key] as? Int { LabeledContent(title, value: value.formatted()) }
       }
-      if counters.isEmpty { Text("Waiting for provider metrics…").foregroundStyle(AppPalette.secondary) }
+      if counters.isEmpty {
+        Text(model.vpn.connected ? String(localized: "Waiting for provider metrics…") : String(localized: "Shown while the VPN is connected."))
+          .foregroundStyle(AppPalette.secondary)
+      }
     }
   }
 }
@@ -420,6 +481,24 @@ struct NumberField: View {
   @Binding var value: Int
   // A fixed width keeps the value on its label's line, even for a long label.
   var body: some View { LabeledContent(title) { TextField(title, value: $value, format: .number.grouping(.never)).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 90) } }
+}
+/// A text field on its label's line. Not LabeledContent: that one moves a long value under the label, while here
+/// the value stays on the line and scrolls inside the field. The label wraps before the field gets narrower than
+/// its minimum, and at accessibility text sizes the field goes under the label.
+struct InlineField: View {
+  let title: LocalizedStringKey
+  let prompt: LocalizedStringKey
+  @Binding var text: String
+  @Environment(\.dynamicTypeSize) private var typeSize
+  var body: some View {
+    let stacked = typeSize.isAccessibilitySize
+    let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+    layout {
+      Text(title).layoutPriority(1).accessibilityHidden(true)
+      TextField(title, text: $text, prompt: Text(prompt)).multilineTextAlignment(stacked ? .leading : .trailing)
+        .frame(minWidth: 100).foregroundStyle(AppPalette.secondary).accessibilityLabel(Text(title))
+    }
+  }
 }
 /// A text field whose label stays above it once it has a value.
 struct StackedField: View {
