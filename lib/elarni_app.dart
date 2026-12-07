@@ -2300,6 +2300,9 @@ class _ElarniHomeState extends State<ElarniHome> {
                           )
                         else if (_routingTab == 1)
                           Padding(
+                            // The back link above comes and goes; the key
+                            // keeps the editor's state across that.
+                            key: const ValueKey('per-app-editor-pane'),
                             padding: EdgeInsets.fromLTRB(
                               narrowPage ? 0 : 20,
                               _perAppSubView ? 0 : 8,

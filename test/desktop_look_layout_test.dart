@@ -97,6 +97,39 @@ void main() {
     expect(find.byKey(const Key('routing-back')), findsOneWidget);
   });
 
+  testWidgets('The per-app editor keeps its state when the back link changes', (tester) async {
+    desktopPreferences(tester);
+    await _mount(tester, FakeTunnelControl());
+    await openPerAppRouting(tester);
+    final editor = tester.state(find.byType(PerAppRoutingEditor));
+
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('routing-back')), findsNothing);
+    expect(tester.state(find.byType(PerAppRoutingEditor)), same(editor));
+
+    await tester.tap(find.byKey(const Key('per-app-back')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('routing-back')), findsOneWidget);
+    expect(tester.state(find.byType(PerAppRoutingEditor)), same(editor));
+  });
+
+  testWidgets('A short menu is as tall as its rows', (tester) async {
+    desktopPreferences(tester);
+    await _mount(tester, FakeTunnelControl());
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.ping);
+
+    final tile = find.ancestor(of: find.text('Test type'), matching: find.byType(ElarniSelectTile));
+    await tester.tap(find.descendant(of: tile, matching: find.byType(ElarniSelect<String>)));
+    await tester.pumpAndSettle();
+
+    final item = find.byType(MenuItemButton).last;
+    final panel = find.ancestor(of: item, matching: find.byType(Material)).first;
+    expect(find.byType(MenuItemButton), findsNWidgets(3));
+    expect(tester.getSize(panel).height, lessThanOrEqualTo(3 * 40 + 10));
+  });
+
   testWidgets('Troubleshoot dialog caps width at 548 with Close action and grid', (tester) async {
     for (final size in const [Size(1280, 800), Size(800, 600)]) {
       final control = FakeTunnelControl();

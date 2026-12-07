@@ -416,9 +416,9 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
           alignmentOffset: const Offset(0, 5),
           style: MenuStyle(
             alignment: AlignmentDirectional.bottomStart,
-            fixedSize: WidgetStatePropertyAll(
-              Size(_menuWidth, double.infinity),
-            ),
+            // The width is fixed by min and max; a fixed height would
+            // stretch a short menu to the maximum.
+            minimumSize: WidgetStatePropertyAll(Size(_menuWidth, 0)),
             maximumSize: WidgetStatePropertyAll(
               Size(_menuWidth, _maxMenuHeight),
             ),
