@@ -656,29 +656,11 @@ abstract class AppLocalizations {
   /// **'Expected HTTP status'**
   String get expectedHttpStatus;
 
-  /// No description provided for @recoverySecondUrlOptional.
-  ///
-  /// In en, this message translates to:
-  /// **'Optional for same-server recovery'**
-  String get recoverySecondUrlOptional;
-
   /// No description provided for @checkUrl.
   ///
   /// In en, this message translates to:
   /// **'Check URL'**
   String get checkUrl;
-
-  /// No description provided for @secondCheckUrl.
-  ///
-  /// In en, this message translates to:
-  /// **'Second check URL'**
-  String get secondCheckUrl;
-
-  /// No description provided for @recoveryChecksHelp.
-  ///
-  /// In en, this message translates to:
-  /// **'Connection checks send a small request through the connection while recovery is enabled. Choose trusted URLs with a predictable response. Backups require two different check hosts.'**
-  String get recoveryChecksHelp;
 
   /// No description provided for @recoveryTcpFirstHelp.
   ///
@@ -686,53 +668,11 @@ abstract class AppLocalizations {
   /// **'When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.'**
   String get recoveryTcpFirstHelp;
 
-  /// No description provided for @recoveryBackupNumber.
-  ///
-  /// In en, this message translates to:
-  /// **'Backup {number}'**
-  String recoveryBackupNumber(Object number);
-
-  /// No description provided for @recoveryLatencyHelp.
-  ///
-  /// In en, this message translates to:
-  /// **'Allowed servers from any subscription to compare. Recovery uses the fastest healthy one and switches only after a meaningful improvement. Choosing another server by hand makes it the primary and keeps these servers.'**
-  String get recoveryLatencyHelp;
-
-  /// No description provided for @recoveryOrderedHelp.
-  ///
-  /// In en, this message translates to:
-  /// **'Allowed backups from any subscription, tried in the order you select them. Choosing another server by hand makes it the primary and keeps these backups.'**
-  String get recoveryOrderedHelp;
-
   /// No description provided for @lowestLatency.
   ///
   /// In en, this message translates to:
   /// **'Lowest latency'**
   String get lowestLatency;
-
-  /// No description provided for @recoveryUseAllowedBackups.
-  ///
-  /// In en, this message translates to:
-  /// **'Use allowed backups'**
-  String get recoveryUseAllowedBackups;
-
-  /// No description provided for @recoveryReconnectThisServer.
-  ///
-  /// In en, this message translates to:
-  /// **'Reconnect to this server'**
-  String get recoveryReconnectThisServer;
-
-  /// No description provided for @recovery.
-  ///
-  /// In en, this message translates to:
-  /// **'Recovery'**
-  String get recovery;
-
-  /// No description provided for @recoveryIntro.
-  ///
-  /// In en, this message translates to:
-  /// **'Your selected server stays selected. Switching to a backup requires your permission below. Stop cancels recovery.'**
-  String get recoveryIntro;
 
   /// No description provided for @connectionRecovery.
   ///
@@ -740,17 +680,101 @@ abstract class AppLocalizations {
   /// **'Connection recovery'**
   String get connectionRecovery;
 
-  /// No description provided for @recoveryChooseBackup.
+  /// No description provided for @recoveryRestoreAutomatically.
   ///
   /// In en, this message translates to:
-  /// **'Choose at least one allowed backup server.'**
-  String get recoveryChooseBackup;
+  /// **'Restore the connection automatically'**
+  String get recoveryRestoreAutomatically;
 
-  /// No description provided for @recoveryTargetsSameHost.
+  /// No description provided for @recoveryStopCancels.
   ///
   /// In en, this message translates to:
-  /// **'Use two different check hosts for independent results.'**
-  String get recoveryTargetsSameHost;
+  /// **'Stop always cancels it.'**
+  String get recoveryStopCancels;
+
+  /// No description provided for @recoveryIfDrops.
+  ///
+  /// In en, this message translates to:
+  /// **'If the connection drops'**
+  String get recoveryIfDrops;
+
+  /// No description provided for @recoveryReconnectTo.
+  ///
+  /// In en, this message translates to:
+  /// **'Reconnect to {server}'**
+  String recoveryReconnectTo(String server);
+
+  /// No description provided for @recoverySelectedServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Your selected server'**
+  String get recoverySelectedServer;
+
+  /// No description provided for @recoveryThenTry.
+  ///
+  /// In en, this message translates to:
+  /// **'Then try {server}'**
+  String recoveryThenTry(String server);
+
+  /// No description provided for @recoveryAddBackup.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a backup server'**
+  String get recoveryAddBackup;
+
+  /// No description provided for @recoveryIfNoneWorks.
+  ///
+  /// In en, this message translates to:
+  /// **'If none works, Elarni stops and tells you'**
+  String get recoveryIfNoneWorks;
+
+  /// No description provided for @recoveryUseFastestBackup.
+  ///
+  /// In en, this message translates to:
+  /// **'Use the fastest backup instead of this order'**
+  String get recoveryUseFastestBackup;
+
+  /// No description provided for @recoveryHowChecked.
+  ///
+  /// In en, this message translates to:
+  /// **'How the connection is checked'**
+  String get recoveryHowChecked;
+
+  /// No description provided for @recoveryCheckAutoSingle.
+  ///
+  /// In en, this message translates to:
+  /// **'A small request to Google through the connection.'**
+  String get recoveryCheckAutoSingle;
+
+  /// No description provided for @recoveryCheckAutoPair.
+  ///
+  /// In en, this message translates to:
+  /// **'Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering.'**
+  String get recoveryCheckAutoPair;
+
+  /// No description provided for @recoveryCheckOwnAddress.
+  ///
+  /// In en, this message translates to:
+  /// **'My own address'**
+  String get recoveryCheckOwnAddress;
+
+  /// No description provided for @recoverySecondCheckAuto.
+  ///
+  /// In en, this message translates to:
+  /// **'Second check, added automatically: {host}'**
+  String recoverySecondCheckAuto(String host);
+
+  /// No description provided for @recoverySecondCheckSaved.
+  ///
+  /// In en, this message translates to:
+  /// **'Second check: {host}'**
+  String recoverySecondCheckSaved(String host);
+
+  /// No description provided for @recoveryRemoveBackup.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove'**
+  String get recoveryRemoveBackup;
 
   /// No description provided for @recoveryTargetInvalid.
   ///

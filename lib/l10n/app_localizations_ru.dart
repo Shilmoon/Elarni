@@ -354,62 +354,78 @@ class AppLocalizationsRu extends AppLocalizations {
   String get expectedHttpStatus => 'Ожидаемый HTTP-статус';
 
   @override
-  String get recoverySecondUrlOptional =>
-      'Необязательно для восстановления того же сервера';
-
-  @override
   String get checkUrl => 'Адрес проверки';
-
-  @override
-  String get secondCheckUrl => 'Второй адрес проверки';
-
-  @override
-  String get recoveryChecksHelp =>
-      'Пока восстановление включено, проверки соединения отправляют через подключение небольшой запрос. Выбирайте надёжные адреса с предсказуемым ответом. Для резервных серверов нужны два разных хоста проверки.';
 
   @override
   String get recoveryTcpFirstHelp =>
       'Когда сервер на UDP или на порту, отличном от 443, перестаёт отвечать, первыми идут резервные на TCP 443. Если проходят только серверы с российским входом, первыми идут они.';
 
   @override
-  String recoveryBackupNumber(Object number) {
-    return 'Резервный $number';
-  }
-
-  @override
-  String get recoveryLatencyHelp =>
-      'Разрешённые серверы из любой подписки для сравнения. Восстановление берёт самый быстрый рабочий и переключается только при заметном улучшении. Если выбрать другой сервер вручную, он станет основным, а эти серверы останутся.';
-
-  @override
-  String get recoveryOrderedHelp =>
-      'Разрешённые резервные серверы из любой подписки пробуются в порядке, в котором вы их выбрали. Если выбрать другой сервер вручную, он станет основным, а эти резервные останутся.';
-
-  @override
   String get lowestLatency => 'Наименьшая задержка';
-
-  @override
-  String get recoveryUseAllowedBackups => 'Использовать разрешённые резервные';
-
-  @override
-  String get recoveryReconnectThisServer => 'Переподключаться к этому серверу';
-
-  @override
-  String get recovery => 'Восстановление';
-
-  @override
-  String get recoveryIntro =>
-      'Выбранный сервер остаётся выбранным. Переход на резервный сервер требует вашего разрешения ниже. «Стоп» отменяет восстановление.';
 
   @override
   String get connectionRecovery => 'Восстановление подключения';
 
   @override
-  String get recoveryChooseBackup =>
-      'Выберите хотя бы один разрешённый резервный сервер.';
+  String get recoveryRestoreAutomatically =>
+      'Восстанавливать подключение автоматически';
 
   @override
-  String get recoveryTargetsSameHost =>
-      'Используйте два разных хоста проверки, чтобы результаты были независимыми.';
+  String get recoveryStopCancels => 'Остановка всегда отменяет восстановление.';
+
+  @override
+  String get recoveryIfDrops => 'Если подключение пропадёт';
+
+  @override
+  String recoveryReconnectTo(String server) {
+    return 'Переподключиться к $server';
+  }
+
+  @override
+  String get recoverySelectedServer => 'Выбранный вами сервер';
+
+  @override
+  String recoveryThenTry(String server) {
+    return 'Затем попробовать $server';
+  }
+
+  @override
+  String get recoveryAddBackup => 'Добавить резервный сервер';
+
+  @override
+  String get recoveryIfNoneWorks =>
+      'Если ни один не заработает, Elarni остановится и сообщит вам';
+
+  @override
+  String get recoveryUseFastestBackup =>
+      'Использовать самый быстрый резервный сервер вместо этого порядка';
+
+  @override
+  String get recoveryHowChecked => 'Как проверяется подключение';
+
+  @override
+  String get recoveryCheckAutoSingle =>
+      'Небольшой запрос к Google через подключение.';
+
+  @override
+  String get recoveryCheckAutoPair =>
+      'Небольшие запросы к Google и Cloudflare через подключение. Сервер заменяется, только когда не отвечают оба.';
+
+  @override
+  String get recoveryCheckOwnAddress => 'Свой адрес';
+
+  @override
+  String recoverySecondCheckAuto(String host) {
+    return 'Вторая проверка, добавлена автоматически: $host';
+  }
+
+  @override
+  String recoverySecondCheckSaved(String host) {
+    return 'Вторая проверка: $host';
+  }
+
+  @override
+  String get recoveryRemoveBackup => 'Убрать';
 
   @override
   String recoveryTargetInvalid(Object number) {

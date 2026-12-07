@@ -356,61 +356,77 @@ class AppLocalizationsEn extends AppLocalizations {
   String get expectedHttpStatus => 'Expected HTTP status';
 
   @override
-  String get recoverySecondUrlOptional => 'Optional for same-server recovery';
-
-  @override
   String get checkUrl => 'Check URL';
-
-  @override
-  String get secondCheckUrl => 'Second check URL';
-
-  @override
-  String get recoveryChecksHelp =>
-      'Connection checks send a small request through the connection while recovery is enabled. Choose trusted URLs with a predictable response. Backups require two different check hosts.';
 
   @override
   String get recoveryTcpFirstHelp =>
       'When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.';
 
   @override
-  String recoveryBackupNumber(Object number) {
-    return 'Backup $number';
-  }
-
-  @override
-  String get recoveryLatencyHelp =>
-      'Allowed servers from any subscription to compare. Recovery uses the fastest healthy one and switches only after a meaningful improvement. Choosing another server by hand makes it the primary and keeps these servers.';
-
-  @override
-  String get recoveryOrderedHelp =>
-      'Allowed backups from any subscription, tried in the order you select them. Choosing another server by hand makes it the primary and keeps these backups.';
-
-  @override
   String get lowestLatency => 'Lowest latency';
-
-  @override
-  String get recoveryUseAllowedBackups => 'Use allowed backups';
-
-  @override
-  String get recoveryReconnectThisServer => 'Reconnect to this server';
-
-  @override
-  String get recovery => 'Recovery';
-
-  @override
-  String get recoveryIntro =>
-      'Your selected server stays selected. Switching to a backup requires your permission below. Stop cancels recovery.';
 
   @override
   String get connectionRecovery => 'Connection recovery';
 
   @override
-  String get recoveryChooseBackup =>
-      'Choose at least one allowed backup server.';
+  String get recoveryRestoreAutomatically =>
+      'Restore the connection automatically';
 
   @override
-  String get recoveryTargetsSameHost =>
-      'Use two different check hosts for independent results.';
+  String get recoveryStopCancels => 'Stop always cancels it.';
+
+  @override
+  String get recoveryIfDrops => 'If the connection drops';
+
+  @override
+  String recoveryReconnectTo(String server) {
+    return 'Reconnect to $server';
+  }
+
+  @override
+  String get recoverySelectedServer => 'Your selected server';
+
+  @override
+  String recoveryThenTry(String server) {
+    return 'Then try $server';
+  }
+
+  @override
+  String get recoveryAddBackup => 'Add a backup server';
+
+  @override
+  String get recoveryIfNoneWorks => 'If none works, Elarni stops and tells you';
+
+  @override
+  String get recoveryUseFastestBackup =>
+      'Use the fastest backup instead of this order';
+
+  @override
+  String get recoveryHowChecked => 'How the connection is checked';
+
+  @override
+  String get recoveryCheckAutoSingle =>
+      'A small request to Google through the connection.';
+
+  @override
+  String get recoveryCheckAutoPair =>
+      'Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering.';
+
+  @override
+  String get recoveryCheckOwnAddress => 'My own address';
+
+  @override
+  String recoverySecondCheckAuto(String host) {
+    return 'Second check, added automatically: $host';
+  }
+
+  @override
+  String recoverySecondCheckSaved(String host) {
+    return 'Second check: $host';
+  }
+
+  @override
+  String get recoveryRemoveBackup => 'Remove';
 
   @override
   String recoveryTargetInvalid(Object number) {

@@ -121,29 +121,54 @@
   "cancel": "Cancel",
   "expectedResponseBodyOptional": "Expected response body (optional)",
   "expectedHttpStatus": "Expected HTTP status",
-  "recoverySecondUrlOptional": "Optional for same-server recovery",
   "checkUrl": "Check URL",
-  "secondCheckUrl": "Second check URL",
-  "recoveryChecksHelp": "Connection checks send a small request through the connection while recovery is enabled. Choose trusted URLs with a predictable response. Backups require two different check hosts.",
   "recoveryTcpFirstHelp": "When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.",
-  "recoveryBackupNumber": "Backup {number}",
-  "@recoveryBackupNumber": {
+  "lowestLatency": "Lowest latency",
+  "connectionRecovery": "Connection recovery",
+  "recoveryRestoreAutomatically": "Restore the connection automatically",
+  "recoveryStopCancels": "Stop always cancels it.",
+  "recoveryIfDrops": "If the connection drops",
+  "recoveryReconnectTo": "Reconnect to {server}",
+  "@recoveryReconnectTo": {
     "placeholders": {
-      "number": {
-        "type": "Object"
+      "server": {
+        "type": "String"
       }
     }
   },
-  "recoveryLatencyHelp": "Allowed servers from any subscription to compare. Recovery uses the fastest healthy one and switches only after a meaningful improvement. Choosing another server by hand makes it the primary and keeps these servers.",
-  "recoveryOrderedHelp": "Allowed backups from any subscription, tried in the order you select them. Choosing another server by hand makes it the primary and keeps these backups.",
-  "lowestLatency": "Lowest latency",
-  "recoveryUseAllowedBackups": "Use allowed backups",
-  "recoveryReconnectThisServer": "Reconnect to this server",
-  "recovery": "Recovery",
-  "recoveryIntro": "Your selected server stays selected. Switching to a backup requires your permission below. Stop cancels recovery.",
-  "connectionRecovery": "Connection recovery",
-  "recoveryChooseBackup": "Choose at least one allowed backup server.",
-  "recoveryTargetsSameHost": "Use two different check hosts for independent results.",
+  "recoverySelectedServer": "Your selected server",
+  "recoveryThenTry": "Then try {server}",
+  "@recoveryThenTry": {
+    "placeholders": {
+      "server": {
+        "type": "String"
+      }
+    }
+  },
+  "recoveryAddBackup": "Add a backup server",
+  "recoveryIfNoneWorks": "If none works, Elarni stops and tells you",
+  "recoveryUseFastestBackup": "Use the fastest backup instead of this order",
+  "recoveryHowChecked": "How the connection is checked",
+  "recoveryCheckAutoSingle": "A small request to Google through the connection.",
+  "recoveryCheckAutoPair": "Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering.",
+  "recoveryCheckOwnAddress": "My own address",
+  "recoverySecondCheckAuto": "Second check, added automatically: {host}",
+  "@recoverySecondCheckAuto": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverySecondCheckSaved": "Second check: {host}",
+  "@recoverySecondCheckSaved": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      }
+    }
+  },
+  "recoveryRemoveBackup": "Remove",
   "recoveryTargetInvalid": "Enter a valid check URL and a successful HTTP status for target {number}.",
   "@recoveryTargetInvalid": {
     "placeholders": {

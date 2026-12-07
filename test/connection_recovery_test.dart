@@ -29,6 +29,115 @@ Future<void> start(
   await tester.pumpAndSettle();
 }
 
+Future<List<AutomationConfiguration>> _openRecoveryDialog(
+  WidgetTester tester, {
+  List<SubscriptionGroup>? groups,
+  Map<String, Object?> snapshot = const {},
+  Size size = const Size(1200, 900),
+  double textScale = 1.0,
+}) async {
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final saves = <AutomationConfiguration>[];
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Builder(
+        builder: (c) => TextButton(
+          onPressed: () => showDialog<void>(
+            context: c,
+            builder: (c) => MediaQuery(
+              data: MediaQuery.of(
+                c,
+              ).copyWith(textScaler: TextScaler.linear(textScale)),
+              child: ConnectionRecoveryDialog(
+                groups: groups ?? fixtureSubscriptions.subscriptions,
+                selectedId: 'a',
+                snapshot: snapshot,
+                save: (cfg) async => saves.add(cfg),
+              ),
+            ),
+          ),
+          child: const Text('Open'),
+        ),
+      ),
+    ),
+  );
+  await _tap(tester, find.text('Open'));
+  return saves;
+}
+
+void _expectCfg(
+  AutomationConfiguration c,
+  AutomationSelectionPolicy p,
+  List<String> ids, {
+  bool enabled = true,
+}) => expect([c.enabled, c.policy, c.nodeIds], [enabled, p, ids]);
+
+List<(String, String, int, String)> _targetTuples(List<AutomationTarget> l) => [
+  for (final t in l) (t.id, t.url, t.expectedStatus, t.expectedBody),
+];
+
+SubscriptionNode _vpnNode(String id, String name) => SubscriptionNode(
+  id: id,
+  name: name,
+  protocol: 'VLESS',
+  transport: 'tcp',
+  security: 'tls',
+  selected: false,
+);
+
+SubscriptionGroup _groupWith(SubscriptionNode extra) {
+  final g = fixtureSubscriptions.subscriptions.single;
+  return SubscriptionGroup(
+    id: g.id,
+    name: g.name,
+    status: g.status,
+    nodes: [...g.nodes, extra],
+  );
+}
+
+T _widget<T extends Widget>(WidgetTester t, String k) =>
+    t.widget<T>(find.byKey(ValueKey(k)));
+
+Future<void> _tap(WidgetTester t, Finder f) async {
+  await t.ensureVisible(f);
+  await t.tap(f);
+  await t.pumpAndSettle();
+}
+
+Future<void> _tapKey(WidgetTester t, String k) =>
+    _tap(t, find.byKey(ValueKey(k)));
+
+Future<void> _tapText(WidgetTester t, String s) => _tap(t, find.text(s));
+
+Future<void> _enterKey(WidgetTester t, String k, String v) async {
+  final f = find.byKey(ValueKey(k));
+  await t.ensureVisible(f);
+  await t.enterText(f, v);
+  await t.pumpAndSettle();
+}
+
+Map<String, Object?> _recoverySnapshot({
+  String policy = 'orderedFallback',
+  List<String> nodes = const ['a', 'b'],
+  List<Map<String, Object?>>? targets,
+  bool? policySupported,
+}) => {
+  'policySupported': ?policySupported,
+  'configuration': {
+    'enabled': true,
+    'policy': policy,
+    'nodeIDs': nodes,
+    'targets': ?targets,
+  },
+};
+
+Future<void> _addBackupsInDialog(WidgetTester t, List<String> ids) async {
+  await _tapKey(t, 'recovery-add-backup');
+  for (final id in ids) await _tapKey(t, 'backup:$id');
+  await _tapText(t, 'Done');
+}
+
 void main() {
   test('diagnostics preserve Linux platform identity', () {
     final report = connectionDiagnostics(
@@ -372,109 +481,197 @@ void main() {
     );
 
     testWidgets(
-      'same-server recovery is the safe choice and backups require selection ($windows)',
+      'switch on saves same-server default, adding backup saves default pair ($windows)',
       (tester) async {
         final control = FakeTunnelControl();
         await start(tester, control, windows);
         await openRecovery(tester);
-        await tester.tap(find.byKey(const Key('recovery-mode')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Reconnect to this server').last);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Save'));
-        await tester.pumpAndSettle();
-        expect(
-          control.recoverySaves.single.policy,
-          AutomationSelectionPolicy.fixed,
-        );
-        expect(control.recoverySaves.single.nodeIds, ['a']);
+        await _tapKey(tester, 'recovery-enabled');
+        await _tapText(tester, 'Save');
+        final first = control.recoverySaves.single;
+        _expectCfg(first, AutomationSelectionPolicy.fixed, ['a']);
+        expect(_targetTuples(first.targets), [
+          ('target1', defaultRecoveryPrimaryTarget.url, 204, ''),
+        ]);
         expect(control.connectCalls, 0);
+
         await openRecovery(tester);
-        await tester.tap(find.byKey(const Key('recovery-mode')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Use allowed backups').last);
-        await tester.pumpAndSettle();
-        await tester.ensureVisible(
-          find.byKey(const ValueKey('recovery-url:1')),
-        );
-        await tester.enterText(
-          find.byKey(const ValueKey('recovery-url:1')),
-          'https://fixture.example/check',
-        );
-        await tester.tap(find.text('Save'));
-        await tester.pumpAndSettle();
-        expect(
-          control.recoverySaves.length,
-          1,
-          reason: 'Backup permission must be explicit',
-        );
-        await tester.ensureVisible(find.byKey(const ValueKey('backup:b')));
-        await tester.tap(find.byKey(const ValueKey('backup:b')));
-        await tester.tap(find.text('Save'));
-        await tester.pumpAndSettle();
-        expect(
-          control.recoverySaves.last.policy,
-          AutomationSelectionPolicy.orderedFallback,
-        );
-        expect(control.recoverySaves.last.nodeIds, ['a', 'b']);
-        expect(control.recoverySaves.last.targets.length, 2);
+        await _addBackupsInDialog(tester, ['b']);
+        await _tapText(tester, 'Save');
+        final second = control.recoverySaves.last;
+        _expectCfg(second, AutomationSelectionPolicy.orderedFallback, [
+          'a',
+          'b',
+        ]);
+        expect(_targetTuples(second.targets), [
+          ('target1', defaultRecoveryPrimaryTarget.url, 204, ''),
+          ('target2', defaultRecoverySecondTarget.url, 204, ''),
+        ]);
         expect(tester.takeException(), isNull);
       },
     );
   }
 
-  testWidgets(
-    'unsupported routing permits same-server recovery with enlarged text',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(800, 700));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final saves = <AutomationConfiguration>[];
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => TextButton(
-              onPressed: () => showDialog<void>(
-                context: context,
-                builder: (context) => MediaQuery(
-                  data: MediaQuery.of(
-                    context,
-                  ).copyWith(textScaler: const TextScaler.linear(1.5)),
-                  child: ConnectionRecoveryDialog(
-                    groups: fixtureSubscriptions.subscriptions,
-                    selectedId: 'a',
-                    snapshot: const {'policySupported': false},
-                    save: (configuration) async => saves.add(configuration),
-                  ),
-                ),
-              ),
-              child: const Text('Open'),
-            ),
-          ),
-        ),
+  test('resolveRecoveryTargets follows every SPEC rule', () {
+    AutomationTarget t(String url, [int s = 204, String b = '']) =>
+        AutomationTarget(id: 'x', url: url, expectedStatus: s, expectedBody: b);
+    const p1 = defaultRecoveryPrimaryTarget, p2 = defaultRecoverySecondTarget;
+    final custom = t('https://fixture.example/check', 200, 'ok');
+    final saved2 = t('https://two.example/health', 201, 'alive');
+    final cfOwn = t('https://CP.CLOUDFLARE.COM./ping');
+    final sameHost = t('https://TWO.EXAMPLE./other');
+
+    expect(recoveryTargetsAreAutomatic(const []), isTrue);
+    expect(recoveryTargetsAreAutomatic(const [p1]), isTrue);
+    expect(recoveryTargetsAreAutomatic(const [p1, p2]), isTrue);
+    expect(recoveryTargetsAreAutomatic([t(p1.url, 200)]), isFalse);
+    expect(recoveryTargetsAreAutomatic([p1, saved2]), isFalse);
+
+    void check(
+      bool own,
+      AutomationTarget? typed,
+      List<AutomationTarget> saved,
+      bool backups,
+      List<AutomationTarget> want,
+    ) {
+      final got = resolveRecoveryTargets(
+        ownAddress: own,
+        typedTarget: typed,
+        savedTargets: saved,
+        hasBackups: backups,
       );
-      await tester.tap(find.text('Open'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('recovery-mode')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Use allowed backups').last);
-      await tester.pumpAndSettle();
+      expect(_targetTuples(got), [
+        for (final (i, w) in want.indexed)
+          ('target${i + 1}', w.url, w.expectedStatus, w.expectedBody),
+      ]);
+    }
+
+    check(false, null, const [], false, [p1]);
+    check(false, null, const [], true, [p1, p2]);
+    check(true, custom, const [p1, p2], false, [custom]);
+    check(true, custom, const [], true, [custom, p2]);
+    check(true, cfOwn, const [], true, [cfOwn, p1]);
+    check(true, custom, [custom, saved2], false, [custom, saved2]);
+    check(true, custom, [custom, saved2], true, [custom, saved2]);
+    check(true, sameHost, [custom, saved2], false, [sameHost]);
+    check(true, sameHost, [custom, saved2], true, [sameHost, p2]);
+  });
+
+  testWidgets('fastest backup saves and reloads lowestLatency', (tester) async {
+    const lowest = AutomationSelectionPolicy.lowestLatency;
+    final saves = await _openRecoveryDialog(tester);
+    await _tapKey(tester, 'recovery-enabled');
+    expect(find.byKey(const Key('recovery-fastest')), findsNothing);
+    await _addBackupsInDialog(tester, ['b']);
+    await _tapKey(tester, 'recovery-fastest');
+    await _tapText(tester, 'Save');
+    _expectCfg(saves.single, lowest, ['a', 'b']);
+
+    final reloaded = await _openRecoveryDialog(
+      tester,
+      snapshot: _recoverySnapshot(policy: 'lowestLatency'),
+    );
+    expect(_widget<CheckboxListTile>(tester, 'recovery-fastest').value, isTrue);
+    await _tapText(tester, 'Save');
+    _expectCfg(reloaded.single, lowest, ['a', 'b']);
+  });
+
+  testWidgets('own address adds Cloudflare or gstatic second target', (
+    tester,
+  ) async {
+    const p1 = defaultRecoveryPrimaryTarget, p2 = defaultRecoverySecondTarget;
+    for (final (url, host, second) in [
+      ('https://fixture.example/check', 'cp.cloudflare.com', p2.url),
+      ('https://cp.cloudflare.com/ping', 'www.gstatic.com', p1.url),
+    ]) {
+      final saves = await _openRecoveryDialog(tester);
+      await _tapKey(tester, 'recovery-enabled');
+      await _addBackupsInDialog(tester, ['b']);
+      await _tapKey(tester, 'recovery-checks');
+      await _tapKey(tester, 'recovery-check-own');
+      await _enterKey(tester, 'recovery-url:0', url);
       expect(
-        tester
-            .widget<FilledButton>(find.widgetWithText(FilledButton, 'Save'))
-            .onPressed,
-        isNull,
+        find.text('Second check, added automatically: $host'),
+        findsOneWidget,
       );
-      await tester.ensureVisible(find.byKey(const Key('recovery-mode')));
-      await tester.tap(find.byKey(const Key('recovery-mode')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Reconnect to this server').last);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Save'));
-      await tester.pumpAndSettle();
-      expect(saves.single.policy, AutomationSelectionPolicy.fixed);
-      expect(tester.takeException(), isNull);
-    },
-  );
+      await _tapText(tester, 'Save');
+      expect(saves.single.targets.map((t) => (t.id, t.url)), [
+        ('target1', url),
+        ('target2', second),
+      ]);
+    }
+  });
+
+  testWidgets('saved custom targets stay until Automatic is chosen', (
+    tester,
+  ) async {
+    Map<String, Object?> tMap(String u, int s, String b) => {
+      'url': u,
+      'expectedStatus': s,
+      'expectedBody': b,
+    };
+    final snapshot = _recoverySnapshot(
+      targets: [
+        tMap('https://one.example/check', 200, 'one'),
+        tMap('https://two.example/check', 201, 'two'),
+      ],
+    );
+    final saves = await _openRecoveryDialog(tester, snapshot: snapshot);
+    expect(find.text('My own address'), findsOneWidget);
+    expect(find.byKey(const ValueKey('recovery-url:0')), findsNothing);
+    await _tapKey(tester, 'recovery-checks');
+    expect(find.text('Second check: two.example'), findsOneWidget);
+    await _tapText(tester, 'Save');
+    expect(_targetTuples(saves.single.targets), [
+      ('target1', 'https://one.example/check', 200, 'one'),
+      ('target2', 'https://two.example/check', 201, 'two'),
+    ]);
+
+    final autoSaves = await _openRecoveryDialog(tester, snapshot: snapshot);
+    await _tapKey(tester, 'recovery-checks');
+    await _tapKey(tester, 'recovery-check-auto');
+    await _tapText(tester, 'Save');
+    expect(_targetTuples(autoSaves.single.targets), [
+      ('target1', defaultRecoveryPrimaryTarget.url, 204, ''),
+      ('target2', defaultRecoverySecondTarget.url, 204, ''),
+    ]);
+  });
+
+  testWidgets('move up and remove update backup nodeIds', (tester) async {
+    final saves = await _openRecoveryDialog(
+      tester,
+      groups: [_groupWith(_vpnNode('c', 'Node C'))],
+      snapshot: _recoverySnapshot(nodes: const ['a', 'b', 'c']),
+    );
+    expect(_widget<IconButton>(tester, 'backup-up:b').onPressed, isNull);
+    expect(_widget<IconButton>(tester, 'backup-down:c').onPressed, isNull);
+    await _tapKey(tester, 'backup-up:c');
+    await _tapKey(tester, 'backup-remove:b');
+    await _tapText(tester, 'Save');
+    expect(saves.single.nodeIds, ['a', 'c']);
+  });
+
+  testWidgets('unsupported routing allows same-server save at 1.5x text', (
+    tester,
+  ) async {
+    final saves = await _openRecoveryDialog(
+      tester,
+      size: const Size(800, 700),
+      textScale: 1.5,
+      snapshot: _recoverySnapshot(policySupported: false),
+    );
+    expect(
+      find.textContaining('Automatic traffic checks do not support'),
+      findsOneWidget,
+    );
+    expect(_widget<ListTile>(tester, 'recovery-add-backup').enabled, isFalse);
+    final saveBtn = find.widgetWithText(FilledButton, 'Save');
+    expect(tester.widget<FilledButton>(saveBtn).onPressed, isNull);
+    await _tapKey(tester, 'backup-remove:b');
+    await _tapText(tester, 'Save');
+    _expectCfg(saves.single, AutomationSelectionPolicy.fixed, ['a']);
+    expect(tester.takeException(), isNull);
+  });
 
   // The dialog is its own route; a Connect from the tray must still disable its Retry.
   testWidgets('Troubleshoot follows a Connect started from the tray', (
@@ -507,175 +704,57 @@ void main() {
     expect(control.connectCalls, 1);
   });
 
-  testWidgets('a lowest-latency policy set elsewhere survives Save', (
-    tester,
-  ) async {
-    final saves = <AutomationConfiguration>[];
-    await tester.binding.setSurfaceSize(const Size(1200, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: () => showDialog<void>(
-              context: context,
-              builder: (context) => ConnectionRecoveryDialog(
-                groups: fixtureSubscriptions.subscriptions,
-                selectedId: 'a',
-                snapshot: const {
-                  'configuration': {
-                    'enabled': true,
-                    'policy': 'lowestLatency',
-                    'nodeIDs': ['a', 'b'],
-                    'targets': [
-                      {
-                        'url': 'https://one.example/check',
-                        'expectedStatus': 204,
-                      },
-                      {
-                        'url': 'https://two.example/check',
-                        'expectedStatus': 204,
-                      },
-                    ],
-                  },
-                },
-                save: (configuration) async => saves.add(configuration),
-              ),
+  testWidgets(
+    'backup picker skips Telegram proxies, groups subscriptions and tracks Russian entries',
+    (tester) async {
+      final saves = await _openRecoveryDialog(
+        tester,
+        size: const Size(1200, 1400),
+        groups: [
+          _groupWith(
+            const SubscriptionNode(
+              id: 'telegram',
+              name: 'Telegram proxy',
+              protocol: 'MTProto',
+              transport: 'Telegram',
+              security: 'MTProto',
+              selected: false,
+              format: 'telegram',
             ),
-            child: const Text('Open'),
           ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('Open'));
-    await tester.pumpAndSettle();
-    expect(find.text('Lowest latency'), findsOneWidget);
-    await tester.tap(find.text('Save'));
-    await tester.pumpAndSettle();
-    expect(saves.single.policy, AutomationSelectionPolicy.lowestLatency);
-    expect(saves.single.nodeIds, ['a', 'b']);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('Telegram proxies are not offered as backups', (tester) async {
-    await tester.binding.setSurfaceSize(const Size(1200, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final group = fixtureSubscriptions.subscriptions.single;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: () => showDialog<void>(
-              context: context,
-              builder: (context) => ConnectionRecoveryDialog(
-                groups: [
-                  SubscriptionGroup(
-                    id: group.id,
-                    name: group.name,
-                    status: group.status,
-                    nodes: [
-                      ...group.nodes,
-                      const SubscriptionNode(
-                        id: 'telegram',
-                        name: 'Telegram proxy',
-                        protocol: 'MTProto',
-                        transport: 'Telegram',
-                        security: 'MTProto',
-                        selected: false,
-                        format: 'telegram',
-                      ),
-                    ],
-                  ),
-                ],
-                selectedId: 'a',
-                snapshot: const {},
-                save: (_) async {},
-              ),
-            ),
-            child: const Text('Open'),
+          SubscriptionGroup(
+            id: 'second',
+            name: 'Second provider',
+            status: 'ready',
+            nodes: [
+              _vpnNode('relay', '🇷🇺 Moscow relay'),
+              _vpnNode('chain', 'RU → NL'),
+              _vpnNode('us', 'US New York'),
+            ],
           ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('Open'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('recovery-mode')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Use allowed backups').last);
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('backup:b')), findsOneWidget);
-    expect(find.byKey(const ValueKey('backup:telegram')), findsNothing);
-  });
-
-  testWidgets('backups come from every subscription, grouped by it', (
-    tester,
-  ) async {
-    await tester.binding.setSurfaceSize(const Size(1200, 1400));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final saves = <AutomationConfiguration>[];
-    SubscriptionNode node(String id, String name) => SubscriptionNode(
-      id: id,
-      name: name,
-      protocol: 'VLESS',
-      transport: 'tcp',
-      security: 'tls',
-      selected: false,
-    );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: () => showDialog<void>(
-              context: context,
-              builder: (context) => ConnectionRecoveryDialog(
-                groups: [
-                  ...fixtureSubscriptions.subscriptions,
-                  SubscriptionGroup(
-                    id: 'second',
-                    name: 'Second provider',
-                    status: 'ready',
-                    nodes: [
-                      node('relay', '🇷🇺 Moscow relay'),
-                      node('chain', 'RU → NL'),
-                      node('us', 'US New York'),
-                    ],
-                  ),
-                ],
-                selectedId: 'a',
-                snapshot: const {},
-                save: (configuration) async => saves.add(configuration),
-              ),
-            ),
-            child: const Text('Open'),
-          ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('Open'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('recovery-mode')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Use allowed backups').last);
-    await tester.pumpAndSettle();
-    expect(find.text('Second provider'), findsOneWidget);
-    expect(find.textContaining('keeps these backups'), findsOneWidget);
-    expect(find.textContaining('TCP 443 backups go first'), findsOneWidget);
-    for (final id in ['relay', 'b', 'chain', 'us']) {
-      await tester.tap(find.byKey(ValueKey('backup:$id')));
-      await tester.pumpAndSettle();
-    }
-    await tester.enterText(
-      find.byKey(const ValueKey('recovery-url:1')),
-      'https://cp.cloudflare.com/generate_204',
-    );
-    await tester.ensureVisible(find.text('Save'));
-    await tester.tap(find.text('Save'));
-    await tester.pumpAndSettle();
-    expect(saves.single.subscriptionId, 'group');
-    expect(saves.single.nodeIds, ['a', 'relay', 'b', 'chain', 'us']);
-    expect(saves.single.russianEntryNodeIds, ['relay', 'chain']);
-    expect(saves.single.toMap()['russianEntryNodeIDs'], ['relay', 'chain']);
-  });
+        ],
+      );
+      await _tapKey(tester, 'recovery-enabled');
+      await _tapKey(tester, 'recovery-add-backup');
+      expect(find.byKey(const ValueKey('backup:b')), findsOneWidget);
+      expect(find.byKey(const ValueKey('backup:telegram')), findsNothing);
+      expect(find.text('Second provider'), findsOneWidget);
+      await _enterKey(tester, 'recovery-backup-search', 'moscow');
+      expect(find.byKey(const ValueKey('backup:relay')), findsOneWidget);
+      expect(find.byKey(const ValueKey('backup:us')), findsNothing);
+      await _enterKey(tester, 'recovery-backup-search', '');
+      for (final id in ['relay', 'b', 'chain', 'us']) {
+        await _tapKey(tester, 'backup:$id');
+      }
+      await _tapText(tester, 'Done');
+      expect(find.textContaining('TCP 443 backups go first'), findsOneWidget);
+      await _tapText(tester, 'Save');
+      expect(saves.single.subscriptionId, 'group');
+      expect(saves.single.nodeIds, ['a', 'relay', 'b', 'chain', 'us']);
+      expect(saves.single.russianEntryNodeIds, ['relay', 'chain']);
+      expect(saves.single.toMap()['russianEntryNodeIDs'], ['relay', 'chain']);
+    },
+  );
 
   // macOS: under routing rules the app checks no server itself, but the tunnel's
   // core still moves between the servers that share the rules. The dialog saves
@@ -683,32 +762,11 @@ void main() {
   testWidgets('routing rules leave backups to the tunnel and say so', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(800, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final saves = <AutomationConfiguration>[];
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: () => showDialog<void>(
-              context: context,
-              builder: (context) => ConnectionRecoveryDialog(
-                groups: fixtureSubscriptions.subscriptions,
-                selectedId: 'a',
-                snapshot: const {
-                  'policySupported': true,
-                  'checksSupported': false,
-                },
-                save: (configuration) async => saves.add(configuration),
-              ),
-            ),
-            child: const Text('Open'),
-          ),
-        ),
-      ),
+    final saves = await _openRecoveryDialog(
+      tester,
+      size: const Size(800, 900),
+      snapshot: const {'policySupported': true, 'checksSupported': false},
     );
-    await tester.tap(find.text('Open'));
-    await tester.pumpAndSettle();
     expect(
       find.text(
         'With routing rules the app does not check traffic itself. The tunnel '
@@ -716,21 +774,55 @@ void main() {
       ),
       findsOneWidget,
     );
-    await tester.tap(find.byKey(const Key('recovery-mode')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Use allowed backups').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('backup:b')));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const ValueKey('recovery-url:1')),
-      'https://cp.cloudflare.com/generate_204',
+    await _tapKey(tester, 'recovery-enabled');
+    await _addBackupsInDialog(tester, ['b']);
+    await _tapText(tester, 'Save');
+    _expectCfg(saves.single, AutomationSelectionPolicy.orderedFallback, [
+      'a',
+      'b',
+    ]);
+  });
+
+  testWidgets('invalid own address shows error and does not save', (
+    tester,
+  ) async {
+    final saves = await _openRecoveryDialog(tester);
+    await _tapKey(tester, 'recovery-enabled');
+    await _tapKey(tester, 'recovery-checks');
+    await _tapKey(tester, 'recovery-check-own');
+    const err =
+        'Enter a valid check URL and a successful HTTP status for target 1.';
+    for (final (url, status) in [
+      ('ftp://invalid.example', '204'),
+      ('https://valid.example/check', '404'),
+    ]) {
+      await _enterKey(tester, 'recovery-url:0', url);
+      await _enterKey(tester, 'recovery-status:0', status);
+      await _tapText(tester, 'Save');
+      expect(find.text(err), findsOneWidget);
+      expect(saves, isEmpty);
+    }
+  });
+
+  testWidgets('switching recovery off saves disabled config', (tester) async {
+    final saves = await _openRecoveryDialog(
+      tester,
+      snapshot: _recoverySnapshot(
+        targets: const [
+          {
+            'url': 'https://www.gstatic.com/generate_204',
+            'expectedStatus': 204,
+          },
+        ],
+      ),
     );
-    await tester.ensureVisible(find.text('Save'));
-    await tester.tap(find.text('Save'));
-    await tester.pumpAndSettle();
-    expect(saves.single.policy, AutomationSelectionPolicy.orderedFallback);
-    expect(saves.single.nodeIds, ['a', 'b']);
+    await _tapKey(tester, 'recovery-enabled');
+    expect(find.byKey(const Key('recovery-add-backup')), findsNothing);
+    await _tapText(tester, 'Save');
+    _expectCfg(saves.single, AutomationSelectionPolicy.fixed, [
+      'a',
+    ], enabled: false);
+    expect(saves.single.targets, isEmpty);
   });
 
   testWidgets('a connection the app cannot check under routing rules says so', (
