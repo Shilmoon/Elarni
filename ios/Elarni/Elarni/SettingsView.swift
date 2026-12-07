@@ -474,6 +474,7 @@ extension AutomationConfiguration {
   }
 
   static func draftServers(from saved: AutomationConfiguration) -> [String] {
+    guard saved.policy != .fixed else { return [] }
     var seen = Set<String>()
     return saved.nodeIDs.filter { seen.insert($0).inserted }
   }

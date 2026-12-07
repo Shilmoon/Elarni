@@ -3920,6 +3920,63 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(withFastest.targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
     try withFastest.validate()
   }
+
+  func testRecoveryDraftIgnoresOldFixedServerAsBackup() throws {
+    let available: Set<String> = ["A", "B", "C"]
+
+    let savedFixed = AutomationConfiguration(
+      enabled: false,
+      policy: .fixed,
+      subscriptionID: "s1",
+      nodeIDs: ["A"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget]
+    )
+    let fixedDraft = AutomationConfiguration.draftServers(from: savedFixed)
+    XCTAssertEqual(fixedDraft, [])
+    XCTAssertEqual(AutomationConfiguration.displayedBackups(from: fixedDraft, selectedID: "B", telegramNodeIDs: []), [])
+    let derivedFixed = AutomationConfiguration.derived(
+      saved: savedFixed,
+      enabled: true,
+      draftEdited: false,
+      draftServers: fixedDraft,
+      selectedID: "B",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: available,
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: savedFixed.targets
+    )
+    XCTAssertEqual(derivedFixed.policy, .fixed)
+    XCTAssertEqual(derivedFixed.nodeIDs, ["B"])
+    try derivedFixed.validate()
+
+    let savedFallback = AutomationConfiguration(
+      enabled: false,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "C"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]
+    )
+    let fallbackDraft = AutomationConfiguration.draftServers(from: savedFallback)
+    XCTAssertEqual(fallbackDraft, ["A", "C"])
+    let derivedFallback = AutomationConfiguration.derived(
+      saved: savedFallback,
+      enabled: true,
+      draftEdited: false,
+      draftServers: fallbackDraft,
+      selectedID: "B",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: available,
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: savedFallback.targets
+    )
+    XCTAssertEqual(derivedFallback.policy, .orderedFallback)
+    XCTAssertEqual(derivedFallback.nodeIDs, ["B", "A", "C"])
+    try derivedFallback.validate()
+  }
 }
 
 // A geosite.dat holding one category of domain rules.
