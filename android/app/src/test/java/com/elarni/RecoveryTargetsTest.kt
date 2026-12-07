@@ -188,4 +188,40 @@ class RecoveryTargetsTest {
         assertEquals("orderedFallback", fallbackResult.policy)
         assertEquals(listOf("gstatic", "cloudflare"), fallbackResult.targets.map { it.string("id") })
     }
+
+    @Test fun disabledSaveWithInvalidOwnAddressKeepsSavedTargetsAndValidates() {
+        val available = setOf("a", "b")
+        val catalog = Catalog(obj("selectedNodeId" to "a", "subscriptions" to JSONArray(listOf(
+            obj("id" to "s", "nodes" to JSONArray(listOf(
+                obj("id" to "a", "format" to "xrayProfile"),
+                obj("id" to "b", "format" to "xrayProfile"),
+            ))),
+        ))))
+        val savedTarget = target("own-1", "https://saved.example/204")
+        val saved = Automation.defaults().put("enabled", true).put("policy", "fixed")
+            .put("subscriptionID", "s").put("nodeIDs", JSONArray(listOf("a")))
+            .put("targets", JSONArray(listOf(savedTarget)))
+
+        for (invalidPrimary in listOf(
+            target("own-1", "", 204, ""),
+            target("own-1", "https://new.example/204", "abc", ""),
+        )) {
+            val planned = Automation.planTargets(automatic = false, hasBackups = false, primary = invalidPrimary)
+            val result = Automation.planSave(saved, enabled = false, fastest = false, draftNodes = emptyList(),
+                selected = "a", available = available, plannedTargets = planned.targets, planEdited = true)
+            assertEquals(listOf("https://saved.example/204"), result.targets.map { it.string("url") })
+            val config = obj("schemaVersion" to 1, "enabled" to false, "policy" to result.policy, "subscriptionID" to "s",
+                "nodeIDs" to JSONArray(result.nodeIDs), "targets" to JSONArray(result.targets))
+            Automation.validate(config, catalog)
+        }
+
+        // While enabled, an invalid own address is still passed through so validation refuses it.
+        val invalidWhileEnabled = Automation.planTargets(automatic = false, hasBackups = false, primary = target("own-1", "", 204, ""))
+        val enabledResult = Automation.planSave(saved, enabled = true, fastest = false, draftNodes = emptyList(),
+            selected = "a", available = available, plannedTargets = invalidWhileEnabled.targets, planEdited = true)
+        assertEquals(listOf(""), enabledResult.targets.map { it.string("url") })
+        val enabledConfig = obj("schemaVersion" to 1, "enabled" to true, "policy" to enabledResult.policy, "subscriptionID" to "s",
+            "nodeIDs" to JSONArray(enabledResult.nodeIDs), "targets" to JSONArray(enabledResult.targets))
+        assertEquals("invalid_automation", (runCatching { Automation.validate(enabledConfig, catalog) }.exceptionOrNull() as? AppFailure)?.code)
+    }
 }

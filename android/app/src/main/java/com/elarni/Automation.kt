@@ -180,7 +180,8 @@ class Automation(saved: JSONObject) {
             draftNodes.filter { it in available && it != selected }
         /** Server IDs, policy and check targets written when the recovery plan editor saves. When recovery is off and
          *  nothing besides the switch changed ([planEdited] is false), the saved plan stays intact (minus removed
-         *  servers); otherwise the values are derived from the draft just as an enabled save does. */
+         *  servers); otherwise the values are derived from the draft just as an enabled save does, keeping the saved
+         *  targets when recovery is off and [plannedTargets] is not valid. */
         fun planSave(
             saved: JSONObject,
             enabled: Boolean,
@@ -205,7 +206,8 @@ class Automation(saved: JSONObject) {
                 fastest -> "lowestLatency"
                 else -> "orderedFallback"
             }
-            return PlannedSave(nodeIDs = ids, policy = policy, targets = plannedTargets)
+            val targets = if (!enabled && runCatching { validateTargets(plannedTargets) }.isFailure) saved.objects("targets") else plannedTargets
+            return PlannedSave(nodeIDs = ids, policy = policy, targets = targets)
         }
         /** Liveness targets when failover names none; instrumentation points them at its fixture. */
         @Volatile var livenessTargets: JSONArray = defaultTargets
@@ -511,22 +513,25 @@ class Automation(saved: JSONObject) {
             val status = reply.optJSONObject("status")?.takeIf { reply.optBoolean("running") } ?: return null
             return nodes[status.string("active")]?.let { CoreState(it, selects = !status.optBoolean("exhausted")) }
         }
+        private fun validateTargets(targets: List<JSONObject>) {
+            require(targets.size <= 2 && targets.map { it.getString("id") }.distinct().size == targets.size)
+            val hosts = mutableSetOf<String>()
+            targets.forEach {
+                val url = it.getString("url"); val uri = URI(url)
+                require(Regex("^[A-Za-z0-9._-]{1,64}$").matches(it.getString("id")))
+                require(Catalog.safeURL(url) != null && url.toByteArray().size <= 4096 && url.none { c -> c.code <= 32 || c.code == 127 })
+                require(uri.port == -1 || uri.port in 1..65535)
+                require(it.getInt("expectedStatus") in 200..299 && it.getString("expectedBody").toByteArray().size <= 4096)
+                require(hosts.add(uri.host.lowercase().trimEnd('.')))
+            }
+        }
         fun validate(value: JSONObject, catalog: Catalog) {
             try {
                 val ids = value.strings("nodeIDs"); val targets = value.objects("targets"); val enabled = value.getBoolean("enabled")
                 require(value.getInt("schemaVersion") == 1 && value.get("enabled") is Boolean)
                 require(value.getString("policy") in listOf("fixed", "lowestLatency", "orderedFallback"))
                 require(value.getString("subscriptionID").length <= 128 && ids.size <= 1000 && ids.distinct().size == ids.size && ids.all { it.length in 1..128 })
-                require(targets.size <= 2 && targets.map { it.getString("id") }.distinct().size == targets.size)
-                val hosts = mutableSetOf<String>()
-                targets.forEach {
-                    val url = it.getString("url"); val uri = URI(url)
-                    require(Regex("^[A-Za-z0-9._-]{1,64}$").matches(it.getString("id")))
-                    require(Catalog.safeURL(url) != null && url.toByteArray().size <= 4096 && url.none { c -> c.code <= 32 || c.code == 127 })
-                    require(uri.port == -1 || uri.port in 1..65535)
-                    require(it.getInt("expectedStatus") in 200..299 && it.getString("expectedBody").toByteArray().size <= 4096)
-                    require(hosts.add(uri.host.lowercase().trimEnd('.')))
-                }
+                validateTargets(targets)
                 // Backups may come from any subscription; subscriptionID names the selected server's.
                 require(value.opt("russianEntryNodeIDs").let { it == null || it is JSONArray } && value.strings("russianEntryNodeIDs").all(ids::contains))
                 if (enabled) {
