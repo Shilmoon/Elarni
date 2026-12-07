@@ -961,6 +961,16 @@
         }
       }
     },
+    "A link asks Elarni to connect." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ссылка просит Elarni подключиться."
+          }
+        }
+      }
+    },
     "A link asks Elarni to disconnect." : {
       "localizations" : {
         "ru" : {
@@ -1115,6 +1125,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Доступно"
+          }
+        }
+      }
+    },
+    "Account" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Аккаунт"
           }
         }
       }
@@ -1867,6 +1887,16 @@
         }
       }
     },
+    "Cellular" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сотовая сеть"
+          }
+        }
+      }
+    },
     "Changes to %@ are not saved yet." : {
       "localizations" : {
         "ru" : {
@@ -2143,6 +2173,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подключить Elarni"
+          }
+        }
+      }
+    },
+    "Connect Elarni?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подключить Elarni?"
           }
         }
       }
@@ -3164,16 +3204,6 @@
         }
       }
     },
-    "Edit rules and DNS" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Изменить правила и DNS"
-          }
-        }
-      }
-    },
     "Edited" : {
       "localizations" : {
         "ru" : {
@@ -3677,16 +3707,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Файл"
-          }
-        }
-      }
-    },
-    "Fixed" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Хосты"
           }
         }
       }
@@ -4699,6 +4719,16 @@
         }
       }
     },
+    "Loopback" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Локальная петля"
+          }
+        }
+      }
+    },
     "Low Power Mode" : {
       "localizations" : {
         "ru" : {
@@ -5437,16 +5467,6 @@
         }
       }
     },
-    "Notice" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Уведомление"
-          }
-        }
-      }
-    },
     "OK" : {
       "localizations" : {
         "ru" : {
@@ -5673,6 +5693,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Оригинал"
+          }
+        }
+      }
+    },
+    "Other" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Другое"
           }
         }
       }
@@ -6308,16 +6338,6 @@
         }
       }
     },
-    "Refresh all routing data" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Обновить все данные маршрутизации"
-          }
-        }
-      }
-    },
     "Refresh every (hours) · override" : {
       "localizations" : {
         "ru" : {
@@ -6624,16 +6644,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сбросить правки"
-          }
-        }
-      }
-    },
-    "Reset to provider version" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Вернуть версию провайдера"
           }
         }
       }
@@ -8486,16 +8496,6 @@
         }
       }
     },
-    "Unfavorite" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Убрать из избранного"
-          }
-        }
-      }
-    },
     "Unlimited" : {
       "localizations" : {
         "ru" : {
@@ -8716,6 +8716,16 @@
         }
       }
     },
+    "Using complete files: reduction could not preserve every reference." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используются полные файлы: при сокращении не удалось сохранить все ссылки."
+          }
+        }
+      }
+    },
     "VPN configuration removed. Connect to create it again." : {
       "localizations" : {
         "ru" : {
@@ -8842,6 +8852,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Режим белого списка: сначала серверы со входом в России"
+          }
+        }
+      }
+    },
+    "Wi-Fi" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wi-Fi"
+          }
+        }
+      }
+    },
+    "Wired" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проводная сеть"
           }
         }
       }
@@ -9193,6 +9223,54 @@
         }
       }
     },
+    "routing.geofile.failed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ошибка"
+          }
+        }
+      }
+    },
+    "routing.geofile.pending" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pending"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ожидает загрузки"
+          }
+        }
+      }
+    },
+    "routing.geofile.ready" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ready"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Готово"
+          }
+        }
+      }
+    },
     "routing.group.block" : {
       "localizations" : {
         "en" : {
@@ -9413,58 +9491,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "неизвестная страна"
-          }
-        }
-      }
-    },
-    "· %lld servers" : {
-      "localizations" : {
-        "en" : {
-          "variations" : {
-            "plural" : {
-              "one" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "· %lld server"
-                }
-              },
-              "other" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "· %lld servers"
-                }
-              }
-            }
-          }
-        },
-        "ru" : {
-          "variations" : {
-            "plural" : {
-              "few" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "· %lld сервера"
-                }
-              },
-              "many" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "· %lld серверов"
-                }
-              },
-              "one" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "· %lld сервер"
-                }
-              },
-              "other" : {
-                "stringUnit" : {
-                  "state" : "translated",
-                  "value" : "· %lld сервера"
-                }
-              }
-            }
           }
         }
       }

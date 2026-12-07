@@ -90,6 +90,17 @@ final class IOSAppModel {
   @ObservationIgnored private var backgroundTime = UIBackgroundTaskIdentifier.invalid
   @ObservationIgnored private var sawConnected = false
 
+  static func interfaceTypeName(_ type: NWInterface.InterfaceType) -> String {
+    switch type {
+    case .wifi: String(localized: "Wi-Fi")
+    case .cellular: String(localized: "Cellular")
+    case .wiredEthernet: String(localized: "Wired")
+    case .loopback: String(localized: "Loopback")
+    case .other: String(localized: "Other")
+    @unknown default: String(localized: "Other")
+    }
+  }
+
   var busy: Bool { busyCount > 0 }
   var nodes: [ServerNode] {
     if nodesCache.revision != catalogRevision { nodesCache = (catalogRevision, subscriptions.flatMap(\.nodes)) }
@@ -226,7 +237,7 @@ final class IOSAppModel {
         Task { @MainActor in
           guard let self else { return }
           self.networkInfo = ["Status": path.status == .satisfied ? String(localized: "Available") : String(localized: "Unavailable"),
-            "Interfaces": path.availableInterfaces.map { "\($0.type) (\($0.name))" }.joined(separator: ", "),
+            "Interfaces": path.availableInterfaces.map { "\(Self.interfaceTypeName($0.type)) (\($0.name))" }.joined(separator: ", "),
             "Gateways": path.gateways.map { "\($0)" }.joined(separator: ", "),
             "IPv4": path.supportsIPv4 ? String(localized: "Supported") : String(localized: "Unavailable"), "IPv6": path.supportsIPv6 ? String(localized: "Supported") : String(localized: "Unavailable"),
             "Constrained": path.isConstrained ? String(localized: "Yes") : String(localized: "No"), "Expensive": path.isExpensive ? String(localized: "Yes") : String(localized: "No")]

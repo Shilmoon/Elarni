@@ -21,13 +21,13 @@ struct RoutingDetailView: View {
         Section {
           Toggle("Enabled", isOn: Binding(get: { profile.enabled }, set: { value in model.launch { try await model.editRouting { _ = try $0.setEnabled(id: profile.id, enabled: value) } } }))
           if let owner = profile.owner { LabeledContent("Provider", value: model.subscriptions.first { $0.id == owner }?.name ?? String(localized: "Unavailable")) }
-          Button("Edit rules and DNS", systemImage: "slider.horizontal.3") { editing = true }
+          Button("Edit routing and DNS", systemImage: "slider.horizontal.3") { editing = true }
           Button("Edit JSON", systemImage: "curlybraces") { raw = true }
           Button("Share routing profile", systemImage: "square.and.arrow.up") { share = SharedText(title: profile.name, text: profile.json) }
           Button("Duplicate", systemImage: "doc.on.doc") { model.launch { try await model.editRouting { _ = try $0.duplicate(id: profile.id) } } }
         }.disabled(model.busy)
         Section("Routing data") {
-          LabeledContent("Status", value: profile.raw["geofileStatus"] as? String ?? String(localized: "Not downloaded"))
+          LabeledContent("Status", value: profile.geofileStatusText)
           LabeledContent("Size reduction", value: profile.reductionText)
           if let skipped = profile.raw["skippedGeodata"] as? [String], !skipped.isEmpty {
             Text("Direct, Block and domestic DNS rules skip codes the geofiles lack: \(skipped.joined(separator: ", ")).").font(.caption)
@@ -37,13 +37,13 @@ struct RoutingDetailView: View {
             let file = profile.geofiles[index]
             VStack(alignment: .leading, spacing: 6) {
               Text(file["name"] as? String ?? String(localized: "File")).font(.headline)
-              Text(file["source"] as? String ?? String(localized: "Not configured")).font(.caption).foregroundStyle(AppPalette.secondary)
+              Text(RoutingProfile.geofileSourceText(file["source"] as? String)).font(.caption).foregroundStyle(AppPalette.secondary)
               if let bytes = RoutingProfile.bytes(file) { Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)).font(.caption.monospacedDigit()) }
-              Text(file["updatedAt"] as? String ?? String(localized: "Never")).font(.caption).foregroundStyle(AppPalette.secondary)
+              Text(RoutingProfile.geofileUpdatedText(file["updatedAt"] as? String)).font(.caption).foregroundStyle(AppPalette.secondary)
               Button("Refresh \(file["name"] as? String ?? "file")") { model.launch { try await model.refreshAssets(profile, file: file["name"] as? String) } }.disabled(model.busy)
             }.padding(.vertical, 4)
           }
-          Button("Refresh all routing data") { model.launch { try await model.refreshAssets(profile) } }.disabled(model.busy)
+          Button("Refresh routing data") { model.launch { try await model.refreshAssets(profile) } }.disabled(model.busy)
         }
         // Reading the lists parses the profile's JSON, so the body reads them once.
         let managedSources = profile.managedSources
@@ -80,7 +80,7 @@ struct RoutingDetailView: View {
           } header: { Text("Managed domain lists") } footer: { Text("Lists refresh daily while the app is open. Failed downloads retain the last valid rules. Edit lists in the Advanced section of Edit rules and DNS.") }
         }
         Section {
-          if profile.owner != nil { Button("Reset to provider version") { resetting = true } }
+          if profile.owner != nil { Button("Reset to subscription version") { resetting = true } }
           Button("Delete routing profile", role: .destructive) { deleting = true }
         }.disabled(model.busy)
       }

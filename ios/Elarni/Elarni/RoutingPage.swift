@@ -229,14 +229,14 @@ struct RoutingView: View {
     VStack(spacing: 0) {
       picker
       if let shown {
-        Divider().padding(.leading, 14)
+        Divider().padding(.leading, 12)
         Toggle(isOn: Binding(get: { shown.enabled }, set: { value in
           model.launch { try await model.editRouting { _ = try $0.setEnabled(id: shown.id, enabled: value) } }
         })) {
           Text(shown.enabled ? String(localized: "routing.profile.on", defaultValue: "On") : String(localized: "routing.profile.off", defaultValue: "Off"))
         }
         .disabled(model.busy)
-        .padding(.horizontal, 14).padding(.vertical, 8)
+        .padding(.horizontal, 12).padding(.vertical, 8)
         .accessibilityIdentifier("routing.enabled")
       }
     }
@@ -276,7 +276,7 @@ struct RoutingView: View {
         }
         Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(AppPalette.secondary)
       }
-      .padding(.horizontal, 14).padding(.vertical, 10)
+      .padding(.horizontal, 12).padding(.vertical, 10)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -586,7 +586,7 @@ struct RoutingView: View {
       }
     }
     if !dns.hosts.isEmpty {
-      dnsRow(String(localized: "Fixed")) {
+      dnsRow(String(localized: "Fixed addresses")) {
         Button { showHosts.toggle() } label: {
           HStack(spacing: 2) { Text("\(dns.hosts.count) sites"); Image(systemName: showHosts ? "chevron.up" : "chevron.down").font(.caption2) }
         }.buttonStyle(.plain).accessibilityIdentifier("routing.dns.hosts")

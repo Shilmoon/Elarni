@@ -213,6 +213,33 @@ struct LogLine: Identifiable {
 }
 
 struct SystemInformationView: View {
+  struct NetworkInfoRow: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let value: String
+  }
+
+  static func networkInfoLabel(_ key: String) -> String {
+    switch key {
+    case "Status": String(localized: "Status")
+    case "Interfaces": String(localized: "Interfaces")
+    case "Gateways": String(localized: "Gateways")
+    case "IPv4": "IPv4"
+    case "IPv6": "IPv6"
+    case "Constrained": String(localized: "Constrained")
+    case "Expensive": String(localized: "Expensive")
+    default: String(localized: String.LocalizationValue(key))
+    }
+  }
+
+  static func sortedNetworkInfo(_ info: [String: String], label: (String) -> String = networkInfoLabel) -> [NetworkInfoRow] {
+    info.map { NetworkInfoRow(id: $0.key, label: label($0.key), value: $0.value) }
+      .sorted {
+        let compared = $0.label.localizedStandardCompare($1.label)
+        return compared == .orderedSame ? $0.id < $1.id : compared == .orderedAscending
+      }
+  }
+
   @Environment(IOSAppModel.self) private var model
   @State private var diagnostics: SharedText?
   var body: some View {
@@ -230,7 +257,7 @@ struct SystemInformationView: View {
 #endif
       }
       Section("Current network path") {
-        ForEach(model.networkInfo.keys.sorted(), id: \.self) { key in LabeledContent(LocalizedStringKey(key), value: model.networkInfo[key] ?? "") }
+        ForEach(Self.sortedNetworkInfo(model.networkInfo)) { row in LabeledContent(row.label, value: row.value) }
       }
       Section {
         NavigationLink("Troubleshoot connection") { TroubleshootingView() }
@@ -251,7 +278,10 @@ struct RouteTableView: View {
   @Environment(IOSAppModel.self) private var model
   var body: some View {
     AppList {
-      Section("Configured included routes") { ForEach(model.settings.includedRoutes, id: \.self) { route($0) } }
+      Section("Configured included routes") {
+        if model.settings.includedRoutes.isEmpty { Text("None").foregroundStyle(AppPalette.secondary) }
+        ForEach(model.settings.includedRoutes, id: \.self) { route($0) }
+      }
       Section("Configured excluded routes") {
         if model.settings.excludedRoutes.isEmpty { Text("None").foregroundStyle(AppPalette.secondary) }
         ForEach(model.settings.excludedRoutes, id: \.self) { route($0) }
@@ -269,6 +299,15 @@ struct RouteTableView: View {
 }
 
 struct ShortcutsView: View {
+  static func actionTitle(_ action: String) -> String {
+    switch action {
+    case "connect": String(localized: "Connect")
+    case "disconnect": String(localized: "Disconnect")
+    case "toggle": String(localized: "Toggle")
+    case "status": String(localized: "Status")
+    default: action.capitalized
+    }
+  }
   @State private var copied: String?
   var body: some View {
     AppList {
@@ -278,7 +317,7 @@ struct ShortcutsView: View {
           Button {
             UIPasteboard.general.string = "elarni://\(action)"; copied = action
           } label: {
-            LabeledContent(action.capitalized) { Text(copied == action ? String(localized: "Copied") : "elarni://\(action)").font(.caption.monospaced()) }
+            LabeledContent(Self.actionTitle(action)) { Text(copied == action ? String(localized: "Copied") : "elarni://\(action)").font(.caption.monospaced()) }
           }
         }
       } footer: { Text("Disconnect also cancels pending work and disables on-demand reconnect. Import links use the same importer as the clipboard. Subscriptions still request source approval when needed.") }

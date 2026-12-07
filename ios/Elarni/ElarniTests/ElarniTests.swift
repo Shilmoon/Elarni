@@ -3678,6 +3678,73 @@ final class ElarniTests: XCTestCase {
       throw error
     }
   }
+
+  func testGeofileStatusUpdatedAndStoreFallbacks() throws {
+    XCTAssertEqual(RoutingProfile.geofileStatusText(nil), "Not downloaded")
+    XCTAssertEqual(RoutingProfile.geofileStatusText("pending"), "Pending")
+    XCTAssertEqual(RoutingProfile.geofileStatusText("ready"), "Ready")
+    XCTAssertEqual(RoutingProfile.geofileStatusText("failed"), "Failed")
+    XCTAssertEqual(RoutingProfile.geofileStatusText("custom-state"), "custom-state")
+
+    XCTAssertEqual(RoutingProfile.geofileSourceText(nil), "Not configured")
+    XCTAssertEqual(RoutingProfile.geofileSourceText(""), "Not configured")
+    XCTAssertEqual(RoutingProfile.geofileSourceText("https://example.com/geoip.dat"), "https://example.com/geoip.dat")
+
+    var format = Date.FormatStyle(date: .abbreviated, time: .shortened, locale: Locale(identifier: "en_US_POSIX"))
+    format.timeZone = TimeZone(secondsFromGMT: 0)!
+    let expected = format.format(Date(timeIntervalSince1970: 1_796_653_800)) // 2026-12-07T14:30:00Z
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText(nil, format: format), "Never")
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText("", format: format), "Never")
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText("2026-12-07T14:30:00Z", format: format), expected)
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText("2026-12-07T14:30:00.500Z", format: format), expected)
+    XCTAssertNotEqual(RoutingProfile.geofileUpdatedText("2026-12-07T14:30:00Z", format: format), "2026-12-07T14:30:00Z")
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText("not-a-date", format: format), "not-a-date")
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-geofile-fallbacks-\(UUID())", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try RoutingStore(directory: dir)
+    _ = try store.importContent("{\"Name\":\"Empty\",\"GlobalProxy\":true}", selectedSubscriptionID: nil)
+    let profile = try XCTUnwrap((store.snapshot()["profiles"] as? [[String: Any]])?.first)
+    let files = try XCTUnwrap(profile["geofiles"] as? [[String: Any]])
+    XCTAssertEqual(files.count, 2)
+    for file in files {
+      XCTAssertNil(file["source"] as? String)
+      XCTAssertNil(file["updatedAt"] as? String)
+    }
+  }
+
+  func testLocalizedActionTitles() {
+    XCTAssertEqual(ShortcutsView.actionTitle("connect"), "Connect")
+    XCTAssertEqual(ShortcutsView.actionTitle("disconnect"), "Disconnect")
+    XCTAssertEqual(ShortcutsView.actionTitle("toggle"), "Toggle")
+    XCTAssertEqual(ShortcutsView.actionTitle("status"), "Status")
+    XCTAssertEqual(ShortcutsView.actionTitle("custom"), "Custom")
+
+    XCTAssertEqual(SubscriptionDetailView.actionTitle("support"), "Support")
+    XCTAssertEqual(SubscriptionDetailView.actionTitle("account"), "Account")
+    XCTAssertEqual(SubscriptionDetailView.actionTitle("billing"), "Billing")
+  }
+
+  func testNetworkPathInterfaceNamesAndLocalizedSort() {
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.wifi), "Wi-Fi")
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.cellular), "Cellular")
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.wiredEthernet), "Wired")
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.loopback), "Loopback")
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.other), "Other")
+
+    let info = ["Constrained": "Нет", "Expensive": "Нет", "Interfaces": "Wi-Fi (en0)", "Status": "Доступно"]
+    let russian = ["Constrained": "Экономия данных", "Expensive": "Платная сеть", "Interfaces": "Интерфейсы", "Status": "Состояние"]
+    let rows = SystemInformationView.sortedNetworkInfo(info) { russian[$0] ?? $0 }
+    XCTAssertEqual(rows.map(\.id), ["Interfaces", "Expensive", "Status", "Constrained"])
+    XCTAssertEqual(rows.map(\.label), ["Интерфейсы", "Платная сеть", "Состояние", "Экономия данных"])
+  }
+
+  func testHomeServerCountTextInlineSeparator() {
+    XCTAssertEqual(HomeView.serverCountText(1, inline: true), "· 1 server")
+    XCTAssertEqual(HomeView.serverCountText(1, inline: false), "1 server")
+    XCTAssertEqual(HomeView.serverCountText(3, inline: true), "· 3 servers")
+    XCTAssertEqual(HomeView.serverCountText(3, inline: false), "3 servers")
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

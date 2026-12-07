@@ -287,8 +287,8 @@ struct HomeView: View {
             } label: {
               let label = VStack(alignment: .leading, spacing: 2) {
                 ViewThatFits(in: .horizontal) {
-                  HStack(spacing: 8) { sourceTitle(source); sourceCount(source) }
-                  VStack(alignment: .leading, spacing: 4) { sourceTitle(source); sourceCount(source) }
+                  HStack(spacing: 8) { sourceTitle(source); sourceCount(source, inline: true) }
+                  VStack(alignment: .leading, spacing: 4) { sourceTitle(source); sourceCount(source, inline: false) }
                 }
               }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
               if let subscription = model.subscriptions.first(where: { $0.id == source.id }) { label.subscriptionMenu(subscription) } else { label }
@@ -338,8 +338,12 @@ struct HomeView: View {
   private func sourceTitle(_ source: ServerListCache.Source) -> some View {
     Text(source.name).font(.headline).foregroundStyle(AppPalette.text).accessibilityIdentifier("source.\(source.name)")
   }
-  private func sourceCount(_ source: ServerListCache.Source) -> some View {
-    Text("· \(source.countries.reduce(0) { $0 + $1.nodes.count }) servers").font(.subheadline).foregroundStyle(AppPalette.secondary)
+  static func serverCountText(_ count: Int, inline: Bool) -> String {
+    let label = String(localized: "\(count) servers")
+    return inline ? "· \(label)" : label
+  }
+  private func sourceCount(_ source: ServerListCache.Source, inline: Bool) -> some View {
+    Text(Self.serverCountText(source.countries.reduce(0) { $0 + $1.nodes.count }, inline: inline)).font(.subheadline).foregroundStyle(AppPalette.secondary)
   }
   // Under a subscription a row leaves its name out; across subscriptions it tells them apart.
   private func countryGroup(_ group: ServerListCache.Country, provider: Bool) -> some View {
@@ -349,8 +353,8 @@ struct HomeView: View {
       HStack(spacing: 12) {
         LocationFlag(location: group.location)
         ViewThatFits(in: .horizontal) {
-          HStack(spacing: 8) { countryTitle(group); countryCount(group); countryPing(group) }
-          VStack(alignment: .leading, spacing: 4) { countryTitle(group); HStack(spacing: 8) { countryCount(group); countryPing(group) } }
+          HStack(spacing: 8) { countryTitle(group); countryCount(group, inline: true); countryPing(group) }
+          VStack(alignment: .leading, spacing: 4) { countryTitle(group); HStack(spacing: 8) { countryCount(group, inline: false); countryPing(group) } }
         }
       }.frame(minHeight: 44)
     }
@@ -381,14 +385,14 @@ struct HomeView: View {
     }
     .listRowBackground(model.selectedID == node.id ? appTint(model.preferences.accent).opacity(0.12) : AppPalette.surface)
     .swipeActions(edge: .trailing, allowsFullSwipe: false) { Button("Details", systemImage: "info.circle") { details = node }.tint(.accentColor) }
-    .swipeActions(edge: .leading) { Button(node.favorite ? String(localized: "Unfavorite") : String(localized: "Favorite"), systemImage: "star") { model.launch { try model.setFavorite(node) } }.tint(.orange) }
+    .swipeActions(edge: .leading) { Button(node.favorite ? String(localized: "Remove favorite") : String(localized: "Favorite"), systemImage: "star") { model.launch { try model.setFavorite(node) } }.tint(.orange) }
   }
   private func countryTitle(_ group: ServerListCache.Country) -> some View {
     Text(group.location?.name ?? String(localized: "Other locations")).font(.headline).foregroundStyle(AppPalette.text)
       .accessibilityIdentifier("country.\(group.code)")
   }
-  private func countryCount(_ group: ServerListCache.Country) -> some View {
-    Text("· \(group.nodes.count) servers").font(.subheadline).foregroundStyle(AppPalette.secondary)
+  private func countryCount(_ group: ServerListCache.Country, inline: Bool) -> some View {
+    Text(Self.serverCountText(group.nodes.count, inline: inline)).font(.subheadline).foregroundStyle(AppPalette.secondary)
   }
   @ViewBuilder private func countryPing(_ group: ServerListCache.Country) -> some View {
     if let best = group.nodes.compactMap({ model.probes[$0.id]?.currentMilliseconds(for: $0) }).min() {

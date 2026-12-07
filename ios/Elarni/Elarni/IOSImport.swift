@@ -213,6 +213,7 @@ struct QRScannerView: View {
   let completion: (String) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var message: String?
+  @State private var permissionDenied = false
   @State private var photo: PhotosPickerItem?
   @State private var decoding = false
   @State private var delivered = false
@@ -220,12 +221,12 @@ struct QRScannerView: View {
   var body: some View {
     NavigationStack {
       ZStack {
-        CameraScanner(message: $message) { value in finish(value) }.ignoresSafeArea(edges: .bottom)
+        CameraScanner(message: $message, permissionDenied: $permissionDenied) { value in finish(value) }.ignoresSafeArea(edges: .bottom)
         VStack {
           Spacer()
           Text(message ?? String(localized: "Point the camera at a configuration QR code."))
             .font(.callout).multilineTextAlignment(.center).padding().background(.regularMaterial, in: .rect(cornerRadius: 16)).padding()
-          if message != nil { Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!).buttonStyle(.borderedProminent).padding(.bottom) }
+          if permissionDenied { Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!).buttonStyle(.borderedProminent).padding(.bottom) }
         }
       }
       .navigationTitle("Scan QR code").navigationBarTitleDisplayMode(.inline)
@@ -261,10 +262,12 @@ struct QRScannerView: View {
 
 private struct CameraScanner: UIViewControllerRepresentable {
   @Binding var message: String?
+  @Binding var permissionDenied: Bool
   let completion: (String) -> Void
   func makeUIViewController(context: Context) -> ScannerController {
     let controller = ScannerController()
-    controller.onMessage = { message = $0 }; controller.onValue = completion
+    controller.onMessage = { text, denied in message = text; permissionDenied = denied }
+    controller.onValue = completion
     return controller
   }
   func updateUIViewController(_ uiViewController: ScannerController, context: Context) {}
@@ -274,7 +277,7 @@ private struct CameraScanner: UIViewControllerRepresentable {
 private final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
   let session = AVCaptureSession()
   let queue = DispatchQueue(label: "elarni.ios.camera")
-  var onMessage: ((String) -> Void)?
+  var onMessage: ((String, Bool) -> Void)?
   var onValue: ((String) -> Void)?
   var preview: AVCaptureVideoPreviewLayer?
   private var stopped = false // Main thread, including permission callbacks.
@@ -284,7 +287,7 @@ private final class ScannerController: UIViewController, AVCaptureMetadataOutput
     AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
       DispatchQueue.main.async {
         guard let self, !self.stopped else { return }
-        guard allowed else { self.onMessage?(String(localized: "Allow camera access in Settings to scan a QR code, or import an image.")); return }
+        guard allowed else { self.onMessage?(String(localized: "Allow camera access in Settings to scan a QR code, or import an image."), true); return }
         self.configure()
       }
     }
@@ -300,7 +303,7 @@ private final class ScannerController: UIViewController, AVCaptureMetadataOutput
       let layer = AVCaptureVideoPreviewLayer(session: session); layer.videoGravity = .resizeAspectFill
       layer.frame = view.bounds; view.layer.addSublayer(layer); preview = layer
       queue.async { [session] in session.startRunning() }
-    } catch { onMessage?(String(localized: "The camera is unavailable. Import a QR image instead.")) }
+    } catch { onMessage?(String(localized: "The camera is unavailable. Import a QR image instead."), false) }
   }
   override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); preview?.frame = view.bounds }
   func stop() { stopped = true; queue.async { [session] in session.stopRunning() } }

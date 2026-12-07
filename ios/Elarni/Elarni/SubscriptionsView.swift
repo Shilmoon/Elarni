@@ -45,12 +45,20 @@ struct SubscriptionDetailView: View {
   @State private var search = ""
   @State private var showingHidden = false
   @State private var deviceID: String?
+  @State private var deviceIDFailed = false
   /// The provider's account page, asked when the details open and after each refresh, never stored (D-4).
   @State private var accountInfo: [String: Any]?
   @State private var resettingDevice = false
   @State private var selecting = false
   @State private var chosen = Set<String>()
   @State private var removingChosen = false
+  static func actionTitle(_ action: String) -> String {
+    switch action {
+    case "support": String(localized: "Support")
+    case "account": String(localized: "Account")
+    default: action.capitalized
+    }
+  }
   private var source: ServerSubscription? { model.subscriptions.first { $0.id == sourceID } }
   private var chosenCount: Int { source?.nodes.filter { chosen.contains($0.id) }.count ?? 0 }
   private func servers(_ count: Int) -> String { String(localized: "\(count) servers") }
@@ -85,7 +93,7 @@ struct SubscriptionDetailView: View {
         }
         // A file or pasted import has no provider, but its import can leave the same notices.
         if !source.local || hasNotices(source) { Section {
-          ForEach([("announcement", String(localized: "Notice")), ("directiveNotice", String(localized: "Configuration notice")), ("dnsNotice", "DNS"), ("bannerText", String(localized: "Message"))], id: \.0) { key, title in
+          ForEach([("announcement", String(localized: "Provider notice")), ("directiveNotice", String(localized: "Configuration notice")), ("dnsNotice", "DNS"), ("bannerText", String(localized: "Message"))], id: \.0) { key, title in
             if let text = source.metadata[key] as? String, !text.isEmpty { VStack(alignment: .leading, spacing: 4) { Text(title).font(.caption).foregroundStyle(AppPalette.secondary); Text(text) } }
           }
           if let skipped = source.metadata["skippedServers"] as? Int, skipped > 0 {
@@ -98,7 +106,7 @@ struct SubscriptionDetailView: View {
           if !source.local {
             LabeledContent("Device ID") {
               VStack(alignment: .trailing) {
-                Text(deviceID.map { "\($0.prefix(8))…\($0.suffix(4))" } ?? String(localized: "Loading")).monospaced()
+                Text(deviceID.map { "\($0.prefix(8))…\($0.suffix(4))" } ?? (deviceIDFailed ? String(localized: "Unavailable") : String(localized: "Loading"))).monospaced()
                 if source.metadata["deviceRegistered"] as? Bool == true { Text("Registered · set by your provider").font(.caption) }
               }
             }
@@ -113,7 +121,7 @@ struct SubscriptionDetailView: View {
           if source.metadata["routingEnabled"] as? Bool == false { LabeledContent("Provider routing", value: String(localized: "Disabled")) }
           if source.metadata["hideSettings"] as? Bool == true { Text("Your provider asks you to keep its settings. You can still change them.").font(.footnote).foregroundStyle(AppPalette.secondary) }
           ForEach(source.actions.filter { ["support", "account", "banner"].contains($0) }, id: \.self) { action in
-            Button(action == "banner" ? source.metadata["bannerButtonText"] as? String ?? String(localized: "Open provider page") : action.capitalized, systemImage: "arrow.up.right") {
+            Button(action == "banner" ? source.metadata["bannerButtonText"] as? String ?? String(localized: "Open provider page") : Self.actionTitle(action), systemImage: "arrow.up.right") {
               do { openURL(try model.providerURL(source, action: action)) } catch { model.show(error) }
             }
           }
@@ -191,7 +199,10 @@ struct SubscriptionDetailView: View {
     .navigationTitle(source?.name ?? String(localized: "Subscription")).navigationBarTitleDisplayMode(.inline)
     // The HTTP host override is part of the ID.
     .task(id: (source?.raw["fetchOptions"] as? [String: String])?["httpHost"] ?? "") {
-      if source?.local == false { deviceID = try? model.deviceID(subscriptionID: sourceID) }
+      if source?.local == false {
+        deviceID = nil; deviceIDFailed = false
+        do { deviceID = try model.deviceID(subscriptionID: sourceID) } catch { deviceIDFailed = true }
+      }
     }
     // Nothing shows while it loads or when the provider has no account page.
     .task(id: "\(sourceID)|\(source?.lastRefresh?.timeIntervalSince1970 ?? 0)") {
@@ -200,7 +211,11 @@ struct SubscriptionDetailView: View {
     }
     .alert("Reset device ID for \(source?.name ?? "this subscription")?", isPresented: $resettingDevice) {
       Button("Reset", role: .destructive) {
-        model.launch { try model.resetDeviceID(subscriptionID: sourceID); deviceID = try model.deviceID(subscriptionID: sourceID) }
+        model.launch {
+          try model.resetDeviceID(subscriptionID: sourceID)
+          do { deviceID = try model.deviceID(subscriptionID: sourceID); deviceIDFailed = false }
+          catch { deviceID = nil; deviceIDFailed = true; throw error }
+        }
       }
       Button("Cancel", role: .cancel) {}
     } message: {

@@ -109,6 +109,28 @@ struct RoutingProfile: Identifiable {
     case let message?: message
     }
   }
+  var geofileStatusText: String { Self.geofileStatusText(raw["geofileStatus"] as? String) }
+  static func geofileStatusText(_ status: String?) -> String {
+    switch status {
+    case nil: String(localized: "Not downloaded")
+    case "pending": String(localized: "routing.geofile.pending", defaultValue: "Pending")
+    case "ready": String(localized: "routing.geofile.ready", defaultValue: "Ready")
+    case "failed": String(localized: "routing.geofile.failed", defaultValue: "Failed")
+    case let other?: other
+    }
+  }
+  static func geofileSourceText(_ source: String?) -> String {
+    guard let source, !source.isEmpty else { return String(localized: "Not configured") }
+    return source
+  }
+  static func geofileUpdatedText(_ updatedAt: String?, format: Date.FormatStyle = Date.FormatStyle(date: .abbreviated, time: .shortened)) -> String {
+    guard let updatedAt, !updatedAt.isEmpty else { return String(localized: "Never") }
+    if let date = ISO8601DateFormatter().date(from: updatedAt) { return format.format(date) }
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = fractional.date(from: updatedAt) { return format.format(date) }
+    return updatedAt
+  }
 }
 
 struct ProbeResult {
