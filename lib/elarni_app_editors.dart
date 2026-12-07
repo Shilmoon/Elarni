@@ -2017,6 +2017,8 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.editNamed(profile.name)),
+        // The label above the field leaves it no height limit of its own.
+        scrollable: true,
         content: SizedBox(
           width: 720,
           child: ElarniField(

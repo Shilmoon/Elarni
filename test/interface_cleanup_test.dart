@@ -370,6 +370,34 @@ void main() {
     );
 
     testWidgets(
+      'a long routing JSON scrolls inside its dialog in a small window ($windows)',
+      (tester) async {
+        final control = FakeTunnelControl()..routingSnapshot = routingFixture;
+        await mount(tester, control);
+        await tester.binding.setSurfaceSize(const Size(800, 600));
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Edit JSON'));
+        await tester.pumpAndSettle();
+        final dialog = find.byType(AlertDialog);
+        await tester.enterText(
+          find.descendant(of: dialog, matching: find.byType(TextField)),
+          [for (var line = 0; line < 30; line++) '"line$line": 0,'].join('\n'),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        // The field scrolls with the dialog; Save stays inside the window.
+        final save = find.widgetWithText(FilledButton, 'Validate and save');
+        expect(tester.getRect(save).bottom, lessThanOrEqualTo(600));
+        await tester.tap(find.text('Cancel').last);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
       'routing stays compact while every action and file detail is available ($windows)',
       (tester) async {
         final control = FakeTunnelControl()..routingSnapshot = routingFixture;
