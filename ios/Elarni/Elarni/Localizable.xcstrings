@@ -824,6 +824,16 @@
         }
       }
     },
+    "%lld set" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Задано: %lld"
+          }
+        }
+      }
+    },
     "%lld sites" : {
       "localizations" : {
         "en" : {
@@ -1089,22 +1099,22 @@
         }
       }
     },
-    "A small request to Google through the connection." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Небольшой запрос к Google через подключение."
-          }
-        }
-      }
-    },
     "A public HTTPS list: one domain per line, a hosts file or domain rules. Use sources you trust." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Публичный HTTPS-список: домены построчно, hosts или правила. Только надёжные источники."
+          }
+        }
+      }
+    },
+    "A small request to Google through the connection." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Небольшой запрос к Google через подключение."
           }
         }
       }
@@ -1491,12 +1501,32 @@
         }
       }
     },
+    "App default" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Как в приложении"
+          }
+        }
+      }
+    },
     "App setting" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Настройка приложения"
+          }
+        }
+      }
+    },
+    "App's schedule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "По расписанию приложения"
           }
         }
       }
@@ -4049,6 +4079,16 @@
         }
       }
     },
+    "Hours" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Часы"
+          }
+        }
+      }
+    },
     "How the connection is checked" : {
       "localizations" : {
         "ru" : {
@@ -4121,6 +4161,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Если подключение не удаётся"
+          }
+        }
+      }
+    },
+    "If downloads are blocked or filtered" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если загрузку блокируют или фильтруют"
           }
         }
       }
@@ -4465,36 +4515,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Последнее обновление не удалось"
-          }
-        }
-      }
-    },
-    "Leave empty to follow the app setting (%lld h). 1–168." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Оставьте пустым, чтобы следовать настройке приложения (%lld ч). 1–168."
-          }
-        }
-      }
-    },
-    "Leave empty to follow the provider (%lld h). 1–168." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Оставьте пустым, чтобы следовать провайдеру (%lld ч). 1–168."
-          }
-        }
-      }
-    },
-    "Leave empty to identify as Elarni. Some providers serve only the clients they recognize." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Оставьте пустым, чтобы представляться как Elarni. Некоторые провайдеры обслуживают только знакомые им клиенты."
           }
         }
       }
@@ -4907,6 +4927,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выше"
+          }
+        }
+      }
+    },
+    "My own" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Своё"
           }
         }
       }
@@ -5327,6 +5357,16 @@
         }
       }
     },
+    "None set" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не задано"
+          }
+        }
+      }
+    },
     "None. A list from a URL adds its sites to a group." : {
       "localizations" : {
         "ru" : {
@@ -5517,12 +5557,12 @@
         }
       }
     },
-    "One per line, up to 8. Your subscription token is sent to them: add only hosts you trust." : {
+    "One host per line" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "По одному в строке, до 8. Им отправляется токен подписки: только надёжные хосты."
+            "value" : "По одному хосту в строке"
           }
         }
       }
@@ -5948,6 +5988,16 @@
         }
       }
     },
+    "Provider's schedule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "По расписанию провайдера"
+          }
+        }
+      }
+    },
     "Provider: %@" : {
       "localizations" : {
         "ru" : {
@@ -6264,16 +6314,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Обновить все данные маршрутизации"
-          }
-        }
-      }
-    },
-    "Refresh every (hours) · override" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Обновлять каждые (часы) · своё значение"
           }
         }
       }
@@ -6804,6 +6844,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Порт SOCKS"
+          }
+        }
+      }
+    },
+    "Same as the link" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Как в ссылке"
           }
         }
       }
@@ -8313,12 +8363,12 @@
         }
       }
     },
-    "Transport overrides" : {
+    "Tried when the main address fails. Your subscription token is sent to them." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Переопределение транспорта"
+            "value" : "Используются, если основной адрес недоступен. Им передаётся токен подписки."
           }
         }
       }

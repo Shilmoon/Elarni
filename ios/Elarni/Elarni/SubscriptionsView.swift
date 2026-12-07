@@ -326,58 +326,119 @@ struct ShareServersView: View {
   }
 }
 
+struct SubscriptionFetchDraft: Equatable {
+  var ownRefresh = false
+  var hosts = "", refresh = "", agent = "", address = "", httpHost = "", length = "", interval = ""
+
+  init(ownRefresh: Bool = false, hosts: String = "", refresh: String = "", agent: String = "", address: String = "", httpHost: String = "", length: String = "", interval: String = "") {
+    self.ownRefresh = ownRefresh; self.hosts = hosts; self.refresh = refresh
+    self.agent = agent; self.address = address; self.httpHost = httpHost; self.length = length; self.interval = interval
+  }
+
+  init(source: ServerSubscription) {
+    let options = source.raw["fetchOptions"] as? [String: String] ?? [:]
+    let refresh = options["refreshHours"] ?? ""
+    self.init(
+      ownRefresh: !refresh.isEmpty,
+      hosts: (source.raw["fallbackHosts"] as? [String] ?? []).joined(separator: "\n"),
+      refresh: refresh, agent: options["userAgent"] ?? "", address: options["connectAddress"] ?? "",
+      httpHost: options["httpHost"] ?? "", length: options["fragmentLength"] ?? "", interval: options["fragmentInterval"] ?? ""
+    )
+  }
+
+  var valid: Bool {
+    !ownRefresh || refresh.range(of: "^([1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])$", options: .regularExpression) != nil
+  }
+
+  var advancedCount: Int { [agent, address, httpHost, length, interval].filter { !$0.isEmpty }.count }
+
+  var options: [String: Any] {
+    var result: [String: Any] = ["fallbackHosts": lines(hosts)]
+    if ownRefresh, !refresh.isEmpty { result["refreshHours"] = refresh }
+    for (key, value) in [("userAgent", agent), ("connectAddress", address), ("httpHost", httpHost), ("fragmentLength", length), ("fragmentInterval", interval)] where !value.isEmpty {
+      result[key] = value
+    }
+    return result
+  }
+}
+
 struct SubscriptionFetchView: View {
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   let source: ServerSubscription
-  @State private var hosts: String
-  @State private var refresh: String
-  @State private var agent: String
-  @State private var address: String
-  @State private var httpHost: String
-  @State private var length: String
-  @State private var interval: String
-  private var fields: [String] { [hosts, refresh, agent, address, httpHost, length, interval] }
+  @State private var draft: SubscriptionFetchDraft
+  @State private var advancedOpen: Bool
   // What the page opened with, moved along by each save: leaving saves only when the page differs from it.
-  @State private var opened: [String]?
-  private var dirty: Bool { opened != nil && fields != opened }
+  @State private var opened: SubscriptionFetchDraft?
+  private var dirty: Bool { opened != nil && draft != opened }
   init(source: ServerSubscription) {
     self.source = source
-    let options = source.raw["fetchOptions"] as? [String: String] ?? [:]
-    _hosts = State(initialValue: (source.raw["fallbackHosts"] as? [String] ?? []).joined(separator: "\n"))
-    _refresh = State(initialValue: options["refreshHours"] ?? "")
-    _agent = State(initialValue: options["userAgent"] ?? "")
-    _address = State(initialValue: options["connectAddress"] ?? "")
-    _httpHost = State(initialValue: options["httpHost"] ?? "")
-    _length = State(initialValue: options["fragmentLength"] ?? "")
-    _interval = State(initialValue: options["fragmentInterval"] ?? "")
+    let initial = SubscriptionFetchDraft(source: source)
+    _draft = State(initialValue: initial)
+    _advancedOpen = State(initialValue: initial.advancedCount > 0)
   }
   var body: some View {
+    let providerHours = (source.metadata["updateIntervalHours"] as? Int).flatMap { $0 > 0 ? $0 : nil }
     AppForm {
-      Section {
-        TextField("Refresh every (hours) · override", text: $refresh).keyboardType(.numberPad)
-      } footer: {
-        Text((source.metadata["updateIntervalHours"] as? Int).map { String(localized: "Leave empty to follow the provider (\($0) h). 1–168.") }
-          ?? String(localized: "Leave empty to follow the app setting (\(model.preferences.autoUpdateHours) h). 1–168."))
+      Section("Refreshes") {
+        choiceRow(providerHours != nil ? "Provider's schedule" : "App's schedule",
+                  subtitle: String(localized: "Every \(providerHours ?? model.preferences.autoUpdateHours) h"),
+                  selected: !draft.ownRefresh) { draft.ownRefresh = false }
+        choiceRow("My own", selected: draft.ownRefresh) { draft.ownRefresh = true }
+        if draft.ownRefresh {
+          LabeledContent("Hours") {
+            TextField("Hours", text: $draft.refresh, prompt: Text(verbatim: "1–168")).keyboardType(.numberPad).multilineTextAlignment(.trailing)
+          }
+        }
       }
-      Section { LinesEditor(title: "Fallback hosts", text: $hosts) } footer: { Text("One per line, up to 8. Your subscription token is sent to them: add only hosts you trust.") }
+      Section { LinesEditor(title: "One host per line", text: $draft.hosts) } header: { Text("Fallback hosts") } footer: {
+        Text("Tried when the main address fails. Your subscription token is sent to them.")
+      }
       Section {
-        TextField("User agent", text: $agent)
-      } footer: { Text("Leave empty to identify as Elarni. Some providers serve only the clients they recognize.") }
-      .textInputAutocapitalization(.never).autocorrectionDisabled()
-      Section("Transport overrides") {
-        TextField("Connect address", text: $address); TextField("HTTP Host", text: $httpHost)
-        TextField("Fragment length", text: $length); TextField("Fragment interval", text: $interval)
-      }.textInputAutocapitalization(.never).autocorrectionDisabled()
-    }.onAppear { if opened == nil { opened = fields } }
-    .draftPage("Download options", dirty: dirty, valid: true, cancel: { opened = fields; dismiss() }) { leaving in
-      let sent = fields
+        DisclosureGroup(isExpanded: $advancedOpen) {
+          fieldRow("User agent", prompt: "App default", text: $draft.agent)
+          fieldRow("Connect address", prompt: "Same as the link", text: $draft.address)
+          fieldRow("HTTP Host", prompt: "Same as the link", text: $draft.httpHost)
+          fieldRow("Fragment length", prompt: "Off", text: $draft.length)
+          fieldRow("Fragment interval", prompt: "Off", text: $draft.interval)
+        } label: {
+          HStack {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("Advanced")
+              Text("If downloads are blocked or filtered").font(.footnote).foregroundStyle(AppPalette.secondary)
+            }
+            Spacer()
+            Text(draft.advancedCount == 0 ? String(localized: "None set") : String(localized: "\(draft.advancedCount) set"))
+              .foregroundStyle(AppPalette.secondary)
+          }
+        }.accessibilityIdentifier("source-advanced")
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+      }
+    }.onAppear { if opened == nil { opened = draft } }
+    .draftPage("Download options", dirty: dirty, valid: draft.valid, canSave: draft.valid, cancel: { opened = draft; dismiss() }) { leaving in
+      let sent = draft
       model.launch {
-        var options: [String: Any] = ["fallbackHosts": lines(hosts)]
-        for (key, value) in [("refreshHours", refresh), ("userAgent", agent), ("connectAddress", address), ("httpHost", httpHost), ("fragmentLength", length), ("fragmentInterval", interval)] where !value.isEmpty { options[key] = value }
-        try model.updateFetch(source.id, options: options); opened = sent; if !leaving { dismiss() }
+        try model.updateFetch(source.id, options: sent.options); opened = sent
+        if sent.advancedCount > 0 { advancedOpen = true }
+        if !leaving { dismiss() }
       }
     }
+  }
+  private func choiceRow(_ title: LocalizedStringKey, subtitle: String? = nil, selected: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).foregroundStyle(AppPalette.text)
+          if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(AppPalette.secondary) }
+        }
+        Spacer()
+        if selected { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(appTint(model.preferences.accent)).accessibilityHidden(true) }
+      }.contentShape(.rect)
+    }.buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+  }
+  private func fieldRow(_ title: LocalizedStringKey, prompt: LocalizedStringKey, text: Binding<String>) -> some View {
+    LabeledContent(title) { TextField(title, text: text, prompt: Text(prompt)).multilineTextAlignment(.trailing) }
   }
 }
 
