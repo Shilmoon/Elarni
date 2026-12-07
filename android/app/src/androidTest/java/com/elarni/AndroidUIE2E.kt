@@ -1552,10 +1552,10 @@ class AndroidUIE2E {
             assertFalse(snapshot().data.mapObject("automation").optBoolean("enabled"))
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("General"); click("Connection recovery")
-            click("Restore the connection automatically")
             // The last error stays in the state across tests; only a new report counts.
             val reported = repo.state.value.event
-            click("Enable automatic selection")
+            // The switch saves at once: no Save bar follows it.
+            click("Restore the connection automatically")
             ui.waitUntil(5000) { snapshot().data.mapObject("automation").optBoolean("enabled") || repo.state.value.event != reported }
             assertEquals("The save reported ${repo.state.value.error}", reported, repo.state.value.event)
             assertEquals(listOf(kept), snapshot().data.mapObject("automation").strings("nodeIDs"))
@@ -1653,7 +1653,7 @@ class AndroidUIE2E {
             click("Change")
             ui.onNode(hasText("My own") and isSelected()).assertExists()
             click("Provider's schedule")
-            click("Save changes")
+            click("Save")
             ui.waitUntil(5000) { !snapshot().source(id).mapObject("fetchOptions").has("refreshHours") }
             ui.waitUntil(5000) { ui.onAllNodesWithText("Every 6 h").fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithText("Set by your provider").assertExists()
