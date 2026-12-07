@@ -4,6 +4,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'elarni_widgets.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart';
 
@@ -205,7 +206,7 @@ class _LogsViewState extends State<LogsView> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Text(l10n.logLevel),
-            DropdownButton<String>(
+            ElarniSelect<String>(
               key: const ValueKey('logLevel'),
               value: level,
               onChanged: level == null || _savingLevel

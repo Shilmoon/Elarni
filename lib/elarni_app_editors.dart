@@ -1147,26 +1147,18 @@ extension _HomeEditors on _ElarniHomeState {
                     },
                     child: Column(
                       children: [
-                        RadioListTile<bool>(
+                        ElarniRadioTile<bool>(
                           key: const Key('subscription-refresh-default'),
                           value: false,
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.compact,
-                          title: Text(
-                            providerHours is int
-                                ? l10n.providerSchedule
-                                : l10n.appSchedule,
-                          ),
-                          subtitle: Text(l10n.everyHoursFull(scheduleHours)),
+                          title: providerHours is int
+                              ? l10n.providerSchedule
+                              : l10n.appSchedule,
+                          subtitle: l10n.everyHoursFull(scheduleHours),
                         ),
-                        RadioListTile<bool>(
+                        ElarniRadioTile<bool>(
                           key: const Key('subscription-refresh-own'),
                           value: true,
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.compact,
-                          title: Text(l10n.myOwn),
+                          title: l10n.myOwn,
                         ),
                       ],
                     ),

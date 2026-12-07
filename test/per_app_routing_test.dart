@@ -2086,18 +2086,23 @@ void main() {
       bool enabled = true,
     }) {
       expect(
-        find.descendant(of: chip(group), matching: find.text(names[group]!)),
+        find.descendant(
+          of: chip(group),
+          matching: find.text('${names[group]!} $count'),
+        ),
         findsOneWidget,
         reason: group,
       );
+      final semantics = tester.widget<Semantics>(
+        find.ancestor(of: chip(group), matching: find.byType(Semantics)).first,
+      );
+      expect(semantics.properties.selected, selected, reason: group);
+      expect(semantics.properties.enabled, enabled, reason: group);
       expect(
-        find.descendant(of: chip(group), matching: find.text('$count')),
-        findsOneWidget,
+        tester.widget<InkWell>(chip(group)).onTap != null,
+        enabled && !selected,
         reason: group,
       );
-      final widget = tester.widget<ChoiceChip>(chip(group));
-      expect(widget.selected, selected, reason: group);
-      expect(widget.onSelected != null, enabled, reason: group);
     }
 
     Future<void> tap(WidgetTester tester, Finder target) async {
@@ -2181,6 +2186,7 @@ void main() {
       );
       await _tapAll(tester, ['Add apps']);
       expect(find.byType(ChoiceChip), findsNothing);
+      expect(find.byWidgetPredicate((w) => w is SegmentSwitch), findsNothing);
       for (final group in names.keys) {
         expect(chip(group), findsNothing);
       }

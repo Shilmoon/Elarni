@@ -463,6 +463,132 @@ class ElarniSelectTile extends StatelessWidget {
   );
 }
 
+/// A row of choices with one chosen, such as Block | Direct | Proxy: a tap on
+/// another chooses it. Each choice's key is [keyPrefix]:its value's name.
+class SegmentSwitch<T> extends StatelessWidget {
+  const SegmentSwitch({
+    super.key,
+    required this.segments,
+    required this.selected,
+    required this.onSelected,
+    required this.keyPrefix,
+    this.disabled = const <Never>{},
+  });
+
+  final List<({T value, String label})> segments;
+  final T selected;
+  final ValueChanged<T> onSelected;
+  final String keyPrefix;
+  final Set<T> disabled;
+
+  static String _name(Object? value) => value is Enum ? value.name : '$value';
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final radius = BorderRadius.circular(8);
+    Widget segmentButton(({T value, String label}) segment) {
+      final isSelected = segment.value == selected;
+      final isDisabled = disabled.contains(segment.value);
+      return Semantics(
+        button: true,
+        selected: isSelected,
+        enabled: !isDisabled,
+        child: Material(
+          color: isSelected
+              ? scheme.primary.withValues(alpha: .14)
+              : Colors.transparent,
+          child: InkWell(
+            key: ValueKey('$keyPrefix:${_name(segment.value)}'),
+            onTap: isSelected || isDisabled
+                ? null
+                : () => onSelected(segment.value),
+            child: Container(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              alignment: Alignment.center,
+              child: Text(
+                segment.label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
+                  color: isDisabled
+                      ? theme.disabledColor
+                      : isSelected
+                      ? scheme.primary
+                      : scheme.onSurface,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        border: Border.all(color: scheme.outlineVariant),
+        borderRadius: radius,
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (index, segment) in segments.indexed) ...[
+                if (index > 0)
+                  Container(width: 1, height: 32, color: scheme.outlineVariant),
+                segmentButton(segment),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact radio row for use inside a [RadioGroup].
+class ElarniRadioTile<T> extends StatelessWidget {
+  const ElarniRadioTile({
+    required this.value,
+    required this.title,
+    this.subtitle,
+    this.enabled = true,
+    super.key,
+  });
+
+  final T value;
+  final String title;
+  final String? subtitle;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return RadioListTile<T>(
+      value: value,
+      enabled: enabled,
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+      title: Text(title, style: const TextStyle(fontSize: 14)),
+      subtitle: subtitle == null
+          ? null
+          : Text(
+              subtitle!,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: enabled ? scheme.onSurfaceVariant : null,
+              ),
+            ),
+    );
+  }
+}
+
 class ElarniImportButton extends StatelessWidget {
   const ElarniImportButton({
     required this.busy,
@@ -881,7 +1007,7 @@ class ElarniSettings extends StatelessWidget {
                             key: Key('settings-tab-${value.name}'),
                             selected: results == null && value == category,
                             selectedTileColor: scheme.primary.withValues(
-                              alpha: .12,
+                              alpha: .14,
                             ),
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(8),

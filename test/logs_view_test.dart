@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/logs_view.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
@@ -62,7 +63,7 @@ void main() {
     expect(control.settings.logLevel, 'debug');
     expect(
       tester
-          .widget<DropdownButton<String>>(
+          .widget<ElarniSelect<String>>(
             find.byKey(const ValueKey('logLevel')),
           )
           .onChanged,
