@@ -1523,14 +1523,26 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
     }
 }
 
+private val noticeItem = Regex("""([-*]|\d+\.|\(?[a-z0-9]{1,3}\))\s.*""")
+private val noticeColumns = Regex("""(?<![.!?:;)"'])\s{2,}""")
+
+/**
+ * Licence files are wrapped by hand at about 70 letters. A paragraph of such prose becomes one line; headings, lists,
+ * tables and short lines stay as they are written.
+ */
 internal fun noticeParagraphs(text: String): List<String> = text.replace("\r\n", "\n")
     .split(Regex("\n[ \t]*\n+"))
     .map { it.trim('\n') }
     .filter { it.isNotBlank() }
     .map { paragraph ->
         val lines = paragraph.split('\n')
-        val plain = lines.none { line -> line.isEmpty() || line[0].isWhitespace() || line[0] in "-*|#" || "  " in line }
-        if (plain) lines.joinToString(" ") { it.trimEnd() } else paragraph
+        val texts = lines.map { it.trim() }
+        val indents = lines.map { line -> line.length - line.trimStart().length }
+        val prose = lines.size > 1 && texts.none { it.isEmpty() || noticeColumns.containsMatchIn(it) } &&
+            texts[0][0] !in "|#" && texts.drop(1).none { it[0] in "-*|#" } && texts.dropLast(1).all { it.length >= 40 } &&
+            // Later lines sit deeper than the first in one list item. A centred heading has them deeper too, and stays.
+            indents.drop(1).distinct().size == 1 && (indents[1] <= indents[0] || noticeItem.matches(texts[0]))
+        if (prose) texts.joinToString(" ") else paragraph
     }
 
 @Composable private fun NoticesScreen(activity: MainActivity) {

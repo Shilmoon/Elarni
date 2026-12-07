@@ -753,7 +753,8 @@ private fun problemOf(route: JSONObject) = when {
     val dns = overview.dns
     @Composable fun Fact(label: String, tag: String, content: @Composable ColumnScope.() -> Unit) =
         Row(Modifier.fillMaxWidth().testTag(tag).padding(top = 4.dp)) {
-            Text(label, Modifier.width(76.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
+            // Wide enough for the longest label's longest word («Постоянные»), so a label breaks between words only.
+            Text(label, Modifier.width(96.dp).padding(end = 8.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
             Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
         }
     val second = dns.second
