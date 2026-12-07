@@ -118,7 +118,7 @@ struct SubscriptionDetailView: View {
             }
           }
         } header: { Text(source.local ? "Import" : "Provider") } footer: {
-          if !source.local { Text("Elarni sends each provider a different device ID, made from a random key on this device. Providers can't link your IDs to each other. A renamed subscription, a changed refresh interval and your routing choice stay after a refresh.") }
+          if !source.local { Text("Each provider gets its own device ID, so providers cannot link you across subscriptions.") }
         } }
         Section {
           RoutingAssignment(sourceID: source.id)
@@ -360,7 +360,7 @@ struct SubscriptionFetchView: View {
         Text((source.metadata["updateIntervalHours"] as? Int).map { String(localized: "Leave empty to follow the provider (\($0) h). 1–168.") }
           ?? String(localized: "Leave empty to follow the app setting (\(model.preferences.autoUpdateHours) h). 1–168."))
       }
-      Section { LinesEditor(title: "Fallback hosts", text: $hosts) } footer: { Text("One hostname per line, up to 8. Your subscription token will also be sent to these hosts. Add only hosts you trust.") }
+      Section { LinesEditor(title: "Fallback hosts", text: $hosts) } footer: { Text("One per line, up to 8. Your subscription token is sent to them: add only hosts you trust.") }
       Section {
         TextField("User agent", text: $agent)
       } footer: { Text("Leave empty to identify as Elarni. Some providers serve only the clients they recognize.") }

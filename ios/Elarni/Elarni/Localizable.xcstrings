@@ -1079,12 +1079,32 @@
         }
       }
     },
+    "A passed check does not mean all traffic uses the VPN: routing may send some directly." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Успешная проверка не значит, что весь трафик идёт через VPN: маршрутизация может слать часть напрямую."
+          }
+        }
+      }
+    },
     "A previous update was interrupted. Disconnect to finish catalog recovery." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Предыдущее обновление было прервано. Отключитесь, чтобы завершить восстановление каталога."
+          }
+        }
+      }
+    },
+    "A public HTTPS list: one domain per line, a hosts file or domain rules. Use sources you trust." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Публичный HTTPS-список: по домену в строке, файл hosts или правила доменов. Только надёжные источники."
           }
         }
       }
@@ -1369,6 +1389,16 @@
         }
       }
     },
+    "Allow the VPN configuration when iOS asks. The camera is used only to scan QR codes." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Разрешите конфигурацию VPN, когда iOS спросит. Камера нужна только для сканирования QR-кодов."
+          }
+        }
+      }
+    },
     "Allowed servers in fallback order" : {
       "localizations" : {
         "ru" : {
@@ -1492,12 +1522,12 @@
         }
       }
     },
-    "Applied when routing data refreshes. Keeps complete matching records and preserves originals; falls back to full files on failure." : {
+    "Applied at the next routing data refresh. Full files are used if it fails." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Применяется при обновлении данных маршрутизации. Сохраняет полные подходящие записи и оригиналы; при сбое используются полные файлы."
+            "value" : "Применяется при следующем обновлении данных маршрутизации. При сбое используются полные файлы."
           }
         }
       }
@@ -1777,16 +1807,6 @@
         }
       }
     },
-    "Backups work with the desktop app and contain subscriptions, server credentials, favorites, selection, and routing. They exclude tunnel settings, listener credentials, and test history. Restore replaces the catalog, disables automatic recovery, and requests new source approvals. Disconnect first." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Резервные копии совместимы с настольным приложением и содержат подписки, учётные данные серверов, избранное, выбор и маршрутизацию. В них нет настроек туннеля, учётных данных слушателей и истории проверок. Восстановление заменяет каталог, отключает автовосстановление и требует заново подтвердить источники. Сначала отключитесь."
-          }
-        }
-      }
-    },
     "Block" : {
       "localizations" : {
         "ru" : {
@@ -1867,6 +1887,16 @@
         }
       }
     },
+    "Changes excluded network routes, not only the icon. Not verified to hide it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Меняет исключённые сетевые маршруты, а не только значок. Скрытие значка не проверено."
+          }
+        }
+      }
+    },
     "Changes to %@ are not saved yet." : {
       "localizations" : {
         "ru" : {
@@ -1913,6 +1943,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проверка не дала результата; подключение сохранено"
+          }
+        }
+      }
+    },
+    "Check that the subscription is current, then try another server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверьте, что подписка действует, затем попробуйте другой сервер."
           }
         }
       }
@@ -2117,16 +2157,6 @@
         }
       }
     },
-    "Confirm the subscription is current, choose another server, and check its IP preference. If a test fails, verify the HTTP target and expected response in Server tests." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Убедитесь, что подписка действует, выберите другой сервер и проверьте его настройку IP. Если проверка не проходит, проверьте HTTP-цель и ожидаемый ответ в разделе «Проверка серверов»."
-          }
-        }
-      }
-    },
     "Connect" : {
       "localizations" : {
         "ru" : {
@@ -2183,16 +2213,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подключаться в недоверенных сетях Wi-Fi"
-          }
-        }
-      }
-    },
-    "Connect on untrusted Wi-Fi connects when iPhone joins a Wi-Fi network outside your trusted list, even before you tap Connect. Trusted Wi-Fi and mobile data leave the VPN as it is. Disconnect pauses it until your next Connect." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "«Подключаться в недоверенных сетях Wi-Fi» подключает VPN, когда iPhone входит в сеть Wi-Fi не из доверенного списка, даже до нажатия «Подключить». В доверенных сетях Wi-Fi и в мобильной сети VPN остаётся как есть. «Отключить» приостанавливает это до следующего «Подключить»."
           }
         }
       }
@@ -2551,12 +2571,12 @@
         }
       }
     },
-    "Default DNS uses 1.1.1.1. Configure remote DNS, direct DNS, Fake DNS, and domain rules in a routing profile, then assign it to a subscription." : {
+    "Default DNS is 1.1.1.1. Other DNS and domain rules are set in a routing profile." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "DNS по умолчанию — 1.1.1.1. Удалённый и прямой DNS, Fake DNS и правила доменов настраиваются в профиле маршрутизации, который затем назначается подписке."
+            "value" : "DNS по умолчанию — 1.1.1.1. Другой DNS и правила доменов задаются в профиле маршрутизации."
           }
         }
       }
@@ -2831,12 +2851,12 @@
         }
       }
     },
-    "Disconnect also cancels pending work and disables on-demand reconnect. Import links use the same importer as the clipboard. Subscriptions still request source approval when needed." : {
+    "Disconnect also turns off On Demand reconnects. Imported subscriptions still ask for approval." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "«Отключить» также отменяет незавершённые задачи и выключает переподключение «По требованию». Ссылки импорта обрабатываются так же, как буфер обмена. Подписки по-прежнему запрашивают подтверждение источника, когда это нужно."
+            "value" : "«Отключить» выключает и переподключение «По требованию». Подписки при импорте просят подтверждения."
           }
         }
       }
@@ -3064,16 +3084,6 @@
         }
       }
     },
-    "Due subscriptions and routing data refresh while the app is open. iOS can suspend the app in the background. Expiry reminders use local notifications." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Подписки и данные маршрутизации обновляются по расписанию, пока приложение открыто. В фоне iOS может приостановить приложение. Напоминания об окончании подписки приходят локальными уведомлениями."
-          }
-        }
-      }
-    },
     "Duplicate" : {
       "localizations" : {
         "ru" : {
@@ -3084,12 +3094,12 @@
         }
       }
     },
-    "Each value must be 1–255 UTF-8 bytes with no control characters. The username cannot contain a colon. Saving enables authentication and reconnects an active VPN. Credentials are kept in the shared Keychain." : {
+    "Each provider gets its own device ID, so providers cannot link you across subscriptions." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Каждое значение — от 1 до 255 байт UTF-8 без управляющих символов. Имя пользователя не может содержать двоеточие. Сохранение включает аутентификацию и переподключает активный VPN. Учётные данные хранятся в общей связке ключей."
+            "value" : "Каждый провайдер получает свой ID устройства, поэтому провайдеры не могут связать ваши подписки."
           }
         }
       }
@@ -3236,16 +3246,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Elarni снова подключён"
-          }
-        }
-      }
-    },
-    "Elarni sends each provider a different device ID, made from a random key on this device. Providers can't link your IDs to each other. A renamed subscription, a changed refresh interval and your routing choice stay after a refresh." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Elarni отправляет каждому провайдеру свой ID устройства, созданный из случайного ключа на этом устройстве. Провайдеры не могут связать ваши ID между собой. Переименованная подписка, изменённый интервал обновления и ваш выбор маршрутизации сохраняются после обновления."
           }
         }
       }
@@ -4009,16 +4009,6 @@
         }
       }
     },
-    "Hide VPN icon adds the route exclusions of the hide-icon workaround: it changes excluded network routes, not only the icon. Hiding the VPN icon is not verified." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "«Скрыть значок VPN» добавляет исключения маршрутов, которые использует обходной способ скрытия значка: меняются исключённые сетевые маршруты, а не только значок. Скрытие значка VPN не проверено."
-          }
-        }
-      }
-    },
     "Hide server" : {
       "localizations" : {
         "ru" : {
@@ -4105,12 +4095,12 @@
     "IPv6" : {
       "shouldTranslate" : false
     },
-    "Idle timeout: 30–3,600 seconds. Connection limits: 1–4,096. The iPhone runtime uses a 30 MiB soft Go heap target; total extension memory also includes native buffers and framework overhead." : {
+    "Idle timeout: 30–3,600 seconds. Connection limits: 1–4,096." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Тайм-аут простоя: 30–3600 секунд. Лимиты подключений: 1–4096. На iPhone среда выполнения держит мягкую цель кучи Go в 30 МиБ; общая память расширения включает также нативные буферы и накладные расходы фреймворков."
+            "value" : "Тайм-аут простоя: 30–3600 секунд. Лимиты подключений: 1–4096."
           }
         }
       }
@@ -4121,16 +4111,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Если подключение не удаётся"
-          }
-        }
-      }
-    },
-    "If iOS asks, allow the VPN configuration. Camera access is needed only for scanning; local-network permission is needed when accessing a local server or provider." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Если iOS спросит, разрешите конфигурацию VPN. Доступ к камере нужен только для сканирования, а разрешение на локальную сеть — для обращения к локальному серверу или провайдеру."
           }
         }
       }
@@ -4215,12 +4195,12 @@
         }
       }
     },
-    "In Apple Shortcuts, add a URL action with one of these links, followed by Open URLs. Opening a connection command brings Elarni to the foreground and uses your saved server." : {
+    "In Shortcuts, add a URL action with one of these links, then Open URLs." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "В приложении «Команды» добавьте действие «URL» с одной из этих ссылок, а за ним — «Открыть URL». Команда подключения выводит Elarni на передний план и использует сохранённый сервер."
+            "value" : "В «Командах» добавьте действие «URL» с одной из этих ссылок, затем «Открыть URL»."
           }
         }
       }
@@ -4429,6 +4409,16 @@
         }
       }
     },
+    "LAN access requires authentication. SOCKS and HTTP need different ports." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для доступа из локальной сети нужна аутентификация. Порты SOCKS и HTTP должны различаться."
+          }
+        }
+      }
+    },
     "Last check" : {
       "localizations" : {
         "ru" : {
@@ -4585,26 +4575,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Учётные данные слушателей"
-          }
-        }
-      }
-    },
-    "Listeners run inside the VPN extension. LAN access requires authentication. Use different SOCKS and HTTP ports." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Слушатели работают внутри VPN-расширения. Для доступа из локальной сети нужна аутентификация. Используйте разные порты SOCKS и HTTP."
-          }
-        }
-      }
-    },
-    "Lists refresh daily while the app is open. Failed downloads retain the last valid rules. Edit lists in the Advanced section of Edit rules and DNS." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Списки обновляются раз в день, пока приложение открыто. При неудачной загрузке остаются последние рабочие правила. Списки редактируются в разделе «Дополнительно» экрана «Изменить правила и DNS»."
           }
         }
       }
@@ -5027,16 +4997,6 @@
         }
       }
     },
-    "Network lists (geoip: lists, addresses and networks) see a connection's address. A site's name has none until it is looked up; this says when that happens." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Сетевые списки (списки geoip:, адреса и сети) проверяют адрес соединения. У имени сайта адреса нет, пока его не найдут; здесь задаётся, когда это происходит."
-          }
-        }
-      }
-    },
     "Network lists also match a site's address when no rule matches its name" : {
       "localizations" : {
         "ru" : {
@@ -5093,6 +5053,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Правила сетей выше сначала проверяются по его адресу. Введите адрес, чтобы проверить их."
+          }
+        }
+      }
+    },
+    "Network rules need an address. This sets when a site’s name is looked up to get one." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сетевым правилам нужен адрес. Здесь задаётся, когда для имени сайта его ищут."
           }
         }
       }
@@ -5173,6 +5143,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Нет"
+          }
+        }
+      }
+    },
+    "No colon in the username. Saving turns authentication on and reconnects an active VPN." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Без двоеточия в имени пользователя. Сохранение включает аутентификацию и переподключает активный VPN."
           }
         }
       }
@@ -5437,6 +5417,16 @@
         }
       }
     },
+    "Nothing leaves the tunnel, also while reconnecting. Push, iMessage, Wi-Fi Calling and AirPlay stay outside." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ничто не выходит из туннеля, даже при переподключении. Вне туннеля: push, iMessage, звонки по Wi-Fi, AirPlay."
+          }
+        }
+      }
+    },
     "Notice" : {
       "localizations" : {
         "ru" : {
@@ -5497,22 +5487,12 @@
         }
       }
     },
-    "On Demand lets iOS reconnect the VPN by itself. While it is on, iOS’s own VPN switch in Settings and Control Center cannot keep the VPN off: stop it in Elarni, with Elarni’s Control Center control or with a shortcut." : {
+    "On: answers only these sites. Off: asked when the first server fails or is slow." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "«По требованию» позволяет iOS самой переподключать VPN. Пока этот режим включён, системный переключатель VPN в Настройках и Пункте управления не может оставить VPN выключенным: останавливайте его в Elarni, элементом управления Elarni в Пункте управления или быстрой командой."
-          }
-        }
-      }
-    },
-    "On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Вкл.: он отвечает только для этих сайтов, остальные — первый. Выкл.: он опрашивается, если первый не ответил или отвечает дольше 2 с."
+            "value" : "Вкл.: отвечает только для этих сайтов. Выкл.: опрашивается, если первый не ответил или медлит."
           }
         }
       }
@@ -5537,12 +5517,12 @@
         }
       }
     },
-    "One hostname per line, up to 8. Your subscription token will also be sent to these hosts. Add only hosts you trust." : {
+    "One per line, up to 8. Your subscription token is sent to them: add only hosts you trust." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "По одному имени хоста на строку, не больше 8. Токен вашей подписки тоже будет отправляться на эти хосты. Добавляйте только хосты, которым доверяете."
+            "value" : "По одному в строке, не больше 8. Им отправляется токен подписки: добавляйте только надёжные хосты."
           }
         }
       }
@@ -5988,16 +5968,6 @@
         }
       }
     },
-    "Provider routing can intentionally send some traffic directly. Check routing and excluded networks before interpreting a successful HTTP check as proof that all traffic uses the proxy." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Маршрутизация провайдера может намеренно направлять часть трафика напрямую. Проверьте маршрутизацию и исключённые сети, прежде чем считать успешную HTTP-проверку доказательством того, что весь трафик идёт через прокси."
-          }
-        }
-      }
-    },
     "Provider state" : {
       "localizations" : {
         "ru" : {
@@ -6188,12 +6158,12 @@
         }
       }
     },
-    "Records connection timing, byte counts and errors while connected, so a problem can be traced. No sites, addresses, credentials or content. Uses little battery. Mark a problem on the main screen and export the recording from Troubleshooting." : {
+    "Records timing, traffic volume and errors, never sites or content. Export in Troubleshooting." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Пока есть подключение, записывает время соединений, объёмы трафика и ошибки, чтобы проблему можно было отследить. Без сайтов, адресов, учётных данных и содержимого. Почти не расходует батарею. Отметьте проблему на главном экране и экспортируйте запись в разделе «Диагностика»."
+            "value" : "Записывает время, объём трафика и ошибки, без сайтов и содержимого. Экспорт — в «Диагностике»."
           }
         }
       }
@@ -6368,12 +6338,32 @@
         }
       }
     },
+    "Refreshed daily while the app is open. Edit them under Advanced in Edit rules and DNS." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновляются раз в день, пока приложение открыто. Изменить: «Дополнительно» в «Изменить правила и DNS»."
+          }
+        }
+      }
+    },
     "Refreshes" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Обновление"
+          }
+        }
+      }
+    },
+    "Refreshes run while the app is open. iOS may pause the app in the background." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновление идёт, пока приложение открыто. В фоне iOS может приостановить приложение."
           }
         }
       }
@@ -6468,6 +6458,16 @@
         }
       }
     },
+    "Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удаляет только конфигурацию VPN Elarni в iOS; серверы остаются. Затем подключитесь снова."
+          }
+        }
+      }
+    },
     "Rename" : {
       "localizations" : {
         "ru" : {
@@ -6524,26 +6524,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Исправить конфигурацию"
-          }
-        }
-      }
-    },
-    "Repair removes only Elarni’s saved iOS VPN configuration. Your catalog and credentials remain. Disconnect first, then connect afterward to create the configuration again." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Исправление удаляет только сохранённую конфигурацию VPN Elarni в iOS. Каталог и учётные данные остаются. Сначала отключитесь, а потом подключитесь, чтобы создать конфигурацию заново."
-          }
-        }
-      }
-    },
-    "Repair removes only this app’s saved iOS VPN configuration. Your catalog and credentials remain. Connect afterward to create the configuration again." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Исправление удаляет только сохранённую конфигурацию VPN этого приложения в iOS. Каталог и учётные данные остаются. Потом подключитесь, чтобы создать конфигурацию заново."
           }
         }
       }
@@ -7423,6 +7403,16 @@
         }
       }
     },
+    "Subscriptions, servers and routing in one file. Restore replaces them: disconnect first." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подписки, серверы и маршрутизация в одном файле. Восстановление заменяет их: сначала отключитесь."
+          }
+        }
+      }
+    },
     "Success with older settings" : {
       "localizations" : {
         "ru" : {
@@ -7499,16 +7489,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Отпечаток TLS"
-          }
-        }
-      }
-    },
-    "TLS fingerprint is which browser a connection to a server looks like. From the server uses what each server's link names, or Chrome when it names none. Choose another when a network blocks that one. It applies to TLS and Reality servers over TCP; Hysteria2, TUIC, ShadowQUIC and WireGuard have no such fingerprint." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Отпечаток TLS — на какой браузер похоже подключение к серверу. «Как у сервера» берёт отпечаток из ссылки сервера, а если его там нет — Chrome. Выберите другой, если сеть блокирует этот. Действует для серверов с TLS и Reality поверх TCP; у Hysteria2, TUIC, ShadowQUIC и WireGuard такого отпечатка нет."
           }
         }
       }
@@ -8393,12 +8373,12 @@
         }
       }
     },
-    "Turn on Record connection diagnostics in Advanced settings, reproduce the problem, mark it, then save the recording for support." : {
+    "Turn on Record connection diagnostics in Advanced, repeat the problem, mark it and save." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Включите «Записывать диагностику подключения» в разделе «Дополнительно», воспроизведите проблему, отметьте её и сохраните запись для поддержки."
+            "value" : "Включите «Записывать диагностику подключения» в «Дополнительно», повторите проблему, отметьте и сохраните."
           }
         }
       }
@@ -8576,16 +8556,6 @@
         }
       }
     },
-    "Use a trusted public HTTPS source with one domain per line, a hosts file, or supported domain rules. A DNS list chooses domains for direct DNS. Private-network URLs are rejected." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Используйте надёжный публичный HTTPS-источник: по одному домену на строку, файл hosts или поддерживаемые правила доменов. Список для DNS выбирает домены для прямого DNS. Адреса из частных сетей отклоняются."
-          }
-        }
-      }
-    },
     "Use domains for" : {
       "localizations" : {
         "ru" : {
@@ -8706,16 +8676,6 @@
         }
       }
     },
-    "Uses Fake DNS. With real DNS, domain rules depend on supported HTTP/TLS/QUIC sniffing; encrypted hostnames and other protocols may require IP rules." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Использует Fake DNS. С обычным DNS правила по доменам зависят от поддерживаемого распознавания HTTP/TLS/QUIC; для зашифрованных имён и других протоколов могут понадобиться правила по IP."
-          }
-        }
-      }
-    },
     "VPN configuration removed. Connect to create it again." : {
       "localizations" : {
         "ru" : {
@@ -8826,12 +8786,32 @@
         }
       }
     },
-    "While connected, proxy tests check the selected VPN path. Disconnect to test other servers, direct TCP, or ICMP. Results expire after five minutes or a configuration change." : {
+    "When you join a network not on your list, even before you tap Connect." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "При подключении проверки через прокси проверяют путь выбранного VPN. Отключитесь, чтобы проверить другие серверы, прямой TCP или ICMP. Результаты устаревают через пять минут или после изменения конфигурации."
+            "value" : "Когда вы входите в сеть не из списка, даже до нажатия «Подключить»."
+          }
+        }
+      }
+    },
+    "Which browser the connection looks like. Choose another if a network blocks it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "На какой браузер похоже подключение. Выберите другой, если сеть его блокирует."
+          }
+        }
+      }
+    },
+    "While connected, only the selected server is tested. Disconnect to test others." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При подключении проверяется только выбранный сервер. Отключитесь, чтобы проверить остальные."
           }
         }
       }
@@ -9037,12 +9017,12 @@
         }
       }
     },
-    "iOS keeps traffic inside the tunnel, including while it reconnects. iOS itself leaves outside it push notifications and iMessage, carrier services such as Wi-Fi Calling and MMS, and devices on your local network such as AirPlay and CarPlay." : {
+    "iOS reconnects the VPN by itself. Stop the VPN in Elarni, not in iOS Settings." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iOS держит трафик внутри туннеля, в том числе во время переподключения. Сама iOS оставляет вне туннеля push-уведомления и iMessage, услуги оператора (звонки по Wi-Fi, MMS) и устройства в локальной сети (AirPlay, CarPlay)."
+            "value" : "iOS сама переподключает VPN. Останавливайте VPN в Elarni, а не в настройках iOS."
           }
         }
       }
@@ -9077,12 +9057,12 @@
         }
       }
     },
-    "iPhone supports domain and IP rules. Desktop executable rules cannot identify other apps on iOS. Use network rules for the traffic you want to route." : {
+    "iPhone routes by domain and IP. Rules for desktop apps do not apply here." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iPhone поддерживает правила по доменам и IP. Правила для исполняемых файлов настольной системы не распознают другие приложения в iOS. Для нужного трафика используйте сетевые правила."
+            "value" : "iPhone маршрутизирует по доменам и IP. Правила для программ компьютера здесь не действуют."
           }
         }
       }
