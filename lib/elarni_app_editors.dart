@@ -68,7 +68,8 @@ extension _HomeEditors on _ElarniHomeState {
             if (context.mounted) refresh(update);
           };
           return AlertDialog(
-            constraints: const BoxConstraints(minWidth: 280, maxWidth: 548),
+            // Six actions on one row are wider than the content: the dialog keeps its natural width.
+            constraints: const BoxConstraints(minWidth: 280),
             title: Text(l10n.connectionTroubleshooting),
             scrollable: true,
             content: SizedBox(
@@ -1090,9 +1091,11 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.serverIpType),
+        scrollable: true,
         content: RadioGroup<String>(
           groupValue: current,
-          onChanged: (value) => Navigator.pop(context, value),
+          // Any choice closes the picker; the selected row reports null.
+          onChanged: (value) => Navigator.pop(context, value ?? current),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1109,6 +1112,7 @@ extension _HomeEditors on _ElarniHomeState {
                   key: ValueKey('server-ip-choice:$value'),
                   value: value,
                   title: label,
+                  toggleable: true,
                 ),
             ],
           ),
@@ -1790,6 +1794,7 @@ extension _HomeEditors on _ElarniHomeState {
         title: Text(
           group.isLocal ? l10n.deleteServerQuestion : l10n.hideServerQuestion,
         ),
+        scrollable: true,
         content: _deleteQuestion(
           group.isLocal
               ? l10n.deleteNamedQuestion(node.name)
@@ -1835,6 +1840,7 @@ extension _HomeEditors on _ElarniHomeState {
               ? l10n.deleteCountQuestion(count)
               : l10n.hideCountQuestion(count),
         ),
+        scrollable: true,
         content: _deleteQuestion(
           group.isLocal
               ? l10n.serversRemovedFrom(group.name)
@@ -2018,6 +2024,7 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.deleteSubscriptionQuestion),
+        scrollable: true,
         content: _deleteQuestion(
           l10n.deleteSubscriptionNamedQuestion(group.name),
           _perAppRulesThrough(ids),

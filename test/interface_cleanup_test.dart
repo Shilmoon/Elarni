@@ -1259,6 +1259,8 @@ void main() {
         ),
         findsOneWidget,
       );
+      // A long list of affected apps scrolls instead of pushing the buttons out of a short window.
+      expect(tester.widget<AlertDialog>(dialog).scrollable, isTrue);
       await tester.tap(
         find.descendant(
           of: dialog,

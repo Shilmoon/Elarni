@@ -663,6 +663,7 @@ class ElarniRadioTile<T> extends StatelessWidget {
     required this.title,
     this.subtitle,
     this.enabled = true,
+    this.toggleable = false,
     super.key,
   });
 
@@ -671,12 +672,16 @@ class ElarniRadioTile<T> extends StatelessWidget {
   final String? subtitle;
   final bool enabled;
 
+  /// Reports a tap on the selected row too (as null), for pickers that close on any choice.
+  final bool toggleable;
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return RadioListTile<T>(
       value: value,
       enabled: enabled,
+      toggleable: toggleable,
       dense: true,
       contentPadding: EdgeInsets.zero,
       visualDensity: VisualDensity.compact,
