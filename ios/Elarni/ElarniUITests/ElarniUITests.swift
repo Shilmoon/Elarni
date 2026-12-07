@@ -29,7 +29,7 @@ final class ElarniUITests: XCTestCase {
     // Touch and hold on a subscription offers the actions of its page; a local group has no feed to refresh.
     app.staticTexts["source.Local profiles"].press(forDuration: 1)
     XCTAssertTrue(app.buttons["Pin"].waitForExistence(timeout: 5), "Home's subscription has no touch-and-hold menu")
-    for action in ["Rename", "Share", "Delete subscription"] { XCTAssertTrue(app.buttons[action].exists, action) }
+    for action in ["Rename", "Share", "Delete group"] { XCTAssertTrue(app.buttons[action].exists, action) }
     XCTAssertFalse(app.buttons["Refresh"].exists)
     app.buttons["Pin"].tap()
     XCTAssertTrue(germany.waitForExistence(timeout: 5), "the touch and hold folded the subscription")
@@ -71,7 +71,16 @@ final class ElarniUITests: XCTestCase {
     // The info button opens the same details without a long press.
     app.buttons["details.Germany Demo"].tap()
     XCTAssertTrue(app.navigationBars["Germany Demo"].waitForExistence(timeout: 5))
-    app.buttons["Done"].tap()
+    let useServer = app.buttons["Use server"], testServer = app.buttons["Test server"], rename = app.buttons["Rename"]
+    reveal(useServer, in: app)
+    XCTAssertTrue(testServer.exists)
+    reveal(rename, in: app)
+    rename.tap()
+    XCTAssertTrue(app.alerts["Rename server"].waitForExistence(timeout: 5))
+    app.alerts["Rename server"].buttons["Cancel"].tap()
+    XCTAssertTrue(app.alerts["Rename server"].waitForNonExistence(timeout: 5))
+    useServer.tap()
+    XCTAssertTrue(app.navigationBars["Germany Demo"].waitForNonExistence(timeout: 5))
     serverFilter(app, "All")
     reveal(app.buttons["server.Fixture"], in: app)
     XCTAssertTrue(app.buttons["server.Fixture"].waitForExistence(timeout: 5))
@@ -171,8 +180,18 @@ final class ElarniUITests: XCTestCase {
     app.staticTexts["Local profiles"].firstMatch.press(forDuration: 1)
     XCTAssertTrue(app.buttons["Rename"].waitForExistence(timeout: 5), "Subscriptions has no touch-and-hold menu")
     app.buttons["Rename"].tap()
-    XCTAssertTrue(app.alerts["Rename subscription"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.alerts["Rename group"].waitForExistence(timeout: 5))
     app.alerts.buttons["Cancel"].tap()
+    // Deleting it asks about a group, and names no provider routing: a pasted group has none.
+    app.staticTexts["Local profiles"].firstMatch.press(forDuration: 1)
+    XCTAssertTrue(app.buttons["Delete group"].waitForExistence(timeout: 5))
+    app.buttons["Delete group"].tap()
+    let asking = app.staticTexts["Delete this group and its servers?"]
+    XCTAssertTrue(asking.waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["If it contains the selected server, the VPN will disconnect."].exists)
+    // As a popover the dialog has no Cancel: a tap outside it keeps the group.
+    if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() } else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap() }
+    XCTAssertTrue(asking.waitForNonExistence(timeout: 5))
     app.staticTexts["Local profiles"].firstMatch.tap()
     let notice = app.staticTexts["Servers not added"]
     XCTAssertTrue(notice.waitForExistence(timeout: 5), "a local import hides the servers it left out")
@@ -201,7 +220,10 @@ final class ElarniUITests: XCTestCase {
     }
     defer { removeUIInterruptionMonitor(monitor) }
     UIPasteboard.general.string = "socks://127.0.0.1:1080#Onboarding"
-    app.buttons["Paste link"].tap()
+    let paste = app.buttons["Paste from clipboard"]
+    XCTAssertTrue(paste.exists)
+    XCTAssertLessThan(paste.frame.height, 60)
+    paste.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
@@ -240,7 +262,7 @@ final class ElarniUITests: XCTestCase {
     app.launchArguments = ["--ui-testing", UUID().uuidString, "-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
     app.launch()
     XCTAssertTrue(app.staticTexts["Подключитесь в три шага"].waitForExistence(timeout: 10))
-    for button in ["Вставить ссылку", "Сканировать QR-код", "Открыть файл"] {
+    for button in ["Вставить из буфера обмена", "Сканировать QR-код", "Открыть файл"] {
       XCTAssertTrue(app.buttons[button].exists, button)
     }
     for tab in ["Главная", "Подписки", "Маршрутизация"] {
@@ -336,10 +358,10 @@ final class ElarniUITests: XCTestCase {
       let image = XCTAttachment(screenshot: app.screenshot()); image.name = "routing-\(name)-\(suffix)"; image.lifetime = .keepAlways; add(image)
     }
     func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
-    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture", importLabel: language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard")
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture", importLabel: language == "ru" ? "Вставить из буфера обмена" : "Paste from clipboard")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     // The tab opens on an imported profile; the subscription runs none until it is used for it.
-    importClipboard(app, text: Self.pathProfile, importLabel: language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard")
+    importClipboard(app, text: Self.pathProfile, importLabel: language == "ru" ? "Вставить из буфера обмена" : "Paste from clipboard")
     let picker = app.buttons["routing.picker"]
     XCTAssertTrue(picker.waitForExistence(timeout: 15))
     XCTAssertTrue(picker.label.contains("Path rules"), picker.label)
@@ -464,7 +486,7 @@ final class ElarniUITests: XCTestCase {
       for _ in 0..<6 where !item.isHittable { app.swipeUp() }
       XCTAssertTrue(item.isHittable, item.description)
     }
-    let importLabel = language == "ru" ? "Импорт из буфера обмена" : "Import from clipboard"
+    let importLabel = language == "ru" ? "Вставить из буфера обмена" : "Paste from clipboard"
     importClipboard(app, text: "socks://127.0.0.1:1080#Fixture", importLabel: importLabel)
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     importClipboard(app, text: Self.pathProfile, importLabel: importLabel)
@@ -477,6 +499,8 @@ final class ElarniUITests: XCTestCase {
     let addDirect = app.buttons["routing.editor.add.direct"]
     func addToDirect() {
       reach(addDirect)
+      // A row that does something has its title translated.
+      if language == "ru" { XCTAssertEqual(addDirect.label, "Добавить") }
       addDirect.tap()
       let field = element("routing.add.field")
       XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -635,10 +659,11 @@ final class ElarniUITests: XCTestCase {
     XCUIDevice.shared.orientation = .portrait
     app.tabBars.buttons["Settings"].tap()
     settingsCategory(app, "System info")
-    let troubleshoot = app.buttons["Troubleshoot connection"]
+    let troubleshoot = app.buttons["Troubleshooting"]
     reveal(troubleshoot, in: app)
     troubleshoot.tap()
     XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Connection recovery"].waitForExistence(timeout: 5))
     let logs = app.buttons["Logs"]
     reveal(logs, in: app)
     logs.tap()
@@ -749,6 +774,25 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(app.buttons["Trust"].exists)
   }
 
+  // At the largest text sizes a label on the field's line would push the field off the screen.
+  @MainActor
+  func testServerTestFieldsStayUsableAtAccessibilityTextSize() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString, "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"]
+    app.launch()
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "Server tests")
+    let body = app.textFields["Expected response body"]
+    reveal(body, in: app)
+    let window = app.windows.firstMatch.frame
+    XCTAssertGreaterThanOrEqual(body.frame.width, 100, "\(body.frame)")
+    XCTAssertTrue(body.frame.minX >= window.minX && body.frame.maxX <= window.maxX, "\(body.frame) outside \(window)")
+    body.tap()
+    body.typeText("ok")
+    XCTAssertEqual(body.value as? String, "ok")
+  }
+
   // Switches save themselves after a short pause. What is picked or typed is saved by leaving the page as well as by Save;
   // Cancel drops it.
   @MainActor
@@ -759,17 +803,20 @@ final class ElarniUITests: XCTestCase {
     app.launch()
     app.tabBars.buttons["Settings"].tap()
     settingsCategory(app, "Advanced")
-    let mux = app.switches["Enable default VLESS mux"]
+    let mux = app.switches["Default VLESS mux"]
     reveal(mux, in: app)
     XCTAssertEqual(mux.value as? String, "0")
     mux.switches.firstMatch.tap()
     // The page title says so: "Saving…", then "Saved" for a moment.
     XCTAssertTrue(app.navigationBars["Advanced"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
     XCTAssertEqual(mux.value as? String, "1")
-    // Back saves a picked value.
+    // Back saves a picked value and a typed field.
     settingsCategory(app, "Server tests")
     app.buttons["probeTimeout"].tap()
-    menuChoice(app, "15 s timeout", forward: true)
+    menuChoice(app, "15 s", forward: true)
+    let testURL = app.textFields["Test URL"]
+    reveal(testURL, in: app)
+    replace(testURL, text: "https://example.com/204")
     settingsCategory(app, "Appearance")
     // So does another tab.
     app.buttons["themePicker"].tap()
@@ -792,7 +839,9 @@ final class ElarniUITests: XCTestCase {
     reveal(mux, in: app)
     XCTAssertEqual(mux.value as? String, "1")
     settingsCategory(app, "Server tests")
-    XCTAssertTrue(app.buttons["probeTimeout"].label.contains("15 s timeout"))
+    XCTAssertTrue(app.buttons["probeTimeout"].label.contains("15 s"))
+    reveal(testURL, in: app)
+    XCTAssertEqual(testURL.value as? String, "https://example.com/204")
     settingsCategory(app, "Appearance")
     XCTAssertTrue(app.buttons["themePicker"].label.contains("Dark"))
     settingsCategory(app, "Connection")
@@ -806,7 +855,7 @@ final class ElarniUITests: XCTestCase {
     let app = XCUIApplication()
     app.launchArguments = ["--ui-testing", UUID().uuidString]
     app.launch()
-    importClipboard(app, text: "socks://127.0.0.1:1080#DEU%20Berlin")
+    importClipboard(app, text: "socks://127.0.0.1:1080#DEU%20Berlin\nsocks://127.0.0.1:1081#SWE%20Stockholm")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     app.buttons["selectedServer"].tap()
     XCTAssertTrue(app.staticTexts["countryFlag.DE"].firstMatch.waitForExistence(timeout: 5))
@@ -822,12 +871,16 @@ final class ElarniUITests: XCTestCase {
     for (category, content) in [
       ("General", "Connection recovery"), ("Appearance", "themePicker"),
       ("Connection", "SOCKS port"), ("DNS", "DNS settings"),
-      ("Apps & routes", "Kill switch"), ("Advanced", "Enable fragmentation"),
+      ("Apps & routes", "Kill switch"), ("Advanced", "Fragmentation"),
       ("Server tests", "Test type"), ("Backup and repair", "Create encrypted backup"),
       ("System info", "Operating system"), ("Route table", "Configured included routes")
     ] {
       settingsCategory(app, category)
-      if category == "Apps & routes" { app.buttons["Advanced network routes"].tap() }
+      let enforceNote = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Enforce routes is for specific networks")).firstMatch
+      if category == "Apps & routes" {
+        XCTAssertFalse(enforceNote.exists)
+        app.buttons["Advanced network routes"].tap()
+      }
       let field = app.descendants(matching: .any).matching(identifier: content).firstMatch
       for _ in 0..<12 where !field.exists {
         let list = app.collectionViews.firstMatch
@@ -836,6 +889,10 @@ final class ElarniUITests: XCTestCase {
       }
       XCTAssertTrue(field.waitForExistence(timeout: 5), "Missing \(content) in \(category)")
       let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Settings - \(category)"; image.lifetime = .keepAlways; add(image)
+      if category == "Apps & routes" {
+        reveal(enforceNote, in: app)
+        XCTAssertTrue(enforceNote.waitForExistence(timeout: 5))
+      }
     }
     settingsCategory(app, "General")
     XCTAssertFalse(app.switches["Launch app at login"].exists)
@@ -845,30 +902,36 @@ final class ElarniUITests: XCTestCase {
     let recovery = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Connection recovery,")).firstMatch
     XCTAssertTrue(recovery.waitForExistence(timeout: 5), "Connection recovery row missing in General")
     recovery.tap()
-    XCTAssertTrue(app.navigationBars["Automatic recovery"].waitForExistence(timeout: 10), "Automatic recovery did not open")
-    let recoveryPolicy = app.buttons["recoveryPolicy"]
-    XCTAssertTrue(recoveryPolicy.waitForExistence(timeout: 5), "recoveryPolicy picker missing")
-    recoveryPolicy.tap()
-    menuChoice(app, "Ordered fallback", forward: true)
+    XCTAssertTrue(app.navigationBars["Connection recovery"].waitForExistence(timeout: 10), "Connection recovery did not open")
+    let recoveryEnabled = app.switches["recoveryEnabled"]
+    XCTAssertTrue(recoveryEnabled.waitForExistence(timeout: 5), "recoveryEnabled switch missing")
+    recoveryEnabled.switches.firstMatch.tap()
+    let addBackup = app.buttons["recoveryAddBackup"]
+    XCTAssertTrue(addBackup.waitForExistence(timeout: 5), "recoveryAddBackup menu missing")
+    reveal(addBackup, in: app)
+    addBackup.tap()
+    menuChoice(app, "SWE Stockholm", forward: true)
+    let backupRow = app.staticTexts["Then try SWE Stockholm"]
+    XCTAssertTrue(backupRow.waitForExistence(timeout: 5), "Backup row did not appear")
     app.buttons["Save"].tap()
-    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Automatic recovery Save did not return to General")
+    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Connection recovery Save did not return to General")
     app.buttons["Save"].tap()
     XCTAssertTrue(recovery.waitForExistence(timeout: 5), "Connection recovery row missing after General Save")
     recovery.tap()
-    XCTAssertTrue(recoveryPolicy.waitForExistence(timeout: 10), "recoveryPolicy picker missing on reopen")
-    XCTAssertTrue(recoveryPolicy.label.contains("Ordered fallback"), "recoveryPolicy did not persist Ordered fallback: \(recoveryPolicy.label)")
+    XCTAssertTrue(app.navigationBars["Connection recovery"].waitForExistence(timeout: 10), "Connection recovery did not reopen")
+    XCTAssertTrue(backupRow.waitForExistence(timeout: 10), "Backup row did not persist after reopen")
     app.navigationBars.buttons.firstMatch.tap()
-    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Back from Automatic recovery did not return to General")
+    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 10), "Back from Connection recovery did not return to General")
     settingsCategory(app, "Server tests")
     let probeTimeout = app.buttons["probeTimeout"]
     XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing")
     probeTimeout.tap()
-    menuChoice(app, "15 s timeout", forward: true)
+    menuChoice(app, "15 s", forward: true)
     app.buttons["Save"].tap()
     settingsCategory(app, "General")
     settingsCategory(app, "Server tests")
     XCTAssertTrue(probeTimeout.waitForExistence(timeout: 5), "probeTimeout picker missing after reopen")
-    XCTAssertTrue(probeTimeout.label.contains("15 s timeout"), "probeTimeout did not persist 15 s timeout: \(probeTimeout.label)")
+    XCTAssertTrue(probeTimeout.label.contains("15 s"), "probeTimeout did not persist 15 s: \(probeTimeout.label)")
     app.tabBars.buttons["Home"].tap()
     app.buttons["import"].tap()
     XCTAssertFalse(app.buttons["QR image"].exists)
@@ -923,7 +986,7 @@ final class ElarniUITests: XCTestCase {
       settingsCategory(app, category)
       try audit("Settings \(category)")
       if category == "System info" {
-        let troubleshoot = app.buttons["Troubleshoot connection"]
+        let troubleshoot = app.buttons["Troubleshooting"]
         reveal(troubleshoot, in: app)
         troubleshoot.tap()
         XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
@@ -1023,7 +1086,7 @@ final class ElarniUITests: XCTestCase {
   }
 
   @MainActor
-  private func importClipboard(_ app: XCUIApplication, text: String, importLabel: String = "Import from clipboard") {
+  private func importClipboard(_ app: XCUIApplication, text: String, importLabel: String = "Paste from clipboard") {
     let monitor = addUIInterruptionMonitor(withDescription: "Clipboard permission") { alert in
       let allow = alert.buttons["Allow Paste"]
       guard allow.exists else { return false }
@@ -1032,7 +1095,10 @@ final class ElarniUITests: XCTestCase {
     defer { removeUIInterruptionMonitor(monitor) }
     UIPasteboard.general.string = text
     app.buttons["import"].tap()
-    app.buttons[importLabel].tap()
+    // Empty Home also shows "Paste from clipboard" in GettingStarted; match the menu item so the query is unique.
+    let item = app.buttons.matching(NSPredicate(format: "identifier == 'doc.on.clipboard' AND label == %@", importLabel)).firstMatch
+    XCTAssertTrue(item.waitForExistence(timeout: 5))
+    item.tap()
     let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow Paste"]
     if allow.waitForExistence(timeout: 2) { allow.tap() }
     XCTAssertFalse(app.textViews["importText"].exists)

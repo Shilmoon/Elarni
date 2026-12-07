@@ -18,18 +18,22 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Desktop pages and dialogs now share unified heading styles, card fills, notice and tag radii, warning/failure status colors, and a compact 24x24 help icon button.
 - Connection recovery settings on desktop now use a switch and ordered plan list with a searchable backup picker, reorder/remove controls, and automatic check targets by default (with an expandable custom-address option).
 - Desktop dialogs for Subscription downloads, App rule details, and Create/Restore backup now move long help text into `?` tooltips, hide field character counters, show the fallback-host token warning only when hosts are entered, and collapse advanced subscription download options until used; intro paragraphs for Recent connections, subscription device IDs, and app presets also move into `?` tooltips.
-<<<<<<< HEAD
 - Android's Connection recovery page now lays out its sections in grouped cards with compact move and remove buttons on each backup server and a dialog picker to add backups.
 - Android's Connection recovery settings editor now shows a numbered recovery plan with automatic default check targets (or a single custom check address) instead of a policy picker and manual target list.
 - Android: shortened long always-visible help texts across settings, subscriptions, backup, per-app routing, troubleshooting and onboarding to one or two lines.
 - Android: redesigned subscription Download options with a refresh schedule choice, fallback hosts help, and a collapsible Advanced section.
-=======
 - On Android, labels across Home, Subscriptions, Server details, Routing, Backup, and Settings use consistent names, local groups say group instead of subscription, numeric timeout and memory settings show units, and plain raw/TCP servers omit the transport label.
 - On Android, editors for settings and configuration drafts pin a shared Cancel / Save bar above the bottom edge and keyboard, showing it only while there are unsaved changes.
 - On Android, action rows use tinted icons and labels (red for destructive actions), the selected server's details show a Selected indicator instead of a button, favourite servers show a filled star, section headings and help text use consistent muted styling, and Shortcuts lists Tasker broadcast fields as individual copyable rows.
 - On Android, the dark theme uses richer accent fills with white labels on filled buttons and switches, brighter accent tints on text, icons, and selected navigation items, a subtle border on selected server and routing profile rows, and elevated outlined dropdown menus.
-
->>>>>>> build/android-ui-all
+- iOS: Connection recovery settings now show a step-by-step plan list with backups, an optional fastest-backup switch, and automatic or custom health checks without a separate policy picker.
+- iPhone: redesigned the subscription Download options page with an explicit refresh schedule choice and a collapsible Advanced section for transport overrides.
+- iPhone: shortened always-visible help texts across Settings, Subscriptions, Routing, and Support views to one or two lines, moving the On Demand, Connect on untrusted Wi-Fi, and Kill switch descriptions under their toggles.
+- iPhone: dark mode now uses separate fill and tint accent shades with cards lighter than the page, top-bar
+  confirmation buttons use a filled accent button with white text, and server selection marks show a white
+  checkmark on the accent fill without animating through grey.
+- iPhone uses one name for each action across screens (Paste from clipboard, Open file, Repair VPN configuration, Troubleshooting, Proxy login, IP type, Pin, Share), calls local-group deletion "Delete group" and its default routing "App default", drops "Enable" from Advanced switches, and shortens Russian titles that were clipped beside Cancel and Save.
+- iPhone rows that do something (Use server, Refresh, Share, Delete and others) share one look: an icon and the title in the accent colour, red for destructive ones; values on the right are grey; Settings > Server tests has its fields in label-left rows and "Expected status" instead of "Expected HTTP status".
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL
   on the LAN PC can take them beside the Linux server; a pull request's Swift and iPhone part runs on the
   owner's Mac when its runner is idle. Pull requests no longer run the iPhone UI tests or the Flutter tests on
@@ -336,6 +340,20 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Android: licence texts (GPL, Apache and the component notices) flow to the screen width instead of keeping the files' line breaks, and short lines such as "Elarni" and its copyright line are no longer run together.
 - Android: pinned the Share servers confirm button and subscription selection bar, matched snackbar and routing change-bar colours to the active theme, prefilled the saved Proxy login, titled share dialogs by content, unwrapped prose in open-source notices, formatted JSON editors in monospace without escaped slashes, highlighted destructive confirmation buttons in red, fixed row spacing, input dialog labels, DNS baseline alignment, clipped Russian and narrow-screen labels, and refined Russian settings wording.
 - Android: localized raw connection, recovery, geofile, approval-risk and shortcut labels, aligned Troubleshooting's Reset connection confirmation and routing profile wording, prevented provider link and DNS host fields from clipping, made long settings choice dialogs scrollable, added loading, failure and empty states for routing cards, server lists and the route table, and added accessibility roles and expand state on clickable rows.
+- iPhone: every page has the same grey background with white groups; Home, Subscriptions and a few pages under
+  them were white while Routing and Settings were grey, and the licence texts and the two JSON editors had the
+  system's own background.
+- iOS: stacked the empty-Home import buttons vertically on single lines; restored red tint on destructive
+  list, form and toolbar actions; labeled Connection recovery and showed a disconnected note in
+  Troubleshooting Traffic; formatted server Security values (`None`, `TLS`, `REALITY`) and empty
+  network-path Gateways (`None`); shortened Server tests timeout choices to `N s`; added opaque
+  backgrounds to partial-height routing sheets; and formatted subscription Updated and Troubleshooting
+  Last check as relative "... ago" timestamps.
+- iOS: fixed raw and untranslated labels in Routing profile details, System info, Shortcuts, provider links,
+  and deep-link dialogs; formatted geofile timestamps; showed "Unavailable" when reading a device ID fails,
+  "None" for empty included routes, and "Open Settings" only when camera permission is denied; dropped the
+  leading bullet when Home server counts wrap; aligned Routing labels and profile card padding.
+- iPhone: shortened and corrected Russian copy across Settings, Backup, Route table, Routing, and Server details, hid the Advanced network routes footer while collapsed, and dimmed the fallback hosts placeholder in Download options.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
   now check the new one: a share confirms in its dialog, a save whose key is gone reports

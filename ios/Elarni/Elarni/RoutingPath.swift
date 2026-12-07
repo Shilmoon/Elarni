@@ -203,7 +203,7 @@ struct RoutingStep<Content: View, Trailing: View>: View {
       Text("\(number)").font(.footnote.weight(.bold)).monospacedDigit()
         .foregroundStyle(stop ? AppPalette.onAccent : AppPalette.text)
         .frame(width: 26, height: 26)
-        .background(Circle().fill(stop ? appTint(model.preferences.accent) : AppPalette.field))
+        .background(Circle().fill(stop ? appFill(model.preferences.accent) : AppPalette.field))
         .padding(.top, 10)
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 6) {

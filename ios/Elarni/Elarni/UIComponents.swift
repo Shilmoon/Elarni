@@ -2,13 +2,28 @@ import SwiftUI
 
 // The desktop palette in lib/elarni_widgets.dart, resolved for iOS appearance.
 enum AppPalette {
-  static let surface = adaptive(0xffffff, 0x202124)
-  static let inset = adaptive(0xf6f7f9, 0x25272c)
+  struct AccentHex: Equatable {
+    let light: UInt32
+    let darkFill: UInt32
+    let darkTint: UInt32
+  }
+  static let accentNames = ["evergreen", "teal", "purple", "orange", "blue"]
+  static func accentHex(_ name: String) -> AccentHex {
+    switch name {
+    case "evergreen": AccentHex(light: 0x284d42, darkFill: 0x2f7a5e, darkTint: 0x7fdcb2)
+    case "teal": AccentHex(light: 0x006b60, darkFill: 0x00796b, darkTint: 0x5fd6c6)
+    case "purple": AccentHex(light: 0x5546e8, darkFill: 0x5546e8, darkTint: 0xa79cff)
+    case "orange": AccentHex(light: 0x8c5000, darkFill: 0xa65f00, darkTint: 0xf0a94a)
+    default: AccentHex(light: 0x006ef0, darkFill: 0x006ef0, darkTint: 0x6fb0ff)
+    }
+  }
+  static let surface = adaptive(0xffffff, 0x25272c)
+  static let inset = adaptive(0xf6f7f9, 0x18191c)
   static let field = adaptive(0xe8eaf0, 0x34373e)
   static let text = adaptive(0x111827, 0xf3f4f7)
   static let secondary = adaptive(0x626a7c, 0xaeb3bf)
   static let border = adaptive(0xdfe2e9, 0x3b3e45)
-  static let onAccent = adaptive(0xffffff, 0x10151d)
+  static let onAccent = adaptive(0xffffff, 0xffffff)
   static let warning = adaptive(0x854d0e, 0xfde047)
 
   static func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
@@ -17,14 +32,6 @@ enum AppPalette {
   static func uiColor(_ hex: UInt32) -> UIColor {
     UIColor(red: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
             blue: CGFloat(hex & 255) / 255, alpha: 1)
-  }
-  static func accent(_ hex: UInt32) -> Color {
-    Color(uiColor: UIColor { traits in
-      let mix: CGFloat = traits.userInterfaceStyle == .dark ? 0.45 : 0
-      return UIColor(red: CGFloat((hex >> 16) & 255) / 255 * (1 - mix) + mix,
-                     green: CGFloat((hex >> 8) & 255) / 255 * (1 - mix) + mix,
-                     blue: CGFloat(hex & 255) / 255 * (1 - mix) + mix, alpha: 1)
-    })
   }
 }
 
@@ -37,23 +44,85 @@ struct ElarniBrand: View {
   }
 }
 
+private struct AppLabeledContentStyle: LabeledContentStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    LabeledContent {
+      configuration.content.foregroundStyle(AppPalette.secondary)
+    } label: {
+      configuration.label
+    }
+    .labeledContentStyle(.automatic)
+  }
+}
+
+private struct AppActionTint: ViewModifier {
+  @Environment(IOSAppModel.self) private var model
+  @Environment(\.isEnabled) private var enabled
+  var role: ButtonRole?
+  private var color: Color {
+    if !enabled { return AppPalette.secondary.opacity(0.6) }
+    return role == .destructive ? .red : appTint(model.preferences.accent)
+  }
+  func body(content: Content) -> some View {
+    content.foregroundStyle(color).tint(color)
+  }
+}
+
+extension View {
+  func appActionTint(role: ButtonRole? = nil) -> some View { modifier(AppActionTint(role: role)) }
+}
+
+struct AppActionRow: View {
+  private let title: Text
+  private let systemImage: String
+  private let role: ButtonRole?
+  private let action: () -> Void
+
+  init(_ title: LocalizedStringKey, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+    self.title = Text(title); self.systemImage = systemImage; self.role = role; self.action = action
+  }
+
+  /// For a title made at run time. Disfavoured, as SwiftUI's own Text does it, so a literal takes the localized initializer.
+  @_disfavoredOverload
+  init<S: StringProtocol>(_ title: S, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+    self.title = Text(title); self.systemImage = systemImage; self.role = role; self.action = action
+  }
+
+  var body: some View {
+    Button(role: role, action: action) {
+      Label { title } icon: { Image(systemName: systemImage) }
+    }
+    .appActionTint(role: role)
+  }
+}
+
 struct AppList<Content: View>: View {
   var sectionSpacing: CGFloat = 16
   @ViewBuilder var content: Content
   var body: some View {
-    List { content.listRowBackground(AppPalette.surface).listRowSeparatorTint(AppPalette.border) }
-      .listStyle(.insetGrouped).listSectionSpacing(sectionSpacing)
-      .scrollContentBackground(.hidden).background(AppPalette.surface)
-      .foregroundStyle(AppPalette.text)
+    List {
+      content
+        .listRowBackground(AppPalette.surface)
+        .listRowSeparatorTint(AppPalette.border)
+        .labeledContentStyle(AppLabeledContentStyle())
+    }
+    .listStyle(.insetGrouped).listSectionSpacing(sectionSpacing)
+    .scrollContentBackground(.hidden).background(AppPalette.inset)
+    .foregroundStyle(AppPalette.text)
   }
 }
 
 struct AppForm<Content: View>: View {
   @ViewBuilder var content: Content
   var body: some View {
-    Form { content.listRowBackground(AppPalette.surface).listRowSeparatorTint(AppPalette.border) }
-      .scrollContentBackground(.hidden).background(AppPalette.inset)
-      .foregroundStyle(AppPalette.text)
+    Form {
+      content
+        .listRowBackground(AppPalette.surface)
+        .listRowSeparatorTint(AppPalette.border)
+        .labeledContentStyle(AppLabeledContentStyle())
+    }
+    .scrollContentBackground(.hidden).background(AppPalette.inset)
+    .foregroundStyle(AppPalette.text)
   }
 }
 
@@ -63,7 +132,7 @@ struct AppPrimaryButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .foregroundStyle(enabled ? AppPalette.onAccent : AppPalette.secondary)
-      .background(enabled ? appTint(model.preferences.accent) : AppPalette.field, in: RoundedRectangle(cornerRadius: 8))
+      .background(enabled ? appFill(model.preferences.accent) : AppPalette.field, in: RoundedRectangle(cornerRadius: 8))
       .opacity(configuration.isPressed ? 0.8 : 1)
       .contentShape(RoundedRectangle(cornerRadius: 8))
   }
@@ -124,19 +193,15 @@ struct GettingStarted: View {
       Text("Get connected in three steps").font(.headline).foregroundStyle(AppPalette.text).accessibilityAddTraits(.isHeader)
       step(1, "Get a subscription link or QR code from your provider. Elarni has no servers of its own.")
       step(2, "Add it here.")
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 8) { buttons }
-        VStack(alignment: .leading, spacing: 8) { buttons }
+      VStack(alignment: .leading, spacing: 8) {
+        Button("Paste from clipboard", systemImage: "doc.on.clipboard", action: actions.paste)
+        Button("Scan QR code", systemImage: "qrcode.viewfinder", action: actions.scan)
+        Button("Open file", systemImage: "doc", action: actions.file)
       }
-      .buttonStyle(.bordered).padding(.leading, 36)
+      .lineLimit(1).buttonStyle(.bordered).padding(.leading, 36)
       step(3, "Press Connect. iOS asks once to allow the VPN configuration.")
     }
     .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 12)
-  }
-  @ViewBuilder private var buttons: some View {
-    Button("Paste link", systemImage: "doc.on.clipboard", action: actions.paste)
-    Button("Scan QR code", systemImage: "qrcode.viewfinder", action: actions.scan)
-    Button("Open file", systemImage: "doc", action: actions.file)
   }
   private func step(_ number: Int, _ text: LocalizedStringKey) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -182,7 +247,7 @@ struct LatencyBadge: View {
 struct IPChoices: View {
   var inherit = false
   var body: some View {
-    if inherit { Text("Inherit").tag("inherit") }
+    if inherit { Text("App default").tag("inherit") }
     Text("Automatic").tag("automatic"); Text("IPv4").tag("ipv4"); Text("IPv6").tag("ipv6")
   }
 }
@@ -197,7 +262,10 @@ struct TrafficSection: View {
       ForEach([("activeTcpSessions", String(localized: "TCP sessions")), ("activeUdpSessions", String(localized: "UDP sessions")), ("droppedUdpSessions", String(localized: "UDP sessions refused at the limit")), ("packetsIn", String(localized: "Packets received")), ("packetsOut", String(localized: "Packets sent"))], id: \.0) { key, title in
         if let value = counters[key] as? Int { LabeledContent(title, value: value.formatted()) }
       }
-      if counters.isEmpty { Text("Waiting for provider metrics…").foregroundStyle(AppPalette.secondary) }
+      if counters.isEmpty {
+        Text(model.vpn.connected ? String(localized: "Waiting for provider metrics…") : String(localized: "Shown while the VPN is connected."))
+          .foregroundStyle(AppPalette.secondary)
+      }
     }
   }
 }
@@ -304,12 +372,42 @@ private struct ErrorPresentation: ViewModifier {
 }
 extension View { func appErrors() -> some View { modifier(ErrorPresentation()) } }
 func appTint(_ name: String) -> Color {
-  switch name {
-  case "evergreen": AppPalette.accent(0x284d42)
-  case "teal": AppPalette.accent(0x006b60)
-  case "purple": AppPalette.accent(0x5546e8)
-  case "orange": AppPalette.accent(0x8c5000)
-  default: AppPalette.accent(0x006ef0)
+  let hex = AppPalette.accentHex(name)
+  return AppPalette.adaptive(hex.light, hex.darkTint)
+}
+func appFill(_ name: String) -> Color {
+  let hex = AppPalette.accentHex(name)
+  return AppPalette.adaptive(hex.light, hex.darkFill)
+}
+struct AppSwitchToggleStyle: ToggleStyle {
+  let color: Color
+  func makeBody(configuration: Configuration) -> some View {
+    Toggle(configuration).toggleStyle(.switch).tint(color)
+  }
+}
+private struct AppConfirmButton: ViewModifier {
+  @Environment(IOSAppModel.self) private var model
+  func body(content: Content) -> some View {
+    content.buttonStyle(.borderedProminent).tint(appFill(model.preferences.accent))
+  }
+}
+extension View { func appConfirmButton() -> some View { modifier(AppConfirmButton()) } }
+struct SelectionMark: View {
+  @Environment(IOSAppModel.self) private var model
+  let selected: Bool
+  var body: some View {
+    Group {
+      if selected {
+        Image(systemName: "checkmark.circle.fill")
+          .symbolRenderingMode(.palette)
+          .foregroundStyle(AppPalette.onAccent, appFill(model.preferences.accent))
+      } else {
+        Image(systemName: "circle")
+          .foregroundStyle(AppPalette.secondary.opacity(0.6))
+      }
+    }
+    .transition(.identity)
+    .transaction { $0.animation = nil }
   }
 }
 func approvalText(_ warning: SubscriptionSafetyWarning?) -> String {
@@ -360,7 +458,7 @@ private struct DraftPage: ViewModifier {
         // Always present: a toolbar item added while the page is open does not reach the bar.
         ToolbarItem(placement: .principal) { PageTitle(title: title) }
         if dirty { ToolbarItem(placement: .topBarTrailing) { Button("Cancel", action: cancel).disabled(model.busy) } }
-        ToolbarItem(placement: .confirmationAction) { Button("Save") { save(false) }.disabled(model.busy || !canSave) }
+        ToolbarItem(placement: .confirmationAction) { Button("Save") { save(false) }.appConfirmButton().disabled(model.busy || !canSave) }
       }
       .onDisappear {
         if dirty && valid { save(true) }
@@ -383,6 +481,24 @@ struct NumberField: View {
   @Binding var value: Int
   // A fixed width keeps the value on its label's line, even for a long label.
   var body: some View { LabeledContent(title) { TextField(title, value: $value, format: .number.grouping(.never)).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 90) } }
+}
+/// A text field on its label's line. Not LabeledContent: that one moves a long value under the label, while here
+/// the value stays on the line and scrolls inside the field. The label wraps before the field gets narrower than
+/// its minimum, and at accessibility text sizes the field goes under the label.
+struct InlineField: View {
+  let title: LocalizedStringKey
+  let prompt: LocalizedStringKey
+  @Binding var text: String
+  @Environment(\.dynamicTypeSize) private var typeSize
+  var body: some View {
+    let stacked = typeSize.isAccessibilitySize
+    let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+    layout {
+      Text(title).layoutPriority(1).accessibilityHidden(true)
+      TextField(title, text: $text, prompt: Text(prompt)).multilineTextAlignment(stacked ? .leading : .trailing)
+        .frame(minWidth: 100).foregroundStyle(AppPalette.secondary).accessibilityLabel(Text(title))
+    }
+  }
 }
 /// A text field whose label stays above it once it has a value.
 struct StackedField: View {

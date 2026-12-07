@@ -20,7 +20,7 @@ struct BackupView: View {
         SecureField("Confirm password for export", text: $confirmation).textContentType(.newPassword)
       } footer: { Text("Use a password of 12–1,024 UTF-8 bytes. Keep it safe: a lost password cannot be recovered.") }
       Section {
-        Button("Create encrypted backup", systemImage: "square.and.arrow.up") {
+        AppActionRow("Create encrypted backup", systemImage: "square.and.arrow.up") {
           model.launch {
             guard password == confirmation else { throw IOSAppError.invalidSettings }
             let backup = try await model.exportBackup(password: password)
@@ -28,15 +28,15 @@ struct BackupView: View {
             password = ""; confirmation = ""
           }
         }.disabled(model.busy || password.utf8.count < 12 || password.utf8.count > 1024 || password != confirmation)
-        Button("Restore backup", systemImage: "square.and.arrow.down") { importing = true }.disabled(model.busy || model.vpn.active)
+        AppActionRow("Restore backup", systemImage: "square.and.arrow.down") { importing = true }.disabled(model.busy || model.vpn.active)
         if restoreText != nil {
           Label("Backup selected", systemImage: "doc.badge.checkmark")
-          Button("Replace with backup", role: .destructive) { confirmingRestore = true }.disabled(model.busy || model.vpn.active || password.isEmpty)
+          AppActionRow("Replace with backup", systemImage: "arrow.triangle.2.circlepath", role: .destructive) { confirmingRestore = true }.disabled(model.busy || model.vpn.active || password.isEmpty)
         }
-      } footer: { Text("Backups work with the desktop app and contain subscriptions, server credentials, favorites, selection, and routing. They exclude tunnel settings, listener credentials, and test history. Restore replaces the catalog, disables automatic recovery, and requests new source approvals. Disconnect first.") }
+      } footer: { Text("Subscriptions, servers and routing in one file. Restore replaces them: disconnect first.") }
       Section {
-        Button("Repair VPN setup", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
-      } header: { Text("Connection repair") } footer: { Text("Repair removes only Elarni’s saved iOS VPN configuration. Your catalog and credentials remain. Disconnect first, then connect afterward to create the configuration again.") }
+        AppActionRow("Repair VPN configuration", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
+      } header: { Text("Connection repair") } footer: { Text("Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward.") }
     }.navigationTitle("Backup and repair").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
       Button("Repair configuration", role: .destructive) { model.launch { try await model.repair() } }
@@ -75,19 +75,25 @@ struct TroubleshootingView: View {
         if let state = model.vpn.provider["state"] as? String { LabeledContent("Provider state", value: state) }
         if let backend = model.vpn.provider["backend"] as? String { LabeledContent("Backend", value: backend) }
         if let shared = model.vpn.provider["sharedKeychainResolved"] as? Bool { LabeledContent("Shared credentials", value: shared ? String(localized: "Accessible") : String(localized: "Unavailable")) }
-        if let date = model.lastCheck { LabeledContent("Last check") { Text(date, style: .relative) } }
-        Text(model.recoveryStatus).foregroundStyle(AppPalette.secondary)
+        if let date = model.lastCheck {
+          LabeledContent("Last check") {
+            TimelineView(.periodic(from: .now, by: 30)) { _ in
+              Text(date, format: .relative(presentation: .numeric))
+            }
+          }
+        }
+        LabeledContent("Connection recovery", value: model.recoveryStatus)
         if model.preferences.automation.enabled && model.whitelistMode {
           Text("Whitelist mode: Russian-entry servers first").foregroundStyle(AppPalette.secondary)
         }
       }
       Section {
-        Button("Refresh status", systemImage: "arrow.clockwise") { model.launch { try await model.vpn.load(); try await model.vpn.refreshProvider() } }.disabled(model.busy)
-        Button("Test selected server", systemImage: "waveform.path.ecg") { if let node = model.selected { model.testServers([node]) } }.disabled(model.selected == nil || model.busy)
-        if !model.testingIDs.isEmpty { Button("Cancel tests") { model.cancelTests() } }
-        Button(model.vpn.active ? String(localized: "Disconnect") : String(localized: "Retry connection")) { Task { if model.vpn.active { await model.disconnect() } else { await model.connect() } } }
+        AppActionRow("Refresh status", systemImage: "arrow.clockwise") { model.launch { try await model.vpn.load(); try await model.vpn.refreshProvider() } }.disabled(model.busy)
+        AppActionRow("Test selected server", systemImage: "waveform.path.ecg") { if let node = model.selected { model.testServers([node]) } }.disabled(model.selected == nil || model.busy)
+        if !model.testingIDs.isEmpty { AppActionRow("Cancel tests", systemImage: "xmark.circle") { model.cancelTests() } }
+        AppActionRow(model.vpn.active ? String(localized: "Disconnect") : String(localized: "Retry connection"), systemImage: model.vpn.active ? "stop.circle" : "arrow.triangle.2.circlepath") { Task { if model.vpn.active { await model.disconnect() } else { await model.connect() } } }
           .disabled(!model.vpn.active && model.selected == nil)
-        Button("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
+        AppActionRow("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
         NavigationLink("Logs") { LogsView() }
       }
       if !model.recentIssues.isEmpty {
@@ -103,20 +109,20 @@ struct TroubleshootingView: View {
       TrafficSection()
 #if ELARNI_RECORDING
       Section {
-        Button("Mark a problem now", systemImage: "flag") { model.launch { try await model.markRecording() } }
+        AppActionRow("Mark a problem now", systemImage: "flag") { model.launch { try await model.markRecording() } }
           .disabled(model.settings.recordDiagnostics != true)
-        Button("Save recording as ZIP", systemImage: "square.and.arrow.up") {
+        AppActionRow("Save recording as ZIP", systemImage: "square.and.arrow.up") {
           model.launch { recording = RecordingFile(url: try await model.exportRecording()); savingRecording = true }
         }
-      } header: { Text("Connection recording") } footer: { Text("Turn on Record connection diagnostics in Advanced settings, reproduce the problem, mark it, then save the recording for support.") }
+      } header: { Text("Connection recording") } footer: { Text("Turn on Record connection diagnostics in Advanced, repeat the problem, mark it and save.") }
 #endif
       Section {
-        Button("Repair VPN configuration", role: .destructive) { repairing = true }.disabled(model.vpn.active || model.busy)
-      } footer: { Text("Repair removes only this app’s saved iOS VPN configuration. Your catalog and credentials remain. Connect afterward to create the configuration again.") }
+        AppActionRow("Repair VPN configuration", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.vpn.active || model.busy)
+      } footer: { Text("Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward.") }
       Section("If a connection fails") {
-        Text("Confirm the subscription is current, choose another server, and check its IP preference. If a test fails, verify the HTTP target and expected response in Server tests.")
-        Text("If iOS asks, allow the VPN configuration. Camera access is needed only for scanning; local-network permission is needed when accessing a local server or provider.")
-        Text("Provider routing can intentionally send some traffic directly. Check routing and excluded networks before interpreting a successful HTTP check as proof that all traffic uses the proxy.")
+        Text("Check that the subscription is current, then try another server.")
+        Text("Allow the VPN configuration when iOS asks. The camera only scans QR codes.")
+        Text("Even after a passed check, routing may send some traffic directly.")
       }
     }.navigationTitle("Troubleshooting").navigationBarTitleDisplayMode(.inline)
     .sheet(item: $diagnostics) { ShareView(item: $0) }
@@ -213,6 +219,33 @@ struct LogLine: Identifiable {
 }
 
 struct SystemInformationView: View {
+  struct NetworkInfoRow: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let value: String
+  }
+
+  static func networkInfoLabel(_ key: String) -> String {
+    switch key {
+    case "Status": String(localized: "Status")
+    case "Interfaces": String(localized: "Interfaces")
+    case "Gateways": String(localized: "Gateways")
+    case "IPv4": "IPv4"
+    case "IPv6": "IPv6"
+    case "Constrained": String(localized: "Constrained")
+    case "Expensive": String(localized: "Expensive")
+    default: String(localized: String.LocalizationValue(key))
+    }
+  }
+
+  static func sortedNetworkInfo(_ info: [String: String], label: (String) -> String = networkInfoLabel) -> [NetworkInfoRow] {
+    info.map { NetworkInfoRow(id: $0.key, label: label($0.key), value: $0.value) }
+      .sorted {
+        let compared = $0.label.localizedStandardCompare($1.label)
+        return compared == .orderedSame ? $0.id < $1.id : compared == .orderedAscending
+      }
+  }
+
   @Environment(IOSAppModel.self) private var model
   @State private var diagnostics: SharedText?
   var body: some View {
@@ -230,12 +263,12 @@ struct SystemInformationView: View {
 #endif
       }
       Section("Current network path") {
-        ForEach(model.networkInfo.keys.sorted(), id: \.self) { key in LabeledContent(LocalizedStringKey(key), value: model.networkInfo[key] ?? "") }
+        ForEach(Self.sortedNetworkInfo(model.networkInfo)) { row in LabeledContent(row.label, value: row.value) }
       }
       Section {
-        NavigationLink("Troubleshoot connection") { TroubleshootingView() }
+        NavigationLink("Troubleshooting") { TroubleshootingView() }
         NavigationLink("Logs") { LogsView() }
-        Button("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
+        AppActionRow("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
       }
       Section {
         NavigationLink("Licenses and notices") { LicensesView() }
@@ -251,7 +284,10 @@ struct RouteTableView: View {
   @Environment(IOSAppModel.self) private var model
   var body: some View {
     AppList {
-      Section("Configured included routes") { ForEach(model.settings.includedRoutes, id: \.self) { route($0) } }
+      Section("Configured included routes") {
+        if model.settings.includedRoutes.isEmpty { Text("None").foregroundStyle(AppPalette.secondary) }
+        ForEach(model.settings.includedRoutes, id: \.self) { route($0) }
+      }
       Section("Configured excluded routes") {
         if model.settings.excludedRoutes.isEmpty { Text("None").foregroundStyle(AppPalette.secondary) }
         ForEach(model.settings.excludedRoutes, id: \.self) { route($0) }
@@ -269,19 +305,30 @@ struct RouteTableView: View {
 }
 
 struct ShortcutsView: View {
+  static func actionTitle(_ action: String) -> String {
+    switch action {
+    case "connect": String(localized: "Connect")
+    case "disconnect": String(localized: "Disconnect")
+    case "toggle": String(localized: "Toggle")
+    case "status": String(localized: "Status")
+    default: action.capitalized
+    }
+  }
   @State private var copied: String?
   var body: some View {
     AppList {
       Section {
-        Text("In Apple Shortcuts, add a URL action with one of these links, followed by Open URLs. Opening a connection command brings Elarni to the foreground and uses your saved server.")
+        Text("In Shortcuts, add a URL action with one of these links, then Open URLs.")
         ForEach(["connect", "disconnect", "toggle", "status"], id: \.self) { action in
           Button {
             UIPasteboard.general.string = "elarni://\(action)"; copied = action
           } label: {
-            LabeledContent(action.capitalized) { Text(copied == action ? String(localized: "Copied") : "elarni://\(action)").font(.caption.monospaced()) }
-          }
+            LabeledContent {
+              Text(copied == action ? String(localized: "Copied") : "elarni://\(action)").font(.caption.monospaced())
+            } label: { Label(Self.actionTitle(action), systemImage: "doc.on.doc") }
+          }.appActionTint()
         }
-      } footer: { Text("Disconnect also cancels pending work and disables on-demand reconnect. Import links use the same importer as the clipboard. Subscriptions still request source approval when needed.") }
+      } footer: { Text("Disconnect also turns off On Demand reconnects. Imported subscriptions still ask for approval.") }
     }.navigationTitle("Shortcuts").navigationBarTitleDisplayMode(.inline)
   }
 }

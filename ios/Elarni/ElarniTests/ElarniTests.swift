@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 import CryptoKit
 import Security
@@ -3677,6 +3678,523 @@ final class ElarniTests: XCTestCase {
       try? await model.delete(group)
       throw error
     }
+  }
+
+  func testRecoveryTargetsAutomaticWithoutBackups() throws {
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://check.example/204", expectedStatus: 204, expectedBody: "")
+    let targets = AutomationConfiguration.resolvedTargets(ownAddress: false, typed: typed, saved: [], hasBackups: false)
+    XCTAssertEqual(targets, [AutomationConfiguration.defaultPrimaryTarget])
+    XCTAssertEqual(targets.map(\.id), ["primary"])
+    let cfg = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["n1"], targets: targets)
+    try cfg.validate()
+  }
+
+  func testRecoveryTargetsAutomaticWithBackups() throws {
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://check.example/204", expectedStatus: 204, expectedBody: "")
+    let targets = AutomationConfiguration.resolvedTargets(ownAddress: false, typed: typed, saved: [], hasBackups: true)
+    XCTAssertEqual(targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
+    XCTAssertEqual(targets.map(\.id), ["primary", "secondary"])
+    let cfg = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["n1", "n2"], targets: targets)
+    try cfg.validate()
+  }
+
+  func testRecoveryTargetsOwnAddressWithBackupsUsesCloudflareSecond() throws {
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://check.example/ok", expectedStatus: 200, expectedBody: "ok")
+    let withBackups = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [], hasBackups: true)
+    XCTAssertEqual(withBackups, [typed, AutomationConfiguration.defaultSecondaryTarget])
+    XCTAssertEqual(withBackups.map(\.id), ["primary", "secondary"])
+    try AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["n1", "n2"], targets: withBackups).validate()
+    let withoutBackups = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [], hasBackups: false)
+    XCTAssertEqual(withoutBackups, [typed])
+  }
+
+  func testRecoveryTargetsOwnAddressOnCloudflareUsesGstaticSecond() throws {
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://CP.CLOUDFLARE.COM./generate_204", expectedStatus: 204, expectedBody: "")
+    let targets = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [], hasBackups: true)
+    let expectedSecond = AutomationConfiguration.Target(id: "secondary", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
+    XCTAssertEqual(targets, [typed, expectedSecond])
+    XCTAssertEqual(targets.map(\.id), ["primary", "secondary"])
+    try AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["n1", "n2"], targets: targets).validate()
+  }
+
+  func testRecoveryTargetsKeepsSavedSecond() throws {
+    let savedFirst = AutomationConfiguration.Target(id: "primary", url: "https://first.example/ok", expectedStatus: 200, expectedBody: "")
+    let savedSecond = AutomationConfiguration.Target(id: "legacy", url: "https://second.example/ping", expectedStatus: 204, expectedBody: "pong")
+    let expectedKept = AutomationConfiguration.Target(id: "secondary", url: savedSecond.url, expectedStatus: savedSecond.expectedStatus, expectedBody: savedSecond.expectedBody)
+    let typed = AutomationConfiguration.Target(id: "primary", url: "https://updated.example/ok", expectedStatus: 200, expectedBody: "")
+    for hasBackups in [false, true] {
+      let targets = AutomationConfiguration.resolvedTargets(ownAddress: true, typed: typed, saved: [savedFirst, savedSecond], hasBackups: hasBackups)
+      XCTAssertEqual(targets, [typed, expectedKept])
+      XCTAssertNotNil(AutomationConfiguration.keptSecondaryTarget(typed: typed, saved: [savedFirst, savedSecond]))
+    }
+    // Saved automatic defaults do not count as a kept custom second target when switching to own address.
+    let fromDefaults = AutomationConfiguration.resolvedTargets(
+      ownAddress: true, typed: typed,
+      saved: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget],
+      hasBackups: false
+    )
+    XCTAssertEqual(fromDefaults, [typed])
+    XCTAssertNil(AutomationConfiguration.keptSecondaryTarget(typed: typed, saved: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]))
+  }
+
+  func testRecoveryTargetsDropsKeptSecondWhenHostMatchesTyped() throws {
+    let savedFirst = AutomationConfiguration.Target(id: "primary", url: "https://first.example/ok", expectedStatus: 204, expectedBody: "")
+    let savedSecond = AutomationConfiguration.Target(id: "secondary", url: "https://second.example/ping", expectedStatus: 204, expectedBody: "")
+    let matchingTyped = AutomationConfiguration.Target(id: "primary", url: "https://SECOND.EXAMPLE./new", expectedStatus: 204, expectedBody: "")
+    XCTAssertNil(AutomationConfiguration.keptSecondaryTarget(typed: matchingTyped, saved: [savedFirst, savedSecond]))
+    XCTAssertEqual(
+      AutomationConfiguration.resolvedTargets(ownAddress: true, typed: matchingTyped, saved: [savedFirst, savedSecond], hasBackups: false),
+      [matchingTyped]
+    )
+    XCTAssertEqual(
+      AutomationConfiguration.resolvedTargets(ownAddress: true, typed: matchingTyped, saved: [savedFirst, savedSecond], hasBackups: true),
+      [matchingTyped, AutomationConfiguration.defaultSecondaryTarget]
+    )
+  }
+
+  func testRecoveryTargetsLoadingMode() {
+    XCTAssertTrue(AutomationConfiguration.usesAutomaticTargets([]))
+    XCTAssertTrue(AutomationConfiguration.usesAutomaticTargets([AutomationConfiguration.defaultPrimaryTarget]))
+    XCTAssertTrue(AutomationConfiguration.usesAutomaticTargets([AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]))
+    let wrongStatus = AutomationConfiguration.Target(id: "primary", url: AutomationConfiguration.defaultPrimaryTarget.url, expectedStatus: 200, expectedBody: "")
+    let wrongBody = AutomationConfiguration.Target(id: "primary", url: AutomationConfiguration.defaultPrimaryTarget.url, expectedStatus: 204, expectedBody: "ok")
+    let custom = AutomationConfiguration.Target(id: "secondary", url: "https://custom.example/204", expectedStatus: 204, expectedBody: "")
+    XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([wrongStatus]))
+    XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([wrongBody]))
+    XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([custom]))
+    XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([AutomationConfiguration.defaultPrimaryTarget, custom]))
+  }
+
+  func testRecoveryDraftPreservesBackupWhenSelectionChanges() throws {
+    let saved = AutomationConfiguration(
+      enabled: true,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "B"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]
+    )
+    let available: Set<String> = ["A", "B"]
+    let draft = AutomationConfiguration.draftServers(from: saved)
+    XCTAssertEqual(draft, ["A", "B"])
+    XCTAssertEqual(AutomationConfiguration.activeBackups(from: draft, selectedID: "A", availableNodeIDs: available), ["B"])
+
+    // Selection moves from A to B while the editor is open (e.g. IOSAppModel.followCore).
+    XCTAssertEqual(AutomationConfiguration.activeBackups(from: draft, selectedID: "B", availableNodeIDs: available), ["A"])
+    let afterMove = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: true,
+      draftEdited: false,
+      draftServers: draft,
+      selectedID: "B",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: available,
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: saved.targets
+    )
+    XCTAssertEqual(afterMove.nodeIDs, ["B", "A"])
+    XCTAssertEqual(afterMove.policy, .orderedFallback)
+    XCTAssertEqual(afterMove.targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
+    try afterMove.validate()
+
+    // The plan's rows and the save share one list: a removed server and a Telegram proxy are in neither.
+    let withRemovedAndTelegram = ["A", "removed", "tg", "B"]
+    XCTAssertEqual(
+      AutomationConfiguration.activeBackups(from: withRemovedAndTelegram, selectedID: "A", availableNodeIDs: available),
+      ["B"]
+    )
+  }
+
+  func testRecoverySaveDisabledPreservesSavedWhenOnlySwitchChanged() throws {
+    let customFirst = AutomationConfiguration.Target(id: "primary", url: "https://first.example/ok", expectedStatus: 200, expectedBody: "")
+    let customSecond = AutomationConfiguration.Target(id: "secondary", url: "https://second.example/ok", expectedStatus: 204, expectedBody: "")
+    let saved = AutomationConfiguration(
+      enabled: true,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "removed"],
+      targets: [customFirst, customSecond]
+    )
+    // Derivation from the draft would drop "removed" and switch policy to .fixed; with only
+    // the enabled switch changed (`draftEdited: false`), saved nodeIDs, policy and targets stay unchanged.
+    let turnedOff = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: false,
+      draftEdited: false,
+      draftServers: ["A", "removed"],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A"],
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: saved.targets
+    )
+    XCTAssertFalse(turnedOff.enabled)
+    XCTAssertEqual(turnedOff.nodeIDs, ["A", "removed"])
+    XCTAssertEqual(turnedOff.policy, .orderedFallback)
+    XCTAssertEqual(turnedOff.targets, [customFirst, customSecond])
+    try turnedOff.validate()
+  }
+
+  func testRecoverySaveDisabledKeepsDraftEditsBeforeSwitchOff() throws {
+    let saved = AutomationConfiguration(
+      enabled: true,
+      policy: .fixed,
+      subscriptionID: "s1",
+      nodeIDs: ["A"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget]
+    )
+
+    // Added a backup before turning recovery off.
+    let withBackup = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: false,
+      draftEdited: true,
+      draftServers: ["A", "B"],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A", "B"],
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: saved.targets
+    )
+    XCTAssertFalse(withBackup.enabled)
+    XCTAssertEqual(withBackup.nodeIDs, ["A", "B"])
+    XCTAssertEqual(withBackup.policy, .orderedFallback)
+    XCTAssertEqual(withBackup.targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
+    try withBackup.validate()
+
+    // Changed to own address before turning recovery off.
+    let custom = AutomationConfiguration.Target(id: "primary", url: "https://check.example/ok", expectedStatus: 200, expectedBody: "ok")
+    let withOwnAddress = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: false,
+      draftEdited: true,
+      draftServers: ["A"],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A", "B"],
+      fastest: false,
+      ownAddress: true,
+      typedTarget: custom,
+      initialTargets: saved.targets
+    )
+    XCTAssertFalse(withOwnAddress.enabled)
+    XCTAssertEqual(withOwnAddress.nodeIDs, ["A"])
+    XCTAssertEqual(withOwnAddress.policy, .fixed)
+    XCTAssertEqual(withOwnAddress.targets, [custom])
+    try withOwnAddress.validate()
+
+    // Switched fastest on before turning recovery off.
+    let savedWithBackup = AutomationConfiguration(
+      enabled: true,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "B"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]
+    )
+    let withFastest = AutomationConfiguration.derived(
+      saved: savedWithBackup,
+      enabled: false,
+      draftEdited: true,
+      draftServers: ["A", "B"],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A", "B"],
+      fastest: true,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: savedWithBackup.targets
+    )
+    XCTAssertFalse(withFastest.enabled)
+    XCTAssertEqual(withFastest.nodeIDs, ["A", "B"])
+    XCTAssertEqual(withFastest.policy, .lowestLatency)
+    XCTAssertEqual(withFastest.targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
+    try withFastest.validate()
+  }
+
+  func testRecoverySwitchedOffWithAnUnusableAddressKeepsTheSavedChecks() throws {
+    let custom = AutomationConfiguration.Target(id: "primary", url: "https://check.example/ok", expectedStatus: 200, expectedBody: "ok")
+    let saved = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["A"], targets: [custom])
+    // "My own address" with the URL cleared, then the switch turned off.
+    let off = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: false,
+      draftEdited: true,
+      draftServers: [],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A"],
+      fastest: false,
+      ownAddress: true,
+      typedTarget: .init(id: "primary", url: "", expectedStatus: 200, expectedBody: "ok"),
+      initialTargets: saved.targets
+    )
+    XCTAssertFalse(off.enabled)
+    XCTAssertEqual(off.targets, [custom])
+    try off.validate()
+  }
+
+  func testRecoveryDraftIgnoresOldFixedServerAsBackup() throws {
+    let available: Set<String> = ["A", "B", "C"]
+
+    let savedFixed = AutomationConfiguration(
+      enabled: false,
+      policy: .fixed,
+      subscriptionID: "s1",
+      nodeIDs: ["A"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget]
+    )
+    let fixedDraft = AutomationConfiguration.draftServers(from: savedFixed)
+    XCTAssertEqual(fixedDraft, [])
+    XCTAssertEqual(AutomationConfiguration.activeBackups(from: fixedDraft, selectedID: "B", availableNodeIDs: ["A", "B"]), [])
+    let derivedFixed = AutomationConfiguration.derived(
+      saved: savedFixed,
+      enabled: true,
+      draftEdited: false,
+      draftServers: fixedDraft,
+      selectedID: "B",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: available,
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: savedFixed.targets
+    )
+    XCTAssertEqual(derivedFixed.policy, .fixed)
+    XCTAssertEqual(derivedFixed.nodeIDs, ["B"])
+    try derivedFixed.validate()
+
+    let savedFallback = AutomationConfiguration(
+      enabled: false,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "C"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]
+    )
+    let fallbackDraft = AutomationConfiguration.draftServers(from: savedFallback)
+    XCTAssertEqual(fallbackDraft, ["A", "C"])
+    let derivedFallback = AutomationConfiguration.derived(
+      saved: savedFallback,
+      enabled: true,
+      draftEdited: false,
+      draftServers: fallbackDraft,
+      selectedID: "B",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: available,
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: savedFallback.targets
+    )
+    XCTAssertEqual(derivedFallback.policy, .orderedFallback)
+    XCTAssertEqual(derivedFallback.nodeIDs, ["B", "A", "C"])
+    try derivedFallback.validate()
+  }
+
+  func testSubscriptionFetchDraftRules() {
+    let fromSaved = SubscriptionFetchDraft(source: ServerSubscription(raw: [
+      "id": "s1",
+      "fallbackHosts": ["a.example", "b.example"],
+      "fetchOptions": ["refreshHours": "12", "userAgent": "Custom", "httpHost": "mirror.example"],
+    ]))
+    XCTAssertTrue(fromSaved.ownRefresh)
+    XCTAssertEqual(fromSaved.refresh, "12")
+    XCTAssertEqual(fromSaved.advancedCount, 2)
+    XCTAssertTrue(fromSaved.valid)
+    XCTAssertEqual(fromSaved.options["refreshHours"] as? String, "12")
+    XCTAssertEqual(fromSaved.options["fallbackHosts"] as? [String], ["a.example", "b.example"])
+
+    let fromDefault = SubscriptionFetchDraft(source: ServerSubscription(raw: ["id": "s2"]))
+    XCTAssertFalse(fromDefault.ownRefresh)
+    XCTAssertTrue(fromDefault.valid)
+    XCTAssertEqual(fromDefault.advancedCount, 0)
+    XCTAssertEqual(fromDefault.options["fallbackHosts"] as? [String], [])
+    XCTAssertEqual(Array(fromDefault.options.keys), ["fallbackHosts"])
+
+    var draft = SubscriptionFetchDraft(ownRefresh: false, hosts: "one.example\n two.example \none.example", refresh: "6")
+    XCTAssertTrue(draft.valid)
+    XCTAssertNil(draft.options["refreshHours"])
+    XCTAssertEqual(draft.options["fallbackHosts"] as? [String], ["one.example", "two.example"])
+    XCTAssertEqual(draft.advancedCount, 0)
+
+    draft.ownRefresh = true
+    XCTAssertTrue(draft.valid)
+    XCTAssertEqual(draft.options["refreshHours"] as? String, "6")
+    for validHours in ["1", "168"] {
+      draft.refresh = validHours
+      XCTAssertTrue(draft.valid, validHours)
+    }
+    for invalidHours in ["", "0", "06", "169", "1.5"] {
+      draft.refresh = invalidHours
+      XCTAssertFalse(draft.valid, invalidHours)
+    }
+
+    draft.refresh = "6"
+    draft.agent = "Agent"
+    draft.address = "198.51.100.1"
+    draft.httpHost = "cdn.example"
+    draft.length = "10-20"
+    draft.interval = "5-10"
+    XCTAssertEqual(draft.advancedCount, 5)
+    let all = draft.options
+    XCTAssertEqual(all["userAgent"] as? String, "Agent")
+    XCTAssertEqual(all["connectAddress"] as? String, "198.51.100.1")
+    XCTAssertEqual(all["httpHost"] as? String, "cdn.example")
+    XCTAssertEqual(all["fragmentLength"] as? String, "10-20")
+    XCTAssertEqual(all["fragmentInterval"] as? String, "5-10")
+  }
+
+  func testDarkAccentContrastAndSurfaceLuminance() {
+    let light = UITraitCollection(userInterfaceStyle: .light)
+    let dark = UITraitCollection(userInterfaceStyle: .dark)
+    func srgb(_ color: UIColor) -> (Double, Double, Double) {
+      var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+      XCTAssertTrue(color.getRed(&r, green: &g, blue: &b, alpha: &a))
+      return (Double(r), Double(g), Double(b))
+    }
+    func hex(_ color: Color, _ traits: UITraitCollection) -> UInt32 {
+      let (r, g, b) = srgb(UIColor(color).resolvedColor(with: traits))
+      return (UInt32((r * 255).rounded()) << 16) | (UInt32((g * 255).rounded()) << 8) | UInt32((b * 255).rounded())
+    }
+    func luminance(_ color: UIColor) -> Double {
+      func linear(_ c: Double) -> Double { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+      let (r, g, b) = srgb(color)
+      return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+    func contrast(_ a: UIColor, _ b: UIColor) -> Double {
+      let l1 = luminance(a), l2 = luminance(b)
+      return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+    let brand: [String: UInt32] = [
+      "evergreen": 0x284d42, "teal": 0x006b60, "purple": 0x5546e8, "orange": 0x8c5000, "blue": 0x006ef0
+    ]
+    XCTAssertEqual(Set(AppPalette.accentNames), Set(brand.keys))
+    XCTAssertEqual(hex(AppPalette.onAccent, light), 0xffffff)
+    XCTAssertEqual(hex(AppPalette.onAccent, dark), 0xffffff)
+    let white = AppPalette.uiColor(0xffffff)
+    let darkCard = AppPalette.uiColor(0x25272c)
+    let darkPage = AppPalette.uiColor(0x18191c)
+    for name in AppPalette.accentNames {
+      let entry = AppPalette.accentHex(name)
+      let expectedLight = brand[name]!
+      XCTAssertEqual(entry.light, expectedLight, name)
+      XCTAssertEqual(hex(appFill(name), light), expectedLight, name)
+      XCTAssertEqual(hex(appTint(name), light), expectedLight, name)
+      XCTAssertEqual(hex(appFill(name), dark), entry.darkFill, name)
+      XCTAssertEqual(hex(appTint(name), dark), entry.darkTint, name)
+      XCTAssertGreaterThanOrEqual(contrast(white, AppPalette.uiColor(entry.darkFill)), 4.5, "\(name) darkFill")
+      XCTAssertGreaterThanOrEqual(contrast(AppPalette.uiColor(entry.darkTint), darkCard), 4.5, "\(name) darkTint on card")
+      XCTAssertGreaterThanOrEqual(contrast(AppPalette.uiColor(entry.darkTint), darkPage), 4.5, "\(name) darkTint on page")
+    }
+    XCTAssertEqual(AppPalette.accentHex("unknown"), AppPalette.accentHex("blue"))
+    XCTAssertEqual(hex(appFill("unknown"), dark), hex(appFill("blue"), dark))
+    XCTAssertEqual(hex(appTint("unknown"), dark), hex(appTint("blue"), dark))
+    XCTAssertEqual(hex(AppPalette.surface, dark), 0x25272c)
+    XCTAssertEqual(hex(AppPalette.inset, dark), 0x18191c)
+    XCTAssertGreaterThan(luminance(UIColor(AppPalette.surface).resolvedColor(with: dark)),
+                         luminance(UIColor(AppPalette.inset).resolvedColor(with: dark)))
+    XCTAssertGreaterThan(luminance(UIColor(AppPalette.surface).resolvedColor(with: light)),
+                         luminance(UIColor(AppPalette.inset).resolvedColor(with: light)))
+  }
+
+  func testOnlyADeniedCameraOffersSettings() {
+    let denied = QRScannerView.accessFailure(.denied)
+    XCTAssertTrue(denied.openSettings)
+    XCTAssertEqual(denied.message, "Allow camera access in Settings to scan a QR code, or import an image.")
+    for status in [AVAuthorizationStatus.restricted, .notDetermined] {
+      let failure = QRScannerView.accessFailure(status)
+      XCTAssertFalse(failure.openSettings)
+      XCTAssertEqual(failure.message, "The camera is unavailable. Import a QR image instead.")
+    }
+  }
+
+  func testGeofileStatusUpdatedAndStoreFallbacks() throws {
+    XCTAssertEqual(RoutingProfile.geofileStatusText(nil), "Not downloaded")
+    XCTAssertEqual(RoutingProfile.geofileStatusText("pending"), "Pending")
+    XCTAssertEqual(RoutingProfile.geofileStatusText("ready"), "Ready")
+    XCTAssertEqual(RoutingProfile.geofileStatusText("failed"), "Failed")
+    XCTAssertEqual(RoutingProfile.geofileStatusText("custom-state"), "custom-state")
+
+    XCTAssertEqual(RoutingProfile.geofileSourceText(nil), "Not configured")
+    XCTAssertEqual(RoutingProfile.geofileSourceText(""), "Not configured")
+    XCTAssertEqual(RoutingProfile.geofileSourceText("https://example.com/geoip.dat"), "https://example.com/geoip.dat")
+
+    var format = Date.FormatStyle(date: .abbreviated, time: .shortened, locale: Locale(identifier: "en_US_POSIX"))
+    format.timeZone = TimeZone(secondsFromGMT: 0)!
+    let expected = format.format(Date(timeIntervalSince1970: 1_796_653_800)) // 2026-12-07T14:30:00Z
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText(nil, format: format), "Never")
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText("", format: format), "Never")
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText("2026-12-07T14:30:00Z", format: format), expected)
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText("2026-12-07T14:30:00.500Z", format: format), expected)
+    XCTAssertNotEqual(RoutingProfile.geofileUpdatedText("2026-12-07T14:30:00Z", format: format), "2026-12-07T14:30:00Z")
+    XCTAssertEqual(RoutingProfile.geofileUpdatedText("not-a-date", format: format), "not-a-date")
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-geofile-fallbacks-\(UUID())", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try RoutingStore(directory: dir)
+    _ = try store.importContent("{\"Name\":\"Empty\",\"GlobalProxy\":true}", selectedSubscriptionID: nil)
+    let profile = try XCTUnwrap((store.snapshot()["profiles"] as? [[String: Any]])?.first)
+    let files = try XCTUnwrap(profile["geofiles"] as? [[String: Any]])
+    XCTAssertEqual(files.count, 2)
+    for file in files {
+      XCTAssertNil(file["source"] as? String)
+      XCTAssertNil(file["updatedAt"] as? String)
+    }
+  }
+
+  func testLocalizedActionTitles() {
+    XCTAssertEqual(ShortcutsView.actionTitle("connect"), "Connect")
+    XCTAssertEqual(ShortcutsView.actionTitle("disconnect"), "Disconnect")
+    XCTAssertEqual(ShortcutsView.actionTitle("toggle"), "Toggle")
+    XCTAssertEqual(ShortcutsView.actionTitle("status"), "Status")
+    XCTAssertEqual(ShortcutsView.actionTitle("custom"), "Custom")
+
+    XCTAssertEqual(SubscriptionDetailView.actionTitle("support"), "Support")
+    XCTAssertEqual(SubscriptionDetailView.actionTitle("account"), "Account")
+    XCTAssertEqual(SubscriptionDetailView.actionTitle("billing"), "Billing")
+  }
+
+  func testNetworkPathInterfaceNamesAndLocalizedSort() {
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.wifi), "Wi-Fi")
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.cellular), "Cellular")
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.wiredEthernet), "Wired")
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.loopback), "Loopback")
+    XCTAssertEqual(IOSAppModel.interfaceTypeName(.other), "Other")
+
+    let info = ["Constrained": "Нет", "Expensive": "Нет", "Interfaces": "Wi-Fi (en0)", "Status": "Доступно"]
+    let russian = ["Constrained": "Экономия данных", "Expensive": "Платная сеть", "Interfaces": "Интерфейсы", "Status": "Состояние"]
+    let rows = SystemInformationView.sortedNetworkInfo(info) { russian[$0] ?? $0 }
+    XCTAssertEqual(rows.map(\.id), ["Interfaces", "Expensive", "Status", "Constrained"])
+    XCTAssertEqual(rows.map(\.label), ["Интерфейсы", "Платная сеть", "Состояние", "Экономия данных"])
+  }
+
+  func testHomeServerCountTextInlineSeparator() {
+    XCTAssertEqual(HomeView.serverCountText(1, inline: true), "· 1 server")
+    XCTAssertEqual(HomeView.serverCountText(1, inline: false), "1 server")
+    XCTAssertEqual(HomeView.serverCountText(3, inline: true), "· 3 servers")
+    XCTAssertEqual(HomeView.serverCountText(3, inline: false), "3 servers")
+  }
+
+  func testServerSecurityLabelMapping() {
+    XCTAssertEqual(ServerDetailView.securityLabel(""), "None")
+    XCTAssertEqual(ServerDetailView.securityLabel("none"), "None")
+    XCTAssertEqual(ServerDetailView.securityLabel("None"), "None")
+    XCTAssertEqual(ServerDetailView.securityLabel("tls"), "TLS")
+    XCTAssertEqual(ServerDetailView.securityLabel("TLS"), "TLS")
+    XCTAssertEqual(ServerDetailView.securityLabel("reality"), "REALITY")
+    XCTAssertEqual(ServerDetailView.securityLabel("REALITY"), "REALITY")
+    XCTAssertEqual(ServerDetailView.securityLabel("encrypted"), "encrypted")
+    XCTAssertEqual(ServerDetailView.securityLabel("xtls"), "xtls")
+  }
+
+  func testNetworkPathGatewaysEmptyFallback() {
+    XCTAssertEqual(IOSAppModel.gatewaysText([]), "None")
+    let gateway = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+    XCTAssertEqual(IOSAppModel.gatewaysText([gateway]), "\(gateway)")
   }
 }
 
