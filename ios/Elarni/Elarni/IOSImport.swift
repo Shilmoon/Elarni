@@ -210,6 +210,13 @@ struct ShareView: View {
 }
 
 struct QRScannerView: View {
+  static var cameraUnavailable: String { String(localized: "The camera is unavailable. Import a QR image instead.") }
+  /// Only a denial is something the user can change in Settings; a restricted camera is not.
+  static func accessFailure(_ status: AVAuthorizationStatus) -> (message: String, openSettings: Bool) {
+    status == .denied
+      ? (String(localized: "Allow camera access in Settings to scan a QR code, or import an image."), true)
+      : (cameraUnavailable, false)
+  }
   let completion: (String) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var message: String?
@@ -287,7 +294,10 @@ private final class ScannerController: UIViewController, AVCaptureMetadataOutput
     AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
       DispatchQueue.main.async {
         guard let self, !self.stopped else { return }
-        guard allowed else { self.onMessage?(String(localized: "Allow camera access in Settings to scan a QR code, or import an image."), true); return }
+        guard allowed else {
+          let failure = QRScannerView.accessFailure(AVCaptureDevice.authorizationStatus(for: .video))
+          self.onMessage?(failure.message, failure.openSettings); return
+        }
         self.configure()
       }
     }
@@ -303,7 +313,7 @@ private final class ScannerController: UIViewController, AVCaptureMetadataOutput
       let layer = AVCaptureVideoPreviewLayer(session: session); layer.videoGravity = .resizeAspectFill
       layer.frame = view.bounds; view.layer.addSublayer(layer); preview = layer
       queue.async { [session] in session.startRunning() }
-    } catch { onMessage?(String(localized: "The camera is unavailable. Import a QR image instead."), false) }
+    } catch { onMessage?(QRScannerView.cameraUnavailable, false) }
   }
   override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); preview?.frame = view.bounds }
   func stop() { stopped = true; queue.async { [session] in session.stopRunning() } }

@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 import CryptoKit
 import Security
@@ -3676,6 +3677,17 @@ final class ElarniTests: XCTestCase {
       try? await model.saveSettings(previous)
       try? await model.delete(group)
       throw error
+    }
+  }
+
+  func testOnlyADeniedCameraOffersSettings() {
+    let denied = QRScannerView.accessFailure(.denied)
+    XCTAssertTrue(denied.openSettings)
+    XCTAssertEqual(denied.message, "Allow camera access in Settings to scan a QR code, or import an image.")
+    for status in [AVAuthorizationStatus.restricted, .notDetermined] {
+      let failure = QRScannerView.accessFailure(status)
+      XCTAssertFalse(failure.openSettings)
+      XCTAssertEqual(failure.message, "The camera is unavailable. Import a QR image instead.")
     }
   }
 
