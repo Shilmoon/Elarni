@@ -2548,6 +2548,12 @@ class AndroidUIE2E {
         try {
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("Advanced")
+            // A flipped switch alone shows no Save bar while it waits to save itself.
+            autoApplyMillis = 60_000
+            click("Multiplexing"); ui.waitForIdle()
+            ui.onNodeWithText("Save").assertDoesNotExist()
+            click("Multiplexing")
+            autoApplyMillis = 100
             editSetting("Idle timeout (seconds)", "${idle + 60}")
             click("Multiplexing")
             ui.waitUntil(5000) { snapshot().settings.getBoolean("muxEnabled") }

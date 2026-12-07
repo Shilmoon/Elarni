@@ -281,8 +281,9 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
         }
     }
     val flipped = rememberAutoApply(activity) { apply(switchesOnly = true) }
-    val dirty = values.keys.any(::edited)
-    SaveOnLeave(activity, dirty) { move -> apply(switchesOnly = false, move = move) }
+    SaveOnLeave(activity, values.keys.any(::edited)) { move -> apply(switchesOnly = false, move = move) }
+    // A flipped switch saves itself after its pause; the bar is for what is typed or picked.
+    val typed = values.keys.any { key -> edited(key) && fields.none { it.key == key && it.initial is Boolean } }
     @Composable fun toggle(item: SettingField) = SettingsSwitch(item.title, saved.optBoolean(item.key), item.detail, enabled = !busy) {
         activity.runShown("settings", obj("settings" to obj(item.key to it)))
         if (item.key == "connectOnUntrustedWiFi" && it && !WiFiRule.namesAllowed(activity)) activity.allowWiFiNames()
@@ -333,7 +334,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             item.key in listOf("fragmentPackets", "fragmentLength", "fragmentInterval") && values["fragmentationEnabled"] != "true" ||
             section == "Server tests" && item.key in listOf("probeMethod", "probeVariant", "probeURL", "probeExpectedStatus", "probeExpectedBody") && values["probeMode"] != "proxy") }
     Column(Modifier.fillMaxSize()) {
-    SettingsColumn(Modifier.weight(1f), bottomPadding = if (dirty) 24.dp else 100.dp) {
+    SettingsColumn(Modifier.weight(1f), bottomPadding = if (typed) 24.dp else 100.dp) {
         if (section == "General") SettingsGroup(tr(R.string.connection_2)) {
             SettingsTile(tr(R.string.connection_recovery), if (catalog.data.mapObject("automation").optBoolean("enabled")) tr(R.string.on) else tr(R.string.off)) { navigate("automation", "") }
             SettingsTile(tr(R.string.run_in_the_background), if (batteryExempt) tr(R.string.allowed) else tr(R.string.android_may_stop_the_vpn_while),
@@ -421,7 +422,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                 dismissButton = { TextButton({ askOpenProxy = false }) { Text(tr(R.string.cancel)) } })
         }
     }
-    if (dirty) SaveBar(busy, done) { apply(switchesOnly = false) }
+    if (typed) SaveBar(busy, done) { apply(switchesOnly = false) }
     }
 }
 
@@ -1028,6 +1029,8 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     }
     val dirty = listOf(enabled, policy, selected, targetsJSON).toString() != opened
     SaveOnLeave(activity, dirty) { move -> save(move) }
+    // The switch saves itself after its pause; the bar is for the rest of the page.
+    val typed = dirty && listOf(!enabled, policy, selected, targetsJSON).toString() != opened
     Column(Modifier.fillMaxSize()) {
     FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
         ToggleField(tr(R.string.enable_automatic_selection), enabled) { enabled = it; flipped() }
@@ -1067,7 +1070,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
         }
         if (targets.size < 2) TextButton({ setTargets(targets + obj("id" to newId(), "url" to "", "expectedStatus" to 204, "expectedBody" to "").toString()) }) { Text(tr(R.string.add_target)) }
     }
-    if (dirty) SaveBar(busy, done) { save() }
+    if (typed) SaveBar(busy, done) { save() }
     }
 }
 
