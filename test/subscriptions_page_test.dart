@@ -233,13 +233,12 @@ void main() {
 
   for (final size in const [Size(1200, 900), Size(500, 800)]) {
     testWidgets(
-      'the toolbar controls keep their theme heights in $size',
+      'the search field is as tall as the buttons beside it in $size',
       (tester) async {
         await openPage(tester, size: size);
         final search = tester.getSize(
           find.byKey(const PageStorageKey('subscription-search:daily')),
         );
-        expect(search.height, 40);
         for (final key in const [
           Key('subscription-favorites'),
           Key('subscription-sort'),
@@ -247,7 +246,7 @@ void main() {
         ]) {
           expect(
             tester.getSize(find.byKey(key)).height,
-            36,
+            search.height,
             reason: '$key',
           );
         }

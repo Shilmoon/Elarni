@@ -81,7 +81,8 @@ ThemeData elarniTheme({
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        minimumSize: const Size(44, 36),
+        minimumSize: const Size(44, 40),
+        padding: const EdgeInsets.symmetric(horizontal: 16),
         shape: shape,
         textStyle: base.textTheme.labelLarge?.copyWith(
           fontSize: 14,
@@ -91,7 +92,8 @@ ThemeData elarniTheme({
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        minimumSize: const Size(44, 36),
+        minimumSize: const Size(44, 40),
+        padding: const EdgeInsets.symmetric(horizontal: 16),
         shape: shape,
         foregroundColor: scheme.onSurface,
         backgroundColor: scheme.surfaceContainerLow,
@@ -104,7 +106,7 @@ ThemeData elarniTheme({
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
-        minimumSize: const Size(44, 36),
+        minimumSize: const Size(44, 40),
         shape: shape,
         textStyle: base.textTheme.labelLarge?.copyWith(
           fontSize: 14,
