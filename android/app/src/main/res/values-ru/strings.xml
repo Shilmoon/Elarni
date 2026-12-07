@@ -206,7 +206,7 @@
     <string name="ip_preference">Предпочтение IP</string>
     <string name="use_app_default">Как в приложении</string>
     <string name="automatic">Автоматически</string>
-    <string name="selected_server">Выбранный сервер</string>
+    <string name="selected">Выбран</string>
     <string name="use_server">Выбрать сервер</string>
     <string name="open_in_telegram">Открыть в Telegram</string>
     <string name="favorite">Избранное</string>
@@ -360,10 +360,13 @@
     <string name="import_action">Импорт</string>
     <string name="import_this_link">Импортировать эту ссылку?</string>
     <string name="a_link_wants_to_add_profiles">Ссылка хочет добавить профили в Elarni.</string>
-    <string name="connecting_needs_a_chosen_server_and">Для подключения нужен выбранный сервер, а для системного VPN — разрешение на VPN, выданное в Elarni. В режиме локального прокси Android может отклонить команду подключения, отправленную, пока Elarni работает в фоне.</string>
-    <string name="receiver_com_elarni_remotecontrol_with_the">"получателю com.elarni.RemoteControl, с действием com.elarni.action.CONNECT, com.elarni.action.DISCONNECT или com.elarni.action.TOGGLE и строковым extra key, равным ключу управления под этим переключателем. Broadcast без текущего ключа игнорируется. "</string>
-    <string name="with_let_other_apps_control_the">"Если в «Настройки › Общие» включено «Разрешить другим приложениям управлять подключением», приложения вроде Tasker могут отправить явный broadcast пакету %1$s, "</string>
-    <string name="automation_apps">Приложения автоматизации</string>
+    <string name="automation_apps">Для приложений автоматизации (Tasker и другие)</string>
+    <string name="automation_apps_footer">Нужно включить «Разрешить другим приложениям управлять подключением» в «Общих». Ключ управления передаётся в строковом extra «key».</string>
+    <string name="package_name">Пакет</string>
+    <string name="receiver">Получатель</string>
+    <string name="connect_action">Действие: подключить</string>
+    <string name="disconnect_action">Действие: отключить</string>
+    <string name="toggle_action">Действие: переключить</string>
     <string name="copy_connect_link">Копировать ссылку подключения</string>
     <string name="copy_disconnect_link">Копировать ссылку отключения</string>
     <string name="copy_toggle_link">Копировать ссылку переключения</string>

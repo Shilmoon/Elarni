@@ -77,21 +77,25 @@ import org.json.JSONObject
 @Composable fun SettingsColumn(content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
+@Composable fun SectionHeading(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
 @Composable fun SettingsGroup(title: String = "", footer: String = "", content: @Composable ColumnScope.() -> Unit) {
     Column {
-        if (title.isNotEmpty()) Text(title, Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp).semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (title.isNotEmpty()) SectionHeading(title, Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp))
         // The group's clip rounds only the outer corners of its first and last tiles.
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)), verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
         if (footer.isNotEmpty()) Text(footer, Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 @Composable fun SettingsTile(title: String, summary: String = "", icon: String = "", enabled: Boolean = true, titleColor: Color = MaterialTheme.colorScheme.onSurface,
-    modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp), trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
+    iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp),
+    trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
     val alpha = if (enabled) 1f else 0.38f
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-        .then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else modifier)
+        .then(modifier).then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (icon.isNotEmpty()) RouteIcon(icon, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
+        if (icon.isNotEmpty()) RouteIcon(icon, color = iconColor.copy(alpha = alpha))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor.copy(alpha = alpha))
             if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
@@ -99,6 +103,11 @@ import org.json.JSONObject
         }
         trailing?.invoke()
     }
+}
+@Composable fun ActionTile(title: String, icon: String, summary: String = "", enabled: Boolean = true, destructive: Boolean = false,
+    modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
+    val tint = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+    SettingsTile(title, summary, icon, enabled, tint, tint, modifier, trailing = trailing, below = below, onClick = onClick)
 }
 // A group drawn one lazy-list row at a time: each row rounds only the group's outer corners, as SettingsGroup's clip does.
 fun segmentShape(index: Int, count: Int): Shape {
@@ -348,7 +357,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     tr(R.string.android_manages_this_turn_on_always)).joinToString(" · "),
                     trailing = { TextButton({ activity.vpnSettings() }) { Text(tr(R.string.open)) } })
             }
-            if (section == "Server tests") SettingsTile(tr(R.string.open_server_list), onClick = openServers)
+            if (section == "Server tests") ActionTile(tr(R.string.open_server_list), "list", onClick = openServers)
         }
         if (section == "General") SettingsGroup(tr(R.string.updates), tr(R.string.elarni_reads_this_address_once_a)) {
             fields.filter { it.key == "updateFeedURL" }.forEach { field(it) }
@@ -939,10 +948,10 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     SecureWindow(activity)
     var password by rememberDraft(activity, "backup-password") { "" }; var repeat by rememberDraft(activity, "backup-repeat") { "" }; var error by remember { mutableStateOf<String?>(null) }
     FormColumn {
-        Text(if (restore) tr(R.string.restore_replaces_this_device_s_subscriptions) else tr(R.string.the_encrypted_backup_contains_subscriptions_servers))
+        Text(if (restore) tr(R.string.restore_replaces_this_device_s_subscriptions) else tr(R.string.the_encrypted_backup_contains_subscriptions_servers), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.backup_password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
         if (!restore) OutlinedTextField(repeat, { repeat = it }, label = { Text(tr(R.string.repeat_password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-        Text(tr(R.string.use_at_least_12_characters), style = MaterialTheme.typography.bodySmall)
+        Text(tr(R.string.use_at_least_12_characters), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         EditorActions(busy, done, {
             if (!restore && password != repeat) error = tr(R.string.the_passwords_do_not_match)
@@ -1010,7 +1019,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
         ToggleField(tr(R.string.enable_automatic_selection), enabled) { enabled = it; flipped() }
         ChoiceField(tr(R.string.policy), policy, listOf("fixed", "orderedFallback", "lowestLatency"), listOf(tr(R.string.keep_selected_server), tr(R.string.ordered_fallback), tr(R.string.lowest_latency))) { policy = it }
         Text(tr(R.string.allowed_servers_listed_in_fallback_order), style = MaterialTheme.typography.titleMedium)
-        Text(tr(R.string.servers_may_come_from_any_subscription), style = MaterialTheme.typography.bodySmall)
+        Text(tr(R.string.servers_may_come_from_any_subscription), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         val listed = chosen.toSet()
         chosen.forEachIndexed { position, id ->
             Row(Modifier.toggleable(true, role = Role.Checkbox) { selected = chosen - id }, verticalAlignment = Alignment.CenterVertically) {
@@ -1076,7 +1085,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
             // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
             val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
             Text("${node?.string("name") ?: tr(R.string.server_word)}: $outcome")
-            Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall)
+            Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

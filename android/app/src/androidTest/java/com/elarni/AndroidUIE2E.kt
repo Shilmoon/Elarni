@@ -843,7 +843,10 @@ class AndroidUIE2E {
                 .put("targets", JSONArray(listOf(obj("id" to "ui-health", "url" to "http://127.0.0.1:${endpoint.localPort}/health", "expectedStatus" to 200, "expectedBody" to ""))))))
             ui.onNodeWithContentDescription("Server actions").performClick()
             ui.onNodeWithText("Details").performClick()
-            click(if (snapshot().selected == visible) "Selected server" else "Use server")
+            if (snapshot().selected == visible) {
+                ui.onNodeWithText("Selected").assertExists()
+                ui.onNodeWithContentDescription("Back").performClick()
+            } else click("Use server")
             ui.onNodeWithContentDescription("Test visible servers").assertExists()
             assertEquals(visible, snapshot().selected)
             val recovery = snapshot().data.mapObject("automation")
@@ -2443,9 +2446,12 @@ class AndroidUIE2E {
         ui.onNodeWithText(snapshot().data.string("externalControlKey")).assertExists()
         click("Hide")
         ui.onNodeWithText(snapshot().data.string("externalControlKey")).assertDoesNotExist()
-        // Shortcuts names what an automation app sends.
+        // Shortcuts names what an automation app sends, including the masked control key while on.
         click("Shortcuts")
-        ui.onNode(hasText("com.elarni.action.CONNECT", substring = true) and hasText(ui.activity.packageName, substring = true)).assertExists()
+        ui.onNodeWithText(ui.activity.packageName).assertExists()
+        ui.onNodeWithText("com.elarni.action.CONNECT").assertExists()
+        ui.onNode(hasText("Control key") and hasText("••••••••")).assertExists()
+        ui.onNodeWithText(snapshot().data.string("externalControlKey")).assertDoesNotExist()
     }
 
     @Test fun untrustedWiFiKeepsTrustedNamesAndAsksForLocation() {
