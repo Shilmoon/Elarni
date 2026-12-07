@@ -725,6 +725,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get backToApps => 'Back to apps';
 
   @override
+  String get backToAddApps => 'Back to Add apps';
+
+  @override
   String get routingProfileJson => 'Routing profile JSON';
 
   @override
@@ -1136,9 +1139,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get appListUnavailable =>
       'The app list is unavailable. Choose an app file or edit executable rules.';
-
-  @override
-  String get closeAppChooser => 'Close app chooser';
 
   @override
   String get localProxyEllipsis => 'Local proxy…';
@@ -1788,7 +1788,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get routeTableHelp => 'Current numeric IPv4 and IPv6 routes.';
 
   @override
-  String get openServerList => 'Open server list';
+  String get serverList => 'Server list';
+
+  @override
+  String get runTestsThere => 'Run the tests there';
 
   @override
   String get expectedBodyHelp =>

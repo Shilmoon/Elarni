@@ -599,6 +599,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   // profiles, else 1 per-app routing, 2 the network routes, 3 a profile's
   // editor ([_routingEditing]).
   int? _routingTab;
+  bool _perAppSubView = false;
   // The profile the editor view shows, and the view it goes back to.
   _RoutingEditing? _routingEditing;
   // The profile the Routing page shows, picked to look at; null shows the
@@ -973,6 +974,9 @@ class _ElarniHomeState extends State<ElarniHome> {
         if (mounted) setState(() => _perAppDraft!.reset(_perAppSettings));
       },
       onShowNetworkRoutes: () => unawaited(_openRoutingTab(2)),
+      onSubView: (open) {
+        if (_perAppSubView != open) setState(() => _perAppSubView = open);
+      },
     );
     // The rules are those of the chosen server's subscription.
     final routedGroup = _selectedNode == null ? null : _selectedSubscription;
@@ -1050,13 +1054,16 @@ class _ElarniHomeState extends State<ElarniHome> {
       children: [
         Align(
           alignment: AlignmentDirectional.centerStart,
-          child: ElarniHelpLabel(
-            l10n.networkRoutes,
-            // Windows and Linux use the routes in one connection mode only.
-            help: widget.desktopCore
-                ? '${l10n.networkRoutesHelp} '
-                      '${l10n.networkRoutesInMode(l10n.systemWideVpn)}'
-                : l10n.networkRoutesHelp,
+          child: DefaultTextStyle.merge(
+            style: elarniTitleStyle(context),
+            child: ElarniHelpLabel(
+              l10n.networkRoutes,
+              // Windows and Linux use the routes in one connection mode only.
+              help: widget.desktopCore
+                  ? '${l10n.networkRoutesHelp} '
+                        '${l10n.networkRoutesInMode(l10n.systemWideVpn)}'
+                  : l10n.networkRoutesHelp,
+            ),
           ),
         ),
         const SizedBox(height: 8),
@@ -1962,97 +1969,89 @@ class _ElarniHomeState extends State<ElarniHome> {
         ),
       ],
       SettingsCategory.ping: () => [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            ElarniSelect<String>(
-              isExpanded: true,
-              label: l10n.testType,
-              value: _pingProtocol,
+        ElarniSelectTile(
+          title: Text(l10n.testType),
+          trailing: ElarniSelect<String>(
+            value: _pingProtocol,
+            items: <DropdownMenuItem<String>>[
+              DropdownMenuItem(
+                value: 'proxy',
+                child: Text(l10n.testThroughProxy),
+              ),
+              DropdownMenuItem(value: 'tcp', child: Text(l10n.directTcp)),
+              DropdownMenuItem(value: 'icmp', child: Text(l10n.directIcmp)),
+            ],
+            onChanged: _pingControlsDisabled
+                ? null
+                : (value) {
+                    setState(() => _pingProtocol = value!);
+                    _savePingSettings();
+                  },
+          ),
+        ),
+        if (_pingProtocol == 'proxy') ...[
+          ElarniSelectTile(
+            title: Text(l10n.httpMethod),
+            trailing: ElarniSelect<String>(
+              value: _pingMethod,
+              items: <DropdownMenuItem<String>>[
+                DropdownMenuItem(value: 'GET', child: Text(l10n.proxyGet)),
+                DropdownMenuItem(value: 'HEAD', child: Text(l10n.proxyHead)),
+              ],
+              onChanged: _pingControlsDisabled || _pingProtocol != 'proxy'
+                  ? null
+                  : (value) {
+                      setState(() => _pingMethod = value!);
+                      _savePingSettings();
+                    },
+            ),
+          ),
+          ElarniSelectTile(
+            title: Text(l10n.testMode),
+            trailing: ElarniSelect<String>(
+              value: _pingMode,
               items: <DropdownMenuItem<String>>[
                 DropdownMenuItem(
-                  value: 'proxy',
-                  child: Text(l10n.testThroughProxy),
+                  value: 'default',
+                  child: Text(l10n.testModeDefault),
                 ),
-                DropdownMenuItem(value: 'tcp', child: Text(l10n.directTcp)),
-                DropdownMenuItem(value: 'icmp', child: Text(l10n.directIcmp)),
+                DropdownMenuItem(
+                  value: 'double',
+                  child: Text(l10n.testModeDouble),
+                ),
+                DropdownMenuItem(
+                  value: 'keepalive',
+                  child: Text('Keep-alive'),
+                ),
               ],
-              onChanged: _pingControlsDisabled
+              onChanged: _pingControlsDisabled || _pingProtocol != 'proxy'
                   ? null
                   : (value) {
-                      setState(() => _pingProtocol = value!);
+                      setState(() => _pingMode = value!);
                       _savePingSettings();
                     },
             ),
-            const SizedBox(height: 12),
-            if (_pingProtocol == 'proxy') ...[
-              ElarniSelect<String>(
-                isExpanded: true,
-                label: l10n.httpMethod,
-                value: _pingMethod,
-                items: <DropdownMenuItem<String>>[
-                  DropdownMenuItem(value: 'GET', child: Text(l10n.proxyGet)),
-                  DropdownMenuItem(value: 'HEAD', child: Text(l10n.proxyHead)),
-                ],
-                onChanged:
-                    _pingControlsDisabled ||
-                        _pingProtocol != 'proxy'
-                    ? null
-                    : (value) {
-                        setState(() => _pingMethod = value!);
-                        _savePingSettings();
-                      },
-              ),
-              const SizedBox(height: 12),
-              ElarniSelect<String>(
-                isExpanded: true,
-                label: l10n.testMode,
-                value: _pingMode,
-                items: <DropdownMenuItem<String>>[
-                  DropdownMenuItem(
-                    value: 'default',
-                    child: Text(l10n.testModeDefault),
+          ),
+        ],
+        ElarniSelectTile(
+          title: Text(l10n.timeout),
+          trailing: ElarniSelect<int>(
+            value: _pingTimeout,
+            items: DesktopIntegration.pingTimeouts
+                .map(
+                  (value) => DropdownMenuItem<int>(
+                    value: value,
+                    child: Text(l10n.secondsTimeout(value)),
                   ),
-                  DropdownMenuItem(
-                    value: 'double',
-                    child: Text(l10n.testModeDouble),
-                  ),
-                  DropdownMenuItem(
-                    value: 'keepalive',
-                    child: Text('Keep-alive'),
-                  ),
-                ],
-                onChanged:
-                    _pingControlsDisabled ||
-                        _pingProtocol != 'proxy'
-                    ? null
-                    : (value) {
-                        setState(() => _pingMode = value!);
-                        _savePingSettings();
-                      },
-              ),
-              const SizedBox(height: 12),
-            ],
-            ElarniSelect<int>(
-              isExpanded: true,
-              label: l10n.timeout,
-              value: _pingTimeout,
-              items: DesktopIntegration.pingTimeouts
-                  .map(
-                    (value) => DropdownMenuItem<int>(
-                      value: value,
-                      child: Text(l10n.secondsTimeout(value)),
-                    ),
-                  )
-                  .toList(growable: false),
-              onChanged: _pingControlsDisabled
-                  ? null
-                  : (value) {
-                      setState(() => _pingTimeout = value!);
-                      _savePingSettings();
-                    },
-            ),
-          ],
+                )
+                .toList(growable: false),
+            onChanged: _pingControlsDisabled
+                ? null
+                : (value) {
+                    setState(() => _pingTimeout = value!);
+                    _savePingSettings();
+                  },
+          ),
         ),
         if (_pingProtocol == 'proxy') ...[
           section(l10n.httpRequest),
@@ -2091,20 +2090,18 @@ class _ElarniHomeState extends State<ElarniHome> {
           ),
           const SizedBox(height: 8),
         ],
-        const SizedBox(height: 16),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: OutlinedButton(
-            onPressed: () => setState(() => _page = DesktopPage.home),
-            child: Text(l10n.openServerList),
-          ),
+        action(
+          title: Text(l10n.serverList),
+          subtitle: Text(l10n.runTestsThere),
+          label: l10n.open,
+          onPressed: () => setState(() => _page = DesktopPage.home),
         ),
       ],
     };
     // As the shell and the settings, a narrow window keeps its width for content.
     Widget pageList(
       String key,
-      String title,
+      String? title,
       List<Widget> children, {
       required bool narrowPage,
       Widget? action,
@@ -2121,6 +2118,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             controller: controller,
             padding: EdgeInsets.all(narrowPage ? 16 : 24),
             children: [
+              if (title != null)
               Row(
                 // The action sits by the title, not by the caption under it.
                 crossAxisAlignment: caption == null
@@ -2151,7 +2149,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   ?action,
                 ],
               ),
-              SizedBox(height: caption == null ? 20 : 16),
+              if (title != null) SizedBox(height: caption == null ? 20 : 16),
               for (final child in children)
                 if (child is Card)
                   Padding(
@@ -2259,7 +2257,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                       ),
                     DesktopPage.routing => pageList(
                       'routing-list',
-                      l10n.routing,
+                      _routingTab == null ? l10n.routing : null,
                       [
                         if (_routingTab == null)
                           Padding(
@@ -2271,7 +2269,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                             ),
                             child: routingOverview(),
                           )
-                        else
+                        else if (!(_routingTab == 1 && _perAppSubView))
                           Align(
                             alignment: AlignmentDirectional.centerStart,
                             child: Padding(
@@ -2304,7 +2302,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                           Padding(
                             padding: EdgeInsets.fromLTRB(
                               narrowPage ? 0 : 20,
-                              8,
+                              _perAppSubView ? 0 : 8,
                               narrowPage ? 0 : 20,
                               0,
                             ),

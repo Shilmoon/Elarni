@@ -1280,6 +1280,12 @@ abstract class AppLocalizations {
   /// **'Back to apps'**
   String get backToApps;
 
+  /// No description provided for @backToAddApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to Add apps'**
+  String get backToAddApps;
+
   /// No description provided for @routingProfileJson.
   ///
   /// In en, this message translates to:
@@ -1879,12 +1885,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'The app list is unavailable. Choose an app file or edit executable rules.'**
   String get appListUnavailable;
-
-  /// No description provided for @closeAppChooser.
-  ///
-  /// In en, this message translates to:
-  /// **'Close app chooser'**
-  String get closeAppChooser;
 
   /// No description provided for @localProxyEllipsis.
   ///
@@ -2918,11 +2918,17 @@ abstract class AppLocalizations {
   /// **'Current numeric IPv4 and IPv6 routes.'**
   String get routeTableHelp;
 
-  /// No description provided for @openServerList.
+  /// No description provided for @serverList.
   ///
   /// In en, this message translates to:
-  /// **'Open server list'**
-  String get openServerList;
+  /// **'Server list'**
+  String get serverList;
+
+  /// No description provided for @runTestsThere.
+  ///
+  /// In en, this message translates to:
+  /// **'Run the tests there'**
+  String get runTestsThere;
 
   /// No description provided for @expectedBodyHelp.
   ///

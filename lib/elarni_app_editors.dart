@@ -62,14 +62,81 @@ extension _HomeEditors on _ElarniHomeState {
   Future<void> _troubleshoot() async {
     await _showEditorDialog<void>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, refresh) {
+      builder: (context) => LayoutBuilder(
+        builder: (context, constraints) {
+          final narrow =
+              (constraints.maxWidth - 80).clamp(280.0, 548.0) - 48 < 360;
+          return StatefulBuilder(
+            builder: (context, refresh) {
           _troubleshootRefresh = (update) {
             if (context.mounted) refresh(update);
           };
+          final refreshButton = OutlinedButton(
+            key: const Key('troubleshoot-refresh'),
+            onPressed: () async {
+              await _refreshState();
+              await _refreshAutomation();
+              if (context.mounted) refresh(() {});
+            },
+            child: Text(l10n.refreshStatus),
+          );
+          final checkButton = OutlinedButton(
+            key: const Key('troubleshoot-check'),
+            onPressed:
+                _stateAvailable &&
+                    _state == TunnelState.connected &&
+                    !_busy &&
+                    (_health != 'checking' ||
+                        _healthNodeId != _selectedNode?.id)
+                ? () async {
+                    final check = _checkConnection();
+                    refresh(() {});
+                    await check;
+                    if (context.mounted) refresh(() {});
+                  }
+                : null,
+            child: Text(l10n.checkConnection),
+          );
+          final retryButton = OutlinedButton(
+            key: const Key('troubleshoot-retry'),
+            onPressed:
+                !_busy &&
+                    _stateAvailable &&
+                    _selectedNode != null &&
+                    (_canConnect || _state == TunnelState.connected)
+                ? () async {
+                    final retry = _connect(retrySelected: true);
+                    refresh(() {});
+                    await retry;
+                    if (context.mounted) refresh(() {});
+                  }
+                : null,
+            child: Text(l10n.retrySelectedServer),
+          );
+          final exportButton = OutlinedButton(
+            key: const Key('troubleshoot-export'),
+            onPressed: _exportDiagnostics,
+            child: Text(l10n.exportDiagnostics),
+          );
+          final logsButton = OutlinedButton(
+            key: const Key('troubleshoot-logs'),
+            onPressed: _openLogs,
+            child: Text(l10n.logs),
+          );
+          Widget pair(Widget left, Widget right) => narrow
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [left, const SizedBox(height: 8), right],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: left),
+                    const SizedBox(width: 8),
+                    Expanded(child: right),
+                  ],
+                );
           return AlertDialog(
-            // Six actions on one row are wider than the content: the dialog keeps its natural width.
-            constraints: const BoxConstraints(minWidth: 280),
+            constraints: const BoxConstraints(minWidth: 280, maxWidth: 548),
             title: Text(l10n.connectionTroubleshooting),
             scrollable: true,
             content: SizedBox(
@@ -117,6 +184,17 @@ extension _HomeEditors on _ElarniHomeState {
                     ),
                   const SizedBox(height: 16),
                   Text(l10n.diagnosticsContents),
+                  const SizedBox(height: 16),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      pair(refreshButton, checkButton),
+                      const SizedBox(height: 8),
+                      retryButton,
+                      const SizedBox(height: 8),
+                      pair(exportButton, logsButton),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -125,51 +203,9 @@ extension _HomeEditors on _ElarniHomeState {
                 onPressed: () => Navigator.pop(context),
                 child: Text(l10n.close),
               ),
-              OutlinedButton(
-                onPressed: () async {
-                  await _refreshState();
-                  await _refreshAutomation();
-                  if (context.mounted) refresh(() {});
-                },
-                child: Text(l10n.refreshStatus),
-              ),
-              OutlinedButton(
-                onPressed:
-                    _stateAvailable &&
-                        _state == TunnelState.connected &&
-                        !_busy &&
-                        (_health != 'checking' ||
-                            _healthNodeId != _selectedNode?.id)
-                    ? () async {
-                        final check = _checkConnection();
-                        refresh(() {});
-                        await check;
-                        if (context.mounted) refresh(() {});
-                      }
-                    : null,
-                child: Text(l10n.checkConnection),
-              ),
-              OutlinedButton(
-                onPressed:
-                    !_busy &&
-                        _stateAvailable &&
-                        _selectedNode != null &&
-                        (_canConnect || _state == TunnelState.connected)
-                    ? () async {
-                        final retry = _connect(retrySelected: true);
-                        refresh(() {});
-                        await retry;
-                        if (context.mounted) refresh(() {});
-                      }
-                    : null,
-                child: Text(l10n.retrySelectedServer),
-              ),
-              OutlinedButton(
-                onPressed: _exportDiagnostics,
-                child: Text(l10n.exportDiagnostics),
-              ),
-              OutlinedButton(onPressed: _openLogs, child: Text(l10n.logs)),
             ],
+          );
+            },
           );
         },
       ),

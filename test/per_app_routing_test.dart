@@ -214,7 +214,7 @@ void main() {
     expect(find.text('Other apps'), findsOneWidget);
     expect(find.text('Follow routing rules'), findsOneWidget);
     await choose('game.exe', 'Block');
-    await choose('telegram.exe', 'Server · NL-4');
+    await choose('telegram.exe', 'NL-4');
     await choose('browser.exe', 'Local proxy…');
     final address = fieldLabeled('Proxy address');
     await tester.enterText(address, 'socks5://192.0.2.1:1080');
@@ -378,19 +378,16 @@ void main() {
       connections: [sentThrough(1, '/usr/bin/curl', 'elarni-app-0')],
     );
     expect(
-      targetLabels(
-        tester,
-        '/usr/bin/curl',
-      ).where((label) => label.startsWith('Server · ')),
+      targetLabels(tester, '/usr/bin/curl').skip(4),
       [
-        'Server · NL-1 (Daily, vless)',
-        'Server · NL-1 (Backup)',
-        'Server · DE-Vision',
-        'Server · NL-1 (Daily, trojan, #1)',
-        'Server · NL-1 (Daily, trojan, #2)',
+        'NL-1 (Daily, vless)',
+        'NL-1 (Backup)',
+        'DE-Vision',
+        'NL-1 (Daily, trojan, #1)',
+        'NL-1 (Daily, trojan, #2)',
       ],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1 (Backup)');
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1 (Backup)');
     await tester.tap(find.byKey(const Key('per-app-connections')));
     await tester.pumpAndSettle();
     await expectRoute(tester, 1, 'Through NL-1 (Backup) · Per-app rule');
@@ -441,7 +438,7 @@ void main() {
       settings: settings,
       servers: const [('nl-a', 'NL-1', 'Daily', 'vless')],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1');
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1');
     await pumpTargets(
       tester,
       settings: settings,
@@ -450,13 +447,13 @@ void main() {
         ('nl-b', 'NL-1', 'Backup', 'vless'),
       ],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · NL-1 (Daily)');
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'NL-1 (Daily)');
     await pumpTargets(
       tester,
       settings: settings,
       servers: const [('nl-a', 'Amsterdam', 'Daily', 'vless')],
     );
-    expect(chosenLabel(tester, '/usr/bin/curl'), 'Server · Amsterdam');
+    expect(chosenLabel(tester, '/usr/bin/curl'), 'Amsterdam');
   });
 
   // Block, server and local proxy targets act only on what enters the VPN.
@@ -875,11 +872,11 @@ void main() {
           findsOneWidget,
         );
         expect(saved, isNull);
-        await tester.tap(find.text('Back to apps'));
+        await tester.tap(find.text('Back to Add apps'));
         await tester.pumpAndSettle();
         await paste('{"version":999}');
         expect(saved, isNull);
-        await tester.tap(find.text('Back to apps'));
+        await tester.tap(find.text('Back to Add apps'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Edit executable rules'));
         await tester.pumpAndSettle();
@@ -2527,7 +2524,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('per-app-target:$curl')));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(MenuItemButton, 'Server · NL-1').last);
+    await tester.tap(find.widgetWithText(MenuItemButton, 'NL-1').last);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -3042,7 +3039,7 @@ void main() {
     await tester.tap(find.byTooltip('Refresh app list'));
     await tester.pumpAndSettle();
     expect(find.text(over), findsOneWidget);
-    await _tapAll(tester, ['Edit executable rules', 'Back to apps', 'Done']);
+    await _tapAll(tester, ['Edit executable rules', 'Back to Add apps', 'Done']);
     expect(find.text(over), findsOneWidget);
     expect(find.byKey(warning), findsOneWidget);
     await _tapAll(tester, ['Save changes']);
@@ -3214,7 +3211,7 @@ void main() {
     ]);
     expect(find.text(ownPort), findsOneWidget);
     // The list was not replaced: what Save saves has no such target.
-    await _tapAll(tester, ['Back to apps', 'Done', 'Save changes']);
+    await _tapAll(tester, ['Back to Add apps', 'Done', 'Save changes']);
     expect(saved()?.perAppMode, 'bypass');
     expect(saved()?.perAppTargets, isEmpty);
   });

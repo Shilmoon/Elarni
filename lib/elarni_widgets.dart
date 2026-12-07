@@ -328,6 +328,7 @@ class ElarniSelect<T> extends StatefulWidget {
     required this.value,
     required this.items,
     required this.onChanged,
+    this.headings = const {},
     this.label,
     this.hint,
     this.selectedChild,
@@ -338,6 +339,9 @@ class ElarniSelect<T> extends StatefulWidget {
   final T? value;
   final List<DropdownMenuItem<T>> items;
   final ValueChanged<T?>? onChanged;
+
+  /// Non-selectable group headings inserted before the item at each index.
+  final Map<int, String> headings;
   final String? label;
   final Widget? hint;
 
@@ -354,6 +358,8 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
   final _focus = FocusNode();
   final _anchorKey = GlobalKey();
   final _menuStorage = PageStorageBucket();
+  static const double _menuPadding = 5;
+  static const double _maxMenuHeight = 9 * 40 + _menuPadding * 2;
   double _menuWidth = 210;
 
   bool get _enabled =>
@@ -413,7 +419,10 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
             fixedSize: WidgetStatePropertyAll(
               Size(_menuWidth, double.infinity),
             ),
-            padding: const WidgetStatePropertyAll(EdgeInsets.all(5)),
+            maximumSize: WidgetStatePropertyAll(
+              Size(_menuWidth, _maxMenuHeight),
+            ),
+            padding: const WidgetStatePropertyAll(EdgeInsets.all(_menuPadding)),
             backgroundColor: WidgetStatePropertyAll(scheme.surface),
             surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
             elevation: const WidgetStatePropertyAll(2),
@@ -426,7 +435,19 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
             ),
           ),
           menuChildren: [
-            for (final item in widget.items)
+            for (final (index, item) in widget.items.indexed) ...[
+              if (widget.headings[index] case final heading?) ...[
+                if (index > 0) const Divider(height: 9),
+                ExcludeFocus(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 6, 8, 4),
+                    child: Semantics(
+                      header: true,
+                      child: Text(heading, style: elarniGroupStyle(context)),
+                    ),
+                  ),
+                ),
+              ],
               Semantics(
                 selected: item == selected,
                 child: MenuItemButton(
@@ -478,6 +499,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                   ),
                 ),
               ),
+            ],
           ],
           builder: (context, controller, child) => CallbackShortcuts(
             bindings: {

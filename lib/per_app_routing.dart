@@ -757,6 +757,7 @@ class PerAppRoutingEditor extends StatefulWidget {
     this.enabled = true,
     this.settingsLoaded = true,
     this.onShowNetworkRoutes,
+    this.onSubView,
     this.draft,
     this.onCancel,
     this.servers = const [],
@@ -781,6 +782,9 @@ class PerAppRoutingEditor extends StatefulWidget {
 
   /// Opens the tab where the included and excluded routes are set.
   final VoidCallback? onShowNetworkRoutes;
+
+  /// Tells the parent when a sub-view (Add apps, Recent connections, tools) opens or closes.
+  final ValueChanged<bool>? onSubView;
   final PerAppRoutingDraft? draft;
   final VoidCallback? onCancel;
 
@@ -828,7 +832,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   late final input = TextEditingController(text: draft.input);
   List<_RoutingApp> apps = [];
   _AppView get view => draft.view;
-  set view(_AppView value) => draft.view = value;
+  set view(_AppView value) {
+    final before = draft.view != _AppView.selected;
+    draft.view = value;
+    final after = value != _AppView.selected;
+    if (after != before) widget.onSubView?.call(after);
+  }
   String? notice;
   bool loading = true, working = false, appListFailed = false;
   ProcessRuleChecks? checks;
@@ -906,6 +915,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     _detailsChanged();
     _loadApps();
     if (view == _AppView.connections) _watchConnections();
+    if (view != _AppView.selected) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onSubView?.call(view != _AppView.selected);
+      });
+    }
   }
 
   @override
@@ -2026,12 +2040,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final value when value.startsWith('proxy:') => l10n.targetLocalProxy(
       _proxyAddress(value),
     ),
-    final value when value.startsWith('node:') => switch (_serverName(
-      value.substring(5),
-    )) {
-      final name? => l10n.targetServer(name),
-      null => l10n.targetMissingServer,
-    },
+    final value when value.startsWith('node:') =>
+      _serverName(value.substring(5)) ?? l10n.targetMissingServer,
     _ => target,
   };
 
@@ -2119,12 +2129,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   Widget _targetSelect(String process, {double? width = 240}) {
     final current = targets[process] ?? _modeTarget;
-    final values = [
+    final base = [
       'direct',
       'routing',
       'block',
-      for (final server in widget.servers) 'node:${server.$1}',
       if (current.startsWith('proxy:')) current,
+    ];
+    final serverValues = [
+      for (final server in widget.servers) 'node:${server.$1}',
       // A deleted server stays visible until another target replaces it.
       if (current.startsWith('node:') &&
           !widget.servers.any((server) => 'node:${server.$1}' == current))
@@ -2136,13 +2148,18 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         key: Key('per-app-target:$process'),
         value: current,
         isExpanded: true,
+        headings: {
+          if (serverValues.isNotEmpty) base.length + 1: l10n.servers,
+        },
         items: [
-          for (final value in values)
+          for (final value in base)
             DropdownMenuItem(value: value, child: Text(_targetLabel(value))),
           DropdownMenuItem(
             value: _askProxy,
             child: Text(l10n.localProxyEllipsis),
           ),
+          for (final value in serverValues)
+            DropdownMenuItem(value: value, child: Text(_targetLabel(value))),
         ],
         onChanged: enabled && mode != 'off'
             ? (value) async {
@@ -2217,23 +2234,21 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
   }
 
-  Widget _heading(String title, {bool back = false, String? help}) => Row(
+  Widget _heading(String title, {bool back = false, String? help}) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Expanded(
-        child: DefaultTextStyle.merge(
-          style: elarniSectionStyle(context),
-          child: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
-        ),
-      ),
-      IconButton(
-        tooltip: back ? l10n.backToApps : l10n.closeAppChooser,
+      TextButton.icon(
+        key: const Key('per-app-back'),
         onPressed: enabled
             ? () => _show(back ? _AppView.picker : _AppView.selected)
             : null,
-        icon: Icon(
-          back ? CupertinoIcons.arrow_left : CupertinoIcons.xmark,
-          size: 18,
-        ),
+        icon: const Icon(CupertinoIcons.chevron_left, size: 16),
+        label: Text(back ? l10n.backToAddApps : l10n.backToApps),
+      ),
+      const SizedBox(height: 8),
+      DefaultTextStyle.merge(
+        style: elarniTitleStyle(context),
+        child: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
       ),
     ],
   );
@@ -3099,12 +3114,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             ),
           ),
         ],
-        _footer([
-          TextButton(
-            onPressed: enabled ? () => _show(_AppView.picker) : null,
-            child: Text(l10n.backToApps),
-          ),
-          if (!help)
+        if (!help)
+          _footer([
             FilledButton(
               onPressed: enabled
                   ? rules
@@ -3136,7 +3147,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   : null,
               child: Text(rules ? l10n.updateDraft : l10n.loadProfile),
             ),
-        ]),
+          ]),
       ],
     );
   }

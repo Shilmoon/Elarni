@@ -124,7 +124,7 @@ void main() {
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
         // The editor says it, once; nothing is said over the page.
         expect(find.byTooltip('Dismiss message'), findsNothing);
-        await tester.tap(find.byKey(const Key('routing-back')));
+        await tester.tap(find.byKey(const Key('nav-routing')));
         await tester.pumpAndSettle();
         expect(control.writes, 2);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
@@ -207,7 +207,7 @@ void main() {
         expect(control.importedSources, isEmpty);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(find.byTooltip('Dismiss message'), findsNothing);
-        expect(find.byKey(const Key('routing-back')), findsOneWidget);
+        expect(find.byKey(const Key('per-app-back')), findsOneWidget);
         expect(find.text('Example Browser'), findsOneWidget);
         // A draft that saves is saved before the import, which lands on Home.
         control.reject = false;
@@ -218,7 +218,7 @@ void main() {
         expect(control.importedProfiles, ['synthetic profile']);
         expect(writesAtImport, 3);
         expect(savedAtImport, ['browser.exe']);
-        expect(find.byKey(const Key('routing-back')), findsNothing);
+        expect(find.byKey(const Key('per-app-back')), findsNothing);
         await tester.pumpWidget(const SizedBox());
       },
     );
@@ -521,7 +521,7 @@ void main() {
         expect(control.writes, 1);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(find.byTooltip('Dismiss message'), findsNothing);
-        expect(find.byKey(const Key('routing-back')), findsOneWidget);
+        expect(find.byKey(const Key('per-app-back')), findsOneWidget);
         expect(find.text('Example Browser'), findsOneWidget);
         control.reject = false;
         expect(await quit(), isTrue);

@@ -729,6 +729,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get backToApps => 'Назад к приложениям';
 
   @override
+  String get backToAddApps => 'Назад к добавлению приложений';
+
+  @override
   String get routingProfileJson => 'JSON профиля маршрутизации';
 
   @override
@@ -1150,9 +1153,6 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get appListUnavailable =>
       'Список приложений недоступен. Выберите файл приложения или измените правила исполняемых файлов.';
-
-  @override
-  String get closeAppChooser => 'Закрыть выбор приложений';
 
   @override
   String get localProxyEllipsis => 'Локальный прокси…';
@@ -1818,7 +1818,10 @@ class AppLocalizationsRu extends AppLocalizations {
   String get routeTableHelp => 'Текущие числовые маршруты IPv4 и IPv6.';
 
   @override
-  String get openServerList => 'Открыть список серверов';
+  String get serverList => 'Список серверов';
+
+  @override
+  String get runTestsThere => 'Проверки запускаются там';
 
   @override
   String get expectedBodyHelp =>
