@@ -1401,8 +1401,9 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
-@Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "") {
-    val active = state.connection in listOf("connected", "connecting", "paused", "disconnecting")
+// Troubleshooting keeps the reset available while a connection is up or stuck; Backup and repair does not.
+@Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "", whileActive: Boolean = false) {
+    val active = !whileActive && state.connection in listOf("connected", "connecting", "paused", "disconnecting")
     var confirm by rememberSaveable { mutableStateOf(false) }
     SettingsTile(tr(R.string.reset_connection), summary, enabled = !state.busy && !active, titleColor = MaterialTheme.colorScheme.error) { confirm = true }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(tr(R.string.reset_connection_2)) },
@@ -1571,7 +1572,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
             SettingsGroup {
                 SettingsTile(tr(R.string.retry_selected_server), enabled = !state.busy) { activity.connect() }
                 SettingsTile(tr(R.string.check_selected_server)) { navigate("ping", Catalog(state.catalog).selected) }
-                ResetConnectionTile(state, activity)
+                ResetConnectionTile(state, activity, whileActive = true)
                 SettingsTile(tr(R.string.open_android_vpn_settings)) { activity.vpnSettings() }
             }
             SettingsGroup(tr(R.string.recent_issues)) {
