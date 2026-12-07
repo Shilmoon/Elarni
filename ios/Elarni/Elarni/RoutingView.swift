@@ -105,7 +105,8 @@ struct RoutingJSONEditor: View {
   init(profile: RoutingProfile) { self.profile = profile; _text = State(initialValue: profile.json) }
   var body: some View {
     NavigationStack {
-      TextEditor(text: $text).font(.body.monospaced()).padding().textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityLabel("Routing JSON")
+      TextEditor(text: $text).font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityLabel("Routing JSON")
+        .scrollContentBackground(.hidden).padding(8).background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12)).padding().background(AppPalette.inset)
         .navigationTitle("Routing JSON").navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

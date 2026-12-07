@@ -45,7 +45,7 @@ struct LicensesView: View {
         NavigationLink(title) {
           ScrollView {
             Text(contents(file)).font(.footnote.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
-          }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+          }.background(AppPalette.inset).navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         }
       }
     }.navigationTitle("Licenses and notices").navigationBarTitleDisplayMode(.inline)

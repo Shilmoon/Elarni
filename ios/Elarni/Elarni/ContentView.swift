@@ -570,8 +570,9 @@ struct ServerConfigView: View {
         // The ASCII keyboard also turns off smart quotes and dashes, which would break the JSON.
         TextEditor(text: $text).font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable)
           .accessibilityLabel("Configuration").accessibilityIdentifier("server-config-editor")
+          .scrollContentBackground(.hidden).padding(8).background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
         Text(footer).font(.footnote).foregroundStyle(AppPalette.secondary).fixedSize(horizontal: false, vertical: true)
-      }.padding()
+      }.padding().background(AppPalette.inset)
         .navigationTitle("Configuration").navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
