@@ -1,5 +1,6 @@
 package com.elarni
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -102,5 +103,61 @@ class RecoveryTargetsTest {
         assertFalse(Automation.targetsAreAutomatic(listOf(defaults[0], target("other", "https://other.example/204"))))
         assertFalse(Automation.targetsAreAutomatic(listOf(defaults[1])))
         assertFalse(Automation.targetsAreAutomatic(listOf(target("custom", "https://check.example/204"))))
+    }
+
+    @Test fun selectionChangeWhileEditorIsOpenKeepsOpeningPrimaryAsBackup() {
+        val available = setOf("a", "b")
+        val defaults = Automation.defaultTargets.objects()
+        val saved = Automation.defaults().put("enabled", true).put("policy", "orderedFallback")
+            .put("nodeIDs", JSONArray(listOf("a", "b"))).put("targets", JSONArray(defaults))
+        val draftNodes = saved.strings("nodeIDs").filter { it in available }
+        assertEquals(listOf("b"), Automation.planBackups(draftNodes, "a", available))
+        // The running core moves to b while the editor is open: a stays in the draft as the visible backup.
+        val backupsAfterMove = Automation.planBackups(draftNodes, "b", available)
+        assertEquals(listOf("a"), backupsAfterMove)
+        val planned = Automation.planTargets(automatic = true, hasBackups = backupsAfterMove.isNotEmpty())
+        val result = Automation.planSave(saved, enabled = true, fastest = false, draftNodes = draftNodes,
+            selected = "b", available = available, plannedTargets = planned.targets, planEdited = false)
+        assertEquals(listOf("b", "a"), result.nodeIDs)
+        assertEquals("orderedFallback", result.policy)
+        assertEquals(listOf("gstatic", "cloudflare"), result.targets.map { it.string("id") })
+    }
+
+    @Test fun disabledSaveAfterDraftEditWritesDraftValues() {
+        val available = setOf("a", "b")
+        val oldTarget = target("own-1", "https://old.example/204")
+        val saved = Automation.defaults().put("enabled", true).put("policy", "fixed")
+            .put("nodeIDs", JSONArray(listOf("a"))).put("targets", JSONArray(listOf(oldTarget)))
+        val editedPrimary = target("own-1", "https://new.example/204", 200, "ok")
+        val planned = Automation.planTargets(automatic = false, hasBackups = false, primary = editedPrimary)
+        val targetEdit = Automation.planSave(saved, enabled = false, fastest = false, draftNodes = listOf("a"),
+            selected = "a", available = available, plannedTargets = planned.targets, planEdited = true)
+        assertEquals(listOf("a"), targetEdit.nodeIDs)
+        assertEquals("fixed", targetEdit.policy)
+        assertEquals(listOf("https://new.example/204"), targetEdit.targets.map { it.string("url") })
+
+        // Editing backups or the fastest switch before turning recovery off also saves the draft values.
+        val plannedWithBackup = Automation.planTargets(automatic = false, hasBackups = true, primary = editedPrimary)
+        val listEdit = Automation.planSave(saved, enabled = false, fastest = true, draftNodes = listOf("a", "b"),
+            selected = "a", available = available, plannedTargets = plannedWithBackup.targets, planEdited = true)
+        assertEquals(listOf("a", "b"), listEdit.nodeIDs)
+        assertEquals("lowestLatency", listEdit.policy)
+        assertEquals(listOf("https://new.example/204", "https://cp.cloudflare.com/generate_204"),
+            listEdit.targets.map { it.string("url") })
+    }
+
+    @Test fun disabledSaveWithoutDraftEditsKeepsSavedPlan() {
+        val available = setOf("a", "b")
+        val savedTarget = target("own-1", "https://saved.example/204")
+        val saved = Automation.defaults().put("enabled", false).put("policy", "fixed")
+            .put("nodeIDs", JSONArray(listOf("a", "removed"))).put("targets", JSONArray(listOf(savedTarget)))
+        val draftNodes = saved.strings("nodeIDs").filter { it in available }
+        val planned = Automation.planTargets(automatic = false, hasBackups = true, primary = savedTarget)
+        // User selected b elsewhere, opened the editor and pressed Save without editing.
+        val result = Automation.planSave(saved, enabled = false, fastest = false, draftNodes = draftNodes,
+            selected = "b", available = available, plannedTargets = planned.targets, planEdited = false)
+        assertEquals(listOf("a"), result.nodeIDs)
+        assertEquals("fixed", result.policy)
+        assertEquals(listOf("https://saved.example/204"), result.targets.map { it.string("url") })
     }
 }

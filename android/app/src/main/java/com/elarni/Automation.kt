@@ -171,6 +171,38 @@ class Automation(saved: JSONObject) {
             val primaryId = typed.string("id").takeIf { it.isNotEmpty() && it != secondId } ?: nextId()
             return PlannedTargets(listOfNotNull(typed.copy().put("id", primaryId), second), secondHost, secondAutomatic)
         }
+        /** Visible backup servers from the editor's draft server list [draftNodes] for the current [selected] server. */
+        fun planBackups(draftNodes: List<String>, selected: String, available: Set<String>): List<String> =
+            draftNodes.filter { it in available && it != selected }
+        /** Server IDs, policy and check targets written when the recovery plan editor saves. When recovery is off and
+         *  nothing besides the switch changed ([planEdited] is false), the saved plan stays intact (minus removed
+         *  servers); otherwise the values are derived from the draft just as an enabled save does. */
+        fun planSave(
+            saved: JSONObject,
+            enabled: Boolean,
+            fastest: Boolean,
+            draftNodes: List<String>,
+            selected: String,
+            available: Set<String>,
+            plannedTargets: List<JSONObject>,
+            planEdited: Boolean,
+        ): PlannedSave {
+            if (!enabled && !planEdited) {
+                return PlannedSave(
+                    nodeIDs = saved.strings("nodeIDs").filter { it in available },
+                    policy = saved.string("policy", "fixed"),
+                    targets = saved.objects("targets"),
+                )
+            }
+            val backups = planBackups(draftNodes, selected, available)
+            val ids = listOf(selected).filter { it in available } + backups
+            val policy = when {
+                backups.isEmpty() -> "fixed"
+                fastest -> "lowestLatency"
+                else -> "orderedFallback"
+            }
+            return PlannedSave(nodeIDs = ids, policy = policy, targets = plannedTargets)
+        }
         /** Liveness targets when failover names none; instrumentation points them at its fixture. */
         @Volatile var livenessTargets: JSONArray = defaultTargets
         fun clock() = SystemClock.elapsedRealtime() / 1000.0
@@ -512,6 +544,9 @@ data class CoreState(val active: String, val selects: Boolean)
 
 /** Resolved recovery check targets ([Automation.planTargets]), with the second check's host when one will be sent. */
 data class PlannedTargets(val targets: List<JSONObject>, val secondHost: String? = null, val secondAutomatic: Boolean = false)
+
+/** Server IDs, policy and check targets written when the recovery plan editor saves ([Automation.planSave]). */
+data class PlannedSave(val nodeIDs: List<String>, val policy: String, val targets: List<JSONObject>)
 
 /** Restarts of a core that stopped by itself while recovery is off: two in ten minutes at most, so one that keeps
  *  stopping cannot loop. Times are [Automation.clock] seconds. */

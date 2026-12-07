@@ -973,7 +973,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     val available = remember(catalog) { catalog.nodes.filter { it.string("format") == "xrayProfile" }.map { it.string("id") }.toSet() }
     var enabled by rememberSaveable { mutableStateOf(saved.optBoolean("enabled")) }
     var fastest by rememberSaveable { mutableStateOf(saved.string("policy") == "lowestLatency") }
-    var chosen by rememberSaveable { mutableStateOf(saved.strings("nodeIDs").filter { it != catalog.selected && it in available }) }
+    var chosen by rememberSaveable { mutableStateOf(saved.strings("nodeIDs").filter { it in available }) }
     var automatic by rememberSaveable { mutableStateOf(initialAutomatic) }
     val customId = rememberDraft(activity, "automation-target-id") { if (initialAutomatic) newId() else savedTargets.first().string("id") }.value
     var customUrl by rememberDraft(activity, "automation-target-url") { if (initialAutomatic) "" else savedTargets.first().string("url") }
@@ -984,30 +984,28 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     var pickingBackup by rememberSaveable { mutableStateOf(false) }
     val locations = remember { ServerLocations(activity) }
     // A provider refresh can remove a chosen server, which then has no row to clear it with.
-    val backups = chosen.filter { it in available && it != catalog.selected }
+    val backups = Automation.planBackups(chosen, catalog.selected, available)
+    fun setBackups(next: List<String>) { chosen = listOf(catalog.selected).filter { it in available } + next }
     val primaryTarget = obj("id" to customId, "url" to customUrl, "expectedStatus" to (customStatus.toIntOrNull() ?: customStatus), "expectedBody" to customBody)
     val planned = remember(automatic, backups.isNotEmpty(), customId, customUrl, customStatus, customBody, keptSecondJSON) {
         Automation.planTargets(automatic, backups.isNotEmpty(), primaryTarget, keptSecond)
     }
-    fun draftState() = listOf(enabled, fastest, chosen, automatic, customUrl, customStatus, customBody).toString()
+    fun planState(nodes: List<String> = chosen) = listOf(fastest, nodes, automatic, customUrl, customStatus, customBody).toString()
+    fun draftState(nodes: List<String> = chosen) = "$enabled:${planState(nodes)}"
     // The switch saves itself with the page as it stands: turning recovery on alone would save it without its servers.
     var opened by rememberDraft(activity, "automation-opened") { draftState() }
     fun save(move: String? = null, stay: Boolean = false) {
         val source = catalog.sources.firstOrNull { it.objects("nodes").any { n -> n.string("id") == catalog.selected } }?.string("id") ?: ""
-        val ids = listOf(catalog.selected).filter { it in available } + backups
-        val policy = when {
-            !enabled && backups.isEmpty() -> saved.string("policy", "fixed")
-            backups.isEmpty() -> "fixed"
-            fastest -> "lowestLatency"
-            else -> "orderedFallback"
-        }
-        val russian = ids.filter { locations.russianEntry(catalog.node(it).string("name")) }
-        val targets = if (enabled) planned.targets else savedTargets
-        val args = obj("configuration" to obj("schemaVersion" to 1, "enabled" to enabled, "policy" to policy, "subscriptionID" to source,
-            "nodeIDs" to JSONArray(ids), "russianEntryNodeIDs" to JSONArray(russian), "targets" to JSONArray(targets)))
+        val result = Automation.planSave(saved, enabled, fastest, chosen, catalog.selected, available, planned.targets, planState() != opened.substringAfter(':'))
+        val russian = result.nodeIDs.filter { locations.russianEntry(catalog.node(it).string("name")) }
+        val args = obj("configuration" to obj("schemaVersion" to 1, "enabled" to enabled, "policy" to result.policy, "subscriptionID" to source,
+            "nodeIDs" to JSONArray(result.nodeIDs), "russianEntryNodeIDs" to JSONArray(russian), "targets" to JSONArray(result.targets)))
         val sent = draftState(); val flippedTo = enabled
         // A refused switch goes back; the rest of the page stays to be corrected.
-        if (stay) activity.runShown("automation", args, failed = { if (enabled == flippedTo) enabled = !flippedTo }) { opened = sent }
+        if (stay) activity.runShown("automation", args, failed = { if (enabled == flippedTo) enabled = !flippedTo }) {
+            if (draftState() == sent) { chosen = result.nodeIDs; opened = draftState(result.nodeIDs) }
+            else opened = sent
+        }
         else activity.saveReviewed("automation", args, move)
     }
     val flipped = rememberAutoApply(activity) {
@@ -1037,9 +1035,9 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (position > 0) TextButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; chosen = items }) { Text(tr(R.string.move_group_up)) }
-                        if (position < backups.lastIndex) TextButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; chosen = items }) { Text(tr(R.string.move_group_down)) }
-                        TextButton({ chosen = backups - id }) { Text(tr(R.string.remove_backup)) }
+                        if (position > 0) TextButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }) { Text(tr(R.string.move_group_up)) }
+                        if (position < backups.lastIndex) TextButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }) { Text(tr(R.string.move_group_down)) }
+                        TextButton({ setBackups(backups - id) }) { Text(tr(R.string.remove_backup)) }
                     }
                 }
             }
@@ -1054,7 +1052,7 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
                     unlisted.forEach { (source, rest) ->
                         Text(source.string("name"), style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
                         rest.forEach { node ->
-                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { chosen = backups + node.string("id"); pickingBackup = false },
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { setBackups(backups + node.string("id")); pickingBackup = false },
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Text(node.string("name"), Modifier.weight(1f))
                             }
