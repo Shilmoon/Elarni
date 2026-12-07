@@ -3678,6 +3678,59 @@ final class ElarniTests: XCTestCase {
       throw error
     }
   }
+
+  func testSubscriptionFetchDraftRules() {
+    let fromSaved = SubscriptionFetchDraft(source: ServerSubscription(raw: [
+      "id": "s1",
+      "fallbackHosts": ["a.example", "b.example"],
+      "fetchOptions": ["refreshHours": "12", "userAgent": "Custom", "httpHost": "mirror.example"],
+    ]))
+    XCTAssertTrue(fromSaved.ownRefresh)
+    XCTAssertEqual(fromSaved.refresh, "12")
+    XCTAssertEqual(fromSaved.advancedCount, 2)
+    XCTAssertTrue(fromSaved.valid)
+    XCTAssertEqual(fromSaved.options["refreshHours"] as? String, "12")
+    XCTAssertEqual(fromSaved.options["fallbackHosts"] as? [String], ["a.example", "b.example"])
+
+    let fromDefault = SubscriptionFetchDraft(source: ServerSubscription(raw: ["id": "s2"]))
+    XCTAssertFalse(fromDefault.ownRefresh)
+    XCTAssertTrue(fromDefault.valid)
+    XCTAssertEqual(fromDefault.advancedCount, 0)
+    XCTAssertEqual(fromDefault.options["fallbackHosts"] as? [String], [])
+    XCTAssertEqual(Array(fromDefault.options.keys), ["fallbackHosts"])
+
+    var draft = SubscriptionFetchDraft(ownRefresh: false, hosts: "one.example\n two.example \none.example", refresh: "6")
+    XCTAssertTrue(draft.valid)
+    XCTAssertNil(draft.options["refreshHours"])
+    XCTAssertEqual(draft.options["fallbackHosts"] as? [String], ["one.example", "two.example"])
+    XCTAssertEqual(draft.advancedCount, 0)
+
+    draft.ownRefresh = true
+    XCTAssertTrue(draft.valid)
+    XCTAssertEqual(draft.options["refreshHours"] as? String, "6")
+    for validHours in ["1", "168"] {
+      draft.refresh = validHours
+      XCTAssertTrue(draft.valid, validHours)
+    }
+    for invalidHours in ["", "0", "06", "169", "1.5"] {
+      draft.refresh = invalidHours
+      XCTAssertFalse(draft.valid, invalidHours)
+    }
+
+    draft.refresh = "6"
+    draft.agent = "Agent"
+    draft.address = "198.51.100.1"
+    draft.httpHost = "cdn.example"
+    draft.length = "10-20"
+    draft.interval = "5-10"
+    XCTAssertEqual(draft.advancedCount, 5)
+    let all = draft.options
+    XCTAssertEqual(all["userAgent"] as? String, "Agent")
+    XCTAssertEqual(all["connectAddress"] as? String, "198.51.100.1")
+    XCTAssertEqual(all["httpHost"] as? String, "cdn.example")
+    XCTAssertEqual(all["fragmentLength"] as? String, "10-20")
+    XCTAssertEqual(all["fragmentInterval"] as? String, "5-10")
+  }
 }
 
 // A geosite.dat holding one category of domain rules.
