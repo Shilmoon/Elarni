@@ -563,7 +563,9 @@ void main() {
           findsOneWidget,
         );
         await tester.enterText(fields, 'synthetic backup password');
-        await tester.tap(find.text('Choose backup and restore'));
+        await tester.tap(
+          find.widgetWithText(ElarniDangerButton, 'Choose backup and restore'),
+        );
         await tester.pumpAndSettle();
         expect(control.restoredPasswords, ['synthetic backup password']);
         await reveal(tester, find.text('Repair VPN setup'));
@@ -574,7 +576,7 @@ void main() {
         expect(control.repairCalls, 0);
         await tester.tap(find.text('Repair VPN setup'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Repair'));
+        await tester.tap(find.widgetWithText(ElarniDangerButton, 'Repair'));
         await tester.pumpAndSettle();
         expect(control.repairCalls, 1);
         expect(tester.takeException(), isNull);
@@ -1365,7 +1367,9 @@ void main() {
         expect(probes, 0);
         await tester.tap(ping);
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Continue'));
+        await tester.tap(
+          find.widgetWithText(ElarniDangerButton, 'Continue'),
+        );
         await tester.pumpAndSettle();
         expect(probes, 1);
         await tester.drag(find.byType(Scrollable).first, const Offset(0, 5000));

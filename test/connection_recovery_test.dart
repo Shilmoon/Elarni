@@ -400,8 +400,8 @@ void main() {
         await openTroubleshoot(tester);
         expect(
           tester
-              .widget<TextButton>(
-                find.widgetWithText(TextButton, 'Retry selected server'),
+              .widget<OutlinedButton>(
+                find.widgetWithText(OutlinedButton, 'Retry selected server'),
               )
               .onPressed,
           isNotNull,
@@ -696,8 +696,8 @@ void main() {
     expect(control.connectCalls, 1);
     expect(
       tester
-          .widget<TextButton>(
-            find.widgetWithText(TextButton, 'Retry selected server'),
+          .widget<OutlinedButton>(
+            find.widgetWithText(OutlinedButton, 'Retry selected server'),
           )
           .onPressed,
       isNull,

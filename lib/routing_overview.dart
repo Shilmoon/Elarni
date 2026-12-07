@@ -2058,16 +2058,11 @@ class _Step extends StatelessWidget {
                               padding: const EdgeInsetsDirectional.only(
                                 start: 8,
                               ),
-                              // As tall as the row on every platform, so
-                              // the number lines up with the title.
                               child: OutlinedButton(
                                 key: editKey,
-                                style: OutlinedButton.styleFrom(
-                                  minimumSize: Size(0, row),
-                                  maximumSize: Size.fromHeight(row),
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                ),
+                                style: compact
+                                    ? elarniCompactButton(context)
+                                    : null,
                                 onPressed: onEdit,
                                 child: Text(l10n.edit),
                               ),

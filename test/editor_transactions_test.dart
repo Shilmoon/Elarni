@@ -426,7 +426,9 @@ void main() {
         await tester.pump(settingsAutoApplyDelay);
         expect(control.writes, 1);
         // Confirm the dialog while the Enforce save is in flight.
-        await tester.tap(find.widgetWithText(FilledButton, 'Continue'));
+        await tester.tap(
+          find.widgetWithText(ElarniDangerButton, 'Continue'),
+        );
         await tester.pump();
         // Start quit BEFORE the debounce timer fires; advance past the debounce
         // window while the first write is still held so the old timer would have
@@ -478,7 +480,9 @@ void main() {
         await tester.pump(settingsAutoApplyDelay);
         expect(control.writes, 1);
         // While Enforce is in flight, confirm Compatibility route exclusions.
-        await tester.tap(find.widgetWithText(FilledButton, 'Continue'));
+        await tester.tap(
+          find.widgetWithText(ElarniDangerButton, 'Continue'),
+        );
         await tester.pump();
         // Finish the Enforce write; hideVPNIcon must NOT be cleared and must flush.
         control.pending = null;

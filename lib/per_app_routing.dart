@@ -2697,10 +2697,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                         if (widget.onShowNetworkRoutes case final show?)
                           TextButton.icon(
                             key: const Key('per-app-open-network-routes'),
-                            style: TextButton.styleFrom(
-                              padding: EdgeInsets.zero,
-                              visualDensity: VisualDensity.compact,
-                            ),
+                            style: elarniCompactButton(context),
                             onPressed: show,
                             icon: const Icon(
                               CupertinoIcons.chevron_right,

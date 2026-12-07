@@ -105,7 +105,7 @@ extension _HomeController on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.reset),
           ),
@@ -382,10 +382,7 @@ extension _HomeController on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: Theme.of(context).colorScheme.error,
-            ),
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.allowWithoutLogin),
           ),
@@ -1363,7 +1360,7 @@ extension _HomeController on _ElarniHomeState {
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
+            ElarniDangerButton(
               onPressed: () => Navigator.pop(context, true),
               child: Text(l10n.continueAction),
             ),
@@ -1470,7 +1467,7 @@ extension _HomeController on _ElarniHomeState {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          FilledButton(
+          ElarniDangerButton(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.repair),
           ),
@@ -1600,7 +1597,7 @@ extension _HomeController on _ElarniHomeState {
               onPressed: () => Navigator.pop(context, false),
               child: Text(l10n.cancel),
             ),
-            FilledButton(
+            ElarniDangerButton(
               onPressed: () => Navigator.pop(context, true),
               child: Text(l10n.continueAction),
             ),
