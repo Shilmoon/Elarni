@@ -55,7 +55,7 @@ import org.json.JSONObject
 @Composable fun ToggleField(title: String, checked: Boolean, detail: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(checked, enabled, Role.Switch, onValueChange = change), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.bodyLarge); if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        Switch(checked, null, enabled = enabled)
+        Switch(checked, null, enabled = enabled, colors = accentSwitchColors())
     }
 }
 
@@ -71,7 +71,7 @@ import org.json.JSONObject
                 Text(labels.getOrNull(choices.indexOf(selected)) ?: selected, Modifier.widthIn(max = 200.dp), style = MaterialTheme.typography.bodyLarge, color = tint, textAlign = TextAlign.End)
                 RouteIcon("unfold", color = tint)
             }
-            DropdownMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }) } }
+            AppMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }) } }
         }
     }
 }
@@ -79,21 +79,25 @@ import org.json.JSONObject
 @Composable fun SettingsColumn(content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
+@Composable fun SectionHeading(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
 @Composable fun SettingsGroup(title: String = "", footer: String = "", content: @Composable ColumnScope.() -> Unit) {
     Column {
-        if (title.isNotEmpty()) Text(title, Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp).semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (title.isNotEmpty()) SectionHeading(title, Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp))
         // The group's clip rounds only the outer corners of its first and last tiles.
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)), verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
         if (footer.isNotEmpty()) Text(footer, Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 @Composable fun SettingsTile(title: String, summary: String = "", icon: String = "", enabled: Boolean = true, titleColor: Color = MaterialTheme.colorScheme.onSurface,
-    modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp), trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
+    iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp),
+    trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
     val alpha = if (enabled) 1f else 0.38f
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-        .then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else modifier)
+        .then(modifier).then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (icon.isNotEmpty()) RouteIcon(icon, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
+        if (icon.isNotEmpty()) RouteIcon(icon, color = iconColor.copy(alpha = alpha))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor.copy(alpha = alpha))
             if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
@@ -102,13 +106,18 @@ import org.json.JSONObject
         trailing?.invoke()
     }
 }
+@Composable fun ActionTile(title: String, icon: String, summary: String = "", enabled: Boolean = true, destructive: Boolean = false,
+    modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
+    val tint = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+    SettingsTile(title, summary, icon, enabled, tint, tint, modifier, trailing = trailing, below = below, onClick = onClick)
+}
 // A group drawn one lazy-list row at a time: each row rounds only the group's outer corners, as SettingsGroup's clip does.
 fun segmentShape(index: Int, count: Int): Shape {
     val top = if (index == 0) 24.dp else 4.dp; val bottom = if (index == count - 1) 24.dp else 4.dp
     return RoundedCornerShape(top, top, bottom, bottom)
 }
 @Composable fun SettingsSwitch(title: String, checked: Boolean, summary: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) =
-    SettingsTile(title, summary, enabled = enabled, modifier = Modifier.toggleable(checked, enabled, Role.Switch, onValueChange = change), trailing = { Switch(checked, null, enabled = enabled) })
+    SettingsTile(title, summary, enabled = enabled, modifier = Modifier.toggleable(checked, enabled, Role.Switch, onValueChange = change), trailing = { Switch(checked, null, enabled = enabled, colors = accentSwitchColors()) })
 // Like Android's list preferences: the value is the summary and picking one closes the dialog.
 @Composable fun SettingsChoice(title: String, selected: String, choices: List<String>, labels: List<String> = choices, enabled: Boolean = true,
     below: (@Composable () -> Unit)? = null, change: (String) -> Unit) {
@@ -123,7 +132,7 @@ fun segmentShape(index: Int, count: Int): Shape {
         } } })
 }
 // Like Android's text preferences: the value is the summary and the dialog edits it.
-@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", change: (String) -> Unit) {
+@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", change: (String) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     // The cursor starts after the value, as in Android's EditTextPreference.
@@ -132,7 +141,8 @@ fun segmentShape(index: Int, count: Int): Shape {
         val focus = remember { FocusRequester() }
         AlertDialog(onDismissRequest = { open = false }, title = { Text(title) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus), singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
+                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus),
+                    label = if (label.isEmpty()) null else {{ Text(label) }}, singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
                     keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text, autoCorrectEnabled = false))
                 if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 // The dialog composes in its own window, so focus is requested from inside it.
@@ -153,7 +163,7 @@ fun segmentShape(index: Int, count: Int): Shape {
         joined?.let { name ->
             SettingsGroup(tr(R.string.connected_now)) {
                 SettingsTile(name, tr(if (name in trusted) R.string.trusted_the_vpn_stays_as_it else R.string.not_trusted_the_vpn_connects_here), icon = "wifi",
-                    trailing = if (name in trusted) null else {{ Button({ save(trusted + name) }, enabled = !busy) { Text(tr(R.string.trust)) } }})
+                    trailing = if (name in trusted) null else {{ Button({ save(trusted + name) }, enabled = !busy, colors = accentButtonColors()) { Text(tr(R.string.trust)) } }})
             }
         }
         SettingsGroup(tr(R.string.trusted), footer = tr(R.string.joining_a_trusted_network_leaves)) {
@@ -161,7 +171,7 @@ fun segmentShape(index: Int, count: Int): Shape {
             trusted.forEach { name ->
                 SettingsTile(name, icon = "wifi", trailing = { IconButton({ save(trusted - name) }, enabled = !busy) { RouteIcon("clear", tr(R.string.remove_name, name)) } })
             }
-            SettingsText(tr(R.string.add_by_name), "", tr(R.string.for_a_network_that_is_not), icon = "add") { typed ->
+            SettingsText(tr(R.string.add_by_name), "", tr(R.string.for_a_network_that_is_not), detail = tr(R.string.for_a_network_that_is_not), icon = "add", label = tr(R.string.network_name)) { typed ->
                 val name = typed.trim()
                 if (name.isNotEmpty() && name !in trusted) save(trusted + name)
             }
@@ -171,7 +181,7 @@ fun segmentShape(index: Int, count: Int): Shape {
 @Composable private fun EditorActions(busy: Boolean, cancel: () -> Unit, save: () -> Unit, label: String = tr(R.string.save_changes)) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
         TextButton(cancel, enabled = !busy) { Text(tr(R.string.cancel)) }
-        Button(save, enabled = !busy) { Text(label) }
+        Button(save, enabled = !busy, colors = accentButtonColors()) { Text(label) }
     }
 }
 @Composable private fun TextField(label: String, value: String, lines: Int = 1, change: (String) -> Unit) {
@@ -305,7 +315,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             }
             else -> SettingsText(field.title, value, if (field.key == "subscriptionAutoUpdateHours") (if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value))
                 else if (field.key == "updateFeedURL") value.ifEmpty { tr(R.string.off) } else value,
-                field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1) { values[field.key] = it }
+                field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1,
+                label = when (field.key) { "subscriptionAutoUpdateHours" -> tr(R.string.hours); "updateFeedURL" -> tr(R.string.address); else -> "" }) { values[field.key] = it }
         }
     }
     // App-wide addressing; each server's own choice lives in its details.
@@ -348,7 +359,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     tr(R.string.android_manages_this_turn_on_always)).joinToString(" · "),
                     trailing = { TextButton({ activity.vpnSettings() }) { Text(tr(R.string.open)) } })
             }
-            if (section == "Server tests") SettingsTile(tr(R.string.open_server_list), onClick = openServers)
+            if (section == "Server tests") ActionTile(tr(R.string.open_server_list), "list", onClick = openServers)
         }
         if (section == "General") SettingsGroup(tr(R.string.updates), tr(R.string.elarni_reads_this_address_once_a)) {
             fields.filter { it.key == "updateFeedURL" }.forEach { field(it) }
@@ -407,14 +418,18 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     }
 }
 
-@Composable fun CredentialsEditor(busy: Boolean, activity: MainActivity, done: () -> Unit) {
+@Composable fun CredentialsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     SecureWindow(activity)
-    var user by rememberDraft(activity, "proxy-user") { "" }; var password by rememberDraft(activity, "proxy-password") { "" }
+    val saved = catalog.data.optJSONObject("inboundCredentials")
+    val savedUser = saved?.string("username").orEmpty()
+    val savedPassword = saved?.string("password").orEmpty()
+    var user by rememberDraft(activity, "proxy-user") { savedUser }
+    var password by rememberDraft(activity, "proxy-password") { savedPassword }
     FormColumn {
         TextField(tr(R.string.username), user) { user = it }
         OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
         fun save(move: String? = null) = activity.saveReviewed("credentials", obj("username" to user, "password" to password), move)
-        SaveOnLeave(activity, user.isNotEmpty() || password.isNotEmpty()) { move -> save(move) }
+        SaveOnLeave(activity, user != savedUser || password != savedPassword) { move -> save(move) }
         EditorActions(busy, done, { save() })
     }
 }
@@ -455,14 +470,14 @@ val APP_PRESETS = listOf("discord" to listOf("com.discord" to "Discord"),
         val available = enabled && name in candidates
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("preset-app-$name")
             .toggleable(name in chosen || name in packages, enabled = available, role = Role.Checkbox) { chosen = if (it) chosen + name else chosen - name },
-            verticalAlignment = Alignment.CenterVertically) {
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Checkbox(name in chosen || name in packages, null, enabled = available)
             Text(label, Modifier.weight(1f))
             Text(when { name in packages -> tr(R.string.added); name in installed -> tr(R.string.installed); else -> tr(R.string.not_installed) },
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-    Button({ add(preset, chosen); open = null }, Modifier.align(Alignment.End), enabled = enabled && chosen.isNotEmpty()) {
+    Button({ add(preset, chosen); open = null }, Modifier.align(Alignment.End), enabled = enabled && chosen.isNotEmpty(), colors = accentButtonColors()) {
         Text(trPlural(R.plurals.add_apps, chosen.size))
     }
     if (preset != "russian") return
@@ -712,7 +727,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
             confirmButton = { Column(horizontalAlignment = Alignment.End) {
                 TextButton({ leaving = null; save(move, turnOnVpn = true) }, enabled = !busy, modifier = Modifier.testTag("per-app-leave-turn-on")) { Text(tr(R.string.turn_system_vpn_on_and_save)) }
                 // AppUI makes the move as after a save: the editor closes and its draft goes.
-                TextButton({ leaving = null; activity.interaction.leave = move }, modifier = Modifier.testTag("per-app-leave-discard")) { Text(tr(R.string.discard_changes)) }
+                TextButton({ leaving = null; activity.interaction.leave = move }, modifier = Modifier.testTag("per-app-leave-discard"),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard_changes)) }
                 TextButton({ leaving = null }, modifier = Modifier.testTag("per-app-leave-keep")) { Text(tr(R.string.keep_editing)) }
             } })
     }
@@ -875,15 +891,19 @@ fun withSites(text: String, sites: List<String>): String {
     return (current + sites.filter { it !in current }).joinToString("\n")
 }
 
+internal fun prettyJson(value: JSONObject): String =
+    Regex("""\\(.)""").replace(value.toString(2)) { if (it.groupValues[1] == "/") "/" else it.value }
+
 /** The routing profile's JSON, as on the desktop; Rules, DNS and Advanced are in [RoutingRulesEditor]. */
 @Composable fun RoutingJsonEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val original = record?.mapObject("profile") ?: RoutingDraft.DEFAULTS
     val id = record?.string("id") ?: ""
-    var raw by rememberDraft(activity, "routing-json-$id") { original.toString(2) }
+    var raw by rememberDraft(activity, "routing-json-$id") { prettyJson(original) }
     val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
     Column(Modifier.fillMaxSize()) {
         FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
-            TextField(tr(R.string.routing_json), raw, 10) { raw = it }
+            OutlinedTextField(raw, { raw = it }, Modifier.fillMaxWidth(), label = { Text(tr(R.string.routing_json)) }, minLines = 12, maxLines = 22,
+                textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
         }
         Surface {
             Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
@@ -900,7 +920,7 @@ fun withSites(text: String, sites: List<String>): String {
     SecureWindow(activity)
     // A refresh can take the server away, or its provider can start hiding it, while this is open.
     if (catalog.nodeOrNull(id) == null || catalog.configRefusal(id) != null) { EmptyDetail(); return }
-    val original = remember(id) { catalog.node(id).getJSONObject("config").toString(2) }
+    val original = remember(id) { prettyJson(catalog.node(id).getJSONObject("config")) }
     var text by rememberDraft(activity, "node-config-$id") { original }
     FormColumn {
         OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().testTag("node-config-json"), label = { Text("Xray JSON") }, minLines = 12, maxLines = 22,
@@ -930,10 +950,10 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     SecureWindow(activity)
     var password by rememberDraft(activity, "backup-password") { "" }; var repeat by rememberDraft(activity, "backup-repeat") { "" }; var error by remember { mutableStateOf<String?>(null) }
     FormColumn {
-        Text(if (restore) tr(R.string.restore_replaces_this_device_s_subscriptions) else tr(R.string.the_encrypted_backup_contains_subscriptions_servers))
+        Text(if (restore) tr(R.string.restore_replaces_this_device_s_subscriptions) else tr(R.string.the_encrypted_backup_contains_subscriptions_servers), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.backup_password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
         if (!restore) OutlinedTextField(repeat, { repeat = it }, label = { Text(tr(R.string.repeat_password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-        Text(tr(R.string.use_at_least_12_characters), style = MaterialTheme.typography.bodySmall)
+        Text(tr(R.string.use_at_least_12_characters), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         EditorActions(busy, done, {
             if (!restore && password != repeat) error = tr(R.string.the_passwords_do_not_match)
@@ -1190,14 +1210,14 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
             // The core requires both expectations (an empty body expects an empty response) and admits 1–15 s.
             activity.run("ping", obj("id" to id, "sourceId" to sourceId, "protocol" to protocol, "timeout" to (timeout.toIntOrNull()?.coerceIn(1, 15) ?: 0), "url" to url,
                 "method" to method, "mode" to mode, "expectedStatus" to (expected.toIntOrNull() ?: 0), "expectedBody" to body))
-        }, enabled = !state.busy) { Text(tr(R.string.run_test)) }
+        }, enabled = !state.busy, colors = accentButtonColors()) { Text(tr(R.string.run_test)) }
         val scopedIds = remember(catalog, sourceId) { catalog.sources.firstOrNull { it.string("id") == sourceId }?.objects("nodes")?.map { it.string("id") }?.toSet() ?: emptySet() }
         state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }.forEach { (nodeID, result) ->
             val node = catalog.nodeOrNull(nodeID)
             // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
             val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
             Text("${node?.string("name") ?: tr(R.string.server_word)}: $outcome")
-            Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall)
+            Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

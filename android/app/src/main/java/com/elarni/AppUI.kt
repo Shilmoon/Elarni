@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.activity.compose.BackHandler
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -15,6 +16,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -102,7 +104,7 @@ import kotlinx.coroutines.withContext
                 "collapse" -> { line(6f, 15f, 12f, 9f); line(12f, 9f, 18f, 15f) }
                 "back" -> { line(20f, 12f, 4f, 12f); line(4f, 12f, 11f, 5f); line(4f, 12f, 11f, 19f) }
                 "more" -> { listOf(5f, 12f, 19f).forEach { drawCircle(color, 1.7f, Offset(12f, it)) } }
-                "star" -> { val path = Path(); for (i in 0..9) { val a = Math.PI * (i / 5.0 - 0.5); val radius = if (i % 2 == 0) 10.0 else 4.5; val x = 12 + kotlin.math.cos(a) * radius; val y = 12 + kotlin.math.sin(a) * radius; if (i == 0) path.moveTo(x.toFloat(), y.toFloat()) else path.lineTo(x.toFloat(), y.toFloat()) }; path.close(); drawPath(path, color, style = stroke) }
+                "star", "star-filled" -> { val path = Path(); for (i in 0..9) { val a = Math.PI * (i / 5.0 - 0.5); val radius = if (i % 2 == 0) 10.0 else 4.5; val x = 12 + kotlin.math.cos(a) * radius; val y = 12 + kotlin.math.sin(a) * radius; if (i == 0) path.moveTo(x.toFloat(), y.toFloat()) else path.lineTo(x.toFloat(), y.toFloat()) }; path.close(); if (kind == "star-filled") drawPath(path, color) else drawPath(path, color, style = stroke) }
                 "check" -> { line(4f, 12f, 9f, 17f); line(9f, 17f, 20f, 6f) }
                 "block" -> { drawCircle(color, 8.5f, Offset(12f, 12f), style = stroke); line(6f, 6f, 18f, 18f) }
                 "refresh" -> { drawArc(color, 35f, 290f, false, Offset(4f, 4f), Size(16f, 16f), style = stroke); line(20f, 3f, 20f, 9f); line(20f, 9f, 14f, 9f) }
@@ -122,15 +124,62 @@ import kotlinx.coroutines.withContext
                 "code" -> { line(8f, 7f, 3f, 12f); line(3f, 12f, 8f, 17f); line(16f, 7f, 21f, 12f); line(21f, 12f, 16f, 17f); line(14f, 5f, 10f, 19f) }
                 "table" -> { drawRoundRect(color, Offset(3f, 4f), Size(18f, 16f), androidx.compose.ui.geometry.CornerRadius(2f), style = stroke); line(3f, 9.5f, 21f, 9.5f); line(3f, 14.5f, 21f, 14.5f); line(9.5f, 4f, 9.5f, 20f) }
                 "pin" -> { line(8f, 3f, 16f, 3f); line(9f, 3f, 9f, 9f); line(15f, 3f, 15f, 9f); line(9f, 9f, 6f, 14f); line(15f, 9f, 18f, 14f); line(6f, 14f, 18f, 14f); line(12f, 14f, 12f, 22f) }
+                "share" -> { drawCircle(color, 2.5f, Offset(6f, 12f), style = stroke); drawCircle(color, 2.5f, Offset(18f, 5f), style = stroke); drawCircle(color, 2.5f, Offset(18f, 19f), style = stroke); line(8.2f, 10.7f, 15.8f, 6.3f); line(8.2f, 13.3f, 15.8f, 17.7f) }
+                "trash" -> { line(4f, 6f, 20f, 6f); line(9f, 6f, 9f, 3.5f); line(9f, 3.5f, 15f, 3.5f); line(15f, 3.5f, 15f, 6f); line(6f, 6f, 7f, 20f); line(7f, 20f, 17f, 20f); line(17f, 20f, 18f, 6f); line(10f, 10f, 10.3f, 16.5f); line(14f, 10f, 13.7f, 16.5f) }
+                "edit" -> { line(4f, 20f, 5.5f, 15.5f); line(5.5f, 15.5f, 16.5f, 4.5f); line(16.5f, 4.5f, 19.5f, 7.5f); line(19.5f, 7.5f, 8.5f, 18.5f); line(8.5f, 18.5f, 4f, 20f); line(14f, 7f, 17f, 10f) }
+                "open" -> { line(13f, 5f, 5f, 5f); line(5f, 5f, 5f, 19f); line(5f, 19f, 19f, 19f); line(19f, 19f, 19f, 11f); line(11f, 13f, 20f, 4f); line(14f, 4f, 20f, 4f); line(20f, 4f, 20f, 10f) }
+                "reset" -> { drawArc(color, 215f, 290f, false, Offset(4f, 4f), Size(16f, 16f), style = stroke); line(4f, 3f, 4f, 9f); line(4f, 9f, 10f, 9f) }
+                "list" -> { listOf(6f, 12f, 18f).forEach { y -> drawCircle(color, 1.2f, Offset(5f, y)); line(9f, y, 20f, y) } }
+                "copy" -> { drawRoundRect(color, Offset(9f, 8f), Size(11f, 13f), androidx.compose.ui.geometry.CornerRadius(2f), style = stroke); line(16f, 8f, 16f, 5f); line(16f, 5f, 5f, 5f); line(5f, 5f, 5f, 17f); line(5f, 17f, 9f, 17f) }
+                "hide" -> { val path = Path().apply { moveTo(2.5f, 12f); quadraticTo(12f, 4f, 21.5f, 12f); moveTo(2.5f, 12f); quadraticTo(12f, 20f, 21.5f, 12f) }; drawPath(path, color, style = stroke); drawCircle(color, 2.8f, Offset(12f, 12f), style = stroke); line(4f, 4f, 20f, 20f) }
                 else -> { line(6f, 6f, 18f, 18f); line(18f, 6f, 6f, 18f) }
             }
         }
     }
 }
 
+internal data class AccentColors(val tint: Color, val fill: Color)
+
+internal fun accentColors(name: String, dark: Boolean): AccentColors = if (dark) when (name) {
+    "evergreen" -> AccentColors(Color(0xFF7FDCB2), Color(0xFF2F7A5E))
+    "teal" -> AccentColors(Color(0xFF5FD6C6), Color(0xFF00796B))
+    "purple" -> AccentColors(Color(0xFFA79CFF), Color(0xFF5546E8))
+    "orange" -> AccentColors(Color(0xFFF0A94A), Color(0xFFA65F00))
+    else -> AccentColors(Color(0xFF6FB0FF), Color(0xFF006EF0))
+} else when (name) {
+    "evergreen" -> AccentColors(Color(0xFF284D42), Color(0xFF284D42))
+    "teal" -> AccentColors(Color(0xFF006B60), Color(0xFF006B60))
+    "purple" -> AccentColors(Color(0xFF65429E), Color(0xFF65429E))
+    "orange" -> AccentColors(Color(0xFF944600), Color(0xFF944600))
+    else -> AccentColors(Color(0xFF205BB5), Color(0xFF205BB5))
+}
+
+// The accent on the light theme's dark bars (snackbar, routing changes). It keeps the values the light theme had
+// before the dark accents were retuned, so the light theme looks as it did.
+internal fun lightInversePrimary(name: String): Color = when (name) {
+    "evergreen" -> Color(0xFF89A69A)
+    "teal" -> Color(0xFF68DBCB)
+    "purple" -> Color(0xFFD2BCFF)
+    "orange" -> Color(0xFFFFB685)
+    else -> Color(0xFFA8C7FF)
+}
+
+internal val LocalAccentFill = staticCompositionLocalOf { Color(0xFF284D42) }
+internal val LocalDarkTheme = staticCompositionLocalOf { false }
+
+@Composable internal fun accentButtonColors() = ButtonDefaults.buttonColors(containerColor = LocalAccentFill.current, contentColor = Color.White)
+@Composable internal fun accentSwitchColors() = SwitchDefaults.colors(checkedTrackColor = LocalAccentFill.current, checkedThumbColor = Color.White)
+
+@Composable internal fun AppMenu(expanded: Boolean, onDismissRequest: () -> Unit, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    if (LocalDarkTheme.current) DropdownMenu(expanded, onDismissRequest, modifier, containerColor = MaterialTheme.colorScheme.surfaceBright, shadowElevation = 8.dp,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)), content = content)
+    else DropdownMenu(expanded, onDismissRequest, modifier, content = content)
+}
+
 @Composable fun ElarniTheme(activity: MainActivity, settings: JSONObject, content: @Composable () -> Unit) {
     val dark = when (settings.string("theme", "system")) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
-    val accent = when (settings.string("accent", "evergreen")) { "evergreen" -> if (dark) Color(0xFF89A69A) else Color(0xFF284D42); "teal" -> if (dark) Color(0xFF68DBCB) else Color(0xFF006B60); "purple" -> if (dark) Color(0xFFD2BCFF) else Color(0xFF65429E); "orange" -> if (dark) Color(0xFFFFB685) else Color(0xFF944600); else -> if (dark) Color(0xFFA8C7FF) else Color(0xFF205BB5) }
+    val accentName = settings.string("accent", "evergreen")
+    val (accent, fill) = accentColors(accentName, dark)
     val surface = if (dark) Color(0xFF202124) else Color.White
     val foreground = if (dark) Color(0xFFF3F4F7) else Color(0xFF111827)
     val container = lerp(surface, accent, if (dark) 0.23f else 0.14f)
@@ -141,6 +190,9 @@ import kotlinx.coroutines.withContext
         secondaryContainer = container, onSecondaryContainer = foreground,
         tertiary = accent, tertiaryContainer = container, onTertiaryContainer = foreground,
         surface = surface, onSurface = foreground, background = surface, onBackground = foreground,
+        inverseSurface = if (dark) Color(0xFFE8EAF0) else Color(0xFF303238),
+        inverseOnSurface = if (dark) Color(0xFF111827) else Color(0xFFF3F4F7),
+        inversePrimary = if (dark) accentColors(accentName, false).tint else lightInversePrimary(accentName),
         surfaceDim = if (dark) Color(0xFF191A1D) else Color(0xFFE8EAF0),
         surfaceBright = if (dark) Color(0xFF3B3E45) else Color.White,
         surfaceContainerLowest = if (dark) Color(0xFF191A1D) else Color.White,
@@ -158,10 +210,12 @@ import kotlinx.coroutines.withContext
         val bars = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark }
         activity.enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
     }
-    MaterialTheme(colorScheme = scheme, content = content)
+    CompositionLocalProvider(LocalAccentFill provides fill, LocalDarkTheme provides dark) {
+        MaterialTheme(colorScheme = scheme, content = content)
+    }
 }
 
-private data class Confirmation(val title: String, val text: String, val action: () -> Unit, val button: String = tr(R.string.delete))
+private data class Confirmation(val title: String, val text: String, val action: () -> Unit, val button: String = tr(R.string.delete), val destructive: Boolean = true)
 
 // Counts taps on the current tab while it shows its own list.
 private val LocalReselect = compositionLocalOf { 0 }
@@ -181,7 +235,7 @@ private val LocalReselect = compositionLocalOf { 0 }
         TextButton({ open = true }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = description }) {
             RouteIcon("import", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.import_action))
         }
-        DropdownMenu(open, { open = false }) {
+        AppMenu(open, { open = false }) {
             DropdownMenuItem({ Text(tr(R.string.import_from_clipboard)) }, { open = false; activity.paste() })
             DropdownMenuItem({ Text(tr(R.string.import_file)) }, { open = false; activity.pick("import") })
             DropdownMenuItem({ Text(tr(R.string.scan_qr_code)) }, { open = false; scan() })
@@ -207,7 +261,7 @@ private val LocalReselect = compositionLocalOf { 0 }
             RouteIcon("image", color = hint)
             Text(if (allowed) tr(R.string.the_camera_could_not_start_photograph)
                 else tr(R.string.allow_camera_access_to_read_the), textAlign = TextAlign.Center, color = hint)
-            if (!allowed) Button({ activity.allowCamera() }, enabled = !busy) { Text(tr(R.string.allow_camera)) }
+            if (!allowed) Button({ activity.allowCamera() }, enabled = !busy, colors = accentButtonColors()) { Text(tr(R.string.allow_camera)) }
         }
         // Android refuses the camera app to an app whose camera permission is off.
         if (allowed) OutlinedButton({ activity.photographQR() }, enabled = !busy) { Text(tr(R.string.photograph_qr)) }
@@ -354,11 +408,14 @@ private val LocalReselect = compositionLocalOf { 0 }
                 val expanded = maxWidth >= 600.dp
                 val splitHome = maxWidth >= 840.dp || expanded && maxHeight < 480.dp
                 val destinations = listOf("home" to tr(R.string.home), "sources" to tr(R.string.subscriptions), "routing" to tr(R.string.routing), "settings" to tr(R.string.settings))
-                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_routing_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.export_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_this_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.open_source_notices); else -> destinations.first { it.first == page }.second }
+                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.export_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_this_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.open_source_notices); else -> destinations.first { it.first == page }.second }
                 Row(Modifier.fillMaxSize()) {
                     if (expanded) NavigationRail(Modifier.width(112.dp).fillMaxHeight().statusBarsPadding().verticalScroll(rememberScrollState()), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Image(painterResource(R.drawable.elarni_icon), null, Modifier.padding(16.dp).size(36.dp).clip(MaterialTheme.shapes.small))
-                        destinations.forEach { (key, label) -> NavigationRailItem(page == key, { tab(key) }, { RouteIcon(key) }, label = { Text(label, textAlign = TextAlign.Center) }) }
+                        val railColors = if (LocalDarkTheme.current) NavigationRailItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant) else NavigationRailItemDefaults.colors()
+                        destinations.forEach { (key, label) -> NavigationRailItem(page == key, { tab(key) }, { RouteIcon(key, color = LocalContentColor.current) }, label = { Text(label, textAlign = TextAlign.Center) }, colors = railColors) }
                     }
                     Scaffold(Modifier.weight(1f),
                         topBar = { TopAppBar(title = { if (page == "home" && detail.isEmpty()) Image(painterResource(R.drawable.elarni_icon), "Elarni", Modifier.size(36.dp).clip(MaterialTheme.shapes.small)) else Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -372,7 +429,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 if (detail.isEmpty() && page == "home") ImportMenu(activity, !state.loading && !state.busy) { navigate("scanQR") }
                                 if (detail.isEmpty() && page == "routing" && !state.loading) {
                                     ImportMenu(activity, !state.busy) { navigate("scanQR") }
-                                    RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
+                                    RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 }
                                 if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy) { RouteIcon("image", tr(R.string.choose_qr_image), MaterialTheme.colorScheme.primary) }
                                 // The routing editor saves from the top bar, as its pages scroll under it.
@@ -380,11 +437,14 @@ private val LocalReselect = compositionLocalOf { 0 }
                                     modifier = Modifier.testTag("routing-editor-save")) { Text(tr(R.string.save), fontWeight = FontWeight.SemiBold) }
                             }) },
                         bottomBar = { if (!expanded && detail != "scanQR") NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
-                            destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key) }, label = {
+                            val barColors = if (LocalDarkTheme.current) NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant) else NavigationBarItemDefaults.colors()
+                            destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key, color = LocalContentColor.current) }, label = {
                                 // One line each; only a label that doesn't fit shrinks.
                                 Text(label, textAlign = TextAlign.Center, maxLines = 1, softWrap = false,
                                     autoSize = TextAutoSize.StepBased(minFontSize = 9.sp, maxFontSize = LocalTextStyle.current.fontSize, stepSize = 0.5.sp))
-                            }) }
+                            }, colors = barColors) }
                         } },
                         snackbarHost = { SnackbarHost(snackbar) }) { padding ->
                         // The keyboard covers the navigation bar; without consuming its padding the content lost that height twice.
@@ -393,8 +453,8 @@ private val LocalReselect = compositionLocalOf { 0 }
                             if (state.loading) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(); Text(tr(R.string.opening_your_catalog), Modifier.padding(16.dp)) }
                             else screenStates.SaveableStateProvider("$page/$detail/$id") { when (detail) {
                                 "scanQR" -> QRImportScreen(activity, state.busy)
-                                "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
-                                "node" -> NodeScreen(catalog, id, activity, state, ::navigate, ::back) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
+                                "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, ::navigate) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
+                                "node" -> NodeScreen(catalog, id, activity, state, ::navigate, ::back) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
                                 "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity)
                                 "routeDNS" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns")
@@ -405,7 +465,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 "automation" -> AutomationEditor(catalog, state.busy, activity) { back() }
                                 "trustedWiFi" -> TrustedWiFiEditor(catalog, state.busy, activity)
                                 "settingsEditor" -> SettingsEditor(catalog, id, state.busy, activity, { destination, target -> leave("open $destination $target") }, { leave("tab home") }) { back() }
-                                "credentials" -> CredentialsEditor(state.busy, activity) { back() }
+                                "credentials" -> CredentialsEditor(catalog, state.busy, activity) { back() }
                                 "backup", "restore" -> BackupEditor(detail == "restore", state.busy, activity) { back() }
                                 "ping" -> PingEditor(id, state, activity)
                                 "sourcePing" -> PingEditor("", state, activity, sourceId = id)
@@ -422,11 +482,22 @@ private val LocalReselect = compositionLocalOf { 0 }
                                             "disconnect" to R.string.copy_disconnect_link,
                                             "toggle" to R.string.copy_toggle_link,
                                             "status" to R.string.copy_status_link,
-                                        ).forEach { (action, label) -> SettingsTile(tr(label), "elarni://$action") { activity.copy("elarni://$action") } }
+                                        ).forEach { (action, label) -> ActionTile(tr(label), "copy", "elarni://$action") { activity.copy("elarni://$action") } }
                                     }
-                                    SettingsGroup(tr(R.string.automation_apps), tr(R.string.with_let_other_apps_control_the, activity.packageName) +
-                                        tr(R.string.receiver_com_elarni_remotecontrol_with_the) +
-                                        tr(R.string.connecting_needs_a_chosen_server_and)) {}
+                                    SettingsGroup(tr(R.string.automation_apps), tr(R.string.automation_apps_footer)) {
+                                        @Composable fun copyRow(title: String, shown: String, value: String = shown, sensitive: Boolean = false) {
+                                            val copy = { activity.copy(value, sensitive = sensitive) }
+                                            SettingsTile(title, shown, trailing = { TextButton(copy) { Text(tr(R.string.copy)) } }, onClick = copy)
+                                        }
+                                        copyRow(tr(R.string.package_name), activity.packageName)
+                                        copyRow(tr(R.string.receiver), "com.elarni.RemoteControl")
+                                        copyRow(tr(R.string.connect_action), ACTION_CONNECT)
+                                        copyRow(tr(R.string.disconnect_action), ACTION_DISCONNECT)
+                                        copyRow(tr(R.string.toggle_action), ACTION_TOGGLE)
+                                        catalog.data.string("externalControlKey").takeIf(String::isNotEmpty)?.let { key ->
+                                            copyRow(tr(R.string.control_key), "••••••••", key, sensitive = true)
+                                        }
+                                    }
                                 }
                                 else -> CompositionLocalProvider(LocalReselect provides reselect) { when (page) {
                                     "home" -> HomeScreen(catalog, state, splitHome, activity, ::navigate)
@@ -460,7 +531,9 @@ private val LocalReselect = compositionLocalOf { 0 }
             }
         }
         confirmation?.let { value -> AlertDialog(onDismissRequest = { confirmation = null }, title = { Text(value.title) }, text = { Text(value.text) },
-            confirmButton = { TextButton({ confirmation = null; value.action() }) { Text(value.button) } }, dismissButton = { TextButton({ confirmation = null }) { Text(tr(R.string.cancel)) } }) }
+            confirmButton = { TextButton({ confirmation = null; value.action() },
+                colors = if (value.destructive) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()) { Text(value.button) } },
+            dismissButton = { TextButton({ confirmation = null }) { Text(tr(R.string.cancel)) } }) }
         activity.interaction.linkImport?.let { link -> AlertDialog(onDismissRequest = { activity.interaction.linkImport = null }, title = { Text(tr(R.string.import_this_link)) }, text = { Text(tr(R.string.a_link_wants_to_add_profiles)) },
             confirmButton = { TextButton({ activity.interaction.linkImport = null; activity.interaction.incoming = link }) { Text(tr(R.string.import_action)) } }, dismissButton = { TextButton({ activity.interaction.linkImport = null }) { Text(tr(R.string.cancel)) } }) }
         if (activity.interaction.linkConnect) AlertDialog(onDismissRequest = { activity.interaction.linkConnect = false }, title = { Text(tr(R.string.connect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_connect)) },
@@ -550,7 +623,7 @@ private val LocalReselect = compositionLocalOf { 0 }
         // A subscription update has its Cancel on the update line; Connect waits for it instead of turning into Stop.
         val stoppable = state.busy && !state.refreshing
         Button(onClick = { if (active) activity.repository.requestStop() else if (stoppable) activity.repository.cancel() else activity.connect() }, enabled = active || stoppable || selected != null && !state.refreshing,
-            modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().heightIn(min = 48.dp)) { Text(if (active) { if (state.connection == "connected") tr(R.string.disconnect) else tr(R.string.stop) } else if (stoppable) tr(R.string.stop) else tr(R.string.connect), style = MaterialTheme.typography.titleMedium) }
+            modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().heightIn(min = 48.dp), colors = accentButtonColors()) { Text(if (active) { if (state.connection == "connected") tr(R.string.disconnect) else tr(R.string.stop) } else if (stoppable) tr(R.string.stop) else tr(R.string.connect), style = MaterialTheme.typography.titleMedium) }
         // As on the widget, whatever the monitoring setting.
         state.rate?.takeIf { state.connection == "connected" }?.let { Text(tr(R.string.traffic_rates, bytes(it.down), bytes(it.up)), Modifier.testTag("traffic-rates"), style = MaterialTheme.typography.bodyMedium) }
         if (!catalog.settings.optBoolean("xrayTunEnabled")) Text("SOCKS 127.0.0.1:${catalog.settings.optInt("socksPort")}", style = MaterialTheme.typography.bodySmall)
@@ -753,13 +826,15 @@ fun updatedAgo(seconds: Double): String = when {
                         if (LocalDensity.current.fontScale > 1.2f) FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             filters.forEach { (key, title) -> FilterChip(filter == key, { filter = key }, label = { Text(title) }) }
                         } else SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
-                            filters.forEachIndexed { index, (key, title) -> SegmentedButton(filter == key, { filter = key }, shape = SegmentedButtonDefaults.itemShape(index, filters.size), label = { Text(title, maxLines = 1, softWrap = false) }) }
+                            filters.forEachIndexed { index, (key, title) -> SegmentedButton(filter == key, { filter = key }, shape = SegmentedButtonDefaults.itemShape(index, filters.size),
+                                icon = {}, contentPadding = PaddingValues(horizontal = 4.dp),
+                                label = { Text(title, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }) }
                         }
                         // Home keeps just the lists; search, sort and favorites-first are on a subscription's server list and in Settings.
                         if (sourceId.isEmpty()) IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty()) { RouteIcon("ping", tr(R.string.test_visible_servers), MaterialTheme.colorScheme.primary) }
                         else Box {
                             IconButton({ options = true }) { RouteIcon("settings", tr(R.string.server_options), MaterialTheme.colorScheme.primary) }
-                            DropdownMenu(options, { options = false }) {
+                            AppMenu(options, { options = false }) {
                                 Text(tr(R.string.country), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
                                 DropdownMenuItem({ Text(tr(R.string.all_locations)) }, { country = ""; options = false }, trailingIcon = { if (country.isEmpty()) RouteIcon("check") })
                                 countries.forEach { location -> DropdownMenuItem({ Text(location.name) }, { country = location.code; options = false }, trailingIcon = { if (country == location.code) RouteIcon("check") }) }
@@ -800,8 +875,10 @@ fun updatedAgo(seconds: Double): String = when {
                         val ping = state.pings[node.string("id")]
                         var menu by remember { mutableStateOf(false) }
                         val exit = state.exits[node.string("id")]
+                        val shape = segmentShape(index + first, count)
                         Box(Modifier.padding(start = 16.dp, end = 16.dp, top = if (index + first == 0) 12.dp else 2.dp)) {
-                        Row(Modifier.clip(segmentShape(index + first, count)).background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh).semantics { this.selected = selected }
+                        Row(Modifier.clip(shape).background(if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .then(if (selected && LocalDarkTheme.current) Modifier.border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), shape) else Modifier).semantics { this.selected = selected }
                             .clickable(enabled = !state.busy) { if (node.string("format") == "telegram") activity.openURL(node.mapObject("config").string("url"), true) else activity.run("select", obj("id" to node.string("id"))) }
                             .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             RadioButton(selected, null)
@@ -821,21 +898,21 @@ fun updatedAgo(seconds: Double): String = when {
                                 }
                             }
                             // As on the iPhone, only a current test result shows, beside the menu.
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (ping != null && pingFresh(node, ping, clock)) {
                                     if (ping.string("status") == "success" && ping.optLong("latencyMs", -1) >= 0)
                                         LatencyBadge(ping.getLong("latencyMs"), Modifier.testTag("server-ping-${node.string("id")}"), trPlural(R.plurals.latency_with_scope, ping.getLong("latencyMs").toInt(), ping.getLong("latencyMs"), pingScope(ping)))
                                     else Text(tr(R.string.failed), Modifier.semantics { contentDescription = tr(R.string.test_failed, pingScope(ping)) }, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
                                 }
-                                if (node.optBoolean("favorite")) RouteIcon("star", tr(R.string.favorite), MaterialTheme.colorScheme.primary)
+                                if (node.optBoolean("favorite")) RouteIcon("star-filled", tr(R.string.favorite), MaterialTheme.colorScheme.primary)
                                 Box {
                                     IconButton({ menu = true }) { RouteIcon("more", tr(R.string.server_actions)) }
-                                    DropdownMenu(menu, { menu = false }) {
+                                    AppMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text(tr(R.string.details)) }, { menu = false; navigate("node", node.string("id")) })
                                         DropdownMenuItem({ Text(if (node.optBoolean("favorite")) tr(R.string.remove_favorite) else tr(R.string.add_favorite)) }, { menu = false; activity.run("favorite", obj("id" to node.string("id"), "value" to !node.optBoolean("favorite"))) }, enabled = !state.busy)
                                         if (node.string("format") != "telegram") DropdownMenuItem({ Text(tr(R.string.test_server)) }, { menu = false; activity.testServers(listOf(node.string("id"))) }, enabled = !state.busy)
                                         if (node.string("format") != "telegram") DropdownMenuItem({ Text(tr(R.string.check_exit)) }, { menu = false; activity.checkExit(node.string("id")) }, enabled = !state.busy)
-                                        DropdownMenuItem({ Text(tr(R.string.share)) }, { menu = false; activity.run("share", obj("id" to node.string("id"))) { activity.interaction.share = it } }, enabled = !state.busy)
+                                        DropdownMenuItem({ Text(tr(R.string.share)) }, { menu = false; activity.run("share", obj("id" to node.string("id"))) { activity.interaction.share = it.put("kind", "server") } }, enabled = !state.busy)
                                     }
                                 }
                             }
@@ -1071,7 +1148,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
-@Composable private fun SourceScreen(catalog: Catalog, id: String, activity: MainActivity, busy: Boolean, pings: Map<String, JSONObject>, navigate: (String, String) -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
+@OptIn(ExperimentalFoundationApi::class)
+@Composable private fun SourceScreen(catalog: Catalog, id: String, activity: MainActivity, busy: Boolean, pings: Map<String, JSONObject>, navigate: (String, String) -> Unit, confirm: (String, String, String, Boolean, () -> Unit) -> Unit) {
     val source = catalog.sources.firstOrNull { it.string("id") == id }
     if (source == null) { EmptyDetail(); return }
     var selecting by rememberSaveable(id) { mutableStateOf(false) }
@@ -1132,7 +1210,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                         TextButton({ deviceID?.let { activity.copy(it, sensitive = true) } }, enabled = deviceID != null) { Text(tr(R.string.copy)) }
                         TextButton({
                             val title = source.string("name")
-                            confirm(tr(R.string.reset_device_id_for, title), tr(R.string.will_see_this_device_as_new, title), tr(R.string.reset)) {
+                            confirm(tr(R.string.reset_device_id_for, title), tr(R.string.will_see_this_device_as_new, title), tr(R.string.reset), true) {
                                 activity.run("resetDeviceID", obj("id" to id))
                             }
                         }, enabled = !busy) { Text(tr(R.string.reset)) }
@@ -1146,46 +1224,51 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity) }
         SettingsGroup {
             if (remote) {
-                SettingsTile(tr(R.string.refresh_2), icon = "refresh", enabled = !busy) { activity.run("refresh", obj("id" to id)) }
+                ActionTile(tr(R.string.refresh_2), "refresh", enabled = !busy) { activity.run("refresh", obj("id" to id)) }
                 val formats = listOf("source", "raw", "json", "clash").filter { it == "source" || source.mapObject("links").has(it) }
                 SettingsChoice(tr(R.string.download_format), source.string("format", "source"), formats, formats.map { when (it) { "source" -> tr(R.string.original); "raw" -> tr(R.string.share_links); "json" -> "Xray JSON"; else -> "Clash" } }, enabled = !busy) { activity.run("refresh", obj("id" to id, "format" to it)) }
                 SettingsTile(tr(R.string.download_options), enabled = !busy) { navigate("sourceOptions", id) }
             }
             SettingsSwitch(tr(R.string.pin_subscription), source.optBoolean("pinned"), enabled = !busy) { activity.run("pinSource", obj("id" to id, "value" to it)) }
-            SettingsTile(tr(R.string.rename), enabled = !busy) { renaming = true }
-            SettingsTile(tr(R.string.share), enabled = !busy) { if (remote) activity.run("share", obj("id" to id, "subscription" to true)) { activity.interaction.share = it } else sharing = true }
+            ActionTile(tr(R.string.rename), "edit", enabled = !busy) { renaming = true }
+            ActionTile(tr(R.string.share), "share", enabled = !busy) { if (remote) activity.run("share", obj("id" to id, "subscription" to true)) { activity.interaction.share = it.put("kind", "subscription") } else sharing = true }
         }
         SettingsGroup {
-            SettingsTile(tr(R.string.delete_subscription), enabled = !busy, titleColor = MaterialTheme.colorScheme.error) {
-                confirm(tr(R.string.delete_this_subscription_and_its_servers), routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }), tr(R.string.delete)) {
+            ActionTile(tr(R.string.delete_subscription), "trash", enabled = !busy, destructive = true) {
+                confirm(tr(R.string.delete_this_subscription_and_its_servers), routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }), tr(R.string.delete), true) {
                     activity.run("deleteSource", obj("id" to id)) { navigate("", "") }
                 }
             }
         }
         SettingsGroup(tr(R.string.servers)) {
             SettingsTile(tr(R.string.browse_subscription_servers), trPlural(R.plurals.server_count, nodes.size)) { navigate("sourceNodes", id) }
-            if (selecting) {
-                val ids = nodes.map { it.string("id") }.filter { it in chosen }
-                val count = trPlural(R.plurals.server_count, ids.size)
-                SettingsTile(tr(R.string.selected_count, ids.size), below = { FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // As on the desktop: a current test that failed to reach the server, and never the selected server, which the catalog keeps.
-                    TextButton({
-                        val time = now()
-                        chosen = (chosen + nodes.filter { node -> node.string("id") != catalog.selected && pings[node.string("id")]?.let { pingUnreachable(node, it, time) } == true }.map { it.string("id") }).distinct()
-                    }) { Text(tr(R.string.select_unreachable)) }
-                    TextButton({
-                        confirm(if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count), routedApps(if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), catalog, ids), if (remote) tr(R.string.hide_2) else tr(R.string.delete)) {
-                            activity.run("deleteNodes", obj("ids" to JSONArray(ids))) { selecting = false; chosen = emptyList() }
-                        }
-                    }, enabled = !busy && ids.isNotEmpty() && ids.size < nodes.size) { Text(if (remote) tr(R.string.hide_2) else tr(R.string.delete), color = MaterialTheme.colorScheme.error) }
-                    TextButton({ selecting = false; chosen = emptyList() }) { Text(tr(R.string.cancel)) }
-                } })
-            } else {
+            if (!selecting) {
                 SettingsTile(tr(R.string.test_subscription_servers), enabled = !busy) { navigate("sourcePing", id) }
                 if (nodes.size > 1) SettingsTile(tr(R.string.select_servers), enabled = !busy) { selecting = true; chosen = emptyList() }
             }
         }
         } }
+        if (selecting) stickyHeader(key = "select-bar") {
+            val ids = nodes.map { it.string("id") }.filter { it in chosen }
+            val count = trPlural(R.plurals.server_count, ids.size)
+            Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(bottom = 6.dp)) {
+                SettingsGroup {
+                    SettingsTile(tr(R.string.selected_count, ids.size), below = { FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // As on the desktop: a current test that failed to reach the server, and never the selected server, which the catalog keeps.
+                        TextButton({
+                            val time = now()
+                            chosen = (chosen + nodes.filter { node -> node.string("id") != catalog.selected && pings[node.string("id")]?.let { pingUnreachable(node, it, time) } == true }.map { it.string("id") }).distinct()
+                        }) { Text(tr(R.string.select_unreachable)) }
+                        TextButton({
+                            confirm(if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count), routedApps(if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), catalog, ids), if (remote) tr(R.string.hide_2) else tr(R.string.delete), !remote) {
+                                activity.run("deleteNodes", obj("ids" to JSONArray(ids))) { selecting = false; chosen = emptyList() }
+                            }
+                        }, enabled = !busy && ids.isNotEmpty() && ids.size < nodes.size) { Text(if (remote) tr(R.string.hide_2) else tr(R.string.delete), color = MaterialTheme.colorScheme.error) }
+                        TextButton({ selecting = false; chosen = emptyList() }) { Text(tr(R.string.cancel)) }
+                    } })
+                }
+            }
+        }
         itemsIndexed(nodes, key = { _, node -> node.string("id") }) { index, node ->
             val nodeID = node.string("id")
             val shape = Modifier.clip(segmentShape(index, nodes.size))
@@ -1236,18 +1319,20 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     var renaming by rememberSaveable { mutableStateOf(false) }
     var sharing by rememberSaveable { mutableStateOf(false) }
     var deleting by rememberSaveable { mutableStateOf(false) }
-    DropdownMenu(open, dismiss, Modifier.testTag("source-menu")) {
+    AppMenu(open, dismiss, Modifier.testTag("source-menu")) {
         if (remote) DropdownMenuItem({ Text(tr(R.string.refresh_2)) }, { dismiss(); activity.run("refresh", obj("id" to id)) }, enabled = !busy)
         DropdownMenuItem({ Text(tr(if (pinned) R.string.unpin else R.string.pin)) }, { dismiss(); activity.run("pinSource", obj("id" to id, "value" to !pinned)) }, enabled = !busy)
         DropdownMenuItem({ Text(tr(R.string.rename)) }, { dismiss(); renaming = true }, enabled = !busy)
-        DropdownMenuItem({ Text(tr(R.string.share)) }, { dismiss(); if (remote) activity.run("share", obj("id" to id, "subscription" to true)) { activity.interaction.share = it } else sharing = true }, enabled = !busy)
+        DropdownMenuItem({ Text(tr(R.string.share)) }, { dismiss(); if (remote) activity.run("share", obj("id" to id, "subscription" to true)) { activity.interaction.share = it.put("kind", "subscription") } else sharing = true }, enabled = !busy)
         DropdownMenuItem({ Text(tr(R.string.delete_subscription), color = if (busy) Color.Unspecified else MaterialTheme.colorScheme.error) }, { dismiss(); deleting = true }, enabled = !busy)
     }
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy) { sharing = false }
     if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(R.string.delete_this_subscription_and_its_servers)) },
         text = { Text(remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) }) },
-        confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) }) { Text(tr(R.string.delete)) } }, dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
+        confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) },
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.delete)) } },
+        dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
 }
 
 // A local group has no subscription link, so it shares the links of the servers chosen here.
@@ -1256,30 +1341,32 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val nodes = source.objects("nodes").filter(catalog::linkable)
     var chosen by rememberSaveable(source.string("id")) { mutableStateOf(nodes.map { it.string("id") }) }
     val ids = nodes.map { it.string("id") }.filter { it in chosen }
-    ModalBottomSheet(onDismissRequest = dismiss) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(tr(R.string.share_servers), style = MaterialTheme.typography.headlineSmall)
-            // Only says why some servers are missing from the list.
-            if (nodes.size < source.objects("nodes").size) Text(tr(R.string.profiles_with_several_outbounds_are_shared).trim(),
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            nodes.forEach { node ->
-                val nodeId = node.string("id")
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(nodeId in chosen, role = Role.Checkbox) { chosen = if (it) chosen + nodeId else chosen - nodeId },
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Checkbox(nodeId in chosen, null)
-                    Text(node.string("name"), Modifier.weight(1f))
-                    ServerProtocol(node)
+    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(tr(R.string.share_servers), style = MaterialTheme.typography.headlineSmall)
+                // Only says why some servers are missing from the list.
+                if (nodes.size < source.objects("nodes").size) Text(tr(R.string.profiles_with_several_outbounds_are_shared).trim(),
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                nodes.forEach { node ->
+                    val nodeId = node.string("id")
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(nodeId in chosen, role = Role.Checkbox) { chosen = if (it) chosen + nodeId else chosen - nodeId },
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Checkbox(nodeId in chosen, null)
+                        Text(node.string("name"), Modifier.weight(1f))
+                        ServerProtocol(node)
+                    }
                 }
             }
-            Button({ activity.run("shareLinks", obj("ids" to JSONArray(ids))) { dismiss(); activity.interaction.share = it } },
-                enabled = !busy && ids.isNotEmpty(), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Button({ activity.run("shareLinks", obj("ids" to JSONArray(ids))) { dismiss(); activity.interaction.share = it.put("kind", if (ids.size == 1) "server" else "servers") } },
+                enabled = !busy && ids.isNotEmpty(), modifier = Modifier.fillMaxWidth().navigationBarsPadding().heightIn(min = 48.dp), colors = accentButtonColors()) {
                 Text(trPlural(R.plurals.share_links, ids.size))
             }
         }
     }
 }
 
-@Composable private fun NodeScreen(catalog: Catalog, id: String, activity: MainActivity, state: AppState, navigate: (String, String) -> Unit, done: () -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
+@Composable private fun NodeScreen(catalog: Catalog, id: String, activity: MainActivity, state: AppState, navigate: (String, String) -> Unit, done: () -> Unit, confirm: (String, String, String, Boolean, () -> Unit) -> Unit) {
     val node = catalog.nodes.firstOrNull { it.string("id") == id }
     if (node == null) { EmptyDetail(); return }
     val telegram = node.string("format") == "telegram"
@@ -1292,27 +1379,31 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             SettingsTile(tr(R.string.protocol), listOf(protocol.uppercase(), transport, security).filter(String::isNotEmpty).joinToString(" · "))
             if (node.has("lastSuccessAt")) SettingsTile(tr(R.string.last_connected_title), date(node.optDouble("lastSuccessAt")))
         }
-        if (telegram) Button({ activity.openURL(node.mapObject("config").string("url"), true) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(tr(R.string.open_in_telegram)) }
-        else Button({ activity.run("select", obj("id" to id)) { done() } }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !state.busy) { Text(if (catalog.selected == id) tr(R.string.selected_server) else tr(R.string.use_server)) }
+        if (telegram) Button({ activity.openURL(node.mapObject("config").string("url"), true) }, Modifier.fillMaxWidth().heightIn(min = 48.dp), colors = accentButtonColors()) { Text(tr(R.string.open_in_telegram)) }
+        else if (catalog.selected == id) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
+            RouteIcon("check", color = MaterialTheme.colorScheme.primary)
+            Text(tr(R.string.selected), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+        }
+        else Button({ activity.run("select", obj("id" to id)) { done() } }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !state.busy, colors = accentButtonColors()) { Text(tr(R.string.use_server)) }
         SettingsGroup {
             SettingsSwitch(tr(R.string.favorite), node.optBoolean("favorite")) { activity.run("favorite", obj("id" to id, "value" to it)) }
             if (!telegram) {
                 SettingsChoice(tr(R.string.ip_preference), node.string("ipPreference", "inherit"), listOf("inherit", "automatic", "ipv4", "ipv6"), listOf(tr(R.string.use_app_default), tr(R.string.automatic), "IPv4", "IPv6")) { activity.run("nodeIP", obj("id" to id, "value" to it)) }
                 node.mapObject("config").objects("elarniGroups").forEach { group -> SettingsChoice(group.string("name"), group.string("selected"), group.strings("options")) { activity.run("group", obj("id" to id, "group" to group.string("name"), "choice" to it)) } }
-                SettingsTile(tr(R.string.test_this_server), enabled = !state.busy) { activity.testServers(listOf(id)) }
-                SettingsTile(tr(R.string.check_exit), enabled = !state.busy, below = state.exits[id]?.let { exit -> { ExitLine(node, exit, remember { ServerLocations(activity) }) } }) { activity.checkExit(id) }
+                ActionTile(tr(R.string.test_this_server), "ping", enabled = !state.busy) { activity.testServers(listOf(id)) }
+                ActionTile(tr(R.string.check_exit), "dns", enabled = !state.busy, below = state.exits[id]?.let { exit -> { ExitLine(node, exit, remember { ServerLocations(activity) }) } }) { activity.checkExit(id) }
             }
         }
         SettingsGroup {
-            SettingsTile(tr(R.string.share_profile_qr), enabled = !state.busy) { activity.run("share", obj("id" to id)) { activity.interaction.share = it } }
+            ActionTile(tr(R.string.share_profile_qr), "share", enabled = !state.busy) { activity.run("share", obj("id" to id)) { activity.interaction.share = it.put("kind", "server") } }
             // Shown and refused as sharing is: not offered where the provider hides it, and refused until a refresh says whether it does.
             val refusal = catalog.configRefusal(id)
             if (refusal == null || refusal == "sharing_refresh_required") SettingsTile(tr(R.string.configuration), enabled = !state.busy) {
                 if (refusal == null) navigate("nodeConfig", id) else activity.repository.report(AppFailure(refusal))
             }
-            SettingsTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), enabled = !state.busy, titleColor = MaterialTheme.colorScheme.error) {
-                if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2)) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
-                else confirm(tr(R.string.delete_server), routedApps(tr(R.string.delete_2, node.string("name")), catalog, listOf(id)), tr(R.string.delete)) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
+            ActionTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), if (remote) "hide" else "trash", enabled = !state.busy, destructive = true) {
+                if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2), false) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
+                else confirm(tr(R.string.delete_server), routedApps(tr(R.string.delete_2, node.string("name")), catalog, listOf(id)), tr(R.string.delete), true) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
             }
         }
     }
@@ -1334,15 +1425,15 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         SettingsGroup {
             SettingsTile(tr(R.string.edit_routing_and_dns), icon = "settings", enabled = !busy) { navigate("route", id) }
             SettingsTile(tr(R.string.edit_json), icon = "code", enabled = !busy) { navigate("routeJSON", id) }
-            SettingsTile(tr(R.string.share_routing_profile), enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
-            SettingsTile(tr(R.string.duplicate), enabled = !busy) { activity.run("duplicateRouting", obj("id" to id)) }
-            SettingsTile(tr(R.string.export_json), enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
+            ActionTile(tr(R.string.share_routing_profile), "share", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
+            ActionTile(tr(R.string.duplicate), "copy", enabled = !busy) { activity.run("duplicateRouting", obj("id" to id)) }
+            ActionTile(tr(R.string.export_json), "share", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
         }
         SettingsGroup(tr(R.string.assignments)) {
             Box {
                 SettingsTile(tr(R.string.assign_to_subscription), when { catalog.sources.isEmpty() -> tr(R.string.no_subscriptions); assigned.isEmpty() -> tr(R.string.not_assigned); else -> tr(R.string.assigned_to, assigned.joinToString { it.string("name") }) },
                     enabled = !busy && catalog.sources.isNotEmpty()) { assign = true }
-                DropdownMenu(assign, { assign = false }) {
+                AppMenu(assign, { assign = false }) {
                     catalog.sources.forEach { source ->
                         DropdownMenuItem({ Text(source.string("name")) }, {
                             assign = false
@@ -1360,7 +1451,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 SettingsTile(file.string("name", tr(R.string.file)), listOfNotNull(file.string("source", tr(R.string.not_configured)), if (file.has("bytes")) bytes(file.optLong("bytes")) else null, if (file.has("updatedAt")) date(file.optDouble("updatedAt")) else tr(R.string.never)).joinToString("\n"),
                     trailing = { IconButton({ activity.run("refreshGeofiles", obj("id" to id, "kind" to file.string("name"))) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_2_2, file.string("name", "file")), MaterialTheme.colorScheme.primary) } })
             }
-            SettingsTile(tr(R.string.refresh_all_routing_data), icon = "refresh", enabled = !busy) { activity.run("refreshGeofiles", obj("id" to id)) }
+            ActionTile(tr(R.string.refresh_all_routing_data), "refresh", enabled = !busy) { activity.run("refreshGeofiles", obj("id" to id)) }
         }
         val sources = route.mapObject("profile").objects("ManagedSources")
         if (sources.isNotEmpty()) SettingsGroup(tr(R.string.managed_domain_lists)) {
@@ -1371,15 +1462,17 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 SettingsTile(host, "$destination · ${if (source.string("matchMode") == "exact") tr(R.string.exact_domains_label) else tr(R.string.including_subdomains)}",
                     trailing = { IconButton({ activity.run("refreshManaged", obj("id" to id, "sourceId" to source.string("id"))) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_2_2, host), MaterialTheme.colorScheme.primary) } })
             }
-            SettingsTile(tr(R.string.refresh_lists), icon = "refresh", enabled = !busy) { activity.run("refreshManaged", obj("id" to id)) }
+            ActionTile(tr(R.string.refresh_lists), "refresh", enabled = !busy) { activity.run("refreshManaged", obj("id" to id)) }
         }
         SettingsGroup {
-            if (provider.isNotEmpty() || route.optBoolean("edited")) SettingsTile(if (provider.isNotEmpty()) tr(R.string.reset_to_subscription_version) else tr(R.string.reset_to_original), enabled = !busy) { reset = true }
-            SettingsTile(tr(R.string.delete_routing_profile), enabled = !busy, titleColor = MaterialTheme.colorScheme.error) { confirm(tr(R.string.delete_this_routing_profile), tr(R.string.subscriptions_using_it_return_to_their)) { activity.run("deleteRouting", obj("id" to id)) { navigate("", "") } } }
+            if (provider.isNotEmpty() || route.optBoolean("edited")) ActionTile(if (provider.isNotEmpty()) tr(R.string.reset_to_subscription_version) else tr(R.string.reset_to_original), "reset", enabled = !busy, destructive = true) { reset = true }
+            ActionTile(tr(R.string.delete_routing_profile), "trash", enabled = !busy, destructive = true) { confirm(tr(R.string.delete_this_routing_profile), tr(R.string.subscriptions_using_it_return_to_their)) { activity.run("deleteRouting", obj("id" to id)) { navigate("", "") } } }
         }
     }
     if (reset) AlertDialog(onDismissRequest = { reset = false }, title = { Text(tr(R.string.reset_routing_profile)) }, text = { Text(tr(R.string.this_discards_your_local_edits_and)) },
-        confirmButton = { TextButton({ reset = false; activity.run("resetRouting", obj("id" to id)) }) { Text(tr(R.string.reset)) } }, dismissButton = { TextButton({ reset = false }) { Text(tr(R.string.cancel)) } })
+        confirmButton = { TextButton({ reset = false; activity.run("resetRouting", obj("id" to id)) },
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.reset)) } },
+        dismissButton = { TextButton({ reset = false }) { Text(tr(R.string.cancel)) } })
 }
 
 @Composable private fun SettingsScreen(catalog: Catalog, activity: MainActivity, navigate: (String, String) -> Unit) {
@@ -1406,10 +1499,11 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
 
 @Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "") {
     var confirm by rememberSaveable { mutableStateOf(false) }
-    SettingsTile(tr(R.string.reset_connection), summary, enabled = resetConnectionAllowed(state.connection, state.busy), titleColor = MaterialTheme.colorScheme.error) { confirm = true }
+    ActionTile(tr(R.string.reset_connection), "reset", summary, enabled = resetConnectionAllowed(state.connection, state.busy), destructive = true) { confirm = true }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(tr(R.string.reset_connection_2)) },
         text = { Text(tr(R.string.automatic_recovery_will_stop_your_saved)) },
-        confirmButton = { TextButton({ confirm = false; activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } }) { Text(tr(R.string.reset)) } },
+        confirmButton = { TextButton({ confirm = false; activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } },
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.reset)) } },
         dismissButton = { TextButton({ confirm = false }) { Text(tr(R.string.cancel)) } })
 }
 
@@ -1424,10 +1518,20 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
             ResetConnectionTile(state, activity, tr(R.string.stops_automatic_recovery_and_clears_the))
             SettingsTile(tr(R.string.troubleshooting)) { navigate("diagnostics", "") }
             SettingsTile(tr(R.string.logs), tr(R.string.the_core_s_own_messages_with)) { navigate("logs", "") }
-            SettingsTile(tr(R.string.export_diagnostics), enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+            ActionTile(tr(R.string.export_diagnostics), "share", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
         }
     }
 }
+
+internal fun noticeParagraphs(text: String): List<String> = text.replace("\r\n", "\n")
+    .split(Regex("\n[ \t]*\n+"))
+    .map { it.trim('\n') }
+    .filter { it.isNotBlank() }
+    .map { paragraph ->
+        val lines = paragraph.split('\n')
+        val plain = lines.none { line -> line.isEmpty() || line[0].isWhitespace() || line[0] in "-*|#" || "  " in line }
+        if (plain) lines.joinToString(" ") { it.trimEnd() } else paragraph
+    }
 
 @Composable private fun NoticesScreen(activity: MainActivity) {
     val documents = listOf("NOTICE" to "Elarni", "LICENSE" to tr(R.string.gpl_license), "THIRD_PARTY_NOTICES" to tr(R.string.shared_components), "OPEN_SOURCE_NOTICES" to tr(R.string.android_components))
@@ -1436,7 +1540,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
     LaunchedEffect(selected) {
         paragraphs = emptyList()
         paragraphs = withContext(Dispatchers.IO) {
-            runCatching { activity.assets.open(selected).bufferedReader().use { it.readText() }.split("\n\n") }
+            runCatching { noticeParagraphs(activity.assets.open(selected).bufferedReader().use { it.readText() }) }
                 .getOrElse { listOf(tr(R.string.the_license_document_could_not_be)) }
         }
     }
@@ -1459,7 +1563,8 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
     SecureWindow(activity)
     val png = result.string("png")
     val bitmap = remember(png) { if (png.isEmpty()) null else runCatching { val bytes = Base64.decode(png, Base64.DEFAULT); BitmapFactory.decodeByteArray(bytes, 0, bytes.size).asImageBitmap() }.getOrNull() }
-    AlertDialog(onDismissRequest = dismiss, title = { Text(tr(R.string.share_profile)) }, text = {
+    val titleRes = when (result.string("kind")) { "subscription" -> R.string.share_subscription; "servers" -> R.string.share_servers; else -> R.string.share_server }
+    AlertDialog(onDismissRequest = dismiss, title = { Text(tr(titleRes)) }, text = {
         val dialogView = LocalView.current
         DisposableEffect(dialogView) {
             val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
@@ -1571,19 +1676,19 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                 }
             }
             SettingsGroup {
-                SettingsTile(tr(R.string.retry_selected_server), enabled = !state.busy) { activity.connect() }
-                SettingsTile(tr(R.string.check_selected_server)) { navigate("ping", Catalog(state.catalog).selected) }
+                ActionTile(tr(R.string.retry_selected_server), "refresh", enabled = !state.busy) { activity.connect() }
+                ActionTile(tr(R.string.check_selected_server), "ping") { navigate("ping", Catalog(state.catalog).selected) }
                 ResetConnectionTile(state, activity)
-                SettingsTile(tr(R.string.open_android_vpn_settings)) { activity.vpnSettings() }
+                ActionTile(tr(R.string.open_android_vpn_settings), "open") { activity.vpnSettings() }
             }
             SettingsGroup(tr(R.string.recent_issues)) {
-                if (state.issues.isEmpty()) SettingsTile(tr(R.string.no_issues_recorded_in_this_app))
+                if (state.issues.isEmpty()) Text(tr(R.string.no_issues_recorded_in_this_app), Modifier.padding(horizontal = 20.dp, vertical = 12.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 // Each names the apps it named when it was reported.
                 val issues = remember(state.issues) { state.issues.map { errorMessage(it.string("code"), apps = it.strings("apps")) to it.optDouble("timestamp") } }
                 issues.forEach { (message, time) -> SettingsTile(message, date(time)) }
             }
             SettingsGroup {
-                SettingsTile(tr(R.string.export_diagnostics)) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+                ActionTile(tr(R.string.export_diagnostics), "share") { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
                 SettingsTile(tr(R.string.logs)) { navigate("logs", "") }
             }
             if (BuildConfig.ELARNI_RECORDING) SettingsGroup(tr(R.string.connection_recording), tr(R.string.turn_on_record_connection_diagnostics_in)) {
@@ -1608,7 +1713,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                 }
                 SettingsGroup {
                     SettingsTile(tr(R.string.troubleshooting)) { navigate("diagnostics", "") }
-                    SettingsTile(tr(R.string.export_diagnostics)) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+                    ActionTile(tr(R.string.export_diagnostics), "share") { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
                     SettingsTile(tr(R.string.licenses_and_notices)) { navigate("notices", "") }
                 }
             } else {
@@ -1621,7 +1726,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                     }
                 }
             }
-            SettingsGroup { SettingsTile(tr(R.string.refresh_status), enabled = !state.busy, onClick = ::refresh) }
+            SettingsGroup { ActionTile(tr(R.string.refresh_status), "refresh", enabled = !state.busy, onClick = ::refresh) }
         }
     }
 }
@@ -1648,12 +1753,12 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
         ChoiceField(tr(R.string.level), level, Settings.logLevels, listOf(tr(R.string.off), tr(R.string.error), tr(R.string.warning), tr(R.string.info), tr(R.string.debug)), enabled = !busy) {
             activity.run("settings", obj("settings" to obj("logLevel" to it)))
         }
-        Text(tr(R.string.keys_addresses_host_names_and_user), style = MaterialTheme.typography.bodySmall)
+        Text(tr(R.string.keys_addresses_host_names_and_user), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton({ activity.copy(text()) }, enabled = lines.isNotEmpty()) { Text(tr(R.string.copy)) }
             TextButton({ activity.shareFile("elarni-log.txt", "text/plain", tr(R.string.share_log)) { text().toByteArray(Charsets.UTF_8) } }, enabled = lines.isNotEmpty()) { Text(tr(R.string.share)) }
         }
-        if (lines.isEmpty()) Text(if (level == "none") tr(R.string.logging_is_off_choose_a_level) else tr(R.string.no_log_lines_yet_the_core))
+        if (lines.isEmpty()) Text(if (level == "none") tr(R.string.logging_is_off_choose_a_level) else tr(R.string.no_log_lines_yet_the_core), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         SelectionContainer(Modifier.weight(1f)) {
             LazyColumn(contentPadding = PaddingValues(bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(lines.asReversed(), key = { it.optLong("seq") }) { line ->

@@ -1,5 +1,6 @@
 package com.elarni
 
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -62,5 +63,35 @@ class UiLabelsTest {
         for (state in listOf("connected", "connecting", "paused", "disconnecting")) assertFalse(state, resetConnectionAllowed(state, busy = false))
         for (state in listOf("disconnected", "failed", "")) assertTrue(state, resetConnectionAllowed(state, busy = false))
         assertFalse(resetConnectionAllowed("disconnected", busy = true))
+    }
+
+    @Test fun noticeParagraphsUnwrapsProseAndPreservesStructuredBlocks() {
+        val text = "First line of prose\nsecond line of prose.\n\n    indented line one\n    indented line two\n\n- bullet one\n- bullet two\n\n* star item\n* second star\n\n| col | val |\n| --- | --- |\n\n# Heading\nSubtitle\n\ncol1  col2\nval1  val2\n"
+        assertEquals(
+            listOf(
+                "First line of prose second line of prose.",
+                "    indented line one\n    indented line two",
+                "- bullet one\n- bullet two",
+                "* star item\n* second star",
+                "| col | val |\n| --- | --- |",
+                "# Heading\nSubtitle",
+                "col1  col2\nval1  val2",
+            ),
+            noticeParagraphs(text),
+        )
+    }
+
+    @Test fun prettyJsonUnescapesSlashesAndRoundTripsBackslashSlash() {
+        val withSlash = JSONObject().put("url", "https://example.com/a/b").put("htmlTag", "</script>")
+        val renderedSlash = prettyJson(withSlash)
+        assertFalse(renderedSlash.contains("\\/"))
+        assertTrue(renderedSlash.contains("https://example.com/a/b"))
+        assertTrue(renderedSlash.contains("</script>"))
+
+        val withBackslashSlash = JSONObject().put("escaped", "a\\/b").put("double", "a\\\\/b").put("tag", "<\\/script>")
+        val parsed = JSONObject(prettyJson(withBackslashSlash))
+        assertEquals("a\\/b", parsed.getString("escaped"))
+        assertEquals("a\\\\/b", parsed.getString("double"))
+        assertEquals("<\\/script>", parsed.getString("tag"))
     }
 }

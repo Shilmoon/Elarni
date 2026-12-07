@@ -144,7 +144,7 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
         Text(buildAnnotatedString {
             append(chip.label)
             chip.detail?.let { withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append(" · $it") } }
-        }, Modifier.weight(1f, fill = false), fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }, Modifier.weight(1f, fill = false), fontSize = 12.5.sp, maxLines = if (chip.tail) 2 else 1, overflow = TextOverflow.Ellipsis)
         chip.overlap?.let { overlap ->
             val (background, foreground) = cautionColors()
             Spacer(Modifier.width(5.dp))
@@ -253,12 +253,14 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 
 /** The toolbar of the Routing tab: Import, a refresh of the shown profile's routing data and the menu of what else can be
  *  done to it. Without a shown profile, New profile in the menu's place. */
-@Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, activity: MainActivity,
+@Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, expanded: Boolean, activity: MainActivity,
     navigate: (String, String) -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
     val shown = remember(catalog, viewed) { RoutingShown(catalog, viewed) }.shown
     if (shown == null) {
-        TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
+        if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
             RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
+        } else IconButton({ navigate("route", "") }, enabled = !busy) {
+            RouteIcon("add", tr(R.string.new_profile), MaterialTheme.colorScheme.primary)
         }
         return
     }
@@ -267,7 +269,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     IconButton({ activity.run("refreshGeofiles", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
     Box {
         IconButton({ open = true }, Modifier.testTag("routing-actions")) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
-        DropdownMenu(open, { open = false }) {
+        AppMenu(open, { open = false }) {
             @Composable fun Item(label: String, color: Color = Color.Unspecified, action: () -> Unit) =
                 DropdownMenuItem({ Text(label, color = if (busy) Color.Unspecified else color) }, { open = false; action() }, enabled = !busy)
             Item(tr(R.string.edit_routing_and_dns)) { navigate("route", id) }
@@ -620,8 +622,10 @@ private fun problemOf(route: JSONObject) = when {
             routes.forEachIndexed { i, route ->
                 val id = route.string("id")
                 val selected = id == state.shown?.string("id")
+                val shape = segmentShape(i, routes.size)
                 ProfileItem(catalog, route, state, counts, problem = true, mark = selected,
-                    modifier = Modifier.fillMaxWidth().clip(segmentShape(i, routes.size)).background(if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh)
+                    modifier = Modifier.fillMaxWidth().clip(shape).background(if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh)
+                        .then(if (selected && LocalDarkTheme.current) Modifier.border(1.dp, scheme.primary.copy(alpha = 0.45f), shape) else Modifier)
                         .clickable(role = Role.Button) { pick(id) }.testTag("routing-picker-item:$id").heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp))
             }
         }
@@ -639,7 +643,7 @@ private fun problemOf(route: JSONObject) = when {
             .semantics { contentDescription = tr(if (on) R.string.turn_off_profile else R.string.turn_on_profile) }.heightIn(min = 48.dp).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(tr(if (on) R.string.profile_on else R.string.profile_off))
-            Switch(on, null, enabled = !busy)
+            Switch(on, null, enabled = !busy, colors = accentSwitchColors())
         }
     }
 }
@@ -749,8 +753,8 @@ private fun problemOf(route: JSONObject) = when {
     val dns = overview.dns
     @Composable fun Fact(label: String, tag: String, content: @Composable ColumnScope.() -> Unit) =
         Row(Modifier.fillMaxWidth().testTag(tag).padding(top = 4.dp)) {
-            Text(label, Modifier.width(76.dp), style = MaterialTheme.typography.bodyMedium, color = subtle)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
+            Text(label, Modifier.width(76.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
+            Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
         }
     val second = dns.second
     val directNames = second?.let { it.sites.map(::ruleName) + it.lists.map(::listName) } ?: emptyList()

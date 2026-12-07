@@ -9,6 +9,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Android's Connection recovery settings editor now shows a numbered recovery plan with automatic default check targets (or a single custom check address) instead of a policy picker and manual target list.
 - Android: shortened long always-visible help texts across settings, subscriptions, backup, per-app routing, troubleshooting and onboarding to one or two lines.
 - Android: redesigned subscription Download options with a refresh schedule choice, fallback hosts help, and a collapsible Advanced section.
+- On Android, action rows use tinted icons and labels (red for destructive actions), the selected server's details show a Selected indicator instead of a button, favourite servers show a filled star, section headings and help text use consistent muted styling, and Shortcuts lists Tasker broadcast fields as individual copyable rows.
+- On Android, the dark theme uses richer accent fills with white labels on filled buttons and switches, brighter accent tints on text, icons, and selected navigation items, a subtle border on selected server and routing profile rows, and elevated outlined dropdown menus.
 
 - For contributors: CI runs the Linux checks apart from the Linux and Android release builds, so a runner in WSL
   on the LAN PC can take them beside the Linux server; a pull request's Swift and iPhone part runs on the
@@ -311,6 +313,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: pinned the Share servers confirm button and subscription selection bar, matched snackbar and routing change-bar colours to the active theme, prefilled the saved Proxy login, titled share dialogs by content, unwrapped prose in open-source notices, formatted JSON editors in monospace without escaped slashes, highlighted destructive confirmation buttons in red, fixed row spacing, input dialog labels, DNS baseline alignment, clipped Russian and narrow-screen labels, and refined Russian settings wording.
 - Android: localized raw connection, recovery, geofile, approval-risk and shortcut labels, aligned Troubleshooting's Reset connection confirmation and routing profile wording, prevented provider link and DNS host fields from clipping, made long settings choice dialogs scrollable, added loading, failure and empty states for routing cards, server lists and the route table, and added accessibility roles and expand state on clickable rows.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes

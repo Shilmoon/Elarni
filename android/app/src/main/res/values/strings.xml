@@ -131,6 +131,8 @@
     <string name="this_profile_is_too_large_for">This profile is too large for one QR code. Share it as text or a file.</string>
     <string name="anyone_with_this_profile_can_use">Anyone with this profile can use its embedded connection details.</string>
     <string name="share_profile">Share profile</string>
+    <string name="share_server">Share server</string>
+    <string name="share_subscription">Share subscription</string>
     <string name="the_license_document_could_not_be">The license document could not be opened. Reinstall this build to restore its bundled notices.</string>
     <string name="gpl_license">GPL license</string>
     <string name="shared_components">Shared components</string>
@@ -204,7 +206,7 @@
     <string name="ip_preference">IP preference</string>
     <string name="use_app_default">Use app default</string>
     <string name="automatic">Automatic</string>
-    <string name="selected_server">Selected server</string>
+    <string name="selected">Selected</string>
     <string name="use_server">Use server</string>
     <string name="open_in_telegram">Open in Telegram</string>
     <string name="favorite">Favorite</string>
@@ -358,10 +360,13 @@
     <string name="import_action">Import</string>
     <string name="import_this_link">Import this link?</string>
     <string name="a_link_wants_to_add_profiles">A link wants to add profiles to Elarni.</string>
-    <string name="connecting_needs_a_chosen_server_and">Connecting needs a chosen server and, for System VPN, the VPN permission granted in Elarni. In local proxy mode, Android may refuse a connect sent while Elarni is in the background.</string>
-    <string name="receiver_com_elarni_remotecontrol_with_the">"receiver com.elarni.RemoteControl, with the action com.elarni.action.CONNECT, com.elarni.action.DISCONNECT or com.elarni.action.TOGGLE and the string extra key set to the control key shown below that setting. Broadcasts without the current key are ignored. "</string>
-    <string name="with_let_other_apps_control_the">"With Let other apps control the connection on in Settings &gt; General, apps such as Tasker can send an explicit broadcast to package %1$s, "</string>
-    <string name="automation_apps">Automation apps</string>
+    <string name="automation_apps">For automation apps (Tasker and others)</string>
+    <string name="automation_apps_footer">Needs “Let other apps control the connection” in General. Send the control key as the string extra “key”.</string>
+    <string name="package_name">Package</string>
+    <string name="receiver">Receiver</string>
+    <string name="connect_action">Connect action</string>
+    <string name="disconnect_action">Disconnect action</string>
+    <string name="toggle_action">Toggle action</string>
     <string name="copy_connect_link">Copy connect link</string>
     <string name="copy_disconnect_link">Copy disconnect link</string>
     <string name="copy_toggle_link">Copy toggle link</string>
@@ -372,7 +377,6 @@
     <string name="back">Back</string>
     <string name="subscription">Subscription</string>
     <string name="server_details">Server details</string>
-    <string name="new_routing_profile">New routing profile</string>
     <string name="edit_routing">Edit routing</string>
     <string name="routing_json">Routing JSON</string>
     <string name="shortcuts">Shortcuts</string>
@@ -588,6 +592,7 @@
     <string name="not_trusted_the_vpn_connects_here">Not trusted. The VPN connects here.</string>
     <string name="trusted_the_vpn_stays_as_it">Trusted. The VPN stays as it is here.</string>
     <string name="add_by_name">Add by name</string>
+    <string name="network_name">Network name</string>
     <string name="for_a_network_that_is_not">For a network that is not connected now</string>
     <string name="remove_name">Remove %1$s</string>
     <string name="joining_a_trusted_network_leaves">Joining a trusted network leaves the VPN as it is.</string>
@@ -642,8 +647,10 @@
     <string name="control_key">Control key</string>
     <string name="new_key">New key</string>
     <string name="update_feed">Update feed</string>
+    <string name="address">Address</string>
     <string name="leave_empty_to_turn_the_check">Leave empty to turn the check off.</string>
     <string name="refresh_interval">Refresh interval</string>
+    <string name="hours">Hours</string>
     <string name="t_1_168_hours_background_work_follows">1–168 hours. Background work follows Android battery scheduling.</string>
     <string name="allow_apps_without_a_login_2">Allow apps without a login</string>
     <string name="in_local_proxy_mode_any_app_2">Any app on this device could then use your local proxy.</string>
@@ -883,7 +890,7 @@
     <string name="network_routes_in_mode">Used only in the %1$s connection mode.</string>
     <string name="included_routes">Included routes</string>
     <string name="excluded_routes">Excluded routes</string>
-    <string name="routing_check_hint_apps">Check a site, an address or an app</string>
+    <string name="routing_check_hint_apps">Site, address or app</string>
     <string name="check_stops_at">Stops at step %1$d:</string>
     <string name="check_may_stop_at">May stop at step %1$d:</string>
     <string name="check_may_be">May be</string>
