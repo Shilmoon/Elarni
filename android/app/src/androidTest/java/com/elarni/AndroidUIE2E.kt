@@ -1575,8 +1575,14 @@ class AndroidUIE2E {
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("General"); click("Connection recovery")
             click("Add a backup server")
-            ui.onNodeWithText("Second provider").performScrollTo().assertIsDisplayed()
-            click(b.string("name"))
+            ui.onNode(hasText("Add a backup server") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+            ui.onNode(hasText("Second provider") and hasAnyAncestor(isDialog())).performScrollTo().assertIsDisplayed()
+            ui.onNode(hasText(b.string("name")) and hasAnyAncestor(isDialog()) and hasClickAction()).performScrollTo().performClick()
+            ui.onNodeWithText("Then try ${b.string("name")}").performScrollTo().assertIsDisplayed()
+            ui.onNodeWithContentDescription("Remove").performScrollTo().performClick()
+            ui.onAllNodesWithText("Then try ${b.string("name")}").assertCountEquals(0)
+            click("Add a backup server")
+            ui.onNode(hasText(b.string("name")) and hasAnyAncestor(isDialog()) and hasClickAction()).performScrollTo().performClick()
             val reported = repo.state.value.event
             click("Save changes")
             ui.waitUntil(5000) { snapshot().data.mapObject("automation").strings("nodeIDs").size == 2 || repo.state.value.event != reported }
@@ -2616,7 +2622,7 @@ class AndroidUIE2E {
         click("General"); click("Connection recovery")
         click("Restore the connection automatically")
         click("Add a backup server")
-        click("Leave B")
+        ui.onNode(hasText("Leave B") and hasAnyAncestor(isDialog()) and hasClickAction()).performScrollTo().performClick()
         ui.onNodeWithContentDescription("Back").performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithText("Refresh interval").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(listOf(first, second), snapshot().data.mapObject("automation").strings("nodeIDs"))
