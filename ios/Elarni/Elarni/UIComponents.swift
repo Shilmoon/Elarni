@@ -484,7 +484,8 @@ struct NumberField: View {
 }
 /// A text field on its label's line. Not LabeledContent: that one moves a long value under the label, while here
 /// the value stays on the line and scrolls inside the field. The label wraps before the field gets narrower than
-/// its minimum, and at accessibility text sizes the field goes under the label.
+/// its minimum, and at accessibility text sizes the field goes under the label. The label stays an accessibility
+/// element, as LabeledContent's is: text on the screen that no element covers fails the accessibility audit.
 struct InlineField: View {
   let title: LocalizedStringKey
   let prompt: LocalizedStringKey
@@ -494,7 +495,7 @@ struct InlineField: View {
     let stacked = typeSize.isAccessibilitySize
     let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
     layout {
-      Text(title).layoutPriority(1).accessibilityHidden(true)
+      Text(title).layoutPriority(1)
       TextField(title, text: $text, prompt: Text(prompt)).multilineTextAlignment(stacked ? .leading : .trailing)
         .frame(minWidth: 100).foregroundStyle(AppPalette.secondary).accessibilityLabel(Text(title))
     }
