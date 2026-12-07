@@ -485,12 +485,6 @@ extension AutomationConfiguration {
     return draftServers.filter { availableNodeIDs.contains($0) && seen.insert($0).inserted }
   }
 
-  static func displayedBackups(from draftServers: [String], selectedID: String?, telegramNodeIDs: Set<String>) -> [String] {
-    var seen = Set<String>()
-    if let selectedID { seen.insert(selectedID) }
-    return draftServers.filter { !telegramNodeIDs.contains($0) && seen.insert($0).inserted }
-  }
-
   static func derived(
     saved: AutomationConfiguration,
     enabled: Bool,
@@ -511,7 +505,9 @@ extension AutomationConfiguration {
       let backups = activeBackups(from: draftServers, selectedID: selectedID, availableNodeIDs: availableNodeIDs)
       config.nodeIDs = (selectedID.map { [$0] } ?? []) + backups
       config.policy = backups.isEmpty ? .fixed : (fastest ? .lowestLatency : .orderedFallback)
-      config.targets = resolvedTargets(ownAddress: ownAddress, typed: typedTarget, saved: initialTargets, hasBackups: !backups.isEmpty)
+      let targets = resolvedTargets(ownAddress: ownAddress, typed: typedTarget, saved: initialTargets, hasBackups: !backups.isEmpty)
+      // Off with an address that cannot be saved: the saved checks stay, so the switch itself still saves.
+      if enabled || targets.allSatisfy({ (try? $0.validate()) != nil }) { config.targets = targets }
     }
     config.subscriptionID = selectedSubscriptionID
     config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }
@@ -559,14 +555,8 @@ struct RecoveryEditor: View {
   private var availableNodeIDs: Set<String> {
     Set(model.nodes.filter { $0.format != "telegram" }.map(\.id))
   }
-  private var telegramNodeIDs: Set<String> {
-    Set(model.nodes.filter { $0.format == "telegram" }.map(\.id))
-  }
   private var activeBackups: [String] {
     AutomationConfiguration.activeBackups(from: backups, selectedID: model.selected?.id, availableNodeIDs: availableNodeIDs)
-  }
-  private var displayedBackups: [String] {
-    AutomationConfiguration.displayedBackups(from: backups, selectedID: model.selected?.id, telegramNodeIDs: telegramNodeIDs)
   }
   private var resolvedTargets: [AutomationConfiguration.Target] {
     AutomationConfiguration.resolvedTargets(ownAddress: ownAddress, typed: typedTarget, saved: initialTargets, hasBackups: !activeBackups.isEmpty)
@@ -630,8 +620,9 @@ struct RecoveryEditor: View {
         }
       }
       if value.enabled {
-        let rows = displayedBackups
-        let hasBackups = !activeBackups.isEmpty
+        // Only servers recovery can try: one a refresh removed stays out of the plan, as it stays out of the save.
+        let rows = activeBackups
+        let hasBackups = !rows.isEmpty
         let listed = Set((model.selected.map { [$0.id] } ?? []) + backups)
         let hasUnlisted = model.nodes.contains { !listed.contains($0.id) && $0.format != "telegram" }
         Section {

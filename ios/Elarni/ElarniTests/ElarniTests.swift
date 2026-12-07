@@ -3776,11 +3776,9 @@ final class ElarniTests: XCTestCase {
     let draft = AutomationConfiguration.draftServers(from: saved)
     XCTAssertEqual(draft, ["A", "B"])
     XCTAssertEqual(AutomationConfiguration.activeBackups(from: draft, selectedID: "A", availableNodeIDs: available), ["B"])
-    XCTAssertEqual(AutomationConfiguration.displayedBackups(from: draft, selectedID: "A", telegramNodeIDs: []), ["B"])
 
     // Selection moves from A to B while the editor is open (e.g. IOSAppModel.followCore).
     XCTAssertEqual(AutomationConfiguration.activeBackups(from: draft, selectedID: "B", availableNodeIDs: available), ["A"])
-    XCTAssertEqual(AutomationConfiguration.displayedBackups(from: draft, selectedID: "B", telegramNodeIDs: []), ["A"])
     let afterMove = AutomationConfiguration.derived(
       saved: saved,
       enabled: true,
@@ -3799,12 +3797,8 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(afterMove.targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
     try afterMove.validate()
 
-    // Removed servers remain in displayed rows so they can be deleted, while excluded from active backups and saving; Telegram nodes are excluded from both.
+    // The plan's rows and the save share one list: a removed server and a Telegram proxy are in neither.
     let withRemovedAndTelegram = ["A", "removed", "tg", "B"]
-    XCTAssertEqual(
-      AutomationConfiguration.displayedBackups(from: withRemovedAndTelegram, selectedID: "A", telegramNodeIDs: ["tg"]),
-      ["removed", "B"]
-    )
     XCTAssertEqual(
       AutomationConfiguration.activeBackups(from: withRemovedAndTelegram, selectedID: "A", availableNodeIDs: available),
       ["B"]
@@ -3921,6 +3915,28 @@ final class ElarniTests: XCTestCase {
     try withFastest.validate()
   }
 
+  func testRecoverySwitchedOffWithAnUnusableAddressKeepsTheSavedChecks() throws {
+    let custom = AutomationConfiguration.Target(id: "primary", url: "https://check.example/ok", expectedStatus: 200, expectedBody: "ok")
+    let saved = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["A"], targets: [custom])
+    // "My own address" with the URL cleared, then the switch turned off.
+    let off = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: false,
+      draftEdited: true,
+      draftServers: [],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A"],
+      fastest: false,
+      ownAddress: true,
+      typedTarget: .init(id: "primary", url: "", expectedStatus: 200, expectedBody: "ok"),
+      initialTargets: saved.targets
+    )
+    XCTAssertFalse(off.enabled)
+    XCTAssertEqual(off.targets, [custom])
+    try off.validate()
+  }
+
   func testRecoveryDraftIgnoresOldFixedServerAsBackup() throws {
     let available: Set<String> = ["A", "B", "C"]
 
@@ -3933,7 +3949,7 @@ final class ElarniTests: XCTestCase {
     )
     let fixedDraft = AutomationConfiguration.draftServers(from: savedFixed)
     XCTAssertEqual(fixedDraft, [])
-    XCTAssertEqual(AutomationConfiguration.displayedBackups(from: fixedDraft, selectedID: "B", telegramNodeIDs: []), [])
+    XCTAssertEqual(AutomationConfiguration.activeBackups(from: fixedDraft, selectedID: "B", availableNodeIDs: ["A", "B"]), [])
     let derivedFixed = AutomationConfiguration.derived(
       saved: savedFixed,
       enabled: true,
