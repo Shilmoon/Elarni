@@ -69,6 +69,7 @@ class _LogsViewState extends State<LogsView> {
   Timer? _timer;
   String? _level;
   String? _status;
+  bool _statusError = false;
   bool _reading = false;
   bool _savingLevel = false;
 
@@ -131,9 +132,11 @@ class _LogsViewState extends State<LogsView> {
       _level = level;
       _savingLevel = true;
       _status = null;
+      _statusError = false;
     });
     String? saved = level;
     String? status;
+    var statusError = false;
     try {
       final settings = await widget.control.tunnelSettings();
       await widget.control.updateTunnelSettings(
@@ -145,6 +148,7 @@ class _LogsViewState extends State<LogsView> {
     } on Object {
       saved = previous;
       status = l10n.logLevelNotSaved;
+      statusError = true;
     }
     _savingLevel = false;
     // Also without a status line: the dropdown is disabled while saving.
@@ -152,6 +156,7 @@ class _LogsViewState extends State<LogsView> {
       setState(() {
         _level = saved;
         _status = status;
+        _statusError = statusError;
       });
   }
 
@@ -175,20 +180,35 @@ class _LogsViewState extends State<LogsView> {
 
   Future<void> _copy() async {
     await Clipboard.setData(ClipboardData(text: _text()));
-    if (mounted) setState(() => _status = l10n.copied);
+    if (mounted)
+      setState(() {
+        _status = l10n.copied;
+        _statusError = false;
+      });
   }
 
   Future<void> _save() async {
     try {
       await widget.control.saveLogs(_text());
-      if (mounted) setState(() => _status = l10n.saved);
+      if (mounted)
+        setState(() {
+          _status = l10n.saved;
+          _statusError = false;
+        });
     } on PlatformException catch (error) {
       if (!mounted ||
           const {'cancelled', 'operation_cancelled'}.contains(error.code))
         return;
-      setState(() => _status = l10n.logNotSaved);
+      setState(() {
+        _status = l10n.logNotSaved;
+        _statusError = true;
+      });
     } on Object {
-      if (mounted) setState(() => _status = l10n.logNotSaved);
+      if (mounted)
+        setState(() {
+          _status = l10n.logNotSaved;
+          _statusError = true;
+        });
     }
   }
 
@@ -228,7 +248,14 @@ class _LogsViewState extends State<LogsView> {
               child: Text(l10n.saveEllipsis),
             ),
             if (_status != null)
-              Text(_status!, style: theme.textTheme.bodySmall),
+              Text(
+                _status!,
+                style: _statusError
+                    ? theme.textTheme.bodySmall?.copyWith(
+                        color: statusToneColors(context, StatusTone.bad).$1,
+                      )
+                    : theme.textTheme.bodySmall,
+              ),
           ],
         ),
         const SizedBox(height: 8),

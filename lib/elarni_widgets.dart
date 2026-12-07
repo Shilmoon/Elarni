@@ -1974,7 +1974,15 @@ class SubscriptionUsageIndicators extends StatelessWidget {
                   : group.status == 'pending'
                   ? l10n.notDownloadedYet
                   : l10n.providerAttentionLastReported,
-              style: TextStyle(color: scheme.error, fontSize: 13),
+              style: TextStyle(
+                color:
+                    !refreshFailed &&
+                        (group.status == 'refreshing' ||
+                            group.status == 'pending')
+                    ? scheme.onSurfaceVariant
+                    : statusToneColors(context, StatusTone.bad).$1,
+                fontSize: 13,
+              ),
             ),
           ],
         ],

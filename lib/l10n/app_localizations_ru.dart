@@ -347,10 +347,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String get cancel => 'Отмена';
 
   @override
-  String get expectedResponseBodyOptional =>
-      'Ожидаемое тело ответа (необязательно)';
-
-  @override
   String get expectedHttpStatus => 'Ожидаемый HTTP-статус';
 
   @override
@@ -1909,7 +1905,7 @@ class AppLocalizationsRu extends AppLocalizations {
   String get restoreBackup => 'Восстановить копию';
 
   @override
-  String get restore => 'Восстановление';
+  String get restore => 'Восстановить';
 
   @override
   String get createEncryptedBackup => 'Создать зашифрованную копию';
@@ -2110,6 +2106,24 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get accentColor => 'Цвет акцента';
+
+  @override
+  String get accentEvergreen => 'Вечнозелёный';
+
+  @override
+  String get accentBlue => 'Синий';
+
+  @override
+  String get accentTeal => 'Бирюзовый';
+
+  @override
+  String get accentPurple => 'Фиолетовый';
+
+  @override
+  String get accentOrange => 'Оранжевый';
+
+  @override
+  String get name => 'Название';
 
   @override
   String get dark => 'Тёмная';

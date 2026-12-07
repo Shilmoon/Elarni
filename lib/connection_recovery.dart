@@ -401,7 +401,7 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
           TextInputType.number,
         ),
         const SizedBox(height: 8),
-        field(_body, l10n.expectedResponseBodyOptional),
+        field(_body, l10n.expectedResponseBody),
         if (secondNote != null) ...[
           const SizedBox(height: 10),
           Text(secondNote, style: subtle),

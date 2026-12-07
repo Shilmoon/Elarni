@@ -349,10 +349,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get cancel => 'Cancel';
 
   @override
-  String get expectedResponseBodyOptional =>
-      'Expected response body (optional)';
-
-  @override
   String get expectedHttpStatus => 'Expected HTTP status';
 
   @override
@@ -2080,6 +2076,24 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get accentColor => 'Accent color';
+
+  @override
+  String get accentEvergreen => 'Evergreen';
+
+  @override
+  String get accentBlue => 'Blue';
+
+  @override
+  String get accentTeal => 'Teal';
+
+  @override
+  String get accentPurple => 'Purple';
+
+  @override
+  String get accentOrange => 'Orange';
+
+  @override
+  String get name => 'Name';
 
   @override
   String get dark => 'Dark';

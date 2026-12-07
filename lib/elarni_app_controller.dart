@@ -1578,9 +1578,11 @@ extension _HomeController on _ElarniHomeState {
         context: context,
         builder: (context) => AlertDialog(
           title: Text(l10n.approveUnsafeSubscription),
+          scrollable: true,
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 6,
             children: [
               for (final risk in warning.risks) Text(_riskMessage(risk)),
               // What the approval is for: each address this download goes to.

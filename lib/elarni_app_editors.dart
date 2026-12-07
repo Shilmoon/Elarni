@@ -224,7 +224,13 @@ extension _HomeEditors on _ElarniHomeState {
                       ),
                     ),
                   ),
-                if (error != null) Text(error!),
+                if (error != null)
+                  Text(
+                    error!,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
               ],
             ),
           ),
@@ -347,6 +353,7 @@ extension _HomeEditors on _ElarniHomeState {
                   child: TextField(
                     controller: packets,
                     maxLength: 11,
+                    buildCounter: _noCounter,
                     decoration: InputDecoration(
                       helperText: l10n.fragmentPacketsHelp,
                     ),
@@ -358,6 +365,7 @@ extension _HomeEditors on _ElarniHomeState {
                   child: TextField(
                     controller: length,
                     maxLength: 11,
+                    buildCounter: _noCounter,
                     decoration: InputDecoration(
                       helperText: l10n.fragmentLengthHelp,
                     ),
@@ -369,12 +377,21 @@ extension _HomeEditors on _ElarniHomeState {
                   child: TextField(
                     controller: interval,
                     maxLength: 11,
+                    buildCounter: _noCounter,
                     decoration: InputDecoration(
                       helperText: l10n.fragmentIntervalHelp,
                     ),
                   ),
                 ),
-                if (error != null) Text(error!),
+                if (error != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    error!,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1467,10 +1484,17 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.renameSubscription),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 256,
+        content: SizedBox(
+          width: 360,
+          child: ElarniField(
+            label: l10n.name,
+            child: TextField(
+              controller: controller,
+              autofocus: true,
+              maxLength: 256,
+              buildCounter: _noCounter,
+            ),
+          ),
         ),
         actions: <Widget>[
           _EditorCancelButton(saving: _editorSaving),
@@ -1499,13 +1523,19 @@ extension _HomeEditors on _ElarniHomeState {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(l10n.renameServer),
-        content: Semantics(
-          label: l10n.serverName,
-          child: TextField(
-            controller: controller,
-            autofocus: true,
-            maxLength: 256,
-            decoration: InputDecoration(helperText: l10n.emptyUsesProviderName),
+        content: SizedBox(
+          width: 360,
+          child: ElarniField(
+            label: l10n.name,
+            child: TextField(
+              controller: controller,
+              autofocus: true,
+              maxLength: 256,
+              buildCounter: _noCounter,
+              decoration: InputDecoration(
+                helperText: l10n.emptyUsesProviderName,
+              ),
+            ),
           ),
         ),
         actions: <Widget>[
@@ -2269,7 +2299,7 @@ extension _HomeEditors on _ElarniHomeState {
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(context),
-                child: Text(l10n.done),
+                child: Text(l10n.close),
               ),
               if (managed)
                 OutlinedButton(

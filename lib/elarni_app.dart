@@ -1298,7 +1298,14 @@ class _ElarniHomeState extends State<ElarniHome> {
               for (final color in DesktopIntegration.accents.keys)
                 DropdownMenuItem(
                   value: color,
-                  child: Text('${color[0].toUpperCase()}${color.substring(1)}'),
+                  child: Text(switch (color) {
+                    'evergreen' => l10n.accentEvergreen,
+                    'blue' => l10n.accentBlue,
+                    'teal' => l10n.accentTeal,
+                    'purple' => l10n.accentPurple,
+                    'orange' => l10n.accentOrange,
+                    _ => '${color[0].toUpperCase()}${color.substring(1)}',
+                  }),
                 ),
             ],
             onChanged: !widget.desktop.available || widget.desktop.saving

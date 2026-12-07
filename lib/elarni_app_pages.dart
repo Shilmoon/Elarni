@@ -365,7 +365,13 @@ extension _HomePages on _ElarniHomeState {
         ),
       if (_staleDetails(group))
         DetailNotice(
-          icon: CupertinoIcons.exclamationmark_triangle,
+          icon: failed || group.status == 'refresh_failed'
+              ? CupertinoIcons.exclamationmark_triangle
+              : group.status == 'refreshing'
+              ? CupertinoIcons.arrow_2_circlepath
+              : group.status == 'pending'
+              ? CupertinoIcons.info
+              : CupertinoIcons.exclamationmark_triangle,
           title: failed || group.status == 'refresh_failed'
               ? l10n.refreshFailedLastReported
               : group.status == 'refreshing'
@@ -374,7 +380,9 @@ extension _HomePages on _ElarniHomeState {
               ? l10n.notDownloadedYet
               : l10n.providerAttentionLastReported,
           body: fetched == null ? null : l10n.valuesFrom(_dayAndTime(fetched)),
-          warning: true,
+          warning:
+              failed ||
+              (group.status != 'refreshing' && group.status != 'pending'),
         ),
       // The stored text is English; its presence says which notice (H-10).
       if (info['directiveNotice'] is String)
@@ -1324,7 +1332,10 @@ extension _HomePages on _ElarniHomeState {
           TunnelState.reconnecting,
           TunnelState.reasserting,
         }.contains(_state);
-    final running = l10n.youHaveVersion('${_systemInfo['appVersion']}');
+    final currentVersion = '${_systemInfo['appVersion'] ?? ''}'.trim();
+    final running = currentVersion.isEmpty
+        ? null
+        : l10n.youHaveVersion(currentVersion);
     Widget notNow(String version) => TextButton(
       onPressed: desktop.saving
           ? null
@@ -1389,7 +1400,11 @@ extension _HomePages on _ElarniHomeState {
         title: ready
             ? l10n.updateReady(version)
             : l10n.updateAvailable(version),
-        body: reconnect ? '$running ${l10n.updateReconnects}' : running,
+        body: reconnect
+            ? (running == null
+                  ? l10n.updateReconnects
+                  : '$running ${l10n.updateReconnects}')
+            : running,
         actions: [
           TextButton(
             onPressed: () =>
@@ -1693,7 +1708,12 @@ extension _HomePages on _ElarniHomeState {
           if (!node.selected && group.nodes.length > 1)
             PopupMenuItem(
               value: 'delete',
-              child: Text(group.isLocal ? l10n.deleteServer : l10n.hideServer),
+              child: Text(
+                group.isLocal ? l10n.deleteServer : l10n.hideServer,
+                style: group.isLocal
+                    ? TextStyle(color: Theme.of(context).colorScheme.error)
+                    : null,
+              ),
             ),
         ],
       );
@@ -3319,17 +3339,41 @@ extension _HomePages on _ElarniHomeState {
 
   Widget _homeContent(String memory, String activity) {
     final scheme = Theme.of(context).colorScheme;
-    Widget monitoring() => Padding(
-      padding: const EdgeInsets.all(24),
-      child: Text(
-        '${l10n.runtime}: ${_metrics['backend'] ?? 'disconnected'} · ${_metrics['state'] ?? 'unavailable'}\n$memory\n$activity',
-        style: TextStyle(
-          color: scheme.onSurfaceVariant,
-          fontSize: 12,
-          height: 1.5,
+    Widget monitoring() {
+      final backend = switch (_metrics['backend']) {
+        null || 'none' => l10n.stateDisconnected,
+        'xrayTun' || 'nativeTun2Proxy' => l10n.systemWideVpn,
+        'xrayProxy' =>
+          _settings.systemProxy ? l10n.systemProxy : l10n.localProxy,
+        final other => '$other',
+      };
+      final state = switch (_metrics['state']) {
+        null => l10n.unavailable,
+        'disconnected' => l10n.stateDisconnected,
+        'prepared' => l10n.stateReadyToConnect,
+        'preparing' => l10n.statePreparing,
+        'connecting' => l10n.stateConnecting,
+        'connected' => l10n.stateConnected,
+        'disconnecting' => l10n.stateDisconnecting,
+        'reasserting' || 'reconnecting' => l10n.stateReconnecting,
+        'invalid' ||
+        'failed' ||
+        'protectedFailure' ||
+        'quarantinedFailClosed' => l10n.stateConnectionFailed,
+        final other => '$other',
+      };
+      return Padding(
+        padding: const EdgeInsets.all(24),
+        child: Text(
+          '${l10n.runtime}: $backend · $state\n$memory\n$activity',
+          style: TextStyle(
+            color: scheme.onSurfaceVariant,
+            fontSize: 12,
+            height: 1.5,
+          ),
         ),
-      ),
-    );
+      );
+    }
     // Marking from Home catches the moment a problem shows.
     Widget recording() => Wrap(
       alignment: WrapAlignment.center,

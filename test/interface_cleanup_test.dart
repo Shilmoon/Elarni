@@ -446,7 +446,7 @@ void main() {
         expect(find.text('https://example.com/geoip.dat'), findsOneWidget);
         await tester.tap(find.byTooltip('Refresh geoip'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Done'));
+        await tester.tap(find.text('Close'));
         await tester.pumpAndSettle();
         // Refresh sits beside the picker, as a subscription's does.
         await tester.tap(find.byKey(const Key('routing-refresh-profile')));
@@ -728,7 +728,7 @@ void main() {
         // A profile without managed lists has nothing to refresh.
         await details('plain', 'Plain routing');
         expect(find.text('Refresh lists'), findsNothing);
-        await tester.tap(find.text('Done'));
+        await tester.tap(find.text('Close'));
         await tester.pumpAndSettle();
         await details('route', 'Everyday routing');
         final refresh = find.byKey(

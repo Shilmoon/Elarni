@@ -644,12 +644,6 @@ abstract class AppLocalizations {
   /// **'Cancel'**
   String get cancel;
 
-  /// No description provided for @expectedResponseBodyOptional.
-  ///
-  /// In en, this message translates to:
-  /// **'Expected response body (optional)'**
-  String get expectedResponseBodyOptional;
-
   /// No description provided for @expectedHttpStatus.
   ///
   /// In en, this message translates to:
@@ -3457,6 +3451,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Accent color'**
   String get accentColor;
+
+  /// No description provided for @accentEvergreen.
+  ///
+  /// In en, this message translates to:
+  /// **'Evergreen'**
+  String get accentEvergreen;
+
+  /// No description provided for @accentBlue.
+  ///
+  /// In en, this message translates to:
+  /// **'Blue'**
+  String get accentBlue;
+
+  /// No description provided for @accentTeal.
+  ///
+  /// In en, this message translates to:
+  /// **'Teal'**
+  String get accentTeal;
+
+  /// No description provided for @accentPurple.
+  ///
+  /// In en, this message translates to:
+  /// **'Purple'**
+  String get accentPurple;
+
+  /// No description provided for @accentOrange.
+  ///
+  /// In en, this message translates to:
+  /// **'Orange'**
+  String get accentOrange;
+
+  /// No description provided for @name.
+  ///
+  /// In en, this message translates to:
+  /// **'Name'**
+  String get name;
 
   /// No description provided for @dark.
   ///

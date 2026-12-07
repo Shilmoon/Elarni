@@ -1,4 +1,6 @@
+import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
+import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -70,6 +72,52 @@ void main() {
     expect(find.text('1 сервер'), findsNWidgets(2));
     expect(find.text('Нидерланды'), findsOneWidget);
     expect(find.text('Германия'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Russian monitoring line and accent menu avoid raw English identifiers', (
+    tester,
+  ) async {
+    tester.platformDispatcher.localesTestValue = const [Locale('ru', 'RU')];
+    addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+    await tester.binding.setSurfaceSize(const Size(1200, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      DesktopIntegration.channel,
+      (call) async => call.method == 'getPreferences' ? '{}' : null,
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    );
+
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(monitoringEnabled: true);
+    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('disconnected'), findsNothing);
+    expect(find.textContaining('unavailable'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+
+    control.onMetrics = () => {'backend': 'xrayTun', 'state': 'connected'};
+    await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('xrayTun'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Внешний вид').first);
+    await tester.pumpAndSettle();
+    final accentRow = find.ancestor(
+      of: find.text('Цвет акцента'),
+      matching: find.byType(ElarniSelectTile),
+    );
+    await tester.tap(
+      find.descendant(of: accentRow, matching: find.byType(ElarniSelect<String>)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Синий'), findsWidgets);
+    expect(find.text('Blue'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 }
