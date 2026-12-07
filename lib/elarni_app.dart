@@ -2401,11 +2401,11 @@ class _ElarniHomeState extends State<ElarniHome> {
               Positioned.fill(child: _subscriptionDetailsOverlay(group)),
             if (_message != null)
               Positioned(
+                top: 8,
                 left: 16,
                 right: 16,
-                bottom: 16,
                 child: Align(
-                  alignment: Alignment.bottomRight,
+                  alignment: Alignment.topCenter,
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 420),
                     child: Material(

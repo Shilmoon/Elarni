@@ -190,6 +190,33 @@ ThemeData elarniTheme({
       linearTrackColor: scheme.surfaceContainerHighest,
       borderRadius: BorderRadius.circular(8),
     ),
+    tooltipTheme: TooltipThemeData(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      textStyle: TextStyle(fontSize: 12.5, color: scheme.onSurface),
+      decoration: BoxDecoration(
+        color: dark ? scheme.surfaceContainerHighest : scheme.surface,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: scheme.outlineVariant),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? .35 : .12),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// Fill and foreground for selected segments, sidebar items, and menu choices.
+({Color fill, Color foreground}) elarniSelectedColors(BuildContext context) {
+  final theme = Theme.of(context);
+  final scheme = theme.colorScheme;
+  final dark = theme.brightness == Brightness.dark;
+  return (
+    fill: scheme.primary.withValues(alpha: dark ? .24 : .14),
+    foreground: dark ? scheme.onSurface : scheme.primary,
   );
 }
 
@@ -361,6 +388,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final selectedColors = elarniSelectedColors(context);
     final selected = widget.items
         .where((item) => item.value == widget.value)
         .firstOrNull;
@@ -421,7 +449,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                     ),
                     backgroundColor: WidgetStatePropertyAll(
                       item == selected
-                          ? scheme.primary.withValues(alpha: .14)
+                          ? selectedColors.fill
                           : Colors.transparent,
                     ),
                     shape: WidgetStatePropertyAll(
@@ -592,6 +620,8 @@ class SegmentSwitch<T> extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final selectedColors = elarniSelectedColors(context);
     final radius = BorderRadius.circular(8);
     Widget segmentButton(({T value, String label}) segment) {
       final isSelected = segment.value == selected;
@@ -601,9 +631,7 @@ class SegmentSwitch<T> extends StatelessWidget {
         selected: isSelected,
         enabled: !isDisabled,
         child: Material(
-          color: isSelected
-              ? scheme.primary.withValues(alpha: .14)
-              : Colors.transparent,
+          color: isSelected ? selectedColors.fill : Colors.transparent,
           child: InkWell(
             key: ValueKey('$keyPrefix:${_name(segment.value)}'),
             onTap: isDisabled || (isSelected && !reselect)
@@ -621,7 +649,9 @@ class SegmentSwitch<T> extends StatelessWidget {
                   color: isDisabled
                       ? theme.disabledColor
                       : isSelected
-                      ? scheme.primary
+                      ? selectedColors.foreground
+                      : dark
+                      ? scheme.onSurfaceVariant
                       : scheme.onSurface,
                 ),
               ),
@@ -955,6 +985,7 @@ class ElarniSettings extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final selectedColors = elarniSelectedColors(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact =
@@ -1100,9 +1131,8 @@ class ElarniSettings extends StatelessWidget {
                           child: ListTile(
                             key: Key('settings-tab-${value.name}'),
                             selected: results == null && value == category,
-                            selectedTileColor: scheme.primary.withValues(
-                              alpha: .14,
-                            ),
+                            selectedTileColor: selectedColors.fill,
+                            selectedColor: selectedColors.foreground,
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(8),
                             ),
@@ -1159,6 +1189,7 @@ class ElarniShell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final selectedColors = elarniSelectedColors(context);
     return Scaffold(
       body: SafeArea(
         child: LayoutBuilder(
@@ -1183,7 +1214,7 @@ class ElarniShell extends StatelessWidget {
                     button: true,
                     child: Material(
                       color: selected
-                          ? scheme.primary.withValues(alpha: .14)
+                          ? selectedColors.fill
                           : Colors.transparent,
                       borderRadius: BorderRadius.circular(8),
                       child: InkWell(
@@ -1207,7 +1238,7 @@ class ElarniShell extends StatelessWidget {
                                 icon,
                                 size: 23,
                                 color: selected
-                                    ? scheme.primary
+                                    ? selectedColors.foreground
                                     : scheme.onSurfaceVariant,
                               ),
                               if (labels) ...[
@@ -1339,9 +1370,7 @@ class ElarniShell extends StatelessWidget {
                                   const SizedBox(height: 12),
                                   destination(
                                     DesktopPage.home,
-                                    page == DesktopPage.home
-                                        ? CupertinoIcons.house_fill
-                                        : CupertinoIcons.house,
+                                    CupertinoIcons.house,
                                     l10n.home,
                                   ),
                                   destination(

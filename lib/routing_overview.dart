@@ -1549,56 +1549,72 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   Widget? _viewingStrip(BuildContext context) {
     if (!_viewing) return null;
     final shown = _shown!;
-    final (foreground, background) = statusToneColors(
-      context,
-      StatusTone.warning,
-    );
+    final scheme = Theme.of(context).colorScheme;
     return Container(
       key: const Key('routing-viewing'),
       margin: const EdgeInsets.only(top: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: background,
+        color: scheme.surfaceContainerHighest.withValues(alpha: .5),
+        border: Border.all(color: scheme.outlineVariant),
         borderRadius: BorderRadius.circular(10),
       ),
-      child: Wrap(
-        spacing: 12,
-        runSpacing: 6,
-        crossAxisAlignment: WrapCrossAlignment.center,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(switch (_assigned) {
-            final active? when active.enabled => l10n.routingViewing(
-              shown.name,
-              subscriptionName!,
-              active.name,
-            ),
-            final off? => l10n.routingViewingOff(
-              shown.name,
-              subscriptionName!,
-              off.name,
-            ),
-            null => l10n.routingViewingNone(shown.name, subscriptionName!),
-          }, style: TextStyle(color: foreground)),
-          FilledButton.tonal(
-            key: const Key('routing-use-profile'),
-            onPressed: enabled ? () => widget.onAssign(shown.id) : null,
-            // A turned-off profile would run for no one: using it turns it on.
-            child: Text(
-              shown.enabled
-                  ? l10n.routingUseFor(subscriptionName!)
-                  : l10n.routingTurnOnAndUseFor(subscriptionName!),
-            ),
-          ),
-          if (widget.onView case final view?)
-            TextButton(
-              key: const Key('routing-view-current'),
-              style: TextButton.styleFrom(foregroundColor: foreground),
-              onPressed: () => view(null),
-              child: Text(
-                l10n.routingBackToCurrent,
-                style: const TextStyle(decoration: TextDecoration.underline),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(
+                  CupertinoIcons.info_circle,
+                  size: 18,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
-            ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(switch (_assigned) {
+                  final active? when active.enabled => l10n.routingViewing(
+                    shown.name,
+                    subscriptionName!,
+                    active.name,
+                  ),
+                  final off? => l10n.routingViewingOff(
+                    shown.name,
+                    subscriptionName!,
+                    off.name,
+                  ),
+                  null => l10n.routingViewingNone(shown.name, subscriptionName!),
+                }, style: TextStyle(color: scheme.onSurface)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.tonal(
+                key: const Key('routing-use-profile'),
+                onPressed: enabled ? () => widget.onAssign(shown.id) : null,
+                // A turned-off profile would run for no one: using it turns it on.
+                child: Text(
+                  shown.enabled
+                      ? l10n.routingUseFor(subscriptionName!)
+                      : l10n.routingTurnOnAndUseFor(subscriptionName!),
+                ),
+              ),
+              if (widget.onView case final view?)
+                TextButton(
+                  key: const Key('routing-view-current'),
+                  onPressed: () => view(null),
+                  child: Text(l10n.routingBackToCurrent),
+                ),
+            ],
+          ),
         ],
       ),
     );

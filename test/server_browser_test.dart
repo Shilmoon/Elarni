@@ -469,6 +469,8 @@ void main() {
         await tester.tap(find.text('Contact provider'));
         await tester.pumpAndSettle();
         expect(control.links, ['daily:support']);
+        await tester.tap(find.byTooltip('Dismiss message'));
+        await tester.pumpAndSettle();
         final expires = DateTime.fromMillisecondsSinceEpoch(2000000000000);
         expect(
           find.text(

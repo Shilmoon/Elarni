@@ -44,7 +44,7 @@ void main() {
 
   for (final brightness in Brightness.values) {
     testWidgets(
-      'Home warning notice and routing caution strip take statusToneColors (${brightness.name})',
+      'Home warning notice uses statusToneColors and routing viewing strip is neutral (${brightness.name})',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 800));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -106,17 +106,28 @@ void main() {
         await openRoutingOverview(tester);
         await showRoutingProfile(tester, 'Other routing');
 
-        final cautionStrip = find.byKey(const Key('routing-viewing'));
-        expect(cautionStrip, findsOneWidget);
-        final stripContext = tester.element(cautionStrip);
+        final viewingStrip = find.byKey(const Key('routing-viewing'));
+        expect(viewingStrip, findsOneWidget);
+        final stripContext = tester.element(viewingStrip);
         expect(Theme.of(stripContext).brightness, brightness);
-        final (_, stripExpectedBg) = statusToneColors(
-          stripContext,
-          StatusTone.warning,
-        );
+        final stripScheme = Theme.of(stripContext).colorScheme;
         final stripDecoration =
-            tester.widget<Container>(cautionStrip).decoration! as BoxDecoration;
-        expect(stripDecoration.color, stripExpectedBg);
+            tester.widget<Container>(viewingStrip).decoration! as BoxDecoration;
+        expect(
+          stripDecoration.color,
+          stripScheme.surfaceContainerHighest.withValues(alpha: .5),
+        );
+        expect(
+          stripDecoration.border,
+          Border.all(color: stripScheme.outlineVariant),
+        );
+        final backText = tester.widget<Text>(
+          find.descendant(
+            of: find.byKey(const Key('routing-view-current')),
+            matching: find.byType(Text),
+          ),
+        );
+        expect(backText.style?.decoration, isNot(TextDecoration.underline));
       },
     );
   }

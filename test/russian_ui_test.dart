@@ -224,4 +224,38 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'Transient message sits top-centre in the page area without overlapping Connect',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 600));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final control = FakeTunnelControl();
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      control.importListener!('Fixture transient notice');
+      await tester.pumpAndSettle();
+
+      final toastText = find.text('Fixture transient notice');
+      expect(toastText, findsOneWidget);
+      final toastBox = find
+          .ancestor(of: toastText, matching: find.byType(Material))
+          .first;
+      final pageArea = find
+          .ancestor(of: toastBox, matching: find.byType(Stack))
+          .first;
+      final connectButton = find.byKey(const Key('connection-toggle'));
+      expect(connectButton, findsOneWidget);
+
+      final toastRect = tester.getRect(toastBox);
+      final pageRect = tester.getRect(pageArea);
+      final connectRect = tester.getRect(connectButton);
+      expect(toastRect.top, lessThan(pageRect.top + pageRect.height / 2));
+      expect(toastRect.center.dx, closeTo(pageRect.center.dx, 1));
+      expect(toastRect.overlaps(connectRect), isFalse);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }
