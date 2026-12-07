@@ -130,14 +130,14 @@ fun segmentShape(index: Int, count: Int): Shape {
         } } })
 }
 // Like Android's text preferences: the value is the summary and the dialog edits it.
-@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", change: (String) -> Unit) {
+@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", dialogTitle: String = title, confirm: String = tr(R.string.ok), change: (String) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     // The cursor starts after the value, as in Android's EditTextPreference.
     SettingsTile(title, summary.ifEmpty { tr(R.string.not_set) }, icon, enabled) { draft = TextFieldValue(value, TextRange(value.length)); open = true }
     if (open) {
         val focus = remember { FocusRequester() }
-        AlertDialog(onDismissRequest = { open = false }, title = { Text(title) },
+        AlertDialog(onDismissRequest = { open = false }, title = { Text(dialogTitle) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus),
                     label = if (label.isEmpty()) null else {{ Text(label) }}, singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
@@ -146,8 +146,28 @@ fun segmentShape(index: Int, count: Int): Shape {
                 // The dialog composes in its own window, so focus is requested from inside it.
                 LaunchedEffect(Unit) { focus.requestFocus() }
             } },
-            confirmButton = { TextButton({ change(draft.text); open = false }) { Text(tr(R.string.ok)) } },
+            confirmButton = { TextButton({ change(draft.text); open = false }) { Text(confirm) } },
             dismissButton = { TextButton({ open = false }) { Text(tr(R.string.cancel)) } })
+    }
+}
+
+internal fun settingUnitSummary(
+    key: String,
+    value: String,
+    seconds: (String) -> String = { "$it s" },
+    megabytes: (String) -> String = { "$it MB" },
+    automatic: String = "Automatic",
+): String? {
+    val trimmed = value.trim()
+    val number = trimmed.toIntOrNull()
+    return when (key) {
+        "probeTimeout", "idleTimeoutSeconds" -> if (number != null) seconds(trimmed) else value
+        "memoryLimitMB" -> when {
+            number == 0 -> automatic
+            number != null -> megabytes(trimmed)
+            else -> value
+        }
+        else -> null
     }
 }
 /** The trusted Wi-Fi names: the joined network is trusted with one tap, another is typed. Each change is saved at once. */
@@ -321,10 +341,19 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     if (field.key == "profilePreferredIP" && it != "inherit") values["preferredIP"] = it
                 }
             }
-            else -> SettingsText(field.title, value, if (field.key == "subscriptionAutoUpdateHours") (if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value))
-                else if (field.key == "updateFeedURL") value.ifEmpty { tr(R.string.off) } else value,
-                field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1,
-                label = when (field.key) { "subscriptionAutoUpdateHours" -> tr(R.string.hours); "updateFeedURL" -> tr(R.string.address); else -> "" }) { values[field.key] = it }
+            else -> SettingsText(field.title, value, when {
+                field.key == "subscriptionAutoUpdateHours" -> if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value)
+                field.key == "updateFeedURL" -> value.ifEmpty { tr(R.string.off) }
+                else -> settingUnitSummary(field.key, value, { tr(R.string.seconds_value, it) }, { tr(R.string.mb_value, it) }, tr(R.string.automatic)) ?: value
+            }, field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1,
+                label = when (field.key) {
+                    "subscriptionAutoUpdateHours" -> tr(R.string.hours)
+                    "updateFeedURL" -> tr(R.string.address)
+                    "probeTimeout" -> tr(R.string.seconds_1_15)
+                    "idleTimeoutSeconds" -> tr(R.string.seconds)
+                    "memoryLimitMB" -> tr(R.string.mb_0_automatic)
+                    else -> ""
+                }) { values[field.key] = it }
         }
     }
     // App-wide addressing; each server's own choice lives in its details.
@@ -410,7 +439,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             }
             SettingsTile(tr(R.string.android_vpn_settings)) { activity.vpnSettings() }
             SettingsTile(tr(R.string.app_notifications_battery)) { activity.appSettings() }
-            SettingsTile(tr(R.string.open_source_notices)) { navigate("notices", "") }
+            SettingsTile(tr(R.string.licenses_and_notices)) { navigate("notices", "") }
         }
         localError?.let { Text(it, Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.error) }
         if (askOpenProxy) {
@@ -1084,11 +1113,11 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     var expected by rememberSaveable { mutableStateOf(saved.optInt("probeExpectedStatus", 204).toString()) }; var body by rememberDraft(activity, "ping-body-$id") { saved.string("probeExpectedBody") }
     FormColumn {
         ChoiceField(tr(R.string.test_method), protocol, listOf("proxy", "tcp", "icmp"), listOf(tr(R.string.proxy), tr(R.string.direct_tcp_2), tr(R.string.direct_icmp_2))) { protocol = it }
-        TextField(tr(R.string.timeout_in_seconds_1_15), timeout) { timeout = it }
+        TextField(tr(R.string.timeout_1_15_s), timeout) { timeout = it }
         if (protocol == "proxy") {
             TextField(tr(R.string.test_url), url) { url = it }
             ChoiceField(tr(R.string.http_method), method, listOf("HEAD", "GET")) { method = it }
-            ChoiceField(tr(R.string.probe_mode), mode, listOf("default", "double", "keepalive"), listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive")) { mode = it }
+            ChoiceField(tr(R.string.test_mode), mode, listOf("default", "double", "keepalive"), listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive")) { mode = it }
             TextField(tr(R.string.expected_http_status), expected) { expected = it }
             TextField(tr(R.string.expected_response_body), body, 2) { body = it }
         }

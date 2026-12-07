@@ -61,7 +61,7 @@ class AndroidE2E {
     @Test fun a_uiImportQRAndEncryptedRestart() {
         ui.runOnIdle { ui.activity.copy(link()) }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        ui.onNodeWithText("Import from clipboard").performClick()
+        ui.onNodeWithText("Paste from clipboard").performClick()
         ui.waitUntil(10_000) { snapshot().nodes.size == 1 }
         ui.waitUntil(5000) { ui.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes().isNotEmpty() }
         ui.waitUntil(5000) { snapshot().selected.isNotEmpty() }

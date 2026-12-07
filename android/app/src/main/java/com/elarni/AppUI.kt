@@ -237,7 +237,7 @@ private val LocalReselect = compositionLocalOf { 0 }
         }
         AppMenu(open, { open = false }) {
             DropdownMenuItem({ Text(tr(R.string.import_from_clipboard)) }, { open = false; activity.paste() })
-            DropdownMenuItem({ Text(tr(R.string.import_file)) }, { open = false; activity.pick("import") })
+            DropdownMenuItem({ Text(tr(R.string.open_file)) }, { open = false; activity.pick("import") })
             DropdownMenuItem({ Text(tr(R.string.scan_qr_code)) }, { open = false; scan() })
         }
     }
@@ -408,7 +408,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                 val expanded = maxWidth >= 600.dp
                 val splitHome = maxWidth >= 840.dp || expanded && maxHeight < 480.dp
                 val destinations = listOf("home" to tr(R.string.home), "sources" to tr(R.string.subscriptions), "routing" to tr(R.string.routing), "settings" to tr(R.string.settings))
-                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.export_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_this_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.open_source_notices); else -> destinations.first { it.first == page }.second }
+                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.create_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.licenses_and_notices); else -> destinations.first { it.first == page }.second }
                 Row(Modifier.fillMaxSize()) {
                     if (expanded) NavigationRail(Modifier.width(112.dp).fillMaxHeight().statusBarsPadding().verticalScroll(rememberScrollState()), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Image(painterResource(R.drawable.elarni_icon), null, Modifier.padding(16.dp).size(36.dp).clip(MaterialTheme.shapes.small))
@@ -809,7 +809,7 @@ fun updatedAgo(seconds: Double): String = when {
                     OnboardingStep(1, tr(R.string.get_a_subscription_link_or_qr))
                     OnboardingStep(2, tr(R.string.add_it_here)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton({ activity.paste() }, enabled = !state.busy) { Text(tr(R.string.paste_link)) }
+                            OutlinedButton({ activity.paste() }, enabled = !state.busy) { Text(tr(R.string.import_from_clipboard)) }
                             OutlinedButton({ navigate("scanQR", "") }, enabled = !state.busy) { Text(tr(R.string.scan_qr_code)) }
                             OutlinedButton({ activity.pick("import") }, enabled = !state.busy) { Text(tr(R.string.open_file)) }
                         }
@@ -908,7 +908,7 @@ fun updatedAgo(seconds: Double): String = when {
                                 Box {
                                     IconButton({ menu = true }) { RouteIcon("more", tr(R.string.server_actions)) }
                                     AppMenu(menu, { menu = false }) {
-                                        DropdownMenuItem({ Text(tr(R.string.details)) }, { menu = false; navigate("node", node.string("id")) })
+                                        DropdownMenuItem({ Text(tr(R.string.server_details)) }, { menu = false; navigate("node", node.string("id")) })
                                         DropdownMenuItem({ Text(if (node.optBoolean("favorite")) tr(R.string.remove_favorite) else tr(R.string.add_favorite)) }, { menu = false; activity.run("favorite", obj("id" to node.string("id"), "value" to !node.optBoolean("favorite"))) }, enabled = !state.busy)
                                         if (node.string("format") != "telegram") DropdownMenuItem({ Text(tr(R.string.test_server)) }, { menu = false; activity.testServers(listOf(node.string("id"))) }, enabled = !state.busy)
                                         if (node.string("format") != "telegram") DropdownMenuItem({ Text(tr(R.string.check_exit)) }, { menu = false; activity.checkExit(node.string("id")) }, enabled = !state.busy)
@@ -1019,12 +1019,12 @@ private data class HomeList(val sources: List<JSONObject>, val countries: List<S
 }
 
 // Protocol, transport and security of a server's first proxy outbound; empty parts are "".
-private fun protocolParts(node: JSONObject): List<String> {
+internal fun protocolParts(node: JSONObject): List<String> {
     val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }
     val protocol = if (node.string("format") == "telegram") "Telegram" else outbound?.string("protocol").orEmpty()
     val stream = outbound?.mapObject("streamSettings")
     val quic = protocol in listOf("tuic", "shadowquic")
-    val transport = if (quic) "QUIC" else stream?.string("network").orEmpty()
+    val transport = if (quic) "QUIC" else stream?.string("network").orEmpty().takeUnless { it.lowercase(java.util.Locale.ROOT) in listOf("raw", "tcp") }.orEmpty()
     val security = if (quic) "TLS" else stream?.string("security").orEmpty().takeUnless { it == "none" }.orEmpty()
     return listOf(protocol, transport, security)
 }
@@ -1229,13 +1229,13 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 SettingsChoice(tr(R.string.download_format), source.string("format", "source"), formats, formats.map { when (it) { "source" -> tr(R.string.original); "raw" -> tr(R.string.share_links); "json" -> "Xray JSON"; else -> "Clash" } }, enabled = !busy) { activity.run("refresh", obj("id" to id, "format" to it)) }
                 SettingsTile(tr(R.string.download_options), enabled = !busy) { navigate("sourceOptions", id) }
             }
-            SettingsSwitch(tr(R.string.pin_subscription), source.optBoolean("pinned"), enabled = !busy) { activity.run("pinSource", obj("id" to id, "value" to it)) }
+            SettingsSwitch(tr(if (remote) R.string.pin_subscription else R.string.pin_group), source.optBoolean("pinned"), enabled = !busy) { activity.run("pinSource", obj("id" to id, "value" to it)) }
             ActionTile(tr(R.string.rename), "edit", enabled = !busy) { renaming = true }
             ActionTile(tr(R.string.share), "share", enabled = !busy) { if (remote) activity.run("share", obj("id" to id, "subscription" to true)) { activity.interaction.share = it.put("kind", "subscription") } else sharing = true }
         }
         SettingsGroup {
-            ActionTile(tr(R.string.delete_subscription), "trash", enabled = !busy, destructive = true) {
-                confirm(tr(R.string.delete_this_subscription_and_its_servers), routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }), tr(R.string.delete), true) {
+            ActionTile(tr(if (remote) R.string.delete_subscription else R.string.delete_group), "trash", enabled = !busy, destructive = true) {
+                confirm(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers), routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, nodes.map { it.string("id") }), tr(R.string.delete), true) {
                     activity.run("deleteSource", obj("id" to id)) { navigate("", "") }
                 }
             }
@@ -1324,11 +1324,11 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         DropdownMenuItem({ Text(tr(if (pinned) R.string.unpin else R.string.pin)) }, { dismiss(); activity.run("pinSource", obj("id" to id, "value" to !pinned)) }, enabled = !busy)
         DropdownMenuItem({ Text(tr(R.string.rename)) }, { dismiss(); renaming = true }, enabled = !busy)
         DropdownMenuItem({ Text(tr(R.string.share)) }, { dismiss(); if (remote) activity.run("share", obj("id" to id, "subscription" to true)) { activity.interaction.share = it.put("kind", "subscription") } else sharing = true }, enabled = !busy)
-        DropdownMenuItem({ Text(tr(R.string.delete_subscription), color = if (busy) Color.Unspecified else MaterialTheme.colorScheme.error) }, { dismiss(); deleting = true }, enabled = !busy)
+        DropdownMenuItem({ Text(tr(if (remote) R.string.delete_subscription else R.string.delete_group), color = if (busy) Color.Unspecified else MaterialTheme.colorScheme.error) }, { dismiss(); deleting = true }, enabled = !busy)
     }
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
     if (sharing) ShareServersSheet(catalog, source, activity, busy) { sharing = false }
-    if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(R.string.delete_this_subscription_and_its_servers)) },
+    if (deleting) AlertDialog(onDismissRequest = { deleting = false }, title = { Text(tr(if (remote) R.string.delete_this_subscription_and_its_servers else R.string.delete_this_group_and_its_servers)) },
         text = { Text(remember(catalog, source) { routedApps(tr(R.string.if_it_contains_the_selected_server), catalog, source.objects("nodes").map { it.string("id") }) }) },
         confirmButton = { TextButton({ deleting = false; activity.run("deleteSource", obj("id" to id)) },
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.delete)) } },
@@ -1374,7 +1374,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val remote = catalog.sourceFor(id).has("url")
     SettingsColumn {
         SettingsGroup {
-            SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy) { activity.run("renameNode", obj("id" to id, "name" to it)) }
+            SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy, label = tr(R.string.name), dialogTitle = tr(R.string.rename_server), confirm = tr(R.string.save)) { activity.run("renameNode", obj("id" to id, "name" to it)) }
             val (protocol, transport, security) = protocolParts(node)
             SettingsTile(tr(R.string.protocol), listOf(protocol.uppercase(), transport, security).filter(String::isNotEmpty).joinToString(" · "))
             if (node.has("lastSuccessAt")) SettingsTile(tr(R.string.last_connected_title), date(node.optDouble("lastSuccessAt")))
@@ -1390,12 +1390,12 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             if (!telegram) {
                 SettingsChoice(tr(R.string.ip_preference), node.string("ipPreference", "inherit"), listOf("inherit", "automatic", "ipv4", "ipv6"), listOf(tr(R.string.use_app_default), tr(R.string.automatic), "IPv4", "IPv6")) { activity.run("nodeIP", obj("id" to id, "value" to it)) }
                 node.mapObject("config").objects("elarniGroups").forEach { group -> SettingsChoice(group.string("name"), group.string("selected"), group.strings("options")) { activity.run("group", obj("id" to id, "group" to group.string("name"), "choice" to it)) } }
-                ActionTile(tr(R.string.test_this_server), "ping", enabled = !state.busy) { activity.testServers(listOf(id)) }
+                ActionTile(tr(R.string.test_server), "ping", enabled = !state.busy) { activity.testServers(listOf(id)) }
                 ActionTile(tr(R.string.check_exit), "dns", enabled = !state.busy, below = state.exits[id]?.let { exit -> { ExitLine(node, exit, remember { ServerLocations(activity) }) } }) { activity.checkExit(id) }
             }
         }
         SettingsGroup {
-            ActionTile(tr(R.string.share_profile_qr), "share", enabled = !state.busy) { activity.run("share", obj("id" to id)) { activity.interaction.share = it.put("kind", "server") } }
+            ActionTile(tr(R.string.share), "share", enabled = !state.busy) { activity.run("share", obj("id" to id)) { activity.interaction.share = it.put("kind", "server") } }
             // Shown and refused as sharing is: not offered where the provider hides it, and refused until a refresh says whether it does.
             val refusal = catalog.configRefusal(id)
             if (refusal == null || refusal == "sharing_refresh_required") SettingsTile(tr(R.string.configuration), enabled = !state.busy) {
@@ -1419,7 +1419,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val provider = route.string("providerSubscriptionId")
     SettingsColumn {
         SettingsGroup {
-            SettingsSwitch(tr(R.string.enabled), route.optBoolean("enabled", true), enabled = !busy) { activity.run("enableRouting", obj("id" to id, "value" to it)) }
+            SettingsSwitch(tr(R.string.profile_on), route.optBoolean("enabled", true), enabled = !busy) { activity.run("enableRouting", obj("id" to id, "value" to it)) }
             if (provider.isNotEmpty()) SettingsTile(tr(R.string.provider), (catalog.sources.firstOrNull { it.string("id") == provider }?.string("name") ?: tr(R.string.unavailable)) + if (route.optBoolean("edited")) " · " + tr(R.string.local_override) else "")
         }
         SettingsGroup {
@@ -1608,7 +1608,7 @@ internal fun connectionStatusRes(connection: String): Int? = when (connection) {
 }
 
 internal fun recoveryStatusRes(status: String): Int? = when (status) {
-    "disabled" -> R.string.disabled
+    "disabled" -> R.string.off
     "stopped" -> R.string.recovery_stopped
     "healthy" -> R.string.recovery_healthy
     "retrying" -> R.string.recovery_retrying

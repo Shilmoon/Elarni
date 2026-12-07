@@ -16,7 +16,7 @@ class UiLabelsTest {
     }
 
     @Test fun recoveryStatusMapsKnownStates() {
-        assertEquals(R.string.disabled, recoveryStatusRes("disabled"))
+        assertEquals(R.string.off, recoveryStatusRes("disabled"))
         assertEquals(R.string.recovery_stopped, recoveryStatusRes("stopped"))
         assertEquals(R.string.recovery_healthy, recoveryStatusRes("healthy"))
         assertEquals(R.string.recovery_retrying, recoveryStatusRes("retrying"))
@@ -93,5 +93,31 @@ class UiLabelsTest {
         assertEquals("a\\/b", parsed.getString("escaped"))
         assertEquals("a\\\\/b", parsed.getString("double"))
         assertEquals("<\\/script>", parsed.getString("tag"))
+    }
+
+    @Test fun settingUnitSummaryFormatsSecondsAndMemoryLimit() {
+        assertEquals("Automatic", settingUnitSummary("memoryLimitMB", "0"))
+        assertEquals("64 MB", settingUnitSummary("memoryLimitMB", "64"))
+        assertEquals("5 s", settingUnitSummary("probeTimeout", "5"))
+        assertEquals("1800 s", settingUnitSummary("idleTimeoutSeconds", "1800"))
+        assertEquals("Автоматически", settingUnitSummary("memoryLimitMB", "0", { "$it с" }, { "$it МБ" }, "Автоматически"))
+        assertEquals("64 МБ", settingUnitSummary("memoryLimitMB", "64", { "$it с" }, { "$it МБ" }, "Автоматически"))
+        assertEquals("5 с", settingUnitSummary("probeTimeout", "5", { "$it с" }, { "$it МБ" }, "Автоматически"))
+        assertEquals("", settingUnitSummary("probeTimeout", ""))
+        assertEquals("abc", settingUnitSummary("memoryLimitMB", "abc"))
+        assertNull(settingUnitSummary("socksPort", "10890"))
+    }
+
+    @Test fun protocolPartsOmitsRawAndTcpTransport() {
+        fun node(protocol: String, network: String, security: String = "none") = obj(
+            "config" to obj("outbounds" to org.json.JSONArray(listOf(obj(
+                "protocol" to protocol,
+                "streamSettings" to obj("network" to network, "security" to security),
+            )))),
+        )
+        assertEquals(listOf("socks", "", ""), protocolParts(node("socks", "raw")))
+        assertEquals(listOf("vless", "", "tls"), protocolParts(node("vless", "tcp", "tls")))
+        assertEquals(listOf("vless", "ws", "tls"), protocolParts(node("vless", "ws", "tls")))
+        assertEquals(listOf("tuic", "QUIC", "TLS"), protocolParts(node("tuic", "raw")))
     }
 }

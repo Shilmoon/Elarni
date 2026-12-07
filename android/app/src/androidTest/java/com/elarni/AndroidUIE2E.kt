@@ -195,7 +195,7 @@ class AndroidUIE2E {
         ui.onNodeWithText("Assigned to ${source.getString("name")}").assertExists()
         click("Edit routing and DNS")
         click("DNS")
-        click("Add DNS host")
+        click("Add address")
         ui.onNodeWithText("Hostname").performScrollTo().performTextInput("fixture.test")
         ui.onNodeWithText("IPv4 or IPv6 address").performScrollTo().performTextInput("192.0.2.81")
         ui.activityRule.scenario.recreate()
@@ -295,7 +295,7 @@ class AndroidUIE2E {
         ui.onNodeWithText("Create encrypted backup").assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         click("General")
-        click("Open-source notices")
+        click("Licenses and notices")
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Copyright 2026 Elarni contributors", substring = true))
         click("Android components")
         ui.waitUntil(5000) { ui.onAllNodesWithText("Android runtime components", substring = true).fetchSemanticsNodes().isNotEmpty() }
@@ -484,7 +484,7 @@ class AndroidUIE2E {
         ui.onNodeWithText("Scan a connection QR code").assertExists()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         ui.runOnIdle { ui.activity.copy("vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Onboarding%20fixture") }
-        click("Paste link")
+        click("Paste from clipboard")
         ui.waitUntil(10_000) { snapshot().nodes.size == 1 }
         ui.onNode(steps).assertDoesNotExist()
     }
@@ -541,13 +541,13 @@ class AndroidUIE2E {
         val link = "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Document%20fixture"
         ui.runOnIdle { ui.activity.copy("") }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        click("Import from clipboard")
+        click("Paste from clipboard")
         ui.waitUntil(5000) { ui.onAllNodesWithText("The clipboard is empty. Copy a link or configuration first.").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText("The clipboard is empty. Copy a link or configuration first.").assertExists()
         ui.onNodeWithContentDescription("Dismiss").performClick()
         ui.runOnIdle { ui.activity.copy(link) }
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        click("Import from clipboard")
+        click("Paste from clipboard")
         ui.waitUntil(10_000) { snapshot().nodes.size == 1 }
         ui.onNodeWithText("Link or configuration").assertDoesNotExist()
         ui.activityRule.scenario.recreate()
@@ -563,7 +563,7 @@ class AndroidUIE2E {
         ui.waitUntil(10_000) { ui.activity.interaction.notice == "File saved." }
         ui.onNodeWithContentDescription("Dismiss").performClick()
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        click("Import file")
+        click("Open file")
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         ui.waitUntil(5000) { automation.rootInActiveWindow?.packageName?.toString()?.contains("documentsui") == true }
         // The picker shows its window before its list; give the list time before looking elsewhere.
@@ -592,7 +592,7 @@ class AndroidUIE2E {
         ui.onNodeWithTag("source-$source").performTouchInput { longClick() }
         // A local group has no feed to refresh.
         ui.onNode(hasText("Refresh") and inMenu).assertDoesNotExist()
-        listOf("Pin", "Rename", "Share", "Delete subscription").forEach { ui.onNode(hasText(it) and inMenu).assertExists() }
+        listOf("Pin", "Rename", "Share", "Delete group").forEach { ui.onNode(hasText(it) and inMenu).assertExists() }
         ui.onNode(hasText("Pin") and inMenu).performClick()
         ui.waitUntil(5000) { snapshot().source(source).optBoolean("pinned") }
         // The long press did not fold the group: the connection panel names the server, and so does its row.
@@ -610,8 +610,8 @@ class AndroidUIE2E {
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(app.string("package"))),
             "perAppTargets" to obj(app.string("package") to "node:${snapshot().nodes.single().string("id")}"))))
         ui.onNode(hasText("Held group") and hasClickAction()).performTouchInput { longClick() }
-        ui.onNode(hasText("Delete subscription") and inMenu).performClick()
-        ui.onNodeWithText("Delete this subscription and its servers?").assertExists()
+        ui.onNode(hasText("Delete group") and inMenu).performClick()
+        ui.onNodeWithText("Delete this group and its servers?").assertExists()
         ui.onNode(hasText("Per-app routing sends 1 app through it (${app.string("name")}). That app will follow the routing rules.", substring = true) and hasAnyAncestor(isDialog())).assertExists()
         ui.onNode(hasText("Delete") and hasAnyAncestor(isDialog())).performClick()
         ui.waitUntil(5000) { snapshot().sources.isEmpty() }
@@ -677,7 +677,7 @@ class AndroidUIE2E {
         // A subscription's server list keeps the search, which finds a country by its name.
         call("renameSource", obj("id" to source, "name" to "Filter group"))
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
-        click("Filter group"); click("Browse subscription servers")
+        click("Filter group"); click("Browse servers")
         ui.onNodeWithText("By country").assertDoesNotExist()
         ui.onNodeWithText("Search servers").performTextInput("Netherlands")
         // The country closed on Home is the same group here; a search shows what it found in it.
@@ -798,13 +798,13 @@ class AndroidUIE2E {
             assertEquals(12345, snapshot().settings.getInt("socksPort"))
             click("Server tests")
             click("Proxy"); click("Direct TCP")
-            editSetting("Timeout in seconds · 1–15", "7")
+            editSetting("Timeout", "7")
             click("Save")
             ui.waitUntil(5000) { snapshot().settings.optInt("probeTimeout") == 7 }
             ui.onNodeWithContentDescription("Back").assertExists()
             ui.activityRule.scenario.recreate()
-            ui.onNodeWithText("Timeout in seconds · 1–15").assertTextContains("7")
-            editSetting("Timeout in seconds · 1–15", "0")
+            ui.onNodeWithText("Timeout").assertTextContains("7 s")
+            editSetting("Timeout", "0")
             click("Save")
             ui.waitUntil(5000) { repo.state.value.error == "invalid_settings" }
             assertEquals(7, snapshot().settings.getInt("probeTimeout"))
@@ -815,10 +815,10 @@ class AndroidUIE2E {
             val rejected = repo.state.value.event
             click("Open server list")
             ui.waitUntil(5000) { repo.state.value.event != rejected }
-            ui.onNodeWithText("Timeout in seconds · 1–15").assertTextContains("0")
+            ui.onNodeWithText("Timeout").assertTextContains("0 s")
             assertEquals(7, snapshot().settings.getInt("probeTimeout"))
             ui.onNodeWithContentDescription("Dismiss").performClick()
-            editSetting("Timeout in seconds · 1–15", "7")
+            editSetting("Timeout", "7")
             click("Open server list")
             // The servers on screen are those of the open groups: a closed country is not tested.
             ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Netherlands"))
@@ -841,7 +841,7 @@ class AndroidUIE2E {
                 .put("subscriptionID", group).put("nodeIDs", JSONArray(listOf(visible, hidden)))
                 .put("targets", JSONArray(listOf(obj("id" to "ui-health", "url" to "http://127.0.0.1:${endpoint.localPort}/health", "expectedStatus" to 200, "expectedBody" to ""))))))
             ui.onNodeWithContentDescription("Server actions").performClick()
-            ui.onNodeWithText("Details").performClick()
+            ui.onNodeWithText("Server details").performClick()
             if (snapshot().selected == visible) {
                 ui.onNodeWithText("Selected").assertExists()
                 ui.onNodeWithContentDescription("Back").performClick()
@@ -1899,7 +1899,7 @@ class AndroidUIE2E {
             ui.onNodeWithContentDescription("Data remaining").assertExists()
             capture("subscriptions-parity")
             click("Pinned local")
-            click("Pin subscription")
+            click("Pin group")
             ui.waitUntil(5000) { snapshot().source(local.string("id")).optBoolean("pinned") }
             click("Rename")
             ui.onNodeWithText("Name").performTextReplacement("Renamed local")
@@ -2022,10 +2022,10 @@ class AndroidUIE2E {
                 call("renameSource", obj("id" to other.getString("id"), "name" to "Other group"))
                 call("settings", obj("settings" to obj("probeURL" to origin.url, "probeExpectedStatus" to 200)))
                 ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
-                click("Scoped group"); click("Browse subscription servers")
+                click("Scoped group"); click("Browse servers")
                 ui.onNodeWithText("Scoped server").assertExists()
                 ui.onNodeWithText("Other group server").assertDoesNotExist()
-                click("Test subscription servers")
+                click("Test servers")
                 click("Proxy"); ui.onNodeWithText("Direct TCP").performClick()
                 click("Run test")
                 ui.waitUntil(10_000) { repo.state.value.pings.values.any { it.string("status") == "success" } }
@@ -2040,7 +2040,7 @@ class AndroidUIE2E {
                 assertEquals("success", repo.state.value.pings.getValue(nodeId).string("status"))
                 // The core accepts at most 15 s.
                 val tested = repo.state.value.pings.getValue(nodeId).getDouble("timestamp")
-                ui.onNodeWithText("Timeout in seconds · 1–15").performTextReplacement("30")
+                ui.onNodeWithText("Timeout, 1–15 s").performTextReplacement("30")
                 click("Run test")
                 ui.waitUntil(20_000) { !repo.state.value.busy && repo.state.value.pings.getValue(nodeId).getDouble("timestamp") > tested }
                 assertEquals("success", repo.state.value.pings.getValue(nodeId).string("status"))
@@ -2086,7 +2086,7 @@ class AndroidUIE2E {
         call("settings", obj("settings" to obj("accent" to "evergreen")))
         capture("home-dark")
         ui.onNodeWithContentDescription("Import profiles").performClick()
-        ui.onNodeWithText("Import from clipboard").assertExists()
+        ui.onNodeWithText("Paste from clipboard").assertExists()
         capture("import-dark")
         click("Scan QR code")
         ui.onNodeWithContentDescription("Choose QR image").assertExists()
@@ -2124,11 +2124,11 @@ class AndroidUIE2E {
             assertNotNull(repo.state.value.approval)
             call("reject")
             ui.waitUntil(5000) { repo.state.value.approval == null }
-            editSetting("Timeout in seconds · 1–15", "7")
+            editSetting("Timeout", "7")
             click("Save")
             ui.waitUntil(5000) { snapshot().settings.optInt("probeTimeout") == 7 }
             Thread.sleep(1000); ui.waitForIdle()
-            ui.onNodeWithText("Timeout in seconds · 1–15").assertExists()
+            ui.onNodeWithText("Timeout").assertExists()
         }
     }
     // A General draft left open must not revert a sort chosen on a server list since.
@@ -2138,7 +2138,7 @@ class AndroidUIE2E {
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
         click("General")
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
-        click("Sort group"); click("Browse subscription servers")
+        click("Sort group"); click("Browse servers")
         ui.onNodeWithContentDescription("Server options").performClick()
         ui.onNode(hasText("Lowest latency") and hasAnyAncestor(isPopup())).performClick()
         ui.waitUntil(5000) { snapshot().settings.string("sort") == "latency" }
@@ -2155,10 +2155,10 @@ class AndroidUIE2E {
         call("renameSource", obj("id" to snapshot().sources.single().getString("id"), "name" to "Body group"))
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
         click("Body group")
-        click("Test subscription servers")
+        click("Test servers")
         ui.onNodeWithText("Expected response body").performScrollTo().performTextInput("stale")
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
-        click("Test subscription servers")
+        click("Test servers")
         ui.onNodeWithText("Expected response body").performScrollTo().assert(!hasText("stale", substring = true))
     }
     // The compiler falls back to a legacy bootstrap key, which must not bring back an IP the form cleared.
@@ -2554,7 +2554,7 @@ class AndroidUIE2E {
             ui.onNodeWithText("Save").assertDoesNotExist()
             click("Multiplexing")
             autoApplyMillis = 100
-            editSetting("Idle timeout (seconds)", "${idle + 60}")
+            editSetting("Idle timeout", "${idle + 60}")
             click("Multiplexing")
             ui.waitUntil(5000) { snapshot().settings.getBoolean("muxEnabled") }
             ui.waitUntil(5000) { ui.onAllNodesWithText("Saved").fetchSemanticsNodes().isNotEmpty() }
@@ -2594,18 +2594,18 @@ class AndroidUIE2E {
         ui.waitUntil(5000) { ui.onAllNodesWithText("Appearance").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(hours + 4, snapshot().settings.getInt("subscriptionAutoUpdateHours"))
         click("Server tests")
-        editSetting("Timeout in seconds · 1–15", "7")
+        editSetting("Timeout", "7")
         ui.onNode(hasText("Home") and hasClickAction()).performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("Test visible servers").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(7, snapshot().settings.getInt("probeTimeout"))
         // A value the app rejects keeps its page open with the error; Cancel is the way out without it.
         ui.onNode(hasText("Settings") and hasClickAction()).performClick()
-        editSetting("Timeout in seconds · 1–15", "0")
+        editSetting("Timeout", "0")
         val rejected = repo.state.value.event
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         ui.waitUntil(5000) { repo.state.value.event != rejected }
         assertEquals("invalid_settings", repo.state.value.error)
-        ui.onNodeWithText("Timeout in seconds · 1–15").assertTextContains("0")
+        ui.onNodeWithText("Timeout").assertTextContains("0 s")
         ui.onNodeWithContentDescription("Dismiss").performClick()
         click("Cancel")
         ui.waitUntil(5000) { ui.onAllNodesWithText("Appearance").fetchSemanticsNodes().isNotEmpty() }
@@ -2716,7 +2716,7 @@ class AndroidUIE2E {
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription("Server actions"))
         ui.onAllNodesWithContentDescription("Server actions").onFirst().performClick()
         audit("server actions")
-        ui.onNode(hasText("Details") and hasAnyAncestor(isPopup())).performClick()
+        ui.onNode(hasText("Server details") and hasAnyAncestor(isPopup())).performClick()
         audit("server details")
         back()
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
