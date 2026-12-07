@@ -77,13 +77,7 @@ struct PreferencesEditor: View {
     AppForm {
       if kind == .general {
         Section {
-          NavigationLink {
-            RecoveryEditor(
-              initial: model.preferences.automation,
-              selectedID: model.selected?.id,
-              availableNodeIDs: Set(model.nodes.filter { $0.format != "telegram" }.map(\.id))
-            )
-          } label: {
+          NavigationLink { RecoveryEditor(initial: model.preferences.automation) } label: {
             LabeledContent("Connection recovery", value: model.preferences.automation.enabled ? String(localized: "On") : String(localized: "Off"))
           }
           Toggle("On Demand", isOn: setting(\.onDemandEnabled))
@@ -478,6 +472,50 @@ extension AutomationConfiguration {
     }
     return [primary]
   }
+
+  static func draftServers(from saved: AutomationConfiguration) -> [String] {
+    var seen = Set<String>()
+    return saved.nodeIDs.filter { seen.insert($0).inserted }
+  }
+
+  static func activeBackups(from draftServers: [String], selectedID: String?, availableNodeIDs: Set<String>) -> [String] {
+    var seen = Set<String>()
+    if let selectedID { seen.insert(selectedID) }
+    return draftServers.filter { availableNodeIDs.contains($0) && seen.insert($0).inserted }
+  }
+
+  static func displayedBackups(from draftServers: [String], selectedID: String?, telegramNodeIDs: Set<String>) -> [String] {
+    var seen = Set<String>()
+    if let selectedID { seen.insert(selectedID) }
+    return draftServers.filter { !telegramNodeIDs.contains($0) && seen.insert($0).inserted }
+  }
+
+  static func derived(
+    saved: AutomationConfiguration,
+    enabled: Bool,
+    draftEdited: Bool,
+    draftServers: [String],
+    selectedID: String?,
+    selectedSubscriptionID: String = "",
+    availableNodeIDs: Set<String>,
+    russianEntryNodeIDs: Set<String> = [],
+    fastest: Bool,
+    ownAddress: Bool,
+    typedTarget: Target,
+    initialTargets: [Target]
+  ) -> AutomationConfiguration {
+    var config = saved
+    config.enabled = enabled
+    if enabled || draftEdited {
+      let backups = activeBackups(from: draftServers, selectedID: selectedID, availableNodeIDs: availableNodeIDs)
+      config.nodeIDs = (selectedID.map { [$0] } ?? []) + backups
+      config.policy = backups.isEmpty ? .fixed : (fastest ? .lowestLatency : .orderedFallback)
+      config.targets = resolvedTargets(ownAddress: ownAddress, typed: typedTarget, saved: initialTargets, hasBackups: !backups.isEmpty)
+    }
+    config.subscriptionID = selectedSubscriptionID
+    config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }
+    return config
+  }
 }
 
 struct RecoveryEditor: View {
@@ -491,8 +529,7 @@ struct RecoveryEditor: View {
   @State private var status1: Int
   @State private var body1: String
   private let initialTargets: [AutomationConfiguration.Target]
-  private struct Edits: Equatable {
-    var enabled: Bool
+  private struct PlanEdits: Equatable {
     var backups: [String]
     var fastest: Bool
     var ownAddress: Bool
@@ -500,33 +537,56 @@ struct RecoveryEditor: View {
     var status1: Int
     var body1: String
   }
+  private struct Edits: Equatable {
+    var enabled: Bool
+    var plan: PlanEdits
+  }
   private var edits: Edits {
-    Edits(enabled: value.enabled, backups: backups, fastest: fastest, ownAddress: ownAddress, url1: url1, status1: status1, body1: body1)
+    Edits(
+      enabled: value.enabled,
+      plan: PlanEdits(backups: backups, fastest: fastest, ownAddress: ownAddress, url1: url1, status1: status1, body1: body1)
+    )
   }
   // What the page opened with, moved along by each save: leaving saves only when the page differs from it.
   @State private var opened: Edits?
   private var dirty: Bool { opened != nil && edits != opened }
+  private var draftEdited: Bool { opened.map { edits.plan != $0.plan } ?? false }
   private var valid: Bool { (try? model.validatePreferences(updated)) != nil }
   private var typedTarget: AutomationConfiguration.Target {
     .init(id: "primary", url: url1, expectedStatus: status1, expectedBody: body1)
   }
+  private var availableNodeIDs: Set<String> {
+    Set(model.nodes.filter { $0.format != "telegram" }.map(\.id))
+  }
+  private var telegramNodeIDs: Set<String> {
+    Set(model.nodes.filter { $0.format == "telegram" }.map(\.id))
+  }
   private var activeBackups: [String] {
-    backups.filter { id in id != model.selected?.id && model.nodes.contains { $0.id == id && $0.format != "telegram" } }
+    AutomationConfiguration.activeBackups(from: backups, selectedID: model.selected?.id, availableNodeIDs: availableNodeIDs)
+  }
+  private var displayedBackups: [String] {
+    AutomationConfiguration.displayedBackups(from: backups, selectedID: model.selected?.id, telegramNodeIDs: telegramNodeIDs)
   }
   private var resolvedTargets: [AutomationConfiguration.Target] {
     AutomationConfiguration.resolvedTargets(ownAddress: ownAddress, typed: typedTarget, saved: initialTargets, hasBackups: !activeBackups.isEmpty)
   }
   private var updated: IOSPreferences {
     var next = model.preferences
-    var config = value
-    if config.enabled {
-      config.nodeIDs = (model.selected.map { [$0.id] } ?? []) + activeBackups
-      config.policy = activeBackups.isEmpty ? .fixed : (fastest ? .lowestLatency : .orderedFallback)
-      config.targets = resolvedTargets
-    }
-    config.subscriptionID = model.selected?.subscriptionID ?? ""
-    config.russianEntryNodeIDs = config.nodeIDs.filter { id in model.nodes.first { $0.id == id }.map { ServerLocation.russianEntry(for: $0) } == true }
-    next.automation = config
+    let russianEntryNodeIDs = Set(model.nodes.filter { ServerLocation.russianEntry(for: $0) }.map(\.id))
+    next.automation = AutomationConfiguration.derived(
+      saved: value,
+      enabled: value.enabled,
+      draftEdited: draftEdited,
+      draftServers: backups,
+      selectedID: model.selected?.id,
+      selectedSubscriptionID: model.selected?.subscriptionID ?? "",
+      availableNodeIDs: availableNodeIDs,
+      russianEntryNodeIDs: russianEntryNodeIDs,
+      fastest: fastest,
+      ownAddress: ownAddress,
+      typedTarget: typedTarget,
+      initialTargets: initialTargets
+    )
     return next
   }
   /// `stay` is the switch saving itself with the page as it stands: the page stays open, and a refused switch goes back.
@@ -541,16 +601,10 @@ struct RecoveryEditor: View {
       if stay, value.enabled == sent.enabled { value.enabled.toggle() }
     })
   }
-  init(initial: AutomationConfiguration, selectedID: String? = nil, availableNodeIDs: Set<String> = []) {
+  init(initial: AutomationConfiguration) {
     _value = State(initialValue: initial)
     initialTargets = initial.targets
-    var seen = Set<String>()
-    if let selectedID { seen.insert(selectedID) }
-    var loadedBackups: [String] = []
-    for id in initial.nodeIDs where availableNodeIDs.contains(id) && seen.insert(id).inserted {
-      loadedBackups.append(id)
-    }
-    _backups = State(initialValue: loadedBackups)
+    _backups = State(initialValue: AutomationConfiguration.draftServers(from: initial))
     _fastest = State(initialValue: initial.policy == .lowestLatency)
     _ownAddress = State(initialValue: !AutomationConfiguration.usesAutomaticTargets(initial.targets))
     _url1 = State(initialValue: initial.targets.first?.url ?? AutomationConfiguration.defaultPrimaryTarget.url)
@@ -575,18 +629,29 @@ struct RecoveryEditor: View {
         }
       }
       if value.enabled {
+        let rows = displayedBackups
+        let hasBackups = !activeBackups.isEmpty
         let listed = Set((model.selected.map { [$0.id] } ?? []) + backups)
         let hasUnlisted = model.nodes.contains { !listed.contains($0.id) && $0.format != "telegram" }
         Section {
           stepRow(1, title: "Reconnect to \(model.selected?.name ?? String(localized: "Unavailable server"))", caption: "Your selected server")
-          ForEach(backups, id: \.self) { id in
+          ForEach(rows, id: \.self) { id in
             let node = model.nodes.first { $0.id == id }
             let name = node?.name ?? String(localized: "Unavailable server")
             let subscription = model.subscriptions.first(where: { $0.id == node?.subscriptionID })?.name
-            stepRow((backups.firstIndex(of: id) ?? 0) + 2, title: "Then try \(name)", subtitle: subscription)
+            stepRow((rows.firstIndex(of: id) ?? 0) + 2, title: "Then try \(name)", subtitle: subscription)
           }
-          .onMove { backups.move(fromOffsets: $0, toOffset: $1) }
-          .onDelete { backups.remove(atOffsets: $0) }
+          .onMove { fromOffsets, toOffset in
+            var reordered = rows
+            reordered.move(fromOffsets: fromOffsets, toOffset: toOffset)
+            var next = reordered.makeIterator()
+            let rowSet = Set(rows)
+            backups = backups.map { rowSet.contains($0) ? (next.next() ?? $0) : $0 }
+          }
+          .onDelete { offsets in
+            let removed = Set(offsets.map { rows[$0] })
+            backups.removeAll { removed.contains($0) }
+          }
           Menu {
             ForEach(model.subscriptions) { group in
               let candidates = group.nodes.filter { !listed.contains($0.id) && $0.format != "telegram" }
@@ -601,15 +666,15 @@ struct RecoveryEditor: View {
           }
           .accessibilityIdentifier("recoveryAddBackup")
           .disabled(!hasUnlisted)
-          if !backups.isEmpty {
+          if hasBackups {
             Text("If none works, Elarni stops and tells you").foregroundStyle(AppPalette.secondary)
           }
         } header: { Text("If the connection drops") } footer: {
-          if !backups.isEmpty {
+          if hasBackups {
             Text("Servers may come from any subscription. Choosing another server by hand makes it the primary and keeps these backups. When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.")
           }
         }
-        if !backups.isEmpty {
+        if hasBackups {
           Section {
             Toggle("Use the fastest backup instead of this order", isOn: $fastest).accessibilityIdentifier("recoveryFastest")
           } footer: {
@@ -624,7 +689,7 @@ struct RecoveryEditor: View {
             Text("My own address").tag(true)
           }.pickerStyle(.segmented).accessibilityIdentifier("recoveryCheckMode")
           if !ownAddress {
-            if backups.isEmpty {
+            if !hasBackups {
               Text("A small request to Google through the connection.").font(.footnote).foregroundStyle(AppPalette.secondary)
             } else {
               Text("Small requests to Google and Cloudflare through the connection. A server is replaced only when both stop answering.").font(.footnote).foregroundStyle(AppPalette.secondary)

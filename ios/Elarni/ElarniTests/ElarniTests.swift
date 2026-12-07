@@ -3763,6 +3763,163 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([custom]))
     XCTAssertFalse(AutomationConfiguration.usesAutomaticTargets([AutomationConfiguration.defaultPrimaryTarget, custom]))
   }
+
+  func testRecoveryDraftPreservesBackupWhenSelectionChanges() throws {
+    let saved = AutomationConfiguration(
+      enabled: true,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "B"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]
+    )
+    let available: Set<String> = ["A", "B"]
+    let draft = AutomationConfiguration.draftServers(from: saved)
+    XCTAssertEqual(draft, ["A", "B"])
+    XCTAssertEqual(AutomationConfiguration.activeBackups(from: draft, selectedID: "A", availableNodeIDs: available), ["B"])
+    XCTAssertEqual(AutomationConfiguration.displayedBackups(from: draft, selectedID: "A", telegramNodeIDs: []), ["B"])
+
+    // Selection moves from A to B while the editor is open (e.g. IOSAppModel.followCore).
+    XCTAssertEqual(AutomationConfiguration.activeBackups(from: draft, selectedID: "B", availableNodeIDs: available), ["A"])
+    XCTAssertEqual(AutomationConfiguration.displayedBackups(from: draft, selectedID: "B", telegramNodeIDs: []), ["A"])
+    let afterMove = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: true,
+      draftEdited: false,
+      draftServers: draft,
+      selectedID: "B",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: available,
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: saved.targets
+    )
+    XCTAssertEqual(afterMove.nodeIDs, ["B", "A"])
+    XCTAssertEqual(afterMove.policy, .orderedFallback)
+    XCTAssertEqual(afterMove.targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
+    try afterMove.validate()
+
+    // Removed servers remain in displayed rows so they can be deleted, while excluded from active backups and saving; Telegram nodes are excluded from both.
+    let withRemovedAndTelegram = ["A", "removed", "tg", "B"]
+    XCTAssertEqual(
+      AutomationConfiguration.displayedBackups(from: withRemovedAndTelegram, selectedID: "A", telegramNodeIDs: ["tg"]),
+      ["removed", "B"]
+    )
+    XCTAssertEqual(
+      AutomationConfiguration.activeBackups(from: withRemovedAndTelegram, selectedID: "A", availableNodeIDs: available),
+      ["B"]
+    )
+  }
+
+  func testRecoverySaveDisabledPreservesSavedWhenOnlySwitchChanged() throws {
+    let customFirst = AutomationConfiguration.Target(id: "primary", url: "https://first.example/ok", expectedStatus: 200, expectedBody: "")
+    let customSecond = AutomationConfiguration.Target(id: "secondary", url: "https://second.example/ok", expectedStatus: 204, expectedBody: "")
+    let saved = AutomationConfiguration(
+      enabled: true,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "removed"],
+      targets: [customFirst, customSecond]
+    )
+    // Derivation from the draft would drop "removed" and switch policy to .fixed; with only
+    // the enabled switch changed (`draftEdited: false`), saved nodeIDs, policy and targets stay unchanged.
+    let turnedOff = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: false,
+      draftEdited: false,
+      draftServers: ["A", "removed"],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A"],
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: saved.targets
+    )
+    XCTAssertFalse(turnedOff.enabled)
+    XCTAssertEqual(turnedOff.nodeIDs, ["A", "removed"])
+    XCTAssertEqual(turnedOff.policy, .orderedFallback)
+    XCTAssertEqual(turnedOff.targets, [customFirst, customSecond])
+    try turnedOff.validate()
+  }
+
+  func testRecoverySaveDisabledKeepsDraftEditsBeforeSwitchOff() throws {
+    let saved = AutomationConfiguration(
+      enabled: true,
+      policy: .fixed,
+      subscriptionID: "s1",
+      nodeIDs: ["A"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget]
+    )
+
+    // Added a backup before turning recovery off.
+    let withBackup = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: false,
+      draftEdited: true,
+      draftServers: ["A", "B"],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A", "B"],
+      fastest: false,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: saved.targets
+    )
+    XCTAssertFalse(withBackup.enabled)
+    XCTAssertEqual(withBackup.nodeIDs, ["A", "B"])
+    XCTAssertEqual(withBackup.policy, .orderedFallback)
+    XCTAssertEqual(withBackup.targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
+    try withBackup.validate()
+
+    // Changed to own address before turning recovery off.
+    let custom = AutomationConfiguration.Target(id: "primary", url: "https://check.example/ok", expectedStatus: 200, expectedBody: "ok")
+    let withOwnAddress = AutomationConfiguration.derived(
+      saved: saved,
+      enabled: false,
+      draftEdited: true,
+      draftServers: ["A"],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A", "B"],
+      fastest: false,
+      ownAddress: true,
+      typedTarget: custom,
+      initialTargets: saved.targets
+    )
+    XCTAssertFalse(withOwnAddress.enabled)
+    XCTAssertEqual(withOwnAddress.nodeIDs, ["A"])
+    XCTAssertEqual(withOwnAddress.policy, .fixed)
+    XCTAssertEqual(withOwnAddress.targets, [custom])
+    try withOwnAddress.validate()
+
+    // Switched fastest on before turning recovery off.
+    let savedWithBackup = AutomationConfiguration(
+      enabled: true,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "B"],
+      targets: [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget]
+    )
+    let withFastest = AutomationConfiguration.derived(
+      saved: savedWithBackup,
+      enabled: false,
+      draftEdited: true,
+      draftServers: ["A", "B"],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A", "B"],
+      fastest: true,
+      ownAddress: false,
+      typedTarget: AutomationConfiguration.defaultPrimaryTarget,
+      initialTargets: savedWithBackup.targets
+    )
+    XCTAssertFalse(withFastest.enabled)
+    XCTAssertEqual(withFastest.nodeIDs, ["A", "B"])
+    XCTAssertEqual(withFastest.policy, .lowestLatency)
+    XCTAssertEqual(withFastest.targets, [AutomationConfiguration.defaultPrimaryTarget, AutomationConfiguration.defaultSecondaryTarget])
+    try withFastest.validate()
+  }
 }
 
 // A geosite.dat holding one category of domain rules.
