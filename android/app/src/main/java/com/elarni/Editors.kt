@@ -1,6 +1,7 @@
 package com.elarni
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
@@ -32,6 +33,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
@@ -53,7 +55,7 @@ import org.json.JSONObject
 @Composable fun ToggleField(title: String, checked: Boolean, detail: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(checked, enabled, Role.Switch, onValueChange = change), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.bodyLarge); if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        Switch(checked, null, enabled = enabled)
+        Switch(checked, null, enabled = enabled, colors = accentSwitchColors())
     }
 }
 
@@ -69,29 +71,33 @@ import org.json.JSONObject
                 Text(labels.getOrNull(choices.indexOf(selected)) ?: selected, Modifier.widthIn(max = 200.dp), style = MaterialTheme.typography.bodyLarge, color = tint, textAlign = TextAlign.End)
                 RouteIcon("unfold", color = tint)
             }
-            DropdownMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }) } }
+            AppMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }) } }
         }
     }
 }
 // Settings pages use Android Settings' grouped look: a tile per row, rounder at each group's ends.
-@Composable fun SettingsColumn(content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+@Composable fun SettingsColumn(modifier: Modifier = Modifier, bottomPadding: androidx.compose.ui.unit.Dp = 100.dp, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = bottomPadding), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+}
+@Composable fun SectionHeading(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 @Composable fun SettingsGroup(title: String = "", footer: String = "", content: @Composable ColumnScope.() -> Unit) {
     Column {
-        if (title.isNotEmpty()) Text(title, Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp).semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (title.isNotEmpty()) SectionHeading(title, Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp))
         // The group's clip rounds only the outer corners of its first and last tiles.
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)), verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
         if (footer.isNotEmpty()) Text(footer, Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 @Composable fun SettingsTile(title: String, summary: String = "", icon: String = "", enabled: Boolean = true, titleColor: Color = MaterialTheme.colorScheme.onSurface,
-    modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp), trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
+    iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp),
+    leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
     val alpha = if (enabled) 1f else 0.38f
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-        .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else modifier)
+        .then(modifier).then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (icon.isNotEmpty()) RouteIcon(icon, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
+        if (leading != null) leading() else if (icon.isNotEmpty()) RouteIcon(icon, color = iconColor.copy(alpha = alpha))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor.copy(alpha = alpha))
             if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
@@ -100,20 +106,25 @@ import org.json.JSONObject
         trailing?.invoke()
     }
 }
+@Composable fun ActionTile(title: String, icon: String, summary: String = "", enabled: Boolean = true, destructive: Boolean = false,
+    modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
+    val tint = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+    SettingsTile(title, summary, icon, enabled, tint, tint, modifier, trailing = trailing, below = below, onClick = onClick)
+}
 // A group drawn one lazy-list row at a time: each row rounds only the group's outer corners, as SettingsGroup's clip does.
 fun segmentShape(index: Int, count: Int): Shape {
     val top = if (index == 0) 24.dp else 4.dp; val bottom = if (index == count - 1) 24.dp else 4.dp
     return RoundedCornerShape(top, top, bottom, bottom)
 }
 @Composable fun SettingsSwitch(title: String, checked: Boolean, summary: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) =
-    SettingsTile(title, summary, enabled = enabled, modifier = Modifier.toggleable(checked, enabled, Role.Switch, onValueChange = change), trailing = { Switch(checked, null, enabled = enabled) })
+    SettingsTile(title, summary, enabled = enabled, modifier = Modifier.toggleable(checked, enabled, Role.Switch, onValueChange = change), trailing = { Switch(checked, null, enabled = enabled, colors = accentSwitchColors()) })
 // Like Android's list preferences: the value is the summary and picking one closes the dialog.
 @Composable fun SettingsChoice(title: String, selected: String, choices: List<String>, labels: List<String> = choices, enabled: Boolean = true,
     below: (@Composable () -> Unit)? = null, change: (String) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     SettingsTile(title, labels.getOrNull(choices.indexOf(selected)) ?: selected, enabled = enabled, modifier = Modifier.clickable(enabled = enabled, role = Role.DropdownList) { open = true }, below = below)
     if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(title) }, confirmButton = {}, dismissButton = { TextButton({ open = false }) { Text(tr(R.string.cancel)) } },
-        text = { Column(Modifier.selectableGroup()) { choices.forEachIndexed { index, value ->
+        text = { Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) { choices.forEachIndexed { index, value ->
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(value == selected, role = Role.RadioButton) { open = false; change(value) },
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 RadioButton(value == selected, null); Text(labels.getOrElse(index) { value }, style = MaterialTheme.typography.bodyLarge)
@@ -121,23 +132,44 @@ fun segmentShape(index: Int, count: Int): Shape {
         } } })
 }
 // Like Android's text preferences: the value is the summary and the dialog edits it.
-@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", change: (String) -> Unit) {
+@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", dialogTitle: String = title, confirm: String = tr(R.string.ok), change: (String) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     // The cursor starts after the value, as in Android's EditTextPreference.
     SettingsTile(title, summary.ifEmpty { tr(R.string.not_set) }, icon, enabled) { draft = TextFieldValue(value, TextRange(value.length)); open = true }
     if (open) {
         val focus = remember { FocusRequester() }
-        AlertDialog(onDismissRequest = { open = false }, title = { Text(title) },
+        AlertDialog(onDismissRequest = { open = false }, title = { Text(dialogTitle) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus), singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
+                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus),
+                    label = if (label.isEmpty()) null else {{ Text(label) }}, singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
                     keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text, autoCorrectEnabled = false))
                 if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 // The dialog composes in its own window, so focus is requested from inside it.
                 LaunchedEffect(Unit) { focus.requestFocus() }
             } },
-            confirmButton = { TextButton({ change(draft.text); open = false }) { Text(tr(R.string.ok)) } },
+            confirmButton = { TextButton({ change(draft.text); open = false }) { Text(confirm) } },
             dismissButton = { TextButton({ open = false }) { Text(tr(R.string.cancel)) } })
+    }
+}
+
+internal fun settingUnitSummary(
+    key: String,
+    value: String,
+    seconds: (String) -> String = { "$it s" },
+    megabytes: (String) -> String = { "$it MB" },
+    automatic: String = "Automatic",
+): String? {
+    val trimmed = value.trim()
+    val number = trimmed.toIntOrNull()
+    return when (key) {
+        "probeTimeout", "idleTimeoutSeconds" -> if (number != null) seconds(trimmed) else value
+        "memoryLimitMB" -> when {
+            number == 0 -> automatic
+            number != null -> megabytes(trimmed)
+            else -> value
+        }
+        else -> null
     }
 }
 /** The trusted Wi-Fi names: the joined network is trusted with one tap, another is typed. Each change is saved at once. */
@@ -151,7 +183,7 @@ fun segmentShape(index: Int, count: Int): Shape {
         joined?.let { name ->
             SettingsGroup(tr(R.string.connected_now)) {
                 SettingsTile(name, tr(if (name in trusted) R.string.trusted_the_vpn_stays_as_it else R.string.not_trusted_the_vpn_connects_here), icon = "wifi",
-                    trailing = if (name in trusted) null else {{ Button({ save(trusted + name) }, enabled = !busy) { Text(tr(R.string.trust)) } }})
+                    trailing = if (name in trusted) null else {{ Button({ save(trusted + name) }, enabled = !busy, colors = accentButtonColors()) { Text(tr(R.string.trust)) } }})
             }
         }
         SettingsGroup(tr(R.string.trusted), footer = tr(R.string.joining_a_trusted_network_leaves)) {
@@ -159,17 +191,25 @@ fun segmentShape(index: Int, count: Int): Shape {
             trusted.forEach { name ->
                 SettingsTile(name, icon = "wifi", trailing = { IconButton({ save(trusted - name) }, enabled = !busy) { RouteIcon("clear", tr(R.string.remove_name, name)) } })
             }
-            SettingsText(tr(R.string.add_by_name), "", tr(R.string.for_a_network_that_is_not), icon = "add") { typed ->
+            SettingsText(tr(R.string.add_by_name), "", tr(R.string.for_a_network_that_is_not), detail = tr(R.string.for_a_network_that_is_not), icon = "add", label = tr(R.string.network_name)) { typed ->
                 val name = typed.trim()
                 if (name.isNotEmpty() && name !in trusted) save(trusted + name)
             }
         }
     }
 }
-@Composable private fun EditorActions(busy: Boolean, cancel: () -> Unit, save: () -> Unit, label: String = tr(R.string.save_changes)) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
+@Composable private fun EditorActions(busy: Boolean, cancel: () -> Unit, save: () -> Unit, label: String, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
         TextButton(cancel, enabled = !busy) { Text(tr(R.string.cancel)) }
-        Button(save, enabled = !busy) { Text(label) }
+        Button(save, enabled = !busy, colors = accentButtonColors()) { Text(label) }
+    }
+}
+@Composable private fun SaveBar(busy: Boolean, cancel: () -> Unit, save: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider()
+            EditorActions(busy, cancel, save, tr(R.string.save), Modifier.padding(horizontal = 24.dp, vertical = 12.dp))
+        }
     }
 }
 @Composable private fun TextField(label: String, value: String, lines: Int = 1, change: (String) -> Unit) {
@@ -232,7 +272,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     // Back from Android's notification dialog or its notification settings, the reminders tile reads them again.
     var remindersShown by remember { mutableStateOf(true) }
     LifecycleResumeEffect(activity.notificationAnswers) { remindersShown = ElarniApplication.instance.canShowReminders(); onPauseOrDispose {} }
-    /** Saves the edits: only the flipped switches after their pause, or the whole draft for Save changes and for leaving ([move]). */
+    /** Saves the edits: only the flipped switches after their pause, or the whole draft for Save and for leaving ([move]). */
     fun apply(switchesOnly: Boolean, move: String? = null) {
         val edits = fields.filter { it.key !in immediate && edited(it.key) && (!switchesOnly || it.initial is Boolean) }
         val lists = if (switchesOnly) emptyList() else when (section) { "Apps & routes" -> listOf("includedRoutes", "excludedRoutes"); else -> emptyList() }.filter(::edited)
@@ -264,6 +304,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     }
     val flipped = rememberAutoApply(activity) { apply(switchesOnly = true) }
     SaveOnLeave(activity, values.keys.any(::edited)) { move -> apply(switchesOnly = false, move = move) }
+    // A flipped switch saves itself after its pause; the bar is for what is typed or picked.
+    val typed = values.keys.any { key -> edited(key) && fields.none { it.key == key && it.initial is Boolean } }
     @Composable fun toggle(item: SettingField) = SettingsSwitch(item.title, saved.optBoolean(item.key), item.detail, enabled = !busy) {
         activity.runShown("settings", obj("settings" to obj(item.key to it)))
         if (item.key == "connectOnUntrustedWiFi" && it && !WiFiRule.namesAllowed(activity)) activity.allowWiFiNames()
@@ -301,9 +343,19 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     if (field.key == "profilePreferredIP" && it != "inherit") values["preferredIP"] = it
                 }
             }
-            else -> SettingsText(field.title, value, if (field.key == "subscriptionAutoUpdateHours") (if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value))
-                else if (field.key == "updateFeedURL") value.ifEmpty { tr(R.string.off) } else value,
-                field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1) { values[field.key] = it }
+            else -> SettingsText(field.title, value, when {
+                field.key == "subscriptionAutoUpdateHours" -> if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value)
+                field.key == "updateFeedURL" -> value.ifEmpty { tr(R.string.off) }
+                else -> settingUnitSummary(field.key, value, { tr(R.string.seconds_value, it) }, { tr(R.string.mb_value, it) }, tr(R.string.automatic)) ?: value
+            }, field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1,
+                label = when (field.key) {
+                    "subscriptionAutoUpdateHours" -> tr(R.string.hours)
+                    "updateFeedURL" -> tr(R.string.address)
+                    "probeTimeout" -> tr(R.string.seconds_1_15)
+                    "idleTimeoutSeconds" -> tr(R.string.seconds)
+                    "memoryLimitMB" -> tr(R.string.mb_0_automatic)
+                    else -> ""
+                }) { values[field.key] = it }
         }
     }
     // App-wide addressing; each server's own choice lives in its details.
@@ -312,7 +364,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
         !(item.key == "httpPort" && values["httpInboundEnabled"] != "true" ||
             item.key in listOf("fragmentPackets", "fragmentLength", "fragmentInterval") && values["fragmentationEnabled"] != "true" ||
             section == "Server tests" && item.key in listOf("probeMethod", "probeVariant", "probeURL", "probeExpectedStatus", "probeExpectedBody") && values["probeMode"] != "proxy") }
-    SettingsColumn {
+    Column(Modifier.fillMaxSize()) {
+    SettingsColumn(Modifier.weight(1f), bottomPadding = if (typed) 24.dp else 100.dp) {
         if (section == "General") SettingsGroup(tr(R.string.connection_2)) {
             SettingsTile(tr(R.string.connection_recovery), if (catalog.data.mapObject("automation").optBoolean("enabled")) tr(R.string.on) else tr(R.string.off)) { navigate("automation", "") }
             SettingsTile(tr(R.string.run_in_the_background), if (batteryExempt) tr(R.string.allowed) else tr(R.string.android_may_stop_the_vpn_while),
@@ -346,7 +399,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     tr(R.string.android_manages_this_turn_on_always)).joinToString(" · "),
                     trailing = { TextButton({ activity.vpnSettings() }) { Text(tr(R.string.open)) } })
             }
-            if (section == "Server tests") SettingsTile(tr(R.string.open_server_list), onClick = openServers)
+            if (section == "Server tests") ActionTile(tr(R.string.open_server_list), "list", onClick = openServers)
         }
         if (section == "General") SettingsGroup(tr(R.string.updates), tr(R.string.elarni_reads_this_address_once_a)) {
             fields.filter { it.key == "updateFeedURL" }.forEach { field(it) }
@@ -388,7 +441,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             }
             SettingsTile(tr(R.string.android_vpn_settings)) { activity.vpnSettings() }
             SettingsTile(tr(R.string.app_notifications_battery)) { activity.appSettings() }
-            SettingsTile(tr(R.string.open_source_notices)) { navigate("notices", "") }
+            SettingsTile(tr(R.string.licenses_and_notices)) { navigate("notices", "") }
         }
         localError?.let { Text(it, Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.error) }
         if (askOpenProxy) {
@@ -399,21 +452,27 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.allow_without_login)) } },
                 dismissButton = { TextButton({ askOpenProxy = false }) { Text(tr(R.string.cancel)) } })
         }
-        // Switches save themselves; the buttons are for what is typed or picked. Apps & routes has that only in its open route section.
-        val typed = if (section == "Apps & routes") routesOpen else fields.any { it.key !in immediate && it.initial !is Boolean }
-        if (typed) EditorActions(busy, done, { apply(switchesOnly = false) })
+    }
+    if (typed) SaveBar(busy, done) { apply(switchesOnly = false) }
     }
 }
 
-@Composable fun CredentialsEditor(busy: Boolean, activity: MainActivity, done: () -> Unit) {
+@Composable fun CredentialsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     SecureWindow(activity)
-    var user by rememberDraft(activity, "proxy-user") { "" }; var password by rememberDraft(activity, "proxy-password") { "" }
-    FormColumn {
-        TextField(tr(R.string.username), user) { user = it }
-        OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-        fun save(move: String? = null) = activity.saveReviewed("credentials", obj("username" to user, "password" to password), move)
-        SaveOnLeave(activity, user.isNotEmpty() || password.isNotEmpty()) { move -> save(move) }
-        EditorActions(busy, done, { save() })
+    val saved = catalog.data.optJSONObject("inboundCredentials")
+    val savedUser = saved?.string("username").orEmpty()
+    val savedPassword = saved?.string("password").orEmpty()
+    var user by rememberDraft(activity, "proxy-user") { savedUser }
+    var password by rememberDraft(activity, "proxy-password") { savedPassword }
+    val dirty = user != savedUser || password != savedPassword
+    fun save(move: String? = null) = activity.saveReviewed("credentials", obj("username" to user, "password" to password), move)
+    SaveOnLeave(activity, dirty) { move -> save(move) }
+    Column(Modifier.fillMaxSize()) {
+        FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
+            TextField(tr(R.string.username), user) { user = it }
+            OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+        }
+        if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
@@ -453,14 +512,14 @@ val APP_PRESETS = listOf("discord" to listOf("com.discord" to "Discord"),
         val available = enabled && name in candidates
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("preset-app-$name")
             .toggleable(name in chosen || name in packages, enabled = available, role = Role.Checkbox) { chosen = if (it) chosen + name else chosen - name },
-            verticalAlignment = Alignment.CenterVertically) {
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Checkbox(name in chosen || name in packages, null, enabled = available)
             Text(label, Modifier.weight(1f))
             Text(when { name in packages -> tr(R.string.added); name in installed -> tr(R.string.installed); else -> tr(R.string.not_installed) },
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-    Button({ add(preset, chosen); open = null }, Modifier.align(Alignment.End), enabled = enabled && chosen.isNotEmpty()) {
+    Button({ add(preset, chosen); open = null }, Modifier.align(Alignment.End), enabled = enabled && chosen.isNotEmpty(), colors = accentButtonColors()) {
         Text(trPlural(R.plurals.add_apps, chosen.size))
     }
     if (preset != "russian") return
@@ -504,7 +563,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     val scope = rememberCoroutineScope()
-    // Save changes never turns System VPN on: with it off, an active mode is refused here, and the line above the controls says why.
+    // Save never turns System VPN on: with it off, an active mode is refused here, and the line above the controls says why.
     val needsVpn = mode != "off" && !saved.optBoolean("xrayTunEnabled")
     // A move away from such a draft (Back, a tab, the top bar's back) asks whether to turn System VPN on and save, or to
     // discard the draft: a move that did nothing kept the user in the editor whose line sent them to Settings.
@@ -521,7 +580,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
     fun edits() = listOf(mode, packages, targets.filterKeys { it in packages }.toSortedMap()).toString()
     val opened = rememberSaveable { edits() }
-    SaveOnLeave(activity, edits() != opened) { move -> save(move) }
+    val dirty = edits() != opened
+    SaveOnLeave(activity, dirty) { move -> save(move) }
     // The vendor's permission to read the installed apps, denied: the list holds few apps, often only the system's own.
     var appsHidden by remember { mutableStateOf(false) }
     var reads by remember { mutableIntStateOf(0) }
@@ -696,11 +756,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
         }
         }
     }
-        Surface {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
-                EditorActions(busy, done, { save() })
-            }
-        }
+        if (dirty) SaveBar(busy, done) { save() }
     }
     if (showConnections) ConnectionsDialog(apps, packages, saved, servers, serverNames, { select(it, true) }) { showConnections = false }
     leaving?.let { move ->
@@ -710,7 +766,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
             confirmButton = { Column(horizontalAlignment = Alignment.End) {
                 TextButton({ leaving = null; save(move, turnOnVpn = true) }, enabled = !busy, modifier = Modifier.testTag("per-app-leave-turn-on")) { Text(tr(R.string.turn_system_vpn_on_and_save)) }
                 // AppUI makes the move as after a save: the editor closes and its draft goes.
-                TextButton({ leaving = null; activity.interaction.leave = move }, modifier = Modifier.testTag("per-app-leave-discard")) { Text(tr(R.string.discard_changes)) }
+                TextButton({ leaving = null; activity.interaction.leave = move }, modifier = Modifier.testTag("per-app-leave-discard"),
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard_changes)) }
                 TextButton({ leaving = null }, modifier = Modifier.testTag("per-app-leave-keep")) { Text(tr(R.string.keep_editing)) }
             } })
     }
@@ -873,23 +930,24 @@ fun withSites(text: String, sites: List<String>): String {
     return (current + sites.filter { it !in current }).joinToString("\n")
 }
 
+internal fun prettyJson(value: JSONObject): String =
+    Regex("""\\(.)""").replace(value.toString(2)) { if (it.groupValues[1] == "/") "/" else it.value }
+
 /** The routing profile's JSON, as on the desktop; Rules, DNS and Advanced are in [RoutingRulesEditor]. */
 @Composable fun RoutingJsonEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val original = record?.mapObject("profile") ?: RoutingDraft.DEFAULTS
     val id = record?.string("id") ?: ""
-    var raw by rememberDraft(activity, "routing-json-$id") { original.toString(2) }
+    var raw by rememberDraft(activity, "routing-json-$id") { prettyJson(original) }
     val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
+    val dirty = raw != openedText
+    fun save(move: String? = null) = activity.saveReviewed("saveRouting", obj("id" to id, "text" to raw), move)
+    SaveOnLeave(activity, dirty) { move -> save(move) }
     Column(Modifier.fillMaxSize()) {
         FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
-            TextField(tr(R.string.routing_json), raw, 10) { raw = it }
+            OutlinedTextField(raw, { raw = it }, Modifier.fillMaxWidth(), label = { Text(tr(R.string.routing_json)) }, minLines = 12, maxLines = 22,
+                textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
         }
-        Surface {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)) {
-                fun save(move: String? = null) = activity.saveReviewed("saveRouting", obj("id" to id, "text" to raw), move)
-                SaveOnLeave(activity, raw != openedText) { move -> save(move) }
-                EditorActions(busy, done, { save() })
-            }
-        }
+        if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
@@ -898,18 +956,21 @@ fun withSites(text: String, sites: List<String>): String {
     SecureWindow(activity)
     // A refresh can take the server away, or its provider can start hiding it, while this is open.
     if (catalog.nodeOrNull(id) == null || catalog.configRefusal(id) != null) { EmptyDetail(); return }
-    val original = remember(id) { catalog.node(id).getJSONObject("config").toString(2) }
+    val original = remember(id) { prettyJson(catalog.node(id).getJSONObject("config")) }
     var text by rememberDraft(activity, "node-config-$id") { original }
-    FormColumn {
-        OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().testTag("node-config-json"), label = { Text("Xray JSON") }, minLines = 12, maxLines = 22,
-            textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
-        val source = catalog.sourceFor(id)
-        if (source.has("url")) Text(tr(R.string.next_refresh_replaces_your_edits, source.string("name")), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        // It holds the server's keys, so Android 13 and later keep it out of the clipboard preview.
-        TextButton({ activity.copy(text, sensitive = true) }) { Text(tr(R.string.copy)) }
-        fun save(move: String? = null) = activity.saveReviewed("updateNodeConfig", obj("id" to id, "text" to text), move)
-        SaveOnLeave(activity, text != original) { move -> save(move) }
-        EditorActions(busy, done, { save() })
+    val dirty = text != original
+    fun save(move: String? = null) = activity.saveReviewed("updateNodeConfig", obj("id" to id, "text" to text), move)
+    SaveOnLeave(activity, dirty) { move -> save(move) }
+    Column(Modifier.fillMaxSize()) {
+        FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
+            OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().testTag("node-config-json"), label = { Text("Xray JSON") }, minLines = 12, maxLines = 22,
+                textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
+            val source = catalog.sourceFor(id)
+            if (source.has("url")) Text(tr(R.string.next_refresh_replaces_your_edits, source.string("name")), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // It holds the server's keys, so Android 13 and later keep it out of the clipboard preview.
+            TextButton({ activity.copy(text, sensitive = true) }) { Text(tr(R.string.copy)) }
+        }
+        if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
@@ -928,10 +989,10 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     SecureWindow(activity)
     var password by rememberDraft(activity, "backup-password") { "" }; var repeat by rememberDraft(activity, "backup-repeat") { "" }; var error by remember { mutableStateOf<String?>(null) }
     FormColumn {
-        Text(if (restore) tr(R.string.restore_replaces_this_device_s_subscriptions) else tr(R.string.the_encrypted_backup_contains_subscriptions_servers))
+        Text(if (restore) tr(R.string.restore_replaces_this_device_s_subscriptions) else tr(R.string.the_encrypted_backup_contains_subscriptions_servers), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedTextField(password, { password = it }, label = { Text(tr(R.string.backup_password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
         if (!restore) OutlinedTextField(repeat, { repeat = it }, label = { Text(tr(R.string.repeat_password)) }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-        Text(tr(R.string.use_at_least_12_characters), style = MaterialTheme.typography.bodySmall)
+        Text(tr(R.string.use_at_least_12_characters), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         EditorActions(busy, done, {
             if (!restore && password != repeat) error = tr(R.string.the_passwords_do_not_match)
@@ -941,98 +1002,247 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     }
 }
 
+private val sourceAdvancedKeys = listOf("userAgent", "connectAddress", "httpHost", "fragmentLength", "fragmentInterval")
+
+internal fun sourceAdvancedCount(values: Map<String, String>): Int =
+    sourceAdvancedKeys.count { !values[it].isNullOrEmpty() }
+
+internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, String>): JSONObject = JSONObject().apply {
+    if (customRefresh) put("refreshHours", values["refreshHours"].orEmpty())
+    sourceAdvancedKeys.forEach { key -> values[key]?.takeIf(String::isNotEmpty)?.let { put(key, it) } }
+}
+
 @Composable fun SourceOptionsEditor(catalog: Catalog, id: String, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val source = catalog.sources.firstOrNull { it.string("id") == id }
     if (source == null) { EmptyDetail(); return }
     val options = source.mapObject("fetchOptions")
-    val fields = listOf("refreshHours" to tr(R.string.refresh_every_hours_override), "userAgent" to tr(R.string.user_agent), "connectAddress" to tr(R.string.connect_address_override), "httpHost" to tr(R.string.http_host_override), "fragmentLength" to tr(R.string.tls_fragment_length), "fragmentInterval" to tr(R.string.tls_fragment_interval))
-    val values = remember(id, activity.interaction) { activity.interaction.fields("source-options-$id") { fields.associate { it.first to options.string(it.first) } } }
+    val values = remember(id, activity.interaction) {
+        activity.interaction.fields("source-options-$id") {
+            buildMap {
+                val savedRefresh = options.string("refreshHours")
+                put("refreshHours", savedRefresh)
+                put("customRefresh", savedRefresh.isNotEmpty().toString())
+                sourceAdvancedKeys.forEach { put(it, options.string(it)) }
+            }
+        }
+    }
     var fallback by rememberDraft(activity, "source-fallback-$id") { source.strings("fallbackHosts").joinToString("\n") }
-    FormColumn {
-        val provider = source.mapObject("metadata").optInt("updateIntervalHours")
-        fields.forEach { (key, label) ->
-            TextField(label, values[key] ?: "") { values[key] = it }
-            if (key == "refreshHours") Text(if (provider > 0) tr(R.string.leave_empty_to_follow_the_provider, provider) else tr(R.string.leave_empty_to_follow_the_app, catalog.settings.getInt("subscriptionAutoUpdateHours")),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val customRefresh = values["customRefresh"] == "true"
+    val advancedCount = sourceAdvancedCount(values)
+    var advancedOpen by rememberSaveable(id) { mutableStateOf(advancedCount > 0) }
+    val provider = source.mapObject("metadata").optInt("updateIntervalHours")
+    val scheduleHours = if (provider > 0) provider else catalog.settings.getInt("subscriptionAutoUpdateHours")
+    val advancedFields = listOf(
+        Triple("userAgent", tr(R.string.user_agent), tr(R.string.app_default)),
+        Triple("connectAddress", tr(R.string.connect_address), tr(R.string.same_as_the_link)),
+        Triple("httpHost", tr(R.string.http_host), tr(R.string.same_as_the_link)),
+        Triple("fragmentLength", tr(R.string.tls_fragment_length), tr(R.string.off)),
+        Triple("fragmentInterval", tr(R.string.tls_fragment_interval), tr(R.string.off)),
+    )
+    fun save(move: String? = null) {
+        if (sourceAdvancedCount(values) > 0) advancedOpen = true
+        activity.saveReviewed("sourceOptions", obj("id" to id, "options" to sourceOptionsPayload(customRefresh, values), "fallbackHosts" to JSONArray(lines(fallback))), move)
+    }
+    val opened = rememberDraft(activity, "source-options-$id-opened") { values.toSortedMap().toString() + fallback }.value
+    val dirty = values.toSortedMap().toString() + fallback != opened
+    SaveOnLeave(activity, dirty) { move -> save(move) }
+    Column(Modifier.fillMaxSize()) {
+    FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(tr(R.string.source_refresh_section), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            Column(Modifier.selectableGroup()) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+                    .selectable(!customRefresh, role = Role.RadioButton) { values["customRefresh"] = "false" }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    RadioButton(!customRefresh, null)
+                    Column(Modifier.weight(1f)) {
+                        Text(tr(if (provider > 0) R.string.provider_schedule else R.string.app_schedule), style = MaterialTheme.typography.bodyLarge)
+                        Text(trPlural(R.plurals.every_hours, scheduleHours), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+                    .selectable(customRefresh, role = Role.RadioButton) { values["customRefresh"] = "true" }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    RadioButton(customRefresh, null)
+                    Text(tr(R.string.my_own), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+            if (customRefresh) {
+                OutlinedTextField(values["refreshHours"].orEmpty(), { values["refreshHours"] = it }, Modifier.fillMaxWidth().padding(top = 4.dp),
+                    label = { Text(tr(R.string.hours_1_168)) }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, autoCorrectEnabled = false))
+            }
         }
-        TextField(tr(R.string.fallback_hosts_one_per_line), fallback, 3) { fallback = it }
-        fun save(move: String? = null) {
-            val value = JSONObject(); fields.forEach { if (!values[it.first].isNullOrEmpty()) value.put(it.first, values[it.first]) }
-            activity.saveReviewed("sourceOptions", obj("id" to id, "options" to value, "fallbackHosts" to JSONArray(lines(fallback))), move)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(tr(R.string.fallback_hosts), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            TextField(tr(R.string.one_host_per_line), fallback, 3) { fallback = it }
+            Text(tr(R.string.fallback_hosts_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        val opened = rememberDraft(activity, "source-options-$id-opened") { values.toSortedMap().toString() + fallback }.value
-        SaveOnLeave(activity, values.toSortedMap().toString() + fallback != opened) { move -> save(move) }
-        EditorActions(busy, done, { save() })
+        val boxShape = RoundedCornerShape(12.dp)
+        Column(Modifier.fillMaxWidth().clip(boxShape).border(1.dp, MaterialTheme.colorScheme.outlineVariant, boxShape)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("source-advanced")
+                .semantics { stateDescription = tr(if (advancedOpen) R.string.expanded else R.string.collapsed) }
+                .clickable(role = Role.Button) { advancedOpen = !advancedOpen }.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(tr(R.string.advanced), style = MaterialTheme.typography.bodyLarge)
+                    Text(tr(R.string.source_advanced_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text(if (advancedCount == 0) tr(R.string.none_set) else tr(R.string.source_advanced_set_count, advancedCount),
+                    Modifier.clip(RoundedCornerShape(99.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(horizontal = 8.dp, vertical = 3.dp),
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                RouteIcon(if (advancedOpen) "collapse" else "expand", color = MaterialTheme.colorScheme.onSurfaceVariant, iconSize = 20.dp)
+            }
+            if (advancedOpen) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    advancedFields.forEach { (key, label, placeholder) ->
+                        OutlinedTextField(values[key].orEmpty(), { values[key] = it }, Modifier.fillMaxWidth(),
+                            label = { Text(label) }, placeholder = { Text(placeholder) }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
+                    }
+                }
+            }
+        }
+    }
+    if (dirty) SaveBar(busy, done) { save() }
     }
 }
 
 @Composable fun AutomationEditor(catalog: Catalog, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val saved = catalog.data.optJSONObject("automation") ?: Automation.defaults()
-    var enabled by rememberSaveable { mutableStateOf(saved.optBoolean("enabled")) }
-    var policy by rememberSaveable { mutableStateOf(saved.string("policy", "fixed")) }
-    var selected by rememberSaveable { mutableStateOf(saved.strings("nodeIDs").ifEmpty { listOf(catalog.selected).filter(String::isNotEmpty) }) }
-    var targetsJSON by rememberDraft(activity, "automation-targets") { JSONArray(saved.objects("targets")).toString() }
-    val targets = remember(targetsJSON) { JSONArray(targetsJSON).objects().map { it.toString() } }
-    fun setTargets(values: List<String>) { targetsJSON = JSONArray(values.map(::JSONObject)).toString() }
-    val locations = remember { ServerLocations(activity) }
-    // The switch saves itself with the page as it stands: turning recovery on alone would save it without its servers.
-    var opened by rememberDraft(activity, "automation-opened") { listOf(enabled, policy, selected, targetsJSON).toString() }
+    val savedTargets = remember(saved) { saved.objects("targets") }
+    val initialAutomatic = remember(savedTargets) { Automation.targetsAreAutomatic(savedTargets) }
     val available = remember(catalog) { catalog.nodes.filter { it.string("format") == "xrayProfile" }.map { it.string("id") }.toSet() }
+    var enabled by rememberSaveable { mutableStateOf(saved.optBoolean("enabled")) }
+    var fastest by rememberSaveable { mutableStateOf(saved.string("policy") == "lowestLatency") }
+    var chosen by rememberSaveable { mutableStateOf(Automation.planDraftNodes(saved, available)) }
+    var automatic by rememberSaveable { mutableStateOf(initialAutomatic) }
+    val customId = rememberDraft(activity, "automation-target-id") { if (initialAutomatic) newId() else savedTargets.first().string("id") }.value
+    var customUrl by rememberDraft(activity, "automation-target-url") { if (initialAutomatic) "" else savedTargets.first().string("url") }
+    var customStatus by rememberDraft(activity, "automation-target-status") { if (initialAutomatic) "204" else savedTargets.first().opt("expectedStatus")?.toString() ?: "204" }
+    var customBody by rememberDraft(activity, "automation-target-body") { if (initialAutomatic) "" else savedTargets.first().string("expectedBody") }
+    val keptSecondJSON = rememberDraft(activity, "automation-kept-second") { if (initialAutomatic) "" else savedTargets.getOrNull(1)?.toString() ?: "" }.value
+    val keptSecond = remember(keptSecondJSON) { keptSecondJSON.takeIf(String::isNotEmpty)?.let(::JSONObject) }
+    var pickingBackup by rememberSaveable { mutableStateOf(false) }
+    val locations = remember { ServerLocations(activity) }
     // A provider refresh can remove a chosen server, which then has no row to clear it with.
-    val chosen = selected.filter { it in available }
+    val backups = Automation.planBackups(chosen, catalog.selected, available)
+    fun setBackups(next: List<String>) { chosen = listOf(catalog.selected).filter { it in available } + next }
+    val primaryTarget = obj("id" to customId, "url" to customUrl, "expectedStatus" to (customStatus.toIntOrNull() ?: customStatus), "expectedBody" to customBody)
+    val planned = remember(automatic, backups.isNotEmpty(), customId, customUrl, customStatus, customBody, keptSecondJSON) {
+        Automation.planTargets(automatic, backups.isNotEmpty(), primaryTarget, keptSecond)
+    }
+    fun planState(nodes: List<String> = chosen) = listOf(fastest, nodes, automatic, customUrl, customStatus, customBody).toString()
+    fun draftState(nodes: List<String> = chosen) = "$enabled:${planState(nodes)}"
+    // The switch saves itself with the page as it stands: turning recovery on alone would save it without its servers.
+    var opened by rememberDraft(activity, "automation-opened") { draftState() }
     fun save(move: String? = null, stay: Boolean = false) {
         val source = catalog.sources.firstOrNull { it.objects("nodes").any { n -> n.string("id") == catalog.selected } }?.string("id") ?: ""
-        val russian = chosen.filter { locations.russianEntry(catalog.node(it).string("name")) }
-        val args = obj("configuration" to obj("schemaVersion" to 1, "enabled" to enabled, "policy" to policy, "subscriptionID" to source,
-            "nodeIDs" to JSONArray(chosen), "russianEntryNodeIDs" to JSONArray(russian), "targets" to JSONArray(targets.map(::JSONObject))))
-        val sent = listOf(enabled, policy, selected, targetsJSON).toString(); val flippedTo = enabled
+        val result = Automation.planSave(saved, enabled, fastest, chosen, catalog.selected, available, planned.targets, planState() != opened.substringAfter(':'))
+        val russian = result.nodeIDs.filter { locations.russianEntry(catalog.node(it).string("name")) }
+        val args = obj("configuration" to obj("schemaVersion" to 1, "enabled" to enabled, "policy" to result.policy, "subscriptionID" to source,
+            "nodeIDs" to JSONArray(result.nodeIDs), "russianEntryNodeIDs" to JSONArray(russian), "targets" to JSONArray(result.targets)))
+        val sent = draftState(); val flippedTo = enabled
         // A refused switch goes back; the rest of the page stays to be corrected.
-        if (stay) activity.runShown("automation", args, failed = { if (enabled == flippedTo) enabled = !flippedTo }) { opened = sent }
+        if (stay) activity.runShown("automation", args, failed = { if (enabled == flippedTo) enabled = !flippedTo }) {
+            if (draftState() == sent) {
+                val nextNodes = if (result.policy == "fixed") emptyList() else result.nodeIDs
+                chosen = nextNodes; opened = draftState(nextNodes)
+            } else opened = sent
+        }
         else activity.saveReviewed("automation", args, move)
     }
     val flipped = rememberAutoApply(activity) {
-        if (listOf(enabled, policy, selected, targetsJSON).toString() != opened) save(stay = true)
+        if (draftState() != opened) save(stay = true)
         else if (activity.interaction.saveStatus == "saving") activity.interaction.saveStatus = ""
     }
-    SaveOnLeave(activity, listOf(enabled, policy, selected, targetsJSON).toString() != opened) { move -> save(move) }
-    FormColumn {
-        ToggleField(tr(R.string.enable_automatic_selection), enabled) { enabled = it; flipped() }
-        ChoiceField(tr(R.string.policy), policy, listOf("fixed", "orderedFallback", "lowestLatency"), listOf(tr(R.string.keep_selected_server), tr(R.string.ordered_fallback), tr(R.string.lowest_latency))) { policy = it }
-        Text(tr(R.string.allowed_servers_listed_in_fallback_order), style = MaterialTheme.typography.titleMedium)
-        Text(tr(R.string.servers_may_come_from_any_subscription), style = MaterialTheme.typography.bodySmall)
-        val listed = chosen.toSet()
-        chosen.forEachIndexed { position, id ->
-            Row(Modifier.toggleable(true, role = Role.Checkbox) { selected = chosen - id }, verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(true, null)
-                Column(Modifier.weight(1f)) {
-                    Text(catalog.node(id).string("name"))
-                    Text(catalog.sourceFor(id).string("name"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (position > 0) TextButton({ val items = chosen.toMutableList(); val index = items.indexOf(id); items[index] = items[index-1]; items[index-1] = id; selected = items }) { Text(tr(R.string.up)) }
-            }
+    val dirty = draftState() != opened
+    SaveOnLeave(activity, dirty) { move -> save(move) }
+    // The switch saves itself after its pause; the bar is for the rest of the page.
+    val typed = dirty && "${!enabled}:${planState()}" != opened
+    Column(Modifier.fillMaxSize()) {
+    SettingsColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
+        SettingsGroup {
+            SettingsSwitch(tr(R.string.restore_connection_automatically), enabled, tr(R.string.stop_always_cancels_it)) { enabled = it; flipped() }
         }
-        catalog.sources.forEach { source ->
-            val rest = source.objects("nodes").filter { it.string("format") == "xrayProfile" && it.string("id") !in listed }
-            if (rest.isNotEmpty()) Text(source.string("name"), style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
-            rest.forEach { node ->
-                Row(Modifier.toggleable(false, role = Role.Checkbox) { selected = chosen + node.string("id") }, verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(false, null)
-                    Text(node.string("name"), Modifier.weight(1f))
+        if (enabled) {
+            val selectedName = catalog.nodeOrNull(catalog.selected)?.string("name") ?: tr(R.string.no_server_selected)
+            val listed = backups.toSet() + catalog.selected
+            val unlisted = catalog.sources.mapNotNull { source ->
+                val rest = source.objects("nodes").filter { it.string("format") == "xrayProfile" && it.string("id") !in listed }
+                rest.takeIf { it.isNotEmpty() }?.let { source to it }
+            }
+            @Composable fun stepBadge(number: Int) {
+                Box(Modifier.defaultMinSize(24.dp, 24.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(50)).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                    Text("$number", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 }
             }
+            SettingsGroup(tr(R.string.if_the_connection_drops),
+                footer = if (backups.isNotEmpty()) "${tr(R.string.if_none_works_elarni_stops)} ${tr(R.string.backups_on_tcp_443_are_tried_first)}" else "") {
+                SettingsTile(tr(R.string.reconnect_to_server, selectedName), tr(R.string.your_selected_server), leading = { stepBadge(1) })
+                backups.forEachIndexed { position, id ->
+                    SettingsTile(tr(R.string.then_try_server, catalog.node(id).string("name")), catalog.sourceFor(id).string("name"),
+                        leading = { stepBadge(position + 2) },
+                        trailing = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (backups.size > 1) {
+                                    val canUp = position > 0
+                                    val canDown = position < backups.lastIndex
+                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }, enabled = canUp) {
+                                        RouteIcon("collapse", tr(R.string.move_group_up), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else 0.38f), 20.dp)
+                                    }
+                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }, enabled = canDown) {
+                                        RouteIcon("expand", tr(R.string.move_group_down), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else 0.38f), 20.dp)
+                                    }
+                                }
+                                IconButton({ setBackups(backups - id) }) {
+                                    RouteIcon("close", tr(R.string.remove_backup), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp)
+                                }
+                            }
+                        })
+                }
+                if (unlisted.isNotEmpty()) SettingsTile(tr(R.string.add_a_backup_server), titleColor = MaterialTheme.colorScheme.primary,
+                    leading = { RouteIcon("add", color = MaterialTheme.colorScheme.primary) }) { pickingBackup = true }
+            }
+            if (pickingBackup && unlisted.isNotEmpty()) AlertDialog(
+                onDismissRequest = { pickingBackup = false },
+                title = { Text(tr(R.string.add_a_backup_server)) },
+                confirmButton = {},
+                dismissButton = { TextButton({ pickingBackup = false }) { Text(tr(R.string.cancel)) } },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+                        unlisted.forEachIndexed { groupIndex, (source, rest) ->
+                            Text(source.string("name"), Modifier.padding(top = if (groupIndex == 0) 0.dp else 12.dp, bottom = 4.dp),
+                                style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            rest.forEach { node ->
+                                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(false, role = Role.RadioButton) { setBackups(backups + node.string("id")); pickingBackup = false },
+                                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                    RadioButton(false, null)
+                                    Text(node.string("name"), style = MaterialTheme.typography.bodyLarge)
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            if (backups.isNotEmpty()) SettingsGroup {
+                SettingsSwitch(tr(R.string.use_fastest_backup_instead_of_order), fastest) { fastest = it }
+            }
+            val checkFooter = if (automatic) tr(if (backups.isEmpty()) R.string.check_automatic_single else R.string.check_automatic_pair)
+            else planned.secondHost?.let { host -> tr(if (planned.secondAutomatic) R.string.second_check_added_automatically else R.string.second_check_host, host) }.orEmpty()
+            SettingsGroup(footer = checkFooter) {
+                SettingsChoice(tr(R.string.how_the_connection_is_checked), if (automatic) "auto" else "custom",
+                    listOf("auto", "custom"), listOf(tr(R.string.automatic), tr(R.string.my_own_address))) { automatic = it == "auto" }
+            }
+            if (!automatic) {
+                TextField(tr(R.string.target_url), customUrl) { customUrl = it }
+                TextField(tr(R.string.expected_http_status), customStatus) { customStatus = it }
+                TextField(tr(R.string.expected_response_body), customBody, 2) { customBody = it }
+            }
         }
-        Text(tr(R.string.health_targets), style = MaterialTheme.typography.titleMedium)
-        targets.forEachIndexed { index, encoded ->
-            val target = JSONObject(encoded)
-            fun update(key: String, value: Any) { val items = targets.toMutableList(); items[index] = target.copy().put(key, value).toString(); setTargets(items) }
-            TextField(tr(R.string.target_url), target.string("url")) { update("url", it) }
-            TextField(tr(R.string.expected_http_status), target.opt("expectedStatus")?.toString() ?: "204") { update("expectedStatus", it.toIntOrNull() ?: it) }
-            TextField(tr(R.string.expected_response_body), target.string("expectedBody"), 2) { update("expectedBody", it) }
-            TextButton({ setTargets(targets.filterIndexed { i, _ -> i != index }) }) { Text(tr(R.string.remove_target)) }
-            HorizontalDivider()
-        }
-        if (targets.size < 2) TextButton({ setTargets(targets + obj("id" to newId(), "url" to "", "expectedStatus" to 204, "expectedBody" to "").toString()) }) { Text(tr(R.string.add_target)) }
-        EditorActions(busy, done, { save() })
+    }
+    if (typed) SaveBar(busy, done) { save() }
     }
 }
 
@@ -1046,11 +1256,11 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
     var expected by rememberSaveable { mutableStateOf(saved.optInt("probeExpectedStatus", 204).toString()) }; var body by rememberDraft(activity, "ping-body-$id") { saved.string("probeExpectedBody") }
     FormColumn {
         ChoiceField(tr(R.string.test_method), protocol, listOf("proxy", "tcp", "icmp"), listOf(tr(R.string.proxy), tr(R.string.direct_tcp_2), tr(R.string.direct_icmp_2))) { protocol = it }
-        TextField(tr(R.string.timeout_in_seconds_1_15), timeout) { timeout = it }
+        TextField(tr(R.string.timeout_1_15_s), timeout) { timeout = it }
         if (protocol == "proxy") {
             TextField(tr(R.string.test_url), url) { url = it }
             ChoiceField(tr(R.string.http_method), method, listOf("HEAD", "GET")) { method = it }
-            ChoiceField(tr(R.string.probe_mode), mode, listOf("default", "double", "keepalive"), listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive")) { mode = it }
+            ChoiceField(tr(R.string.test_mode), mode, listOf("default", "double", "keepalive"), listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive")) { mode = it }
             TextField(tr(R.string.expected_http_status), expected) { expected = it }
             TextField(tr(R.string.expected_response_body), body, 2) { body = it }
         }
@@ -1058,14 +1268,14 @@ fun backupLeftOut(excluded: List<JSONObject>): String? {
             // The core requires both expectations (an empty body expects an empty response) and admits 1–15 s.
             activity.run("ping", obj("id" to id, "sourceId" to sourceId, "protocol" to protocol, "timeout" to (timeout.toIntOrNull()?.coerceIn(1, 15) ?: 0), "url" to url,
                 "method" to method, "mode" to mode, "expectedStatus" to (expected.toIntOrNull() ?: 0), "expectedBody" to body))
-        }, enabled = !state.busy) { Text(tr(R.string.run_test)) }
+        }, enabled = !state.busy, colors = accentButtonColors()) { Text(tr(R.string.run_test)) }
         val scopedIds = remember(catalog, sourceId) { catalog.sources.firstOrNull { it.string("id") == sourceId }?.objects("nodes")?.map { it.string("id") }?.toSet() ?: emptySet() }
         state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }.forEach { (nodeID, result) ->
             val node = catalog.nodeOrNull(nodeID)
             // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
             val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
             Text("${node?.string("name") ?: tr(R.string.server_word)}: $outcome")
-            Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall)
+            Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

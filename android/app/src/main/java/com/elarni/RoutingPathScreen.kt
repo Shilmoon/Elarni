@@ -144,7 +144,7 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
         Text(buildAnnotatedString {
             append(chip.label)
             chip.detail?.let { withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append(" · $it") } }
-        }, Modifier.weight(1f, fill = false), fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }, Modifier.weight(1f, fill = false), fontSize = 12.5.sp, maxLines = if (chip.tail) 2 else 1, overflow = TextOverflow.Ellipsis)
         chip.overlap?.let { overlap ->
             val (background, foreground) = cautionColors()
             Spacer(Modifier.width(5.dp))
@@ -230,7 +230,7 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
             if (number != null) Text("$number", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (stop) scheme.onPrimary else scheme.onSurface)
         }
         Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).background(scheme.surfaceContainer)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(horizontal = 14.dp, vertical = 12.dp),
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier).padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
@@ -253,12 +253,14 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 
 /** The toolbar of the Routing tab: Import, a refresh of the shown profile's routing data and the menu of what else can be
  *  done to it. Without a shown profile, New profile in the menu's place. */
-@Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, activity: MainActivity,
+@Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, expanded: Boolean, activity: MainActivity,
     navigate: (String, String) -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
     val shown = remember(catalog, viewed) { RoutingShown(catalog, viewed) }.shown
     if (shown == null) {
-        TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
+        if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
             RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
+        } else IconButton({ navigate("route", "") }, enabled = !busy) {
+            RouteIcon("add", tr(R.string.new_profile), MaterialTheme.colorScheme.primary)
         }
         return
     }
@@ -267,7 +269,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     IconButton({ activity.run("refreshGeofiles", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
     Box {
         IconButton({ open = true }, Modifier.testTag("routing-actions")) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
-        DropdownMenu(open, { open = false }) {
+        AppMenu(open, { open = false }) {
             @Composable fun Item(label: String, color: Color = Color.Unspecified, action: () -> Unit) =
                 DropdownMenuItem({ Text(label, color = if (busy) Color.Unspecified else color) }, { open = false; action() }, enabled = !busy)
             Item(tr(R.string.edit_routing_and_dns)) { navigate("route", id) }
@@ -620,9 +622,11 @@ private fun problemOf(route: JSONObject) = when {
             routes.forEachIndexed { i, route ->
                 val id = route.string("id")
                 val selected = id == state.shown?.string("id")
+                val shape = segmentShape(i, routes.size)
                 ProfileItem(catalog, route, state, counts, problem = true, mark = selected,
-                    modifier = Modifier.fillMaxWidth().clip(segmentShape(i, routes.size)).background(if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh)
-                        .clickable { pick(id) }.testTag("routing-picker-item:$id").heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp))
+                    modifier = Modifier.fillMaxWidth().clip(shape).background(if (selected) scheme.primaryContainer else scheme.surfaceContainerHigh)
+                        .then(if (selected && LocalDarkTheme.current) Modifier.border(1.dp, scheme.primary.copy(alpha = 0.45f), shape) else Modifier)
+                        .clickable(role = Role.Button) { pick(id) }.testTag("routing-picker-item:$id").heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp))
             }
         }
         TextButton(create, Modifier.padding(top = 10.dp).heightIn(min = 48.dp)) {
@@ -639,7 +643,7 @@ private fun problemOf(route: JSONObject) = when {
             .semantics { contentDescription = tr(if (on) R.string.turn_off_profile else R.string.turn_on_profile) }.heightIn(min = 48.dp).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(tr(if (on) R.string.profile_on else R.string.profile_off))
-            Switch(on, null, enabled = !busy)
+            Switch(on, null, enabled = !busy, colors = accentSwitchColors())
         }
     }
 }
@@ -700,7 +704,7 @@ private fun problemOf(route: JSONObject) = when {
         shown == null -> { Subtle(tr(R.string.routing_no_profile)); return }
         !shown.optBoolean("enabled", true) -> { Subtle(tr(R.string.routing_profile_off, shown.string("name"))); return }
         unreadable -> { Subtle(tr(R.string.routing_profile_unreadable), Modifier.testTag("routing-profile-unreadable")); return }
-        overview == null -> return
+        overview == null -> { Subtle(tr(R.string.loading)); return }
         overview.groups.isEmpty() && overview.managed.isEmpty() -> { Subtle(tr(R.string.routing_profile_empty)); return }
     }
     val divider = MaterialTheme.colorScheme.outlineVariant
@@ -743,14 +747,15 @@ private fun problemOf(route: JSONObject) = when {
     val subtle = MaterialTheme.colorScheme.onSurfaceVariant
     when {
         !fromProfile -> { Subtle(tr(R.string.routing_dns_from_settings)); return }
-        loading -> return
+        loading -> { Subtle(tr(R.string.loading)); return }
         overview == null -> { Subtle(tr(R.string.routing_dns_no_profile)); return }
     }
     val dns = overview.dns
     @Composable fun Fact(label: String, tag: String, content: @Composable ColumnScope.() -> Unit) =
         Row(Modifier.fillMaxWidth().testTag(tag).padding(top = 4.dp)) {
-            Text(label, Modifier.width(76.dp), style = MaterialTheme.typography.bodyMedium, color = subtle)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
+            // Wide enough for the longest label's longest word («Постоянные»), so a label breaks between words only.
+            Text(label, Modifier.width(96.dp).padding(end = 8.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
+            Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
         }
     val second = dns.second
     val directNames = second?.let { it.sites.map(::ruleName) + it.lists.map(::listName) } ?: emptyList()
@@ -766,8 +771,8 @@ private fun problemOf(route: JSONObject) = when {
         if (dns.resolvers.size > 1 && directNames.isEmpty() && second != null)
             Text(tr(if (second.answers == "fallback") R.string.routing_dns_second else R.string.routing_dns_no_sites), style = MaterialTheme.typography.bodySmall, color = subtle)
     }
-    if (dns.hosts.isNotEmpty()) Fact(tr(R.string.routing_dns_fixed), "routing-dns-hosts") {
-        Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable { hostsOpen = !hostsOpen }, verticalAlignment = Alignment.CenterVertically) {
+    if (dns.hosts.isNotEmpty()) Fact(tr(R.string.dns_fixed_addresses), "routing-dns-hosts") {
+        Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button) { hostsOpen = !hostsOpen }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(trPlural(R.plurals.routing_sites_count, dns.hosts.size, formatted(dns.hosts.size)), style = MaterialTheme.typography.bodyMedium)
             RouteIcon(if (hostsOpen) "collapse" else "expand", color = subtle, iconSize = 18.dp)
         }
