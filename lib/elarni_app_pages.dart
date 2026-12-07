@@ -1642,7 +1642,6 @@ extension _HomePages on _ElarniHomeState {
         ? null
         : ServerLocation.fromCode(exit.exitCountry!);
     final named = ServerLocation.of(node);
-    final dark = Theme.of(context).brightness == Brightness.dark;
     void toggleSelected() => _set(() {
       if (!_selectedServers.remove(node.id)) _selectedServers.add(node.id);
     });
