@@ -257,6 +257,17 @@ void main() {
         ]) {
           expect(strings.containsKey(removed), isFalse, reason: removed);
         }
+        // No other text may send the reader to a control by a name it no longer has.
+        for (final entry in strings.entries) {
+          final ru =
+              ((((entry.value as Map?)?['localizations'] as Map?)?['ru']
+                          as Map?)?['stringUnit']
+                      as Map?)?['value']
+                  as String? ??
+              '';
+          expect(entry.key.contains('IP preference'), isFalse, reason: entry.key);
+          expect(ru.contains('Предпочтение IP'), isFalse, reason: entry.key);
+        }
       },
     );
   });

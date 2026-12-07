@@ -120,7 +120,7 @@ struct TroubleshootingView: View {
         AppActionRow("Repair VPN configuration", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.vpn.active || model.busy)
       } footer: { Text("Repair removes only this app’s saved iOS VPN configuration. Your catalog and credentials remain. Connect afterward to create the configuration again.") }
       Section("If a connection fails") {
-        Text("Confirm the subscription is current, choose another server, and check its IP preference. If a test fails, verify the HTTP target and expected response in Server tests.")
+        Text("Confirm the subscription is current, choose another server, and check its IP type. If a test fails, verify the HTTP target and expected response in Server tests.")
         Text("If iOS asks, allow the VPN configuration. Camera access is needed only for scanning; local-network permission is needed when accessing a local server or provider.")
         Text("Provider routing can intentionally send some traffic directly. Check routing and excluded networks before interpreting a successful HTTP check as proof that all traffic uses the proxy.")
       }

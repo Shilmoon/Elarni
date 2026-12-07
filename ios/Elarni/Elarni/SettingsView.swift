@@ -254,7 +254,7 @@ struct ConnectionEditor: View {
             .onChange(of: value.profilePreferredIP) { _, preference in if preference != "inherit" { value.preferredIP = preference } }
           // As on Android: servers from share links have no profile value to use.
           if value.profilePreferredIP == "inherit" { Picker("Share-link servers", selection: $value.preferredIP) { IPChoices() } }
-        } header: { Text("Server addressing") } footer: { Text("To change one server, open it from Home and use IP preference.") }
+        } header: { Text("Server addressing") } footer: { Text("To change one server, open it from Home and use IP type.") }
         Section {
           NumberField(title: "SOCKS port", value: $value.socksPort)
           Toggle("HTTP inbound", isOn: $value.httpInboundEnabled)

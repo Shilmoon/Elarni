@@ -248,7 +248,7 @@ struct SubscriptionDetailView: View {
     } message: { Text("Choose a server to show again.") }
     .confirmationDialog(source?.local == true ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
       Button(source?.local == true ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { if let source { model.launch { try await model.delete(source); dismiss() } } }
-    } message: { Text("If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.") }
+    } message: { Text(source?.local == true ? String(localized: "If it contains the selected server, the VPN will disconnect.") : String(localized: "If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.")) }
     .sheet(item: $share) { ShareView(item: $0) }
     .sheet(isPresented: $pickingShare) { if let source { ShareServersView(source: source) } }
   }
@@ -289,7 +289,7 @@ private struct SubscriptionMenu: ViewModifier {
       }
       .confirmationDialog(source.local ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
         Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { model.launch { try await model.delete(source) } }
-      } message: { Text("If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.") }
+      } message: { Text(source.local ? String(localized: "If it contains the selected server, the VPN will disconnect.") : String(localized: "If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.")) }
       .sheet(item: $share) { ShareView(item: $0) }
       .sheet(isPresented: $pickingShare) { ShareServersView(source: source) }
   }

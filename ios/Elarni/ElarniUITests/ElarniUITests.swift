@@ -182,6 +182,16 @@ final class ElarniUITests: XCTestCase {
     app.buttons["Rename"].tap()
     XCTAssertTrue(app.alerts["Rename group"].waitForExistence(timeout: 5))
     app.alerts.buttons["Cancel"].tap()
+    // Deleting it asks about a group, and names no provider routing: a pasted group has none.
+    app.staticTexts["Local profiles"].firstMatch.press(forDuration: 1)
+    XCTAssertTrue(app.buttons["Delete group"].waitForExistence(timeout: 5))
+    app.buttons["Delete group"].tap()
+    let asking = app.staticTexts["Delete this group and its servers?"]
+    XCTAssertTrue(asking.waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["If it contains the selected server, the VPN will disconnect."].exists)
+    // As a popover the dialog has no Cancel: a tap outside it keeps the group.
+    if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() } else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap() }
+    XCTAssertTrue(asking.waitForNonExistence(timeout: 5))
     app.staticTexts["Local profiles"].firstMatch.tap()
     let notice = app.staticTexts["Servers not added"]
     XCTAssertTrue(notice.waitForExistence(timeout: 5), "a local import hides the servers it left out")

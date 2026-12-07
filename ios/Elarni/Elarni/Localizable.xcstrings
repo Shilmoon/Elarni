@@ -2157,12 +2157,12 @@
         }
       }
     },
-    "Confirm the subscription is current, choose another server, and check its IP preference. If a test fails, verify the HTTP target and expected response in Server tests." : {
+    "Confirm the subscription is current, choose another server, and check its IP type. If a test fails, verify the HTTP target and expected response in Server tests." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Убедитесь, что подписка действует, выберите другой сервер и проверьте его настройку IP. Если проверка не проходит, проверьте HTTP-цель и ожидаемый ответ в разделе «Проверка серверов»."
+            "value" : "Убедитесь, что подписка действует, выберите другой сервер и проверьте его тип IP. Если проверка не проходит, проверьте HTTP-цель и ожидаемый ответ в разделе «Проверка серверов»."
           }
         }
       }
@@ -2671,16 +2671,6 @@
         }
       }
     },
-    "Delete this group and its servers?" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Удалить эту группу и её серверы?"
-          }
-        }
-      }
-    },
     "Delete profile" : {
       "localizations" : {
         "ru" : {
@@ -2717,6 +2707,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удалить подписку"
+          }
+        }
+      }
+    },
+    "Delete this group and its servers?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить эту группу и её серверы?"
           }
         }
       }
@@ -4161,6 +4161,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Если iOS спросит, разрешите конфигурацию VPN. Доступ к камере нужен только для сканирования, а разрешение на локальную сеть — для обращения к локальному серверу или провайдеру."
+          }
+        }
+      }
+    },
+    "If it contains the selected server, the VPN will disconnect." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если в ней выбранный сервер, VPN отключится."
           }
         }
       }
@@ -8223,12 +8233,12 @@
         }
       }
     },
-    "To change one server, open it from Home and use IP preference." : {
+    "To change one server, open it from Home and use IP type." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Чтобы изменить один сервер, откройте его на главной и используйте «Предпочтение IP»."
+            "value" : "Чтобы изменить один сервер, откройте его на главной и используйте «Тип IP»."
           }
         }
       }
