@@ -34,6 +34,23 @@ class RepositoryTest {
         assertEquals("Connecting without a core", Repository.TICK, wait(stopped.copy(connection = "connecting", online = false)), 0.0)
         assertEquals("A wake resume without a core", Repository.TICK, wait(stopped.copy(exhausted = true, pending = true)), 0.0)
     }
+    @Test fun calmTickWaitCountsFromTickStartAndRespectsFloor() {
+        val quiet = Repository.TickView()
+        assertEquals("A 4 s tick leaves 26 s so the next tick is at start + calmTick", 26.0, Repository.tickWait(quiet, time = 104.0, start = 100.0), 0.0)
+        assertEquals("A far due check is still bounded by start + calmTick", 26.0, Repository.tickWait(quiet.copy(due = listOf(1000.0)), time = 104.0, start = 100.0), 0.0)
+        assertEquals("An earlier due check still runs on time", 5.0, Repository.tickWait(quiet.copy(due = listOf(109.0)), time = 104.0, start = 100.0), 0.0)
+        assertEquals("A tick ending near start + calmTick still waits at least TICK", Repository.TICK, Repository.tickWait(quiet, time = 129.0, start = 100.0), 0.0)
+        assertEquals("A tick longer than calmTick still waits at least TICK", Repository.TICK, Repository.tickWait(quiet, time = 140.0, start = 100.0), 0.0)
+    }
+    @Test fun monitorTickWaitIsCappedByNextMaintenance() {
+        val remaining = ElarniVpnService.maintenanceWaitMs(maintained = 0L, now = 29_000L)
+        assertEquals("Woken 1 s before maintenance leaves 1 s", 1_000L, remaining)
+        assertEquals("Calm 30 s wait is capped to 1 s so maintenance is not delayed to 59 s", 1_000L, Repository.tickWaitMs(Repository.calmTick, remaining))
+        assertEquals("Right after maintenance a full calm wait fits", 30_000L, Repository.tickWaitMs(Repository.calmTick, ElarniVpnService.maintenanceWaitMs(maintained = 30_000L, now = 30_000L)))
+        assertEquals("A shorter tick wait is not lengthened by the maintenance cap", 5_000L, Repository.tickWaitMs(5.0, ElarniVpnService.maintenanceWaitMs(maintained = 0L, now = 10_000L)))
+        assertEquals("Overdue maintenance caps at 0 ms", 0L, Repository.tickWaitMs(Repository.calmTick, ElarniVpnService.maintenanceWaitMs(maintained = 0L, now = 35_000L)))
+        assertEquals("Without a cap the full pause is used", 30_000L, Repository.tickWaitMs(Repository.calmTick))
+    }
     // Android's Block connections without VPN blocks every app a split tunnel leaves out, so with it on the tunnel takes
     // every app and the core routes each by its rule. A switch while connected rebuilds the tunnel at the next tick.
     @Test fun lockdownSwitchWhileConnectedRebuildsTheTunnelBothWays() {

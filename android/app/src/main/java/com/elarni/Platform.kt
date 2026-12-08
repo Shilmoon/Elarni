@@ -285,7 +285,11 @@ class ElarniVpnService : VpnService() {
     private val lifecycle = ServiceFinishState()
     private val screen = object : BroadcastReceiver() {
         // The monitor looks again either way: a widget's speed is watched only with the screen on, and a pause for sleep ends.
-        override fun onReceive(context: Context, intent: Intent) { app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF); app.repository.wake() } }
+        // Wake before [screenChanged] too so the lock-free traffic loop does not wait behind the repository lock.
+        override fun onReceive(context: Context, intent: Intent) {
+            app.repository.wake()
+            app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF); app.repository.wake() }
+        }
     }
     private val packageEvents = java.util.concurrent.atomic.AtomicLong()
     // A reinstall sends removed and then added, and a store may install several apps at once: check once they settle.
@@ -366,8 +370,8 @@ class ElarniVpnService : VpnService() {
         if (monitor == null) monitor = app.repository.scope.launch {
             var maintained = SystemClock.elapsedRealtime()
             while (isActive) {
-                app.repository.awaitTick(); app.repository.tick()
-                if (SystemClock.elapsedRealtime() - maintained >= 30_000) { maintained = SystemClock.elapsedRealtime(); app.repository.maintenance() }
+                app.repository.awaitTick(maintenanceWaitMs(maintained, SystemClock.elapsedRealtime())); app.repository.tick()
+                if (SystemClock.elapsedRealtime() - maintained >= MAINTENANCE_MS) { maintained = SystemClock.elapsedRealtime(); app.repository.maintenance() }
             }
         }
         // Runs independently of [monitor]: when [tick] itself holds the repository lock for a recovery
@@ -560,6 +564,9 @@ class ElarniVpnService : VpnService() {
         // Each TUN packet costs the userspace stack one syscall; 9000 moves bulk TCP in about 6x fewer.
         const val MTU = 9000
         const val PACKAGES_SETTLE_MS = 2000L
+        const val MAINTENANCE_MS = 30_000L
+        /** Milliseconds left until the next maintenance pass after [maintained] at [now], to cap [Repository.awaitTick]. */
+        fun maintenanceWaitMs(maintained: Long, now: Long): Long = (MAINTENANCE_MS - (now - maintained)).coerceAtLeast(0L)
     }
 }
 

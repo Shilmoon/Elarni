@@ -201,17 +201,22 @@ class Repository(private val app: ElarniApplication) {
         const val TICK = 2.0
         /** The longest wait for a tick while nothing is in progress; instrumentation shortens it. */
         @Volatile var calmTick = 30.0
-        /** Seconds the monitor waits for the next tick after one that found [view] at [time]. A tick every 2 s for as long as
-         *  the service existed was about half of the app's idle processor time. While nothing is in progress the wait is
-         *  [calmTick], or until the first check that is [TickView.due]: a connection that works in the background, or no core
-         *  and nothing to do before an event (paused for sleep, no network, recovery that gave up until its next episode).
-         *  What must be seen sooner ends the wait ([wake]). Anything else, and the app on screen, keeps [TICK]. */
-        fun tickWait(view: TickView, time: Double): Double {
+        /** Seconds the monitor waits for the next tick after one that started at [start] and found [view] at [time]. A tick
+         *  every 2 s for as long as the service existed was about half of the app's idle processor time. While nothing is in
+         *  progress the next tick is due at [start] + [calmTick], or at the first check that is [TickView.due] (still never
+         *  sooner than [TICK] after [time]): a connection that works in the background, or no core and nothing to do before an
+         *  event (paused for sleep, no network, recovery that gave up until its next episode). What must be seen sooner ends
+         *  the wait ([wake]). Anything else, and the app on screen, keeps [TICK]. */
+        fun tickWait(view: TickView, time: Double, start: Double = time): Double {
             val quiet = !view.inFront && !view.pending && if (view.running) view.connection == "connected" && !view.troubled
                 else view.connection in setOf("paused", "failed") && (view.sleeping || view.exhausted || !view.online)
             if (!quiet) return TICK
-            return ((view.due.filterNotNull().minOrNull() ?: Double.MAX_VALUE) - time).coerceIn(TICK, calmTick)
+            val next = minOf(view.due.filterNotNull().minOrNull() ?: Double.MAX_VALUE, start + calmTick)
+            return (next - time).coerceIn(TICK, calmTick)
         }
+        /** Milliseconds [awaitTick] waits for [pauseSeconds], capped at [maxWaitMs]. */
+        fun tickWaitMs(pauseSeconds: Double, maxWaitMs: Long = Long.MAX_VALUE): Long =
+            minOf((pauseSeconds * 1000).toLong(), maxWaitMs).coerceAtLeast(0L)
     }
     private var automation = Automation(JSONObject())
     private val probeStarts = ProbeStarts()
@@ -370,13 +375,13 @@ class Repository(private val app: ElarniApplication) {
             mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost).joinToString("\u0000")
         if (signature == published) return
         published = signature
-        // Whatever changed what the state shows may have work for the monitor that its long wait would hold back.
-        wake()
         // The core reads its log level as it records, so the saved one applies without a reconnect.
         runCatching { Native.call("setLogLevel", obj("level" to catalog.settings.string("logLevel", "warning"))) }
         val copy = if (copied == edits) mutable.value.catalog else catalog.data.copy().also { copied = edits }
         mutable.update { it.copy(catalog = copy, loading = loading, privateDnsHost = engine.privateDnsHost,
             approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist) }
+        // Whatever changed what the state shows may have work for the monitor that its long wait would hold back.
+        wake()
         app.refreshTile()
         Widgets.refresh(app, mutable.value)
         WiFiRule.sync(app, catalog)
@@ -417,14 +422,17 @@ class Repository(private val app: ElarniApplication) {
      *  changed, the app or the screen came on. It decides nothing itself: the tick reads everything again. Safe from any
      *  thread. */
     fun wake() { tickWakes.trySend(Unit); trafficWakes.trySend(Unit) }
-    /** Waits until the next [tick] is due or [wake] ends the wait. */
-    suspend fun awaitTick() { withTimeoutOrNull((tickPause * 1000).toLong()) { tickWakes.receive() } }
+    /** Waits until the next [tick] is due (at most [maxWaitMs] ms) or [wake] ends the wait. */
+    suspend fun awaitTick(maxWaitMs: Long = Long.MAX_VALUE) {
+        val wait = tickWaitMs(tickPause, maxWaitMs)
+        if (wait > 0L) withTimeoutOrNull(wait) { tickWakes.receive() } else tickWakes.tryReceive()
+    }
     /** Waits until the next [trafficTick] is due or [wake] ends the wait. */
     suspend fun awaitTrafficTick() { withTimeoutOrNull((trafficPause * 1000).toLong()) { trafficWakes.receive() } }
-    /** The wait after the tick that ends now, under the lock ([tickWait]). The checks named as due are those the next tick
-     *  would run, each under the tick's own condition for it: one left out here is at most [calmTick] late. [coreSelects]:
-     *  the core runs its own transfer checks. */
-    private fun tickWait(coreSelects: Boolean): Double {
+    /** The wait after the tick that started at [start] and ends now, under the lock ([tickWait]). The checks named as
+     *  due are those the next tick would run, each under the tick's own condition for it: one left out here is at most
+     *  [calmTick] late. [coreSelects]: the core runs its own transfer checks. */
+    private fun tickWait(coreSelects: Boolean, start: Double): Double {
         val state = mutable.value; val time = Automation.clock()
         val failover = (catalog.data.optJSONObject("automation") ?: Automation.defaults()).optBoolean("enabled")
         val due = when {
@@ -437,7 +445,7 @@ class Repository(private val app: ElarniApplication) {
         }
         return tickWait(TickView(inFront, engine.running, state.connection, pending = waiting != null || moveCheck != null || wakeResuming,
             troubled = state.liveness == "noTraffic" || state.stalled || transfer.busy || automation.failures > 0 || automation.retryAt != null,
-            online = automation.online, sleeping = automation.sleeping, exhausted = automation.exhausted, due = due), time)
+            online = automation.online, sleeping = automation.sleeping, exhausted = automation.exhausted, due = due), time, start)
     }
     /** Guards [trafficSampler] and its ordering with [state] transitions: the tick reads the counters without the lock too ([sampleTraffic]). */
     private val sampling = Any()
@@ -1758,7 +1766,7 @@ class Repository(private val app: ElarniApplication) {
                 automation.whitelist != mutable.value.whitelistMode) {
                 catalog.data.put("automationEpisode", episode); edits++; publish()
             }
-            tickPause = tickWait(coreSelects)
+            tickPause = tickWait(coreSelects, time)
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
             if (code(error) != "cancelled") report(error)
