@@ -111,7 +111,8 @@ class Decision(unittest.TestCase):
         wsl = dict(runner('elarni-linux-wsl', busy=True), labels=[{'name': 'self-hosted'}, {'name': 'elarni-linux-native'}])
         runs = [{'databaseId': 7, 'workflowName': 'Development checks', 'status': 'queued'}]
         jobs = {7: [job('macos-26 swift and ios', 'queued', 'self-hosted', 'elarni-mac'),
-                    job('linux checks', 'in_progress', 'self-hosted', 'elarni-linux-native')]}
+                    job('linux checks', 'in_progress', 'self-hosted', 'elarni-linux-native'),
+                    job('android emulators (API 36)', 'queued', 'self-hosted', 'elarni-android-windows-host')]}
         github = FakeGitHub(runners=[*IDLE, mac, wsl], runs=runs, jobs=jobs)
         self.assertEqual(github.ci(), [])
 
