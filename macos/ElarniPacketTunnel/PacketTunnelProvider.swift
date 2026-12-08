@@ -1092,7 +1092,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // A sleeping tunnel starts no check; wake() ends the wait.
         due: asleep ? [] : [tracker.nextDue(at: time),
                             selects || ProviderTransferCheck.targets.isEmpty ? nil : transfer.nextDue(at: time)],
-        now: time)
+        now: time,
+        since: now)
     }
   }
 

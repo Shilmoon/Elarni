@@ -216,10 +216,16 @@ final class ProviderMonitorWake: @unchecked Sendable {
   private var waiter: (id: UInt64, continuation: CheckedContinuation<Void, Never>, timer: Task<Void, Never>)?
   private var signalled = false
 
-  static func delay(busy: Bool, due: [TimeInterval?], now: TimeInterval) -> TimeInterval {
+  static func delay(busy: Bool, due: [TimeInterval?], now: TimeInterval, since: TimeInterval? = nil) -> TimeInterval {
     guard !busy else { return pace }
+    let elapsed = max(0, now - (since ?? now))
     let earliest = due.compactMap { $0 }.min() ?? .infinity
-    return min(calm, max(pace, earliest - now))
+    return max(pace, min(calm - elapsed, earliest - now))
+  }
+
+  static func timer(_ seconds: TimeInterval) -> (sleep: TimeInterval, tolerance: TimeInterval) {
+    let clamped = max(0, seconds)
+    return (clamped * 0.9, clamped * 0.1)
   }
 
   func signal() {
@@ -255,7 +261,7 @@ final class ProviderMonitorWake: @unchecked Sendable {
       nextID &+= 1
       return nextID
     }
-    let clamped = max(0, seconds)
+    let schedule = Self.timer(seconds)
     await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
         let toResume: (continuation: CheckedContinuation<Void, Never>, timer: Task<Void, Never>?)? = lock.withLock {
@@ -266,7 +272,7 @@ final class ProviderMonitorWake: @unchecked Sendable {
           let previous = waiter.map { ($0.continuation, $0.timer as Task<Void, Never>?) }
           let timer = Task { [weak self] in
             do {
-              try await Task.sleep(for: .seconds(clamped), tolerance: .seconds(clamped / 10))
+              try await Task.sleep(for: .seconds(schedule.sleep), tolerance: .seconds(schedule.tolerance))
             } catch {
               return
             }

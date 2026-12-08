@@ -1785,6 +1785,19 @@ struct CoreChecks {
       try expect(ProviderMonitorWake.delay(busy: false, due: [nil, 200], now: 100) == 30, "distant due did not cap at 30 s")
       try expect(ProviderMonitorWake.delay(busy: false, due: [90], now: 100) == 2, "past due did not clamp to 2 s")
       try expect(ProviderMonitorWake.delay(busy: false, due: [100.5, 115], now: 100) == 2, "near due did not clamp to 2 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 110, since: 100) == 20, "10 s pass did not shorten calm wait to 20 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [120], now: 110, since: 100) == 10, "earlier due did not beat remaining calm bound")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [140], now: 110, since: 100) == 20, "distant due did not cap at remaining calm bound")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 129, since: 100) == 2, "29 s pass dropped below 2 s pace")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 135, since: 100) == 2, "35 s pass dropped below 2 s pace")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 100, since: 110) == 30, "future pass start exceeded 30 s calm bound")
+      for seconds in [ProviderMonitorWake.pace, ProviderMonitorWake.calm] {
+        let schedule = ProviderMonitorWake.timer(seconds)
+        try expect(schedule.sleep < seconds && schedule.tolerance > 0 && schedule.sleep + schedule.tolerance == seconds,
+                   "timer(\(seconds)) did not keep tolerance inside the bound: \(schedule)")
+      }
+      let zero = ProviderMonitorWake.timer(-1)
+      try expect(zero.sleep == 0 && zero.tolerance == 0, "negative timer wait was not clamped to zero: \(zero)")
     }
     try check("liveness and transfer schedules report their next due time and running state") {
       var liveness = ProviderLiveness(interval: 60)
