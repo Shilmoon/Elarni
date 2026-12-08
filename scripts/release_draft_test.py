@@ -231,6 +231,23 @@ class Ed25519AndParsers(unittest.TestCase):
         )
         with self.assertRaises(DraftError):
             parse_apksigner_output(v1_only, expected_cert_sha256=CERT_SHA256)
+        # Android build-tools 37.0.0 prefixes signer lines with the scheme ("V3.0 Signer:").
+        bt37 = (
+            'Verifies\n'
+            'Verified using v1 scheme (JAR signing): false\n'
+            'Verified using v2 scheme (APK Signature Scheme v2): false\n'
+            'Verified using v3 scheme (APK Signature Scheme v3): true\n'
+            'Verified using v3.1 scheme (APK Signature Scheme v3.1): false\n'
+            'Verified using v3.2 scheme (APK Signature Scheme v3.2): false\n'
+            'Number of signers: 1\n'
+            'V3.0 Signer: certificate DN: CN=Elarni\n'
+            f'V3.0 Signer: certificate SHA-256 digest: {CERT_SHA256}\n'
+            f'V3.0 Signer: public key SHA-256 digest: {"b" * 64}\n'
+        )
+        self.assertEqual(parse_apksigner_output(bt37, expected_cert_sha256=CERT_SHA256), CERT_SHA256)
+        two_signers = bt37.replace('Number of signers: 1', 'Number of signers: 2')
+        with self.assertRaises(DraftError):
+            parse_apksigner_output(two_signers, expected_cert_sha256=CERT_SHA256)
 
     def test_parse_aapt_badging_checks_package_version_and_release_mode(self):
         good = "package: name='com.elarni' versionCode='17' versionName='0.7.0' platformBuildVersionName='15'\n"

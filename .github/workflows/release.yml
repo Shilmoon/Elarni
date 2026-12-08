@@ -61,8 +61,8 @@ jobs:
             "windows-2022 server cores"
             "macos-15 server cores"
           )
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/runs?head_sha=$GITHUB_SHA&status=completed&per_page=100" \
-            --jq '[.workflow_runs[] | select(.conclusion == "success" and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch"))] | sort_by(.updated_at) | reverse | .[] | "\(.id) \(.run_attempt)"')
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/runs?head_sha=$GITHUB_SHA&per_page=100" \
+            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success" and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch"))] | sort_by(.updated_at) | reverse | .[] | "\(.id) \(.run_attempt)"')
           while read -r run_id run_attempt; do
             [ -n "$run_id" ] || continue
             passed_jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/attempts/$run_attempt/jobs?per_page=100" \
