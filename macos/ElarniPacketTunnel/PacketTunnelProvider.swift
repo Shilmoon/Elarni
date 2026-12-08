@@ -411,6 +411,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       sleeping = false
       return sleepClock.wake(at: .now)
     }
+    ProviderMonitorWake.shared.signal()
 #if os(iOS)
     alerts.wake()
     if case .running = lifecycle.state {
@@ -950,11 +951,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
   }
 
+  // Waits up to 30 s while idle; core notifications and wake() end the wait early (see ProviderMonitorWake).
   private func runMonitor(
     generation: ProviderLifecycleGeneration,
-    attempt: ProviderBoundaryAttempt,
-    // Each wake costs battery while the tunnel idles; a core exit still shows within 2 s.
-    wait: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
+    attempt: ProviderBoundaryAttempt
   ) async {
     var tracker = ProviderLiveness()
     var transfer = ProviderTransferCheck()
@@ -966,8 +966,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #if os(iOS)
     var lastWidgetHeartbeat: TimeInterval = 0
 #endif
+    ProviderMonitorWake.shared.reset()
+    var delay = ProviderMonitorWake.pace
     while !Task.isCancelled {
-      try? await wait()
+      await ProviderMonitorWake.shared.wait(seconds: delay)
       guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
       let now = ProcessInfo.processInfo.systemUptime
 #if os(iOS)
@@ -1083,6 +1085,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         if !keepMonitoring { return }
       }
+      let time = ProcessInfo.processInfo.systemUptime
+      let asleep = backendLock.withLock { sleeping }
+      delay = ProviderMonitorWake.delay(
+        busy: DiagnosticLog.isCollecting || transfer.running || lifecycle.state != .running(generation),
+        // A sleeping tunnel starts no check; wake() ends the wait.
+        due: asleep ? [] : [tracker.nextDue(at: time),
+                            selects || ProviderTransferCheck.targets.isEmpty ? nil : transfer.nextDue(at: time)],
+        now: time,
+        since: now)
     }
   }
 

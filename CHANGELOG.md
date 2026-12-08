@@ -335,6 +335,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone and Mac: the tunnel's monitor used to wake every 2 s while connected; it now waits up to 30 s while nothing is in progress and the core tells it when it stopped carrying traffic or changed servers.
 - Android: with the app in the background and nothing in progress, the connection monitor now runs every 30 s instead of every 2 s, which was about half of the app's idle processor time; it still runs at once when the core stops or changes servers by itself (the core now says so), the network changes, the screen turns on or the app is opened. One cost: Block connections without VPN switched in Android's settings is followed within 30 s while Elarni is in the background (2 s before).
 - Android: after a settings change that could not start and was undone (for example a local proxy port already
   in use), Elarni said Connected about 0.2 s before Android had routed the apps back into the tunnel.
