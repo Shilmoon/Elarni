@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name('check-android').resolve()
 TEST = 'com.elarni.AndroidUIE2E#slowButton'
@@ -63,11 +64,19 @@ class AcceptanceVerdict(unittest.TestCase):
         (self.sdk / 'state').mkdir()
         (self.sdk / 'platform-tools/adb').write_text(FAKE_ADB)
         (self.sdk / 'platform-tools/adb').chmod(0o755)
+        # A machine set up for a Windows host's emulators (android/README.md) has this set, and the script would then
+        # run that host's adb.exe instead of the fake one: fake_environment() must clear it.
+        patch = mock.patch.dict(os.environ, ELARNI_ANDROID_WINDOWS_SDK='/mnt/c/Android/Sdk')
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fake_environment(self, **extra):
+        # ELARNI_CHECK_REPORT set: the script writes no check report of its own.
+        return dict(os.environ, ANDROID_HOME=str(self.sdk), FAKE_ADB_STATE=str(self.sdk / 'state'), ELARNI_CHECK_REPORT='test',
+                    ELARNI_ANDROID_WINDOWS_SDK='', **extra)
 
     def check(self, *serials, **modes):
-        # ELARNI_CHECK_REPORT set: the script writes no check report of its own.
-        env = dict(os.environ, ANDROID_HOME=str(self.sdk), FAKE_ADB_STATE=str(self.sdk / 'state'), ELARNI_CHECK_REPORT='test',
-                   **{f'FAKE_ADB_{serial[-4:]}': mode for serial, mode in modes.items()})
+        env = self.fake_environment(**{f'FAKE_ADB_{serial[-4:]}': mode for serial, mode in modes.items()})
         command = [sys.executable, str(SCRIPT), '--skip-build', '--case', 'ui', '--test-method', 'slowButton']
         for serial in serials:
             command += ['--serial', serial.replace('_', '-')]
@@ -119,8 +128,7 @@ class AcceptanceVerdict(unittest.TestCase):
 
     def test_leave_shard_count_emitted_only_when_leave_executed_one_test(self):
         def run_shard(leave_mode):
-            env = dict(os.environ, ANDROID_HOME=str(self.sdk), FAKE_ADB_STATE=str(self.sdk / 'state'),
-                       ELARNI_CHECK_REPORT='test', FAKE_ADB_LEAVE=leave_mode)
+            env = self.fake_environment(FAKE_ADB_LEAVE=leave_mode)
             command = [sys.executable, str(SCRIPT), '--skip-build', '--case', 'catalog',
                        '--serial', 'emulator-5554', '--shard', '0/2']
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
