@@ -1007,16 +1007,24 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
+  /// Whether the window is shown; a shown window that lost focus still counts,
+  /// while a hidden or minimized one does not.
+  bool get _windowShown => switch (WidgetsBinding.instance.lifecycleState) {
+    null || AppLifecycleState.resumed || AppLifecycleState.inactive => true,
+    _ => false,
+  };
+
   /// Whether Home shows the traffic rates: connected, with the window shown.
-  /// A shown window that lost the focus still counts; a hidden or minimized
-  /// one does not.
   bool get _ratesWanted =>
+      _stateAvailable && _state == TunnelState.connected && _windowShown;
+
+  bool get _hiddenCalm =>
+      !widget.desktopCore &&
+      !_windowShown &&
       _stateAvailable &&
-      _state == TunnelState.connected &&
-      switch (WidgetsBinding.instance.lifecycleState) {
-        null || AppLifecycleState.resumed || AppLifecycleState.inactive => true,
-        _ => false,
-      };
+      !_busy &&
+      (_state == TunnelState.connected || _state == TunnelState.disconnected) &&
+      (_liveness == null || _liveness == 'ok');
 
   void _configureMonitoring() {
     _monitorTimer?.cancel();
@@ -1938,8 +1946,14 @@ extension _HomeController on _ElarniHomeState {
     orElse: () => TunnelState.failed,
   );
 
-  Future<void> _refreshState({bool onlyWhenIdle = false}) async {
-    if (_statePolling) return;
+  Future<void> _refreshState({
+    bool onlyWhenIdle = false,
+    bool queue = false,
+  }) async {
+    if (_statePolling) {
+      if (queue) _stateRefreshQueued = true;
+      return;
+    }
     _statePolling = true;
     final revision = _stateRevision;
     try {
@@ -1998,6 +2012,10 @@ extension _HomeController on _ElarniHomeState {
         });
     } finally {
       _statePolling = false;
+      if (_stateRefreshQueued) {
+        _stateRefreshQueued = false;
+        if (mounted) unawaited(_refreshState());
+      }
     }
   }
 

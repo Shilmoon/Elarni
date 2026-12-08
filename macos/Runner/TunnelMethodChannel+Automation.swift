@@ -423,6 +423,7 @@ extension TunnelMethodChannel {
     guard connection === self.manager?.connection else { return }
     guard self.observedProviderStatus != connection.status else { return }
     self.observedProviderStatus = connection.status
+    channel.invokeMethod("stateChanged", arguments: nil)
     if connection.status == .connected {
       self.bridgeRestartFailed = false
     }
