@@ -337,6 +337,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- For contributors: on macOS 27+, `scripts/check-tests` prefers `/usr/bin/python3` over Homebrew Python so child Go test processes keep `net.inet.{tcp,udp}.pcblist_n` visibility, and `TestFindProcessFromAppSandbox` launches its signed sandboxed fixture through LaunchServices (`open`).
 - iPhone and Mac: the tunnel's monitor used to wake every 2 s while connected; it now waits up to 30 s while nothing is in progress and the core tells it when it stopped carrying traffic or changed servers.
 - Android: with the app in the background and nothing in progress, the connection monitor now runs every 30 s instead of every 2 s, which was about half of the app's idle processor time; it still runs at once when the core stops or changes servers by itself (the core now says so), the network changes, the screen turns on or the app is opened. One cost: Block connections without VPN switched in Android's settings is followed within 30 s while Elarni is in the background (2 s before).
 - Linux: the connected VPN started an `nft` process every second to check its firewall rules; it now checks when the kernel reports a ruleset change, and every 10 s.
