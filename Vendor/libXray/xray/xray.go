@@ -147,6 +147,8 @@ func RunXrayFromJSON(configJSON string) (err error) {
 		return
 	}
 	coreServer, coreRuleSets = server, sets
+	// A tun that is gone ends the core for the apps: they are told rather than left to ask.
+	server.OnInboundFailure(coreChanged)
 	runningConfig = configJSON
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	keptOpened = nil

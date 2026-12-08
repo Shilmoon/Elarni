@@ -477,6 +477,41 @@ class AndroidVpnE2E {
         }
     }
 
+    // The monitor ticked every 2 s for as long as the service existed. With the app in the background and nothing in
+    // progress it waits (30 s; much longer here, so that a tick that still came would show), and a wake ends the wait:
+    // the core's own report that it stopped, a network change, the app coming to the front.
+    @Test fun theMonitorWaitsWhileNothingIsInProgressAndAWakeEndsTheWait() {
+        SocksFixture().use { upstream ->
+            val profile = obj("remarks" to "Calm fixture", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))
+            call("import", obj("text" to profile.toString()))
+            call("select", obj("id" to snapshot().nodes.single().getString("id")))
+            connect()
+            ui.waitUntil(15_000) { repo.state.value.liveness == "ok" }
+            val calm = Repository.calmTick
+            try {
+                Repository.calmTick = 600.0
+                // As MainActivity's onPause does; the activity stays in front for the test's own calls.
+                repo.inFront = false
+                // The tick in flight and the one after it, which finds the app in the background and takes the long wait.
+                Thread.sleep(5_000)
+                Native.call("stopXray")
+                Thread.sleep(6_000)
+                assertEquals("No tick came during the long wait", "connected", repo.state.value.connection)
+                assertFalse(Native.call("getXrayState").getBoolean("running"))
+                val woken = android.os.SystemClock.elapsedRealtime()
+                repo.wake()
+                ui.waitUntil(15_000) { Native.call("getXrayState").optBoolean("running") && repo.state.value.connection == "connected" }
+                measured("a wake restarted the stopped core in ${(android.os.SystemClock.elapsedRealtime() - woken) / 1000.0} s")
+                // The app in front again ticks every 2 s without a wake.
+                Thread.sleep(5_000)
+                repo.inFront = true
+                Thread.sleep(3_000)
+                Native.call("stopXray")
+                ui.waitUntil(15_000) { Native.call("getXrayState").optBoolean("running") && repo.state.value.connection == "connected" }
+            } finally { Repository.calmTick = calm; repo.inFront = true }
+        }
+    }
+
     @Test fun vpnLifecycleRecoveryAndRapidRequests() {
         SocksFixture().use { upstream ->
             val profile = obj("remarks" to "Lifecycle fixture", "outbounds" to JSONArray(listOf(obj("protocol" to "socks", "settings" to obj("servers" to JSONArray(listOf(obj("address" to "127.0.0.1", "port" to upstream.port))))))))

@@ -89,7 +89,9 @@ type Instance struct {
 	running                    bool
 	// inboundFailed is set when an inbound of this instance ended by itself, see ReportInboundFailure (Elarni)
 	inboundFailed atomic.Bool
-	resolveLock   sync.Mutex
+	// onInboundFailure is told of that failure, see OnInboundFailure (Elarni)
+	onInboundFailure atomic.Pointer[func()]
+	resolveLock      sync.Mutex
 
 	ctx context.Context
 }
@@ -97,7 +99,23 @@ type Instance struct {
 // ReportInboundFailure says that an inbound of this instance ended by itself and carries nothing any more, as a
 // tun that is gone does. It is the instance's that started the inbound: a late report of one that was stopped
 // leaves the instance that replaced it as it is (Elarni)
-func (server *Instance) ReportInboundFailure() { server.inboundFailed.Store(true) }
+func (server *Instance) ReportInboundFailure() {
+	if server.inboundFailed.CompareAndSwap(false, true) {
+		if hook := server.onInboundFailure.Load(); hook != nil {
+			(*hook)()
+		}
+	}
+}
+
+// OnInboundFailure sets what is called when an inbound of this instance ends by itself, so that its owner need
+// not ask IsHealthy over and over. A failure reported before is told now; one reported meanwhile may be told
+// twice (Elarni)
+func (server *Instance) OnInboundFailure(hook func()) {
+	server.onInboundFailure.Store(&hook)
+	if server.inboundFailed.Load() {
+		hook()
+	}
+}
 
 // IsHealthy tells whether the instance runs with none of its inbounds ended by itself: what its owner is told
 // as running. An instance that is not healthy still has to be closed (Elarni)

@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -22,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
@@ -96,6 +98,9 @@ class Repository(private val app: ElarniApplication) {
         if (code(error) != "cancelled") report(error)
     })
     private val mutex = Mutex()
+    /** What ends the waits of the monitor's two loops ([wake]). Made before the first coroutine starts, which publishes. */
+    private val tickWakes = Channel<Unit>(Channel.CONFLATED)
+    private val trafficWakes = Channel<Unit>(Channel.CONFLATED)
     private val epoch = AtomicLong()
     private val stopRequested = AtomicBoolean(false)
     private val store = EncryptedStore(app)
@@ -112,6 +117,12 @@ class Repository(private val app: ElarniApplication) {
     /** The saved catalog cannot be read, which only a reset gets past: it is damaged, or its key is gone for good.
      *  A refused change reports the same code and needs none. */
     val catalogUnreadable get() = loadFailed && storageFailure in unreadable
+    /** What a tick found, for [tickWait]. [pending]: a start waits for the network, a network move is checked or a wake
+     *  resumes. [troubled]: the server carries no traffic or stalls, a transfer check runs or is due now, or recovery
+     *  counts failures or waits to retry. [due]: when the checks of a quiet connection, or recovery's next unattended
+     *  episode, are due ([Automation.clock] seconds); a null is none. */
+    data class TickView(val inFront: Boolean = false, val running: Boolean = true, val connection: String = "connected", val pending: Boolean = false,
+        val troubled: Boolean = false, val online: Boolean = true, val sleeping: Boolean = false, val exhausted: Boolean = false, val due: List<Double?> = emptyList())
     companion object {
         /** The codes a saved catalog that cannot be read fails with. */
         val unreadable = setOf("storage_corrupt", "storage_locked")
@@ -186,6 +197,21 @@ class Repository(private val app: ElarniApplication) {
          *  that ended, such as the package watcher's once a listed app is installed. */
         fun eventMessage(state: AppState, opened: Long): String? =
             state.eventError?.takeIf { it == state.error || state.eventRefused && state.event != opened }
+        /** Seconds between ticks while anything is in progress or the app shows. */
+        const val TICK = 2.0
+        /** The longest wait for a tick while nothing is in progress; instrumentation shortens it. */
+        @Volatile var calmTick = 30.0
+        /** Seconds the monitor waits for the next tick after one that found [view] at [time]. A tick every 2 s for as long as
+         *  the service existed was about half of the app's idle processor time. While nothing is in progress the wait is
+         *  [calmTick], or until the first check that is [TickView.due]: a connection that works in the background, or no core
+         *  and nothing to do before an event (paused for sleep, no network, recovery that gave up until its next episode).
+         *  What must be seen sooner ends the wait ([wake]). Anything else, and the app on screen, keeps [TICK]. */
+        fun tickWait(view: TickView, time: Double): Double {
+            val quiet = !view.inFront && !view.pending && if (view.running) view.connection == "connected" && !view.troubled
+                else view.connection in setOf("paused", "failed") && (view.sleeping || view.exhausted || !view.online)
+            if (!quiet) return TICK
+            return ((view.due.filterNotNull().minOrNull() ?: Double.MAX_VALUE) - time).coerceIn(TICK, calmTick)
+        }
     }
     private var automation = Automation(JSONObject())
     private val probeStarts = ProbeStarts()
@@ -344,6 +370,8 @@ class Repository(private val app: ElarniApplication) {
             mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost).joinToString("\u0000")
         if (signature == published) return
         published = signature
+        // Whatever changed what the state shows may have work for the monitor that its long wait would hold back.
+        wake()
         // The core reads its log level as it records, so the saved one applies without a reconnect.
         runCatching { Native.call("setLogLevel", obj("level" to catalog.settings.string("logLevel", "warning"))) }
         val copy = if (copied == edits) mutable.value.catalog else catalog.data.copy().also { copied = edits }
@@ -380,6 +408,37 @@ class Repository(private val app: ElarniApplication) {
     }
     /** Whether the app's screen is in front (MainActivity sets it), where Home shows the speed. */
     @Volatile var inFront = false
+        set(value) { field = value; if (value) wake() }
+    /** Seconds the monitor's loops wait now ([tickWait]); a pass that could not look comes again after [TICK]. */
+    @Volatile private var tickPause = TICK
+    @Volatile private var trafficPause = TICK
+    /** Ends the monitor's wait: the next [tick] and [trafficTick] run now. For whatever a long wait must not hold back: the
+     *  core stopped or changed servers by itself (the core's listener), the network changed, the state the app publishes
+     *  changed, the app or the screen came on. It decides nothing itself: the tick reads everything again. Safe from any
+     *  thread. */
+    fun wake() { tickWakes.trySend(Unit); trafficWakes.trySend(Unit) }
+    /** Waits until the next [tick] is due or [wake] ends the wait. */
+    suspend fun awaitTick() { withTimeoutOrNull((tickPause * 1000).toLong()) { tickWakes.receive() } }
+    /** Waits until the next [trafficTick] is due or [wake] ends the wait. */
+    suspend fun awaitTrafficTick() { withTimeoutOrNull((trafficPause * 1000).toLong()) { trafficWakes.receive() } }
+    /** The wait after the tick that ends now, under the lock ([tickWait]). The checks named as due are those the next tick
+     *  would run, each under the tick's own condition for it: one left out here is at most [calmTick] late. [coreSelects]:
+     *  the core runs its own transfer checks. */
+    private fun tickWait(coreSelects: Boolean): Double {
+        val state = mutable.value; val time = Automation.clock()
+        val failover = (catalog.data.optJSONObject("automation") ?: Automation.defaults()).optBoolean("enabled")
+        val due = when {
+            !engine.running -> listOf(automation.rearmAt)
+            !automation.online -> emptyList()
+            else -> listOf(
+                if (failover && wantsRecovery() && !automation.sleeping) automation.healthAt ?: time else null,
+                if (livenessCheck.at == null || !failover) livenessCheck.at?.plus(Automation.livenessInterval) ?: time else null,
+                if (TransferCheck.targets.length() > 0 && !coreSelects) transfer.dueAt else null)
+        }
+        return tickWait(TickView(inFront, engine.running, state.connection, pending = waiting != null || moveCheck != null || wakeResuming,
+            troubled = state.liveness == "noTraffic" || state.stalled || transfer.busy || automation.failures > 0 || automation.retryAt != null,
+            online = automation.online, sleeping = automation.sleeping, exhausted = automation.exhausted, due = due), time)
+    }
     /** Guards [trafficSampler] and its ordering with [state] transitions: the tick reads the counters without the lock too ([sampleTraffic]). */
     private val sampling = Any()
     private val trafficSampler = TrafficSampler()
@@ -1254,6 +1313,8 @@ class Repository(private val app: ElarniApplication) {
         val used = engine.network
         if (engine.running && used != null && used !in networks && physical != null && connectionWanted()) checkMove(physical)
         publish()
+        // The new path is checked, and a start that waited for the network tried, now and not at the end of a long wait.
+        wake()
     }
     /** Counts the network path's changes ([observeNetwork]); a move check carries the one it began on. */
     private var pathGeneration = 0L
@@ -1391,7 +1452,8 @@ class Repository(private val app: ElarniApplication) {
         engine.service?.let { lockdownSwitch(engine.running && it.tunnelOpen, it.splitsApps, it.splitDropped, it.readLockdown(), it.keepDiscovery) } == null
     /** The lockdown reading and the catalog [revision] a tunnel rebuild for lockdown failed with ([lockdownSwitched]). */
     private var lockdownFailure: String? = null
-    /** Follows Android's Block connections without VPN switched while connected, at the 2 s tick: on, it blocks every app the
+    /** Follows Android's Block connections without VPN switched while connected, at the tick (Android tells a connected
+     *  VPN nothing of the switch, so within [calmTick] while the app is in the background): on, it blocks every app the
      *  split tunnel leaves out, so the tunnel is built again with every app in it and the core routes each one by its rule;
      *  off, the split comes back. The rebuilt tunnel, which read the switch again, says once what changed ([lockdownNotice]).
      *  A rebuild that fails leaves the state Failed, as the old tunnel no longer fits ([keptAfter]), and is reported once:
@@ -1463,20 +1525,21 @@ class Repository(private val app: ElarniApplication) {
     }
     /** Reads the running core's counters into the speed, and into the other counters with [monitoring] on. [unlocked]: the
      *  tick found the lock taken, so a speed for a connection that ended or switched meanwhile is dropped. */
-    private fun sampleTraffic(monitoring: Boolean, unlocked: Boolean = false) {
+    private fun sampleTraffic(monitoring: Boolean, unlocked: Boolean = false): Boolean {
         // A widget alone reads the counters for its speed line; the app reads them only on screen: for Home's speed
         // while it is in front, and for the other counters with monitoring on.
-        if ((monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)) {
+        val watched = (monitoring || inFront) && app.getSystemService(android.os.PowerManager::class.java).isInteractive || Widgets.shown(app)
+        if (watched) {
             val token = synchronized(sampling) {
-                if (unlocked && mutable.value.connection != "connected") return
+                if (unlocked && mutable.value.connection != "connected") return true
                 trafficSampler.begin()
             }
             val metrics = Native.call("getRuntimeMetrics")
             val sample = TrafficRate.sample(metrics)
             synchronized(sampling) {
-                if (unlocked && mutable.value.connection != "connected") return
+                if (unlocked && mutable.value.connection != "connected") return true
                 val (accepted, rate) = trafficSampler.commit(token, sample)
-                if (!accepted) return
+                if (!accepted) return true
                 mutable.update { it.copy(metrics = if (monitoring) metrics else it.metrics, rate = rate ?: it.rate) }
                 Widgets.traffic(app, metrics, mutable.value)
             }
@@ -1487,19 +1550,25 @@ class Repository(private val app: ElarniApplication) {
                 if (mutable.value.rate != null) mutable.update { it.copy(rate = null) }
             }
         }
+        return watched
     }
     /** Reads the running core's traffic counters without taking the repository lock, guided by the published
-     *  state. Runs on its own 2 s loop in [ElarniVpnService] so speed on Home and the widget keeps updating
-     *  even while [tick] itself holds the lock for a recovery round (up to a minute) or a command runs. */
+     *  state. Runs on its own loop in [ElarniVpnService] so speed on Home and the widget keeps updating
+     *  even while [tick] itself holds the lock for a recovery round (up to a minute) or a command runs: every 2 s while
+     *  someone watches the speed, and otherwise when [wake] says that someone may (connected, the app or the screen on). */
     suspend fun trafficTick() {
         ready.await()
         val state = mutable.value
-        if (state.connection == "connected" && storageFailure == null && !stopRequested.get())
-            // The core may be stopping under the lock; a failed reading is no failure of anything the user did.
-            try { sampleTraffic(state.catalog.mapObject("settings").optBoolean("monitoringEnabled"), unlocked = true) } catch (_: Exception) { }
+        // The core may be stopping under the lock; a failed reading is no failure of anything the user did, and is read again soon.
+        val watched = state.connection == "connected" && storageFailure == null && !stopRequested.get() &&
+            try { sampleTraffic(state.catalog.mapObject("settings").optBoolean("monitoringEnabled"), unlocked = true) } catch (_: Exception) { true }
+        trafficPause = if (watched) TICK else calmTick
     }
     suspend fun tick() {
-        ready.await(); if (!mutex.tryLock()) return
+        ready.await()
+        // A tick that finds the lock taken, ends early or fails says nothing of what waits: the next comes soon.
+        tickPause = TICK
+        if (!mutex.tryLock()) return
         try {
             // An approval gates only applying its candidate; recovery keeps running on the applied catalog.
             if (storageFailure != null || stopRequested.get()) return
@@ -1689,6 +1758,7 @@ class Repository(private val app: ElarniApplication) {
                 automation.whitelist != mutable.value.whitelistMode) {
                 catalog.data.put("automationEpisode", episode); edits++; publish()
             }
+            tickPause = tickWait(coreSelects)
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
             if (code(error) != "cancelled") report(error)
