@@ -389,8 +389,14 @@ func (f *failover) publish() {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The host follows the server in use and whether one is left to move to: it is told when either
+	// changed, not of the start, which it made itself.
+	told := f.status.Seq != 0 && (f.status.Active != f.members[f.active].tag || f.status.Exhausted != f.exhausted)
 	f.status = FailoverStatus{Seq: f.status.Seq + 1, Active: f.members[f.active].tag, Since: f.since.UnixMilli(),
 		Switches: f.switches, Checks: f.checks, Transfers: f.transfers, Exhausted: f.exhausted, Members: members}
+	if told {
+		coreChanged()
+	}
 }
 
 // checkConnection is a connection of a probe or a transfer check. heard, when set, is told of any

@@ -335,6 +335,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: with the app in the background and nothing in progress, the connection monitor now runs every 30 s instead of every 2 s, which was about half of the app's idle processor time; it still runs at once when the core stops or changes servers by itself (the core now says so), the network changes, the screen turns on or the app is opened. One cost: Block connections without VPN switched in Android's settings is followed within 30 s while Elarni is in the background (2 s before).
 - Android: after a settings change that could not start and was undone (for example a local proxy port already
   in use), Elarni said Connected about 0.2 s before Android had routed the apps back into the tunnel.
 - Desktop UI: side navigation labels stay on one line, Troubleshoot and Routing profile details localize status, file sizes, and dates, the Xray core version no longer repeats "Xray", Russian listener port subtitles drop the extra period, long toast actions stack below the message, rename hints and per-app overview chips wrap instead of truncating, the DNS tab Add button disables when empty, server test timeouts show seconds cleanly, and the Route table Refresh button matches System info.

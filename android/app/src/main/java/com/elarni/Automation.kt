@@ -20,7 +20,9 @@ class Automation(saved: JSONObject) {
     var healthAt: Double? = null
     var lastSwitch = -1000.0
     var lastOptimization = -1000.0
-    private var rearmAt: Double? = null
+    /** When the next unattended episode starts ([unattended]); null while none waits. */
+    var rearmAt: Double? = null
+        private set
     // Exhausted episodes since the last passing check or user action.
     private var exhaustions = 0
     private var rotation = 0
@@ -614,7 +616,11 @@ class StartRetry {
  *  time: the tick [begin]s it and reads its verdict with [takeVerdict] on a later pass, and never waits for it.
  *  Recovery restarts a server once per stall episode ([mayRestart]). Times are [Automation.clock] seconds. */
 class TransferCheck {
-    private var dueAt: Double? = null
+    /** When the next check is due; null while no core runs. */
+    var dueAt: Double? = null
+        private set
+    /** A check runs, or one is due at the next tick ([noTraffic], [pathChanged]): the tick comes soon for its verdict. */
+    val busy get() = inFlight != null || now
     private var uplink: Long? = null
     private var now = false
     var stalls = 0
