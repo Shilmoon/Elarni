@@ -134,3 +134,44 @@ func TestFirewallKeeperPausedPutsNothingBack(t *testing.T) {
 		t.Fatalf("a paused keeper: error %v, %d checks, %d restores", err, checks, restores)
 	}
 }
+
+func TestFirewallKeeperChecksOnChangesAndRecheck(t *testing.T) {
+	var count uint64
+	up, bump, state, checks, restores := true, false, firewallWhole, 0, 0
+	keeper := firewallKeeper{
+		changes: func() (uint64, bool) { return count, up },
+		check: func() firewallState {
+			checks++
+			if bump {
+				count, bump = count+1, false
+			}
+			return state
+		},
+		restore: func() error { restores++; state = firewallWhole; return nil },
+	}
+	now := time.Unix(1_800_000_000, 0)
+	step := func(wantChecks, wantRestores int, label string) {
+		t.Helper()
+		now = now.Add(time.Second)
+		if err := keeper.keep(now); err != nil || checks != wantChecks || restores != wantRestores {
+			t.Fatalf("%s: err %v, %d checks, %d restores; want nil, %d, %d", label, err, checks, restores, wantChecks, wantRestores)
+		}
+	}
+	step(1, 0, "first call")
+	for range 9 {
+		step(1, 0, "quiet second")
+	}
+	step(2, 0, "recheck at 10 s")
+	count, state = count+1, firewallMissing
+	step(3, 1, "after notification")
+	count, bump = count+1, true
+	step(4, 1, "concurrent change")
+	step(5, 1, "follow-up after concurrent change")
+	count, state = count+1, firewallUnknown
+	step(6, 1, "unknown check")
+	state = firewallWhole
+	step(7, 1, "retry after unknown")
+	up = false
+	step(8, 1, "watch down 1")
+	step(9, 1, "watch down 2")
+}

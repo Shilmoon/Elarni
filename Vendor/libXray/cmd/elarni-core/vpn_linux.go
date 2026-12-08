@@ -1143,7 +1143,8 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	var failover failoverCursor
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
-		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) }}
+		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) },
+		changes: watchFirewallChanges()}
 	if network.KeepOlder {
 		// A connection opened while the table was missing got no tag, and looks older than the
 		// firewall once it is back: a mover pass runs, as at the start, and hands the firewall what
