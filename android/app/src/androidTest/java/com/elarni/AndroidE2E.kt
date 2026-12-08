@@ -1478,9 +1478,14 @@ class AndroidE2E {
     }
     @Test fun e_testingEveryServerOfAFullCatalog() {
         // Four feeds of 1,024 servers reach the 4,096-server limit; every test worker copied all of them.
+        // Each server has its own loopback address: servers that share one start 500 ms apart, two at a time, so the
+        // workers never ran together and the test took nine minutes.
         val feeds = List(4) { HTTPFixture() }
         try {
-            val ids = feeds.mapIndexed { index, feed -> feed.body = (0 until 1024).joinToString("\n") { link("Server $index-$it", 10000 + index * 1024 + it) }; subscribe(feed) }
+            val ids = feeds.mapIndexed { index, feed ->
+                feed.body = (0 until 1024).joinToString("\n") { link("Server $index-$it", 10000 + index * 1024 + it).replace("@127.0.0.1:", "@127.${index + 1}.${it / 256}.${it % 256}:") }
+                subscribe(feed)
+            }
             val results = call("ping", obj("sourceId" to ids[0], "protocol" to "proxy", "url" to "http://127.0.0.1:9/", "timeout" to 1, "expectedStatus" to 204, "expectedBody" to ""))
             assertEquals(1024, results.getJSONArray("results").length())
         } finally { feeds.forEach { it.close() } }
