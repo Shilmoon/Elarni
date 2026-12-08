@@ -4,6 +4,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-08
+
 ### Changed
 
 - Desktop Settings > Server tests now uses standard settings rows and a Server list action row, Routing sub-pages use a single top back link and title, the Troubleshoot dialog caps at 548 px with a two-column action grid, and dropdown menus cap at nine rows with a Servers heading in per-app target menus.
