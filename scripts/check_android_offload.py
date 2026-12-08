@@ -53,7 +53,7 @@ def gh_json(run, *args):
 
 # Labels of the self-hosted runners that are not on the server (the Mac's, and the one in WSL on the LAN PC), and of
 # the jobs only they take: their work leaves the server free. A job labelled only elarni-linux may go to the server.
-OFF_SERVER = {'elarni-mac', 'elarni-linux-native'}
+OFF_SERVER = {'elarni-mac', 'elarni-linux-native', 'elarni-android-windows-host'}
 
 
 def ci_on_server(run=subprocess.run):

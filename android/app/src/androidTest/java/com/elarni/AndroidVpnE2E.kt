@@ -107,6 +107,17 @@ class AndroidVpnE2E {
         return joined()!!
     }
 
+    /** After a test that turned Wi-Fi off and on: waits until Wi-Fi is the network in use and mobile data is gone. Android
+     *  keeps mobile data for about 30 s after Wi-Fi returns, and its going changes the networks under the next test. */
+    private fun awaitWiFiAlone() {
+        val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
+        fun has(network: android.net.Network?, transport: Int) = connectivity.getNetworkCapabilities(network)?.hasTransport(transport) == true
+        runCatching { ui.waitUntil(45_000) {
+            has(repo.engine.physical(), android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+                connectivity.allNetworks.none { has(it, android.net.NetworkCapabilities.TRANSPORT_CELLULAR) }
+        } }
+    }
+
     /** Waits until the VPN is connected over a Wi-Fi path that has held for 1.5 s. */
     private fun awaitConnectedOnWiFi() {
         val connectivity = ui.activity.getSystemService(android.net.ConnectivityManager::class.java)
@@ -1666,6 +1677,7 @@ class AndroidVpnE2E {
         } finally {
             // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
             runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { ssid() != null } }
+            awaitWiFiAlone()
         }
     }
 
@@ -1741,6 +1753,7 @@ class AndroidVpnE2E {
         } finally {
             // Later tests need Wi-Fi joined; the test's own failure, if any, stays the one reported.
             runCatching { shell("cmd wifi set-wifi-enabled enabled"); shell("cmd wifi connect-network $ssid open"); ui.waitUntil(30_000) { ssid() != null } }
+            awaitWiFiAlone()
         }
     }
 
