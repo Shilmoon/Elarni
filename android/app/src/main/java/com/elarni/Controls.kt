@@ -380,6 +380,8 @@ class ConnectionWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         val app = context.applicationContext as ElarniApplication
         Widgets.present = true
+        // A widget that came while connected shows its speed now.
+        app.repository.wake()
         dispatchAsync(app.repository.scope, handoff = {
             BroadcastWorkJobService.schedule(app, BroadcastWorkJobService.JOB_WIDGET_UPDATE, BroadcastWorkJobService.WORK_WIDGET_UPDATE)
         }) { app.repository.awaitReady(); Widgets.refresh(app, app.repository.state.value) }

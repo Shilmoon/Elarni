@@ -8,8 +8,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RepositoryTest {
+    // The monitor ticked every 2 s for as long as the VPN service existed, which was about half of the app's idle processor
+    // time with the screen off. It waits 30 s while nothing is in progress, and whatever must be seen sooner wakes it.
+    @Test fun tickWaitsLongOnlyWhileNothingIsInProgress() {
+        fun wait(view: Repository.TickView, time: Double = 100.0) = Repository.tickWait(view, time)
+        val quiet = Repository.TickView()
+        assertEquals("Connected, healthy, in the background", Repository.calmTick, wait(quiet), 0.0)
+        assertEquals("The app shows", Repository.TICK, wait(quiet.copy(inFront = true)), 0.0)
+        assertEquals("A start waits for the network, a move is checked or a wake resumes", Repository.TICK, wait(quiet.copy(pending = true)), 0.0)
+        assertEquals("No traffic, a stall, a check in flight or a retry", Repository.TICK, wait(quiet.copy(troubled = true)), 0.0)
+        for (connection in listOf("connecting", "disconnecting", "failed", "paused", "disconnected"))
+            assertEquals("A core that runs while $connection", Repository.TICK, wait(quiet.copy(connection = connection)), 0.0)
+        // A check that is due sooner is not late for the long wait, and one that is overdue does not spin faster than 2 s.
+        assertEquals("The first transfer check, 5 s after the start", 5.0, wait(quiet.copy(due = listOf(null, 105.0, 160.0))), 0.0)
+        assertEquals("A check that is due now", Repository.TICK, wait(quiet.copy(due = listOf(99.0))), 0.0)
+        assertEquals("A check far away", Repository.calmTick, wait(quiet.copy(due = listOf(1000.0))), 0.0)
+        // Without a core, only what an event ends is quiet: the screen turns on, a network comes, the next episode is due.
+        val stopped = quiet.copy(running = false, connection = "failed")
+        assertEquals("Recovery retries", Repository.TICK, wait(stopped), 0.0)
+        assertEquals("Recovery gave up", Repository.calmTick, wait(stopped.copy(exhausted = true)), 0.0)
+        assertEquals("Recovery's next episode is due in 10 s", 10.0, wait(stopped.copy(exhausted = true, due = listOf(110.0))), 0.0)
+        assertEquals("No network", Repository.calmTick, wait(stopped.copy(online = false)), 0.0)
+        assertEquals("Paused for sleep", Repository.calmTick, wait(stopped.copy(connection = "paused", sleeping = true)), 0.0)
+        assertEquals("Paused, the screen on again", Repository.TICK, wait(stopped.copy(connection = "paused")), 0.0)
+        assertEquals("Connecting without a core", Repository.TICK, wait(stopped.copy(connection = "connecting", online = false)), 0.0)
+        assertEquals("A wake resume without a core", Repository.TICK, wait(stopped.copy(exhausted = true, pending = true)), 0.0)
+    }
+    @Test fun calmTickWaitCountsFromTickStartAndRespectsFloor() {
+        val quiet = Repository.TickView()
+        assertEquals("A 4 s tick leaves 26 s so the next tick is at start + calmTick", 26.0, Repository.tickWait(quiet, time = 104.0, start = 100.0), 0.0)
+        assertEquals("A far due check is still bounded by start + calmTick", 26.0, Repository.tickWait(quiet.copy(due = listOf(1000.0)), time = 104.0, start = 100.0), 0.0)
+        assertEquals("An earlier due check still runs on time", 5.0, Repository.tickWait(quiet.copy(due = listOf(109.0)), time = 104.0, start = 100.0), 0.0)
+        assertEquals("A tick ending near start + calmTick still waits at least TICK", Repository.TICK, Repository.tickWait(quiet, time = 129.0, start = 100.0), 0.0)
+        assertEquals("A tick longer than calmTick still waits at least TICK", Repository.TICK, Repository.tickWait(quiet, time = 140.0, start = 100.0), 0.0)
+    }
+    @Test fun monitorTickWaitIsCappedByNextMaintenance() {
+        val remaining = ElarniVpnService.maintenanceWaitMs(maintained = 0L, now = 29_000L)
+        assertEquals("Woken 1 s before maintenance leaves 1 s", 1_000L, remaining)
+        assertEquals("Calm 30 s wait is capped to 1 s so maintenance is not delayed to 59 s", 1_000L, Repository.tickWaitMs(Repository.calmTick, remaining))
+        assertEquals("Right after maintenance a full calm wait fits", 30_000L, Repository.tickWaitMs(Repository.calmTick, ElarniVpnService.maintenanceWaitMs(maintained = 30_000L, now = 30_000L)))
+        assertEquals("A shorter tick wait is not lengthened by the maintenance cap", 5_000L, Repository.tickWaitMs(5.0, ElarniVpnService.maintenanceWaitMs(maintained = 0L, now = 10_000L)))
+        assertEquals("Overdue maintenance caps at 0 ms", 0L, Repository.tickWaitMs(Repository.calmTick, ElarniVpnService.maintenanceWaitMs(maintained = 0L, now = 35_000L)))
+        assertEquals("Without a cap the full pause is used", 30_000L, Repository.tickWaitMs(Repository.calmTick))
+    }
     // Android's Block connections without VPN blocks every app a split tunnel leaves out, so with it on the tunnel takes
-    // every app and the core routes each by its rule. A switch while connected rebuilds the tunnel at the next 2 s tick.
+    // every app and the core routes each by its rule. A switch while connected rebuilds the tunnel at the next tick.
     @Test fun lockdownSwitchWhileConnectedRebuildsTheTunnelBothWays() {
         fun switch(running: Boolean = true, splitsApps: Boolean = false, splitDropped: Boolean = false, lockdown: Boolean) =
             Repository.lockdownSwitch(running, splitsApps, splitDropped, lockdown)

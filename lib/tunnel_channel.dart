@@ -109,6 +109,9 @@ typedef BackupExclusion = ({String name, String reason});
 
 abstract interface class TunnelControl implements RoutingExplain {
   void setImportListener(void Function(String? error)? listener);
+
+  /// The platform says its connection status changed; only macOS calls it.
+  void setStateListener(void Function()? listener);
   Future<SubscriptionSnapshot> setNodeFavorite(String nodeId, bool favorite);
 
   /// An empty name restores the provider's.
@@ -334,6 +337,7 @@ final class NativeTunnelControl implements TunnelControl {
        _importListener = importListener;
 
   final void Function(void Function(String?)?)? _importListener;
+  void Function()? _stateListener;
 
   @override
   Future<SubscriptionSnapshot> setNodeFavorite(
@@ -402,6 +406,11 @@ final class NativeTunnelControl implements TunnelControl {
   static const MethodChannel _channel = MethodChannel('com.elarni/tunnel');
 
   @override
+  void setStateListener(void Function()? listener) {
+    _stateListener = listener;
+  }
+
+  @override
   void setImportListener(void Function(String? error)? listener) {
     if (_importListener != null) {
       _importListener(listener);
@@ -413,6 +422,8 @@ final class NativeTunnelControl implements TunnelControl {
           : (call) async {
               if (call.method == 'subscriptionsChanged') {
                 listener((call.arguments as Map?)?['error'] as String?);
+              } else if (call.method == 'stateChanged') {
+                _stateListener?.call();
               }
             },
     );

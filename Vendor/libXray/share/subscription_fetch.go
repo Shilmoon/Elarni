@@ -209,7 +209,7 @@ func SubscriptionDeviceID(request SubscriptionFetchRequest) (string, error) {
 }
 
 // appVersion mirrors pubspec.yaml; cmd/elarni-core's fetch test fails when they differ.
-const appVersion = "0.6.6"
+const appVersion = "0.7.0"
 
 // FetchSubscription fetches a subscription's feed, and when asked the feed a 3x-ui account page
 // names in its place (followAccountPage), within one 30-second limit.

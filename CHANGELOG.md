@@ -4,6 +4,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-08
+
 ### Changed
 
 - Desktop Settings > Server tests now uses standard settings rows and a Server list action row, Routing sub-pages use a single top back link and title, the Troubleshoot dialog caps at 548 px with a two-column action grid, and dropdown menus cap at nine rows with a Servers heading in per-app target menus.
@@ -335,6 +337,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone and Mac: the tunnel's monitor used to wake every 2 s while connected; it now waits up to 30 s while nothing is in progress and the core tells it when it stopped carrying traffic or changed servers.
+- Android: with the app in the background and nothing in progress, the connection monitor now runs every 30 s instead of every 2 s, which was about half of the app's idle processor time; it still runs at once when the core stops or changes servers by itself (the core now says so), the network changes, the screen turns on or the app is opened. One cost: Block connections without VPN switched in Android's settings is followed within 30 s while Elarni is in the background (2 s before).
+- Linux: the connected VPN started an `nft` process every second to check its firewall rules; it now checks when the kernel reports a ruleset change, and every 10 s.
 - Android: after a settings change that could not start and was undone (for example a local proxy port already
   in use), Elarni said Connected about 0.2 s before Android had routed the apps back into the tunnel.
 - Desktop UI: side navigation labels stay on one line, Troubleshoot and Routing profile details localize status, file sizes, and dates, the Xray core version no longer repeats "Xray", Russian listener port subtitles drop the extra period, long toast actions stack below the message, rename hints and per-app overview chips wrap instead of truncating, the DNS tab Add button disables when empty, server test timeouts show seconds cleanly, and the Route table Refresh button matches System info.
@@ -357,6 +362,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   leading bullet when Home server counts wrap; aligned Routing labels and profile card padding.
 - iPhone: shortened and corrected Russian copy across Settings, Backup, Route table, Routing, and Server details, hid the Advanced network routes footer while collapsed, and dimmed the fallback hosts placeholder in Download options.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
+- macOS: closing the window no longer polls the tunnel every second, waking the VPN extension each time; with the window closed it now checks a calm connection every 10 s and updates at once when the connection status changes.
 - Android: the connection notification could stay, ongoing, after the VPN service had stopped, for example
   after deleting the connected server. An update built off the main thread could land just after the stop.
 - For contributors: the Android test that the tunnel's own network is no network change runs a round

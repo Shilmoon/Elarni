@@ -9,6 +9,7 @@ import (
 
 	c "github.com/xtls/libxray/controller"
 	"github.com/xtls/libxray/dns"
+	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/proxy/shadowquic"
 	"github.com/xtls/xray-core/proxy/tun"
 	xinternet "github.com/xtls/xray-core/transport/internet"
@@ -91,6 +92,23 @@ func ResetDNS() {
 type ProcessFinder interface {
 	// FindProcessByConnection -> returns UID owning the connection, or -1.
 	FindProcessByConnection(network, srcIP string, srcPort int, destIP string, destPort int) int
+}
+
+// CoreListener -> implemented by the app to hear that the running core changed by itself.
+// See SetCoreListener.
+type CoreListener interface {
+	// OnCoreChanged -> the core stopped carrying traffic or its selector moved; ask getXrayState and readFailover.
+	OnCoreChanged()
+}
+
+// SetCoreListener -> tells the app when the running core stopped by itself or its selector changed
+// servers, so that it need not ask every 2 s (xray.SetCoreListener). Pass nil to unregister.
+func SetCoreListener(listener CoreListener) {
+	if listener == nil {
+		xray.SetCoreListener(nil)
+		return
+	}
+	xray.SetCoreListener(listener.OnCoreChanged)
 }
 
 // SocketPathChanged reports that the default network moved: new sockets now

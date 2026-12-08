@@ -47,6 +47,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import libXray.CoreListener
 import libXray.DialerController
 import libXray.LibXray
 import libXray.ProcessFinder
@@ -94,6 +95,8 @@ class ElarniApplication : Application() {
             } catch (_: Exception) { -1L }
         }, Build.VERSION.SDK_INT.toLong())
         repository = Repository(this)
+        // The core says when it stopped or changed servers by itself; the monitor then reads it at once instead of asking every 2 s.
+        LibXray.setCoreListener(CoreListener { repository.wake() })
         repository.scope.launch { UpdateCheck.cleanupLegacyCache(this@ElarniApplication) }
         publishShortcuts()
         val connectivity = getSystemService(ConnectivityManager::class.java)
@@ -283,7 +286,12 @@ class ElarniVpnService : VpnService() {
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val lifecycle = ServiceFinishState()
     private val screen = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) { app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF) } }
+        // The monitor looks again either way: a widget's speed is watched only with the screen on, and a pause for sleep ends.
+        // Wake before [screenChanged] too so the lock-free traffic loop does not wait behind the repository lock.
+        override fun onReceive(context: Context, intent: Intent) {
+            app.repository.wake()
+            app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF); app.repository.wake() }
+        }
     }
     private val packageEvents = java.util.concurrent.atomic.AtomicLong()
     // A reinstall sends removed and then added, and a store may install several apps at once: check once they settle.
@@ -360,18 +368,19 @@ class ElarniVpnService : VpnService() {
         val generation = intent?.takeIf { it.hasExtra(GENERATION) }?.getLongExtra(GENERATION, -1)
         val untilOnline = waitsForNetwork(intent?.action, restarted = intent == null, boot = intent?.getBooleanExtra(BOOT, false) == true, isAlwaysOn = isAlwaysOn)
         app.repository.scope.launch { app.repository.serviceStart(this@ElarniVpnService, intent?.action != CONNECT, generation, startId, foreignVpn, alwaysOn, untilOnline) }
+        // Every 2 s while anything is in progress, up to 30 s while nothing is ([Repository.tickWait]).
         if (monitor == null) monitor = app.repository.scope.launch {
-            var ticks = 0
+            var maintained = SystemClock.elapsedRealtime()
             while (isActive) {
-                delay(2000); app.repository.tick()
-                if (++ticks % 15 == 0) app.repository.maintenance()
+                app.repository.awaitTick(maintenanceWaitMs(maintained, SystemClock.elapsedRealtime())); app.repository.tick()
+                if (SystemClock.elapsedRealtime() - maintained >= MAINTENANCE_MS) { maintained = SystemClock.elapsedRealtime(); app.repository.maintenance() }
             }
         }
         // Runs independently of [monitor]: when [tick] itself holds the repository lock for a recovery
         // round (up to a minute), [monitor] awaits [tick] and cannot reach a lock-free fallback.
         if (trafficMonitor == null) trafficMonitor = app.repository.scope.launch {
             while (isActive) {
-                delay(2000); app.repository.trafficTick()
+                app.repository.awaitTrafficTick(); app.repository.trafficTick()
             }
         }
         return START_STICKY
@@ -567,6 +576,9 @@ class ElarniVpnService : VpnService() {
         // Each TUN packet costs the userspace stack one syscall; 9000 moves bulk TCP in about 6x fewer.
         const val MTU = 9000
         const val PACKAGES_SETTLE_MS = 2000L
+        const val MAINTENANCE_MS = 30_000L
+        /** Milliseconds left until the next maintenance pass after [maintained] at [now], to cap [Repository.awaitTick]. */
+        fun maintenanceWaitMs(maintained: Long, now: Long): Long = (MAINTENANCE_MS - (now - maintained)).coerceAtLeast(0L)
     }
 }
 

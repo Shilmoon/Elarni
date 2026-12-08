@@ -1749,7 +1749,7 @@ struct CoreChecks {
       _ = transfer.record(verdict: "inconclusive", uplink: 11, at: 62)
       try expect(!transfer.due(at: 63), "a check after no traffic left the next one due")
     }
-    try check("a transfer check runs beside the monitor loop, which keeps its pace and reads the verdict later") {
+    try check("a transfer check runs beside the monitor loop, which keeps its 2 s pace while it runs and reads the verdict later") {
       var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)
       transfer.started(at: 0)
       try expect(transfer.due(at: 1) && transfer.needsCheck(uplink: 0, at: 1), "the first check was not due")
@@ -1775,6 +1775,99 @@ struct CoreChecks {
       try expect(transfer.takeVerdict() == nil && !transfer.due(at: 30.5) && transfer.due(at: 31), "a new core waited for the old core's check")
       _ = transfer.record(verdict: "ok", uplink: 0, at: 32)
       try expect(transfer.passed, "a passing check was not shown")
+    }
+    try check("monitor wake delay stays at 2 s while busy and clamps due times between 2 s and 30 s") {
+      try expect(ProviderMonitorWake.delay(busy: true, due: [], now: 100) == 2, "busy did not keep 2 s pace")
+      try expect(ProviderMonitorWake.delay(busy: true, due: [200], now: 100) == 2, "busy did not ignore distant due")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 100) == 30, "nothing due did not wait 30 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [nil, nil], now: 100) == 30, "only nil entries did not wait 30 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [nil, 110, 125], now: 100) == 10, "check due in 10 s did not give 10 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [nil, 200], now: 100) == 30, "distant due did not cap at 30 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [90], now: 100) == 2, "past due did not clamp to 2 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [100.5, 115], now: 100) == 2, "near due did not clamp to 2 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 110, since: 100) == 20, "10 s pass did not shorten calm wait to 20 s")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [120], now: 110, since: 100) == 10, "earlier due did not beat remaining calm bound")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [140], now: 110, since: 100) == 20, "distant due did not cap at remaining calm bound")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 129, since: 100) == 2, "29 s pass dropped below 2 s pace")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 135, since: 100) == 2, "35 s pass dropped below 2 s pace")
+      try expect(ProviderMonitorWake.delay(busy: false, due: [], now: 100, since: 110) == 30, "future pass start exceeded 30 s calm bound")
+      for seconds in [ProviderMonitorWake.pace, ProviderMonitorWake.calm] {
+        let schedule = ProviderMonitorWake.timer(seconds)
+        try expect(schedule.sleep < seconds && schedule.tolerance > 0 && schedule.sleep + schedule.tolerance == seconds,
+                   "timer(\(seconds)) did not keep tolerance inside the bound: \(schedule)")
+      }
+      let zero = ProviderMonitorWake.timer(-1)
+      try expect(zero.sleep == 0 && zero.tolerance == 0, "negative timer wait was not clamped to zero: \(zero)")
+    }
+    try check("liveness and transfer schedules report their next due time and running state") {
+      var liveness = ProviderLiveness(interval: 60)
+      try expect(liveness.nextDue(at: 10) == 10, "unchecked liveness was not due now")
+      liveness.record(passed: true, uplink: 5, at: 10)
+      try expect(liveness.nextDue(at: 12) == 70, "liveness nextDue did not follow interval")
+      try expect(!liveness.needsProbe(uplink: 5, at: 70) && liveness.nextDue(at: 71) == 130, "idle liveness did not advance nextDue")
+      var transfer = ProviderTransferCheck(delay: 1, recheck: 2, interval: 30)
+      try expect(transfer.nextDue(at: 10) == nil && !transfer.running, "unstarted transfer reported due or running")
+      transfer.started(at: 0)
+      try expect(transfer.nextDue(at: 0.5) == 1 && !transfer.running, "started transfer did not report delay")
+      transfer.noTraffic()
+      try expect(transfer.nextDue(at: 0.5) == 0.5, "noTraffic did not make nextDue return the asked time")
+      let pending = transfer.begin()
+      try expect(transfer.running, "running was false while a check was in flight")
+      pending.finish("stalled")
+      try expect(transfer.takeVerdict() == "stalled" && !transfer.running, "running stayed true after taking verdict")
+      _ = transfer.record(verdict: "stalled", uplink: 0, at: 2)
+      try expect(transfer.nextDue(at: 2.5) == 4, "first stall nextDue did not use recheck")
+      _ = transfer.record(verdict: "ok", uplink: 0, at: 4)
+      try expect(transfer.nextDue(at: 5) == 34, "recorded ok nextDue did not use interval")
+    }
+    try await checkAsync("monitor wake waits for its delay and ends early on signal, cancellation, or a newer waiter") {
+      let wake = ProviderMonitorWake()
+      let t0 = ContinuousClock.now
+      await wake.wait(seconds: 0.2)
+      let elapsed = t0.duration(to: .now)
+      try expect(elapsed >= .milliseconds(100) && elapsed < .seconds(2), "0.2 s wait returned after \(elapsed)")
+
+      let notifier = Task { try? await Task.sleep(for: .milliseconds(50)); wake.signal() }
+      let t1 = ContinuousClock.now
+      await wake.wait(seconds: 30)
+      await notifier.value
+      try expect(t1.duration(to: .now) < .seconds(1), "signal did not end a 30 s wait promptly")
+
+      wake.signal()
+      let t2 = ContinuousClock.now
+      await wake.wait(seconds: 30)
+      try expect(t2.duration(to: .now) < .seconds(1), "pre-wait signal did not return at once")
+      let t3 = ContinuousClock.now
+      await wake.wait(seconds: 0.2)
+      try expect(t3.duration(to: .now) >= .milliseconds(100), "consumed signal made the next wait return early")
+
+      wake.signal()
+      wake.reset()
+      let t4 = ContinuousClock.now
+      await wake.wait(seconds: 0.2)
+      try expect(t4.duration(to: .now) >= .milliseconds(100), "reset did not drop a kept signal")
+
+      var waiting: Task<Void, Never>!
+      await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+        waiting = Task { ready.resume(); await wake.wait(seconds: 30) }
+      }
+      try? await Task.sleep(for: .milliseconds(20))
+      let t5 = ContinuousClock.now
+      waiting.cancel()
+      await waiting.value
+      try expect(t5.duration(to: .now) < .seconds(1), "cancelling a waiting task did not end a 30 s wait promptly")
+
+      var first: Task<Void, Never>!
+      await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+        first = Task { ready.resume(); await wake.wait(seconds: 30) }
+      }
+      try? await Task.sleep(for: .milliseconds(20))
+      let t6 = ContinuousClock.now
+      let second = Task { await wake.wait(seconds: 30) }
+      await first.value
+      try expect(t6.duration(to: .now) < .seconds(1), "a second waiter did not release the first")
+      second.cancel()
+      await second.value
     }
     try check("recovery restarts a stalled server once per stall episode") {
       var policy = AutomationPolicy()

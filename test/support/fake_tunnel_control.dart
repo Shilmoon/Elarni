@@ -115,6 +115,13 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   }
 
   void Function(String? error)? importListener;
+
+  @override
+  void setStateListener(void Function()? listener) {
+    stateListener = listener;
+  }
+
+  void Function()? stateListener;
   SubscriptionSnapshot snapshot = fixtureSubscriptions;
   TunnelSettings settings = const TunnelSettings();
   String phase = 'disconnected';
@@ -168,8 +175,13 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return automation;
   }
 
+  int automationReads = 0;
   @override
-  Future<Map<String, Object?>> automationStatus() async => automation;
+  Future<Map<String, Object?>> automationStatus() async {
+    automationReads++;
+    return automation;
+  }
+
   @override
   Future<Map<String, Object?>> exportEvidence({
     List<String> issueCodes = const [],
@@ -337,8 +349,13 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
         Future.error(StateError('Synthetic endpoint unavailable'));
   }
 
+  int stateReads = 0;
   @override
-  Future<String> state() async => onState == null ? phase : await onState!();
+  Future<String> state() async {
+    stateReads++;
+    return onState == null ? phase : await onState!();
+  }
+
   int subscriptionReads = 0;
   @override
   Future<SubscriptionSnapshot> subscriptions() async {
