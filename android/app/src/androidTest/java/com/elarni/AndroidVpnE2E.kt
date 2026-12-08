@@ -2014,12 +2014,15 @@ private class SocksFixture(private val status: Int = 200, port: Int = 0, address
         }
     }
     private fun dnsReply(query: ByteArray): ByteArray {
-        var end = 12
-        while (query[end].toInt() != 0) end += 1 + (query[end].toInt() and 255)
+        var end = 12; var top = ""
+        while (query[end].toInt() != 0) { val size = query[end].toInt() and 255; top = String(query, end + 1, size); end += 1 + size }
         end += 5
         val type = query[end - 3].toInt() and 255
         val answer = if (type == 28) InetAddress.getByName("2001:db8::51").address else byteArrayOf(198.toByte(),18,0,81)
         val reply = query.copyOf(end); reply[2] = 0x81.toByte(); reply[3] = 0x80.toByte(); reply[7] = 1; reply[9] = 0; reply[11] = 0
+        // Only the tests' names exist. Another app on the emulator (Google Play services) given the answer would send to
+        // it through the VPN, and the address is one whose traffic the tests count ([testDestination]).
+        if (!top.equals("test", ignoreCase = true)) { reply[3] = 0x83.toByte(); reply[7] = 0; return reply }
         return reply + byteArrayOf(0xc0.toByte(),12,0,type.toByte(),0,1,0,0,0,60,0,answer.size.toByte()) + answer
     }
     override fun close() { listener.close(); sockets.forEach { runCatching { it.close() } }; executor.shutdownNow() }
