@@ -2,6 +2,9 @@ package main
 
 /*
 #include <stdlib.h>
+
+typedef void (*core_listener)(void);
+static void call_core_listener(core_listener listener) { listener(); }
 */
 import "C"
 
@@ -11,6 +14,7 @@ import (
 	"unsafe"
 
 	libXray "github.com/xtls/libxray"
+	"github.com/xtls/libxray/xray"
 )
 
 func main() {}
@@ -28,6 +32,18 @@ func CGoInvoke(requestJSON *C.char) (result *C.char) {
 	}
 	text := C.GoString(requestJSON)
 	return C.CString(libXray.Invoke(text))
+}
+
+// CGoSetCoreListener sets what is called when the running core changed by itself (xray.SetCoreListener);
+// NULL removes it. The call carries nothing and comes on a thread of the Go runtime.
+//
+//export CGoSetCoreListener
+func CGoSetCoreListener(listener C.core_listener) {
+	if listener == nil {
+		xray.SetCoreListener(nil)
+		return
+	}
+	xray.SetCoreListener(func() { C.call_core_listener(listener) })
 }
 
 //export CGoFree
