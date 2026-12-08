@@ -26,7 +26,7 @@ online and idle (it lists them with the `RUNNER_HEALTH_TOKEN` secret):
 | Runner | Labels | Takes |
 |---|---|---|
 | Linux server | `elarni-linux`, `elarni-linux-docker` | Linux checks in the Docker container when the WSL runner is busy; always the Linux and Android release builds and, on `main` and manual runs, the Android emulators (API 30 alone when the PC takes API 36) |
-| WSL on the LAN PC | `elarni-linux-native`, `elarni-android-windows-host` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`). When idle on `main` and manual runs, with the second label: the API 36 Android emulators, which run on its Windows host (`ELARNI_ANDROID_WINDOWS_SDK` and `ANDROID_HOME` in its `.env`; see `android/README.md`). Removing the label sends them back to the server |
+| WSL on the LAN PC | `elarni-linux-native`, `elarni-android-windows-host` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`). When idle on `main` and manual runs, with the second label: the API 36 Android emulators, which run on its Windows host (`ELARNI_ANDROID_WINDOWS_SDK`, `ANDROID_HOME` and `JAVA_HOME` in its `.env`; see `android/README.md`). Removing the label sends them back to the server |
 | Windows VM on the server | `elarni-windows` | Windows checks and release |
 | The owner's Mac | `elarni-mac` | when idle: the macOS checks and release build and the Swift and iPhone part (with the iPhone UI tests on `main` and manual runs); otherwise hosted macOS runners take them |
 
