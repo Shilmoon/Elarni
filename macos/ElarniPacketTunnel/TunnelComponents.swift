@@ -203,6 +203,87 @@ enum ProviderCoreLoss {
   }
 }
 
+/// Waits up to `calm` seconds between monitor passes while nothing is in progress, so an idle tunnel
+/// does not wake the processor every 2 s. Core notifications, wake from sleep and task cancellation
+/// end the wait early; each pass still reads all state itself, so no decision rests on a signal.
+final class ProviderMonitorWake: @unchecked Sendable {
+  static let shared = ProviderMonitorWake()
+  static let pace: TimeInterval = 2
+  static let calm: TimeInterval = 30
+
+  private let lock = NSLock()
+  private var nextID: UInt64 = 0
+  private var waiter: (id: UInt64, continuation: CheckedContinuation<Void, Never>, timer: Task<Void, Never>)?
+  private var signalled = false
+
+  static func delay(busy: Bool, due: [TimeInterval?], now: TimeInterval) -> TimeInterval {
+    guard !busy else { return pace }
+    let earliest = due.compactMap { $0 }.min() ?? .infinity
+    return min(calm, max(pace, earliest - now))
+  }
+
+  func signal() {
+    let pending: (CheckedContinuation<Void, Never>, Task<Void, Never>)? = lock.withLock {
+      if let current = waiter {
+        waiter = nil
+        return (current.continuation, current.timer)
+      }
+      signalled = true
+      return nil
+    }
+    pending?.1.cancel()
+    pending?.0.resume()
+  }
+
+  func reset() {
+    lock.withLock { signalled = false }
+  }
+
+  private func resume(id: UInt64) {
+    let pending: (CheckedContinuation<Void, Never>, Task<Void, Never>)? = lock.withLock {
+      guard waiter?.id == id else { return nil }
+      let current = waiter
+      waiter = nil
+      return current.map { ($0.continuation, $0.timer) }
+    }
+    pending?.1.cancel()
+    pending?.0.resume()
+  }
+
+  func wait(seconds: TimeInterval) async {
+    let id: UInt64 = lock.withLock {
+      nextID &+= 1
+      return nextID
+    }
+    let clamped = max(0, seconds)
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        let toResume: (continuation: CheckedContinuation<Void, Never>, timer: Task<Void, Never>?)? = lock.withLock {
+          if signalled || Task.isCancelled {
+            signalled = false
+            return (continuation, nil)
+          }
+          let previous = waiter.map { ($0.continuation, $0.timer as Task<Void, Never>?) }
+          let timer = Task { [weak self] in
+            do {
+              try await Task.sleep(for: .seconds(clamped), tolerance: .seconds(clamped / 10))
+            } catch {
+              return
+            }
+            self?.resume(id: id)
+          }
+          waiter = (id, continuation, timer)
+          return previous
+        }
+        toResume?.timer?.cancel()
+        toResume?.continuation.resume()
+      }
+    } onCancel: {
+      self.resume(id: id)
+    }
+  }
+}
+
 struct PreparedXray: Sendable {
   let config: String
   let addresses: [String]
@@ -655,6 +736,8 @@ struct ProviderLiveness {
 
   func due(at now: TimeInterval) -> Bool { checked.map { now - $0.at >= interval } ?? true }
 
+  func nextDue(at now: TimeInterval) -> TimeInterval { checked.map { $0.at + interval } ?? now }
+
   // An idle interval starts the next interval instead.
   mutating func needsProbe(uplink: UInt64, at now: TimeInterval) -> Bool {
     if let checked, uplink <= checked.uplink {
@@ -677,8 +760,8 @@ struct ProviderLiveness {
 // 15 min while traffic left or a stall was seen (pages that hang send nothing, and only a passing check
 // clears the stall), and at once when the liveness check found no traffic. Two stalls in a
 // row confirm; an inconclusive check (connect, TLS or status failure) neither counts nor ends a run.
-// A check takes up to about 20 s, so it runs beside the monitor loop, one at a time: the loop keeps its
-// 2 s pace and reads the verdict on a later pass.
+// A check takes up to about 20 s, so it runs beside the monitor loop, one at a time: the loop passes
+// every 2 s while a check runs and reads the verdict on a later pass.
 struct ProviderTransferCheck {
   static let ok = "ok", stalled = "stalled", inconclusive = "inconclusive"
   /// Public bodies of at least 128 KB, from the operators of the liveness targets, as on desktop and
@@ -733,8 +816,12 @@ struct ProviderTransferCheck {
   /// The liveness check found no traffic: the next round checks.
   mutating func noTraffic() { if dueAt != nil { now = true } }
 
+  var running: Bool { inFlight != nil }
+
   /// No second check starts while one runs.
   func due(at time: TimeInterval) -> Bool { inFlight == nil && (dueAt.map { now || time >= $0 } ?? false) }
+
+  func nextDue(at time: TimeInterval) -> TimeInterval? { dueAt.map { now ? time : $0 } }
 
   /// A check starts; its task finishes the returned verdict.
   mutating func begin() -> Pending {

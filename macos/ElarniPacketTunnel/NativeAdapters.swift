@@ -506,6 +506,7 @@ enum SystemEndpointResolver {
 }
 
 final class NativeXrayCore: XrayCore, @unchecked Sendable {
+  private static let listening: Void = { CGoSetCoreListener { ProviderMonitorWake.shared.signal() } }()
   private let lock = NSLock()
   private let moveOpened = MoveOpenedCoordinator {
     _ = try? NativeXrayCore.invokeObject(method: "moveOpenedConnections", payload: ["tunnel": TunnelSettingsFactory.tunnelPrefixes])
@@ -687,6 +688,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   }
 
   func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {
+    _ = Self.listening
     ProviderBoundaryEvidence.begin(.libXrayRun, attempt: attempt)
     let response: Bool
     do {
@@ -843,7 +845,11 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   }
 
   #if DEBUG
-  func injectExit() { _ = try? invoke(method: "stopXray", payload: [:]) }
+  func injectExit() {
+    _ = try? invoke(method: "stopXray", payload: [:])
+    // A stop by the host is not told by the core; this fault stands for a core that failed by itself, which is.
+    ProviderMonitorWake.shared.signal()
+  }
   #endif
 
   private func invoke(method: String, payload: [String: Any]) throws -> Bool {
