@@ -4,9 +4,9 @@ package main
 
 import (
 	"errors"
+	"os"
 	"sync/atomic"
 
-	"github.com/vishvananda/netlink/nl"
 	"github.com/xtls/xray-core/common/log"
 	"golang.org/x/sys/unix"
 )
@@ -24,18 +24,31 @@ func watchFirewallChanges() func() (uint64, bool) {
 }
 
 func startFirewallWatch() (func() (uint64, bool), func(), error) {
-	socket, err := nl.Subscribe(unix.NETLINK_NETFILTER, unix.NFNLGRP_NFTABLES)
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{
+		Family: unix.AF_NETLINK,
+		Groups: 1 << (unix.NFNLGRP_NFTABLES - 1),
+	}); err != nil {
+		_ = unix.Close(fd)
+		return nil, nil, err
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		return nil, nil, err
+	}
+	file := os.NewFile(uintptr(fd), "nftables")
 	var count atomic.Uint64
 	var up atomic.Bool
 	up.Store(true)
 	go func() {
-		defer socket.Close()
-		countFirewallChanges(func() error { _, _, err := socket.Receive(); return err }, &count, &up)
+		defer file.Close()
+		buffer := make([]byte, 64<<10)
+		countFirewallChanges(func() error { _, err := file.Read(buffer); return err }, &count, &up)
 	}()
-	return func() (uint64, bool) { return count.Load(), up.Load() }, socket.Close, nil
+	return func() (uint64, bool) { return count.Load(), up.Load() }, func() { _ = file.Close() }, nil
 }
 
 func countFirewallChanges(receive func() error, count *atomic.Uint64, up *atomic.Bool) {

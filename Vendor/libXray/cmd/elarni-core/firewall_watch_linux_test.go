@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
 	"sync/atomic"
@@ -13,13 +14,20 @@ import (
 )
 
 func TestCountFirewallChanges(t *testing.T) {
-	results, step := []error{nil, unix.ENOBUFS, unix.EINTR, nil, unix.EBADF}, 0
+	results, step := []error{
+		nil,
+		unix.ENOBUFS,
+		&os.PathError{Op: "read", Path: "nftables", Err: unix.ENOBUFS},
+		unix.EINTR,
+		nil,
+		unix.EBADF,
+	}, 0
 	var count atomic.Uint64
 	var up atomic.Bool
 	up.Store(true)
 	countFirewallChanges(func() error { err := results[step]; step++; return err }, &count, &up)
-	if count.Load() != 3 || up.Load() || step != len(results) {
-		t.Fatalf("count %d, up %t, steps %d; want 3, false, %d", count.Load(), up.Load(), step, len(results))
+	if count.Load() != 4 || up.Load() || step != len(results) {
+		t.Fatalf("count %d, up %t, steps %d; want 4, false, %d", count.Load(), up.Load(), step, len(results))
 	}
 }
 
