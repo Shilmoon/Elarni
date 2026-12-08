@@ -3262,6 +3262,130 @@ void main() {
     expect(control.subscriptionReads, greaterThan(reads));
   });
 
+  void setLifecycle(WidgetTester tester, AppLifecycleState target) {
+    final current = tester.binding.lifecycleState;
+    if (current == target) return;
+    if (current != null && current != AppLifecycleState.inactive) {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    }
+    tester.binding.handleAppLifecycleStateChanged(target);
+  }
+
+  Future<FakeTunnelControl> pumpHidden(
+    WidgetTester tester, {
+    String phase = 'connected',
+    bool windows = false,
+    List<Map<Object?, Object?>>? statuses,
+  }) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+      call,
+    ) async {
+      if (call.method == 'getPreferences') return '{}';
+      if (call.method == 'setStatus') {
+        statuses?.add(call.arguments as Map<Object?, Object?>);
+      }
+      return null;
+    });
+    addTearDown(() {
+      setLifecycle(tester, AppLifecycleState.resumed);
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, null);
+    });
+    final control = FakeTunnelControl()..phase = phase;
+    await pumpApp(tester, control, windows: windows);
+    setLifecycle(tester, AppLifecycleState.hidden);
+    await tester.pump();
+    return control;
+  }
+
+  Future<void> pumpSeconds(WidgetTester tester, int seconds) async {
+    for (var i = 0; i < seconds; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+  }
+
+  testWidgets('hidden macOS window reads calm state every 10 s', (
+    tester,
+  ) async {
+    final control = await pumpHidden(tester);
+    final reads = control.stateReads;
+    await pumpSeconds(tester, 30);
+    expect(control.stateReads - reads, inInclusiveRange(2, 4));
+  });
+
+  testWidgets('hidden macOS window reacts to stateChanged at once', (
+    tester,
+  ) async {
+    final statuses = <Map<Object?, Object?>>[];
+    final control = await pumpHidden(tester, statuses: statuses);
+    final reads = control.stateReads;
+    control.phase = 'disconnected';
+    control.stateListener!();
+    await tester.pump();
+    expect(control.stateReads, reads + 1);
+    expect(
+      statuses.last,
+      allOf(
+        containsPair('state', 'disconnected'),
+        containsPair('canConnect', true),
+        containsPair('canDisconnect', false),
+      ),
+    );
+    setLifecycle(tester, AppLifecycleState.resumed);
+    await tester.pumpWidget(const SizedBox());
+    expect(control.stateListener, isNull);
+  });
+
+  testWidgets('hidden macOS window polls every 1 s when not calm', (
+    tester,
+  ) async {
+    final control = await pumpHidden(tester, phase: 'connecting');
+    var reads = control.stateReads;
+    await pumpSeconds(tester, 5);
+    expect(control.stateReads - reads, 5);
+    control.phase = 'connected';
+    control.liveness = 'noTraffic';
+    await tester.pump(const Duration(seconds: 1));
+    reads = control.stateReads;
+    await pumpSeconds(tester, 5);
+    expect(control.stateReads - reads, 5);
+  });
+
+  testWidgets('resuming hidden macOS window refreshes all at once', (
+    tester,
+  ) async {
+    final control = await pumpHidden(tester);
+    final before = (
+      control.stateReads,
+      control.automationReads,
+      control.subscriptionReads,
+    );
+    setLifecycle(tester, AppLifecycleState.resumed);
+    await tester.pump();
+    expect(
+      (control.stateReads, control.automationReads, control.subscriptionReads),
+      (before.$1 + 1, before.$2 + 1, before.$3 + 1),
+    );
+  });
+
+  testWidgets('hidden macOS window polls servers every 60 s', (tester) async {
+    final control = await pumpHidden(tester);
+    final reads = control.subscriptionReads;
+    await pumpSeconds(tester, 25);
+    expect(control.subscriptionReads, reads);
+    await pumpSeconds(tester, 35);
+    expect(control.subscriptionReads, reads + 1);
+  });
+
+  testWidgets('hidden Windows window still reads state every 1 s', (
+    tester,
+  ) async {
+    final control = await pumpHidden(tester, windows: true);
+    final reads = control.stateReads;
+    await pumpSeconds(tester, 10);
+    expect(control.stateReads - reads, 10);
+  });
+
   for (final linux in [false, true])
     testWidgets(
       'start hidden in the tray needs launch at login (${linux ? 'Linux' : 'Windows'})',

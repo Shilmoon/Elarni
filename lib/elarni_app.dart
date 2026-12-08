@@ -504,6 +504,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   // Only the rate line listens, so a new rate does not rebuild Home.
   final _trafficRate = ValueNotifier<({double down, double up})?>(null);
   AppLifecycleListener? _lifecycle;
+  bool _wasWindowShown = true;
   // A quit asks what leaving the page asks; kept to unregister only this one.
   late final Future<bool> Function() _askQuit = _beforeQuit;
   Timer? _localStateTimer;
@@ -644,10 +645,21 @@ class _ElarniHomeState extends State<ElarniHome> {
     };
     widget.desktop.addListener(_restorePingSettings);
     _adoptPingSettings();
-    // The rates are read only while the window is shown.
+    _wasWindowShown = _windowShown;
+    // The rates are read only while the window is shown; returning from hidden
+    // on macOS refreshes state, recovery and servers at once.
     _lifecycle = AppLifecycleListener(
       onStateChange: (_) {
-        if (mounted) _followMonitoring();
+        if (!mounted) return;
+        final shown = _windowShown;
+        final revealed = shown && !_wasWindowShown;
+        _wasWindowShown = shown;
+        _followMonitoring();
+        if (revealed && !widget.desktopCore) {
+          unawaited(_refreshState());
+          unawaited(_refreshAutomation());
+          unawaited(_refreshSubscriptions());
+        }
       },
     );
     widget.tunnelControl.setImportListener((error) {
@@ -658,18 +670,24 @@ class _ElarniHomeState extends State<ElarniHome> {
         });
       _load();
     });
+    widget.tunnelControl.setStateListener(() {
+      if (mounted) unawaited(_refreshState());
+    });
     _load(pingOnLoad: true);
+    // A hidden macOS window reads a calm connection every 10 s because each
+    // read wakes the tunnel extension; the platform tells status changes.
     _localStateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (mounted && !_busy && timer.tick % 60 == 0) {
         unawaited(widget.desktop.remindExpiring(_subscriptions));
       }
       if (mounted &&
           !_busy &&
+          (!_hiddenCalm || timer.tick % 10 == 0) &&
           // Unreadable cosmetic preferences must not stop connection status.
           (widget.desktop.hostAvailable ||
               widget.desktopCore && _state == TunnelState.connected))
         _refreshState(onlyWhenIdle: true);
-      if (mounted && !_busy && timer.tick % 5 == 0) {
+      if (mounted && !_busy && timer.tick % (_hiddenCalm ? 60 : 5) == 0) {
         unawaited(_refreshAutomation());
         // Windows and Linux report each catalog change, so they poll only
         // until a snapshot loads.
@@ -707,6 +725,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     _settingsSearch.dispose();
     _subscriptionsScroll.dispose();
     widget.tunnelControl.setImportListener(null);
+    widget.tunnelControl.setStateListener(null);
     _pingURL.dispose();
     _pingExpectedStatus.dispose();
     _pingExpectedBody.dispose();
