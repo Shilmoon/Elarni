@@ -4,6 +4,8 @@
 CI runs it in the check-linux-container container, whose volumes keep the SDK
 ($ANDROID_HOME), the AVDs and the checkout's .build, so later runs only check.
 --emulators also clears the AVDs' locks: run it only where no emulator is running.
+--acceptance is for a machine that builds and serves the acceptance while the emulators run elsewhere (a Windows
+host's, android/README.md): what --emulators adds, without the emulator, its images and the AVDs.
 """
 import argparse
 import hashlib
@@ -33,6 +35,8 @@ def run(*command, **options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--emulators', action='store_true', help='also install the emulator, its images and the AVDs')
+    parser.add_argument('--acceptance', action='store_true',
+                        help='also what the acceptance builds and serves with, for emulators that run elsewhere; --emulators includes it')
     arguments = parser.parse_args()
     sdk = Path(os.environ['ANDROID_HOME'])
     sdkmanager = sdk / 'cmdline-tools/latest/bin/sdkmanager'
@@ -50,17 +54,20 @@ def main():
     run(sdkmanager, '--licenses', input=b'y\n' * 20, stdout=subprocess.DEVNULL)
     run(sdkmanager, '--install', *packages, stdout=subprocess.DEVNULL)
     # The emulators run x86_64 builds (scripts/check-android).
-    run('rustup', 'target', 'add', 'aarch64-linux-android', *(['x86_64-linux-android'] if arguments.emulators else []))
+    acceptance = arguments.emulators or arguments.acceptance
+    run('rustup', 'target', 'add', 'aarch64-linux-android', *(['x86_64-linux-android'] if acceptance else []))
     # scripts/build-android-native finds gomobile here.
     tools = ROOT / '.build/android-preparation/bin'
     if not (tools / 'gomobile').is_file():
         run('go', 'install', f'golang.org/x/mobile/cmd/gomobile@{MOBILE}', f'golang.org/x/mobile/cmd/gobind@{MOBILE}',
             env=dict(os.environ, GOBIN=str(tools)))
-    if not arguments.emulators:
+    if not acceptance:
         return
     if not (ROOT / '.build/tuic/tools/sing-box').is_file():
         run('go', 'install', '-tags=with_quic', 'github.com/sagernet/sing-box/cmd/sing-box@v1.14.0',
             env=dict(os.environ, GOWORK='off', GOBIN=str(ROOT / '.build/tuic/tools')))
+    if not arguments.emulators:
+        return
     avds = Path(os.environ.get('ANDROID_AVD_HOME', Path.home() / '.android/avd'))
     for name, (image, ram) in AVDS.items():
         config = avds / f'{name}.avd/config.ini'

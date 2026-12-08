@@ -37,6 +37,7 @@ jobs:
       server_cores: ${{ steps.files.outputs.server_cores }}
       ios_ui: ${{ steps.files.outputs.ios_ui }}
       linux_runner: ${{ steps.files.outputs.linux_runner }}
+      pc_emulators: ${{ steps.files.outputs.pc_emulators }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,9 +110,16 @@ jobs:
           if printf '%s\n' "$idle" | grep -qx elarni-linux-native; then linux_runner='["self-hosted","elarni-linux-native"]'; fi
           mac=false
           if printf '%s\n' "$idle" | grep -qx elarni-mac; then mac=true; fi
+          # The Android emulators of main and manual runs are shared with the PC when its runner is idle: it has the
+          # label elarni-android-windows-host while the emulators on its Windows host are set up (android/README.md).
+          # It takes API 36 (the "android emulators" job) and the server keeps API 30; otherwise the server runs both.
+          pc_emulators=false
+          if { [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; } &&
+             printf '%s\n' "$idle" | grep -qx elarni-android-windows-host; then pc_emulators=true; fi
           {
             echo "linux=$linux"
             echo "linux_runner=$linux_runner"
+            echo "pc_emulators=$pc_emulators"
             echo "matrix=$(jq -c --arg jobs "$jobs" --argjson external "$( [ "$FORK" = true ] || [ "$HOSTED" = true ] && echo true || echo false)" \
               --argjson mac "$mac" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
                 | .runner = (if .job == "windows" and ($external | not) then ["self-hosted", "elarni-windows"]
@@ -208,15 +216,25 @@ jobs:
         # A branch that holds main's tip is merged as the tree its dispatched run tested, so main does not repeat the
         # acceptance for a tree that already passed it on this runner (a file per tree, written below).
         id: android
+        env:
+          PC_EMULATORS: ${{ needs.changes.outputs.pc_emulators }}
         run: |
           main=false
           if [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then main=true; fi
           emulators=$main
-          passed="${XDG_CACHE_HOME:-$HOME/.cache}/elarni-ci/emulators-passed/$(git rev-parse 'HEAD^{tree}')"
+          all="${XDG_CACHE_HOME:-$HOME/.cache}/elarni-ci/emulators-passed/$(git rev-parse 'HEAD^{tree}')"
+          # With API 36 on the PC this runner's part is API 30 alone, and its file does not stand for the whole acceptance.
+          passed=$all
+          if [ "$PC_EMULATORS" = true ]; then passed=$all.api30; fi
           echo "passed=$passed" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ -e "$passed" ]; then
-            echo "::notice::The emulator acceptance already passed on this tree ($(cat "$passed")); not repeated"
-            emulators=false
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            for file in "$passed" "$all"; do
+              if [ -e "$file" ]; then
+                echo "::notice::The emulator acceptance already passed on this tree ($(cat "$file")); not repeated"
+                emulators=false
+                break
+              fi
+            done
           fi
           echo emulators=$emulators >> "$GITHUB_OUTPUT"
           if [ $main = true ] ||
@@ -236,16 +254,18 @@ jobs:
       - name: Android acceptance on emulators
         # Hosted runners have 16 GB, too little for the three emulators.
         if: steps.android.outputs.emulators == 'true' && runner.environment == 'self-hosted'
-        # x86_64 twins of the Mac's AVDs over the server's KVM; check-android builds x86_64 for them. Two API 30
-        # instances split its slower suites. The release acceptance (signed APK, 10-minute Doze) stays on the Mac.
+        # x86_64 twins of the Mac's AVDs over the server's KVM; check-android builds x86_64 for them. Instances of one
+        # AVD split its suites: two of API 30 beside API 36, or three when the PC runs API 36 (the "android emulators"
+        # job). The release acceptance (signed APK, 10-minute Doze) stays on the Mac.
         env:
           # Each emulator's qemu reaches about 5 GB; three peaked at 16.3 GB, which pushes the Windows VM partly to swap.
           ELARNI_LINUX_MEMORY: 17g
+          AVDS: ${{ needs.changes.outputs.pc_emulators == 'true' && '--avd Elarni_API_30 --avd Elarni_API_30 --avd Elarni_API_30' || '--avd Elarni_API_36_16K --avd Elarni_API_30 --avd Elarni_API_30' }}
         run: |
-          python3 scripts/check-linux-container -- bash -c '
+          python3 scripts/check-linux-container -- bash -c "
             set -e
             python scripts/prepare-android-linux --emulators
-            python scripts/check-android --avd Elarni_API_36_16K --avd Elarni_API_30 --avd Elarni_API_30'
+            python scripts/check-android $AVDS"
       - name: Remember that this tree passed the emulators
         if: steps.android.outputs.emulators == 'true' && runner.environment == 'self-hosted'
         env:
@@ -288,6 +308,55 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+
+  android-emulators:
+    # The API 36 part of the Android emulator acceptance on the PC, which leaves the server the API 30 part: the PC's
+    # runner in WSL builds and serves the test peers, and the emulators run on its Windows host (android/README.md).
+    # Only when that runner was idle as the run started (changes); otherwise the server runs every emulator.
+    name: android emulators (API 36)
+    needs: changes
+    if: needs.changes.outputs.linux == 'true' && needs.changes.outputs.pc_emulators == 'true'
+    runs-on: [self-hosted, elarni-android-windows-host]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The runner's own checkout fetches the commit from this one, which a shallow clone cannot always serve.
+          fetch-depth: 0
+      - name: Select the emulator acceptance
+        # As on the server: main does not repeat it for a tree whose dispatched run passed it on this runner.
+        id: tree
+        run: |
+          passed="${XDG_CACHE_HOME:-$HOME/.cache}/elarni-ci/emulators-passed/$(git rev-parse 'HEAD^{tree}').api36"
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -e "$passed" ]; then
+            echo "::notice::The API 36 emulator acceptance already passed on this tree ($(cat "$passed")); not repeated"
+            echo run=false >> "$GITHUB_OUTPUT"
+          else
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
+      - name: Android acceptance on the Windows host's emulators
+        if: steps.tree.outputs.run == 'true'
+        run: |
+          # WSL copies the smallest MTU of the Windows host's adapters, which can be too small for the QUIC test peers
+          # (scripts/check-android stops on it), and its file cache is memory the host cannot give the three emulators.
+          # Neither change outlasts a restart of WSL.
+          device=$(ip route show default | awk '{print $5; exit}')
+          /mnt/c/Windows/System32/wsl.exe ${WSL_DISTRO_NAME:+-d "$WSL_DISTRO_NAME"} -u root -e sh -c \
+            "[ \$(cat /sys/class/net/$device/mtu) -ge 1500 ] || ip link set dev $device mtu 1500; sync; echo 3 > /proc/sys/vm/drop_caches" < /dev/null
+          python3 scripts/check-linux-container -- bash -c '
+            set -e
+            python3 scripts/prepare-android-linux --acceptance
+            python3 scripts/check-android --avd Elarni_API_36_16K --avd Elarni_API_36_16K --avd Elarni_API_36_16K'
+      - name: Remember that this tree passed the emulators
+        if: steps.tree.outputs.run == 'true'
+        env:
+          PASSED: ${{ steps.tree.outputs.passed }}
+        run: |
+          mkdir -p "$(dirname "$PASSED")"
+          echo "run $GITHUB_RUN_ID of $GITHUB_SHA" > "$PASSED"
+          find "$(dirname "$PASSED")" -type f -mtime +30 -delete
 
   checks:
     name: ${{ matrix.os }} ${{ matrix.part }}
@@ -591,7 +660,7 @@ jobs:
     # The one required check: it fails when any job failed or was cancelled, and passes when they were skipped.
     name: checks passed
     if: always()
-    needs: [changes, linux, linux-release, checks, server-cores]
+    needs: [changes, linux, linux-release, android-emulators, checks, server-cores]
     runs-on: ubuntu-24.04
     permissions:
       actions: read

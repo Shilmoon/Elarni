@@ -61,8 +61,9 @@ there does not reach WSL. WSL's interface needs an MTU of 1500 for the QUIC peer
 host's adapters (1280 beside Tailscale), and the script then stops and names the command, which a restart of WSL undoes.
 
 CI runs the acceptance on `main` and on a manually started "Development checks" run, not on a
-pull request. Start a run on a branch that holds `main`'s tip before merging it: `main` then
-does not repeat the acceptance for the same files.
+pull request. The Linux server runs it, and shares it with the PC when the PC's runner is idle: API 36 there on
+the Windows host's emulators, API 30 on the server (`docs/TESTING.md`). Start a run on a branch that holds
+`main`'s tip before merging it: `main` then does not repeat the acceptance for the same files.
 
 Emulators don't cover the camera, OEM battery management, long Doze periods,
 Wi-Fi/cellular handoff or always-on VPN after reboot; check those on a device.
