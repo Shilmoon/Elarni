@@ -1,0 +1,10 @@
+#!/bin/sh
+# The Android emulator on the Windows host, called from WSL (scripts/check-android, ELARNI_ANDROID_WINDOWS_SDK).
+# emulator.exe gets its SDK and AVD folders as Windows paths; WSLENV names the variables WSL hands to a Windows program.
+set -eu
+sdk=$ELARNI_ANDROID_WINDOWS_SDK
+ANDROID_SDK_ROOT=$(wslpath -w "$sdk")
+ANDROID_AVD_HOME=$(wslpath -w "${ELARNI_ANDROID_WINDOWS_AVD_HOME:-$(dirname "$sdk")/avd}")
+export ANDROID_SDK_ROOT ANDROID_AVD_HOME
+export WSLENV="ANDROID_SDK_ROOT:ANDROID_AVD_HOME${WSLENV:+:$WSLENV}"
+exec "$sdk/emulator/emulator.exe" "$@"

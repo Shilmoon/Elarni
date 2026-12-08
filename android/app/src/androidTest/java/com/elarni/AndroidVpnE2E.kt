@@ -66,7 +66,7 @@ class AndroidVpnE2E {
     /** Whether the fixture app's last request had the VPN as its network. */
     private var inTunnel = false
     private var lastTraffic: JSONObject? = null
-    private fun traffic(identity: String, mode: String, port: Int, address: String = "10.0.2.2", proxyAddress: String = "", proxyPort: Int = 0, expectReply: Boolean = true): String {
+    private fun traffic(identity: String, mode: String, port: Int, address: String = fixtureHost, proxyAddress: String = "", proxyPort: Int = 0, expectReply: Boolean = true): String {
         val token = newId()
         val packageName = "com.elarni.traffic.$identity"
         val proxy = if (proxyPort == 0) "" else " --es proxyAddress $proxyAddress --ei proxyPort $proxyPort"
@@ -234,7 +234,7 @@ class AndroidVpnE2E {
             call("import", obj("text" to "elarni://routing/off"))
             assertEquals(0, snapshot().assignments.length())
             assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
-            profile.put("ProxySites", JSONArray()).put("DirectSites", JSONArray(listOf("full:fixture.elarni.test"))).put("DirectIp", JSONArray(listOf("10.0.2.2/32")))
+            profile.put("ProxySites", JSONArray()).put("DirectSites", JSONArray(listOf("full:fixture.elarni.test"))).put("DirectIp", JSONArray(listOf("$fixtureHost/32")))
             val encoded = android.util.Base64.encodeToString(profile.toString().toByteArray(), android.util.Base64.NO_WRAP)
             call("import", obj("text" to "elarni://routing/onadd/$encoded"))
             assertEquals(route, snapshot().assignments.getString(source))
@@ -271,7 +271,7 @@ class AndroidVpnE2E {
             java.util.zip.ZipInputStream(repo.engine.exportRecording().inputStream()).use { zip -> while (zip.nextEntry != null) text.append(zip.readBytes().toString(Charsets.UTF_8)) }
             for (event in listOf("collector_started", "core_start", "outbound_done", "user_stall_marker")) assertTrue("missing $event", text.contains(event))
             // Metadata only: neither the peer nor the upstream address may appear.
-            for (address in listOf("10.0.2.2", "127.0.0.1")) assertFalse("recording names $address", text.contains(address))
+            for (address in listOf(fixtureHost, "127.0.0.1")) assertFalse("recording names $address", text.contains(address))
         }
     }
 
@@ -355,7 +355,7 @@ class AndroidVpnE2E {
                 socket.soTimeout = 2000; socket.getOutputStream().write(byteArrayOf(5, 1, 0))
                 val input = DataInputStream(socket.getInputStream()); assertEquals(5, input.readUnsignedByte()); assertEquals(255, input.readUnsignedByte())
             }
-            val internal = call("ping", obj("id" to id, "protocol" to "activeProxy", "url" to "http://10.0.2.2:$httpPort/fixture", "method" to "GET", "timeout" to 5, "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))
+            val internal = call("ping", obj("id" to id, "protocol" to "activeProxy", "url" to "http://$fixtureHost:$httpPort/fixture", "method" to "GET", "timeout" to 5, "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))
             assertEquals("success", internal.objects("results").single().getString("status"))
             // The removed "Current rules / active tunnel" test type, as an older version saved it, is a proxy test.
             call("settings", obj("settings" to obj("probeMode" to "activeProxy")))
@@ -369,7 +369,7 @@ class AndroidVpnE2E {
             assertEquals("success", repo.state.value.pings.getValue(id).string("status"))
             assertEquals("connected", repo.state.value.connection)
             assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic"))
-            call("settings", obj("settings" to obj("excludedRoutes" to JSONArray(listOf("10.0.2.2/32")))))
+            call("settings", obj("settings" to obj("excludedRoutes" to JSONArray(listOf("$fixtureHost/32")))))
             assertTrue("Excluded route must bypass the tunnel", traffic("a", "tcp", httpPort).contains("direct:elarni-synthetic"))
             assertEquals("proxy:elarni-udp-fixture", traffic("a", "udp", udpPort, "fdfe:dcba:9876::10"))
             call("settings", obj("settings" to obj("excludedRoutes" to JSONArray(listOf("172.16.0.0/12", "fc00::/7")))))
@@ -452,7 +452,7 @@ class AndroidVpnE2E {
                     call("deleteSource", obj("id" to subscription.getString("id")))
                 }
                 // While connected, another server's test runs its own core beside the VPN and leaves the selection alone.
-                call("settings", obj("settings" to obj("probeMode" to "proxy", "probeURL" to "http://10.0.2.2:$httpPort/fixture", "probeExpectedStatus" to 200, "probeExpectedBody" to "proxy:elarni-synthetic")))
+                call("settings", obj("settings" to obj("probeMode" to "proxy", "probeURL" to "http://$fixtureHost:$httpPort/fixture", "probeExpectedStatus" to 200, "probeExpectedBody" to "proxy:elarni-synthetic")))
                 val tested = other.requests
                 ui.runOnIdle { ui.activity.testServers(listOf(secondID)) }
                 ui.waitUntil(15_000) { repo.state.value.pings.containsKey(secondID) }
@@ -510,7 +510,7 @@ class AndroidVpnE2E {
                 socket.soTimeout = 2000; socket.getOutputStream().write(byteArrayOf(5, 1, 0))
                 val input = DataInputStream(socket.getInputStream()); assertEquals(5, input.readUnsignedByte()); assertEquals(255, input.readUnsignedByte())
             }
-            val result = call("ping", obj("id" to id, "protocol" to "activeProxy", "url" to "http://10.0.2.2:$httpPort/fixture", "method" to "GET", "timeout" to 5, "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))
+            val result = call("ping", obj("id" to id, "protocol" to "activeProxy", "url" to "http://$fixtureHost:$httpPort/fixture", "method" to "GET", "timeout" to 5, "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))
             assertEquals("success", result.objects("results").single().getString("status"))
             assertTrue(upstream.requests > 0)
         }
@@ -920,7 +920,7 @@ class AndroidVpnE2E {
             // A probe through a server that never answers holds the catalog lock, so Disconnect queues behind it.
             val slow = nodes.first { it.string("name") == "Silent" }.getString("id")
             val probe = Executors.newSingleThreadExecutor().submit {
-                runCatching { call("ping", obj("id" to slow, "protocol" to "proxy", "url" to "http://10.0.2.2:$httpPort/", "timeout" to 10, "expectedStatus" to 200, "expectedBody" to "")) }
+                runCatching { call("ping", obj("id" to slow, "protocol" to "proxy", "url" to "http://$fixtureHost:$httpPort/", "timeout" to 10, "expectedStatus" to 200, "expectedBody" to "")) }
             }
             ui.waitUntil(5_000) { repo.state.value.busy }
             // Disconnect, then the busy bar's Cancel.
@@ -943,7 +943,7 @@ class AndroidVpnE2E {
             call("select", obj("id" to primary))
             call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
                 "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
-                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
             // Health checks and failover run while a destination review stays open; failover applies only its own change.
             call("import", obj("text" to reviewFeed)).getJSONObject("warning")
             connect()
@@ -968,7 +968,7 @@ class AndroidVpnE2E {
             call("select", obj("id" to primary))
             call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
                 "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
-                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
             connect()
             repeat(8) { assertTrue(traffic("a", "tcp", httpPort).contains("proxy:elarni-synthetic")) }
             assertEquals("The server in use carries the traffic", 0, second.requests)
@@ -998,7 +998,8 @@ class AndroidVpnE2E {
         // The backup answers at its own address only: under the first server's pin of the name they share, nothing would.
         SocksFixture().use { first -> SocksFixture(address = "127.0.0.2").use { second -> HTTPFixture().use { feed -> HTTPFixture().use { lists ->
             // The two addresses the traffic fixture sends to, a list each.
-            lists.binary = ip("AA", 10, 0, 2) + ip("BB", 198, 18, 0)
+            val host = fixtureHost.split(".").map(String::toInt)
+            lists.binary = ip("AA", host[0], host[1], host[2]) + ip("BB", 198, 18, 0)
             // Each profile blocks a list the other carries, both from one link. The first one's files are reduced before the
             // second profile is there. A rule reads the address a connection goes to, not one its name would be looked up as.
             fun profile(name: String, vararg blocked: String) = obj("Name" to name, "DomainStrategy" to "AsIs", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
@@ -1070,7 +1071,7 @@ class AndroidVpnE2E {
             // The second target never serves its expected body; desktop and macOS stay while any target passes.
             call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback",
                 "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary, fallback)),
-                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"),
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"),
                     obj("id" to "unreachable", "url" to "http://198.18.0.99/health", "expectedStatus" to 200, "expectedBody" to "never served"))))))
             connect()
             // A server that passed is checked again only once traffic leaves: a SOCKS greeting to the listener counts.
@@ -1088,7 +1089,7 @@ class AndroidVpnE2E {
 
     @Test fun connectedSaysWhenTheServerPassesNoTraffic() {
         Automation.livenessInterval = 1.0
-        Automation.livenessTargets = JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic")))
+        Automation.livenessTargets = JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic")))
         try {
             val port = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
             call("import", obj("text" to "socks://127.0.0.1:$port#Gone"))
@@ -1226,7 +1227,7 @@ class AndroidVpnE2E {
             output.write(byteArrayOf(5, 1, 2)); assertEquals("SOCKS method", 2, read(2)[1].toInt())
             output.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
             assertEquals("SOCKS login", 0, read(2)[1].toInt())
-            output.write(byteArrayOf(5, 1, 0, 1, 10, 0, 2, 2, (httpPort ushr 8).toByte(), httpPort.toByte()))
+            output.write(byteArrayOf(5, 1, 0, 1) + java.net.InetAddress.getByName(fixtureHost).address + byteArrayOf((httpPort ushr 8).toByte(), httpPort.toByte()))
             val reply = read(4); assertEquals("SOCKS connect", 0, reply[1].toInt())
             read(when (reply[3].toInt()) { 1 -> 4; 4 -> 16; else -> input.readUnsignedByte() } + 2)
             // SocksFixture reads the request's lines before it answers and closes.
@@ -1276,7 +1277,7 @@ class AndroidVpnE2E {
             ui.waitUntil(10_000) { repo.state.value.rate.let { it != null && it.up < fast } }
             call("automation", obj("configuration" to obj("schemaVersion" to 1, "enabled" to true, "policy" to "lowestLatency",
                 "subscriptionID" to catalog.sources.single().getString("id"), "nodeIDs" to JSONArray(listOf(primary) + silents),
-                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://10.0.2.2:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
+                "targets" to JSONArray(listOf(obj("id" to "fixture", "url" to "http://$fixtureHost:$httpPort/health", "expectedStatus" to 200, "expectedBody" to "proxy:elarni-synthetic"))))))
             // Any uplink makes the health check due on the service's own tick, which then enters the optimization round.
             fun tickHoldsLock() = !repo.state.value.working &&
                 runBlocking { kotlinx.coroutines.withTimeoutOrNull(150) { repo.execute("read") } } == null
@@ -1776,12 +1777,16 @@ class AndroidVpnE2E {
     }
 }
 
+/** Where the host's fixtures answer: the emulator's name for its host, or the address scripts/check-android passes when the
+ *  fixtures listen elsewhere (emulators on a Windows host, fixtures in WSL). */
+private val fixtureHost get() = InstrumentationRegistry.getArguments().getString("hostAddress") ?: "10.0.2.2"
+
 /** The host's disposable TUIC peer; unlike an in-process fixture, it outlives the app process. */
 private fun tuicFixtureProfile(name: String, mode: String): JSONObject {
     val arguments = InstrumentationRegistry.getArguments()
     val certificate = String(android.util.Base64.decode(arguments.getString("tuicCertificate"), android.util.Base64.DEFAULT))
     return obj("remarks" to name, "outbounds" to JSONArray(listOf(obj("protocol" to "tuic", "tag" to "proxy",
-        "settings" to obj("address" to "10.0.2.2", "port" to arguments.getString("tuicPort")!!.toInt(), "uuid" to "00000000-0000-4000-8000-000000000001", "password" to "synthetic-tuic-only", "udpRelayMode" to mode),
+        "settings" to obj("address" to fixtureHost, "port" to arguments.getString("tuicPort")!!.toInt(), "uuid" to "00000000-0000-4000-8000-000000000001", "password" to "synthetic-tuic-only", "udpRelayMode" to mode),
         "streamSettings" to obj("security" to "tls", "tlsSettings" to obj("serverName" to "tuic-fixture.example", "alpn" to JSONArray(listOf("h3")), "disableSystemRoot" to true,
             "certificates" to JSONArray(listOf(obj("usage" to "verify", "certificate" to JSONArray(certificate.lines()))))))))))
 }
@@ -1789,7 +1794,7 @@ private fun tuicFixtureProfile(name: String, mode: String): JSONObject {
 /** The host's disposable ShadowQUIC peer: the test server's one user, under the server name it serves. */
 private fun shadowquicFixtureProfile(name: String, udpOverStream: Boolean): JSONObject =
     obj("remarks" to name, "outbounds" to JSONArray(listOf(obj("protocol" to "shadowquic", "tag" to "proxy",
-        "settings" to obj("address" to "10.0.2.2", "port" to InstrumentationRegistry.getArguments().getString("shadowquicPort")!!.toInt(),
+        "settings" to obj("address" to fixtureHost, "port" to InstrumentationRegistry.getArguments().getString("shadowquicPort")!!.toInt(),
             "username" to "user", "password" to "pass", "serverName" to "localhost", "alpn" to JSONArray(listOf("h3")),
             "zeroRtt" to false, "udpOverStream" to udpOverStream)))))
 
