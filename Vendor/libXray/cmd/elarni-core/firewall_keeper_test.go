@@ -175,3 +175,23 @@ func TestFirewallKeeperChecksOnChangesAndRecheck(t *testing.T) {
 	step(8, 1, "watch down 1")
 	step(9, 1, "watch down 2")
 }
+
+func TestFirewallKeeperRecheckAllowsTickJitter(t *testing.T) {
+	state, checks, restores := firewallWhole, 0, 0
+	keeper := firewallKeeper{
+		changes: func() (uint64, bool) { return 0, true },
+		check:   func() firewallState { checks++; return state },
+		restore: func() error { restores++; state = firewallWhole; return nil },
+	}
+	start := time.Unix(1_800_000_000, 0)
+	if err := keeper.keep(start); err != nil || checks != 1 || restores != 0 {
+		t.Fatalf("first call: err %v, %d checks, %d restores; want nil, 1, 0", err, checks, restores)
+	}
+	state = firewallMissing
+	if err := keeper.keep(start.Add(9 * time.Second)); err != nil || checks != 1 || restores != 0 {
+		t.Fatalf("at 9 s: err %v, %d checks, %d restores; want nil, 1, 0", err, checks, restores)
+	}
+	if err := keeper.keep(start.Add(firewallRecheck - time.Microsecond)); err != nil || checks != 2 || restores != 1 {
+		t.Fatalf("1 us short of recheck: err %v, %d checks, %d restores; want nil, 2, 1", err, checks, restores)
+	}
+}

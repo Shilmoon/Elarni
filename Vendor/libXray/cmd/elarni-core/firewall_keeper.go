@@ -20,7 +20,12 @@ const (
 	firewallWhole
 )
 
-const firewallRecheck = 10 * time.Second
+const (
+	firewallRecheck = 10 * time.Second
+	// firewallRecheckSlack lets the 10th 1 s tick trigger a recheck even when ticker jitter
+	// makes it arrive slightly before firewallRecheck has elapsed.
+	firewallRecheckSlack = 500 * time.Millisecond
+)
 
 // firewallKeeper puts the tunnel's firewall back when another program removed it, as a
 // firewall service does that reloads its rules with nft flush ruleset. Without it, DNS sent
@@ -55,7 +60,7 @@ func (keeper *firewallKeeper) keep(now time.Time) error {
 	if keeper.changes != nil {
 		var up bool
 		count, up = keeper.changes()
-		if up && count == keeper.seen && !keeper.checked.IsZero() && now.Sub(keeper.checked) < firewallRecheck {
+		if up && count == keeper.seen && !keeper.checked.IsZero() && now.Sub(keeper.checked) < firewallRecheck-firewallRecheckSlack {
 			return nil
 		}
 	}
