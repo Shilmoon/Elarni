@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"os"
 
 	"golang.org/x/sys/unix"
 
@@ -19,7 +20,96 @@ func EstablishedTCPConnections() ([]TCPConnection, error) {
 	if err != nil {
 		return nil, errors.New("failed to read socket table").Base(err)
 	}
-	return darwinTCPConnections(table)
+	connections, err := darwinTCPConnections(table)
+	if err != nil {
+		return nil, err
+	}
+	if !darwinIsSandboxed() && !darwinHasForeignPID(connections, os.Getpid()) {
+		if extra := darwinLibprocEstablishedTCP(); len(extra) > 0 {
+			connections = darwinMergeTCPConnections(connections, extra)
+		}
+	}
+	return connections, nil
+}
+
+func darwinHasForeignPID(connections []TCPConnection, self int) bool {
+	for _, c := range connections {
+		if c.PID != self {
+			return true
+		}
+	}
+	return false
+}
+
+func darwinMergeTCPConnections(base, extra []TCPConnection) []TCPConnection {
+	seen := make(map[TCPConnection]struct{}, len(base)+len(extra))
+	merged := make([]TCPConnection, 0, len(base)+len(extra))
+	for _, c := range base {
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			merged = append(merged, c)
+		}
+	}
+	for _, c := range extra {
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			merged = append(merged, c)
+		}
+	}
+	return merged
+}
+
+func darwinLibprocEstablishedTCP() []TCPConnection {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil
+	}
+	euid := uint32(os.Geteuid())
+	zones := map[uint16]string{}
+	var sbuf [darwinSocketFDInfoSize]byte
+	var connections []TCPConnection
+	for _, proc := range procs {
+		pid := proc.Proc.P_pid
+		if pid <= 0 {
+			continue
+		}
+		if euid != 0 && proc.Eproc.Ucred.Uid != euid {
+			continue
+		}
+		fds, ok := darwinProcPIDListFDBytes(pid)
+		if !ok {
+			continue
+		}
+		for off := 0; off+darwinProcFDInfoSize <= len(fds); off += darwinProcFDInfoSize {
+			if binary.NativeEndian.Uint32(fds[off+4:off+8]) != darwinProxFDTypeSocket {
+				continue
+			}
+			fd := int32(binary.NativeEndian.Uint32(fds[off : off+4]))
+			if !darwinProcPIDFDSocketInfo(pid, fd, sbuf[:]) {
+				continue
+			}
+			if int32(binary.NativeEndian.Uint32(sbuf[256:260])) != darwinSockInfoTCP ||
+				int32(binary.NativeEndian.Uint32(sbuf[180:184])) != unix.IPPROTO_TCP ||
+				int32(binary.NativeEndian.Uint32(sbuf[344:348])) != darwinTCPSIEstablished {
+				continue
+			}
+			var local, remote netip.Addr
+			switch {
+			case sbuf[288]&1 != 0: // INI_IPV4
+				local, remote = netip.AddrFrom4([4]byte(sbuf[324:328])), netip.AddrFrom4([4]byte(sbuf[308:312]))
+			case sbuf[288]&2 != 0: // INI_IPV6
+				local, remote = darwinTableAddr(sbuf[312:328], zones), darwinTableAddr(sbuf[296:312], zones)
+			default:
+				continue
+			}
+			connections = append(connections, TCPConnection{
+				Local:  netip.AddrPortFrom(local, binary.BigEndian.Uint16(sbuf[268:270])),
+				Remote: netip.AddrPortFrom(remote, binary.BigEndian.Uint16(sbuf[264:266])),
+				PID:    int(pid),
+			})
+		}
+	}
+	return connections
 }
 
 // darwinTCPConnections reads net.inet.tcp.pcblist_n, as darwinSocketPID does. Each connection's

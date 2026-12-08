@@ -3,13 +3,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 # Windows ships a python3 Store stub that exits non-zero; take the first interpreter that runs.
-# On macOS 27+, Homebrew's Python.framework causes net.inet.{tcp,udp}.pcblist_n to hide foreign
-# sockets from child processes; Apple's /usr/bin/python3 keeps socket-table visibility intact.
-elarni_pythons="python3 python"
-if [ "$(uname -s 2>/dev/null || true)" = Darwin ] && [ -x /usr/bin/python3 ]; then
-  elarni_pythons="/usr/bin/python3 python3 python"
-fi
-for elarni_python in $elarni_pythons; do "$elarni_python" -c '' 2>/dev/null && break; done
+for elarni_python in python3 python; do "$elarni_python" -c '' 2>/dev/null && break; done
 if [ -z "${ELARNI_CHECK_REPORT:-}" ]; then
   exec "$elarni_python" scripts/check_report.py -- sh "$root/scripts/check-tests" "$@"
 fi
