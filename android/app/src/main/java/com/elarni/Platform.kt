@@ -263,6 +263,8 @@ class ElarniVpnService : VpnService() {
     private val app get() = application as ElarniApplication
     private var descriptor: ParcelFileDescriptor? = null
     private var previousDescriptor: ParcelFileDescriptor? = null
+    /** The interface of [previousDescriptor]. Until Android reports the new interface, the tunnel's network is known by it. */
+    private var previousInterface: String? = null
     @Volatile private var tunnelInterface: String? = null
     /** Whether a TUN interface is currently established. */
     val tunnelOpen: Boolean get() = tunnelInterface != null
@@ -415,7 +417,7 @@ class ElarniVpnService : VpnService() {
         }
         // A failed start can keep its interface; only the newest predecessor is still needed.
         previousDescriptor?.let { runCatching { it.close() } }
-        previousDescriptor = descriptor
+        previousDescriptor = descriptor; previousInterface = tunnelInterface
         descriptor = replacement.descriptor; selfOnly = replacement.selfOnly; keepDiscovery = replacement.keepDiscovery
         splitsApps = Catalog.keepsAppsOut(apps); splitDropped = Catalog.keepsAppsOut(lists) && apps == null
         tunnelInterface = java.net.NetworkInterface.getNetworkInterfaces().asSequence().firstOrNull {
@@ -455,7 +457,7 @@ class ElarniVpnService : VpnService() {
             // A replacement descriptor may keep the existing Network. Wait for
             // its new interface's link-properties callback, not just onAvailable.
             if (synchronized(tunnelNetworks) { tunnelInterface != null && tunnelNetworks.containsValue(tunnelInterface) }) {
-                previousDescriptor?.close(); previousDescriptor = null
+                previousDescriptor?.close(); previousDescriptor = null; previousInterface = null
                 return
             }
             Thread.sleep(20)
@@ -463,16 +465,19 @@ class ElarniVpnService : VpnService() {
         throw AppFailure("vpn_network_unavailable")
     }
     fun closeTunnel() {
-        val previousInterface = tunnelInterface
-        runCatching { previousDescriptor?.close() }; previousDescriptor = null
+        // A start that failed before Android reported its interface leaves the network known by the one it replaced.
+        // Android gives a closed interface's name again: a network left under it would pass for the next tunnel's, ready
+        // before its apps are routed into it ([awaitTunnelReady]).
+        val closed = setOfNotNull(tunnelInterface, previousInterface)
+        runCatching { previousDescriptor?.close() }; previousDescriptor = null; previousInterface = null
         runCatching { descriptor?.close() }; descriptor = null; tunnelInterface = null; splitsApps = false; splitDropped = false; selfOnly = false; keepDiscovery = false
         app.repository.syncTunnelState(tunnelOpen = false, keepDiscovery = false, lockdown = Build.VERSION.SDK_INT >= 29 && readLockdown())
-        if (previousInterface != null) {
+        if (closed.isNotEmpty()) {
             // Do not publish disconnected while Android is still removing this
             // network's UID routes. A following Connect can otherwise race it.
             val deadline = android.os.SystemClock.elapsedRealtime() + 5000
             while (android.os.SystemClock.elapsedRealtime() < deadline && synchronized(tunnelNetworks) {
-                tunnelNetworks.containsValue(previousInterface)
+                tunnelNetworks.values.any { it in closed }
             }) Thread.sleep(20)
         }
     }
