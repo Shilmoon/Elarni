@@ -1946,8 +1946,14 @@ extension _HomeController on _ElarniHomeState {
     orElse: () => TunnelState.failed,
   );
 
-  Future<void> _refreshState({bool onlyWhenIdle = false}) async {
-    if (_statePolling) return;
+  Future<void> _refreshState({
+    bool onlyWhenIdle = false,
+    bool queue = false,
+  }) async {
+    if (_statePolling) {
+      if (queue) _stateRefreshQueued = true;
+      return;
+    }
     _statePolling = true;
     final revision = _stateRevision;
     try {
@@ -2006,6 +2012,10 @@ extension _HomeController on _ElarniHomeState {
         });
     } finally {
       _statePolling = false;
+      if (_stateRefreshQueued) {
+        _stateRefreshQueued = false;
+        if (mounted) unawaited(_refreshState());
+      }
     }
   }
 

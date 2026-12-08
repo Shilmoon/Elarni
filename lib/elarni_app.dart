@@ -525,6 +525,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   bool _connectFailed = false;
   bool _stateAvailable = false;
   bool _statePolling = false;
+  bool _stateRefreshQueued = false;
   int _stateRevision = 0;
   int _healthRun = 0;
   String _health = 'unknown';
@@ -656,7 +657,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         _wasWindowShown = shown;
         _followMonitoring();
         if (revealed && !widget.desktopCore) {
-          unawaited(_refreshState());
+          unawaited(_refreshState(queue: true));
           unawaited(_refreshAutomation());
           unawaited(_refreshSubscriptions());
         }
@@ -671,7 +672,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       _load();
     });
     widget.tunnelControl.setStateListener(() {
-      if (mounted) unawaited(_refreshState());
+      if (mounted) unawaited(_refreshState(queue: true));
     });
     _load(pingOnLoad: true);
     // A hidden macOS window reads a calm connection every 10 s because each

@@ -3336,6 +3336,68 @@ void main() {
     expect(control.stateListener, isNull);
   });
 
+  testWidgets('stateChanged during an in-flight read runs a follow-up read', (
+    tester,
+  ) async {
+    final statuses = <Map<Object?, Object?>>[];
+    final control = await pumpHidden(tester, statuses: statuses);
+    final pending = Completer<String>();
+    control.onState = () {
+      control.onState = null;
+      return pending.future;
+    };
+    final reads = control.stateReads;
+    for (var i = 0; i < 10 && control.stateReads == reads; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(control.stateReads, reads + 1);
+    control.phase = 'disconnected';
+    control.stateListener!();
+    control.stateListener!();
+    pending.complete('connected');
+    await tester.pump();
+    expect(control.stateReads, reads + 2);
+    expect(
+      statuses.last,
+      allOf(
+        containsPair('state', 'disconnected'),
+        containsPair('canConnect', true),
+        containsPair('canDisconnect', false),
+      ),
+    );
+  });
+
+  testWidgets('resuming during an in-flight read runs a follow-up read', (
+    tester,
+  ) async {
+    final statuses = <Map<Object?, Object?>>[];
+    final control = await pumpHidden(tester, statuses: statuses);
+    final pending = Completer<String>();
+    control.onState = () {
+      control.onState = null;
+      return pending.future;
+    };
+    final reads = control.stateReads;
+    for (var i = 0; i < 10 && control.stateReads == reads; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(control.stateReads, reads + 1);
+    control.phase = 'disconnected';
+    setLifecycle(tester, AppLifecycleState.resumed);
+    await tester.pump();
+    pending.complete('connected');
+    await tester.pump();
+    expect(control.stateReads, reads + 2);
+    expect(
+      statuses.last,
+      allOf(
+        containsPair('state', 'disconnected'),
+        containsPair('canConnect', true),
+        containsPair('canDisconnect', false),
+      ),
+    );
+  });
+
   testWidgets('hidden macOS window polls every 1 s when not calm', (
     tester,
   ) async {
