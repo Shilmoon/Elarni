@@ -345,6 +345,8 @@ jobs:
           device=$(ip route show default | awk '{print $5; exit}')
           /mnt/c/Windows/System32/wsl.exe ${WSL_DISTRO_NAME:+-d "$WSL_DISTRO_NAME"} -u root -e sh -c \
             "[ \$(cat /sys/class/net/$device/mtu) -ge 1500 ] || ip link set dev $device mtu 1500; sync; echo 3 > /proc/sys/vm/drop_caches" < /dev/null
+          # gomobile runs javac from the path, where this runner has no JDK: the one its JAVA_HOME names goes first.
+          export PATH="$JAVA_HOME/bin:$PATH"
           python3 scripts/check-linux-container -- bash -c '
             set -e
             python3 scripts/prepare-android-linux --acceptance
