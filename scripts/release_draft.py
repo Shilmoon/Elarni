@@ -244,12 +244,22 @@ def _find_android_tool(*names):
 
 def parse_apksigner_output(output, expected_cert_sha256=None, *, allow_unpinned=False):
     """Validate `apksigner verify --verbose --print-certs` output and return the signer cert SHA-256."""
-    if not re.search(r'^Verified using v[23] scheme\b.*:\s*true\s*$', output, re.M):
+    if not re.search(r'^Verified using v[23](?:\.\d+)? scheme\b.*:\s*true\s*$', output, re.M):
         raise DraftError('signed APK does not verify under APK Signature Scheme v2 or v3')
-    certs = re.findall(r'^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$', output, re.M)
-    if len(certs) != 1:
+    signers = re.search(r'^Number of signers:\s*(\d+)\s*$', output, re.M)
+    if signers and int(signers[1]) != 1:
+        raise DraftError(f'signed APK must have exactly one signer, found {signers[1]}')
+    # build-tools <= 36 prints "Signer #1 certificate SHA-256 digest: <hex>";
+    # build-tools 37+ prints "V3.0 Signer: certificate SHA-256 digest: <hex>".
+    certs = re.findall(
+        r'^(?:Signer #\d+|V[23](?:\.\d+)? Signer(?:\s+#\d+)?:)\s+certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$',
+        output,
+        re.M,
+    )
+    unique_certs = list(dict.fromkeys(cert.lower() for cert in certs))
+    if not unique_certs or (not signers and len(certs) != 1) or len(unique_certs) != 1:
         raise DraftError(f'signed APK must report exactly one signing certificate digest, found {len(certs)}')
-    actual = certs[0].lower()
+    actual = unique_certs[0]
     if not allow_unpinned:
         expected = normalize_cert_sha256(expected_cert_sha256)
         if actual != expected:
