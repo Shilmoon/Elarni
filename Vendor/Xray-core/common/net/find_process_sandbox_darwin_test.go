@@ -11,8 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -148,10 +152,65 @@ func TestFindProcessFromAppSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(ctx, binary, "-test.run=^TestFindProcessSandboxHelper$", "-test.v")
-	cmd.Env = append(os.Environ(), "ELARNI_SANDBOX_PROCESS_FIXTURE="+string(input))
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("sandbox foreign-process routing: %v\n%s", err, output)
+	if out, err := runSandboxHelper(ctx, root, app, binary, string(input)); err != nil {
+		t.Fatalf("sandbox foreign-process routing: %v\n%s", err, out)
 	}
 	fmt.Println("PASS sandbox foreign-process TCP/UDP IPv4/IPv6 and app folder selection")
+}
+
+// On macOS 27+, a sandboxed app bundle launched directly via exec from an ad-hoc parent gets
+// an empty foreign socket table from pcblist_n, whereas LaunchServices (open, matching how
+// macOS launches real apps and extensions) preserves socket-table visibility inside the sandbox.
+func runSandboxHelper(ctx context.Context, root, app, binary, fixtureJSON string) ([]byte, error) {
+	if darwinMajorVersion() < 27 {
+		cmd := exec.CommandContext(ctx, binary, "-test.run=^TestFindProcessSandboxHelper$", "-test.v")
+		cmd.Env = append(os.Environ(), "ELARNI_SANDBOX_PROCESS_FIXTURE="+fixtureJSON)
+		return cmd.CombinedOutput()
+	}
+	stdoutPath := filepath.Join(root, "sandbox-stdout.log")
+	stderrPath := filepath.Join(root, "sandbox-stderr.log")
+	openCmd := exec.CommandContext(
+		ctx,
+		"open", "-g", "-n",
+		"--env", "ELARNI_SANDBOX_PROCESS_FIXTURE="+fixtureJSON,
+		"--stdout", stdoutPath,
+		"--stderr", stderrPath,
+		app,
+		"--args", "-test.run=^TestFindProcessSandboxHelper$", "-test.v",
+	)
+	if out, err := openCmd.CombinedOutput(); err != nil {
+		return out, fmt.Errorf("launch sandbox fixture via open: %w", err)
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		outBytes, _ := os.ReadFile(stdoutPath)
+		errBytes, _ := os.ReadFile(stderrPath)
+		text := string(outBytes)
+		if strings.Contains(text, "--- PASS: TestFindProcessSandboxHelper") && strings.HasSuffix(text, "\nPASS\n") {
+			return append(outBytes, errBytes...), nil
+		}
+		if strings.Contains(text, "--- FAIL: TestFindProcessSandboxHelper") && strings.HasSuffix(text, "\nFAIL\n") {
+			return append(outBytes, errBytes...), fmt.Errorf("sandbox helper test failed")
+		}
+		select {
+		case <-ctx.Done():
+			combined := append(outBytes, errBytes...)
+			return combined, fmt.Errorf("timed out waiting for sandbox helper: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func darwinMajorVersion() int {
+	release, err := unix.Sysctl("kern.osrelease")
+	if err != nil {
+		return 0
+	}
+	major, _, _ := strings.Cut(release, ".")
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		return 0
+	}
+	return n
 }

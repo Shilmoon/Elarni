@@ -7,8 +7,10 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -49,6 +51,15 @@ func FindProcess(network, srcIP string, srcPort uint16, destIP string, destPort 
 	pid, err := darwinSocketPID(table, network, srcAddr.Unmap(), srcPort, dstAddr, destPort)
 	if err != nil {
 		return 0, "", "", err
+	}
+	// On macOS 27+, unsandboxed processes without a signed GUI app's attribution (such as
+	// LaunchAgents and CLI helpers) get only their own sockets from pcblist_n. Fall back to
+	// libproc outside the App Sandbox; sandboxed extensions stay on pcblist_n alone.
+	if pid <= 0 && !darwinIsSandboxed() {
+		pid, err = darwinLibprocSocketPID(network, srcAddr.Unmap(), srcPort, dstAddr, destPort)
+		if err != nil {
+			return 0, "", "", err
+		}
 	}
 	if pid <= 0 {
 		return 0, "", "", errors.New("process not found for ", network, " connection")
@@ -237,9 +248,127 @@ func darwinProcPIDPath(pid int32, buf []byte) (int, error) {
 	return int(r0), nil
 }
 
-var libc_proc_pidpath_trampoline_addr uintptr
+const (
+	darwinProcPIDListFDs     = 1
+	darwinProcPIDFDSocketInf = 3
+	darwinProxFDTypeSocket   = 2
+	darwinProcFDInfoSize     = 8
+	darwinSocketFDInfoSize   = 792
+	darwinSockInfoIn         = 1
+	darwinSockInfoTCP        = 2
+	darwinTCPSIEstablished   = 4
+)
+
+var (
+	darwinSandboxOnce sync.Once
+	darwinSandboxed   bool
+)
+
+func darwinIsSandboxed() bool {
+	darwinSandboxOnce.Do(func() {
+		r0, _, _ := syscall_syscall6(libc_sandbox_check_trampoline_addr, uintptr(os.Getpid()), 0, 0, 0, 0, 0)
+		darwinSandboxed = int32(r0) != 0
+	})
+	return darwinSandboxed
+}
+
+func darwinProcPIDListFDBytes(pid int32) ([]byte, bool) {
+	needed, _, errno := syscall_syscall6(libc_proc_pidinfo_trampoline_addr, uintptr(pid), darwinProcPIDListFDs, 0, 0, 0, 0)
+	if errno != 0 || int32(needed) <= 0 {
+		return nil, false
+	}
+	size := int(int32(needed)) + 64*darwinProcFDInfoSize
+	if size > 65536*darwinProcFDInfoSize {
+		size = 65536 * darwinProcFDInfoSize
+	}
+	buf := make([]byte, size)
+	n, _, errno := syscall_syscall6(libc_proc_pidinfo_trampoline_addr, uintptr(pid), darwinProcPIDListFDs, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
+	if errno != 0 || int32(n) <= 0 {
+		return nil, false
+	}
+	return buf[:int(int32(n))], true
+}
+
+func darwinProcPIDFDSocketInfo(pid, fd int32, buf []byte) bool {
+	n, _, errno := syscall_syscall6(libc_proc_pidfdinfo_trampoline_addr, uintptr(pid), uintptr(fd), darwinProcPIDFDSocketInf, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
+	return errno == 0 && int32(n) >= darwinSocketFDInfoSize
+}
+
+func darwinLibprocSocketPID(network string, src netip.Addr, srcPort uint16, dst netip.Addr, dstPort uint16) (int32, error) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return 0, nil
+	}
+	wantProto := int32(unix.IPPROTO_TCP)
+	wantKind := int32(darwinSockInfoTCP)
+	if network == "udp" {
+		wantProto = unix.IPPROTO_UDP
+		wantKind = darwinSockInfoIn
+	}
+	wantFlag := byte(2) // INI_IPV6
+	if src.Is4() {
+		wantFlag = 1 // INI_IPV4
+	}
+	euid := uint32(os.Geteuid())
+	var sbuf [darwinSocketFDInfoSize]byte
+	var found int32
+	for _, proc := range procs {
+		pid := proc.Proc.P_pid
+		if pid <= 0 {
+			continue
+		}
+		if euid != 0 && proc.Eproc.Ucred.Uid != euid {
+			continue
+		}
+		fds, ok := darwinProcPIDListFDBytes(pid)
+		if !ok {
+			continue
+		}
+		for off := 0; off+darwinProcFDInfoSize <= len(fds); off += darwinProcFDInfoSize {
+			if binary.NativeEndian.Uint32(fds[off+4:off+8]) != darwinProxFDTypeSocket {
+				continue
+			}
+			fd := int32(binary.NativeEndian.Uint32(fds[off : off+4]))
+			if !darwinProcPIDFDSocketInfo(pid, fd, sbuf[:]) {
+				continue
+			}
+			if int32(binary.NativeEndian.Uint32(sbuf[256:260])) != wantKind ||
+				int32(binary.NativeEndian.Uint32(sbuf[180:184])) != wantProto {
+				continue
+			}
+			fam := int32(binary.NativeEndian.Uint32(sbuf[184:188]))
+			if fam != unix.AF_INET && fam != unix.AF_INET6 {
+				continue
+			}
+			if sbuf[288]&wantFlag == 0 || binary.BigEndian.Uint16(sbuf[268:270]) != srcPort ||
+				!darwinAddrMatchesOrUnspecified(sbuf[312:328], src) {
+				continue
+			}
+			foreignPort := binary.BigEndian.Uint16(sbuf[264:266])
+			if dst.IsValid() && !(network == "udp" && foreignPort == 0 && darwinBytesAreZero(sbuf[296:312])) &&
+				(foreignPort != dstPort || !darwinAddrMatches(sbuf[296:312], dst)) {
+				continue
+			}
+			if found != 0 && found != pid {
+				return 0, errors.New("ambiguous process match")
+			}
+			found = pid
+		}
+	}
+	return found, nil
+}
+
+var (
+	libc_proc_pidpath_trampoline_addr   uintptr
+	libc_proc_pidinfo_trampoline_addr   uintptr
+	libc_proc_pidfdinfo_trampoline_addr uintptr
+	libc_sandbox_check_trampoline_addr  uintptr
+)
 
 //go:cgo_import_dynamic libc_proc_pidpath proc_pidpath "/usr/lib/libproc.dylib"
+//go:cgo_import_dynamic libc_proc_pidinfo proc_pidinfo "/usr/lib/libproc.dylib"
+//go:cgo_import_dynamic libc_proc_pidfdinfo proc_pidfdinfo "/usr/lib/libproc.dylib"
+//go:cgo_import_dynamic libc_sandbox_check sandbox_check "/usr/lib/libSystem.B.dylib"
 
 // Implemented in the runtime package (runtime/sys_darwin.go).
 func syscall_syscall6(fn, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err syscall.Errno)
