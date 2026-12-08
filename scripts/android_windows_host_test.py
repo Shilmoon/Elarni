@@ -14,6 +14,7 @@ FAKE_ADB = '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$(dirname "$0")/../calls.txt"\n
 FAKE_WSLPATH = '#!/bin/sh\necho "W:$2"\n'
 
 
+@unittest.skipIf(os.name == 'nt', 'the wrapper and its fake adb.exe and wslpath are POSIX executables')
 class AdbWrapper(unittest.TestCase):
     def calls(self, *arguments):
         """What adb.exe was called with; files `program` (executable) and `data` exist in the returned directory."""
@@ -51,6 +52,11 @@ class WindowsAvds(unittest.TestCase):
         self.assertEqual(avds, re.findall(r"'(Elarni_\w+)'\s*= @\('([^']+)', '(\w+)'\)", windows))
         hardware = re.findall(r"'([\w.]+)': '(\w+)'", re.search(r'HARDWARE = \{(.*)\}', linux).group(1))
         self.assertEqual(hardware, re.findall(r"'([\w.]+)' = '(\w+)'", re.search(r'\$hardware = \[ordered\]@\{(.*)\}', windows).group(1)))
+
+    def test_the_avds_are_created_where_the_emulator_wrapper_looks(self):
+        # Both default to the folder avd beside the SDK, whichever drive the SDK is on.
+        self.assertIn("[string]$AvdHome = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Sdk), 'avd')", (SCRIPTS / 'prepare-android-windows-host.ps1').read_text())
+        self.assertIn('${ELARNI_ANDROID_WINDOWS_AVD_HOME:-$(dirname "$sdk")/avd}', (SCRIPTS / 'android-windows-host/emulator').read_text())
 
 
 if __name__ == '__main__':

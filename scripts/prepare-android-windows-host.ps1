@@ -2,7 +2,7 @@
 # (android/README.md): the Windows Hypervisor Platform, the Android emulator with adb, and the two acceptance AVDs.
 # Run it once in an elevated PowerShell; a later run only checks. Windows needs a restart when it reports that the
 # Hypervisor Platform was just enabled and the acceleration check at the end is not "usable".
-param([string]$Sdk = 'C:\Android\Sdk', [string]$AvdHome = 'C:\Android\avd')
+param([string]$Sdk = 'C:\Android\Sdk', [string]$AvdHome = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Sdk), 'avd'))
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 # The AVDs of scripts/prepare-android-linux (scripts/check_android_test.py compares the two lists).
 $avds = [ordered]@{

@@ -147,6 +147,7 @@ class Decision(unittest.TestCase):
             'CI': (arguments(), dict(ENV, CI='true')),
             'GitHub Actions': (arguments(), dict(ENV, GITHUB_ACTIONS='true')),
             'switched off': (arguments(), dict(ENV, ELARNI_ANDROID_OFFLOAD='0')),
+            'emulators on the Windows host': (arguments(), dict(ENV, ELARNI_ANDROID_WINDOWS_SDK='/mnt/c/Android/Sdk')),
             'no host': (arguments(), {}),
         }
         for name, (args, environ) in cases.items():

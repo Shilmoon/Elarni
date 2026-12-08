@@ -117,8 +117,9 @@ def decide(args, environ, taken=check_slots.taken, ci=ci_on_server, in_use=conta
     host = environ.get('ELARNI_LINUX_HOST', '').strip()
     if (any(environ.get(name) for name in check_slots.INSIDE) or environ.get('CI') or environ.get('GITHUB_ACTIONS')
             or not host or environ.get('ELARNI_ANDROID_OFFLOAD', '').strip() == '0'
-            # An emulator of this machine, or artifacts built here, belong to this machine.
-            or args.serial or args.skip_build or not args.avd):
+            # An emulator of this machine, or artifacts built here, belong to this machine. So does a run that asks
+            # for the emulators of this machine's Windows host: the server has other emulators.
+            or args.serial or args.skip_build or not args.avd or environ.get('ELARNI_ANDROID_WINDOWS_SDK')):
         return False, None
     holders = taken()
     if not holders:

@@ -66,7 +66,7 @@ def own_address():
 # Where the vpn suite's fixtures listen for the emulator. An emulator reaches its host's loopback as 10.0.2.2; on a Windows
 # host that is Windows' loopback, and UDP sent there does not reach WSL, so the fixtures listen on this machine's own
 # address and the tests are told it.
-fixture_host = env.get('ELARNI_ANDROID_FIXTURE_HOST') or (own_address() if windows_host else '')
+fixture_host = own_address() if windows_host else ''
 
 def fixture_mtu():
     """The MTU of the interface that has the fixtures' address, or None when no interface here has it."""
