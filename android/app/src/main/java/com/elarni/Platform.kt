@@ -499,7 +499,14 @@ class ElarniVpnService : VpnService() {
         }
         return builder.build()
     }
-    fun updateNotification(state: String) { if (lifecycle.canNotify()) runCatching { getSystemService(NotificationManager::class.java).notify(1, notification(state)) } }
+    /** Built here, posted on the main thread, where [finish] stops the service: posted from another thread, a notification
+     *  checked before a finish and posted after its stopForeground would stay, ongoing, with no service behind it. */
+    fun updateNotification(state: String) {
+        if (!lifecycle.canNotify()) return
+        val notification = runCatching { notification(state) }.getOrNull() ?: return
+        val post = Runnable { if (lifecycle.canNotify()) runCatching { getSystemService(NotificationManager::class.java).notify(1, notification) } }
+        if (Looper.myLooper() == Looper.getMainLooper()) post.run() else mainHandler.post(post)
+    }
     fun finish(startId: Int? = null) {
         val targetId = lifecycle.captureStartId(startId)
         val stop = Runnable {
