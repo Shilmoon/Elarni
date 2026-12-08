@@ -28,7 +28,7 @@ public final class TrafficActivity extends Activity {
             try {
                 result.put("token", token);
                 if (!android.os.Build.MODEL.contains("sdk_gphone") || token == null || !token.matches("[a-z0-9]+") ||
-                    !("10.0.2.2".equals(address) || "198.18.0.81".equals(address) || "fdfe:dcba:9876::10".equals(address)) || port < 1024 || port > 65535) throw new IOException("Invalid fixture scope");
+                    !(host(address) || "198.18.0.81".equals(address) || "fdfe:dcba:9876::10".equals(address)) || port < 1024 || port > 65535) throw new IOException("Invalid fixture scope");
                 InetAddress target = InetAddress.getByName(address);
                 android.net.ConnectivityManager connectivity = getSystemService(android.net.ConnectivityManager.class);
                 android.net.Network active = connectivity.getActiveNetwork();
@@ -105,5 +105,12 @@ public final class TrafficActivity extends Activity {
             catch (Exception ignored) { }
             runOnUiThread(this::finish);
         }, "Synthetic traffic").start();
+    }
+
+    /** The emulator's name for its host, or the host's private address, which scripts/check-android passes where the
+     *  fixtures do not listen on the host's loopback. A literal only: no name is resolved before the scope is known. */
+    private static boolean host(String address) throws UnknownHostException {
+        return "10.0.2.2".equals(address) ||
+            address != null && address.matches("\\d{1,3}(\\.\\d{1,3}){3}") && InetAddress.getByName(address).isSiteLocalAddress();
     }
 }

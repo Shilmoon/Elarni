@@ -8,6 +8,7 @@ import platform
 from pathlib import Path
 import re
 import shlex
+import socket
 import socketserver
 import subprocess
 import sys
@@ -49,7 +50,31 @@ env = os.environ.copy()
 env['ANDROID_HOME'] = str(sdk)
 if sys.platform == 'darwin' and not env.get('JAVA_HOME'):
     env['JAVA_HOME'] = '/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home'
-adb = sdk / 'platform-tools/adb'
+# Emulators on a Windows host, driven from WSL (android/README.md): WSL has no KVM there and Windows has WHPX. The variable is
+# that host's Android SDK as WSL sees it; the wrappers run its adb.exe and emulator.exe.
+windows_host = bool(env.get('ELARNI_ANDROID_WINDOWS_SDK'))
+tools = ROOT / 'scripts/android-windows-host' if windows_host else None
+adb = tools / 'adb' if tools else sdk / 'platform-tools/adb'
+emulator = tools / 'emulator' if tools else sdk / 'emulator/emulator'
+
+def own_address():
+    """This machine's address on its default route; nothing is sent."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(('192.0.2.1', 9))
+        return probe.getsockname()[0]
+
+# Where the vpn suite's fixtures listen for the emulator. An emulator reaches its host's loopback as 10.0.2.2; on a Windows
+# host that is Windows' loopback, and UDP sent there does not reach WSL, so the fixtures listen on this machine's own
+# address and the tests are told it.
+fixture_host = env.get('ELARNI_ANDROID_FIXTURE_HOST') or (own_address() if windows_host else '')
+
+def fixture_mtu():
+    """The MTU of the interface that has the fixtures' address, or None when no interface here has it."""
+    for line in subprocess.run(['ip', '-o', '-4', 'addr', 'show'], capture_output=True, text=True).stdout.splitlines():
+        words = line.split()
+        if len(words) > 3 and words[3].split('/')[0] == fixture_host:
+            return words[1], int((Path('/sys/class/net') / words[1] / 'mtu').read_text())
+    return None
 RUNNER = 'com.elarni.debug.test/androidx.test.runner.AndroidJUnitRunner'
 # Tests per class (the catalog's without its large-geofile test, with the one that runs apart before the restart tests);
 # shards of one AVD must add up to them.
@@ -98,7 +123,7 @@ def boot(avds):
         with open(out / f'emulator-{port}.log', 'a') as log:
             # Without a host GPU (Linux CI), gfxstream's software Vulkan doubled each emulator's memory.
             gpu = ['-gpu', 'swiftshader_indirect'] if sys.platform.startswith('linux') else []
-            return subprocess.Popen([sdk / 'emulator/emulator', '-avd', avd, '-port', str(port), '-read-only', '-no-snapshot',
+            return subprocess.Popen([emulator, '-avd', avd, '-port', str(port), '-read-only', '-no-snapshot',
                               '-no-window', '-no-audio', '-no-boot-anim', *gpu], env=env, stdout=log, stderr=subprocess.STDOUT,
                              start_new_session=True)
     def booted(serial, minutes):
@@ -355,18 +380,25 @@ if args.case != 'native':
                 sock.sendto(response, self.client_address)
         class ProxyHTTP(Handler): prefix = b'proxy:'
         class ProxyUDP(UDP): prefix = b'proxy:'
-        with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http_peer, socketserver.ThreadingUDPServer(('127.0.0.1', 0), UDP) as udp, \
+        listen = fixture_host or '127.0.0.1'
+        # QUIC datagrams may not be fragmented, and the TUIC peer's first answer is 1,280 bytes, 1,308 with its headers.
+        # WSL gives its interface the smallest MTU of the Windows host's adapters (1280 beside Tailscale): the answer
+        # never left, and every TUIC and ShadowQUIC test timed out.
+        if fixture_host and (found := fixture_mtu()) and found[1] < 1400:
+            raise SystemExit(f'{found[0]} has an MTU of {found[1]}: the QUIC test peers cannot answer the emulator through it. '
+                             f'Raise it first, as root: ip link set dev {found[0]} mtu 1500')
+        with http.server.ThreadingHTTPServer((listen, 0), Handler) as http_peer, socketserver.ThreadingUDPServer((listen, 0), UDP) as udp, \
              http.server.ThreadingHTTPServer(('127.0.0.1', 0), ProxyHTTP) as proxy_http, socketserver.ThreadingUDPServer(('127.0.0.1', 0), ProxyUDP) as proxy_udp:
             for server in (http_peer, udp, proxy_http, proxy_udp): threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 out.mkdir(parents=True, exist_ok=True)
                 tuic_log, failed_before = out / f'tuic-server-{args.serial}.log', len(failures)
-                with android_tuic_peer(ROOT, proxy_http.server_port, proxy_udp.server_address[1], log_path=tuic_log) as (tuic_port, certificate), \
+                with android_tuic_peer(ROOT, proxy_http.server_port, proxy_udp.server_address[1], listen_host=listen, log_path=tuic_log) as (tuic_port, certificate), \
                      redirecting_socks(ROOT, proxy_http.server_port, proxy_udp.server_address[1]) as socks, \
-                     shadowquic_peer(ROOT, socks=socks) as shadowquic_port:
+                     shadowquic_peer(ROOT, listen_host=listen, socks=socks) as shadowquic_port:
                     peers = ('-e', 'httpPort', str(http_peer.server_port), '-e', 'udpPort', str(udp.server_address[1]),
                              '-e', 'tuicPort', str(tuic_port), '-e', 'tuicCertificate', certificate,
-                             '-e', 'shadowquicPort', str(shadowquic_port))
+                             '-e', 'shadowquicPort', str(shadowquic_port), *(('-e', 'hostAddress', fixture_host) if fixture_host else ()))
                     instrumentation('com.elarni.AndroidVpnE2E', options=(*peers, '-e', 'sleepMinutes', str(args.sleep_minutes)),
                                     timeout=600 + 60 * args.sleep_minutes, sharded=True)
                     if not args.test_method and first_shard:

@@ -52,6 +52,14 @@ The VPN suite needs the TUIC test server described in
 same names. `scripts/check-android-release --serial <id> --apk <signed apk>` checks
 a release build signed with a development key.
 
+Where WSL has no working KVM, it can use emulators on its Windows host: run
+`scripts/prepare-android-windows-host.ps1` once in an elevated PowerShell, then in WSL set
+`ELARNI_ANDROID_WINDOWS_SDK` to that SDK (`/mnt/c/Android/Sdk`). `scripts/check-android` builds in WSL as before and
+starts the Windows emulator and adb through `scripts/android-windows-host/`. The VPN suite's peers then listen on WSL's
+own address, which the tests get as `hostAddress`: the emulator's `10.0.2.2` is the Windows loopback, and UDP sent
+there does not reach WSL. WSL's interface needs an MTU of 1500 for the QUIC peers: WSL copies the smallest MTU of the
+host's adapters (1280 beside Tailscale), and the script then stops and names the command, which a restart of WSL undoes.
+
 CI runs the acceptance on `main` and on a manually started "Development checks" run, not on a
 pull request. Start a run on a branch that holds `main`'s tip before merging it: `main` then
 does not repeat the acceptance for the same files.
