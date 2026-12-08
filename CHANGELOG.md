@@ -336,6 +336,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - Linux: the connected VPN started an `nft` process every second to check its firewall rules; it now checks when the kernel reports a ruleset change, and every 10 s.
+- Android: after a settings change that could not start and was undone (for example a local proxy port already
+  in use), Elarni said Connected about 0.2 s before Android had routed the apps back into the tunnel.
 - Desktop UI: side navigation labels stay on one line, Troubleshoot and Routing profile details localize status, file sizes, and dates, the Xray core version no longer repeats "Xray", Russian listener port subtitles drop the extra period, long toast actions stack below the message, rename hints and per-app overview chips wrap instead of truncating, the DNS tab Add button disables when empty, server test timeouts show seconds cleanly, and the Route table Refresh button matches System info.
 - Desktop UI: refreshing and pending subscriptions no longer show red error text or warning icons, raw English backend/state identifiers and accent names in the Russian interface are now localized, the update notice omits "null" when the app version is absent, error texts and destructive server-delete items use error styling, rename and fragmentation dialogs hide character counters and match labels, and the unsafe-subscription approval dialog scrolls in smaller windows.
 - Android: licence texts (GPL, Apache and the component notices) flow to the screen width instead of keeping the files' line breaks, and short lines such as "Elarni" and its copyright line are no longer run together.
@@ -356,6 +358,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   leading bullet when Home server counts wrap; aligned Routing labels and profile card padding.
 - iPhone: shortened and corrected Russian copy across Settings, Backup, Route table, Routing, and Server details, hid the Advanced network routes footer while collapsed, and dimmed the fallback hosts placeholder in Download options.
 - macOS: Cmd+W now closes the window (Window › Close); Elarni keeps running in the menu bar and the Dock.
+- Android: the connection notification could stay, ongoing, after the VPN service had stopped, for example
+  after deleting the connected server. An update built off the main thread could land just after the stop.
+- For contributors: the Android test that the tunnel's own network is no network change runs a round
+  again when Android itself moved the physical path meanwhile, as CI's API 30 emulators do now and then.
 - For contributors: Android emulator tests that still expected the behaviour from before the audit fixes
   now check the new one: a share confirms in its dialog, a save whose key is gone reports
   `storage_locked`, the Quick Settings tile names the server only while it is listened to, Android 11's
