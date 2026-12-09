@@ -161,7 +161,7 @@ struct SubscriptionDetailView: View {
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
           AppActionRow(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }
-        }.disabled(model.busy || model.routingProfiles.isEmpty)
+        }.disabled(model.busy)
         Section {
           let visible = source.nodes.filter { $0.matches(search, provider: source.name) }
           if selecting {
@@ -287,7 +287,7 @@ private struct SubscriptionMenu: ViewModifier {
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
           Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(.red)
-        }.disabled(model.busy || model.routingProfiles.isEmpty)
+        }.disabled(model.busy)
       }
       .alert(source.local ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
         TextField("Name", text: $name)

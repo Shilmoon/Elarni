@@ -309,7 +309,7 @@ final class ElarniUITests: XCTestCase {
     for _ in 0..<6 where !host.isHittable { app.swipeUp() }
     XCTAssertTrue(host.isHittable)
     XCTAssertEqual(host.value as? String, "fixture.test")
-    XCTAssertEqual(app.textFields["IPv4 or IPv6 address"].value as? String, "192.0.2.10")
+    XCTAssertEqual(app.textFields["Address"].value as? String, "192.0.2.10")
     app.buttons["Save"].tap()
     routingAction(app, "Edit JSON")
     XCTAssertTrue(json.waitForExistence(timeout: 5))
@@ -1133,6 +1133,29 @@ final class ElarniUITests: XCTestCase {
     reveal(body, in: app)
     XCTAssertFalse(body.isEnabled)
     shot("audit-server-tests-head")
+  }
+
+  @MainActor
+  func testImportedGroupCanBeManagedWithoutRoutingProfiles() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    importClipboard(app, text: "socks://127.0.0.1:1080#Audit%20fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    app.tabBars.buttons["Subscriptions"].tap()
+    let group = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Local profiles")).firstMatch
+    XCTAssertTrue(group.waitForExistence(timeout: 5))
+    group.tap()
+    let rename = app.buttons["Rename"]
+    reveal(rename, in: app)
+    XCTAssertTrue(rename.isEnabled)
+    rename.tap()
+    let nameField = app.alerts.textFields["Name"]
+    XCTAssertTrue(nameField.waitForExistence(timeout: 5))
+    replace(nameField, text: "Renamed group")
+    app.alerts.buttons["Save"].tap()
+    XCTAssertTrue(app.navigationBars["Renamed group"].waitForExistence(timeout: 5))
   }
 
   private func serverFilter(_ app: XCUIApplication, _ filter: String) {

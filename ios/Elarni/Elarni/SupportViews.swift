@@ -151,6 +151,8 @@ struct LogsView: View {
   @State private var loaded = false
   @State private var lines: [LogLine] = []
   @State private var after: Int64 = 0
+  static func pollKey(level: String, connected: Bool) -> String { "\(level)|\(connected)" }
+  static func shouldPoll(level: String) -> Bool { level != "none" }
   private static let names = ["none": String(localized: "Off"), "error": String(localized: "Error"), "warning": String(localized: "Warning"), "info": String(localized: "Info"), "debug": String(localized: "Debug")]
 
   var body: some View {
@@ -185,13 +187,17 @@ struct LogsView: View {
         ShareLink(item: shared) { Label("Share", systemImage: "square.and.arrow.up") }.disabled(lines.isEmpty)
       }
     }
-    .task(id: level) {
+    .task(id: Self.pollKey(level: level, connected: model.vpn.connected)) {
       if !loaded {
-        level = model.logLevel
+        let saved = model.logLevel
         loaded = true
+        if level != saved {
+          level = saved
+          return
+        }
       }
       await refresh()
-      guard level != "none" else { return }
+      guard Self.shouldPoll(level: level) else { return }
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
         guard !Task.isCancelled else { break }

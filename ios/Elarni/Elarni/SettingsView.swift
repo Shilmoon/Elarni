@@ -192,7 +192,7 @@ struct ConnectionEditor: View {
   @State private var editingDNS: RoutingProfile?
   @State private var advancedRoutesOpen = false
   init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
-  private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] {
+  static func switches(for kind: Kind) -> [WritableKeyPath<IOSTunnelSettings, Bool>] {
     switch kind {
     case .connection: [\.httpInboundEnabled, \.inboundAuthEnabled, \.allowLAN]
     case .dns: [\.resolveServer]
@@ -200,28 +200,44 @@ struct ConnectionEditor: View {
     case .advanced: [\.fragmentationEnabled, \.muxEnabled, \.sniffingEnabled, \.monitoringEnabled]
     }
   }
+  private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] { Self.switches(for: kind) }
   private var flipped: [Bool?] { switches.map { Optional(value[keyPath: $0]) } + [value.recordDiagnostics, value.hideVPNIcon] }
-  /// The saved settings with the switches flipped here and, with `typed`, what was typed or picked here.
-  private func merged(typed: Bool) -> IOSTunnelSettings {
-    var next = model.settings
-    func take<Value: Equatable>(_ key: WritableKeyPath<IOSTunnelSettings, Value>) { carry(key, from: value, since: base, to: &next) }
-    switches.forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon)
+  static func mergedSettings(kind: Kind, saved: IOSTunnelSettings, draft: IOSTunnelSettings, base: IOSTunnelSettings, typed: Bool) -> IOSTunnelSettings {
+    var next = saved
+    func take<Value: Equatable>(_ key: WritableKeyPath<IOSTunnelSettings, Value>) { carry(key, from: draft, since: base, to: &next) }
+    Self.switches(for: kind).forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon)
     guard typed else { return next }
     switch kind {
     case .connection: take(\.profilePreferredIP); take(\.preferredIP); take(\.socksPort); take(\.httpPort)
     case .dns: take(\.profileDNSMode)
-    case .routes: take(\.includedRoutes); take(\.excludedRoutes)
+    case .routes:
+      take(\.includedRoutes); take(\.excludedRoutes)
+      if next.includeAllNetworks || next.includedRoutes.contains(where: { $0.hasSuffix("/0") }) {
+        next.enforceRoutes = false
+      }
     case .advanced:
       take(\.fragmentPackets); take(\.fragmentLength); take(\.fragmentInterval); take(\.tlsFingerprint)
       take(\.idleTimeoutSeconds); take(\.tcpMaxConnections); take(\.udpMaxConnections)
     }
     return next
   }
+  /// The saved settings with the switches flipped here and, with `typed`, what was typed or picked here.
+  private func merged(typed: Bool) -> IOSTunnelSettings {
+    Self.mergedSettings(kind: kind, saved: model.settings, draft: value, base: base, typed: typed)
+  }
   private var dirty: Bool { merged(typed: true) != model.settings }
   private var valid: Bool { (try? merged(typed: true).validate()) != nil }
   private func save(leaving: Bool) {
     let next = merged(typed: true), sent = value
-    model.launchShown { try await model.saveSettings(next); base = sent; if !inline && !leaving { dismiss() } }
+    model.launchShown {
+      try await model.saveSettings(next)
+      base = sent
+      if kind == .routes && next.enforceRoutes != sent.enforceRoutes {
+        value.enforceRoutes = next.enforceRoutes
+        base.enforceRoutes = next.enforceRoutes
+      }
+      if !inline && !leaving { dismiss() }
+    }
   }
   /// The flipped switches alone, once they have been left alone for the pause; a refused one goes back.
   private func saveSwitches() {
@@ -254,12 +270,11 @@ struct ConnectionEditor: View {
     }
     Section {
       DisclosureGroup("Advanced network routes", isExpanded: $advancedRoutesOpen) {
-        Toggle("Enforce tunnel routes", isOn: $value.enforceRoutes)
+        Toggle("Enforce tunnel routes", isOn: Binding(get: { enforceRoutesBlocked ? false : value.enforceRoutes }, set: { value.enforceRoutes = $0 }))
           .disabled(enforceRoutesBlocked)
         Toggle("Hide VPN icon", isOn: Binding(get: { value.hideVPNIcon == true }, set: { value.hideVPNIcon = $0 ? true : nil }))
           .accessibilityIdentifier("hideVPNIcon")
         LinesEditor(title: "Included routes", text: Binding(get: { value.includedRoutes.joined(separator: "\n") }, set: { value.includedRoutes = lines($0) }))
-          .onChange(of: value.includedRoutes) { _, routes in if routes.contains(where: { $0.hasSuffix("/0") }) { value.enforceRoutes = false } }
         LinesEditor(title: "Excluded routes", text: Binding(get: { value.excludedRoutes.joined(separator: "\n") }, set: { value.excludedRoutes = lines($0) }))
       }
     } footer: {
