@@ -320,16 +320,21 @@ struct RoutingEditor: View {
     .textInputAutocapitalization(.never).autocorrectionDisabled()
     Section {
       ForEach($draft.hosts) { $entry in
-        HStack(spacing: 8) {
-          TextField("Hostname", text: $entry.host)
-          TextField("IPv4 or IPv6 address", text: $entry.address)
+        HStack(alignment: .center, spacing: 8) {
+          VStack(alignment: .leading, spacing: 6) {
+            InlineField(title: "Hostname", prompt: "example.com", text: $entry.host)
+            InlineField(title: "Address", prompt: "IPv4 or IPv6", text: $entry.address)
+          }
           Button { draft.hosts.removeAll { $0.id == entry.id } } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(AppPalette.secondary) }
-            .buttonStyle(.borderless).accessibilityLabel(Text("Remove host"))
+            .buttonStyle(.borderless).frame(minWidth: 44, minHeight: 44).accessibilityLabel(Text("Remove host"))
         }
       }
       AppActionRow("Add DNS host", systemImage: "plus") { draft.hosts.append(DNSHostDraft(host: "", address: "")) }
     } header: {
-      HStack(spacing: 6) { Text("Fixed addresses"); Text("answered without a lookup").foregroundStyle(AppPalette.secondary) }.textCase(nil)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 6) { Text("Fixed addresses"); Text("answered without a lookup").foregroundStyle(AppPalette.secondary) }
+        VStack(alignment: .leading, spacing: 2) { Text("Fixed addresses"); Text("answered without a lookup").foregroundStyle(AppPalette.secondary) }
+      }.textCase(nil)
     }
     .textInputAutocapitalization(.never).autocorrectionDisabled()
     Section {

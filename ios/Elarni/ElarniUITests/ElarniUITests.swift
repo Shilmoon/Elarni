@@ -1069,6 +1069,72 @@ final class ElarniUITests: XCTestCase {
     XCTAssertFalse(app.buttons["rail.0"].exists)
   }
 
+  @MainActor
+  func testAuditInactiveControlsAndLabels() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    func shot(_ name: String) {
+      let image = XCTAttachment(screenshot: app.screenshot()); image.name = name; image.lifetime = .keepAlways; add(image)
+    }
+
+    // Empty Home disables the server filter control.
+    XCTAssertTrue(app.staticTexts["Get connected in three steps"].waitForExistence(timeout: 10))
+    let filter = app.segmentedControls["serverFilter"]
+    if filter.exists { XCTAssertFalse(filter.isEnabled) }
+    shot("audit-home-empty")
+
+    // Empty Routing shows the empty state above dimmed path steps.
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(app.staticTexts["Your routing, your choice"].waitForExistence(timeout: 5))
+    shot("audit-routing-empty")
+
+    // Connection recovery keeps its navigation title and disables enabling without a server.
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "General")
+    let recovery = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Connection recovery")).firstMatch
+    reveal(recovery, in: app)
+    recovery.tap()
+    XCTAssertTrue(app.navigationBars["Connection recovery"].waitForExistence(timeout: 10))
+    let recoverySwitch = app.switches["recoveryEnabled"]
+    XCTAssertTrue(recoverySwitch.waitForExistence(timeout: 5))
+    XCTAssertFalse(recoverySwitch.isEnabled)
+    XCTAssertTrue(app.staticTexts["Select a server on Home before turning on connection recovery."].waitForExistence(timeout: 5))
+    shot("audit-recovery-empty")
+    app.navigationBars["Connection recovery"].buttons.firstMatch.tap()
+    XCTAssertTrue(app.navigationBars["General"].waitForExistence(timeout: 5))
+
+    // Apps & routes disables Enforce tunnel routes while default /0 routes are active.
+    settingsCategory(app, "Apps & routes")
+    app.buttons["Advanced network routes"].tap()
+    let enforce = app.switches["Enforce tunnel routes"]
+    reveal(enforce, in: app)
+    XCTAssertFalse(enforce.isEnabled)
+    shot("audit-apps-routes")
+
+    // Advanced shows labeled fragmentation fields and a single-line Idle timeout picker.
+    settingsCategory(app, "Advanced")
+    let frag = app.switches["Fragmentation"]
+    reveal(frag, in: app)
+    frag.switches.firstMatch.tap()
+    XCTAssertTrue(app.textFields["Packets"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.textFields["Length range"].exists)
+    XCTAssertTrue(app.textFields["Interval range (ms)"].exists)
+    shot("audit-advanced")
+
+    // Server tests disables Expected response body when HTTP method is HEAD.
+    settingsCategory(app, "Server tests")
+    let method = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Proxy GET")).firstMatch
+    reveal(method, in: app)
+    method.tap()
+    menuChoice(app, "Proxy HEAD", forward: true)
+    let body = app.textFields["Expected response body"]
+    reveal(body, in: app)
+    XCTAssertFalse(body.isEnabled)
+    shot("audit-server-tests-head")
+  }
+
   private func serverFilter(_ app: XCUIApplication, _ filter: String) {
     let segment = app.segmentedControls.buttons[filter]
     if segment.exists { segment.tap() }

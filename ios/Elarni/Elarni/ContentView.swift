@@ -253,8 +253,12 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 8) {
           // The filters take the place of a "Servers" title, which VoiceOver still reads.
           HStack(spacing: 8) {
-            if dynamicTypeSize.isAccessibilitySize { serverFilter.pickerStyle(.menu); Spacer() }
-            else { serverFilter.pickerStyle(.segmented) }
+            if dynamicTypeSize.isAccessibilitySize {
+              serverFilter.pickerStyle(.menu).disabled(model.nodes.isEmpty).opacity(model.nodes.isEmpty ? 0.45 : 1)
+              Spacer()
+            } else {
+              serverFilter.pickerStyle(.segmented).disabled(model.nodes.isEmpty).opacity(model.nodes.isEmpty ? 0.45 : 1)
+            }
             Button { model.testServers(shown) } label: {
               Image(systemName: "waveform.path.ecg").frame(width: 44, height: 44)
             }.buttonStyle(.plain).accessibilityLabel("Test visible servers").disabled(model.busy || shown.isEmpty)
@@ -539,6 +543,8 @@ struct ServerDetailView: View {
             AppActionRow(local ? String(localized: "Delete server") : String(localized: "Hide server"), systemImage: local ? "trash" : "eye.slash", role: .destructive) { deleting = true }
           }
         }.disabled(model.busy)
+      } else {
+        AppEmptyState(title: "Server unavailable", systemImage: "server.rack", message: "This server is no longer in your list.")
       }
     }
     .alert("Rename server", isPresented: $renaming) {

@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iOS: dimmed inactive Routing steps when no profile is active, removed duplicate profile error text in the Routing picker, disabled inactive filters, pickers, recovery enablement, HEAD response body, and conflicting Enforce tunnel routes, fixed the Connection recovery navigation bar title, labeled fragmentation and custom-check/DNS host fields, added deleted-item and empty-list states, and fixed Logs off-state wording and polling.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
 ## 0.7.0 - 2026-12-08
