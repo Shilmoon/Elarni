@@ -6,7 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
-- Windows VPN mode now delivers substantially higher multi-stream download and upload throughput by raising the core's Windows `GOMAXPROCS` cap from 2 to 6, decoupling Wintun reads from parallel writes, packing full jumbo-MTU TCP segments directly into the Wintun ring with a 2 MiB window and lazy bulk downlink pipelining, and batching buffered steady-state Vision TLS reads.
+- Windows VPN mode now delivers substantially higher multi-stream download and upload throughput by raising the core's Windows `GOMAXPROCS` cap from 2 to 4, decoupling Wintun reads from parallel writes, packing full jumbo-MTU TCP segments directly into the Wintun ring with a 2 MiB window and lazy bulk downlink pipelining, and batching buffered steady-state Vision TLS reads.
 
 ### Fixed
 
