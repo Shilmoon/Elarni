@@ -139,4 +139,44 @@ class UiLabelsTest {
         assertEquals(listOf("vless", "ws", "tls"), protocolParts(node("vless", "ws", "tls")))
         assertEquals(listOf("tuic", "QUIC", "TLS"), protocolParts(node("tuic", "raw")))
     }
+
+    @Test fun errorMessageResSeparatesInvalidInputFromUnsupportedProfileAndMapsInvalidTarget() {
+        assertEquals(R.string.this_profile_could_not_be_imported, errorMessageRes("unsupported_profile"))
+        assertEquals(R.string.check_the_entered_value_and_try_again, errorMessageRes("invalid_input"))
+        assertNotEquals(errorMessageRes("unsupported_profile"), errorMessageRes("invalid_input"))
+        assertEquals(R.string.check_the_entered_host_or_address, errorMessageRes("invalid_target"))
+        assertEquals(R.string.this_approval_expired_or_the_catalog, errorMessageRes("approval_expired"))
+        assertNull(errorMessageRes("unknown_future_error"))
+    }
+
+    @Test fun nameValidationErrorResMapsBlankControlAndOversizedNames() {
+        assertEquals(R.string.enter_a_name, nameValidationErrorRes(""))
+        assertEquals(R.string.enter_a_name, nameValidationErrorRes("   "))
+        assertEquals(R.string.name_contains_invalid_characters, nameValidationErrorRes("Server\t1"))
+        assertEquals(R.string.name_too_long, nameValidationErrorRes("a".repeat(1025)))
+        assertNull(nameValidationErrorRes("My Server"))
+    }
+
+    @Test fun toggledRouteAssignmentUnassignsWhenAlreadyAssignedAndRoutingShownTracksSubscriptionId() {
+        assertEquals("", toggledRouteAssignment("route-1", "route-1"))
+        assertEquals("route-1", toggledRouteAssignment("route-2", "route-1"))
+        assertEquals("route-1", toggledRouteAssignment("", "route-1"))
+
+        val catalog = Catalog(obj(
+            "selectedNodeId" to "n1",
+            "subscriptions" to org.json.JSONArray(listOf(obj("id" to "s1", "name" to "Main", "nodes" to org.json.JSONArray(listOf(obj("id" to "n1", "name" to "DE")))))),
+            "profiles" to org.json.JSONArray(listOf(obj("id" to "r1", "name" to "Custom", "enabled" to true))),
+            "assignments" to obj("s1" to "r1"),
+        ))
+        val before = RoutingShown(catalog, "")
+        assertEquals("s1", before.subscriptionId)
+        assertEquals("r1", before.assignedId)
+        assertEquals("r1", before.shown?.string("id"))
+
+        catalog.assignRouting("s1", null)
+        val after = RoutingShown(catalog, "")
+        assertEquals("s1", after.subscriptionId)
+        assertNull(after.assignedId)
+        assertNull(after.shown)
+    }
 }

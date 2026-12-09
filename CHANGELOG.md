@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: added routing profile unassignment on the Routing tab and Profile details, combined managed domain list and geofile refresh from the Routing tab, managed list reordering in the routing rules editor, Import actions on the Subscriptions tab and empty state, file import for per-app `.json` profiles, automatic dismissal of expired approval dialogs, staying on Home when re-importing a duplicate server, inline validation for server/subscription rename dialogs, and clear localized error messages for invalid input and fallback host targets.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

@@ -123,6 +123,12 @@ class Repository(private val app: ElarniApplication) {
      *  episode, are due ([Automation.clock] seconds); a null is none. */
     data class TickView(val inFront: Boolean = false, val running: Boolean = true, val connection: String = "connected", val pending: Boolean = false,
         val troubled: Boolean = false, val online: Boolean = true, val sleeping: Boolean = false, val exhausted: Boolean = false, val due: List<Double?> = emptyList())
+    /** A subscription's review ([command] empty) records whether its subscription was being [added], absent from the applied
+     *  catalog when it was asked, and whether the user's import asked it ([explicitImport], D-6). */
+    internal data class Approval(val token: String, val base: Long, val expires: Double, val candidate: Catalog, val warning: JSONObject,
+        val command: String = "", val args: JSONObject = JSONObject(), val added: Boolean = false, val explicitImport: Boolean = false)
+    /** Paused state when a combined routing refresh hits a [ResourceReview]; [resumeArgs] carries progress across approval. */
+    internal data class RoutingRefreshPause(val review: ResourceReview, val resumeArgs: JSONObject)
     companion object {
         /** The codes a saved catalog that cannot be read fails with. */
         val unreadable = setOf("storage_corrupt", "storage_locked")
@@ -217,6 +223,74 @@ class Repository(private val app: ElarniApplication) {
         /** Milliseconds [awaitTick] waits for [pauseSeconds], capped at [maxWaitMs]. */
         fun tickWaitMs(pauseSeconds: Double, maxWaitMs: Long = Long.MAX_VALUE): Long =
             minOf((pauseSeconds * 1000).toLong(), maxWaitMs).coerceAtLeast(0L)
+
+        /** Consumes [current] for an approval command. Clears it (via [clear]) whether valid or expired/mismatched so an
+         *  expired approval dialog never stays stuck; calls [onExpired] before throwing `approval_expired`. */
+        internal fun takeApproval(
+            current: Approval?,
+            isResource: Boolean,
+            token: String,
+            revision: Long,
+            time: Double,
+            clear: () -> Unit,
+            onExpired: () -> Unit = {},
+        ): Approval {
+            val value = current ?: throw AppFailure("approval_expired")
+            val valid = (if (isResource) value.command.isNotEmpty() else value.command.isEmpty()) &&
+                value.token == token &&
+                (!isResource || value.base == revision) &&
+                value.expires >= time
+            clear()
+            if (!valid) {
+                onExpired()
+                throw AppFailure("approval_expired")
+            }
+            return value
+        }
+
+        /** Signature used by [publish] to decide whether [AppState] changed and must be republished. */
+        internal fun publishSignature(
+            loading: Boolean,
+            edits: Long,
+            approvalWarning: JSONObject?,
+            automationStatus: String,
+            whitelist: Boolean,
+            connection: String,
+            trafficState: String?,
+            privateDnsHost: String?,
+        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost).joinToString("\u0000")
+
+        /** Runs a routing profile's managed domain list refresh (when [hasManaged] and not yet completed) followed by geofile
+         *  refresh. Returns a [RoutingRefreshPause] if either step requires approval so resuming continues cleanly. */
+        internal fun runRoutingRefresh(
+            hasManaged: Boolean,
+            args: JSONObject,
+            refreshManaged: () -> Unit,
+            refreshGeofiles: () -> Unit,
+        ): RoutingRefreshPause? {
+            var nextArgs = args
+            if (hasManaged && !nextArgs.optBoolean("managedDone")) {
+                try { refreshManaged() }
+                catch (review: ResourceReview) { return RoutingRefreshPause(review, nextArgs) }
+                nextArgs = nextArgs.copy().put("managedDone", true)
+            }
+            return try { refreshGeofiles(); null }
+            catch (review: ResourceReview) { RoutingRefreshPause(review, nextArgs) }
+        }
+
+        /** Strips line breaks from single-line name inputs (such as pasted multiline text). */
+        internal fun singleLineName(text: String): String = text.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
+
+        /** Validation problem code for a server or subscription name, or null when valid (matching [name]). */
+        internal fun nameProblem(text: String): String? {
+            val trimmed = text.trim()
+            return when {
+                trimmed.isEmpty() -> "empty"
+                trimmed.length > 1024 -> "too_long"
+                trimmed.any(Char::isISOControl) -> "control"
+                else -> null
+            }
+        }
     }
     private var automation = Automation(JSONObject())
     private val probeStarts = ProbeStarts()
@@ -233,10 +307,6 @@ class Repository(private val app: ElarniApplication) {
     /** Counts changes to [catalog], so that publishing copies it only when it changed. */
     private var edits = 0L
     private var copied = -1L
-    /** A subscription's review ([command] empty) records whether its subscription was being [added], absent from the applied
-     *  catalog when it was asked, and whether the user's import asked it ([explicitImport], D-6). */
-    private data class Approval(val token: String, val base: Long, val expires: Double, val candidate: Catalog, val warning: JSONObject,
-        val command: String = "", val args: JSONObject = JSONObject(), val added: Boolean = false, val explicitImport: Boolean = false)
     private val mutable = MutableStateFlow(AppState())
     val state = mutable.asStateFlow()
     private val ready = CompletableDeferred<Unit>()
@@ -371,8 +441,8 @@ class Repository(private val app: ElarniApplication) {
     private fun publish(loading: Boolean = mutable.value.loading) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
         // catalog, recompose the UI or repost the tile and notification.
-        val signature = listOf(loading, edits, approval?.warning, automation.status, automation.whitelist,
-            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost).joinToString("\u0000")
+        val signature = publishSignature(loading, edits, approval?.warning, automation.status, automation.whitelist,
+            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost)
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
@@ -907,16 +977,23 @@ class Repository(private val app: ElarniApplication) {
             "read" -> return catalog.data.copy()
             "reject" -> { approval = null; retireAssets(); return JSONObject() }
             "approveResource" -> {
-                val value = approval ?: throw AppFailure("approval_expired")
-                if (value.command.isEmpty() || value.token != args.string("token") || value.base != revision || value.expires < now()) throw AppFailure("approval_expired")
+                val value = takeApproval(approval, isResource = true, token = args.string("token"), revision = revision, time = now(),
+                    clear = { approval = null }, onExpired = ::retireAssets)
                 val candidate = value.candidate.copy()
                 val route = candidate.route(value.warning.getString("routeId"))
                 route.put("approvedResources", route.mapObject("approvedResources").put(value.warning.getString("resourceURL"), value.warning.getJSONArray("chain")))
-                approval = null
                 try {
                     when (value.command) {
                         "refreshManaged" -> candidate.refreshManaged(value.args.getString("id"), value.args.string("sourceId"))
                         "refreshGeofiles" -> assets.prepare(candidate, value.args.getString("id"), true, value.args.string("kind"))
+                        "refreshRouting" -> {
+                            val routeId = value.args.getString("id")
+                            val hasManaged = candidate.route(routeId).mapObject("profile").objects("ManagedSources").isNotEmpty()
+                            runRoutingRefresh(hasManaged, value.args, { candidate.refreshManaged(routeId) }, { assets.prepare(candidate, routeId, refresh = true) })?.let { pause ->
+                                check(generation)
+                                return challengeResource(pause.review, value.command, pause.resumeArgs)
+                            }
+                        }
                         "prepareConnection" -> {
                             val target = candidate.routeFor(candidate.selected) ?: throw AppFailure("not_found")
                             if (target.mapObject("profile").objects("ManagedSources").isNotEmpty()) candidate.refreshManaged(target.getString("id"))
@@ -928,7 +1005,7 @@ class Repository(private val app: ElarniApplication) {
                             assets.prepare(candidate, target.getString("id"))
                         }
                     }
-                } catch (review: ResourceReview) { return challengeResource(review, value.command, value.args) }
+                } catch (review: ResourceReview) { check(generation); return challengeResource(review, value.command, value.args) }
                 val result = apply(candidate, generation)
                 if (value.command == "prepareConnection") result.put("reconnectAfterReview", true)
                 return result
@@ -1032,17 +1109,16 @@ class Repository(private val app: ElarniApplication) {
             }
             "refresh" -> return publishRefresh(id, candidate, generation, manual) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty)) }
             "approveSource" -> {
-                val value = approval ?: throw AppFailure("approval_expired")
                 // A subscription's review runs its refresh again on the catalog as it is now, so the refreshes of other
                 // subscriptions meanwhile do not expire it (D-2).
-                if (value.command.isNotEmpty() || value.token != args.string("token") || value.expires < now()) throw AppFailure("approval_expired")
-                approval = null
+                val value = takeApproval(approval, isResource = false, token = args.string("token"), revision = revision, time = now(),
+                    clear = { approval = null }, onExpired = ::retireAssets)
                 val sourceId = value.warning.getString("subscriptionId")
                 val approved = catalog.copy()
                 // A subscription an import is adding is in the review's candidate only. One that was stored when the review was
                 // asked and is gone since, deleted or replaced by a restore, stays gone.
                 if (approved.sources.none { it.string("id") == sourceId }) {
-                    if (!value.added) throw AppFailure("approval_expired")
+                    if (!value.added) { retireAssets(); throw AppFailure("approval_expired") }
                     approved.putSource(value.candidate.source(sourceId).copy())
                 }
                 // The approved answer continues what asked for it: the user's import selects a server when none is (D-6); a
@@ -1170,6 +1246,13 @@ class Repository(private val app: ElarniApplication) {
             }
             "refreshManaged" -> candidate.refreshManaged(id, args.string("sourceId"))
             "refreshGeofiles" -> assets.prepare(candidate, id, refresh = true, only = args.string("kind"))
+            "refreshRouting" -> {
+                val hasManaged = candidate.route(id).mapObject("profile").objects("ManagedSources").isNotEmpty()
+                runRoutingRefresh(hasManaged, args, { candidate.refreshManaged(id) }, { assets.prepare(candidate, id, refresh = true) })?.let { pause ->
+                    check(generation)
+                    return challengeResource(pause.review, "refreshRouting", pause.resumeArgs)
+                }
+            }
             "restore" -> {
                 // A restore clears the connection intent, which a running VPN would then outlive; as on desktop, disconnect first.
                 if (mutable.value.connection in listOf("connected", "connecting", "paused", "disconnecting")) throw AppFailure("disconnect_first")
@@ -1229,7 +1312,7 @@ class Repository(private val app: ElarniApplication) {
         approval = Approval(token, revision, now() + 300, review.catalog.copy(), warning, command, args.copy())
         publish(); return obj("warning" to warning)
     }
-    private fun name(text: String) = text.trim().takeIf { it.isNotEmpty() && it.length <= 1024 && it.none(Char::isISOControl) } ?: throw AppFailure("invalid_input")
+    private fun name(text: String) = text.trim().takeIf { nameProblem(it) == null } ?: throw AppFailure("invalid_input")
     /** The installed apps the per-app editor lists, read without the lock: a refresh or a Connect that holds it kept the
      *  editor on "Loading app list…", and a Connect or Stop waited behind this scan of every app's label. [listed] are the
      *  packages of the catalog the editor shows, as nothing of [catalog] is read outside the lock. The "apps" command reads
