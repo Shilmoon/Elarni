@@ -288,6 +288,7 @@ private val LocalReselect = compositionLocalOf { 0 }
     var tabs by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
     // The routing profile the Routing tab shows when it is not the one in use; empty shows that one.
     var routingViewed by rememberSaveable { mutableStateOf("") }
+    var perAppSheet by rememberSaveable { mutableStateOf("") }
     var reselect by remember { mutableIntStateOf(0) }
     val screenStates = rememberSaveableStateHolder()
     var confirmation by remember { mutableStateOf<Confirmation?>(null) }
@@ -317,6 +318,7 @@ private val LocalReselect = compositionLocalOf { 0 }
             "nodeConfig" -> listOf("node-config-$id")
             else -> emptyList()
         }
+        if (detail == "perApp") perAppSheet = ""
         screenStates.removeState("$page/$detail/$id")
         activity.interaction.discardDrafts(prefixes)
         val previous = history.lastOrNull()?.let(::JSONObject)
@@ -432,6 +434,18 @@ private val LocalReselect = compositionLocalOf { 0 }
                                     RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 }
                                 if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy) { RouteIcon("image", tr(R.string.choose_qr_image), MaterialTheme.colorScheme.primary) }
+                                if (detail == "perApp") {
+                                    var open by remember { mutableStateOf(false) }
+                                    Box {
+                                        IconButton({ open = true }, Modifier.testTag("per-app-menu")) { RouteIcon("more", tr(R.string.actions_for, tr(R.string.per_app_routing))) }
+                                        AppMenu(open, { open = false }) {
+                                            DropdownMenuItem({ Text(tr(R.string.recent_connections)) }, { open = false; perAppSheet = "connections" },
+                                                Modifier.testTag("per-app-connections"), enabled = !state.busy)
+                                            DropdownMenuItem({ Text(tr(R.string.package_profile_tools)) }, { open = false; perAppSheet = "tools" },
+                                                Modifier.testTag("per-app-tools"), enabled = !state.busy)
+                                        }
+                                    }
+                                }
                                 // The routing editor saves from the top bar, as its pages scroll under it.
                                 if (detail == "route" || detail == "routeDNS") TextButton({ activity.interaction.editorSave?.invoke() }, enabled = !state.busy,
                                     modifier = Modifier.testTag("routing-editor-save")) { Text(tr(R.string.save), fontWeight = FontWeight.SemiBold) }
@@ -461,7 +475,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 "routeJSON" -> RoutingJsonEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
                                 "routeDetail" -> RoutingDetailScreen(catalog, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
                                 // Each server with its subscription's name, read once per catalog (Catalog.targetServerList).
-                                "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity) { back() }
+                                "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity, perAppSheet, { perAppSheet = "" }) { back() }
                                 "automation" -> AutomationEditor(catalog, state.busy, activity) { back() }
                                 "trustedWiFi" -> TrustedWiFiEditor(catalog, state.busy, activity)
                                 "settingsEditor" -> SettingsEditor(catalog, id, state.busy, activity, { destination, target -> leave("open $destination $target") }, { leave("tab home") }) { back() }

@@ -175,12 +175,22 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 /** A row of choices with one chosen, such as DoH | UDP. A longer label ("Дополнительно" on a phone) fits by narrower
  *  padding, then by a smaller size down to 12 sp, before it is cut. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun <T> Segments(choices: List<Pair<T, String>>, selected: T?, enabled: Boolean, tag: String, modifier: Modifier = Modifier, pick: (T) -> Unit) {
+@Composable internal fun <T> Segments(
+    choices: List<Pair<T, String>>,
+    selected: T?,
+    enabled: Boolean,
+    tag: String,
+    modifier: Modifier = Modifier,
+    descriptions: Map<T, String> = emptyMap(),
+    pick: (T) -> Unit,
+) {
     val largest = MaterialTheme.typography.labelLarge.fontSize
     SingleChoiceSegmentedButtonRow(modifier.heightIn(min = 48.dp)) {
         choices.forEachIndexed { index, (value, label) ->
+            val description = descriptions[value]
             SegmentedButton(selected = value == selected, onClick = { if (value != selected) pick(value) }, enabled = enabled, shape = SegmentedButtonDefaults.itemShape(index, choices.size),
-                modifier = Modifier.testTag("$tag:$value"), contentPadding = PaddingValues(horizontal = 4.dp), icon = {}) {
+                modifier = Modifier.testTag("$tag:$value").then(if (description == null) Modifier else Modifier.semantics { contentDescription = description }),
+                contentPadding = PaddingValues(horizontal = 4.dp), icon = {}) {
                 Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, autoSize = TextAutoSize.StepBased(12.sp, largest, 0.5.sp))
             }
         }
@@ -513,7 +523,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             TextButton({ replace(suggestion) }, Modifier.testTag("routing-chip-use-domain"), enabled = !busy) { Text(tr(R.string.use_rule, suggestion)) }
         }
         overlap?.let { OverlapBox(it, nameOf) }
-        Segments(PathAction.entries.map { it to actionName(it) }, action, !busy, "routing-chip-move", Modifier.fillMaxWidth(), move)
+        Segments(PathAction.entries.map { it to actionName(it) }, action, !busy, "routing-chip-move", Modifier.fillMaxWidth(), pick = move)
         TextButton(remove, Modifier.testTag("routing-chip-remove"), enabled = !busy, colors = ButtonDefaults.textButtonColors(contentColor = scheme.error)) { Text(tr(R.string.remove)) }
     }
 }

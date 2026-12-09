@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- Android's Per-app routing page now uses a three-segment mode switch with a live summary card and a single grouped list of apps, moving search, presets, and Recent connections into an Add apps bottom sheet and Package & profile tools into a top-bar menu; the Routing tab also dims the steps beneath "No routing profiles" while keeping Network routes and Apps clickable.
+
 ### Fixed
 
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
