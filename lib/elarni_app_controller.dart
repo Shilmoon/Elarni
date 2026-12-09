@@ -1134,8 +1134,21 @@ extension _HomeController on _ElarniHomeState {
       }
     }
     final draft = _perAppDraft;
-    if (_routingTab != 1) return true;
-    if (draft == null || !draft.dirty) return true;
+    if (_routingTab != 1 || draft == null) return true;
+    if (draft.hasUnsavedTextEdit) {
+      if (forQuit) widget.quitGate?.confirming = true;
+      try {
+        final discard = await _confirmRouting(
+          l10n.discardRoutingChanges,
+          l10n.discardRoutingChangesMessage(l10n.perAppRouting),
+          l10n.discard,
+        );
+        if (!discard) return false;
+      } finally {
+        if (forQuit) widget.quitGate?.confirming = false;
+      }
+    }
+    if (!draft.dirty) return true;
     return await draft.save?.call() ?? true;
   }
 

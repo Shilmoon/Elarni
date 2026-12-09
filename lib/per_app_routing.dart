@@ -670,7 +670,7 @@ class PerAppRoutingDraft {
 
   late TunnelSettings settings;
   TunnelSettings _saved;
-  String search = '', input = '';
+  String search = '', input = '', inputOpened = '';
   _AppView view = _AppView.selected;
   bool toolsExpanded = false;
 
@@ -696,7 +696,15 @@ class PerAppRoutingDraft {
 
   void resetView() {
     view = _AppView.selected;
+    input = '';
+    inputOpened = '';
   }
+
+  /// Whether an open text editor sub-view (`rules` or `paste`) has edits that
+  /// have not been applied to the draft yet.
+  bool get hasUnsavedTextEdit =>
+      (view == _AppView.rules || view == _AppView.paste) &&
+      input != inputOpened;
 
   void reset(TunnelSettings saved) {
     _noteTargets(_saved, saved);
@@ -2013,7 +2021,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final data = await Clipboard.getData('text/plain');
     if (!mounted) return;
     setState(() {
-      input.text = data?.text ?? '';
+      final pasted = data?.text ?? '';
+      draft.inputOpened = pasted;
+      input.text = pasted;
       view = _AppView.paste;
     });
   });
@@ -2941,7 +2951,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   TextButton(
                     onPressed: enabled
                         ? () {
-                            input.text = selections.join('\n');
+                            final opened = selections.join('\n');
+                            draft.inputOpened = opened;
+                            input.text = opened;
                             _show(_AppView.rules);
                           }
                         : null,

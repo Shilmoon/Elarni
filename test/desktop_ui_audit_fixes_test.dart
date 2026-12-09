@@ -7,6 +7,7 @@ import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'elarni_app_test.dart'
@@ -153,6 +154,70 @@ void main() {
         find.byKey(const Key('network-routes-needs-vpn-mode')),
         findsOneWidget,
       );
+      for (final label in ['Included routes', 'Excluded routes']) {
+        final tile = find.ancestor(
+          of: find.text(label),
+          matching: find.byType(ElarniSelectTile),
+        );
+        expect(tester.widget<ElarniSelectTile>(tile).onTap, isNull);
+        expect(
+          tester
+              .widget<OutlinedButton>(
+                find.descendant(
+                  of: tile,
+                  matching: find.byType(OutlinedButton),
+                ),
+              )
+              .onPressed,
+          isNull,
+        );
+      }
+      for (final label in [
+        'Enforce tunnel routes',
+        'Include all networks',
+        'Compatibility route exclusions',
+      ]) {
+        final sw = find.ancestor(
+          of: find.text(label),
+          matching: find.byType(ElarniSwitchTile),
+        );
+        expect(tester.widget<ElarniSwitchTile>(sw).onChanged, isNull);
+      }
+
+      // Switching to System-wide VPN re-enables route lists and switches.
+      final vpnControl = FakeTunnelControl()
+        ..settings = const TunnelSettings(xrayTunEnabled: true);
+      await tester.pumpWidget(
+        ElarniApp(
+          key: const ValueKey('vpn-app'),
+          tunnelControl: vpnControl,
+          windows: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await openNetworkRoutes(tester);
+      expect(
+        find.byKey(const Key('network-routes-needs-vpn-mode')),
+        findsNothing,
+      );
+      for (final label in ['Included routes', 'Excluded routes']) {
+        final tile = find.ancestor(
+          of: find.text(label),
+          matching: find.byType(ElarniSelectTile),
+        );
+        expect(tester.widget<ElarniSelectTile>(tile).onTap, isNotNull);
+      }
+      for (final label in [
+        'Enforce tunnel routes',
+        'Include all networks',
+        'Compatibility route exclusions',
+      ]) {
+        final sw = find.ancestor(
+          of: find.text(label),
+          matching: find.byType(ElarniSwitchTile),
+        );
+        expect(tester.widget<ElarniSwitchTile>(sw).onChanged, isNotNull);
+      }
     },
   );
 
@@ -264,4 +329,100 @@ void main() {
     // Turned-off profile still allows editing Step 3 Rules.
     expect(find.byKey(const Key('routing-edit-rules')), findsOneWidget);
   });
+
+  testWidgets(
+    'Leaving Per-app Edit executable rules with unsaved text asks and keeps text on cancel',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      desktopPreferences(tester);
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['chrome.exe'],
+        );
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      await openPerAppRouting(tester);
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('per-app-tools')));
+      await tester.tap(find.byKey(const Key('per-app-tools')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Edit executable rules'));
+      await tester.tap(find.text('Edit executable rules'));
+      await tester.pumpAndSettle();
+
+      final field = find.byType(TextField).last;
+      await tester.enterText(field, 'chrome.exe\nfirefox.exe');
+      await tester.pump();
+
+      // Attempt sidebar navigation -> prompts to discard -> Cancel keeps text.
+      await tester.tap(find.byKey(const Key('nav-home')));
+      await tester.pumpAndSettle();
+      expect(find.text('Discard changes?'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(field).controller!.text,
+        'chrome.exe\nfirefox.exe',
+      );
+    },
+  );
+
+  testWidgets(
+    'Leaving Per-app Paste routing profile with unsaved text asks and keeps text on cancel',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      desktopPreferences(tester);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async => call.method == 'Clipboard.getData'
+            ? {'text': '{"mode":"bypass","apps":[]}'}
+            : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['chrome.exe'],
+        );
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      await openPerAppRouting(tester);
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('per-app-tools')));
+      await tester.tap(find.byKey(const Key('per-app-tools')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Paste routing profile'));
+      await tester.tap(find.text('Paste routing profile'));
+      await tester.pumpAndSettle();
+      expect(find.text('Routing profile JSON'), findsOneWidget);
+
+      final field = find.byType(TextField).last;
+      await tester.enterText(field, '{"mode":"bypass","apps":["custom.exe"]}');
+      await tester.pump();
+
+      // Attempt navigation via Routing sidebar item -> prompts -> Cancel keeps text.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+      expect(find.text('Discard changes?'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(field).controller!.text,
+        '{"mode":"bypass","apps":["custom.exe"]}',
+      );
+    },
+  );
 }

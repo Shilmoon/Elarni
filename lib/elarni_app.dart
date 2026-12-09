@@ -935,7 +935,9 @@ class _ElarniHomeState extends State<ElarniHome> {
     }
     _perAppDraft?.rebase(perAppSettings);
     final routes = _withRouteChecks(_settings);
-    final routesEditable = !_busy && _settingsLoaded;
+    final routesInactive =
+        widget.desktopCore && _settingsLoaded && !_settings.xrayTunEnabled;
+    final routesEditable = !_busy && _settingsLoaded && !routesInactive;
     const routeRowPadding = EdgeInsets.symmetric(horizontal: 4);
     Widget routeToggle(
       String title,
@@ -1075,8 +1077,6 @@ class _ElarniHomeState extends State<ElarniHome> {
       },
     );
     Widget networkRoutes() {
-      final routesInactive =
-          widget.desktopCore && _settingsLoaded && !_settings.xrayTunEnabled;
       final warnTone = statusToneColors(context, StatusTone.warning);
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
