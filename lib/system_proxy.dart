@@ -427,16 +427,25 @@ final class WindowsSystemProxy implements SystemProxy {
     _set(nullptr, _refresh, nullptr, 0);
   }
 
-  // WinINet matches text, not address ranges: one entry for each second
-  // number of a range. A name stands for itself; the star takes what is
-  // under it.
+  // Never emit prefix wildcards such as `10.*` or `192.168.*`: WinINet and
+  // Chromium evaluate them as hostname patterns, which also match public
+  // domains like `10.attacker.example` and bypass both the proxy and the
+  // failed-state System Proxy kill switch.
+  //
+  // CIDR ranges match only IP literals in Chromium, Edge, Firefox, Electron,
+  // Go and curl; `127.0.0.1` and `[::1]` keep exact loopback addresses direct
+  // in WinINet/WinHTTP without wildcard matching; `<local>` keeps unqualified
+  // intranet names direct.
   static String _bypassText(List<String> direct) => [
     'localhost',
-    '127.*',
-    '10.*',
-    for (var i = 64; i < 128; i++) '100.$i.*',
-    for (var i = 16; i < 32; i++) '172.$i.*',
-    '192.168.*',
+    '127.0.0.1',
+    '[::1]',
+    '127.0.0.0/8',
+    '::1/128',
+    '10.0.0.0/8',
+    '100.64.0.0/10',
+    '172.16.0.0/12',
+    '192.168.0.0/16',
     for (final name in direct) ...[name, '*.$name'],
     '<local>',
   ].join(';');

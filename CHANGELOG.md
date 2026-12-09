@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows System Proxy mode no longer writes trailing IP prefix wildcards (`10.*`, `127.*`, `100.64.*`–`100.127.*`, `172.16.*`–`172.31.*`, `192.168.*`) into the WinINet bypass list, preventing public hostnames such as `10.example` from bypassing the proxy or the System Proxy kill switch; exact loopback literals (`127.0.0.1`, `[::1]`) and CIDR blocks are written instead.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
 ## 0.7.0 - 2026-12-08
