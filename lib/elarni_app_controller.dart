@@ -1136,7 +1136,10 @@ extension _HomeController on _ElarniHomeState {
     final draft = _perAppDraft;
     if (_routingTab != 1 || draft == null) return true;
     if (draft.hasUnsavedTextEdit) {
-      if (forQuit) widget.quitGate?.confirming = true;
+      if (forQuit) {
+        await widget.quitGate?.beginConfirming();
+        if (!mounted) return true;
+      }
       try {
         final discard = await _confirmRouting(
           l10n.discardRoutingChanges,

@@ -373,6 +373,55 @@ void main() {
   );
 
   testWidgets(
+    'Tray quit with unsaved per-app text calls QuitGate.beginConfirming before dialog',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      desktopPreferences(tester);
+      var presented = 0;
+      final quitGate = QuitGate(
+        onConfirming: () async {
+          presented++;
+        },
+      );
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['chrome.exe'],
+        );
+      await tester.pumpWidget(
+        ElarniApp(tunnelControl: control, quitGate: quitGate, windows: true),
+      );
+      await tester.pumpAndSettle();
+
+      await openPerAppRouting(tester);
+      await tester.tap(find.text('Add apps'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('per-app-tools')));
+      await tester.tap(find.byKey(const Key('per-app-tools')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Edit executable rules'));
+      await tester.tap(find.text('Edit executable rules'));
+      await tester.pumpAndSettle();
+
+      final field = find.byType(TextField).last;
+      await tester.enterText(field, 'chrome.exe\nfirefox.exe');
+      await tester.pump();
+
+      final allows = quitGate.allows();
+      await tester.pumpAndSettle();
+      expect(presented, 1);
+      expect(quitGate.confirming, isTrue);
+      expect(find.text('Discard changes?'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(await allows, isFalse);
+      expect(quitGate.confirming, isFalse);
+    },
+  );
+
+  testWidgets(
     'Leaving Per-app Paste routing profile with unsaved text asks and keeps text on cancel',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1280, 900));
