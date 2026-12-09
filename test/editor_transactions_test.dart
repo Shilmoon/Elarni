@@ -872,6 +872,14 @@ void main() {
                 ? SettingsCategory.advanced
                 : SettingsCategory.connection,
           );
+          if (fragmentation) {
+            control.reject = false;
+            await reveal(tester, find.text('Enable fragmentation'));
+            await tester.tap(find.text('Enable fragmentation'));
+            await tester.pumpAndSettle();
+            control.reject = true;
+            control.writes = 0;
+          }
           final title = fragmentation
               ? 'Fragmentation options'
               : 'SOCKS5 and HTTP ports';

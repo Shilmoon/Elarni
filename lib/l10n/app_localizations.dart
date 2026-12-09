@@ -7597,6 +7597,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Clear'**
   String get clearCheck;
+
+  /// No description provided for @noMatchingLists.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching lists.'**
+  String get noMatchingLists;
+
+  /// No description provided for @recoverySelectServerFirst.
+  ///
+  /// In en, this message translates to:
+  /// **'Select a server first.'**
+  String get recoverySelectServerFirst;
+
+  /// No description provided for @autoUpdateNeedsFeed.
+  ///
+  /// In en, this message translates to:
+  /// **'Set an update feed address above to turn on automatic updates.'**
+  String get autoUpdateNeedsFeed;
 }
 
 class _AppLocalizationsDelegate

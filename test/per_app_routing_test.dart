@@ -3210,10 +3210,17 @@ void main() {
       'Load profile',
     ]);
     expect(find.text(ownPort), findsOneWidget);
-    // The list was not replaced: what Save saves has no such target.
-    await _tapAll(tester, ['Back to Add apps', 'Done', 'Save changes']);
-    expect(saved()?.perAppMode, 'bypass');
-    expect(saved()?.perAppTargets, isEmpty);
+    // The list was not replaced: the draft is clean so Save changes stays disabled.
+    await _tapAll(tester, ['Back to Add apps', 'Done']);
+    expect(
+      tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, 'Save changes'),
+          )
+          .onPressed,
+      isNull,
+    );
+    expect(saved(), isNull);
   });
 
   // Xray's HTTP client refuses UDP, so calls and QUIC of that app are dropped.

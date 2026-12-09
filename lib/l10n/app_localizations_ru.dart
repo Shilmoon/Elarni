@@ -4770,4 +4770,14 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get clearCheck => 'Очистить';
+
+  @override
+  String get noMatchingLists => 'Подходящих списков нет.';
+
+  @override
+  String get recoverySelectServerFirst => 'Сначала выберите сервер.';
+
+  @override
+  String get autoUpdateNeedsFeed =>
+      'Укажите адрес ленты обновлений выше, чтобы включить автообновление.';
 }

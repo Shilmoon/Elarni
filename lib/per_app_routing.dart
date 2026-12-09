@@ -694,6 +694,10 @@ class PerAppRoutingDraft {
     }
   }
 
+  void resetView() {
+    view = _AppView.selected;
+  }
+
   void reset(TunnelSettings saved) {
     _noteTargets(_saved, saved);
     _saved = saved;
@@ -1529,6 +1533,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   }
 
   void _show(_AppView next) {
+    if (view == _AppView.connections && next != _AppView.connections) {
+      connectionSearch.clear();
+    }
+    if (next != _AppView.picker) {
+      _preset = null;
+      _presetChosen = null;
+    }
     setState(() {
       view = next;
       notice = null;
@@ -2486,6 +2497,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       onPressed: enabled
           ? () {
               search.clear();
+              _preset = null;
+              _presetChosen = null;
               _group = _AppGroup.apps; // the list opens on the installed apps
               _show(_AppView.picker);
             }
@@ -2520,7 +2533,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           subtitle: _ruleStatus(app),
           trailing: Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
-            children: [_targetSelect(process), details, remove],
+            children: [
+              if (mode != 'off') _targetSelect(process),
+              details,
+              remove,
+            ],
           ),
         );
       }
@@ -2563,8 +2580,10 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       remove,
                     ],
                   ),
-                  const SizedBox(height: 8),
-                  _targetSelect(process, width: null),
+                  if (mode != 'off') ...[
+                    const SizedBox(height: 8),
+                    _targetSelect(process, width: null),
+                  ],
                 ],
               ),
             ),
@@ -2620,7 +2639,30 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                     : null,
               ),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('per-app-mode-summary'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: Theme.of(
+                  context,
+                ).colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                switch (mode) {
+                  'bypass' => l10n.perAppBypassHelp,
+                  'proxyOnly' => l10n.perAppOnlyHelp,
+                  _ => l10n.perAppOffHelp,
+                },
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
             if (narrow) ...[
               heading,
               const SizedBox(height: 8),
@@ -2653,13 +2695,16 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 ),
               ),
             for (final (process, app) in selectedApps)
-              Column(
-                children: [
-                  appRow(process, app, narrow: narrow),
-                  const Divider(height: 1),
-                ],
+              Opacity(
+                opacity: mode == 'off' ? 0.55 : 1,
+                child: Column(
+                  children: [
+                    appRow(process, app, narrow: narrow),
+                    const Divider(height: 1),
+                  ],
+                ),
               ),
-            if (selectedApps.isNotEmpty)
+            if (selectedApps.isNotEmpty && mode != 'off')
               ListTile(
                 key: const Key('per-app-other-apps'),
                 contentPadding: const EdgeInsets.symmetric(
@@ -2717,7 +2762,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             ],
             _footer([
               TextButton(
-                onPressed: enabled
+                onPressed: enabled && draft.dirty
                     ? () => setState(() {
                         draft.reset(widget.settings);
                         notice = null;
@@ -2727,7 +2772,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 child: Text(l10n.cancel),
               ),
               FilledButton(
-                onPressed: enabled ? _save : null,
+                onPressed: enabled && draft.dirty ? _save : null,
                 child: Text(l10n.saveChanges),
               ),
             ], divider: false),

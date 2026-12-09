@@ -124,9 +124,16 @@ ThemeData elarniTheme({
     iconButtonTheme: IconButtonThemeData(
       style: IconButton.styleFrom(
         foregroundColor: scheme.onSurfaceVariant,
+        disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
         minimumSize: const Size(40, 40),
         iconSize: 21,
         shape: shape,
+      ).copyWith(
+        iconColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.disabled)
+              ? scheme.onSurface.withValues(alpha: 0.38)
+              : scheme.onSurfaceVariant,
+        ),
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(

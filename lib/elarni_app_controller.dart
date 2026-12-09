@@ -1155,6 +1155,10 @@ extension _HomeController on _ElarniHomeState {
       _routingTab = _routingEditing?.back;
       _routingEditing = null;
     }
+    if (_page == DesktopPage.routing && _routingTab == 1) {
+      _perAppDraft?.resetView();
+      _perAppSubView = false;
+    }
     _page = page;
     _detailsPanel = null;
     // Why a route change was refused is said on the tab it was made on.
@@ -1169,9 +1173,14 @@ extension _HomeController on _ElarniHomeState {
     }
     _set(() {
       if (_routingTab == 3) _routingEditing = null;
+      if (_routingTab == 1) {
+        _perAppDraft?.resetView();
+        _perAppSubView = false;
+      }
       _routingTab = index;
       _routesNotice = null;
     });
+    if (_routingScroll.hasClients) _routingScroll.jumpTo(0);
   }
 
   /// [settings] with the network route checkboxes as flipped and not saved yet.

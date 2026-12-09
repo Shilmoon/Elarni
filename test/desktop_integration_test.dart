@@ -844,6 +844,10 @@ void main() {
         await tester.pumpAndSettle();
         await selectCategory(tester, SettingsCategory.advanced);
         await tester.pumpAndSettle();
+        // Fragmentation options stays disabled until fragmentation is turned on.
+        await tester.ensureVisible(find.text('Enable fragmentation'));
+        await tester.tap(find.text('Enable fragmentation'));
+        await tester.pumpAndSettle();
         await tester.ensureVisible(find.text('Fragmentation options'));
         await tester.tap(find.text('Fragmentation options'));
         await tester.pumpAndSettle();

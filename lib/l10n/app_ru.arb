@@ -1249,5 +1249,8 @@
   "checkOutsideVpn": "этот адрес не идёт в VPN.",
   "checkStopsNoRule": "ни одно правило его не выбирает.",
   "checkOnlyListedApps": "Правила проходят только приложения из списка; остальные идут напрямую.",
-  "clearCheck": "Очистить"
+  "clearCheck": "Очистить",
+  "noMatchingLists": "Подходящих списков нет.",
+  "recoverySelectServerFirst": "Сначала выберите сервер.",
+  "autoUpdateNeedsFeed": "Укажите адрес ленты обновлений выше, чтобы включить автообновление."
 }

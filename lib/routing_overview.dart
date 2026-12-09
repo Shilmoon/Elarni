@@ -593,6 +593,9 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   @override
   Widget build(BuildContext context) {
     final active = _active;
+    final shown = _shown;
+    final noProfiles = profiles.isEmpty;
+    final profileInactive = active == null;
     final overview = active == null ? null : _overview.value;
     final found = _find(overview);
     final step = found?.step;
@@ -602,12 +605,16 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final path = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _checkField(context, overview, found),
+        AnimatedOpacity(
+          opacity: noProfiles && _check.text.trim().isEmpty ? _Card.faded : 1,
+          duration: _Card.fading,
+          child: _checkField(context, overview, found),
+        ),
         _Step(
           key: const Key('routing-step-network'),
           number: 1,
           stop: step == 1,
-          dim: step != null && step != 1,
+          dim: step != null ? step != 1 : noProfiles,
           title: l10n.networkRoutes,
           help: l10n.networkRoutesHelp,
           onEdit: widget.onEditNetworkRoutes,
@@ -620,7 +627,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           number: 2,
           stop: step == 2,
           // The app the check names is marked in it.
-          dim: step != null && step != 2 && app == null,
+          dim: step != null ? step != 2 && app == null : noProfiles,
           title: l10n.routingStepApps,
           onEdit: widget.onEditApps,
           editKey: const Key('routing-edit-apps'),
@@ -633,16 +640,17 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           key: const Key('routing-step-rules'),
           number: 3,
           stop: step == 3,
-          dim: step != null && step != 3,
+          dim: step != null ? step != 3 : profileInactive,
           title: l10n.routingStepRules,
           subtitle: subscriptionName == null || _viewing
               ? null
               : l10n.routingForSubscription(subscriptionName!),
-          onEdit: active != null && enabled
-              ? () => widget.onEditProfile(active)
+          // A turned-off profile can still be edited before it is turned on.
+          onEdit: shown != null && enabled
+              ? () => widget.onEditProfile(shown)
               : null,
           editKey: const Key('routing-edit-rules'),
-          showEdit: active != null,
+          showEdit: shown != null,
           children: _rules(
             context,
             overview,
@@ -653,7 +661,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           key: const Key('routing-step-other'),
           number: 4,
           stop: step == 4,
-          dim: step != null && step != 4,
+          dim: step != null ? step != 4 : profileInactive,
           title: l10n.routingStepOther,
           last: true,
           compact: true,
@@ -670,7 +678,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         ),
       ],
     );
-    final side = _dns(active, overview);
+    final side = _dns(active, overview, dim: profileInactive || step != null);
     return LayoutBuilder(
       builder: (context, constraints) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1727,17 +1735,21 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     ];
   }
 
-  Widget _dns(RoutingProfile? active, RoutingOverviewData? overview) =>
-      _DnsPanel(
-        key: const Key('routing-dns-panel'),
-        fromProfile: settings.useDNSFromJSON,
-        hasProfile: active != null,
-        dns: overview?.dns,
-        pending: active != null && _overview.pending,
-        onEdit: active != null && enabled && settings.useDNSFromJSON
-            ? () => widget.onEditProfile(active, section: 1)
-            : null,
-      );
+  Widget _dns(
+    RoutingProfile? active,
+    RoutingOverviewData? overview, {
+    required bool dim,
+  }) => _DnsPanel(
+    key: const Key('routing-dns-panel'),
+    fromProfile: settings.useDNSFromJSON,
+    hasProfile: active != null,
+    dns: overview?.dns,
+    pending: active != null && _overview.pending,
+    dim: dim,
+    onEdit: active != null && enabled && settings.useDNSFromJSON
+        ? () => widget.onEditProfile(active, section: 1)
+        : null,
+  );
 }
 
 /// The profile's DNS: one fact a row, with where each resolver's own
@@ -1749,6 +1761,7 @@ class _DnsPanel extends StatefulWidget {
     required this.hasProfile,
     required this.dns,
     required this.pending,
+    required this.dim,
     required this.onEdit,
   });
 
@@ -1759,6 +1772,7 @@ class _DnsPanel extends StatefulWidget {
   final bool hasProfile;
   final DnsView? dns;
   final bool pending;
+  final bool dim;
   final VoidCallback? onEdit;
 
   @override
@@ -1917,6 +1931,7 @@ class _DnsPanelState extends State<_DnsPanel> {
     }
     return _Panel(
       title: SettingsCategory.dns.label,
+      dim: widget.dim,
       onEdit: widget.onEdit,
       children: children,
     );
@@ -2157,37 +2172,55 @@ class _Card extends StatelessWidget {
 }
 
 class _Panel extends StatelessWidget {
-  const _Panel({required this.title, required this.children, this.onEdit});
+  const _Panel({
+    required this.title,
+    required this.children,
+    this.dim = false,
+    this.onEdit,
+  });
 
   final String title;
   final List<Widget> children;
+  final bool dim;
   final VoidCallback? onEdit;
 
   @override
-  Widget build(BuildContext context) => _Card(
-    children: [
-      Row(
-        children: [
-          Expanded(
-            child: Semantics(
-              header: true,
-              child: Text(title, style: elarniSectionStyle(context)),
+  Widget build(BuildContext context) {
+    Widget fade(Widget child) => AnimatedOpacity(
+      opacity: dim ? _Card.faded : 1,
+      duration: _Card.fading,
+      child: child,
+    );
+    return _Card(
+      dim: dim,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: fade(
+                Semantics(
+                  header: true,
+                  child: Text(title, style: elarniSectionStyle(context)),
+                ),
+              ),
+            ),
+            if (onEdit != null)
+              OutlinedButton(onPressed: onEdit, child: Text(l10n.edit)),
+          ],
+        ),
+        const SizedBox(height: 6),
+        fade(
+          DefaultTextStyle.merge(
+            style: const TextStyle(fontSize: 13, height: 1.45),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: children,
             ),
           ),
-          if (onEdit != null)
-            OutlinedButton(onPressed: onEdit, child: Text(l10n.edit)),
-        ],
-      ),
-      const SizedBox(height: 6),
-      DefaultTextStyle.merge(
-        style: const TextStyle(fontSize: 13, height: 1.45),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: children,
         ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 /// A rule group: its action, then its lists and rules, each list by name.
