@@ -322,9 +322,14 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                 if (tunOn) tr(R.string.system_vpn_always_needs_login) else field.detail, enabled = !busy && !tunOn) { allow ->
                 if (allow) askOpenProxy = true else { values[field.key] = "true"; flipped() }
             }
-            field.initial is Boolean -> SettingsSwitch(field.title, value == "true", field.detail,
-                enabled = !busy && (field.key != "allowLAN" || values["inboundAuthEnabled"] == "true")) {
-                values[field.key] = it.toString(); flipped()
+            field.initial is Boolean -> {
+                val authOn = (if (edited("inboundAuthEnabled")) values["inboundAuthEnabled"] else current["inboundAuthEnabled"]) == "true"
+                SettingsSwitch(field.title, value == "true", field.detail,
+                    enabled = !busy && (field.key != "allowLAN" || authOn || tunOn)) {
+                    values[field.key] = it.toString()
+                    if (field.key == "allowLAN" && it && !authOn) values["inboundAuthEnabled"] = "true"
+                    flipped()
+                }
             }
             field.choices.isNotEmpty() -> {
                 val labels = when (field.key) {

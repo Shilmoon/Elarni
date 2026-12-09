@@ -2867,13 +2867,25 @@ class AndroidUIE2E {
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         ui.onNode(hasText("Install updates automatically") and hasClickAction()).performScrollTo().assertIsNotEnabled()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
-        // Connection: Allow apps without a login is disabled while System VPN is on; Kill switch disables when System VPN is off.
+        // Connection: starts with System VPN on and saved inboundAuthEnabled off (Settings.defaults()).
+        // Allow apps without a login stays disabled, while Allow LAN clients stays enabled and restores login when turned on.
         click("Connection")
         ui.onNode(hasText("Allow apps without a login") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+        ui.onNode(hasText("Allow LAN clients") and hasClickAction()).performScrollTo().assertIsEnabled().performClick()
+        ui.waitUntil(5000) {
+            val s = snapshot().settings
+            s.getBoolean("allowLAN") && s.getBoolean("inboundAuthEnabled") && s.getBoolean("xrayTunEnabled")
+        }
+        // Turning System VPN off enables Allow apps without a login and disables Kill switch.
         ui.onNode(hasText("System VPN") and hasClickAction()).performScrollTo().performClick()
         ui.waitUntil(5000) { !snapshot().settings.getBoolean("xrayTunEnabled") }
         ui.onNode(hasText("Allow apps without a login") and hasClickAction()).performScrollTo().assertIsEnabled()
         ui.onNode(hasText("Open") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+        // Dropping login in local proxy mode disables Allow LAN clients until System VPN or login is turned back on.
+        click("Allow apps without a login")
+        click("Allow without login")
+        ui.waitUntil(5000) { !snapshot().settings.getBoolean("inboundAuthEnabled") && !snapshot().settings.getBoolean("allowLAN") }
+        ui.onNode(hasText("Allow LAN clients") and hasClickAction()).performScrollTo().assertIsNotEnabled()
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         // Apps & routes: shows System VPN notice while off, and disables Included CIDRs when Capture all IP routes is on.
         click("Apps & routes")
