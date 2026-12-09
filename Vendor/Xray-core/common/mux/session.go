@@ -174,16 +174,22 @@ func (m *SessionManager) CloseIfNoSessionAndIdle(checkSize int, checkCount int) 
 	return true
 }
 
-func (m *SessionManager) takeOpenLocked() []*Session {
-	sessions := make([]*Session, 0, len(m.sessions))
+func (m *SessionManager) takeOpenStreamsLocked() []*Session {
+	streams := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		if !s.closed {
 			s.closed = true
-			sessions = append(sessions, s)
+			if s.XUDP != nil {
+				// Keep XUDP detach serialized under m.Lock() so a concurrent replacement
+				// carrier calling x.Mux.Close(false) cannot reuse x before Status is updated.
+				s.finishXUDPEnd()
+				continue
+			}
+			streams = append(streams, s)
 		}
 	}
 	m.sessions = nil
-	return sessions
+	return streams
 }
 
 func (m *SessionManager) Close() error {
@@ -193,11 +199,11 @@ func (m *SessionManager) Close() error {
 		return nil
 	}
 	m.closed = true
-	sessions := m.takeOpenLocked()
+	streams := m.takeOpenStreamsLocked()
 	m.Unlock()
 
-	for _, s := range sessions {
-		s.finishEnd(false)
+	for _, s := range streams {
+		s.finishStreamEnd(false)
 	}
 	return nil
 }
@@ -211,11 +217,11 @@ func (m *SessionManager) Interrupt() {
 		return
 	}
 	m.closed = true
-	sessions := m.takeOpenLocked()
+	streams := m.takeOpenStreamsLocked()
 	m.Unlock()
 
-	for _, s := range sessions {
-		s.finishEnd(true)
+	for _, s := range streams {
+		s.finishStreamEnd(true)
 	}
 }
 
@@ -252,48 +258,57 @@ func (s *Session) end(locked, interrupted bool) error {
 		return nil
 	}
 	s.closed = true
+	if s.XUDP != nil {
+		// Keep XUDP detach serialized under its original session-manager lock.
+		s.finishXUDPEnd()
+		s.parent.Remove(true, s.ID)
+		if !locked {
+			s.parent.Unlock()
+		}
+		return nil
+	}
 	if !locked {
 		// Release the manager lock before closing s.output (which may drain an async TUN
 		// writer), while keeping output completion ordered before s.done wakes the waiter
 		// and before removing the session from the manager.
 		s.parent.Unlock()
 	}
-	s.finishEnd(interrupted)
+	s.finishStreamEnd(interrupted)
 	s.parent.Remove(locked, s.ID)
 	return nil
 }
 
-func (s *Session) finishEnd(interrupted bool) {
-	if s.XUDP == nil {
-		common.Interrupt(s.input)
-		if interrupted {
-			common.Interrupt(s.output)
-		} else {
-			common.Close(s.output)
-		}
-		// Elarni: the output ends before the dispatch waiter wakes; woken first, the inbound would close the
-		// app's socket with a FIN before an interrupted output could reset it.
-		if s.done != nil {
-			s.done.Close()
-		}
+func (s *Session) finishStreamEnd(interrupted bool) {
+	common.Interrupt(s.input)
+	if interrupted {
+		common.Interrupt(s.output)
 	} else {
-		if s.done != nil {
-			s.done.Close()
-		}
-		// Stop existing handle(), then trigger writer.Close().
-		// Note that s.output may be dispatcher.SizeStatWriter.
-		s.input.(*pipe.Reader).ReturnAnError(io.EOF)
-		runtime.Gosched()
-		// If the error set by ReturnAnError still exists, clear it.
-		s.input.(*pipe.Reader).Recover()
-		XUDPManager.Lock()
-		if s.XUDP.Status == Active {
-			s.XUDP.Expire = time.Now().Add(time.Minute)
-			s.XUDP.Status = Expiring
-			errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
-		}
-		XUDPManager.Unlock()
+		common.Close(s.output)
 	}
+	// Elarni: the output ends before the dispatch waiter wakes; woken first, the inbound would close the
+	// app's socket with a FIN before an interrupted output could reset it.
+	if s.done != nil {
+		s.done.Close()
+	}
+}
+
+func (s *Session) finishXUDPEnd() {
+	if s.done != nil {
+		s.done.Close()
+	}
+	// Stop existing handle(), then trigger writer.Close().
+	// Note that s.output may be dispatcher.SizeStatWriter.
+	s.input.(*pipe.Reader).ReturnAnError(io.EOF)
+	runtime.Gosched()
+	// If the error set by ReturnAnError still exists, clear it.
+	s.input.(*pipe.Reader).Recover()
+	XUDPManager.Lock()
+	if s.XUDP.Status == Active {
+		s.XUDP.Expire = time.Now().Add(time.Minute)
+		s.XUDP.Status = Expiring
+		errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
+	}
+	XUDPManager.Unlock()
 }
 
 // NewReader creates a buf.Reader based on the transfer type of this Session.

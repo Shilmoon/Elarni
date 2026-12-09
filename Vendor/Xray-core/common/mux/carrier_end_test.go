@@ -161,3 +161,50 @@ func TestMuxSessionCloseDoesNotHoldManagerLockWhileDraining(t *testing.T) {
 		t.Fatal("first session done did not wake after output.Close finished")
 	}
 }
+
+// XUDP detach must finish under the old SessionManager lock before a concurrent
+// x.Mux.Close(false) from a replacement carrier can return and mark x Active again.
+func TestXUDPDetachSerializesUnderSessionManagerLock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		close func(*SessionManager, *Session)
+	}{
+		{"manager Close", func(m *SessionManager, _ *Session) { _ = m.Close() }},
+		{"manager Interrupt", func(m *SessionManager, _ *Session) { m.Interrupt() }},
+		{"session Close", func(_ *SessionManager, s *Session) { _ = s.Close(false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 50 {
+				m := NewSessionManager()
+				in, _ := pipe.New(pipe.WithoutSizeLimit())
+				x := &XUDP{Status: Active}
+				s := &Session{ID: 1, parent: m, input: in, XUDP: x}
+				x.Mux = s
+				m.Add(s)
+
+				done := make(chan struct{})
+				go func() {
+					tc.close(m, s)
+					close(done)
+				}()
+				// Replacement carrier detaches from old manager and marks x Active.
+				_ = x.Mux.Close(false)
+				XUDPManager.Lock()
+				if x.Status != Expiring {
+					XUDPManager.Unlock()
+					<-done
+					t.Fatalf("x.Mux.Close(false) returned before old teardown marked XUDP Expiring (status=%d)", x.Status)
+				}
+				x.Status = Active
+				XUDPManager.Unlock()
+				<-done
+				XUDPManager.Lock()
+				got := x.Status
+				XUDPManager.Unlock()
+				if got != Active {
+					t.Fatalf("old teardown overwrote replacement XUDP status to %d, want Active", got)
+				}
+			}
+		})
+	}
+}
