@@ -2009,6 +2009,37 @@ struct NativeControlChecks {
       throw Failure(message: "scheduled refresh disconnected healthy kill-switch tunnel on protectedRestartForbidden")
     }
 
+    // 10b. Scheduled refresh removing the selected server with NO eligible replacement (Telegram-only feed)
+    // must refuse teardown under kill switch both when connected and while On Demand waits, rolling back cleanly.
+    pubManager.isOnDemandEnabled = true
+    pubManager.onDemandRules = [NEOnDemandRuleConnect()]
+    let stopsBeforeNoReplacement = pubManager.fixtureSession.stops
+    pubValues["subscription.\(pubSubID).source"] = Data("tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000".utf8)
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh with no replacement disconnected active kill-switch tunnel")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    guard pubManager.fixtureSession.stops == stopsBeforeNoReplacement,
+          pubManager.fixtureSession.fixtureStatus == .connected,
+          pubManager.isOnDemandEnabled,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh with no replacement dropped active macOS kill switch")
+    }
+    pubManager.fixtureSession.fixtureStatus = .disconnected
+    let stopsBeforeWaitingNoReplacement = pubManager.fixtureSession.stops
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh with no replacement disarmed waiting On Demand kill switch")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    guard pubManager.fixtureSession.stops == stopsBeforeWaitingNoReplacement,
+          pubManager.isOnDemandEnabled,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh with no replacement dropped waiting On Demand macOS kill switch")
+    }
+    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+
     // 11. Live switchProvider returning restore_failed in performRoutingMutation keeps
     // runtimeReconciliationRequired pending because onMutated() runs before sending the request.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),

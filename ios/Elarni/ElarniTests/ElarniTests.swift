@@ -1629,6 +1629,99 @@ final class ElarniTests: XCTestCase {
     model.vpn.allowSimulatorConnect = false
   }
 
+  // Automatic subscription refresh that removes the selected server with no eligible tunnel
+  // replacement (for example, a Telegram-only feed) must never tear down an active kill-switch
+  // tunnel or disarm its armed On Demand rules on iOS.
+  func testIOSAutomaticRefreshRemovalPreservesKillSwitch() async throws {
+    let feed = try await serveFeed()
+    defer { feed.stop() }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let originalSettings = model.settings
+    let existing = Set(model.subscriptions.map(\.id))
+    addTeardownBlock { @MainActor in
+      model.approval = nil
+      await model.disconnect()
+      model.vpn.manager = nil
+      model.vpn.loadPreferences = nil
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      model.reload()
+      for source in model.subscriptions where !existing.contains(source.id) { try? await model.delete(source) }
+    }
+
+    try await model.importInput("http://127.0.0.1:\(feed.port)/telegram-only")
+    for _ in 0..<2 {
+      guard let warning = model.approval else { break }
+      try await model.refresh(warning.subscriptionID, challenge: warning.challenge)
+    }
+    model.reload()
+    let source = try XCTUnwrap(model.subscriptions.first { !existing.contains($0.id) })
+    let node = try XCTUnwrap(source.nodes.first)
+    try await model.select(node)
+
+    var strict = model.settings
+    strict.includeAllNetworks = true
+    strict.onDemandEnabled = true
+    try await model.saveSettings(strict)
+
+    let tunnel = try await fixtureTunnel(model, on: node)
+    tunnel.isOnDemandEnabled = true
+    tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    let planBefore = try XCTUnwrap(model.vpn.savedPlan)
+
+    // Switch the feed to a Telegram-only entry so the selected VPN node is removed with no fallback.
+    feed.fail()
+
+    // 1. Active kill-switch tunnel: automatic refresh refuses teardown and rolls back the catalog.
+    let stopsBefore = tunnel.session.stops
+    do {
+      try await model.refresh(source.id, interactive: false)
+      XCTFail("automatic refresh removing selected server unexpectedly disconnected kill-switch tunnel")
+    } catch AutomationFailure.unsupportedPolicy {}
+    model.reload()
+    XCTAssertEqual(tunnel.session.stops, stopsBefore, "automatic refresh disconnected active kill-switch tunnel")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "automatic refresh disabled On Demand on active kill-switch tunnel")
+    XCTAssertTrue(model.vpn.active, "automatic refresh stopped active kill-switch tunnel")
+    XCTAssertEqual(model.vpn.savedPlan, planBefore)
+    XCTAssertEqual(model.selectedID, node.id, "catalog did not roll back removed selected server")
+
+    // 2. Inactive tunnel with On Demand armed under kill switch: automatic refresh must not disarm On Demand.
+    tunnel.session.fixtureStatus = .disconnected
+    try await model.vpn.refreshProvider()
+    tunnel.isOnDemandEnabled = true
+    tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    let stopsBeforeWaiting = tunnel.session.stops
+    do {
+      try await model.refresh(source.id, interactive: false)
+      XCTFail("automatic refresh removing selected server unexpectedly disarmed On Demand under kill switch")
+    } catch AutomationFailure.unsupportedPolicy {}
+    model.reload()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeWaiting)
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "automatic refresh disarmed On Demand kill switch while waiting")
+    XCTAssertEqual(model.vpn.savedPlan, planBefore)
+    XCTAssertEqual(model.selectedID, node.id, "catalog did not roll back while On Demand waited")
+
+    // 3. Contrast: with kill switch off, automatic refresh removing the selected server still disconnects cleanly.
+    var open = originalSettings
+    open.includeAllNetworks = false
+    open.onDemandEnabled = false
+    try await model.saveSettings(open)
+    tunnel.session.fixtureStatus = .connected
+    tunnel.session.providerState = "connected"
+    tunnel.setPlan(planBefore)
+    tunnel.isOnDemandEnabled = false
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = false
+    try await model.vpn.refreshProvider()
+    let stopsBeforeOpen = tunnel.session.stops
+    try await model.refresh(source.id, interactive: false)
+    model.reload()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeOpen + 1, "non-kill-switch automatic refresh did not disconnect removed server")
+    XCTAssertNil(model.selectedID)
+  }
+
   // 5.5: iOS saveSettings policyOnly fast-path updates On Demand / monitoring without tearing down
   // an active VPN, and toggling monitoringEnabled preserves subsequent live switches.
   func testIOSSaveSettingsPolicyOnlyPreservesActiveVPN() async throws {
@@ -3511,6 +3604,10 @@ final class ElarniTests: XCTestCase {
           headers += "Profile-Title: Northwind\r\n"
         } else if request.contains("/shrink") {
           body = (connections.failing ? "" : "socks://127.0.0.1:1080#Shrink%20First\n") + "socks://127.0.0.1:1081#Shrink%20Second\n"
+        } else if request.contains("/telegram-only") {
+          body = connections.failing
+            ? "tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000\n"
+            : "socks://127.0.0.1:1080#Protected%20Node\n"
         } else if request.contains("/meta") {
           body = #"{"sId":"fixture","enabled":true,"subUrl":"http://127.0.0.1:\#(connections.port)/raw"}"#
         }

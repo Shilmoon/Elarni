@@ -230,7 +230,7 @@ final class IOSAppModel {
       }
       try await vpn.load()
       if catalog.runtimeReconciliationRequired {
-        if vpn.active { notice = String(localized: "A previous update was interrupted. Disconnect to finish catalog recovery.") }
+        if vpn.active || killSwitchProtected { notice = String(localized: "A previous update was interrupted. Disconnect to finish catalog recovery.") }
         else { try await vpn.clearSavedPlan(); try catalog.finishRuntimeReconciliation() }
       }
       reload()
@@ -511,12 +511,12 @@ final class IOSAppModel {
     reload()
   }
 
-  func refresh(_ id: String, challenge: String? = nil, format: String? = nil, explicitImport: Bool = false) async throws {
+  func refresh(_ id: String, challenge: String? = nil, format: String? = nil, explicitImport: Bool = false, interactive: Bool = true) async throws {
     let store = try catalog()
     // The approval prompt answers with the challenge alone; keep the format that asked for it.
     let format = format ?? (challenge == nil ? nil : approvalFormats[id])
     let result: SubscriptionOperationResult
-    do { result = try await store.refresh(id: id, challenge: challenge, format: format, explicitImport: explicitImport) }
+    do { result = try await store.refresh(id: id, interactive: interactive, challenge: challenge, format: format, explicitImport: explicitImport) }
     catch let error as SubscriptionError {
       // A failed download names its provider, so the provider's outages are not reported as app bugs.
       guard case .fetchClass(let code) = error, let name = subscriptions.first(where: { $0.id == id })?.name else { throw error }
@@ -785,6 +785,11 @@ final class IOSAppModel {
         // A server the provider dropped hands over to the next one instead of disconnecting.
         let next = removed ? fallback(for: candidate, in: store) : nil
         if let next { try store.commitSelection(nodeID: next.id) }
+        // Never tear down a kill-switch-protected tunnel or disarm its On Demand rules
+        // during an automatic refresh when no replacement server took over.
+        if automatic, removed, next == nil, killSwitchProtected {
+          throw AutomationFailure.unsupportedPolicy
+        }
         // Nothing took over (D-5): the connection intent ends, also while On Demand waits to reconnect, so that no
         // later selection connects by itself. A running tunnel stops in synchronize().
         if removed, next == nil, !vpn.connected, commands.intent == .connected {
@@ -815,8 +820,13 @@ final class IOSAppModel {
             }
             try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
           }
-        } else if waiting, let previous { try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected) }
-        else if !vpn.active { try await vpn.clearSavedPlan() }
+        } else if waiting {
+          if let previous, !IOSVPNController.keptPreviousPlan(error) || vpn.savedPlan != previous {
+            try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
+          }
+        } else if !vpn.active, !(automatic && killSwitchProtected) {
+          try await vpn.clearSavedPlan()
+        }
         try store.finishRuntimeReconciliation()
         throw error
       }
@@ -842,6 +852,13 @@ final class IOSAppModel {
       (commands.intent != .connected || !preferences.automation.enabled)
   }
 
+  /// Whether the active tunnel or armed On Demand kill-switch profile currently protects traffic
+  /// and must not be torn down automatically.
+  private var killSwitchProtected: Bool {
+    !vpn.allowsAutomaticProviderRestart(settings: settings)
+      && (vpn.active || (commands.intent == .connected && vpn.manager?.isOnDemandEnabled == true))
+  }
+
   private func synchronize(automatic: Bool = AutomaticPublication.active) async throws {
     let store = try catalog()
     if vpn.connected, let node = store.selectedNodeID() {
@@ -853,12 +870,20 @@ final class IOSAppModel {
         try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
       }
     } else if vpn.connected, store.selectedNodeID() == nil {
+      if automatic && !vpn.allowsAutomaticProviderRestart(settings: settings) {
+        throw AutomationFailure.unsupportedPolicy
+      }
       try await vpn.disconnect(); try await vpn.clearSavedPlan(); try commands.persist(.disconnected); recovery.stop(); try saveEpisode()
     } else if vpn.active {
       throw IOSAppError.busy
     } else if onDemandWaiting, let node = store.selectedNodeID() {
       try await vpn.persist(try await makePlan(nodeID: node), settings: settings, allowOnDemand: commands.intent == .connected)
-    } else { try await vpn.clearSavedPlan() }
+    } else {
+      if automatic && killSwitchProtected {
+        throw AutomationFailure.unsupportedPolicy
+      }
+      try await vpn.clearSavedPlan()
+    }
   }
 
   func editRouting(_ mutation: (RoutingStore) throws -> Void) async throws {
@@ -903,8 +928,13 @@ final class IOSAppModel {
             }
             try await vpn.persist(previousPlan, settings: settings, allowOnDemand: commands.intent == .connected)
           }
-        } else if waiting, let previousPlan { try await vpn.persist(previousPlan, settings: settings, allowOnDemand: commands.intent == .connected) }
-        else if !vpn.active { try await vpn.clearSavedPlan() }
+        } else if waiting {
+          if let previousPlan, !IOSVPNController.keptPreviousPlan(error) || vpn.savedPlan != previousPlan {
+            try await vpn.persist(previousPlan, settings: settings, allowOnDemand: commands.intent == .connected)
+          }
+        } else if !vpn.active, !(automatic && killSwitchProtected) {
+          try await vpn.clearSavedPlan()
+        }
         if node != nil { try store.finishRuntimeReconciliation() }
         throw error
       }

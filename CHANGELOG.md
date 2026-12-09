@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Automatic subscription refreshes on iOS and macOS no longer disconnect an active kill-switch tunnel (`includeAllNetworks`) or disarm its On Demand rules when a provider removes the selected server with no eligible replacement; the catalog rolls back to keep the protected tunnel intact until the user manually intervenes.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
 ## 0.7.0 - 2026-12-08
