@@ -1272,16 +1272,20 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     );
   }
 
+  static const _unassignAction = Object();
+
   Widget _profileMenu(
     BuildContext context,
     RoutingProfile profile,
     void Function(RoutingProfile, ProfileAction) act,
   ) {
-    PopupMenuItem<ProfileAction> item(
-      ProfileAction action,
+    PopupMenuItem<Object> item(
+      Object action,
       String label, {
+      Key? key,
       bool danger = false,
-    }) => PopupMenuItem(
+    }) => PopupMenuItem<Object>(
+      key: key,
       value: action,
       child: Text(
         label,
@@ -1290,7 +1294,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             : null,
       ),
     );
-    return PopupMenuButton<ProfileAction>(
+    return PopupMenuButton<Object>(
       key: ValueKey('routing-actions:${profile.id}'),
       tooltip: l10n.actionsFor(profile.name),
       enabled: enabled,
@@ -1299,6 +1303,14 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         item(ProfileAction.edit, l10n.editRoutingAndDns),
         item(ProfileAction.json, l10n.editJson),
         item(ProfileAction.details, l10n.profileDetails),
+        if (subscriptionName != null && profile.id == assignedId) ...[
+          const PopupMenuDivider(),
+          item(
+            _unassignAction,
+            l10n.routingStopUsingFor(subscriptionName!),
+            key: const Key('routing-unassign-profile'),
+          ),
+        ],
         const PopupMenuDivider(),
         item(ProfileAction.share, l10n.shareRoutingProfile),
         item(ProfileAction.export, l10n.exportJson),
@@ -1310,7 +1322,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         const PopupMenuDivider(),
         item(ProfileAction.delete, l10n.delete, danger: true),
       ],
-      onSelected: (action) => act(profile, action),
+      onSelected: (action) {
+        if (identical(action, _unassignAction)) {
+          widget.onAssign(null);
+        } else {
+          act(profile, action as ProfileAction);
+        }
+      },
     );
   }
 
@@ -1323,7 +1341,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
 
   /// Under the picker when the shown profile's lists failed to download:
   /// what failed, with the refresh that fixes it and the details that say
-  /// which file. Managed lists are refreshed from the details.
+  /// which file.
   Widget? _problemNote(BuildContext context) {
     final shown = _shown;
     final problem = shown == null ? null : _problem(shown);
@@ -1355,7 +1373,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             ),
           ),
           if (act != null) ...[
-            if (shown.geofileError != null)
+            if (shown.geofileError != null || shown.managedError != null)
               TextButton(
                 style: style,
                 onPressed: enabled
@@ -1693,15 +1711,20 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                     padding: const EdgeInsets.symmetric(vertical: 6),
                     child: _TagRow(
                       tag: RuleOutcome(run.action),
-                      chips: [
-                        for (final url in run.urls)
-                          _Chip(
-                            key: ValueKey('routing-overview-list:$url'),
-                            label: managedListName(url),
-                            tooltip: url,
-                            ring: marked[run.action]?.contains(url) ?? false,
-                          ),
-                      ],
+                      chips: () {
+                        final seen = <String, int>{};
+                        return [
+                          for (final url in run.urls)
+                            _Chip(
+                              key: ValueKey(
+                                _uniqueKey('routing-overview-list:$url', seen),
+                              ),
+                              label: managedListName(url),
+                              tooltip: url,
+                              ring: marked[run.action]?.contains(url) ?? false,
+                            ),
+                        ];
+                      }(),
                     ),
                   ),
                 ),
@@ -1925,6 +1948,12 @@ class _DnsPanelState extends State<_DnsPanel> {
 
 TextStyle _subtle(BuildContext context) =>
     TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant);
+
+String _uniqueKey(String base, Map<String, int> seen) {
+  final count = (seen[base] ?? 0) + 1;
+  seen[base] = count;
+  return count == 1 ? base : '$base#$count';
+}
 
 extension on String {
   String? get nonEmpty => isEmpty ? null : this;
@@ -2220,6 +2249,9 @@ class _Lane extends StatelessWidget {
         overlapsByRule.putIfAbsent(item.rule, () => item);
       }
     }
+    final seen = <String, int>{};
+    ValueKey<String> chipKey(String text) =>
+        ValueKey(_uniqueKey('routing-overview-chip:$text', seen));
     final named = <Widget>[];
     final single = <(String, String)>[];
     for (final rule in group.rules) {
@@ -2229,7 +2261,7 @@ class _Lane extends StatelessWidget {
       } else {
         named.add(
           _Chip(
-            key: ValueKey('routing-overview-chip:${rule.text}'),
+            key: chipKey(rule.text),
             label: name,
             detail: size,
             tooltip: rule.text,
@@ -2241,7 +2273,7 @@ class _Lane extends StatelessWidget {
       }
     }
     Widget chip((String, String) item) => _Chip(
-      key: ValueKey('routing-overview-chip:${item.$2}'),
+      key: chipKey(item.$2),
       label: item.$1,
       overlap: overlapsByRule[item.$2],
       overview: overview,

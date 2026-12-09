@@ -439,6 +439,8 @@
   "@routingViewingNone": {"placeholders": {"viewed": {"type": "String"}, "subscription": {"type": "String"}}},
   "routingUseFor": "Use for {subscription}",
   "@routingUseFor": {"placeholders": {"subscription": {"type": "String"}}},
+  "routingStopUsingFor": "Stop using for {subscription}",
+  "@routingStopUsingFor": {"placeholders": {"subscription": {"type": "String"}}},
   "routingViewingOff": "You are looking at “{viewed}”. {subscription} has “{active}”, which is turned off.",
   "@routingViewingOff": {"placeholders": {"viewed": {"type": "String"}, "subscription": {"type": "String"}, "active": {"type": "String"}}},
   "routingTurnOnAndUseFor": "Turn on and use for {subscription}",
@@ -2122,7 +2124,9 @@
   "enterUsername": "Enter username",
   "username": "Username",
   "setProxyCredentials": "Set credentials for SOCKS5 and HTTP connections.",
-  "proxyCredentialsStored": "Stored securely for your account. Existing credentials are never displayed.",
+  "copyUsername": "Copy username",
+  "copyPassword": "Copy password",
+  "proxyCredentialsStored": "Stored securely for your account. Saving replaces the existing login.",
   "useValidRanges": "Use valid increasing ranges within the displayed limits.",
   "fragmentIntervalHelp": "A value or range from 0 to 1000",
   "intervalMs": "Interval (ms)",
@@ -2725,6 +2729,7 @@
       }
     }
   },
+  "changeManagedOrder": "Downloaded lists order changed",
   "changeFallback": "Everything else: {choice}",
   "@changeFallback": {
     "placeholders": {

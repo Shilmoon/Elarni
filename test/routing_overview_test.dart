@@ -905,7 +905,8 @@ void main() {
     await tester.tap(find.text('Russian sites'));
     await tester.pumpAndSettle();
 
-    // Managed lists are refreshed from the details.
+    // Managed lists can be refreshed directly from the problem note too.
+    acted.clear();
     await pump(
       tester,
       profiles: [_profile(managedError: 'refused')],
@@ -913,12 +914,17 @@ void main() {
     );
     expect(
       find.descendant(of: note, matching: find.text('Refresh routing data')),
-      findsNothing,
+      findsOneWidget,
     );
     expect(
       find.descendant(of: note, matching: find.text('Profile details')),
       findsOneWidget,
     );
+    await tester.tap(
+      find.descendant(of: note, matching: find.text('Refresh routing data')),
+    );
+    await tester.pumpAndSettle();
+    expect(acted, ['refresh']);
 
     await pump(tester);
     expect(note, findsNothing);

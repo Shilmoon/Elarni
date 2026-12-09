@@ -1110,10 +1110,28 @@ extension _HomePages on _ElarniHomeState {
       case ProfileAction.details:
         _showRoutingDetails(profile.id);
       case ProfileAction.refresh:
-        _runRouting(
-          () => control.refreshRoutingGeofiles(profile.id),
-          clearExplain: true,
-        );
+        final managed = switch (_decodedProfile(profile.json)) {
+          {'ManagedSources': final List sources} => sources.isNotEmpty,
+          _ => false,
+        };
+        await _runRouting(() async {
+          Object? failure;
+          RoutingSnapshot? latest;
+          try {
+            latest = await control.refreshRoutingGeofiles(profile.id);
+          } on Object catch (error) {
+            failure = error;
+          }
+          if (managed) {
+            try {
+              latest = await control.refreshManagedLists(profile.id);
+            } on Object catch (error) {
+              failure ??= error;
+            }
+          }
+          if (failure != null) throw failure;
+          return latest!;
+        }, clearExplain: true);
       case ProfileAction.share:
         _shareRouting(profile);
       case ProfileAction.export:
@@ -1309,18 +1327,96 @@ extension _HomePages on _ElarniHomeState {
     ?_updateNotice(context),
   ];
 
+  // The VPN is on or coming up, so an update interrupts it.
+  bool get _updateReconnects =>
+      _stateAvailable &&
+      const {
+        TunnelState.connecting,
+        TunnelState.connected,
+        TunnelState.reconnecting,
+        TunnelState.reasserting,
+      }.contains(_state);
+
+  void _openUpdateDownload(String url) {
+    unawaited(widget.desktop.clearDismissedUpdate());
+    unawaited(_openUpdateLink(url));
+  }
+
+  /// Settings > General > Updates row for an available, staged, or installed
+  /// update, shown even after "Not now" so the user is never locked out.
+  Widget? _settingsUpdateTile(BuildContext context) {
+    final desktop = widget.desktop, found = desktop.availableUpdate;
+    final stage = desktop.updateStage, staged = desktop.updateVersion;
+    final reconnect = _updateReconnects;
+    Widget row({
+      required String title,
+      Widget? subtitle,
+      String? label,
+      VoidCallback? onPressed,
+    }) => label == null
+        ? ListTile(
+            key: const Key('settings-update-action'),
+            title: Text(title),
+            subtitle: subtitle,
+          )
+        : ElarniSelectTile(
+            key: const Key('settings-update-action'),
+            title: Text(title),
+            subtitle: subtitle,
+            onTap: onPressed,
+            trailing: FilledButton(onPressed: onPressed, child: Text(label)),
+          );
+    if (staged != null && stage == UpdateStage.downloading) {
+      return row(
+        title: l10n.updateAvailable(staged),
+        subtitle: Text(l10n.updateDownloading),
+      );
+    }
+    if (staged != null && stage == UpdateStage.installing) {
+      return row(
+        title: l10n.updateInstalling(staged),
+        subtitle: const Padding(
+          padding: EdgeInsets.only(top: 6),
+          child: LinearProgressIndicator(minHeight: 3),
+        ),
+      );
+    }
+    if (staged != null && stage == UpdateStage.installed) {
+      return row(
+        title: l10n.updateInstalled(staged),
+        subtitle: Text(l10n.updateRestartToUse),
+        label: l10n.updateRestart,
+        onPressed: () => unawaited(desktop.restartForUpdate(reconnect: reconnect)),
+      );
+    }
+    final ready = stage == UpdateStage.ready && staged != null;
+    if (ready ||
+        found != null &&
+            stage == UpdateStage.none &&
+            desktop.updateInstallable) {
+      final version = ready ? staged : found!.version;
+      return row(
+        title: ready ? l10n.updateReady(version) : l10n.updateAvailable(version),
+        subtitle: reconnect ? Text(l10n.updateReconnects) : null,
+        label: l10n.updateInstall,
+        onPressed: () => unawaited(desktop.installUpdate(reconnect: reconnect)),
+      );
+    }
+    if (found == null) return null;
+    return row(
+      title: l10n.updateAvailable(found.version),
+      subtitle: stage == UpdateStage.failed
+          ? Text(l10n.updateFailed(staged ?? found.version))
+          : null,
+      label: l10n.download,
+      onPressed: () => _openUpdateDownload(found.url),
+    );
+  }
+
   Widget? _updateNotice(BuildContext context) {
     final desktop = widget.desktop, found = desktop.availableUpdate;
     final stage = desktop.updateStage, staged = desktop.updateVersion;
-    // The VPN is on or coming up, so the update interrupts it.
-    final reconnect =
-        _stateAvailable &&
-        const {
-          TunnelState.connecting,
-          TunnelState.connected,
-          TunnelState.reconnecting,
-          TunnelState.reasserting,
-        }.contains(_state);
+    final reconnect = _updateReconnects;
     final currentVersion = '${_systemInfo['appVersion'] ?? ''}'.trim();
     final running = currentVersion.isEmpty
         ? null
@@ -1412,7 +1508,7 @@ extension _HomePages on _ElarniHomeState {
           : running,
       actions: [
         TextButton(
-          onPressed: () => _openUpdateLink(found.url),
+          onPressed: () => _openUpdateDownload(found.url),
           child: Text(l10n.download),
         ),
       ],

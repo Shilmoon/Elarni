@@ -972,8 +972,10 @@ class _ElarniHomeState extends State<ElarniHome> {
         final paused = !shown.xrayTunEnabled;
         final settings = paused ? edited.copyWith(perAppMode: 'off') : edited;
         final routeError = settings.routeEnforcementError;
-        if (routeError != null)
+        if (routeError != null) {
+          _perAppDraft?.returnToSelected?.call();
           throw FormatException(routeEnforcementText(routeError));
+        }
         // The editor, which keeps the draft, says why, and only it: a known
         // cause as the window would word it, else that trying again may help.
         ConnectionIssue? issue;
@@ -1204,17 +1206,17 @@ class _ElarniHomeState extends State<ElarniHome> {
               ? l10n.untrustedWifiDesktopHelp
               : l10n.untrustedWifiMacHelp,
         ),
-        if (_settings.connectOnUntrustedWiFi) ...[
-          action(
-            label: l10n.edit,
-            title: Text(l10n.trustedWifiNetworks),
-            subtitle: Text(
-              _settings.trustedWiFiNetworks.isEmpty
-                  ? l10n.noTrustedWifi
-                  : _settings.trustedWiFiNetworks.join(', '),
-            ),
-            onPressed: _busy ? null : _editTrustedWiFi,
+        action(
+          label: l10n.edit,
+          title: Text(l10n.trustedWifiNetworks),
+          subtitle: Text(
+            _settings.trustedWiFiNetworks.isEmpty
+                ? l10n.noTrustedWifi
+                : _settings.trustedWiFiNetworks.join(', '),
           ),
+          onPressed: _busy ? null : _editTrustedWiFi,
+        ),
+        if (_settings.connectOnUntrustedWiFi) ...[
           if (_automation['wifi'] == 'locationDenied')
             ListTile(subtitle: Text(l10n.windowsWifiLocationHelp)),
           if (_automation['wifi'] == 'nameUnreadable')
@@ -1322,13 +1324,10 @@ class _ElarniHomeState extends State<ElarniHome> {
                       : widget.desktop.updateFeedURL,
                 ),
                 if (widget.desktop.updateFeedURL.isNotEmpty &&
-                    widget.desktop.updateChecked != null)
+                    widget.desktop.updateChecked != null &&
+                    widget.desktop.availableUpdate == null)
                   Text(
-                    widget.desktop.availableUpdate != null
-                        ? l10n.updateAvailable(
-                            widget.desktop.availableUpdate!.version,
-                          )
-                        : widget.desktop.updateChecked!.read
+                    widget.desktop.updateChecked!.read
                         ? l10n.upToDate
                         : l10n.feedUnreadable,
                   ),
@@ -1337,6 +1336,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             label: l10n.edit,
             onPressed: widget.desktop.saving ? null : _editUpdateFeed,
           ),
+          ?_settingsUpdateTile(context),
           // Only where the core can replace this install.
           if (widget.desktop.updateSupport != null)
             ElarniSwitchTile(
@@ -1350,6 +1350,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   : (value) => _saveDesktop(autoUpdate: value),
             ),
         ],
+        if (widget.desktop.error != null) errorNotice(widget.desktop.error!),
       ],
       SettingsCategory.appearance: () => [
         ElarniSelectTile(
@@ -1473,7 +1474,8 @@ class _ElarniHomeState extends State<ElarniHome> {
               _busy ||
                   widget.desktopCore &&
                       !_settings.xrayTunEnabled &&
-                      !_settings.systemProxy
+                      !_settings.systemProxy &&
+                      !_settings.blockWithoutVPN
               ? null
               : (value) {
                   final next = widget.desktopCore
@@ -1612,16 +1614,27 @@ class _ElarniHomeState extends State<ElarniHome> {
           trailing: Wrap(
             spacing: 4,
             children: [
+              if (_inboundLogin['username'] case final username?)
+                TextButton(
+                  key: const Key('proxy-copy-username'),
+                  onPressed: () =>
+                      Clipboard.setData(ClipboardData(text: username)),
+                  child: Text(l10n.copyUsername),
+                ),
               if (_inboundLogin['password'] case final password?) ...[
                 TextButton(
                   onPressed: () =>
                       _set(() => _showInboundPassword = !_showInboundPassword),
                   child: Text(_showInboundPassword ? l10n.hide : l10n.show),
                 ),
-                TextButton(
-                  onPressed: () =>
-                      Clipboard.setData(ClipboardData(text: password)),
-                  child: Text(l10n.copy),
+                Tooltip(
+                  message: l10n.copyPassword,
+                  child: TextButton(
+                    key: const Key('proxy-copy-password'),
+                    onPressed: () =>
+                        Clipboard.setData(ClipboardData(text: password)),
+                    child: Text(l10n.copy),
+                  ),
                 ),
               ],
               OutlinedButton(
@@ -2116,6 +2129,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           label: l10n.open,
           onPressed: () => setState(() => _page = DesktopPage.home),
         ),
+        if (widget.desktop.error != null) errorNotice(widget.desktop.error!),
       ],
     };
     // As the shell and the settings, a narrow window keeps its width for content.

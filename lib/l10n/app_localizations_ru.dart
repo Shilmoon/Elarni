@@ -935,6 +935,11 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String routingStopUsingFor(String subscription) {
+    return 'Не использовать для «$subscription»';
+  }
+
+  @override
   String routingViewingOff(String viewed, String subscription, String active) {
     return 'Вы смотрите «$viewed». Для «$subscription» выбран «$active», но он выключен.';
   }
@@ -3744,8 +3749,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Задайте учётные данные для подключений SOCKS5 и HTTP.';
 
   @override
+  String get copyUsername => 'Копировать логин';
+
+  @override
+  String get copyPassword => 'Копировать пароль';
+
+  @override
   String get proxyCredentialsStored =>
-      'Хранятся в защищённом хранилище вашей учётной записи. Сохранённые учётные данные никогда не показываются.';
+      'Хранятся в защищённом хранилище вашей учётной записи. Сохранение заменит текущие данные.';
 
   @override
   String get useValidRanges =>
@@ -4519,6 +4530,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String changeOrder(String order) {
     return 'Порядок: $order';
   }
+
+  @override
+  String get changeManagedOrder => 'Изменён порядок загружаемых списков';
 
   @override
   String changeFallback(String choice) {
