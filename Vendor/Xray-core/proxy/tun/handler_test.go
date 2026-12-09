@@ -3,8 +3,10 @@ package tun
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -465,5 +467,180 @@ func TestTCPWriterInterruptAfterCloseKeepsFIN(t *testing.T) {
 	}
 	if resets.Load() != 0 {
 		t.Fatalf("Reset called %d times after Close completed, want 0", resets.Load())
+	}
+}
+
+func TestTCPWriterAsyncBackpressureCountsBufferCapacityAndSplitsBatches(t *testing.T) {
+	block, entered := make(chan struct{}), make(chan struct{}, 1)
+	dst, counter := &recordingWriter{}, new(testCounter)
+	w := &TCPWriter{Writer: dst, Counter: counter, Async: true}
+	for range tcpAsyncThreshold / buf.Size {
+		b := buf.New()
+		_, _ = b.Write(make([]byte, buf.Size))
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst.mu.Lock()
+	dst.block, dst.entered = block, entered
+	dst.mu.Unlock()
+	makeShort := func() *buf.Buffer {
+		b := buf.New() // 8192-byte retained capacity
+		_, _ = b.Write(bytes.Repeat([]byte("x"), 64))
+		return b
+	}
+	if err := w.WriteMultiBuffer(buf.MultiBuffer{makeShort()}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	// Fill queue to exact retained-capacity budget (512 KiB = 64 x 8 KiB buffers; only 4 KiB payload).
+	slots := tcpAsyncQueueLimit / buf.Size
+	for i := range slots {
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{makeShort()}); err != nil {
+			t.Fatalf("write %d failed: %v", i, err)
+		}
+	}
+	blockedDone := make(chan error, 1)
+	go func() { blockedDone <- w.WriteMultiBuffer(buf.MultiBuffer{makeShort()}) }()
+	select {
+	case err := <-blockedDone:
+		t.Fatalf("producer was not blocked at retained-capacity limit (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	dst.mu.Lock()
+	dst.entered = nil
+	dst.mu.Unlock()
+	close(block)
+	select {
+	case err := <-blockedDone:
+		if err != nil {
+			t.Fatalf("unblocked write failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked write did not resume after drain unblocked")
+	}
+	// Oversized batch (> 512 KiB retained) must split cleanly and count exact payload bytes.
+	oversized := make(buf.MultiBuffer, slots+16)
+	for i := range oversized {
+		oversized[i] = makeShort()
+	}
+	if err := w.WriteMultiBuffer(oversized); err != nil {
+		t.Fatalf("oversized batch failed: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	wantPayload := int64(tcpAsyncThreshold) + int64(1+slots+1+len(oversized))*64
+	if got := counter.Value(); got != wantPayload {
+		t.Fatalf("counter = %d, want exact payload bytes %d", got, wantPayload)
+	}
+	if got := int64(dst.written.Len()); got != wantPayload {
+		t.Fatalf("written = %d, want %d", got, wantPayload)
+	}
+}
+
+type zeroWindowCancelDispatcher struct {
+	testDispatcher
+	onWrite func(link *transport.Link)
+}
+
+func (d *zeroWindowCancelDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *transport.Link) error {
+	d.onWrite(link)
+	return nil
+}
+
+func TestHandlerZeroWindowCancellationReleasesAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		useCancel bool
+	}{
+		{"outbound Cancel aborts zero-window drain", true},
+		{"handler ctx cancel aborts blocked Close drain", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := &partsWindowTun{window: 2 << 20}
+			conns := make(chan net.Conn, 1)
+			rawStack, err := NewStack(context.Background(), StackOptions{Tun: dev, MTU: 9000}, noopHandler{ch: conns})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := rawStack.(*stack)
+			src, dst := netip.MustParseAddrPort("198.51.100.2:41000"), netip.MustParseAddrPort("44.31.250.1:5201")
+			makeSeg := func(seq, ack uint32, flags byte, win uint16, opts []byte) []byte {
+				var b [ipv4HeaderSize + tcpHeaderSize + 12]byte
+				n := putIPHeader(b[:], protoTCP, src.Addr(), dst.Addr())
+				tcHdr := b[n : n+tcpHeaderSize+len(opts)]
+				binary.BigEndian.PutUint16(tcHdr, src.Port())
+				binary.BigEndian.PutUint16(tcHdr[2:], dst.Port())
+				binary.BigEndian.PutUint32(tcHdr[4:], seq)
+				binary.BigEndian.PutUint32(tcHdr[8:], ack)
+				tcHdr[12], tcHdr[13] = byte(len(tcHdr)/4)<<4, flags
+				binary.BigEndian.PutUint16(tcHdr[14:], win)
+				copy(tcHdr[tcpHeaderSize:], opts)
+				setIPLength(b[:n], n+len(tcHdr))
+				binary.BigEndian.PutUint16(tcHdr[16:], transportChecksum(b[:n], protoTCP, tcHdr, nil))
+				return append([]byte(nil), b[:n+len(tcHdr)]...)
+			}
+			s.Input(makeSeg(100, 0, tcpSyn, 0xffff, []byte{2, 4, 0x23, 0x00, 1, 3, 3, 8}))
+			dev.mu.Lock()
+			serverSeq := binary.BigEndian.Uint32(dev.packets[0][ipv4HeaderSize+4:])
+			dev.packets = nil
+			dev.mu.Unlock()
+			s.Input(makeSeg(101, serverSeq+1, tcpAck, 0xffff, nil))
+			conn := (<-conns).(*tcpConn)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stalled := make(chan struct{})
+			handler := &Handler{
+				ctx: ctx, cancel: cancel, config: &Config{}, tun: dev,
+				tcpAdmission: sessionAdmission{limit: 1, minIdle: time.Minute, finishedIdle: time.Minute},
+				dispatcher: &zeroWindowCancelDispatcher{onWrite: func(link *transport.Link) {
+					for range tcpAsyncThreshold / buf.Size {
+						b := buf.New()
+						_, _ = b.Write(make([]byte, buf.Size))
+						if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+							t.Errorf("sync write: %v", err)
+							return
+						}
+					}
+					// Peer ACKs all outstanding bytes and advertises a zero TCP window.
+					s.Input(makeSeg(101, serverSeq+1+tcpAsyncThreshold, tcpAck, 0, nil))
+					b := buf.New()
+					_, _ = b.Write(make([]byte, buf.Size))
+					if err := link.Writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+						t.Errorf("async write: %v", err)
+						return
+					}
+					close(stalled)
+					if tc.useCancel {
+						link.Writer.(interface{ Cancel() }).Cancel()
+					} else {
+						_ = common.Close(link.Writer)
+					}
+				}},
+			}
+			done := make(chan struct{})
+			go func() {
+				handler.HandleConnection(conn, xnet.TCPDestination(xnet.LocalHostIP, 5201))
+				close(done)
+			}()
+			<-stalled
+			if !tc.useCancel {
+				time.Sleep(20 * time.Millisecond)
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("HandleConnection blocked on zero-window drain after cancellation")
+			}
+			nextClock := &activity{}
+			nextClock.touch()
+			next := handler.tcpAdmission.acquire(nextClock, nil)
+			if next == nil {
+				t.Fatal("TCP admission slot was not released after cancellation")
+			}
+			next.release()
+		})
 	}
 }

@@ -178,6 +178,8 @@ type TCPWriter struct {
 	CloseWrite func() error
 	// Reset, if set, ends the app's connection with a RST (Elarni)
 	Reset func()
+	// CancelCh, if set, aborts any pending async drain during Close when closed.
+	CancelCh <-chan struct{}
 	// Async enables lazy downlink pipelining once bulk transfer starts.
 	Async bool
 
@@ -196,13 +198,23 @@ type tcpWritePipe struct {
 	mu        sync.Mutex
 	cond      *sync.Cond
 	queue     buf.MultiBuffer
-	queued    int32
+	queued    int64 // retained buffer capacity currently in queue
 	waitRead  bool
 	waitWrite bool
 	closed    bool
 	aborted   bool
 	err       error
 	done      chan struct{}
+}
+
+func bufCost(b *buf.Buffer) int64 {
+	if b == nil {
+		return 0
+	}
+	if c := int64(b.Cap()); c > 0 {
+		return c
+	}
+	return int64(b.Len())
 }
 
 func newTCPWritePipe(writer buf.Writer, counter stats.Counter) *tcpWritePipe {
@@ -239,23 +251,28 @@ func (p *tcpWritePipe) run() {
 			return
 		}
 		var batch buf.MultiBuffer
-		var batchSize int32
-		if p.queued <= tcpAsyncBatchMax {
-			batch, batchSize = p.queue, p.queued
+		var batchPayload, batchCost int64
+		n := 0
+		for n < len(p.queue) {
+			bLen := int64(p.queue[n].Len())
+			if n > 0 && batchPayload+bLen > tcpAsyncBatchMax {
+				break
+			}
+			batchPayload += bLen
+			batchCost += bufCost(p.queue[n])
+			n++
+		}
+		if n == len(p.queue) {
+			batch = p.queue
 			p.queue, p.queued = nil, 0
 		} else {
-			n := 0
-			for n < len(p.queue) && (n == 0 || batchSize+p.queue[n].Len() <= tcpAsyncBatchMax) {
-				batchSize += p.queue[n].Len()
-				n++
-			}
 			batch = append(buf.MultiBuffer(nil), p.queue[:n]...)
 			copy(p.queue, p.queue[n:])
 			for i := len(p.queue) - n; i < len(p.queue); i++ {
 				p.queue[i] = nil
 			}
 			p.queue = p.queue[:len(p.queue)-n]
-			p.queued -= batchSize
+			p.queued -= batchCost
 		}
 		if p.waitWrite {
 			p.cond.Broadcast()
@@ -276,43 +293,79 @@ func (p *tcpWritePipe) run() {
 			return
 		}
 		if p.counter != nil {
-			p.counter.Add(int64(batchSize))
+			p.counter.Add(batchPayload)
 		}
 	}
 }
 
 func (p *tcpWritePipe) write(mb buf.MultiBuffer) error {
-	size := mb.Len()
-	p.mu.Lock()
-	for p.queued >= tcpAsyncQueueLimit && !p.aborted && !p.closed && p.err == nil {
-		p.waitWrite = true
-		p.cond.Wait()
-		p.waitWrite = false
-	}
-	if p.err != nil || p.aborted || p.closed {
-		err := p.err
-		p.mu.Unlock()
-		buf.ReleaseMulti(mb)
-		if err != nil {
-			return err
+	kept := 0
+	for _, b := range mb {
+		if b.IsEmpty() {
+			b.Release()
+			continue
 		}
-		return io.ErrClosedPipe
+		mb[kept] = b
+		kept++
 	}
-	p.queue = append(p.queue, mb...)
-	p.queued += size
-	if p.waitRead {
-		p.cond.Signal()
+	mb = mb[:kept]
+	for len(mb) > 0 {
+		firstCost := bufCost(mb[0])
+		p.mu.Lock()
+		for p.queued > 0 && p.queued+firstCost > tcpAsyncQueueLimit && !p.aborted && !p.closed && p.err == nil {
+			p.waitWrite = true
+			p.cond.Wait()
+			p.waitWrite = false
+		}
+		if p.err != nil || p.aborted || p.closed {
+			err := p.err
+			p.mu.Unlock()
+			buf.ReleaseMulti(mb)
+			if err != nil {
+				return err
+			}
+			return io.ErrClosedPipe
+		}
+		n := 0
+		var admit int64
+		for n < len(mb) {
+			c := bufCost(mb[n])
+			if n > 0 && p.queued+admit+c > tcpAsyncQueueLimit {
+				break
+			}
+			admit += c
+			n++
+		}
+		p.queue = append(p.queue, mb[:n]...)
+		p.queued += admit
+		if p.waitRead {
+			p.cond.Signal()
+		}
+		p.mu.Unlock()
+		mb = mb[n:]
 	}
-	p.mu.Unlock()
 	return nil
 }
 
-func (p *tcpWritePipe) close() (aborted bool, err error) {
+func (p *tcpWritePipe) close(cancel <-chan struct{}, reset func()) (aborted bool, err error) {
 	p.mu.Lock()
 	p.closed = true
 	p.cond.Broadcast()
 	p.mu.Unlock()
-	<-p.done
+	if cancel == nil {
+		<-p.done
+	} else {
+		select {
+		case <-p.done:
+		default:
+			select {
+			case <-p.done:
+			case <-cancel:
+				p.abort(reset)
+				return true, nil
+			}
+		}
+	}
 	p.mu.Lock()
 	aborted, err = p.aborted, p.err
 	p.mu.Unlock()
@@ -359,7 +412,7 @@ func (w *TCPWriter) Close() error {
 	p := w.pipe.Load()
 	w.mu.Unlock()
 	if p != nil {
-		aborted, err := p.close()
+		aborted, err := p.close(w.CancelCh, w.Reset)
 		if aborted || interrupted {
 			return nil
 		}
@@ -383,6 +436,13 @@ func (w *TCPWriter) Close() error {
 		return nil
 	}
 	return w.CloseWrite()
+}
+
+// Cancel aborts a pending async drain when the outbound is canceled (for example, by an
+// inactivity timeout while a stalled peer advertises a zero TCP window). A reply that
+// already completed its FIN is left untouched.
+func (w *TCPWriter) Cancel() {
+	w.Interrupt()
 }
 
 // Interrupt ends a response the outbound could not finish with a RST (Elarni): its socket failed (timed
@@ -730,7 +790,7 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 	writer := buf.NewWriter(conn)
 	if destination.Network != net.Network_UDP {
 		_, async := t.tun.(windowSizer)
-		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter, Async: async}
+		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter, Async: async, CancelCh: ctx.Done()}
 		if stream != nil {
 			tcpWriter.CloseWrite, tcpWriter.Reset = stream.CloseWrite, stream.Reset
 		}

@@ -330,6 +330,12 @@ out:
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
 			common.Interrupt(link.Writer)
+		} else if errC != nil && goerrors.Is(errC, context.Canceled) {
+			if c, ok := link.Writer.(interface{ Cancel() }); ok {
+				c.Cancel()
+			} else {
+				common.Close(link.Writer)
+			}
 		} else {
 			common.Close(link.Writer)
 		}

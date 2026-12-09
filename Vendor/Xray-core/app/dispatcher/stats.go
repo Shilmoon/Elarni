@@ -23,3 +23,11 @@ func (w *SizeStatWriter) Close() error {
 func (w *SizeStatWriter) Interrupt() {
 	common.Interrupt(w.Writer)
 }
+
+func (w *SizeStatWriter) Cancel() {
+	if c, ok := w.Writer.(interface{ Cancel() }); ok {
+		c.Cancel()
+		return
+	}
+	common.Close(w.Writer)
+}

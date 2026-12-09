@@ -92,3 +92,72 @@ func TestServerEndClosesItsSession(t *testing.T) {
 		t.Fatalf("the server's end gave the session's output %s; want close", how)
 	}
 }
+
+type blockingCloseWriter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingCloseWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return nil
+}
+func (w *blockingCloseWriter) Close() error { close(w.entered); <-w.release; return nil }
+
+// Closing a session whose output is draining must not hold the session-manager lock
+// while still completing s.output before waking the session's done waiter.
+func TestMuxSessionCloseDoesNotHoldManagerLockWhileDraining(t *testing.T) {
+	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
+	defer upReader.Interrupt()
+	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
+	defer downWriter.Close()
+	worker, err := NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
+	in1, _ := pipe.New(pipe.WithoutSizeLimit())
+	out1 := &blockingCloseWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	if !worker.Dispatch(ctx, &transport.Link{Reader: in1, Writer: out1}) {
+		t.Fatal("first session not dispatched")
+	}
+	s1, ok := worker.sessionManager.Get(1)
+	if !ok {
+		t.Fatal("first session not found")
+	}
+	frame := buf.New()
+	if err := (FrameMetadata{SessionID: 1, SessionStatus: SessionStatusEnd}).WriteTo(frame); err != nil {
+		t.Fatal(err)
+	}
+	if err := downWriter.WriteMultiBuffer(buf.MultiBuffer{frame}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-out1.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first session did not enter output.Close")
+	}
+	if s1.done.Done() {
+		t.Fatal("session done closed before output.Close finished")
+	}
+	in2, _ := pipe.New(pipe.WithoutSizeLimit())
+	out2 := &endRecorder{ended: make(chan string, 1)}
+	dispatched := make(chan bool, 1)
+	go func() { dispatched <- worker.Dispatch(ctx, &transport.Link{Reader: in2, Writer: out2}) }()
+	select {
+	case ok := <-dispatched:
+		if !ok {
+			t.Fatal("second session dispatch returned false")
+		}
+	case <-time.After(2 * time.Second):
+		close(out1.release)
+		t.Fatal("second mux session blocked while first session drained output.Close")
+	}
+	close(out1.release)
+	select {
+	case <-s1.done.Wait():
+	case <-time.After(2 * time.Second):
+		t.Fatal("first session done did not wake after output.Close finished")
+	}
+}

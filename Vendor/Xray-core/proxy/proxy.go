@@ -219,7 +219,6 @@ const (
 	visionRawInputThreshold = 64 << 10
 	visionRawInputBulkCap   = 128 << 10
 	visionBatchMaxBuffers   = 8
-	tlsRecordAppData        = 23
 )
 
 func isSingleTLSReader(r buf.Reader, conn net.Conn) bool {
@@ -235,16 +234,6 @@ func isSingleTLSReader(r buf.Reader, conn net.Conn) bool {
 	default:
 		return false
 	}
-}
-
-func hasCompleteTLSAppRecord(b []byte) bool {
-	if len(b) < 5 || b[0] != tlsRecordAppData || b[1] != 0x03 || b[2] != 0x03 {
-		return false
-	}
-	n := int(b[3])<<8 | int(b[4])
-	// Require a bulk-sized record so we never speculatively read a TLS 1.3 CloseNotify (19 B)
-	// or NewSessionTicket (~200 B) that carries outer type 23 but 0 application bytes.
-	return n >= 4096 && len(b) >= 5+n
 }
 
 func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, input *bytes.Reader, rawInput **bytes.Buffer, ob *session.Outbound) *VisionReader {
@@ -305,16 +294,9 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	}
 
 	if steady && err == nil {
-		for len(buffer) < visionBatchMaxBuffers {
-			hasMore := w.input != nil && w.input.Len() > 0
-			if !hasMore && w.rawInput != nil {
-				if raw := *w.rawInput; raw != nil && hasCompleteTLSAppRecord(raw.Bytes()) {
-					hasMore = true
-				}
-			}
-			if !hasMore {
-				break
-			}
+		// Drain only already-decrypted plaintext in c.input; never read ahead into ciphertext
+		// in rawInput, where a padded empty TLS 1.3 record could block waiting for another record.
+		for len(buffer) < visionBatchMaxBuffers && w.input != nil && w.input.Len() > 0 {
 			next, nextErr := w.Reader.ReadMultiBuffer()
 			if !next.IsEmpty() {
 				buffer = append(buffer, next...)

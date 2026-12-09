@@ -174,21 +174,31 @@ func (m *SessionManager) CloseIfNoSessionAndIdle(checkSize int, checkCount int) 
 	return true
 }
 
+func (m *SessionManager) takeOpenLocked() []*Session {
+	sessions := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		if !s.closed {
+			s.closed = true
+			sessions = append(sessions, s)
+		}
+	}
+	m.sessions = nil
+	return sessions
+}
+
 func (m *SessionManager) Close() error {
 	m.Lock()
-	defer m.Unlock()
-
 	if m.closed {
+		m.Unlock()
 		return nil
 	}
-
 	m.closed = true
+	sessions := m.takeOpenLocked()
+	m.Unlock()
 
-	for _, s := range m.sessions {
-		s.Close(true)
+	for _, s := range sessions {
+		s.finishEnd(false)
 	}
-
-	m.sessions = nil
 	return nil
 }
 
@@ -196,19 +206,17 @@ func (m *SessionManager) Close() error {
 // their outputs are interrupted rather than closed as replies that ended.
 func (m *SessionManager) Interrupt() {
 	m.Lock()
-	defer m.Unlock()
-
 	if m.closed {
+		m.Unlock()
 		return
 	}
-
 	m.closed = true
+	sessions := m.takeOpenLocked()
+	m.Unlock()
 
-	for _, s := range m.sessions {
-		s.end(true, true)
+	for _, s := range sessions {
+		s.finishEnd(true)
 	}
-
-	m.sessions = nil
 }
 
 // Session represents a client connection in a Mux connection.
@@ -236,13 +244,26 @@ func (s *Session) Interrupt(locked bool) {
 func (s *Session) end(locked, interrupted bool) error {
 	if !locked {
 		s.parent.Lock()
-		defer s.parent.Unlock()
 	}
-	locked = true
 	if s.closed {
+		if !locked {
+			s.parent.Unlock()
+		}
 		return nil
 	}
 	s.closed = true
+	if !locked {
+		// Release the manager lock before closing s.output (which may drain an async TUN
+		// writer), while keeping output completion ordered before s.done wakes the waiter
+		// and before removing the session from the manager.
+		s.parent.Unlock()
+	}
+	s.finishEnd(interrupted)
+	s.parent.Remove(locked, s.ID)
+	return nil
+}
+
+func (s *Session) finishEnd(interrupted bool) {
 	if s.XUDP == nil {
 		common.Interrupt(s.input)
 		if interrupted {
@@ -273,8 +294,6 @@ func (s *Session) end(locked, interrupted bool) error {
 		}
 		XUDPManager.Unlock()
 	}
-	s.parent.Remove(locked, s.ID)
-	return nil
 }
 
 // NewReader creates a buf.Reader based on the transfer type of this Session.

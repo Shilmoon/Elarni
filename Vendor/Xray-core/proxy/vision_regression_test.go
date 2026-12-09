@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 )
@@ -105,33 +106,52 @@ func TestVisionReaderHandlesEmptyUnpaddedBlockCleanly(t *testing.T) {
 	}
 }
 
-func TestHasCompleteTLSAppRecord(t *testing.T) {
-	makeRec := func(typ, v1, v2 byte, payloadLen, actualLen int) []byte {
-		b := make([]byte, 5+actualLen)
-		b[0], b[1], b[2] = typ, v1, v2
-		b[3], b[4] = byte(payloadLen>>8), byte(payloadLen)
-		return b
+type blockingSecondRead struct {
+	first   []byte
+	reads   int
+	release chan struct{}
+}
+
+func (r *blockingSecondRead) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 1 {
+		return copy(p, r.first), nil
 	}
-	if !hasCompleteTLSAppRecord(makeRec(0x17, 0x03, 0x03, 16401, 16401)) {
-		t.Fatal("expected complete 16 KiB TLS app-data record to match")
+	<-r.release
+	return 0, bytes.ErrTooLarge
+}
+
+// Steady-state Vision must not read ahead into rawInput ciphertext (e.g. a >=4096 B padded empty TLS 1.3 record).
+func TestVisionReaderDoesNotReadAheadIntoCiphertext(t *testing.T) {
+	ts := NewTrafficState(make([]byte, 16))
+	ts.NumberOfPacketToFilter = 0
+	ts.Outbound.WithinPaddingBuffers = false
+	want := []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	in := bytes.NewReader(nil)
+	raw := bytes.NewBuffer([]byte{0x17, 0x03, 0x03, 0x10, 0x00})
+	raw.Write(make([]byte, 4096))
+	release := make(chan struct{})
+	defer close(release)
+	src := &blockingSecondRead{first: want, release: release}
+	vr := NewVisionReader(&buf.SingleReader{Reader: src}, ts, false, context.Background(), nil, in, &raw, nil)
+	vr.canBatchTLS = true
+	type result struct {
+		mb  buf.MultiBuffer
+		err error
 	}
-	if !hasCompleteTLSAppRecord(makeRec(0x17, 0x03, 0x03, 4096, 4096)) {
-		t.Fatal("expected complete 4 KiB TLS app-data record to match")
-	}
-	if hasCompleteTLSAppRecord(makeRec(0x17, 0x03, 0x03, 16401, 16400)) {
-		t.Fatal("incomplete TLS record must not match")
-	}
-	if hasCompleteTLSAppRecord(makeRec(0x17, 0x03, 0x03, 19, 19)) {
-		t.Fatal("small TLS 1.3 record (CloseNotify/NewSessionTicket) must not trigger speculative read")
-	}
-	if hasCompleteTLSAppRecord(makeRec(0x16, 0x03, 0x03, 8192, 8192)) {
-		t.Fatal("non-application-data TLS record must not match")
-	}
-	if hasCompleteTLSAppRecord(makeRec(0x17, 0x03, 0x01, 8192, 8192)) {
-		t.Fatal("non-TLS-1.2/1.3 record header must not match")
-	}
-	if hasCompleteTLSAppRecord([]byte{0x17, 0x03, 0x03}) {
-		t.Fatal("truncated header must not match")
+	ch := make(chan result, 1)
+	go func() { mb, err := vr.ReadMultiBuffer(); ch <- result{mb, err} }()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("ReadMultiBuffer error: %v", res.err)
+		}
+		defer buf.ReleaseMulti(res.mb)
+		if got := res.mb.String(); got != string(want) || src.reads != 1 || raw.Len() != 4101 {
+			t.Fatalf("got %q reads=%d rawLen=%d, want %q 1 4101", got, src.reads, raw.Len(), string(want))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadMultiBuffer blocked reading ahead into rawInput ciphertext")
 	}
 }
 
@@ -141,7 +161,7 @@ func TestVisionReaderBatchesBufferedTLSWithoutBlocking(t *testing.T) {
 	ts.Outbound.WithinPaddingBuffers = false
 
 	// Simulate an already-decrypted 16 KiB TLS record sitting in input (2 x 8 KiB)
-	// plus one small non-bulk record in rawInput (must stop before reading it).
+	// plus a buffered record in rawInput (must stop once input drains).
 	decrypted := bytes.Repeat([]byte("z"), 2*buf.Size)
 	in := bytes.NewReader(decrypted)
 	raw := bytes.NewBuffer([]byte{0x17, 0x03, 0x03, 0x00, 0x13}) // 19-byte alert header
