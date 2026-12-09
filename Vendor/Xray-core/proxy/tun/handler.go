@@ -2,8 +2,10 @@ package tun
 
 import (
 	"context"
+	"io"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -158,6 +160,16 @@ func (w *tunUDPStatsWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 // TCPWriter is the writing side of a TCP connection of the stack for the dispatcher. It has no Close: the outbound
 // closes its writer when the other side has no more to send, and the system may still be sending
+const (
+	// tcpAsyncThreshold delays spawning a downlink pipeline goroutine until a connection
+	// carries bulk traffic, keeping short requests and churn connections allocation-free.
+	tcpAsyncThreshold = 64 << 10
+	// tcpAsyncQueueLimit caps buffered decrypted downlink bytes per connection.
+	tcpAsyncQueueLimit = 512 << 10
+	// tcpAsyncBatchMax caps a single WriteMultiBuffer call to avoid oversized bursts.
+	tcpAsyncBatchMax = 256 << 10
+)
+
 type TCPWriter struct {
 	Writer buf.Writer
 	// Counter counts what is written, if there is one
@@ -166,11 +178,207 @@ type TCPWriter struct {
 	CloseWrite func() error
 	// Reset, if set, ends the app's connection with a RST (Elarni)
 	Reset func()
+	// Async enables lazy downlink pipelining once bulk transfer starts.
+	Async bool
+
+	written     int64
+	mu          sync.Mutex
+	ended       bool
+	interrupted bool
+	finSent     bool
+	pipe        atomic.Pointer[tcpWritePipe]
+}
+
+type tcpWritePipe struct {
+	writer  buf.Writer
+	counter stats.Counter
+
+	mu        sync.Mutex
+	cond      *sync.Cond
+	queue     buf.MultiBuffer
+	queued    int32
+	waitRead  bool
+	waitWrite bool
+	closed    bool
+	aborted   bool
+	err       error
+	done      chan struct{}
+}
+
+func newTCPWritePipe(writer buf.Writer, counter stats.Counter) *tcpWritePipe {
+	p := &tcpWritePipe{
+		writer:  writer,
+		counter: counter,
+		done:    make(chan struct{}),
+	}
+	p.cond = sync.NewCond(&p.mu)
+	go p.run()
+	return p
+}
+
+func (p *tcpWritePipe) run() {
+	defer close(p.done)
+	for {
+		p.mu.Lock()
+		for len(p.queue) == 0 && !p.closed && !p.aborted {
+			p.waitRead = true
+			p.cond.Wait()
+			p.waitRead = false
+		}
+		if p.aborted {
+			buf.ReleaseMulti(p.queue)
+			p.queue, p.queued = nil, 0
+			if p.waitWrite {
+				p.cond.Broadcast()
+			}
+			p.mu.Unlock()
+			return
+		}
+		if len(p.queue) == 0 && p.closed {
+			p.mu.Unlock()
+			return
+		}
+		var batch buf.MultiBuffer
+		var batchSize int32
+		if p.queued <= tcpAsyncBatchMax {
+			batch, batchSize = p.queue, p.queued
+			p.queue, p.queued = nil, 0
+		} else {
+			n := 0
+			for n < len(p.queue) && (n == 0 || batchSize+p.queue[n].Len() <= tcpAsyncBatchMax) {
+				batchSize += p.queue[n].Len()
+				n++
+			}
+			batch = append(buf.MultiBuffer(nil), p.queue[:n]...)
+			copy(p.queue, p.queue[n:])
+			for i := len(p.queue) - n; i < len(p.queue); i++ {
+				p.queue[i] = nil
+			}
+			p.queue = p.queue[:len(p.queue)-n]
+			p.queued -= batchSize
+		}
+		if p.waitWrite {
+			p.cond.Broadcast()
+		}
+		p.mu.Unlock()
+
+		if err := p.writer.WriteMultiBuffer(batch); err != nil {
+			p.mu.Lock()
+			if p.err == nil {
+				p.err = err
+			}
+			buf.ReleaseMulti(p.queue)
+			p.queue, p.queued = nil, 0
+			if p.waitWrite {
+				p.cond.Broadcast()
+			}
+			p.mu.Unlock()
+			return
+		}
+		if p.counter != nil {
+			p.counter.Add(int64(batchSize))
+		}
+	}
+}
+
+func (p *tcpWritePipe) write(mb buf.MultiBuffer) error {
+	size := mb.Len()
+	p.mu.Lock()
+	for p.queued >= tcpAsyncQueueLimit && !p.aborted && !p.closed && p.err == nil {
+		p.waitWrite = true
+		p.cond.Wait()
+		p.waitWrite = false
+	}
+	if p.err != nil || p.aborted || p.closed {
+		err := p.err
+		p.mu.Unlock()
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			return err
+		}
+		return io.ErrClosedPipe
+	}
+	p.queue = append(p.queue, mb...)
+	p.queued += size
+	if p.waitRead {
+		p.cond.Signal()
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *tcpWritePipe) close() (aborted bool, err error) {
+	p.mu.Lock()
+	p.closed = true
+	p.cond.Broadcast()
+	p.mu.Unlock()
+	<-p.done
+	p.mu.Lock()
+	aborted, err = p.aborted, p.err
+	p.mu.Unlock()
+	return aborted, err
+}
+
+func (p *tcpWritePipe) abort(reset func()) {
+	p.mu.Lock()
+	p.aborted = true
+	buf.ReleaseMulti(p.queue)
+	p.queue, p.queued = nil, 0
+	p.cond.Broadcast()
+	p.mu.Unlock()
+	if reset != nil {
+		reset()
+	}
+	<-p.done
+}
+
+// finish ensures any lazily started pipeline goroutine exits when the dispatch ends,
+// even if the outbound returned without calling Close or Interrupt.
+func (w *TCPWriter) finish() {
+	w.mu.Lock()
+	w.ended = true
+	p := w.pipe.Load()
+	w.mu.Unlock()
+	if p == nil {
+		return
+	}
+	select {
+	case <-p.done:
+		return
+	default:
+	}
+	p.abort(w.Reset)
 }
 
 // Close sends the app a FIN once the response has ended (Elarni): otherwise the app sees it only when the
 // whole session closes, after policy uplinkOnly.
 func (w *TCPWriter) Close() error {
+	w.mu.Lock()
+	w.ended = true
+	interrupted := w.interrupted
+	p := w.pipe.Load()
+	w.mu.Unlock()
+	if p != nil {
+		aborted, err := p.close()
+		if aborted || interrupted {
+			return nil
+		}
+		if err != nil {
+			if w.Reset != nil {
+				w.Reset()
+			}
+			return err
+		}
+	} else if interrupted {
+		return nil
+	}
+	w.mu.Lock()
+	if w.interrupted || w.finSent {
+		w.mu.Unlock()
+		return nil
+	}
+	w.finSent = true
+	w.mu.Unlock()
 	if w.CloseWrite == nil {
 		return nil
 	}
@@ -181,18 +389,59 @@ func (w *TCPWriter) Close() error {
 // out on a path that is gone, reset), or the mux carrier under it ended. A FIN would pass the cut for the
 // end of a reply without a length. A reply that already ended keeps its FIN.
 func (w *TCPWriter) Interrupt() {
+	w.mu.Lock()
+	if w.finSent {
+		w.mu.Unlock()
+		return
+	}
+	w.ended = true
+	w.interrupted = true
+	p := w.pipe.Load()
+	w.mu.Unlock()
+	if p != nil {
+		p.abort(w.Reset)
+		if w.Reset == nil && w.CloseWrite != nil {
+			_ = w.CloseWrite()
+		}
+		return
+	}
 	if w.Reset != nil {
 		w.Reset()
 		return
 	}
-	w.Close()
+	if w.CloseWrite != nil {
+		_ = w.CloseWrite()
+	}
 }
 
 func (w *TCPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if mb.IsEmpty() {
+		buf.ReleaseMulti(mb)
+		return nil
+	}
+	if p := w.pipe.Load(); p != nil {
+		return p.write(mb)
+	}
 	size := mb.Len()
+	if w.Async && w.written >= tcpAsyncThreshold {
+		w.mu.Lock()
+		if w.ended {
+			w.mu.Unlock()
+			buf.ReleaseMulti(mb)
+			return io.ErrClosedPipe
+		}
+		p := w.pipe.Load()
+		if p == nil {
+			p = newTCPWritePipe(w.Writer, w.Counter)
+			w.pipe.Store(p)
+		}
+		w.mu.Unlock()
+		return p.write(mb)
+	}
 	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
 		return err
 	}
+	w.written += int64(size)
 	if w.Counter != nil {
 		w.Counter.Add(int64(size))
 	}
@@ -480,10 +729,12 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}
 	writer := buf.NewWriter(conn)
 	if destination.Network != net.Network_UDP {
-		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter}
+		_, async := t.tun.(windowSizer)
+		tcpWriter := &TCPWriter{Writer: writer, Counter: t.downlinkCounter, Async: async}
 		if stream != nil {
 			tcpWriter.CloseWrite, tcpWriter.Reset = stream.CloseWrite, stream.Reset
 		}
+		defer tcpWriter.finish()
 		writer = tcpWriter
 	} else if t.downlinkCounter != nil {
 		writer = &tunUDPStatsWriter{writer: writer, counter: t.downlinkCounter}

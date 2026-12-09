@@ -3,7 +3,9 @@ package tun
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,5 +213,257 @@ func TestHandlerCloseCancelsDispatches(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("dispatch still running after Close")
+	}
+}
+
+type recordingWriter struct {
+	mu      sync.Mutex
+	written bytes.Buffer
+	block   chan struct{}
+	entered chan struct{}
+	err     error
+}
+
+func (w *recordingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	w.mu.Lock()
+	entered, block := w.entered, w.block
+	w.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		<-block
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		buf.ReleaseMulti(mb)
+		return w.err
+	}
+	for _, b := range mb {
+		_, _ = w.written.Write(b.Bytes())
+	}
+	buf.ReleaseMulti(mb)
+	return nil
+}
+
+func TestTCPWriterShortTransferStaysSynchronous(t *testing.T) {
+	dst := &recordingWriter{}
+	counter := new(testCounter)
+	w := &TCPWriter{Writer: dst, Counter: counter, Async: true}
+	defer w.finish()
+
+	payload := bytes.Repeat([]byte("a"), 4096)
+	if err := w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(payload)}); err != nil {
+		t.Fatal(err)
+	}
+	if w.pipe.Load() != nil {
+		t.Fatal("short transfer unexpectedly started async pipeline goroutine")
+	}
+	if counter.Value() != int64(len(payload)) {
+		t.Fatalf("counter = %d, want %d", counter.Value(), len(payload))
+	}
+}
+
+func TestTCPWriterAsyncFlushesInOrderBeforeCloseWrite(t *testing.T) {
+	dst := &recordingWriter{}
+	counter := new(testCounter)
+	var closeOrder atomic.Int32
+	var bytesAtClose int
+	w := &TCPWriter{
+		Writer:  dst,
+		Counter: counter,
+		Async:   true,
+		CloseWrite: func() error {
+			dst.mu.Lock()
+			bytesAtClose = dst.written.Len()
+			dst.mu.Unlock()
+			closeOrder.Add(1)
+			return nil
+		},
+	}
+	defer w.finish()
+
+	var expected bytes.Buffer
+	for i := range 32 {
+		chunk := bytes.Repeat([]byte{byte(i + 1)}, 8192)
+		expected.Write(chunk)
+		b := buf.New()
+		_, _ = b.Write(chunk)
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatalf("write %d failed: %v", i, err)
+		}
+	}
+	if w.pipe.Load() == nil {
+		t.Fatal("expected async pipeline to activate for bulk transfer")
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if closeOrder.Load() != 1 {
+		t.Fatalf("CloseWrite called %d times, want 1", closeOrder.Load())
+	}
+	if bytesAtClose != expected.Len() {
+		t.Fatalf("CloseWrite saw %d flushed bytes, want %d", bytesAtClose, expected.Len())
+	}
+	if !bytes.Equal(dst.written.Bytes(), expected.Bytes()) {
+		t.Fatal("async TCPWriter corrupted or reordered output bytes")
+	}
+	if counter.Value() != int64(expected.Len()) {
+		t.Fatalf("counter = %d, want %d", counter.Value(), expected.Len())
+	}
+}
+
+func TestTCPWriterAsyncInterruptUnblocksProducerAndResets(t *testing.T) {
+	block := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	dst := &recordingWriter{}
+	var resets atomic.Int32
+	w := &TCPWriter{
+		Writer: dst,
+		Async:  true,
+		Reset: func() {
+			resets.Add(1)
+			select {
+			case <-block:
+			default:
+				close(block)
+			}
+		},
+	}
+
+	// Reach threshold synchronously while writer is unblocked (pipe not started yet).
+	for range tcpAsyncThreshold / 8192 {
+		b := buf.New()
+		_, _ = b.Write(make([]byte, 8192))
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst.mu.Lock()
+	dst.block = block
+	dst.entered = entered
+	dst.mu.Unlock()
+
+	// Fill async queue past tcpAsyncQueueLimit until producer blocks.
+	writeDone := make(chan error, 1)
+	go func() {
+		for range 128 {
+			b := buf.New()
+			_, _ = b.Write(make([]byte, 8192))
+			if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+				writeDone <- err
+				return
+			}
+		}
+		writeDone <- nil
+	}()
+	<-entered
+	w.Interrupt()
+
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("expected producer write to fail after Interrupt")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("producer remained blocked after Interrupt")
+	}
+	if resets.Load() != 1 {
+		t.Fatalf("Reset called %d times, want 1", resets.Load())
+	}
+	// finish after Interrupt must be a safe no-op.
+	w.finish()
+}
+
+func TestTCPWriterFinishCleansUpUnclosedAsyncPipe(t *testing.T) {
+	dst := &recordingWriter{}
+	w := &TCPWriter{Writer: dst, Async: true}
+	for range (tcpAsyncThreshold / 8192) + 4 {
+		b := buf.New()
+		_, _ = b.Write(make([]byte, 8192))
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := w.pipe.Load()
+	if p == nil {
+		t.Fatal("expected async pipe to be active")
+	}
+	w.finish()
+	select {
+	case <-p.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async pipe goroutine leaked after finish")
+	}
+}
+
+func TestTCPWriterAsyncCloseResetsOnDrainError(t *testing.T) {
+	wantErr := errors.New("write failed")
+	dst := &recordingWriter{}
+	var resets, closeWrites atomic.Int32
+	w := &TCPWriter{
+		Writer:     dst,
+		Async:      true,
+		Reset:      func() { resets.Add(1) },
+		CloseWrite: func() error { closeWrites.Add(1); return nil },
+	}
+	// Reach threshold synchronously before failing the async drain.
+	for range tcpAsyncThreshold / 8192 {
+		b := buf.New()
+		_, _ = b.Write(make([]byte, 8192))
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst.mu.Lock()
+	dst.err = wantErr
+	dst.mu.Unlock()
+
+	b := buf.New()
+	_, _ = b.Write(make([]byte, 8192))
+	if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+		t.Fatalf("enqueuing first async chunk failed: %v", err)
+	}
+	err := w.Close()
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Close error = %v, want %v", err, wantErr)
+	}
+	if resets.Load() != 1 {
+		t.Fatalf("Reset called %d times, want 1", resets.Load())
+	}
+	if closeWrites.Load() != 0 {
+		t.Fatalf("CloseWrite called %d times after drain error, want 0", closeWrites.Load())
+	}
+}
+
+func TestTCPWriterInterruptAfterCloseKeepsFIN(t *testing.T) {
+	dst := &recordingWriter{}
+	var resets, closeWrites atomic.Int32
+	w := &TCPWriter{
+		Writer:     dst,
+		Async:      true,
+		Reset:      func() { resets.Add(1) },
+		CloseWrite: func() error { closeWrites.Add(1); return nil },
+	}
+	for range (tcpAsyncThreshold / 8192) + 2 {
+		b := buf.New()
+		_, _ = b.Write(make([]byte, 8192))
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	w.Interrupt()
+	if closeWrites.Load() != 1 {
+		t.Fatalf("CloseWrite called %d times, want 1", closeWrites.Load())
+	}
+	if resets.Load() != 0 {
+		t.Fatalf("Reset called %d times after Close completed, want 0", resets.Load())
 	}
 }

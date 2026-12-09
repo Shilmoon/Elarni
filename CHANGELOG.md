@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- Windows VPN mode now delivers substantially higher multi-stream download and upload throughput by raising the core's Windows `GOMAXPROCS` cap from 2 to 6, decoupling Wintun reads from parallel writes, packing full jumbo-MTU TCP segments directly into the Wintun ring with a 2 MiB window and lazy bulk downlink pipelining, and batching buffered steady-state Vision TLS reads.
+
 ### Fixed
 
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.

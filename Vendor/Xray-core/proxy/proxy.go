@@ -210,6 +210,41 @@ type VisionReader struct {
 
 	// internal
 	directReadCounter stats.Counter
+	canBatchTLS       bool
+	rawInputGrown     bool
+	steadyBytes       int64
+}
+
+const (
+	visionRawInputThreshold = 64 << 10
+	visionRawInputBulkCap   = 128 << 10
+	visionBatchMaxBuffers   = 8
+	tlsRecordAppData        = 23
+)
+
+func isSingleTLSReader(r buf.Reader, conn net.Conn) bool {
+	if _, ok := r.(*buf.SingleReader); !ok {
+		return false
+	}
+	if sc, ok := conn.(*stat.CounterConnection); ok {
+		conn = sc.Connection
+	}
+	switch conn.(type) {
+	case *tls.Conn, *tls.UConn, *reality.Conn, *reality.UConn:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasCompleteTLSAppRecord(b []byte) bool {
+	if len(b) < 5 || b[0] != tlsRecordAppData || b[1] != 0x03 || b[2] != 0x03 {
+		return false
+	}
+	n := int(b[3])<<8 | int(b[4])
+	// Require a bulk-sized record so we never speculatively read a TLS 1.3 CloseNotify (19 B)
+	// or NewSessionTicket (~200 B) that carries outer type 23 but 0 application bytes.
+	return n >= 4096 && len(b) >= 5+n
 }
 
 func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, input *bytes.Reader, rawInput **bytes.Buffer, ob *session.Outbound) *VisionReader {
@@ -222,15 +257,11 @@ func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink boo
 		input:        input,
 		rawInput:     rawInput,
 		ob:           ob,
+		canBatchTLS:  isSingleTLSReader(reader, conn),
 	}
 }
 
 func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	buffer, err := w.Reader.ReadMultiBuffer()
-	if buffer.IsEmpty() {
-		return buffer, err
-	}
-
 	var withinPaddingBuffers *bool
 	var remainingContent *int32
 	var remainingPadding *int32
@@ -250,11 +281,54 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		switchToDirectCopy = &w.trafficState.Outbound.DownlinkReaderDirectCopy
 	}
 
+	steady := w.canBatchTLS && !*switchToDirectCopy && !*withinPaddingBuffers && !w.trafficState.needFilter()
+	// Grow rawInput only after bulk transfer starts and only while c.input is empty,
+	// because crypto/tls's input Reader aliases rawInput's backing slice until drained.
+	if steady && !w.rawInputGrown && w.steadyBytes >= visionRawInputThreshold &&
+		w.input != nil && w.input.Len() == 0 && w.rawInput != nil {
+		w.rawInputGrown = true
+		if raw := *w.rawInput; raw != nil && raw.Cap() < visionRawInputBulkCap {
+			raw.Grow(visionRawInputBulkCap - raw.Len())
+		}
+	}
+
+	buffer, err := w.Reader.ReadMultiBuffer()
+	if buffer.IsEmpty() {
+		return buffer, err
+	}
+
 	if *switchToDirectCopy {
 		if w.directReadCounter != nil {
 			w.directReadCounter.Add(int64(buffer.Len()))
 		}
 		return buffer, err
+	}
+
+	if steady && err == nil {
+		for len(buffer) < visionBatchMaxBuffers {
+			hasMore := w.input != nil && w.input.Len() > 0
+			if !hasMore && w.rawInput != nil {
+				if raw := *w.rawInput; raw != nil && hasCompleteTLSAppRecord(raw.Bytes()) {
+					hasMore = true
+				}
+			}
+			if !hasMore {
+				break
+			}
+			next, nextErr := w.Reader.ReadMultiBuffer()
+			if !next.IsEmpty() {
+				buffer = append(buffer, next...)
+			}
+			if nextErr != nil {
+				w.steadyBytes += int64(buffer.Len())
+				return buffer, nextErr
+			}
+			if next.IsEmpty() {
+				break
+			}
+		}
+		w.steadyBytes += int64(buffer.Len())
+		return buffer, nil
 	}
 
 	if *withinPaddingBuffers || w.trafficState.needFilter() {
