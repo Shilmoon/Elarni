@@ -856,7 +856,7 @@ final class IOSAppModel {
   /// and must not be torn down automatically.
   private var killSwitchProtected: Bool {
     !vpn.allowsAutomaticProviderRestart(settings: settings)
-      && (vpn.active || (commands.intent == .connected && vpn.manager?.isOnDemandEnabled == true))
+      && (vpn.active || vpn.manager?.isOnDemandEnabled == true)
   }
 
   private func synchronize(automatic: Bool = AutomaticPublication.active) async throws {

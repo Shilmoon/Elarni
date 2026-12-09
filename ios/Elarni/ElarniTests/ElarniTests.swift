@@ -1704,6 +1704,48 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.vpn.savedPlan, planBefore)
     XCTAssertEqual(model.selectedID, node.id, "catalog did not roll back while On Demand waited")
 
+    // 2b. Disconnected intent with armed untrusted-Wi-Fi On Demand rules under kill switch:
+    // both automatic refresh removal and startup reconciliation must preserve the armed profile and rules.
+    await model.disconnect()
+    var wifiStrict = strict
+    wifiStrict.onDemandEnabled = false
+    wifiStrict.connectOnUntrustedWiFi = true
+    wifiStrict.trustedWiFiNetworks = ["Home"]
+    try await model.saveSettings(wifiStrict)
+    let wifiPlan = try XCTUnwrap(model.vpn.savedPlan)
+    let wifiRules = tunnel.onDemandRules ?? []
+    XCTAssertEqual(TunnelCommandCoordinator().intent, .disconnected)
+    XCTAssertTrue(tunnel.isOnDemandEnabled)
+    XCTAssertEqual(wifiRules.map(\.action), [.ignore, .connect, .ignore])
+    let stopsBeforeWifi = tunnel.session.stops
+    do {
+      try await model.refresh(source.id, interactive: false)
+      XCTFail("automatic refresh disarmed untrusted-Wi-Fi kill-switch profile with disconnected intent")
+    } catch AutomationFailure.unsupportedPolicy {}
+    model.reload()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeWifi)
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "automatic refresh disarmed untrusted-Wi-Fi On Demand rules")
+    XCTAssertEqual((tunnel.onDemandRules ?? []).map(\.action), [.ignore, .connect, .ignore])
+    XCTAssertEqual(model.vpn.savedPlan, wifiPlan)
+    XCTAssertEqual(model.selectedID, node.id)
+
+    let catalogURL = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+      appropriateFor: nil, create: true).appendingPathComponent("Elarni/subscriptions-v1.json")
+    var catalogJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    catalogJSON["runtimeReconciliationRequired"] = true
+    try JSONSerialization.data(withJSONObject: catalogJSON).write(to: catalogURL, options: [.atomic])
+    let relaunched = IOSAppModel()
+    relaunched.vpn.loadPreferences = { [tunnel] }
+    await relaunched.start()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeWifi)
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "startup reconciliation disarmed untrusted-Wi-Fi kill-switch rules")
+    XCTAssertEqual((tunnel.onDemandRules ?? []).map(\.action), [.ignore, .connect, .ignore])
+    XCTAssertEqual(relaunched.vpn.savedPlan, wifiPlan)
+    XCTAssertEqual(relaunched.selectedID, node.id)
+    XCTAssertNotNil(relaunched.notice)
+    await relaunched.disconnect()
+    model.reload()
+
     // 3. Contrast: with kill switch off, automatic refresh removing the selected server still disconnects cleanly.
     var open = originalSettings
     open.includeAllNetworks = false

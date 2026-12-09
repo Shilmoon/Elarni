@@ -1489,7 +1489,7 @@ final class TunnelMethodChannel {
     if !allowProtectedTeardown, let selected,
        !allowsAutomaticProviderRestart(selected),
        ![.disconnected, .invalid].contains(selected.connection.status)
-         || (commands.intent == .connected && selected.isOnDemandEnabled) {
+         || selected.isOnDemandEnabled {
       // Keep a kill-switch-blocking tunnel or armed On Demand profile up until an explicit user Stop or Connect reconciles it.
       return
     }
@@ -1628,7 +1628,7 @@ final class TunnelMethodChannel {
         }
         if !replaced {
           if automatic, let selected, !allowsAutomaticProviderRestart(selected),
-             active || (commands.intent == .connected && selected.isOnDemandEnabled) {
+             active || selected.isOnDemandEnabled {
             throw RunnerTunnelError.protectedRestartForbidden
           }
           if selected != nil { try await disconnect() }
