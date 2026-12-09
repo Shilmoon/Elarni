@@ -1267,8 +1267,10 @@ fn clash_select_groups_resolve_nested_user_choices_without_mutating_members() {
 
 #[test]
 fn fake_dns_servers_enable_sniffing_in_any_case() {
-    // Xray matches the server name case-insensitively, as Go's EqualFold does.
-    for name in ["FakeDNS", "fa\u{212A}edns"] {
+    // Xray normalizes via net.ParseAddress and url.Parse (which percent-encodes non-ASCII
+    // runes before strings.EqualFold), so ASCII case variants match FakeDNS while Kelvin-sign
+    // and long-s spellings fall through to UDP and must not enable FakeDNS sniffing.
+    for name in ["FakeDNS", "[FakeDNS]", " FAKEDNS# "] {
         for server in [json!(name), json!({"address": name})] {
             let profile = json!({"outbounds": [node("server", "server.example.com")], "dns": {"servers": [server]},
                 "fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 256}]});
@@ -1276,6 +1278,17 @@ fn fake_dns_servers_enable_sniffing_in_any_case() {
                 compile(profile, None)["inbounds"][0]["sniffing"],
                 json!({"enabled": true, "destOverride": ["fakedns", "http", "tls", "quic"], "routeOnly": true}),
                 "{name}"
+            );
+        }
+    }
+    for name in ["fa\u{212A}edns", "[fa\u{212A}edns]", "fakedn\u{017F}"] {
+        for server in [json!(name), json!({"address": name})] {
+            let profile = json!({"outbounds": [node("server", "server.example.com")], "dns": {"servers": [server]},
+                "fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 256}]});
+            assert_eq!(
+                compile(profile, None)["inbounds"][0]["sniffing"],
+                json!({"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}),
+                "{name} must not enable FakeDNS sniffing"
             );
         }
     }
@@ -1396,6 +1409,17 @@ fn inherited_provider_dns_never_uses_the_system_resolver() {
             "{dns}"
         );
     }
+
+    // Non-ASCII long-s spelling is percent-encoded by Go url.Parse ("localho%C5%BFt"), so Xray
+    // treats it as a routed UDP resolver rather than NewLocalNameServer and Rust must retain it.
+    let unicode_resolver = json!({
+        "outbounds": [node("server", "server.example.com")],
+        "dns": {"servers": ["localho\u{017F}t"]}
+    });
+    assert_eq!(
+        compile(unicode_resolver, None)["dns"]["servers"],
+        json!(["localho\u{017F}t"])
+    );
 
     // Normalized FakeDNS spellings (`[fakedns]`, `" fakedns "`, `[ FakeDNS# ]`) must still
     // trigger FakeDNS sniffing so the inbound sniffer matches Xray's FakeDNS server selection.
