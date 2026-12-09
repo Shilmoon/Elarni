@@ -1004,7 +1004,7 @@ void main() {
 
   group('7. Kill Switch in Local proxy only mode', () {
     testWidgets(
-      'switching to Local proxy only clears blockWithoutVPN so Enforce tunnel routes is unblocked',
+      'VPN -> Local proxy only -> VPN preserves Kill switch, and turning it off in Local proxy only unblocks Enforce tunnel routes',
       (tester) async {
         final control = FakeTunnelControl()
           ..settings = const TunnelSettings(
@@ -1017,16 +1017,8 @@ void main() {
         await openSettings(tester);
         await selectCategory(tester, SettingsCategory.connection);
 
-        // System-wide VPN -> System proxy keeps Kill switch ON.
+        // System-wide VPN -> Local proxy only keeps blockWithoutVPN saved.
         await tester.tap(find.text('System-wide VPN'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(MenuItemButton, 'System proxy'));
-        await tester.pumpAndSettle();
-        expect(control.settings.systemProxyEnabled, isTrue);
-        expect(control.settings.blockWithoutVPN, isTrue);
-
-        // System proxy -> Local proxy only clears blockWithoutVPN.
-        await tester.tap(find.text('System proxy'));
         await tester.pumpAndSettle();
         await tester.tap(
           find.widgetWithText(MenuItemButton, 'Local proxy only'),
@@ -1034,6 +1026,29 @@ void main() {
         await tester.pumpAndSettle();
         expect(control.settings.xrayTunEnabled, isFalse);
         expect(control.settings.systemProxyEnabled, isFalse);
+        expect(control.settings.blockWithoutVPN, isTrue);
+
+        // Returning to System-wide VPN preserves Kill switch ON.
+        await tester.tap(find.text('Local proxy only'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.widgetWithText(MenuItemButton, 'System-wide VPN'),
+        );
+        await tester.pumpAndSettle();
+        expect(control.settings.xrayTunEnabled, isTrue);
+        expect(control.settings.blockWithoutVPN, isTrue);
+
+        // Switching to Local proxy only and explicitly turning Kill switch OFF
+        // unblocks Enforce tunnel routes.
+        await tester.tap(find.text('System-wide VPN'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.widgetWithText(MenuItemButton, 'Local proxy only'),
+        );
+        await tester.pumpAndSettle();
+        await reveal(tester, find.text('Kill switch'));
+        await tester.tap(find.text('Kill switch'));
+        await tester.pumpAndSettle();
         expect(control.settings.blockWithoutVPN, isFalse);
 
         // Enforce tunnel routes can now be enabled without error.

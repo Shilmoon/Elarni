@@ -913,14 +913,8 @@ extension _HomeController on _ElarniHomeState {
     final before = _settings, paused = widget.desktop.pausedPerAppMode;
     final leaving = before.xrayTunEnabled && !next.xrayTunEnabled;
     final returning = !before.xrayTunEnabled && next.xrayTunEnabled;
-    final localProxy =
-        widget.desktopCore && !next.xrayTunEnabled && !next.systemProxy;
     final saved = await _saveSettings(
       next.copyWith(
-        // Local proxy only has no kill switch, so leaving VPN/System proxy for
-        // it clears blockWithoutVPN instead of leaving a disabled ON switch
-        // that blocks Enforce tunnel routes.
-        blockWithoutVPN: localProxy ? false : next.blockWithoutVPN,
         perAppMode: !next.xrayTunEnabled
             ? 'off'
             : returning &&
