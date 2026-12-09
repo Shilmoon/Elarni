@@ -96,6 +96,23 @@ struct NativeControlChecks {
       throw Failure(message: "a saved 40-50 MB limit did not migrate, or a valid one was lost")
     }
     print("PASS a 40-50 MB memory limit is refused when picked and migrated when saved")
+    // Regression: non-byte-aligned CIDR prefixes (e.g. 172.16.0.0/12, fc00::/7) previously trapped
+    // in masked() because `0xff << (8 - remaining)` overflowed UInt8.
+    let maskedRoutes = try AppTunnelSettings(arguments: [
+      "includedRoutes": ["10.0.0.1/9", "198.18.0.5/15", "2001:db8:ffff::1/33"],
+      "excludedRoutes": ["172.16.0.0/12", "172.31.255.255/12", "100.64.0.1/10", "fc00::1/7", "fe80::1/10"],
+    ], base: .defaults)
+    guard maskedRoutes.includedRoutes == ["10.0.0.0/9", "198.18.0.0/15", "2001:db8:8000::/33"],
+          maskedRoutes.excludedRoutes == ["172.16.0.0/12", "100.64.0.0/10", "fc00::/7", "fe80::/10"] else {
+      throw Failure(message: "non-byte-aligned CIDR routes did not canonicalize: \(maskedRoutes.includedRoutes) / \(maskedRoutes.excludedRoutes)")
+    }
+    for prefix in 0...32 {
+      _ = try AppTunnelSettings(arguments: ["excludedRoutes": ["172.31.255.255/\(prefix)"]], base: .defaults)
+    }
+    for prefix in 0...128 {
+      _ = try AppTunnelSettings(arguments: ["excludedRoutes": ["ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/\(prefix)"]], base: .defaults)
+    }
+    print("PASS non-byte-aligned CIDR routes canonicalize without trapping")
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])
       throw Failure(message: "a routing link without a selected server was accepted")

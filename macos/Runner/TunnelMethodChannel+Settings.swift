@@ -494,12 +494,12 @@ struct AppTunnelSettings: Codable, Equatable {
   }
 
   private static func masked(_ data: Data, prefix: Int) -> Data? {
-    guard prefix <= data.count * 8 else { return nil }
+    guard (0...(data.count * 8)).contains(prefix) else { return nil }
     var bytes = [UInt8](data)
     for index in bytes.indices {
       let remaining = prefix - index * 8
       if remaining <= 0 { bytes[index] = 0 }
-      else if remaining < 8 { bytes[index] &= UInt8(0xff << (8 - remaining)) }
+      else if remaining < 8 { bytes[index] &= UInt8((0xff << (8 - remaining)) & 0xff) }
     }
     return Data(bytes)
   }
