@@ -4196,22 +4196,25 @@ final class ElarniTests: XCTestCase {
     try await model.vpn.refreshProvider()
     XCTAssertFalse(model.vpn.connected)
 
-    // Selecting Off while connecting writes Off to disk; first read uses snapshot.
+    // Selecting Off while connecting writes Off to disk and does not message the provider yet.
     try model.setLogLevel("none")
-    let keyConnecting = LogsView.pollKey(level: "none", connected: model.vpn.connected)
-    _ = await model.readLogs(after: 0)
     XCTAssertEqual(tunnel.session.logReads, [])
     XCTAssertFalse(LogsView.shouldPoll(level: "none"))
 
-    // Transitioning to connected changes the task key, triggering one live read to deliver Off.
+    // Transitioning .connecting -> .connected delivers Off automatically via the VPN status observer
+    // even when LogsView has already been dismissed, without continued polling.
     tunnel.session.fixtureStatus = .connected
-    try await model.vpn.refreshProvider()
+    NotificationCenter.default.post(name: .NEVPNStatusDidChange, object: tunnel.connection)
+    for _ in 0..<50 where tunnel.session.logReads.isEmpty {
+      try await Task.sleep(for: .milliseconds(20))
+    }
     XCTAssertTrue(model.vpn.connected)
-    let keyConnected = LogsView.pollKey(level: "none", connected: model.vpn.connected)
-    XCTAssertNotEqual(keyConnecting, keyConnected)
-    _ = await model.readLogs(after: 0)
     XCTAssertEqual(tunnel.session.logReads, [0])
-    XCTAssertFalse(LogsView.shouldPoll(level: "none"))
+
+    // Subsequent status notifications do not re-poll once delivered.
+    NotificationCenter.default.post(name: .NEVPNStatusDidChange, object: tunnel.connection)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(tunnel.session.logReads, [0])
   }
 
   func testNetworkPathInterfaceNamesAndLocalizedSort() {
