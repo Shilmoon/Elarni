@@ -3174,6 +3174,22 @@
         }
       }
     },
+    "Downloaded lists order: %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloaded lists order: %@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Порядок скачиваемых списков: %@"
+          }
+        }
+      }
+    },
     "Duplicate" : {
       "localizations" : {
         "ru" : {
@@ -5607,6 +5623,22 @@
         }
       }
     },
+    "Open in Telegram" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open in Telegram"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Открыть в Telegram"
+          }
+        }
+      }
+    },
     "Open provider page" : {
       "localizations" : {
         "ru" : {
@@ -7389,6 +7421,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Остановка всегда отменяет восстановление."
+          }
+        }
+      }
+    },
+    "Stop using for %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop using for %@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не использовать для «%@»"
           }
         }
       }

@@ -6,6 +6,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iOS and macOS: duplicating a routing profile now updates `"Name"` inside the stored profile JSON so subsequent edits preserve `"<Name> Copy"`.
+- iOS: added unassigning a routing profile from the Routing tab, refreshed downloaded domain lists alongside geofiles (including from problem banners), added Move up/down reordering for downloaded domain lists in the routing editor with undoable change descriptions, fixed Settings switch auto-save catch-22 loops and hidden invalid fields locking the Back button across Connection, Advanced, and Server tests, attached error alerts to the routing changes sheet, protected modal JSON and text editors from accidental swipe-to-dismiss data loss (and disabled smart punctuation in the routing JSON editor), and replaced unsupported VPN actions on Telegram proxy details with Open in Telegram.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

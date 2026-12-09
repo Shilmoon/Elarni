@@ -4196,6 +4196,180 @@ final class ElarniTests: XCTestCase {
     let gateway = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
     XCTAssertEqual(IOSAppModel.gatewaysText([gateway]), "\(gateway)")
   }
+
+  // Catch-22 in ConnectionEditor switch auto-save:
+  // Trap A: flipping HTTP inbound ON when socksPort == httpPort waits for the user to edit HTTP port.
+  // Trap B: editing Included routes (or SOCKS port) and flipping the switch ON saves the valid full draft.
+  func testConnectionEditorSwitchSavePlanAvoidsCatch22Traps() {
+    // Trap A: matching ports while HTTP inbound was off -> turning HTTP inbound ON waits instead of snapping off.
+    var matchingPorts = IOSTunnelSettings()
+    matchingPorts.socksPort = 10891
+    matchingPorts.httpPort = 10891
+    matchingPorts.httpInboundEnabled = false
+    var trapADraft = matchingPorts
+    trapADraft.httpInboundEnabled = true
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .connection, saved: matchingPorts, draft: trapADraft, base: matchingPorts),
+      .waitForEdit
+    )
+
+    // Once the user edits HTTP port (or SOCKS port) to differ, switch auto-save commits the valid full draft.
+    var fixedPortsDraft = trapADraft
+    fixedPortsDraft.httpPort = 10892
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .connection, saved: matchingPorts, draft: fixedPortsDraft, base: matchingPorts),
+      .fullDraft(fixedPortsDraft)
+    )
+
+    // Trap B: default /0 routes edited to a specific subnet, then Enforce tunnel routes flipped ON -> saves full draft.
+    let defaultRoutes = IOSTunnelSettings()
+    var trapBDraft = defaultRoutes
+    trapBDraft.includedRoutes = ["10.0.0.0/8"]
+    trapBDraft.enforceRoutes = true
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .routes, saved: defaultRoutes, draft: trapBDraft, base: defaultRoutes),
+      .fullDraft(trapBDraft)
+    )
+
+    // Flipping Enforce tunnel routes ON while /0 is still present waits for the user to edit Included routes.
+    var enforceOnlyDraft = defaultRoutes
+    enforceOnlyDraft.enforceRoutes = true
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .routes, saved: defaultRoutes, draft: enforceOnlyDraft, base: defaultRoutes),
+      .waitForEdit
+    )
+
+    // Normal switch flip still saves switches only without prematurely committing unrelated typed edits.
+    var muxAndTyping = IOSTunnelSettings()
+    muxAndTyping.muxEnabled = true
+    muxAndTyping.tlsFingerprint = "firefox"
+    var expectedSwitchesOnly = IOSTunnelSettings()
+    expectedSwitchesOnly.muxEnabled = true
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .advanced, saved: IOSTunnelSettings(), draft: muxAndTyping, base: IOSTunnelSettings()),
+      .switchesOnly(expectedSwitchesOnly)
+    )
+
+    // No switch change returns nil.
+    var typedOnly = IOSTunnelSettings()
+    typedOnly.socksPort = 10895
+    XCTAssertNil(
+      ConnectionEditor.switchSavePlan(kind: .connection, saved: IOSTunnelSettings(), draft: typedOnly, base: IOSTunnelSettings())
+    )
+  }
+
+  // Hidden invalid fields must not lock the Back button when the feature is turned off or switched away.
+  func testHiddenInvalidSettingsFieldsDoNotBlockValidationWhenDisabled() throws {
+    // 1. Fragmentation turned OFF after typing invalid packets/length/interval keeps saved valid values.
+    var savedFrag = IOSTunnelSettings()
+    savedFrag.fragmentationEnabled = true
+    savedFrag.fragmentPackets = "tlshello"
+    savedFrag.fragmentLength = "100-200"
+    savedFrag.fragmentInterval = "0-1"
+    var fragDraft = savedFrag
+    fragDraft.fragmentPackets = "bad"
+    fragDraft.fragmentLength = "0-0"
+    fragDraft.fragmentInterval = "5000"
+    XCTAssertThrowsError(try ConnectionEditor.merge(kind: .advanced, saved: savedFrag, draft: fragDraft, base: savedFrag, typed: true).validate())
+    fragDraft.fragmentationEnabled = false
+    let fragOff = ConnectionEditor.merge(kind: .advanced, saved: savedFrag, draft: fragDraft, base: savedFrag, typed: true)
+    try fragOff.validate()
+    XCTAssertFalse(fragOff.fragmentationEnabled)
+    XCTAssertEqual(fragOff.fragmentPackets, "tlshello")
+    XCTAssertEqual(fragOff.fragmentLength, "100-200")
+    XCTAssertEqual(fragOff.fragmentInterval, "0-1")
+    // Valid fragment edits made before turning off are still kept.
+    fragDraft.fragmentLength = "50-100"
+    let fragOffPartial = ConnectionEditor.merge(kind: .advanced, saved: savedFrag, draft: fragDraft, base: savedFrag, typed: true)
+    try fragOffPartial.validate()
+    XCTAssertEqual(fragOffPartial.fragmentLength, "50-100")
+
+    // 2. HTTP inbound turned OFF after typing httpPort = 0 keeps saved valid httpPort.
+    var savedHTTP = IOSTunnelSettings()
+    savedHTTP.httpInboundEnabled = true
+    savedHTTP.httpPort = 10891
+    var httpDraft = savedHTTP
+    httpDraft.httpPort = 0
+    XCTAssertThrowsError(try ConnectionEditor.merge(kind: .connection, saved: savedHTTP, draft: httpDraft, base: savedHTTP, typed: true).validate())
+    httpDraft.httpInboundEnabled = false
+    let httpOff = ConnectionEditor.merge(kind: .connection, saved: savedHTTP, draft: httpDraft, base: savedHTTP, typed: true)
+    try httpOff.validate()
+    XCTAssertFalse(httpOff.httpInboundEnabled)
+    XCTAssertEqual(httpOff.httpPort, 10891)
+
+    // 3. Server tests switched from Proxy to Direct TCP / Direct ICMP after invalid URL, status, or HEAD+body.
+    let model = IOSAppModel()
+    let savedPrefs = IOSPreferences()
+    for mode in ["tcp", "icmp"] {
+      var badURL = savedPrefs
+      badURL.probeURL = "not-a-url"
+      XCTAssertThrowsError(try model.validatePreferences(PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badURL, base: savedPrefs)))
+      badURL.probeMode = mode
+      let mergedURL = PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badURL, base: savedPrefs)
+      try model.validatePreferences(mergedURL)
+      XCTAssertEqual(mergedURL.probeMode, mode)
+      XCTAssertEqual(mergedURL.probeURL, savedPrefs.probeURL)
+
+      var badStatus = savedPrefs
+      badStatus.probeExpectedStatus = 0
+      badStatus.probeMode = mode
+      let mergedStatus = PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badStatus, base: savedPrefs)
+      try model.validatePreferences(mergedStatus)
+      XCTAssertEqual(mergedStatus.probeExpectedStatus, savedPrefs.probeExpectedStatus)
+
+      var badHead = savedPrefs
+      badHead.probeMethod = "HEAD"
+      badHead.probeExpectedBody = "ok"
+      XCTAssertThrowsError(try model.validatePreferences(PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badHead, base: savedPrefs)))
+      badHead.probeMode = mode
+      let mergedHead = PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badHead, base: savedPrefs)
+      try model.validatePreferences(mergedHead)
+      XCTAssertEqual(mergedHead.probeMethod, savedPrefs.probeMethod)
+      XCTAssertEqual(mergedHead.probeExpectedBody, savedPrefs.probeExpectedBody)
+    }
+    // Valid HTTP edits made before switching away from Proxy are still preserved.
+    var validHTTP = savedPrefs
+    validHTTP.probeURL = "https://example.com/204"
+    validHTTP.probeMode = "tcp"
+    let mergedValid = PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: validHTTP, base: savedPrefs)
+    try model.validatePreferences(mergedValid)
+    XCTAssertEqual(mergedValid.probeMode, "tcp")
+    XCTAssertEqual(mergedValid.probeURL, "https://example.com/204")
+  }
+
+  // Routing refresh refreshes both geofiles and ManagedSources on the profile.
+  func testRefreshRoutingDataRefreshesGeofilesAndManagedSources() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let payload: [String: Any] = [
+      "Name": "Managed refresh fixture",
+      "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
+      "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8",
+      "ManagedSources": [
+        ["id": "src-1", "url": "https://127.0.0.1:1/domains.txt", "destination": "block", "matchMode": "subdomains"],
+      ],
+    ]
+    let encoded = try JSONSerialization.data(withJSONObject: payload).base64EncodedString()
+    try await model.importInput("happ://routing/add/" + encoded)
+    model.reload()
+    let profile = try XCTUnwrap(model.routingProfiles.first { $0.name == "Managed refresh fixture" })
+    XCTAssertEqual(profile.raw["geofileStatus"] as? String, "pending")
+    XCTAssertNil(profile.managedError)
+    var refreshError: Error?
+    do {
+      try await model.refreshRoutingData(profile)
+    } catch {
+      refreshError = error
+    }
+    model.reload()
+    let updated = model.routingProfiles.first { $0.id == profile.id }
+    try await model.editRouting { _ = try $0.delete(id: profile.id) }
+    model.reload()
+    XCTAssertNotNil(refreshError, "Loopback managed source without approval must fail refresh")
+    let verified = try XCTUnwrap(updated)
+    XCTAssertEqual(verified.raw["geofileStatus"] as? String, "ready", "geofiles were not refreshed")
+    XCTAssertEqual(verified.managedError, "authorization", "managed source was not refreshed by refreshRoutingData")
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

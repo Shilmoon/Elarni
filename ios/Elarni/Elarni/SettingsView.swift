@@ -71,7 +71,12 @@ struct PreferencesEditor: View {
   private var valid: Bool { (try? model.validatePreferences(updatedPreferences)) != nil }
   private func save(leaving: Bool) {
     let next = updatedPreferences, sent = value
-    model.launchShown { try model.savePreferences(next); base = sent; if !inline && !leaving { dismiss() } }
+    model.launchShown {
+      try model.savePreferences(next)
+      if value == sent { value = next }
+      base = next
+      if !inline && !leaving { dismiss() }
+    }
   }
   var body: some View {
     AppForm {
@@ -156,7 +161,31 @@ struct PreferencesEditor: View {
     }
   }
   private var updatedPreferences: IOSPreferences {
-    var next = model.preferences
+    Self.merge(kind: kind, saved: model.preferences, draft: value, base: base)
+  }
+
+  /// Whether the HTTP request fields of a proxy server test can be saved together.
+  static func validProxyProbe(_ preferences: IOSPreferences) -> Bool {
+    ["GET", "HEAD"].contains(preferences.probeMethod) &&
+      (preferences.probeMethod != "HEAD" || preferences.probeExpectedBody.isEmpty) &&
+      (try? AutomationConfiguration.Target(
+        id: "manual",
+        url: preferences.probeURL,
+        expectedStatus: preferences.probeExpectedStatus,
+        expectedBody: preferences.probeExpectedBody
+      ).validate()) != nil
+  }
+
+  /// The saved preferences with the fields edited on this page carried over.
+  /// When Server tests switches away from Proxy, invalid hidden HTTP fields keep their saved valid values
+  /// so leaving the page is never locked.
+  static func merge(
+    kind: Kind,
+    saved: IOSPreferences,
+    draft value: IOSPreferences,
+    base: IOSPreferences
+  ) -> IOSPreferences {
+    var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSPreferences, Value>) { carry(key, from: value, since: base, to: &next) }
     switch kind {
     case .general:
@@ -164,8 +193,16 @@ struct PreferencesEditor: View {
     case .appearance:
       take(\.theme); take(\.accent)
     case .tests:
-      take(\.probeMode); take(\.probeTimeout); take(\.probeURL); take(\.probeMethod); take(\.probeVariant)
-      take(\.probeExpectedStatus); take(\.probeExpectedBody)
+      take(\.probeMode); take(\.probeTimeout)
+      var withHTTP = next
+      carry(\.probeURL, from: value, since: base, to: &withHTTP)
+      carry(\.probeMethod, from: value, since: base, to: &withHTTP)
+      carry(\.probeVariant, from: value, since: base, to: &withHTTP)
+      carry(\.probeExpectedStatus, from: value, since: base, to: &withHTTP)
+      carry(\.probeExpectedBody, from: value, since: base, to: &withHTTP)
+      if next.probeMode == "proxy" || validProxyProbe(withHTTP) {
+        next = withHTTP
+      }
     }
     return next
   }
@@ -189,7 +226,12 @@ struct ConnectionEditor: View {
   @State private var editingDNS: RoutingProfile?
   @State private var advancedRoutesOpen = false
   init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
-  private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] {
+  enum SwitchSavePlan: Equatable {
+    case switchesOnly(IOSTunnelSettings)
+    case fullDraft(IOSTunnelSettings)
+    case waitForEdit
+  }
+  static func switches(for kind: Kind) -> [WritableKeyPath<IOSTunnelSettings, Bool>] {
     switch kind {
     case .connection: [\.httpInboundEnabled, \.inboundAuthEnabled, \.allowLAN]
     case .dns: [\.resolveServer]
@@ -197,42 +239,96 @@ struct ConnectionEditor: View {
     case .advanced: [\.fragmentationEnabled, \.muxEnabled, \.sniffingEnabled, \.monitoringEnabled]
     }
   }
+  private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] { Self.switches(for: kind) }
   private var flipped: [Bool?] { switches.map { Optional(value[keyPath: $0]) } + [value.recordDiagnostics, value.hideVPNIcon] }
   /// The saved settings with the switches flipped here and, with `typed`, what was typed or picked here.
-  private func merged(typed: Bool) -> IOSTunnelSettings {
-    var next = model.settings
+  /// Hidden fields of a turned-off feature keep their saved valid values when the hidden draft is invalid,
+  /// so turning a feature off never locks leaving the page.
+  static func merge(
+    kind: Kind,
+    saved: IOSTunnelSettings,
+    draft value: IOSTunnelSettings,
+    base: IOSTunnelSettings,
+    typed: Bool
+  ) -> IOSTunnelSettings {
+    var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSTunnelSettings, Value>) { carry(key, from: value, since: base, to: &next) }
-    switches.forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon)
+    switches(for: kind).forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon)
     guard typed else { return next }
     switch kind {
-    case .connection: take(\.profilePreferredIP); take(\.preferredIP); take(\.socksPort); take(\.httpPort)
+    case .connection:
+      take(\.profilePreferredIP); take(\.preferredIP); take(\.socksPort)
+      if next.httpInboundEnabled || (1...65535).contains(value.httpPort) { take(\.httpPort) }
     case .dns: take(\.profileDNSMode)
     case .routes: take(\.includedRoutes); take(\.excludedRoutes)
     case .advanced:
-      take(\.fragmentPackets); take(\.fragmentLength); take(\.fragmentInterval); take(\.tlsFingerprint)
+      if next.fragmentationEnabled || IOSTunnelSettings.validFragmentPackets(value.fragmentPackets) { take(\.fragmentPackets) }
+      if next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentLength, low: 1, high: 65535) { take(\.fragmentLength) }
+      if next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentInterval, low: 0, high: 1000) { take(\.fragmentInterval) }
+      take(\.tlsFingerprint)
       take(\.idleTimeoutSeconds); take(\.tcpMaxConnections); take(\.udpMaxConnections)
     }
     return next
+  }
+  /// Decides what the switch auto-save should commit, or `nil` when no switch changed relative to `saved`.
+  static func switchSavePlan(
+    kind: Kind,
+    saved: IOSTunnelSettings,
+    draft value: IOSTunnelSettings,
+    base: IOSTunnelSettings
+  ) -> SwitchSavePlan? {
+    let onlySwitches = merge(kind: kind, saved: saved, draft: value, base: base, typed: false)
+    guard onlySwitches != saved else { return nil }
+    if (try? onlySwitches.validate()) != nil { return .switchesOnly(onlySwitches) }
+    let full = merge(kind: kind, saved: saved, draft: value, base: base, typed: true)
+    if (try? full.validate()) != nil { return .fullDraft(full) }
+    return .waitForEdit
+  }
+  private func merged(typed: Bool) -> IOSTunnelSettings {
+    Self.merge(kind: kind, saved: model.settings, draft: value, base: base, typed: typed)
   }
   private var dirty: Bool { merged(typed: true) != model.settings }
   private var valid: Bool { (try? merged(typed: true).validate()) != nil }
   private func save(leaving: Bool) {
     let next = merged(typed: true), sent = value
-    model.launchShown { try await model.saveSettings(next); base = sent; if !inline && !leaving { dismiss() } }
-  }
-  /// The flipped switches alone, once they have been left alone for the pause; a refused one goes back.
-  private func saveSwitches() {
-    let next = merged(typed: false), sent = value
-    model.launchShown({
+    model.launchShown {
       try await model.saveSettings(next)
-      for key in switches { base[keyPath: key] = sent[keyPath: key] }
-      base.recordDiagnostics = sent.recordDiagnostics
-      base.hideVPNIcon = sent.hideVPNIcon
-    }, failed: {
+      if value == sent { value = next }
+      base = next
+      if !inline && !leaving { dismiss() }
+    }
+  }
+  /// The flipped switches once they have been left alone for the pause. If the switches alone conflict with an
+  /// unedited companion field (e.g. HTTP port matching SOCKS port, or default /0 routes), save the full valid draft
+  /// when the user already fixed it, or wait for the user to finish editing instead of snapping the switch back off.
+  private func saveSwitches() {
+    guard let plan = Self.switchSavePlan(kind: kind, saved: model.settings, draft: value, base: base) else {
+      if model.saveStatus == .saving { model.saveStatus = nil }
+      return
+    }
+    let sent = value
+    let revertSwitches: @MainActor () -> Void = {
       for key in switches where value[keyPath: key] == sent[keyPath: key] { value[keyPath: key] = base[keyPath: key] }
       if value.recordDiagnostics == sent.recordDiagnostics { value.recordDiagnostics = base.recordDiagnostics }
       if value.hideVPNIcon == sent.hideVPNIcon { value.hideVPNIcon = base.hideVPNIcon }
-    })
+    }
+    switch plan {
+    case .waitForEdit:
+      if model.saveStatus == .saving { model.saveStatus = nil }
+    case .switchesOnly(let next):
+      model.launchShown({
+        try await model.saveSettings(next)
+        for key in switches { base[keyPath: key] = sent[keyPath: key] }
+        base.recordDiagnostics = sent.recordDiagnostics
+        base.hideVPNIcon = sent.hideVPNIcon
+      }, failed: revertSwitches)
+    case .fullDraft(let next):
+      model.launchShown({
+        try await model.saveSettings(next)
+        if value == sent { value = next }
+        base = next
+      }, failed: revertSwitches)
+    }
   }
   // Its own builder keeps the body within what the type checker solves in time.
   @ViewBuilder private var routeSections: some View {
@@ -337,7 +433,11 @@ struct ConnectionEditor: View {
     // Back on this page with nothing pending: show what is saved now.
     .onAppear { if !dirty { value = model.settings; base = value } }
     .task(id: flipped) {
-      guard merged(typed: false) != model.settings else { return }
+      guard let plan = Self.switchSavePlan(kind: kind, saved: model.settings, draft: value, base: base),
+            plan != .waitForEdit else {
+        if model.saveStatus == .saving { model.saveStatus = nil }
+        return
+      }
       model.saveStatus = .saving
       try? await Task.sleep(for: autoApplyDelay)
       guard !Task.isCancelled else { return }

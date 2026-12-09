@@ -625,6 +625,9 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue((editor.value as? String)?.contains("\"a--b\"") == true, "smart punctuation changed the typed JSON")
     XCTAssertTrue(save.isEnabled)
     app.navigationBars["Configuration"].buttons["Cancel"].tap()
+    let discard = app.buttons["Discard"]
+    XCTAssertTrue(discard.waitForExistence(timeout: 5))
+    discard.tap()
     XCTAssertTrue(editor.waitForNonExistence(timeout: 5))
     XCTAssertTrue(app.navigationBars["Config fixture"].exists)
   }

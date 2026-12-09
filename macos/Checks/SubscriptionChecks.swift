@@ -295,6 +295,29 @@ struct SubscriptionChecks {
         "retry persisted the rejected duplicate")
     }
 
+    try check("routing duplicate updates Name inside workingProfile and survives edit+save") {
+      let root = directory.appendingPathComponent("duplicate-name")
+      let routes = try RoutingStore(directory: root)
+      try routes.importProvider(#"{"Name":"Original","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["domain:ru"]}"#,
+        subscriptionID: "fixture")
+      let id = (routes.snapshot()["assignments"] as! [String: String])["fixture"]!
+      let duplicated = try routes.duplicate(id: id)
+      let copyID = duplicated["duplicatedId"] as! String
+      let copy = (duplicated["profiles"] as! [[String: Any]]).first { $0["id"] as? String == copyID }!
+      try expect(copy["name"] as? String == "Original Copy", "duplicate record name mismatch")
+      var copyJSON = try JSONSerialization.jsonObject(with: Data((copy["json"] as! String).utf8)) as! [String: Any]
+      try expect(copyJSON["Name"] as? String == "Original Copy", "duplicate JSON Name was not updated")
+      // Editing another field and saving preserves "Original Copy" instead of reverting to "Original".
+      copyJSON["BlockSites"] = ["example.invalid"]
+      let editedText = String(decoding: try JSONSerialization.data(withJSONObject: copyJSON, options: [.sortedKeys]), as: UTF8.self)
+      let updated = try routes.update(id: copyID, content: editedText)
+      let savedCopy = (updated["profiles"] as! [[String: Any]]).first { $0["id"] as? String == copyID }!
+      try expect(savedCopy["name"] as? String == "Original Copy", "saving edited duplicate reverted name")
+      let savedJSON = try JSONSerialization.jsonObject(with: Data((savedCopy["json"] as! String).utf8)) as! [String: Any]
+      try expect(savedJSON["Name"] as? String == "Original Copy", "saving edited duplicate reverted JSON Name")
+      try expect(savedJSON["BlockSites"] as? [String] == ["example.invalid"], "edited duplicate lost rule changes")
+    }
+
     let cancelledScan = Task { @MainActor in try await CameraQRScanner().scan() }
     cancelledScan.cancel()
     do {

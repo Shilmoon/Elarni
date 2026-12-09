@@ -920,6 +920,37 @@ final class IOSAppModel {
     try await catalog().routing.refreshManaged(id: profileID, sourceID: sourceID)
   }
 
+  /// Refreshes a profile's geofiles and all of its downloaded domain lists.
+  func refreshRoutingData(_ profile: RoutingProfile) async throws {
+    let routing = try catalog().routing
+    let sourceIDs = try routing.managedSourceIDs(profileID: profile.id)
+    var refreshedAny = false
+    var firstError: Error?
+    do {
+      _ = try await routing.refreshGeofiles(id: profile.id, force: true)
+      refreshedAny = true
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      firstError = error
+    }
+    for sourceID in sourceIDs {
+      try Task.checkCancellation()
+      do {
+        try await routing.refreshManaged(id: profile.id, sourceID: sourceID)
+        refreshedAny = true
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        firstError = firstError ?? error
+      }
+    }
+    if refreshedAny {
+      try await changingTunnel { [self] in try await synchronize() }
+    }
+    if let firstError { throw firstError }
+  }
+
   /// The servers the extension's core moves to by itself when `nodeID`'s fails, without the restart a change of
   /// server is otherwise (the plan's `failover`): the other servers recovery may use, in the user's order, each with
   /// the rules it runs under (`members`: its subscription's routing profile and its IP preference), and the pages
