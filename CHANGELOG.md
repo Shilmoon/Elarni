@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Imported provider DNS configurations normalize bracketed, whitespace-padded, and empty-fragment spellings (such as `"[localhost]"`, `" localhost "`, `"localhost#"`, `"[https+local://...]"`, and `"[fakedns]"`) the same way Xray's `net.ParseAddress` and `url.Parse` do, preventing provider profiles from bypassing the system-resolver exclusion or omitting FakeDNS sniffing.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
 ## 0.7.0 - 2026-12-08

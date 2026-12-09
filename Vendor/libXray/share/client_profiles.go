@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	dnsapp "github.com/xtls/xray-core/app/dns"
+	xnet "github.com/xtls/xray-core/common/net"
 	dnsfeature "github.com/xtls/xray-core/features/dns"
 	"net"
 	"net/netip"
@@ -128,8 +129,24 @@ func (s *skippedMembers) report(result *ClientImport) {
 	result.Skipped, result.SkippedCount = s.list, s.count
 }
 
-// systemResolverDNS reports a DNS block Xray answers from the system resolver over a
-// socket outside the tunnel: a "localhost" server, or no server at all.
+// isSystemDNSAddress matches Xray's net.ParseAddress + app/dns.NewServer dispatch
+// for "localhost" (NewLocalNameServer) and "+local" schemes (direct dial outside routing).
+func isSystemDNSAddress(address string) bool {
+	parsed := xnet.ParseAddress(address)
+	if parsed == nil || !parsed.Family().IsDomain() {
+		return false
+	}
+	u, err := url.Parse(parsed.Domain())
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.String(), "localhost") ||
+		strings.HasSuffix(strings.ToLower(u.Scheme), "+local")
+}
+
+// systemResolverDNS reports a DNS block Xray answers from the system resolver or a "+local"
+// direct-dialer over a socket outside the tunnel: a normalized "localhost" server, a "+local"
+// scheme, or no server at all.
 func systemResolverDNS(config json.RawMessage) bool {
 	var profile struct {
 		DNS *struct {
@@ -151,7 +168,7 @@ func systemResolverDNS(config json.RawMessage) bool {
 			_ = json.Unmarshal(server, &object)
 			address = object.Address
 		}
-		if strings.EqualFold(address, "localhost") {
+		if isSystemDNSAddress(address) {
 			return true
 		}
 	}

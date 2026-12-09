@@ -548,8 +548,40 @@ fn failover_outbound(server: &Value, rules: &OwnRules) -> Option<(Value, Vec<Fai
     Some((outbound, hosts))
 }
 
+// Normalizes a DNS server address the way Xray's net.ParseAddress does before
+// app/dns.NewServer parses it as a URL: strips one enclosing `[...]` pair, then
+// trims Unicode boundary whitespace.
+fn normalize_xray_dns_address(address: &str) -> &str {
+    let stripped = address
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(address);
+    stripped.trim()
+}
+
+// Matches Go's strings.EqualFold against an ASCII lowercase target (`char::to_lowercase`
+// already folds U+212A Kelvin sign to 'k', and U+017F long s folds to 's').
+fn equal_fold_ascii(value: &str, ascii_lower_target: &str) -> bool {
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == '\u{17F}' { 's' } else { c })
+        .eq(ascii_lower_target.chars())
+}
+
 // Xray's "localhost" server asks the system resolver, and its "+local" schemes dial outside
 // routing, over sockets the platform keeps outside the tunnel: lookups would reach the ISP.
+// Xray normalizes each address via net.ParseAddress and parses it with Go's url.Parse (where
+// an empty trailing `#` fragment is omitted from u.String()).
+fn is_system_dns_address(address: &str) -> bool {
+    let normalized = normalize_xray_dns_address(address);
+    let bare = normalized.strip_suffix('#').unwrap_or(normalized);
+    equal_fold_ascii(bare, "localhost")
+        || normalized
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.to_ascii_lowercase().ends_with("+local"))
+}
+
 fn without_system_resolver(dns: &Value) -> Value {
     let mut dns = dns.clone();
     if let Some(servers) = dns.get_mut("servers").and_then(Value::as_array_mut) {
@@ -557,12 +589,7 @@ fn without_system_resolver(dns: &Value) -> Value {
             !server
                 .as_str()
                 .or_else(|| server["address"].as_str())
-                .is_some_and(|address| {
-                    address.eq_ignore_ascii_case("localhost")
-                        || address.split_once(':').is_some_and(|(scheme, _)| {
-                            scheme.to_ascii_lowercase().ends_with("+local")
-                        })
-                })
+                .is_some_and(is_system_dns_address)
         });
     }
     dns
@@ -1332,15 +1359,15 @@ pub(crate) fn compile_tunnel(
     })
 }
 
-/// Whether a DNS section has the FakeDNS server. Xray picks it by name as Go's EqualFold
-/// matches it, so "FakeDNS" counts too.
+/// Whether a DNS section has the FakeDNS server. Xray normalizes each address via
+/// `net.ParseAddress` and `url.Parse` (dropping an empty trailing `#`), then compares
+/// `u.String()` as Go's `strings.EqualFold` does.
 pub(crate) fn uses_fake_dns(dns: &Value) -> bool {
     let fake_dns = |name: Option<&str>| {
         name.is_some_and(|name| {
-            name.chars()
-                .flat_map(char::to_lowercase)
-                .map(|c| if c == '\u{17F}' { 's' } else { c })
-                .eq("fakedns".chars())
+            let normalized = normalize_xray_dns_address(name);
+            let bare = normalized.strip_suffix('#').unwrap_or(normalized);
+            equal_fold_ascii(bare, "fakedns")
         })
     };
     dns["servers"].as_array().is_some_and(|servers| {

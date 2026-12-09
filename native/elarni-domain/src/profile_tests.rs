@@ -1331,17 +1331,44 @@ fn provider_dns_inherits_independently_of_app_routing_rules() {
 #[test]
 fn inherited_provider_dns_never_uses_the_system_resolver() {
     // "+local" schemes dial outside routing too; plain tcp:// is routed.
+    // Xray's net.ParseAddress strips one enclosing `[...]` pair and boundary whitespace,
+    // and url.Parse omits an empty trailing `#`, so all normalized spellings must be stripped.
     let profile = json!({"outbounds": [node("server", "server.example.com")],
-        "dns": {"servers": ["localhost", {"address": "LocalHost", "domains": ["geosite:private"]}, "192.0.2.53",
-            "tcp+local://192.0.2.54", {"address": "HTTPS+Local://dns.example/dns-query"},
-            "h2c+local://dns.example/dns-query", "quic+local://dns.example", "tcp://192.0.2.55"]}});
+    "dns": {"servers": [
+        "localhost",
+        "[localhost]",
+        " localhost ",
+        "[ localhost ]",
+        "\tLOCALHOST\n",
+        "localhost#",
+        "[localhost#]",
+        {"address": "LocalHost", "domains": ["geosite:private"]},
+        {"address": "[localhost]", "domains": ["geosite:private"]},
+        {"address": " localhost ", "domains": ["geosite:private"]},
+        "192.0.2.53",
+        "tcp+local://192.0.2.54",
+        "[tcp+local://192.0.2.54]",
+        " tcp+local://192.0.2.54 ",
+        {"address": "HTTPS+Local://dns.example/dns-query"},
+        {"address": "[ https+local://dns.example/dns-query ]"},
+        "h2c+local://dns.example/dns-query",
+        "[h2c+local://dns.example/dns-query]",
+        "quic+local://dns.example",
+        " \tquic+local://dns.example\n ",
+        "tcp://192.0.2.55"
+    ]}});
     assert_eq!(
         compile(profile, None)["dns"]["servers"],
         json!(["192.0.2.53", "tcp://192.0.2.55"])
     );
     for dns in [
         json!({"servers": ["localhost"], "hosts": {"private.provider": "192.0.2.3"}}),
+        json!({"servers": ["[localhost]"], "hosts": {"private.provider": "192.0.2.3"}}),
+        json!({"servers": [" localhost "], "hosts": {"private.provider": "192.0.2.3"}}),
+        json!({"servers": ["[ localhost# ]"], "hosts": {"private.provider": "192.0.2.3"}}),
+        json!({"servers": [{"address": "[localhost]"}], "hosts": {"private.provider": "192.0.2.3"}}),
         json!({"servers": ["tcp+local://192.0.2.54"], "hosts": {"private.provider": "192.0.2.3"}}),
+        json!({"servers": ["[https+local://dns.example/dns-query]"], "hosts": {"private.provider": "192.0.2.3"}}),
         json!({"servers": [], "hosts": {"private.provider": "192.0.2.3"}}),
         json!({"hosts": {"private.provider": "192.0.2.3"}}),
     ] {
@@ -1358,7 +1385,8 @@ fn inherited_provider_dns_never_uses_the_system_resolver() {
         assert!(
             servers.iter().all(|server| {
                 let address = server.as_str().or(server["address"].as_str()).unwrap_or("");
-                !address.eq_ignore_ascii_case("localhost") && !address.contains("+local")
+                !address.to_ascii_lowercase().contains("localhost")
+                    && !address.to_ascii_lowercase().contains("+local")
             }),
             "{dns}: {servers:?}"
         );
@@ -1366,6 +1394,27 @@ fn inherited_provider_dns_never_uses_the_system_resolver() {
             config["dns"]["hosts"]["private.provider"],
             json!("192.0.2.3"),
             "{dns}"
+        );
+    }
+
+    // Normalized FakeDNS spellings (`[fakedns]`, `" fakedns "`, `[ FakeDNS# ]`) must still
+    // trigger FakeDNS sniffing so the inbound sniffer matches Xray's FakeDNS server selection.
+    for fake in [
+        json!("[fakedns]"),
+        json!(" fakedns "),
+        json!("[ FakeDNS# ]"),
+        json!({"address": "[fakedns]"}),
+    ] {
+        let profile = json!({
+            "outbounds": [node("server", "server.example.com")],
+            "dns": {"servers": [fake.clone(), "192.0.2.53"]},
+            "fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 256}]
+        });
+        let config = compile(profile, None);
+        assert_eq!(
+            config["inbounds"][0]["sniffing"],
+            json!({"enabled": true, "destOverride": ["fakedns", "http", "tls", "quic"], "routeOnly": true}),
+            "{fake} did not enable FakeDNS sniffing"
         );
     }
 }
