@@ -138,7 +138,9 @@ final class SubscriptionStore {
   init(directory suppliedDirectory: URL? = nil, routing suppliedRouting: RoutingStore? = nil,
        secretAccess: SubscriptionSecretAccess = SubscriptionSecretAccess()) throws {
     self.secretAccess = secretAccess
-    routing = try suppliedRouting ?? RoutingStore()
+    routing = try suppliedRouting ?? RoutingStore(
+      directory: suppliedDirectory?.appendingPathComponent("routing", isDirectory: true)
+    )
     let directory = try suppliedDirectory ?? FileManager.default.url(
       for: .applicationSupportDirectory,
       in: .userDomainMask,

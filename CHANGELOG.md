@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- For contributors: `SubscriptionStore(directory:)` now isolates its default `RoutingStore` under `<directory>/routing` instead of opening the TCC-protected App Group container (`group.com.elarni.mac`), and `macos/Checks/SubscriptionChecks.swift` passes explicit isolated routing stores, fixing `NSCocoaErrorDomain#257` failures on macOS 27.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
 ## 0.7.0 - 2026-12-08

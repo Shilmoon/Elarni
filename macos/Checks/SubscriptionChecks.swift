@@ -138,6 +138,17 @@ struct SubscriptionChecks {
       try expect(snapshotNodes.last?["location"] is [String: Any], "last server missing location metadata")
     }
 
+    try check("opening SubscriptionStore with a custom directory keeps its default routing store inside that directory") {
+      let root = directory.appendingPathComponent("isolated-default-routing", isDirectory: true)
+      _ = try SubscriptionStore(directory: root, secretAccess: MemorySecrets().access())
+      let routingDir = root.appendingPathComponent("routing", isDirectory: true)
+      try expect(
+        FileManager.default.fileExists(atPath: routingDir.appendingPathComponent("Revisions").path) &&
+        FileManager.default.fileExists(atPath: routingDir.appendingPathComponent("Assets").path),
+        "default routing store was not created under the supplied directory"
+      )
+    }
+
     // Which server takes over from a selected one a refresh removed is the shared merge's rule (D-5), pinned by
     // subscription_merge.json ("the selected server is gone, recovery on: recovery list first, then this feed (D-5)",
     // "... recovery off: this feed only", "... nothing usable is left: clear"); refreshChecks checks the store's use of it.
@@ -2036,11 +2047,13 @@ struct SubscriptionChecks {
       }
       return baseCopy(query, result)
     }
-    let upgraded = try SubscriptionStore(directory: directory, secretAccess: countingAccess)
+    let upgraded = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: countingAccess)
     try expect(nodeKeychainReads > 0, "expected init backfill to read legacy node configs once")
     // Reopening a second time must NOT re-read node configs (backfill persisted to disk).
     nodeKeychainReads = 0
-    let reopened = try SubscriptionStore(directory: directory, secretAccess: countingAccess)
+    let reopened = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: countingAccess)
     try expect(nodeKeychainReads == 0, "second init re-read node configs (\(nodeKeychainReads))")
     let upgradedGroup = (upgraded.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == freedomSub }
     let reopenedGroup = (reopened.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == freedomSub }
@@ -2085,7 +2098,8 @@ struct SubscriptionChecks {
       }
       return transientBaseCopy(query, result)
     }
-    let lockedStore = try SubscriptionStore(directory: directory, secretAccess: transientAccess)
+    let lockedStore = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: transientAccess)
     // Keychain becomes readable after launch; snapshot() retries backfill and persists it.
     failNodeReads = false
     nodeKeychainReads = 0
@@ -2097,7 +2111,8 @@ struct SubscriptionChecks {
     nodeKeychainReads = 0
     _ = lockedStore.snapshot()
     try expect(nodeKeychainReads == 0, "snapshot() re-read Keychain after retried backfill completed (\(nodeKeychainReads))")
-    let afterRetryReopen = try SubscriptionStore(directory: directory, secretAccess: transientAccess)
+    let afterRetryReopen = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: transientAccess)
     try expect(nodeKeychainReads == 0, "reopening after retried backfill re-read Keychain (\(nodeKeychainReads))")
     let persistedGroup = (afterRetryReopen.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == singleRoutedSub }
     try expect((persistedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,
