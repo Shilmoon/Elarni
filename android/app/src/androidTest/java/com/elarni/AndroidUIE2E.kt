@@ -330,6 +330,7 @@ class AndroidUIE2E {
         click("Level"); click("Off")
         ui.waitUntil(5000) { Native.call("readLogs").getString("level") == "none" }
         assertEquals("none", snapshot().settings.getString("logLevel"))
+        ui.onNodeWithText("Logging is off. Choose a level to record the core log.").assertIsDisplayed()
     }
 
     // The feed is the user's: off by default in debug builds (release builds read Elarni's releases) and https only. Its notice installs nothing, and Not now hides that version.
@@ -2128,7 +2129,7 @@ class AndroidUIE2E {
                 assertEquals("success", repo.state.value.pings.getValue(nodeId).string("status"))
                 // The core accepts at most 15 s.
                 val tested = repo.state.value.pings.getValue(nodeId).getDouble("timestamp")
-                ui.onNodeWithText("Timeout, 1–15 s").performTextReplacement("30")
+                editSetting("Timeout, 1–15 s", "30")
                 click("Run test")
                 ui.waitUntil(20_000) { !repo.state.value.busy && repo.state.value.pings.getValue(nodeId).getDouble("timestamp") > tested }
                 assertEquals("success", repo.state.value.pings.getValue(nodeId).string("status"))
@@ -2244,7 +2245,7 @@ class AndroidUIE2E {
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
         click("Body group")
         click("Test servers")
-        ui.onNodeWithText("Expected response body").performScrollTo().performTextInput("stale")
+        editSetting("Expected response body", "stale")
         ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
         click("Test servers")
         ui.onNodeWithText("Expected response body").performScrollTo().assert(!hasText("stale", substring = true))
@@ -2365,6 +2366,11 @@ class AndroidUIE2E {
             node("routing-profile-enabled").performClick()
             ui.waitUntil(5000) { !snapshot().route(id).optBoolean("enabled", true) }
             ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-profile-off-tag", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+            if (language == "en") {
+                assertTrue(dimmed("routing-step-rules"))
+                assertTrue(dimmed("routing-step-other"))
+                assertTrue(dimmed("routing-dns"))
+            }
             capture("routing-off-$language")
             node("routing-profile-enabled").performClick()
             ui.waitUntil(5000) { snapshot().route(id).optBoolean("enabled", true) }
@@ -2844,6 +2850,42 @@ class AndroidUIE2E {
         click("Logs")
         audit("Logs")
         assertTrue(problems.joinToString("\n"), problems.isEmpty())
+    }
+    @Test fun auditSettingsAndTroubleshootingDisableInactiveControls() {
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        // Troubleshooting disables selected-server actions when no server is selected.
+        click("Backup and repair"); click("Troubleshooting")
+        ui.onNode(hasText("Retry selected server") and hasClickAction()).assertIsNotEnabled()
+        ui.onNode(hasText("Test selected server") and hasClickAction()).assertIsNotEnabled()
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        // General: Connection recovery explains and disables toggle with no server selected; Updates disables auto-update when feed is off.
+        click("General")
+        click("Connection recovery")
+        ui.onNode(hasText("Restore the connection automatically") and hasClickAction()).assertIsNotEnabled()
+        ui.onNodeWithText("Select a server on Home before turning on connection recovery.").assertIsDisplayed()
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.onNode(hasText("Install updates automatically") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        // Connection: Allow apps without a login is disabled while System VPN is on; Kill switch disables when System VPN is off.
+        click("Connection")
+        ui.onNode(hasText("Allow apps without a login") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+        ui.onNode(hasText("System VPN") and hasClickAction()).performScrollTo().performClick()
+        ui.waitUntil(5000) { !snapshot().settings.getBoolean("xrayTunEnabled") }
+        ui.onNode(hasText("Allow apps without a login") and hasClickAction()).performScrollTo().assertIsEnabled()
+        ui.onNode(hasText("Open") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        // Apps & routes: shows System VPN notice while off, and disables Included CIDRs when Capture all IP routes is on.
+        click("Apps & routes")
+        ui.onNodeWithText("Turn on System VPN in Settings > Connection to use these settings.").assertIsDisplayed()
+        click("Advanced network routes")
+        click("Capture all IP routes")
+        ui.onNode(hasText("Included CIDRs") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        // Server tests: HEAD disables Expected response body.
+        click("Server tests")
+        click("HTTP method"); click("HEAD")
+        ui.onNode(hasText("Expected response body") and hasClickAction()).performScrollTo().assertIsNotEnabled()
     }
     private fun capture(name: String) {
         ui.waitForIdle()

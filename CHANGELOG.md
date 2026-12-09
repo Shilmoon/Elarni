@@ -10,6 +10,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Android: dimmed inactive steps on the Routing tab (when a profile is off, unassigned, or System VPN is off) and inactive groups on Routing details, disabled mode-invalid settings (automatic updates without a feed, open proxy with System VPN on, Kill switch with System VPN off, Included CIDRs under Capture all IP routes, Expected response body for HEAD requests, Connection recovery and Troubleshooting actions without a selected server, and Assign to subscription when all subscriptions are assigned), moved Subscription expiry reminders into Subscriptions, modernized Ping and Logs screens into grouped cards (keeping the "Logging is off" notice visible over buffered lines and stopping log polling while off), fixed Russian truncation in the Routing Apps card and long app names in Per-app routing, gave Export JSON/diagnostics a distinct export icon, and stabilized the Subscriptions refreshing header key.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
 ## 0.7.0 - 2026-12-08

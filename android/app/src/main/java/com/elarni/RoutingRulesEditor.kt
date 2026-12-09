@@ -745,7 +745,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             OutlinedTextField(draft.string("Name"), { update(draft.set("Name", it)) }, Modifier.fillMaxWidth().testTag("routing-name"), label = { Text(tr(R.string.profile_name)) }, singleLine = true)
         }
         EditorSection(tr(R.string.network_lists_title), help = tr(R.string.network_lists_help)) {
-            Column(Modifier.selectableGroup()) {
+            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(Triple("AsIs", R.string.strategy_as_is, null), Triple("IPIfNonMatch", R.string.strategy_if_no_match, R.string.strategy_if_no_match_note),
                     Triple("IPOnDemand", R.string.strategy_on_demand, null)).forEach { (value, label, note) ->
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(value == strategy, enabled = !busy, role = Role.RadioButton) { update(draft.set("DomainStrategy", value)) }

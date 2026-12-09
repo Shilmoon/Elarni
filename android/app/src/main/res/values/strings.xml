@@ -1109,4 +1109,10 @@
         <item quantity="other">%1$d changes</item>
     </plurals>
     <string name="help_for">Help for %1$s</string>
+    <string name="recovery_select_server_first">Select a server on Home before turning on connection recovery.</string>
+    <string name="head_no_response_body">Not used with HEAD requests.</string>
+    <string name="system_vpn_always_needs_login">System VPN always requires a proxy login. Only local proxy mode can be open.</string>
+    <string name="used_only_with_system_vpn">Turn on System VPN in Settings &gt; Connection to use these settings.</string>
+    <string name="auto_update_needs_feed">Set an update feed address above to turn on automatic updates.</string>
+    <string name="included_routes_overridden">Overridden while Capture all IP routes is on.</string>
 </resources>

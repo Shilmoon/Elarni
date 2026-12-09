@@ -407,12 +407,19 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     }
     var picking by rememberSaveable { mutableStateOf(false) }
 
+    val noProfiles = catalog.routes.isEmpty()
+    val profileInactive = active == null
+    val tunOff = !apps.tun
     LazyColumn(state = tabListState(), contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp)) {
-        item(key = "check") { CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback) }
+        item(key = "check") {
+            Box(Modifier.alpha(if (noProfiles && query.isEmpty()) FADED else 1f)) {
+                CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback)
+            }
+        }
         item(key = "profile") {
             Column(Modifier.padding(bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 // New profile is in the toolbar while no profile is shown.
-                if (catalog.routes.isEmpty()) NoProfiles()
+                if (noProfiles) NoProfiles()
                 else {
                     ProfilePicker(catalog, state, counts) { picking = true }
                     if (shown != null) EnabledSwitch(shown, busy) { on -> activity.run("enableRouting", obj("id" to shown.string("id"), "value" to on)) }
@@ -426,14 +433,13 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 }
             }
         }
-        val noProfiles = catalog.routes.isEmpty()
         item(key = "network") {
-            PathStep(1, tr(R.string.network_routes), "routing-step-network", stop = step == 1, dim = if (step != null) step != 1 else noProfiles,
+            PathStep(1, tr(R.string.network_routes), "routing-step-network", stop = step == 1, dim = if (step != null) step != 1 else noProfiles || tunOff,
                 onClick = { navigate("settingsEditor", "Apps & routes") }) { NetworkRoutes(settings) }
         }
         item(key = "apps") {
             // The app the check names is marked in it.
-            PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = if (step != null) step != 2 && found.app == null else noProfiles,
+            PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = if (step != null) step != 2 && found.app == null else noProfiles || tunOff,
                 onClick = { navigate("perApp", "") }) {
                 when {
                     !apps.tun -> Subtle(tr(R.string.per_app_turn_on_system_vpn_first))
@@ -441,16 +447,22 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     else -> {
                         val others = step == 2 && found.app == null
                         val neutral = MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface
-                        Lane({ PathTag(tr(if (apps.mode == "bypass") R.string.per_app_bypass_selected else R.string.per_app_only_selected), neutral) },
-                            apps.processes.map { ChipSpec("app:$it", label(it), targetLabel(apps.target(it)), ring = it == found?.app) } +
-                                ChipSpec("other-apps", tr(R.string.other_apps), targetLabel(if (apps.mode == "bypass") "routing" else "direct"), ring = others, tail = true),
-                            dim = false, testTag = "routing-lane-apps") { trPlural(R.plurals.routing_more_apps, it, it) }
+                        Column(Modifier.fillMaxWidth().testTag("routing-lane-apps").semantics { routingDimmed = false }.padding(vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            PathTag(tr(if (apps.mode == "bypass") R.string.per_app_bypass_selected else R.string.per_app_only_selected), neutral)
+                            ChipRows(
+                                apps.processes.map { ChipSpec("app:$it", label(it), targetLabel(apps.target(it)), ring = it == found?.app) } +
+                                    ChipSpec("other-apps", tr(R.string.other_apps), targetLabel(if (apps.mode == "bypass") "routing" else "direct"), ring = others, tail = true),
+                                { trPlural(R.plurals.routing_more_apps, it, it) },
+                                moreKey = "routing-lane-apps-more",
+                            )
+                        }
                     }
                 }
             }
         }
         item(key = "rules") {
-            PathStep(3, tr(R.string.routing_step_rules), "routing-step-rules", stop = step == 3, dim = if (step != null) step != 3 else noProfiles,
+            PathStep(3, tr(R.string.routing_step_rules), "routing-step-rules", stop = step == 3, dim = if (step != null) step != 3 else profileInactive,
                 subtitle = state.subscriptionName?.takeIf { !state.viewing }?.let { tr(R.string.routing_for_subscription, it) },
                 // A profile that is off opens too: it is edited before it is turned on.
                 onClick = shown?.takeIf { !busy }?.let { { navigate("route", it.string("id")) } }) {
@@ -458,14 +470,14 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             }
         }
         item(key = "other") {
-            PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = if (step != null) step != 4 else noProfiles, trailing = {
+            PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = if (step != null) step != 4 else profileInactive, trailing = {
                 if (serverRouting && fallback == PathAction.Proxy) PathTag(tr(R.string.routing_server_rules), MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface)
                 else Outcome(fallback)
             })
         }
         item(key = "dns") {
             val fromProfile = settings.optBoolean("useDNSFromJSON", true)
-            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns", dim = noProfiles,
+            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns", dim = profileInactive,
                 onClick = active?.takeIf { !busy && fromProfile }?.let { { navigate("routeDNS", it.string("id")) } }) { Dns(fromProfile, overview, active != null && ready == null) }
         }
     }

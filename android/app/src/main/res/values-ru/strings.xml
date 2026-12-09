@@ -1175,4 +1175,10 @@
         <item quantity="other">%1$d изменений</item>
     </plurals>
     <string name="help_for">Справка: %1$s</string>
+    <string name="recovery_select_server_first">Сначала выберите сервер на главной, чтобы включить восстановление подключения.</string>
+    <string name="head_no_response_body">Не используется для запросов HEAD.</string>
+    <string name="system_vpn_always_needs_login">Системный VPN всегда требует логин прокси. Открытым может быть только режим локального прокси.</string>
+    <string name="used_only_with_system_vpn">Включите системный VPN в разделе «Настройки &gt; Подключение», чтобы использовать эти настройки.</string>
+    <string name="auto_update_needs_feed">Укажите адрес ленты обновлений выше, чтобы включить автообновление.</string>
+    <string name="included_routes_overridden">Переопределено, пока включён захват всех IP-маршрутов.</string>
 </resources>
