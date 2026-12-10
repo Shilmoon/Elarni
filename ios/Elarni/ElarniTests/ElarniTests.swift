@@ -4196,6 +4196,193 @@ final class ElarniTests: XCTestCase {
     let gateway = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
     XCTAssertEqual(IOSAppModel.gatewaysText([gateway]), "\(gateway)")
   }
+
+  private func makeStorageFixture() throws -> (dir: URL, defaults: UserDefaults, cleanup: () -> Void) {
+    let id = UUID().uuidString
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-reset-\(id)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let suite = "elarni.ios.reset.\(id)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defaults.removePersistentDomain(forName: suite)
+    return (dir, defaults, {
+      try? FileManager.default.removeItem(at: dir)
+      defaults.removePersistentDomain(forName: suite)
+    })
+  }
+
+  private func asideFiles(in dir: URL, stem: String) -> [String] {
+    ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+      .filter { $0.hasPrefix("\(stem).unreadable-") && $0.hasSuffix(".json") }
+  }
+
+  private func seedStorage(dir: URL, defaults: UserDefaults) async throws -> String {
+    let seed = IOSAppModel(storageDirectory: dir, userDefaults: defaults)
+    await seed.start()
+    XCTAssertTrue(seed.loaded)
+    try await seed.importInput("socks://127.0.0.1:1080#Kept")
+    try await seed.importInput(#"{"Name":"Before","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
+    var nextSettings = seed.settings; nextSettings.socksPort = 10990
+    try await seed.saveSettings(nextSettings)
+    var nextPrefs = seed.preferences; nextPrefs.theme = "dark"
+    try seed.savePreferences(nextPrefs)
+    return try XCTUnwrap(seed.subscriptions.first?.id)
+  }
+
+  func testResetStorageCorruptSubscriptionsSetsAsideOnlyCatalog() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("subscriptions-v1.json"))
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("refresh-transaction-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(model.storageResettable)
+    XCTAssertEqual(model.recentIssues.last?.code, "storage_corrupt")
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertTrue(model.subscriptions.isEmpty)
+    XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
+    XCTAssertEqual(model.settings.socksPort, 10990)
+    XCTAssertEqual(model.preferences.theme, "dark")
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "subscriptions-v1").count, 1)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "refresh-transaction-v1").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir.appendingPathComponent("Routing"), stem: "routing-v1").isEmpty)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "ios-settings").isEmpty)
+    XCTAssertEqual(model.notice, "Elarni was reset. Restore a backup or add a subscription.")
+  }
+
+  func testResetStorageCorruptRoutingKeepsSubscriptions() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let routingDir = fixture.dir.appendingPathComponent("Routing", isDirectory: true)
+    try Data("{bad".utf8).write(to: routingDir.appendingPathComponent("routing-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(model.storageResettable)
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertTrue(model.routingProfiles.isEmpty)
+    XCTAssertEqual(asideFiles(in: routingDir, stem: "routing-v1").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+  }
+
+  func testResetStorageCorruptRoutingBesideJournalReplaysInterruptedEdit() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let routingDir = fixture.dir.appendingPathComponent("Routing", isDirectory: true)
+    let routing = try RoutingStore(directory: routingDir)
+    let store = try SubscriptionStore(directory: fixture.dir, routing: routing, secretAccess: IOSAppModel.defaultSecretAccess())
+    try store.beginRoutingPublication()
+    let journalURL = fixture.dir.appendingPathComponent("refresh-transaction-v1.json")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: journalURL.path))
+    try Data("{bad".utf8).write(to: routingDir.appendingPathComponent("routing-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertEqual(asideFiles(in: routingDir, stem: "routing-v1").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "refresh-transaction-v1").isEmpty)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: journalURL.path))
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
+    let reopened = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await reopened.start()
+    XCTAssertTrue(reopened.loaded)
+    XCTAssertEqual(reopened.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(reopened.routingProfiles.map(\.name), ["Before"])
+  }
+
+  func testResetStorageCorruptIOSSettingsAndPreferencesPreserveCatalog() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    var invalid = IOSTunnelSettings(); invalid.socksPort = 0
+    try JSONEncoder().encode(invalid).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
+    let settingsModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await settingsModel.start()
+    XCTAssertEqual(settingsModel.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(settingsModel.storageResettable)
+    await settingsModel.resetStorage()
+    XCTAssertTrue(settingsModel.loaded)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    XCTAssertEqual(settingsModel.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(settingsModel.routingProfiles.map(\.name), ["Before"])
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-preferences.json"))
+    let prefsModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await prefsModel.start()
+    XCTAssertEqual(prefsModel.storageFailure?.code, "storage_corrupt")
+    await prefsModel.resetStorage()
+    XCTAssertTrue(prefsModel.loaded)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-preferences").count, 1)
+    XCTAssertEqual(prefsModel.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(prefsModel.routingProfiles.map(\.name), ["Before"])
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-recovery.json"))
+    let recoveryModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await recoveryModel.start()
+    XCTAssertEqual(recoveryModel.storageFailure?.code, "storage_corrupt")
+    await recoveryModel.resetStorage()
+    XCTAssertTrue(recoveryModel.loaded)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-recovery").count, 1)
+    XCTAssertEqual(recoveryModel.subscriptions.map(\.id), [subID])
+  }
+
+  func testResetStorageRefusesHealthyAndUnavailableStorage() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let healthy = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await healthy.start()
+    XCTAssertTrue(healthy.loaded)
+    XCTAssertNil(healthy.storageFailure)
+    XCTAssertFalse(healthy.storageResettable)
+    await healthy.resetStorage()
+    XCTAssertEqual(healthy.subscriptions.map(\.id), [subID])
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
+    XCTAssertEqual(chmod(catalogURL.path, 0o000), 0)
+    defer { _ = chmod(catalogURL.path, 0o644) }
+    let unavailable = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await unavailable.start()
+    XCTAssertFalse(unavailable.loaded)
+    XCTAssertEqual(unavailable.storageFailure?.code, "storage_unavailable")
+    XCTAssertFalse(unavailable.storageResettable)
+    XCTAssertEqual(unavailable.recentIssues.last?.code, "storage_unavailable")
+    await unavailable.resetStorage()
+    XCTAssertFalse(unavailable.loaded)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: catalogURL.path))
+  }
+
+  func testResetStorageDisconnectsActiveVPNAndClearsSavedPlan() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("subscriptions-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    let tunnel = FixtureTunnel(plan: Data("plan".utf8))
+    model.vpn.manager = tunnel
+    try await model.vpn.refreshProvider()
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertTrue(model.storageResettable)
+    XCTAssertTrue(model.vpn.active)
+    XCTAssertNotNil(model.vpn.savedPlan)
+    await model.resetStorage()
+    XCTAssertEqual(tunnel.session.stops, 1)
+    XCTAssertFalse(model.vpn.active)
+    XCTAssertNil(model.vpn.savedPlan)
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "subscriptions-v1").count, 1)
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

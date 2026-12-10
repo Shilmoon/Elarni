@@ -141,6 +141,7 @@ struct HomeView: View {
   @State private var details: ServerNode?
   @State private var share: SharedText?
   @State private var list = ServerListCache()
+  @State private var confirmingReset = false
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   // Compact, so servers show on the first screen; Troubleshooting and recovery live in Settings.
   var body: some View {
@@ -161,10 +162,28 @@ struct HomeView: View {
         .refreshable { await model.refreshAll() }
         .sheet(item: $details) { node in NavigationStack { ServerDetailView(nodeID: node.id) } }
         .sheet(item: $share) { ShareView(item: $0) }
+        .resetStorageDialog(isPresented: $confirmingReset, model: model)
     }
   }
   @ViewBuilder private func connectionSections(scroll: ScrollViewProxy) -> some View {
         connectionSection(scroll: scroll)
+        if !model.loaded, let failure = model.storageFailure {
+          Section {
+            VStack(alignment: .leading, spacing: 6) {
+              Label(failure.resettable ? String(localized: "Saved data can no longer be read") : String(localized: "Saved data is unavailable"),
+                    systemImage: "exclamationmark.triangle.fill")
+                .font(.headline).foregroundStyle(AppPalette.warning)
+              Text(failure.resettable
+                ? String(localized: "Reset Elarni to keep the unreadable file under a new name and start empty, or open Settings › Backup and repair.")
+                : String(localized: "Elarni could not read its saved data on this device. Reopen the app or check available storage, then try again."))
+                .font(.footnote).foregroundStyle(AppPalette.secondary)
+            }.padding(.vertical, 2)
+            if model.storageResettable {
+              AppActionRow("Reset Elarni", systemImage: "arrow.counterclockwise", role: .destructive) { confirmingReset = true }
+                .disabled(model.busy).accessibilityIdentifier("resetStorageBanner")
+            }
+          }
+        }
         if let notice = model.notice { Section { Text(notice); AppActionRow("Dismiss", systemImage: "xmark.circle") { model.notice = nil } } }
         if model.settings.monitoringEnabled && model.vpn.connected { TrafficSection() }
 #if ELARNI_RECORDING

@@ -6,7 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
-- macOS: saved subscriptions or routing profiles that can no longer be read now say why and offer Reset (in the message and in Settings › Backup and repair), which keeps the unreadable file under a new name and starts empty, as on Windows and Linux.
+- macOS and iOS: saved subscriptions, routing profiles, or settings that can no longer be read now say why and offer Reset (on Home / in the message and in Settings › Backup and repair), which keeps the unreadable file under a new name and starts empty, as on Windows and Linux.
 
 ### Fixed
 

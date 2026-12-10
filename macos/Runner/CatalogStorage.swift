@@ -13,6 +13,8 @@ struct StorageFailure: Error, Equatable {
   init(code: String) { self.code = code }
 
   /// Classifies an error thrown while the stores open.
+  static func classify(_ error: Error) -> StorageFailure { StorageFailure(error) }
+
   init(_ error: Error) {
     if let failure = error as? StorageFailure {
       code = failure.code
@@ -24,7 +26,7 @@ struct StorageFailure: Error, Equatable {
   }
 }
 
-/// The macOS app's saved catalog, and its reset: a file that cannot be read again is renamed in its own
+/// The Apple app's saved catalog, and its reset: a file that cannot be read again is renamed in its own
 /// folder, never deleted and never over another file, so that the next open starts empty. Keychain items
 /// and settings stay.
 struct CatalogStorage {
@@ -34,6 +36,7 @@ struct CatalogStorage {
   let routingDirectory: URL
   var now: () -> Date = Date.init
 
+#if os(macOS)
   /// The folders SubscriptionStore() and RoutingStore() open on macOS when given none.
   static func standard() throws -> CatalogStorage {
     let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -44,6 +47,7 @@ struct CatalogStorage {
     return CatalogStorage(directory: support.appendingPathComponent("Elarni", isDirectory: true),
                           routingDirectory: group.appendingPathComponent("Routing", isDirectory: true))
   }
+#endif
 
   /// Opens with `open`, which opens the catalog as the app does, its routing store first, and sets aside
   /// what fails as `storage_corrupt` until it opens: the routing file when it does not open alone, else

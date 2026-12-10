@@ -10,6 +10,7 @@ struct BackupView: View {
   @State private var exporting = false
   @State private var confirmingRestore = false
   @State private var repairing = false
+  @State private var resetting = false
   @State private var document = TextFile("")
   /// The subscriptions the backup being saved left out, said once it is saved.
   @State private var leftOut: String?
@@ -37,10 +38,17 @@ struct BackupView: View {
       Section {
         AppActionRow("Repair VPN configuration", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
       } header: { Text("Connection repair") } footer: { Text("Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward.") }
+      if model.storageResettable {
+        Section {
+          AppActionRow("Reset Elarni", systemImage: "arrow.counterclockwise", role: .destructive) { resetting = true }.disabled(model.busy)
+            .accessibilityIdentifier("resetStorage")
+        } header: { Text("Storage repair") } footer: { Text("Keeps the unreadable file under a new name and starts empty. Restore a backup or add your subscriptions again.") }
+      }
     }.navigationTitle("Backup and repair").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
       Button("Repair configuration", role: .destructive) { model.launch { try await model.repair() } }
     }
+    .resetStorageDialog(isPresented: $resetting, model: model)
     .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .plainText, .json]) { result in
       do { restoreText = try IOSImport.readText(result.get(), limit: 12 * 1024 * 1024) } catch { model.show(error) }
     }
@@ -58,6 +66,17 @@ struct BackupView: View {
         self.restoreText = nil; password = ""; confirmation = ""
         model.notice = String(localized: "Backup restored. Check your server selection and routing before connecting.")
       } }
+    }
+  }
+}
+
+extension View {
+  func resetStorageDialog(isPresented: Binding<Bool>, model: IOSAppModel) -> some View {
+    confirmationDialog("Reset Elarni?", isPresented: isPresented, titleVisibility: .visible) {
+      Button("Reset Elarni", role: .destructive) { Task { await model.resetStorage() } }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Elarni’s saved data on this device can no longer be read. Reset keeps the unreadable file and starts empty: subscriptions, servers and settings must be restored from a backup or added again. Providers that count devices may see this device as a new device.")
     }
   }
 }
