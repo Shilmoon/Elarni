@@ -234,7 +234,7 @@ struct NativeControlChecks {
     do {
       _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": "https://mirror.example/feed.json", "held": 7])
       throw Failure(message: "non-string checkUpdate held was accepted")
-    } catch let failure as Failure where failure.message == "checkUpdate: invalid_feed" {}
+    } catch let failure as Failure where failure.message == "checkUpdate: invalid_profile" {}
     for blockedURL in [
       "https://127.0.0.1:9/feed.json",
       "https://10.0.0.1/feed.json",
