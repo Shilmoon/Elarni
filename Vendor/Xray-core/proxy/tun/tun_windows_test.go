@@ -70,3 +70,31 @@ func TestWindowsTunClosedOperationsDoNotUseNativeSession(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWindowsTunBeforeStartHook(t *testing.T) {
+	t.Cleanup(func() { SetBeforeStart(nil) })
+	const wantLUID = 42
+	wantErr := errors.New("wfp failed")
+
+	// Failing hook propagates before routes, addresses, DNS, or cache flush.
+	var gotLUID uint64
+	SetBeforeStart(func(luid uint64) error { gotLUID = luid; return wantErr })
+	device := &WindowsTun{options: &Config{Gateway: []string{"10.0.0.1/24"}, DNS: []string{"10.0.0.2"}, AutoSystemRoutingTable: []string{"0.0.0.0/0"}}, luid: wantLUID}
+	if err := device.Start(); !errors.Is(err, wantErr) || gotLUID != wantLUID || device.started || device.beforeStartDone {
+		t.Fatalf("failing hook: err=%v luid=%d started=%v done=%v", err, gotLUID, device.started, device.beforeStartDone)
+	}
+
+	// Succeeding hook runs once before interface configuration and does not re-run on retry.
+	calls := 0
+	SetBeforeStart(func(luid uint64) error { calls++; gotLUID = luid; return nil })
+	retry := &WindowsTun{options: &Config{}, luid: wantLUID}
+	if retry.Start() == nil || retry.Start() == nil {
+		t.Fatal("start with synthetic LUID unexpectedly succeeded")
+	}
+	if calls != 1 || gotLUID != wantLUID || !retry.beforeStartDone {
+		t.Fatalf("retry hook: calls=%d luid=%d done=%v, want 1/%d/true", calls, gotLUID, retry.beforeStartDone, wantLUID)
+	}
+	if SetBeforeStart(nil); currentBeforeStart() != nil {
+		t.Fatal("SetBeforeStart(nil) did not clear the hook")
+	}
+}

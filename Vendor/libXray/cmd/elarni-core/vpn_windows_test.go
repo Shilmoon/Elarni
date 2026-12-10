@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -637,6 +638,80 @@ func TestSendVPNStartBoundsWriteAndReplyWaits(t *testing.T) {
 		}
 		if writer.deadline.Load() == 0 {
 			t.Fatal("sendVPNStart did not apply a write deadline")
+		}
+	})
+}
+
+func TestPreStartGuardOrderingAndFailureLifecycle(t *testing.T) {
+	prevLUID, prevDirty := activeTunnelLUID.Load(), physicalNetwork.dirty.Load()
+	t.Cleanup(func() {
+		activeTunnelLUID.Store(prevLUID)
+		physicalNetwork.dirty.Store(prevDirty)
+		tun.SetBeforeStart(nil)
+	})
+	const wantLUID = 0x10000000000002a
+	protected := []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
+	named := []netip.Prefix{netip.MustParsePrefix("0.0.0.0/1")}
+
+	t.Run("guard runs before routes and dns flush", func(t *testing.T) {
+		activeTunnelLUID.Store(0)
+		physicalNetwork.dirty.Store(false)
+		var events []string
+		guard := &childGuard{installed: true, keep: true, failed: true}
+		pre := &preStartGuard{guard: guard, protected: protected, named: named, protect: func(luid uint64, others []uint64, prot, nmd []netip.Prefix) error {
+			if luid != wantLUID || others != nil || !slices.Equal(prot, protected) || !slices.Equal(nmd, named) || activeTunnelLUID.Load() != wantLUID || !physicalNetwork.dirty.Load() {
+				t.Errorf("protectDNS state: luid=%d active=%d dirty=%v others=%v", luid, activeTunnelLUID.Load(), physicalNetwork.dirty.Load(), others)
+			}
+			events = append(events, "protectDNS")
+			return nil
+		}}
+		if err := pre.beforeStart(wantLUID); err != nil {
+			t.Fatalf("beforeStart: %v", err)
+		}
+		events = append(events, "routes_and_dns")
+		installed, dnsErr := pre.finish()
+		if !installed || dnsErr != nil || !guard.installed || guard.keep || guard.failed || !slices.Equal(events, []string{"protectDNS", "routes_and_dns"}) {
+			t.Fatalf("installed=%v dnsErr=%v guard=%+v events=%v", installed, dnsErr, guard, events)
+		}
+	})
+
+	t.Run("protectDNS error stays dns failure", func(t *testing.T) {
+		guard := &childGuard{}
+		pre := &preStartGuard{guard: guard, protect: func(uint64, []uint64, []netip.Prefix, []netip.Prefix) error { return windows.ERROR_ACCESS_DENIED }}
+		hookErr := pre.beforeStart(wantLUID)
+		installed, dnsErr := pre.finish()
+		stage, cause := startFailure(fmt.Errorf("xray_start_failed: %w", hookErr), dnsErr)
+		if code, _ := vpnFailureCode(stage, cause); installed || guard.installed || code != "vpn_dns_failed_5" {
+			t.Fatalf("installed=%v guard=%+v code=%q, want vpn_dns_failed_5", installed, guard, code)
+		}
+	})
+
+	for _, block := range []bool{false, true} {
+		t.Run(fmt.Sprintf("post-guard failure block=%v", block), func(t *testing.T) {
+			released := 0
+			guard := &childGuard{release: func() error { released++; return nil }}
+			pre := &preStartGuard{guard: guard, protect: func(uint64, []uint64, []netip.Prefix, []netip.Prefix) error { return nil }}
+			if err := pre.beforeStart(wantLUID); err != nil {
+				t.Fatal(err)
+			}
+			installed, dnsErr := pre.finish()
+			if stage, _ := startFailure(errors.New("xray_start_failed: routes"), dnsErr); !installed || stage != "core" || !guard.installed {
+				t.Fatalf("installed=%v stage=%q guard=%+v", installed, stage, guard)
+			}
+			guard.ended(1, block)
+			guard.settle()
+			if want := map[bool]int{false: 1, true: 0}[block]; released != want || guard.installed != block || guard.keep != block {
+				t.Fatalf("block=%v: released=%d guard=%+v", block, released, guard)
+			}
+		})
+	}
+
+	t.Run("abandoned start skips protectDNS", func(t *testing.T) {
+		called := 0
+		pre := &preStartGuard{guard: &childGuard{}, protect: func(uint64, []uint64, []netip.Prefix, []netip.Prefix) error { called++; return nil }}
+		pre.finish()
+		if err := pre.beforeStart(wantLUID); err == nil || called != 0 || pre.guard.installed {
+			t.Fatalf("abandoned beforeStart: err=%v called=%d installed=%v", err, called, pre.guard.installed)
 		}
 	})
 }
