@@ -553,8 +553,23 @@ class NetworkMoveTest {
         assertFalse("Doze exit without sleep or Doze", clock.noteDozeExit(1_000L))
         clock.noteSleep(0L); clock.noteDozeEnter(30_000L)
         assertTrue("Doze exit fires once", clock.noteDozeExit(90_000L))
-        assertFalse("Repeated Doze exit does not fire", clock.noteDozeExit(900_000L))
-        assertFalse("Following screen-on does not double-fire", clock.noteWake(901_000L))
+        assertFalse("Immediate duplicate Doze exit does not fire", clock.noteDozeExit(91_000L))
+        assertFalse("Immediate screen-on after Doze exit does not double-fire", clock.noteWake(92_000L))
+        // When screen stays off after Doze exit, sleep rebases from exit and fires after another 10m.
+        val rebases = SleepClock()
+        rebases.noteSleep(0L); rebases.noteDozeEnter(30_000L)
+        assertTrue("Doze exit notifies while screen stays off", rebases.noteDozeExit(90_000L))
+        assertFalse("Duplicate exit shortly after stays quiet", rebases.noteDozeExit(95_000L))
+        assertTrue("Screen-on 10m after Doze exit fires again", rebases.noteWake(90_000L + SleepClock.LONG_SLEEP_MS))
+        // Startup while already in Doze seeds inDoze so exit under 10m still notifies once.
+        val startedIdle = SleepClock()
+        startedIdle.seed(nowMs = 10_000L, asleep = true, idle = true)
+        assertTrue("Doze exit 2m after starting idle fires", startedIdle.noteDozeExit(130_000L))
+        assertFalse("Immediate screen-on after seeded Doze exit stays quiet", startedIdle.noteWake(131_000L))
+        // Event timestamp captured at screen-off (before 5s mutex wait) still measures the full 602s sleep.
+        val delayed = SleepClock()
+        delayed.noteSleep(1_000L) // captured in onReceive even if processed at 6_000L
+        assertTrue("602s sleep crosses 10m threshold", delayed.noteWake(603_000L))
         // Screen-on arriving before Doze-exit broadcast still fires once and suppresses the trailing broadcast.
         val reverse = SleepClock()
         reverse.noteSleep(0L); reverse.noteDozeEnter(30_000L)

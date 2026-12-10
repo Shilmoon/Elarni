@@ -291,13 +291,14 @@ class ElarniVpnService : VpnService() {
         // The monitor looks again either way: a widget's speed is watched only with the screen on, and a pause for sleep ends.
         // Wake before [screenChanged] too so the lock-free traffic loop does not wait behind the repository lock.
         override fun onReceive(context: Context, intent: Intent) {
+            val nowMs = SystemClock.elapsedRealtime()
             app.repository.wake()
             when (intent.action) {
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                     val idle = context.getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
-                    app.repository.scope.launch { app.repository.deviceIdleChanged(idle); app.repository.wake() }
+                    app.repository.scope.launch { app.repository.deviceIdleChanged(idle, nowMs); app.repository.wake() }
                 }
-                else -> app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF); app.repository.wake() }
+                else -> app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF, nowMs); app.repository.wake() }
             }
         }
     }

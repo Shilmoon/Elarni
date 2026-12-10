@@ -463,8 +463,10 @@ class Repository(private val app: ElarniApplication) {
     private val sleepClock = SleepClock()
     private fun resetSleepClock(running: Boolean = false) {
         val nowMs = SystemClock.elapsedRealtime()
-        val asleep = running && app.getSystemService(PowerManager::class.java)?.isInteractive == false
-        synchronized(sleepClock) { sleepClock.noteReset(); if (asleep) sleepClock.noteSleep(nowMs) }
+        val power = if (running) app.getSystemService(PowerManager::class.java) else null
+        val asleep = power?.isInteractive == false
+        val idle = power?.isDeviceIdleMode == true
+        synchronized(sleepClock) { sleepClock.seed(nowMs, asleep = asleep, idle = idle) }
     }
     /** Resets accumulated sleep after a real network change already called [LibXray.socketPathChanged]. */
     fun noteSocketPathNotified() {
@@ -1522,15 +1524,14 @@ class Repository(private val app: ElarniApplication) {
             report(error)
         }
     }
-    suspend fun screenChanged(sleeping: Boolean) {
+    suspend fun screenChanged(sleeping: Boolean, atMs: Long = SystemClock.elapsedRealtime()) {
         ready.await()
         var notifyPath = false
         mutex.withLock {
             if (!catalog.settings.optBoolean("disconnectOnSleep")) {
                 if (engine.running) {
-                    val nowMs = SystemClock.elapsedRealtime()
                     notifyPath = synchronized(sleepClock) {
-                        if (sleeping) { sleepClock.noteSleep(nowMs); false } else sleepClock.noteWake(nowMs)
+                        if (sleeping) { sleepClock.noteSleep(atMs); false } else sleepClock.noteWake(atMs)
                     }
                 }
                 return@withLock
@@ -1550,14 +1551,13 @@ class Repository(private val app: ElarniApplication) {
         }
         if (notifyPath) LibXray.socketPathChanged()
     }
-    suspend fun deviceIdleChanged(idle: Boolean) {
+    suspend fun deviceIdleChanged(idle: Boolean, atMs: Long = SystemClock.elapsedRealtime()) {
         ready.await()
         var notifyPath = false
         mutex.withLock {
             if (catalog.settings.optBoolean("disconnectOnSleep") || !engine.running) return@withLock
-            val nowMs = SystemClock.elapsedRealtime()
             notifyPath = synchronized(sleepClock) {
-                if (idle) { sleepClock.noteDozeEnter(nowMs); false } else sleepClock.noteDozeExit(nowMs)
+                if (idle) { sleepClock.noteDozeEnter(atMs); false } else sleepClock.noteDozeExit(atMs)
             }
         }
         if (notifyPath) LibXray.socketPathChanged()

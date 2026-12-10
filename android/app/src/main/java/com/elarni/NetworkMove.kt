@@ -298,8 +298,9 @@ class SleepClock {
     }
     fun noteWake(nowMs: Long): Boolean {
         val begin = sleepStarted ?: return if (inDoze) { noteReset(); true } else false
+        if (nowMs < begin) return false
         sleepStarted = null; lastWake = nowMs
-        accumulated += (nowMs - begin).coerceAtLeast(0L)
+        accumulated += nowMs - begin
         if (inDoze || accumulated >= LONG_SLEEP_MS) { noteReset(); return true }
         return false
     }
@@ -307,7 +308,13 @@ class SleepClock {
     fun noteDozeExit(nowMs: Long): Boolean {
         val elapsed = sleepStarted?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L
         if (!inDoze && accumulated + elapsed < LONG_SLEEP_MS) return false
-        noteReset(); return true
+        noteReset(nowMs); return true
+    }
+    /** Initializes clock state from current running device state (screen off / Doze active). */
+    fun seed(nowMs: Long, asleep: Boolean, idle: Boolean) {
+        noteReset()
+        if (asleep) noteSleep(nowMs)
+        if (idle) noteDozeEnter(nowMs)
     }
     /** Clears accumulated sleep/Doze; with [nowMs], rebases an active sleep after a network-change notify. */
     fun noteReset(nowMs: Long? = null) {
