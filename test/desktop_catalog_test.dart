@@ -980,6 +980,14 @@ void main() {
       catalog(['de-1'], off).perAppTargetsGoneSince(catalog(['nl-4'], off)),
       isEmpty,
     );
+    // Retargeting an app from chained server A to chained server B is newly chained.
+    DesktopCatalog chainedCat(String id) => DesktopCatalog({
+      ...DesktopCatalog.empty(),
+      'settings': settings.copyWith(perAppProcesses: ['telegram.exe'], perAppTargets: {'telegram.exe': 'node:$id'}).toMap(),
+      'subscriptions': [{'id': 'sub', 'nodes': [for (final n in ['a', 'b']) {'id': n, 'name': n, 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'vless', 'streamSettings': {'sockopt': {'dialerProxy': 'hop'}}}, {'tag': 'hop', 'protocol': 'freedom'}]}}]}],
+    }, (m, p) async => throw StateError(m), (o, p) => throw StateError(o));
+    expect(chainedCat('a').perAppTargetsChainedSince(chainedCat('a')), isEmpty);
+    expect(chainedCat('b').perAppTargetsChainedSince(chainedCat('a')), ['telegram.exe']);
   });
 
   // A per-app server whose name does not resolve is closed in the tunnel;

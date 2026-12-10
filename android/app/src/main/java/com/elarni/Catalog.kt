@@ -182,16 +182,25 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         return Merged(shown, kept, selection.string("action", "keep"), choice, reply.mapObject("skipped"))
     }
-    fun importText(text: String): JSONObject? {
+    internal fun importText(
+        text: String,
+        normalize: (String) -> JSONObject = { Native.call("normalizeClientInput", obj("text" to it)) },
+        decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
+        onSubscription: ((id: String, existing: Boolean) -> JSONObject?)? = null,
+    ): JSONObject? {
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
-        val input = Native.call("normalizeClientInput", obj("text" to text))
+        val input = normalize(text)
         val content = input.getString("text")
-        val decoded = runCatching { Native.domain("decodeRouting", obj("content" to content)) }.getOrNull()
-        if (decoded != null) { importRouting(content); return null }
+        if (decodeRouting(content) != null) { importRouting(content); return null }
         // The core tells a subscription from a proxy link, as on every platform: an http(s) URL is an HTTP proxy at
         // a root path unless it is a panel's https://host/#Name.
         // The user's import selects a server when none is selected (D-6).
-        if (input.string("kind") == "subscription") return refresh(addSource(content.trim(), input), explicitImport = true)
+        if (input.string("kind") == "subscription") {
+            val url = content.trim()
+            val existing = sources.any { it.string("url") == url }
+            val id = addSource(url, input)
+            return if (onSubscription != null) onSubscription(id, existing) else refresh(id, explicitImport = true)
+        }
         val imported = Native.call("importClientProfiles", obj("text" to content))
         // Local imports join one group and skip servers it already has. Hidden
         // imports keep their own group so their sharing limit doesn't spread.
@@ -917,6 +926,13 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                     val target = targets.string(app)
                     target.startsWith("node:") && byId[target.substring(5)]?.optJSONObject("config")?.let(::dialsThrough) == true
                 }
+        }
+        /** The listed apps whose effective chained server assignment in [next] is new or changed from [saved]. */
+        fun newChainedTargets(saved: JSONObject, next: JSONObject, nodes: List<JSONObject>, uid: (String) -> Int? = { null }): List<String> {
+            val savedTargets = saved.optJSONObject("perAppTargets")
+            val nextTargets = next.optJSONObject("perAppTargets") ?: return emptyList()
+            val before = chainedTargets(saved, nodes, uid).associateWith { savedTargets?.string(it) }
+            return chainedTargets(next, nodes, uid).filter { before[it] != nextTargets.string(it) }
         }
         /** A server's protocol and address, such as "VLESS 203.0.113.1:443", from its first proxy outbound; "" without either.
          *  It tells apart servers whose names and subscriptions are the same ([PerAppList.serverLabels]). */

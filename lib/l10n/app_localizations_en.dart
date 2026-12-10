@@ -1555,8 +1555,18 @@ class AppLocalizationsEn extends AppLocalizations {
       'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server for that app in Per-app routing.';
 
   @override
+  String perAppTargetChainedKeptNamed(String apps) {
+    return '$apps in Per-app routing: the server now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server in Per-app routing.';
+  }
+
+  @override
   String get perAppTargetChained =>
       'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. Choose another server for that app in Per-app routing.';
+
+  @override
+  String perAppTargetChainedNamed(String apps) {
+    return '$apps in Per-app routing: the server now connects through another server, so it cannot be an app\'s target. Choose another server in Per-app routing.';
+  }
 
   @override
   String get perAppTargetUnresolved =>

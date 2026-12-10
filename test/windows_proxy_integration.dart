@@ -2586,20 +2586,25 @@ for line in sys.stdin:
         if (chained) {'tag': 'hop', 'protocol': 'freedom'},
       ],
     };
-    var chained = false;
+    var chained = false, dropOther = false;
     final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => feed.close(force: true));
     feed.listen((request) async {
       request.response.write(jsonEncode([
         serverJson('Fixture', userID),
         serverJson('Pinned', '00000000-0000-4000-8000-000000000002', chained: chained),
+        if (!dropOther) serverJson('Other', '00000000-0000-4000-8000-000000000003'),
+        serverJson('ChainedB', '00000000-0000-4000-8000-000000000004', chained: true),
       ]));
       await request.response.close();
     });
-    final added = await backend.control.addSubscription('http://127.0.0.1:${feed.port}/feed');
+    final feedUrl = 'http://127.0.0.1:${feed.port}/feed';
+    final added = await backend.control.addSubscription(feedUrl);
     final subId = added.snapshot.subscriptions.single.id;
     final nodes = (await backend.control.refreshSubscription(subId, challenge: added.warning!.challenge)).snapshot.subscriptions.single.nodes;
     final pinned = nodes.singleWhere((node) => node.name == 'Pinned').id;
+    final other = nodes.singleWhere((node) => node.name == 'Other').id;
+    final chainedB = nodes.singleWhere((node) => node.name == 'ChainedB').id;
     await backend.control.selectNode(nodes.singleWhere((node) => node.name == 'Fixture').id);
     final settings = (await backend.control.tunnelSettings()).copyWith(
       xrayTunEnabled: true, perAppMode: 'bypass', perAppProcesses: ['fixture.exe'], perAppTargets: {'fixture.exe': 'node:$pinned'},
@@ -2611,17 +2616,40 @@ for line in sys.stdin:
       .having((e) => e.code, 'code', 'per_app_target_chained')
       .having((e) => e.details, 'details', ['fixture.exe']));
     try {
-      // Disconnected refresh turning the per-app target chained publishes and notices once.
+      // Disconnected refresh turning the per-app target chained publishes and notices once, naming the app.
       chained = true;
       await backend.control.refreshSubscription(subId);
-      expect(notices, ['per_app_target_chained']);
+      expect(listenerNotice(notices.single), allOf(contains('fixture.exe'), contains('connects through another server')));
       await backend.control.refreshSubscription(subId);
-      expect(notices, ['per_app_target_chained']);
+      expect(notices, hasLength(1));
       await expectLater(backend.control.connect(), chainedError);
 
-      // Unchain, connect, then chain via refresh while connected: keeps running tunnel.
-      chained = false;
+      // Disconnected edit preserves unrelated saves, but rejects A->B chained retargeting even with an unrelated missing target.
+      await backend.control.updateTunnelSettings(settings.copyWith(excludedRoutes: ['203.0.113.0/24']));
+      await backend.control.updateTunnelSettings(settings);
+      await expectLater(backend.control.updateTunnelSettings(settings.copyWith(perAppTargets: {'fixture.exe': 'node:$chainedB'})), chainedError);
+      await expectLater(backend.control.updateTunnelSettings(settings.copyWith(perAppProcesses: ['gone.exe', 'fixture.exe'], perAppTargets: {'gone.exe': 'node:missing-id', 'fixture.exe': 'node:$chainedB'})), chainedError);
+
+      // Re-importing the existing subscription URL while disconnected routes through refresh handling & notices.
+      for (final reimport in [() => backend.control.importClientProfiles(content: feedUrl), () => backend.control.addSubscription(feedUrl)]) {
+        chained = false; await backend.control.refreshSubscription(subId); notices.clear();
+        chained = true; await reimport();
+        expect(listenerNotice(notices.single), contains('fixture.exe'));
+      }
+
+      // Refresh that both drops one target and chains another preserves both notices while disconnected.
+      chained = false; await backend.control.refreshSubscription(subId);
+      final both = settings.copyWith(perAppProcesses: ['other.exe', 'fixture.exe'], perAppTargets: {'other.exe': 'node:$other', 'fixture.exe': 'node:$pinned'});
+      await backend.control.updateTunnelSettings(both);
+      notices.clear(); dropOther = true; chained = true;
       await backend.control.refreshSubscription(subId);
+      expect(listenerNotice(notices.single), allOf(contains('gone from its subscription'), contains('fixture.exe')));
+
+      // Unchain, connect, then chain via refresh / re-import / combined missing+chained while connected: keeps running tunnel.
+      dropOther = false; chained = false;
+      final other2 = (await backend.control.refreshSubscription(subId)).snapshot.subscriptions.single.nodes.singleWhere((n) => n.name == 'Other').id;
+      final both2 = both.copyWith(perAppTargets: {'other.exe': 'node:$other2', 'fixture.exe': 'node:$pinned'});
+      await backend.control.updateTunnelSettings(both2);
       notices.clear();
       final events = File.fromUri(temporary.uri.resolve('vpn-chained-refresh-events'));
       await useStub('''
@@ -2654,13 +2682,27 @@ for line in sys.stdin:
       await backend.control.refreshSubscription(subId);
       expect(await backend.control.state(), 'connected');
       expect(await events.readAsLines(), ['runVPN']);
-      expect(notices, ['per_app_target_chained_kept']);
+      expect(listenerNotice(notices.single), allOf(contains('fixture.exe'), contains('keeps the old settings')));
 
       // Non-refresh restart edit fails naming the app before stopping the tunnel.
-      await expectLater(backend.control.updateTunnelSettings(settings.copyWith(excludedRoutes: ['203.0.113.0/24'])), chainedError);
+      await expectLater(backend.control.updateTunnelSettings(both2.copyWith(excludedRoutes: ['203.0.113.0/24'])), chainedError);
       expect(await backend.control.state(), 'connected');
       expect(await events.readAsLines(), ['runVPN']);
+
+      // Connected re-import of existing subscription URL & connected combined missing+chained keep tunnel and preserve notices.
+      for (final (drop, action, expected) in [
+        (false, () => backend.control.importClientProfiles(content: feedUrl), contains('keeps the old settings')),
+        (true, () => backend.control.refreshSubscription(subId), contains('gone from its subscription')),
+      ]) {
+        dropOther = false; chained = false; await backend.control.refreshSubscription(subId); notices.clear();
+        final eventCount = (await events.readAsLines()).length;
+        dropOther = drop; chained = true; await action();
+        expect(await backend.control.state(), 'connected');
+        expect(await events.readAsLines(), hasLength(eventCount));
+        expect(listenerNotice(notices.single), allOf(contains('fixture.exe'), expected));
+      }
       await backend.control.disconnect();
+      await backend.control.updateTunnelSettings(settings);
       await expectLater(backend.control.connect(), chainedError);
     } finally {
       backend.control.setImportListener(null);

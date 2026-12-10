@@ -79,6 +79,18 @@ void main() {
       listenerNotice('system_proxy_not_set:10891'),
       contains('127.0.0.1:10891'),
     );
+    for (final (code, kept) in [
+      ('per_app_target_chained:["C:/Apps/Telegram/telegram.exe","children:steam.exe"]', false),
+      ('per_app_target_chained_kept:["C:/Apps/Telegram/telegram.exe","children:steam.exe"]', true),
+    ]) {
+      appLocale = const Locale('en');
+      expect(listenerNotice(code), allOf(startsWith('telegram.exe, steam.exe in Per-app routing:'), kept ? contains('keeps the old settings') : isNot(contains('keeps the old settings'))));
+      appLocale = const Locale('ru');
+      expect(listenerNotice(code), allOf(startsWith('telegram.exe, steam.exe в «Маршрутизации приложений»:'), kept ? contains('прежними настройками') : isNot(contains('прежними настройками'))));
+    }
+    appLocale = const Locale('en');
+    expect(listenerNotice('per_app_target_missing\nper_app_target_chained_kept:["b.exe"]'), allOf(contains('gone from its subscription'), contains('b.exe in Per-app routing:')));
+    for (final bad in ['per_app_target_chained:', 'per_app_target_chained:[]', 'per_app_target_chained:bad']) expect(listenerNotice(bad), bad);
   });
 
   // macOS words its notices itself and sends them through the same listener.

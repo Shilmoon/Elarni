@@ -456,7 +456,7 @@ extension _ProxyCatalog on DesktopProxy {
     bool forceRestart = false,
     bool refreshAssets = true,
     // A subscription refresh, which may take a server per-app routing names.
-    bool subscriptionRefresh = false,
+    bool Function()? isSubscriptionRefresh,
     Future<void> Function(DesktopCatalog)? verifyRuntime,
     // Failover: the server to start instead of one that failed to start or
     // verify, or null to roll back.
@@ -481,6 +481,7 @@ extension _ProxyCatalog on DesktopProxy {
     var checkpoint = false, runtimeChanged = false;
     try {
       final result = await edit(candidate);
+      final subscriptionRefresh = isSubscriptionRefresh?.call() ?? false;
       _checkGeneration(generation);
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
@@ -530,8 +531,7 @@ extension _ProxyCatalog on DesktopProxy {
         }
       }
       _checkGeneration(generation);
-      if (!subscriptionRefresh &&
-          candidate.missingPerAppTargets(candidate.settings).isEmpty) {
+      if (!subscriptionRefresh) {
         final newlyChained = candidate.perAppTargetsChainedSince(before);
         if (newlyChained.isNotEmpty) {
           throw desktopError('per_app_target_chained', missing: newlyChained);
@@ -585,7 +585,7 @@ extension _ProxyCatalog on DesktopProxy {
       // Another change that would restart the tunnel without that server fails
       // before the tunnel stops.
       var targetGone = false;
-      var targetChained = false;
+      var chainedKept = const <String>[];
       if (restart && candidate.selected != null) {
         try {
           final targets = candidate.perAppTargets(candidate.settings);
@@ -601,7 +601,7 @@ extension _ProxyCatalog on DesktopProxy {
             rethrow;
           restart = false;
           if (error.code == 'per_app_target_chained') {
-            targetChained = true;
+            chainedKept = (error.details as List).cast<String>();
           } else {
             targetGone = true;
           }
@@ -713,20 +713,19 @@ extension _ProxyCatalog on DesktopProxy {
           subscriptionRefresh &&
           !wasConnected &&
           candidate.perAppTargetsGoneSince(before).isNotEmpty;
-      final targetNewlyChained =
-          subscriptionRefresh &&
-          candidate.perAppTargetsChainedSince(before).isNotEmpty;
-      _listener?.call(
-        targetGone
-            ? 'per_app_target_missing'
-            : (targetChained || (wasConnected && targetNewlyChained))
-            ? 'per_app_target_chained_kept'
-            : targetLeft
-            ? 'per_app_target_gone'
-            : targetNewlyChained
-            ? 'per_app_target_chained'
-            : null,
-      );
+      final newlyChained = subscriptionRefresh
+          ? candidate.perAppTargetsChainedSince(before)
+          : const <String>[];
+      final chainedRules = chainedKept.isNotEmpty ? chainedKept : newlyChained;
+      final notices = <String>[
+        if (targetGone)
+          'per_app_target_missing'
+        else if (targetLeft)
+          'per_app_target_gone',
+        if (chainedRules.isNotEmpty)
+          '${wasConnected ? 'per_app_target_chained_kept' : 'per_app_target_chained'}:${jsonEncode(chainedRules)}',
+      ];
+      _listener?.call(notices.isEmpty ? null : notices.join('\n'));
       return _currentResult(result, candidate);
     } on Object catch (error) {
       if (checkpoint) {

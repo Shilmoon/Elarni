@@ -627,13 +627,16 @@ final class DesktopCatalog {
     ];
   }
 
-  /// The per-app rules whose server [before] did not chain and this catalog
-  /// chains.
+  /// The per-app rules whose effective chained server assignment is new or
+  /// changed since [before].
   List<String> perAppTargetsChainedSince(DesktopCatalog before) {
-    final chained = before.chainedPerAppTargetRules(before.settings);
+    final chained = {
+      for (final rule in before.chainedPerAppTargetRules(before.settings))
+        rule: before.settings.perAppTargets[rule],
+    };
     return [
       for (final rule in chainedPerAppTargetRules(settings))
-        if (!chained.contains(rule)) rule,
+        if (chained[rule] != settings.perAppTargets[rule]) rule,
     ];
   }
 

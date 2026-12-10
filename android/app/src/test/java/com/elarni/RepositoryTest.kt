@@ -289,4 +289,35 @@ class RepositoryTest {
         assertFalse(Repository.keepsRunningAfter("connection_failed", running = true, lockdownChange = null))
         assertTrue("per_app_target_chained" in Repository.perAppTargetErrors)
     }
+
+    @Test fun reimportingExistingSubscriptionAndScheduledRefreshSurfaceChainedTargetsOnce() {
+        fun cat(chained: Boolean) = Catalog(obj(
+            "selectedNodeId" to "sel",
+            "settings" to obj("perAppMode" to "bypass", "perAppProcesses" to org.json.JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:t")),
+            "subscriptions" to org.json.JSONArray(listOf(obj("id" to "sub", "url" to "https://example.com/sub", "nodes" to org.json.JSONArray(listOf(
+                obj("id" to "sel", "format" to "xrayProfile", "config" to obj("outbounds" to org.json.JSONArray(listOf(obj("protocol" to "vless"))))),
+                obj("id" to "t", "format" to "xrayProfile", "config" to obj("outbounds" to org.json.JSONArray(listOf(obj("protocol" to "vless").apply { if (chained) put("streamSettings", obj("sockopt" to obj("dialerProxy" to "hop"))) })))),
+            ))))),
+        ))
+        val before = cat(false); val after = cat(true)
+        var existingFlag = false
+        before.copy().importText("https://example.com/sub", normalize = { obj("kind" to "subscription", "text" to it) }, decodeRouting = { null }) { _, existing -> existingFlag = existing; null }
+        assertTrue(existingFlag)
+        assertTrue(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = existingFlag, hasSelection = true, compileBlocked = true))
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = false, hasSelection = true, compileBlocked = true))
+        assertEquals(listOf("com.a"), Repository.annotateRefresh(obj("saved" to true), before, after).strings("perAppTargetsChained"))
+        assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).has("perAppTargetsChained"))
+        var state = AppState(catalog = before.data); var current = before
+        Repository.runScheduledRefreshes(before.sources, isDue = { false }, refresh = { error("not due") }) { error("unexpected") }
+        assertEquals(0L, state.event)
+        fun runDue() = Repository.runScheduledRefreshes(before.sources, isDue = { true }, refresh = { val p = current; current = after; Repository.annotateRefresh(obj("saved" to true), p, current) }) { n ->
+            state = Repository.reported(state, n.code, null, null, apps = n.apps)
+        }
+        runDue()
+        assertEquals(1L, state.event); assertEquals("per_app_target_server_chained", state.error); assertEquals(listOf("com.a"), state.eventApps)
+        assertTrue("per_app_target_server_chained" in Repository.notices)
+        assertEquals("per_app_target_server_chained", Repository.eventMessage(state, opened = state.event))
+        assertNull(Repository.eventMessage(state.copy(error = null), opened = state.event))
+        runDue(); assertEquals(1L, state.event)
+    }
 }

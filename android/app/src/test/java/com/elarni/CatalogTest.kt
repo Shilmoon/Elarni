@@ -455,5 +455,16 @@ class CatalogTest {
         val missErr = runCatching { catalog.perAppTargets(withMissing) { it } }.exceptionOrNull() as? AppFailure
         assertEquals("per_app_target_missing", missErr?.code)
         assertEquals(listOf("com.gone"), missErr?.apps)
+        // newChainedTargets allows unchanged saves but rejects switching an app from chained A to chained B.
+        val onA = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:direct-c"))
+        val onB = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:ech-c"))
+        assertEquals(emptyList<String>(), Catalog.newChainedTargets(onA, onA, nodes))
+        assertEquals(listOf("com.a"), Catalog.newChainedTargets(onA, onB, nodes))
+        // importText distinguishes re-importing an existing saved subscription URL from adding a new one.
+        val existingCatalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "url" to "https://example.com/sub", "nodes" to JSONArray())))))
+        val calls = mutableListOf<Pair<String, Boolean>>()
+        existingCatalog.importText("https://example.com/sub", normalize = { obj("kind" to "subscription", "text" to it) }, decodeRouting = { null }) { id, existing -> calls += id to existing; null }
+        existingCatalog.importText("https://example.com/new", normalize = { obj("kind" to "subscription", "text" to it) }, decodeRouting = { null }) { id, existing -> calls += id to existing; null }
+        assertEquals(listOf("sub-1" to true, calls[1].first to false), calls)
     }
 }

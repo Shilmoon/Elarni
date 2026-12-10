@@ -657,10 +657,13 @@ extension _ProxyCommands on DesktopProxy {
     // whether it ended the connection intent.
     String? published;
     var intentEnded = false;
+    var refreshedSubscription = method == 'refreshSubscription';
     final publication = _mutate((candidate) async {
       CatalogMap? warning;
       String addSource(CatalogMap input) {
+        final existing = {for (final s in candidate.sources) s['id']};
         final id = candidate.addSource(input['text']! as String);
+        if (existing.contains(id)) refreshedSubscription = true;
         final source = candidate.source(id);
         final name = candidate.display(input['name']);
         candidate.putSource({
@@ -1185,7 +1188,7 @@ extension _ProxyCommands on DesktopProxy {
         },
         _ => candidate.routingSnapshot(),
       };
-    }, subscriptionRefresh: method == 'refreshSubscription');
+    }, isSubscriptionRefresh: () => refreshedSubscription);
     final CatalogMap result;
     try {
       result = await publication;
