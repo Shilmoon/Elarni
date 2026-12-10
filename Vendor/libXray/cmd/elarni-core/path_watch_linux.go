@@ -3,12 +3,17 @@
 package main
 
 import (
+	"errors"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
+
+const linuxUnstableAddrFlags = unix.IFA_F_TEMPORARY | unix.IFA_F_DEPRECATED | unix.IFA_F_TENTATIVE | unix.IFA_F_DADFAILED
 
 // linuxRouteLoss tells a notification that took away a default route, its routing table, the
 // links of its next hops, and its gateway(s): a path read from other tables, on other links, or
@@ -48,18 +53,73 @@ func linuxRouteLoss(update netlink.RouteUpdate) pathChange {
 	return change
 }
 
-// linuxAddressLoss tells a notification that took away a non-temporary, non-deprecated,
-// non-link-local address, and its link: privacy address rotation and link-local churn move
+// linuxStablePathAddress reports whether an address belongs to the path signature:
+// temporary (privacy), deprecated, tentative, DAD-failed, and link-local addresses are
+// excluded so routine IPv6 privacy rotation does not look like a network move.
+func linuxStablePathAddress(addr netlink.Addr) (netip.Addr, bool) {
+	if addr.Flags&linuxUnstableAddrFlags != 0 || addr.Scope == unix.RT_SCOPE_LINK || addr.IPNet == nil {
+		return netip.Addr{}, false
+	}
+	ip, ok := netip.AddrFromSlice(addr.IP)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return netip.Addr{}, false
+	}
+	return ip, true
+}
+
+// linuxStableAddressesSignature formats a link's stable addresses in canonical sorted order.
+func linuxStableAddressesSignature(addrs []netlink.Addr) string {
+	var stable []netip.Addr
+	for _, addr := range addrs {
+		if ip, ok := linuxStablePathAddress(addr); ok {
+			stable = append(stable, ip)
+		}
+	}
+	slices.SortFunc(stable, netip.Addr.Compare)
+	stable = slices.Compact(stable)
+	parts := make([]string, len(stable))
+	for i, ip := range stable {
+		parts[i] = ip.String()
+	}
+	return strings.Join(parts, ",")
+}
+
+// linuxStableLinkAddresses reads a link's stable addresses for family, returning "" when
+// none exist so rotating temporary IPv6 addresses never perturb the path signature.
+func linuxStableLinkAddresses(linkIndex, family int) string {
+	if linkIndex <= 0 {
+		return ""
+	}
+	link := &netlink.GenericLink{LinkAttrs: netlink.LinkAttrs{Index: linkIndex}}
+	addrs, err := netlink.AddrList(link, family)
+	if errors.Is(err, netlink.ErrDumpInterrupted) {
+		addrs, err = netlink.AddrList(link, family)
+	}
+	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
+		return ""
+	}
+	return linuxStableAddressesSignature(addrs)
+}
+
+// linuxAddressLoss tells a notification that took away a stable, non-link-local address,
+// and its link: privacy, deprecated, tentative, DAD-failed, and link-local churn move
 // nothing, and a path on another link lost nothing.
 func linuxAddressLoss(update netlink.AddrUpdate) pathChange {
 	if update.NewAddr {
 		return pathChange{}
 	}
-	if update.Flags&(unix.IFA_F_TEMPORARY|unix.IFA_F_DEPRECATED) != 0 {
+	if update.Flags&linuxUnstableAddrFlags != 0 || update.Scope == unix.RT_SCOPE_LINK {
 		return pathChange{}
 	}
-	if update.Scope == unix.RT_SCOPE_LINK || (update.LinkAddress.IP != nil && update.LinkAddress.IP.IsLinkLocalUnicast()) {
-		return pathChange{}
+	if ip, ok := netip.AddrFromSlice(update.LinkAddress.IP); ok {
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return pathChange{}
+		}
 	}
 	change := pathChange{loss: true}
 	if update.LinkIndex > 0 {
