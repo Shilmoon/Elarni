@@ -687,6 +687,7 @@ void main() {
     List<Map<String, Object?>> Function(String? nodeId)? endpointsFor,
     bool xrayTunEnabled = false,
     Map<String, Object?>? dns,
+    Duration replyTimeout = const Duration(seconds: 2),
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -712,7 +713,7 @@ void main() {
     var committed = copyCatalog(catalog.data), revision = 1;
     final proxy = DesktopProxy(
       corePath: 'unused-core', domainPath: 'unused-domain',
-      replyTimeout: const Duration(seconds: 2), helperExitGrace: const Duration(milliseconds: 100),
+      replyTimeout: replyTimeout, helperExitGrace: const Duration(milliseconds: 100),
       coreFailover: false, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
       transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
       automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
@@ -961,10 +962,11 @@ void main() {
       var workerKilled = false;
       final fixture = await connectedProxy(
         xrayTunEnabled: true,
+        replyTimeout: const Duration(seconds: 15),
         dns: stalledMethod == 'profileHostMappings' ? {'hosts': {'other.test': '1.2.3.4'}} : null,
         livenessTargets: const [],
         transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
-        transferDelay: const Duration(milliseconds: 400),
+        transferDelay: const Duration(milliseconds: 300),
         endpointsFor: (nodeId) => nodeId == 'node-b'
             ? [{'physical': true, 'host': 'probe.example.test', 'port': 443, 'addressPath': '/outbounds/0/settings/servers/0/address'}]
             : const [],
@@ -993,7 +995,7 @@ void main() {
         cancelled,
       );
       await workerEntered.future.timeout(const Duration(seconds: 3));
-      await transferSeen.future.timeout(const Duration(seconds: 4));
+      await transferSeen.future.timeout(const Duration(seconds: 3));
       expect(releaseWorker.isCompleted, isFalse);
       await probe;
       expect(workerKilled, isTrue);
