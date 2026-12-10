@@ -5,6 +5,7 @@ package tun
 import (
 	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,5 +69,69 @@ func TestWindowsTunClosedOperationsDoNotUseNativeSession(t *testing.T) {
 	}
 	if err := device.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWindowsTunCloseFlushesDNSCacheSynchronously(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options *Config
+		want    bool
+	}{
+		{name: "dns", options: &Config{DNS: []string{"198.51.100.1"}}, want: true},
+		{name: "routes", options: &Config{AutoSystemRoutingTable: []string{"0.0.0.0/0"}}, want: true},
+		{name: "none", options: &Config{}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var called atomic.Bool
+			var finished atomic.Bool
+
+			saved := windowsDNSFlusher
+			windowsDNSFlusher = &dnsCacheFlusher{
+				flush: func() error {
+					called.Store(true)
+					close(started)
+					<-release
+					finished.Store(true)
+					return nil
+				},
+			}
+			t.Cleanup(func() { windowsDNSFlusher = saved })
+
+			device := &WindowsTun{options: tc.options}
+			if !tc.want {
+				if err := device.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if called.Load() {
+					t.Fatal("Close flushed DNS cache without DNS or routes configured")
+				}
+				return
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- device.Close() }()
+
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("Close returned without flushing DNS cache (err=%v)", err)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("Close returned before DNS cache flush finished (err=%v)", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if !finished.Load() {
+				t.Fatal("Close returned before flush completed")
+			}
+		})
 	}
 }

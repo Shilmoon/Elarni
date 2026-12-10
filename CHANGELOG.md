@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- Windows: flush the DNS resolver cache in the background when the TUN starts so connecting and reconnecting report ready without waiting ~0.6–1.2 s on Windows' DNS Client service, while keeping the disconnect flush synchronous so FakeDNS answers do not linger.
+
 ### Fixed
 
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
