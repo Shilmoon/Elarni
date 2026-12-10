@@ -738,18 +738,22 @@ extension _HomeEditors on _ElarniHomeState {
       text: _settings.trustedWiFiNetworks.join('\n'),
     );
     String? error;
-    // Windows and Linux read the joined network's name; the dialog opens
-    // without waiting, and a failed or late reading shows nothing.
+    // Windows and Linux read the joined network's name, and a failed or late
+    // reading shows nothing. The read starts once the dialog's first frame is
+    // drawn: the Windows reader answers on this isolate, and a slow one must
+    // not keep the dialog from opening.
     final joined = widget.desktopCore
-        ? widget.tunnelControl.currentWiFi().then<String?>(
-            (reading) => switch (reading) {
-              {'name': final String name, 'denied': false}
-                  when name.isNotEmpty =>
-                name,
-              _ => null,
-            },
-            onError: (Object _) => null,
-          )
+        ? WidgetsBinding.instance.endOfFrame
+              .then((_) => widget.tunnelControl.currentWiFi())
+              .then<String?>(
+                (reading) => switch (reading) {
+                  {'name': final String name, 'denied': false}
+                      when name.isNotEmpty =>
+                    name,
+                  _ => null,
+                },
+                onError: (Object _) => null,
+              )
         : null;
     void trust(String name) {
       final text = controller.text;
@@ -767,6 +771,13 @@ extension _HomeEditors on _ElarniHomeState {
             final trusted = controller.text
                 .split('\n')
                 .any((line) => line.trim() == name);
+            // Save trims each line and splits at line ends: a name that would
+            // not come back as itself is shown, and cannot be trusted here.
+            final savable =
+                name == name.trim() &&
+                _settings
+                    .copyWith(trustedWiFiNetworks: [name])
+                    .validTrustedWiFi;
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -783,8 +794,8 @@ extension _HomeEditors on _ElarniHomeState {
                   subtitle: Text(
                     trusted ? l10n.wifiTrustedHere : l10n.wifiNotTrustedHere,
                   ),
-                  onTap: trusted ? null : () => trust(name),
-                  trailing: trusted
+                  onTap: trusted || !savable ? null : () => trust(name),
+                  trailing: trusted || !savable
                       ? const SizedBox.shrink()
                       : OutlinedButton(
                           onPressed: () => trust(name),

@@ -3296,6 +3296,47 @@ void main() {
     },
   );
 
+  testWidgets(
+    'the trusted Wi-Fi editor offers no Trust for a name it cannot save',
+    (tester) async {
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(connectOnUntrustedWiFi: true);
+      await pumpApp(tester, control, windows: true);
+      // Save trims lines and splits at line ends: each of these would be
+      // stored as another network's name.
+      for (final name in ['Office ', ' Office', 'Cafe\nHome', 'Lab\t1']) {
+        control.currentWiFiReply = () async => {'name': name, 'denied': false};
+        await openTrustedWiFi(tester);
+        expect(find.text('Connected now'), findsOneWidget, reason: name);
+        expect(find.text(name), findsOneWidget, reason: name);
+        expect(find.text(notTrustedHere), findsOneWidget, reason: name);
+        expect(trustButton, findsNothing, reason: name);
+        await tester.tap(find.text(name));
+        await tester.pump();
+        expect(trustedWiFiField(tester), isEmpty, reason: name);
+        await tester.tap(find.text('Save'));
+        await tester.pumpAndSettle();
+        expect(control.settings.trustedWiFiNetworks, isEmpty, reason: name);
+      }
+    },
+  );
+
+  testWidgets('the trusted Wi-Fi editor is on screen before the network is read', (
+    tester,
+  ) async {
+    bool? shownAtRead;
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(connectOnUntrustedWiFi: true);
+    control.currentWiFiReply = () async {
+      shownAtRead = find.text('One network name per line').evaluate().isNotEmpty;
+      return {'name': 'Cafe', 'denied': false};
+    };
+    await pumpApp(tester, control, windows: true);
+    await openTrustedWiFi(tester);
+    expect(shownAtRead, isTrue);
+    expect(find.text('Cafe'), findsOneWidget);
+  });
+
   testWidgets('macOS does not ask the desktop core for the joined network', (
     tester,
   ) async {
