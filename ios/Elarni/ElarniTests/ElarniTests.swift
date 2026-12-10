@@ -431,6 +431,25 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(try old.runtime().hideVPNIcon)
   }
 
+  func testValidateRejectsCompletelyExcludedIncludedRoutes() throws {
+    for (included, excluded) in [
+      (["10.0.0.0/8"], ["10.0.0.0/8"]),
+      (["10.0.0.0/8"], ["10.0.0.0/9", "10.128.0.0/9"]),
+      (["0.0.0.0/0", "::/0"], ["0.0.0.0/0", "::/0"]),
+    ] {
+      var covered = IOSTunnelSettings()
+      covered.includedRoutes = included
+      covered.excludedRoutes = excluded
+      XCTAssertThrowsError(try covered.validate()) { error in
+        XCTAssertEqual(error as? IOSAppError, .invalidSettings)
+      }
+    }
+    var partial = IOSTunnelSettings()
+    partial.includedRoutes = ["10.0.0.0/8"]
+    partial.excludedRoutes = ["10.0.0.0/9"]
+    XCTAssertNoThrow(try partial.validate())
+  }
+
   func testChangedIPPreferenceRequiresProviderRestart() throws {
     func plan(_ settings: TunnelRuntimeSettings, secret: String) throws -> Data {
       try JSONEncoder().encode(TunnelPlan(schemaVersion: 1, secretRef: secret, socksPort: 10890, mtu: 1500,

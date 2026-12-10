@@ -875,8 +875,15 @@ extension _ProxyCatalog on DesktopProxy {
         !settings.validPerApp ||
         !settings.validTrustedWiFi)
       throw desktopError('invalid_settings');
-    _canonicalRoutes(settings.includedRoutes);
-    _canonicalRoutes(settings.excludedRoutes);
+    final included = _canonicalRoutes(settings.includedRoutes);
+    final excluded = _canonicalRoutes(settings.excludedRoutes);
+    final baseIncluded =
+        settings.includeAllNetworks || settings.blockWithoutVPN
+        ? const ['0.0.0.0/0', '::/0']
+        : included;
+    if (!hasEffectiveUserRoutes(baseIncluded, excluded)) {
+      throw desktopError('invalid_settings');
+    }
   }
 
   List<String> _canonicalRoutes(List<String> routes) => routes

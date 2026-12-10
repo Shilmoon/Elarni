@@ -329,16 +329,20 @@ void main() {
           NetworkRoutes(included: allDefault, excluded: [], includeAll: true),
         ),
         (
-          'custom IPv4-only routes add IPv4 FakeDNS pool',
+          'custom IPv4-only routes add IPv4 FakeDNS and tunnel DNS pools',
           TunnelSettings(xrayTunEnabled: true, includedRoutes: ['10.0.0.0/8']),
           true, false,
-          NetworkRoutes(included: ['10.0.0.0/8', '198.18.0.0/15'], excluded: discovery, includeAll: false),
+          NetworkRoutes(included: ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30'], excluded: discovery, includeAll: false),
         ),
         (
-          'custom IPv6 routes on desktopCore add fc00::/18 only',
+          'custom IPv6 routes on desktopCore add IPv4 and IPv6 FakeDNS and tunnel DNS',
           TunnelSettings(xrayTunEnabled: true, includedRoutes: ['10.0.0.0/8', '2001:db8::/32']),
           true, true,
-          NetworkRoutes(included: ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', 'fc00::/18'], excluded: discovery, includeAll: false),
+          NetworkRoutes(
+            included: ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', '198.51.100.252/30', 'fc00::/18', 'fd76:6f75:7465::/126'],
+            excluded: discovery,
+            includeAll: false,
+          ),
         ),
         (
           'custom IPv6 routes on macOS add fc00::/18 and 2001:2::1/128',
@@ -350,7 +354,7 @@ void main() {
           'split default IPv4-only keeps includeAll false',
           TunnelSettings(xrayTunEnabled: true, includedRoutes: ['0.0.0.0/0']),
           true, false,
-          NetworkRoutes(included: ['0.0.0.0/0', '198.18.0.0/15'], excluded: discovery, includeAll: false),
+          NetworkRoutes(included: ['0.0.0.0/0', '198.18.0.0/15', '198.51.100.252/30'], excluded: discovery, includeAll: false),
         ),
         (
           'split default IPv6-only keeps includeAll false',
@@ -362,6 +366,59 @@ void main() {
       for (final (name, settings, desktopCore, linux, expected) in cases) {
         expect(effectiveRoutes(settings, desktopCore: desktopCore, linux: linux), expected, reason: name);
       }
+    });
+
+    test('subtracts protected FakeDNS and tunnel DNS ranges from excluded and derives IPv6 post-exclusion', () {
+      final desktop = effectiveRoutes(
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          excludedRoutes: ['fc00::/7', '198.18.0.0/15', '198.51.100.0/24', '192.168.0.0/16'],
+        ),
+        desktopCore: true,
+        linux: false,
+      )!;
+      expect(desktop.excluded, isNot(contains('198.18.0.0/15')));
+      expect(desktop.excluded, isNot(contains('fc00::/7')));
+      expect(desktop.excluded, isNot(contains('198.51.100.0/24')));
+      expect(desktop.excluded, contains('192.168.0.0/16'));
+      expect(desktop.excluded, contains('198.51.100.0/25'));
+      expect(desktop.excluded, isNot(contains('198.51.100.252/30')));
+      expect(desktop.excluded, isNot(contains('fd76:6f75:7465::/126')));
+
+      final macos = effectiveRoutes(
+        const TunnelSettings(
+          excludedRoutes: ['fc00::/7', '198.18.0.0/15', '198.51.100.0/24', '2001:2::/48'],
+        ),
+        desktopCore: false,
+        linux: false,
+      )!;
+      expect(macos.excluded, isNot(contains('198.18.0.0/15')));
+      expect(macos.excluded, isNot(contains('fc00::/7')));
+      expect(macos.excluded, isNot(contains('2001:2::/48')));
+      expect(macos.excluded, contains('198.51.100.0/24'));
+      expect(macos.excluded, contains('fd00::/8'));
+
+      final v6ExcludedDefault = effectiveRoutes(
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          excludedRoutes: ['::/0'],
+        ),
+        desktopCore: true,
+        linux: false,
+      )!;
+      expect(v6ExcludedDefault.excluded, contains('::/0'));
+
+      final v6ExcludedCustom = effectiveRoutes(
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          includedRoutes: ['10.0.0.0/8', '2001:db8::/32'],
+          excludedRoutes: ['2001:db8::/32'],
+        ),
+        desktopCore: true,
+        linux: false,
+      )!;
+      expect(v6ExcludedCustom.included, ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', '198.51.100.252/30']);
+      expect(v6ExcludedCustom.excluded, contains('2001:db8::/32'));
     });
   });
 

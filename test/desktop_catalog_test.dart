@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
 import 'support/subscription_domain.dart';
@@ -2483,5 +2484,44 @@ void main() {
     // Subsequent fetch in the active 'json' format still resolves its URL.
     await catalog.fetchFeed('feed');
     expect(fetchedURL, 'https://provider.example/old-json');
+  });
+
+  test('updateTunnelSettings rejects includedRoutes completely covered by excludedRoutes', () async {
+    Object? stored;
+    var revision = 0;
+    final proxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      catalogIO: (method, payload) async {
+        if (method == 'loadCatalog') return {'catalog': stored, 'revision': '$revision'};
+        if (method == 'saveCatalog') {
+          stored = payload['catalog'];
+          return {'revision': '${++revision}'};
+        }
+        return {};
+      },
+      platformIO: (_, _) async => {},
+    );
+    addTearDown(proxy.dispose);
+    final base = await proxy.control.tunnelSettings();
+    for (final (included, excluded) in const [
+      (['10.0.0.0/8'], ['10.0.0.0/8']),
+      (['10.0.0.0/8'], ['10.0.0.0/9', '10.128.0.0/9']),
+      (['0.0.0.0/0', '::/0'], ['0.0.0.0/0', '::/0']),
+    ]) {
+      await expectLater(
+        proxy.control.updateTunnelSettings(
+          base.copyWith(includedRoutes: included, excludedRoutes: excluded),
+        ),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'invalid_settings'),
+        ),
+      );
+    }
+    final partial = await proxy.control.updateTunnelSettings(
+      base.copyWith(includedRoutes: const ['10.0.0.0/8'], excludedRoutes: const ['10.0.0.0/9']),
+    );
+    expect(partial.includedRoutes, const ['10.0.0.0/8']);
+    expect(partial.excludedRoutes, const ['10.0.0.0/9']);
   });
 }

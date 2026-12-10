@@ -6,6 +6,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' show sha256;
 import 'awake_timeout.dart';
+import 'cidr.dart';
 import 'platform_services.dart';
 import 'domain_ffi.dart';
 import 'tunnel_channel.dart';

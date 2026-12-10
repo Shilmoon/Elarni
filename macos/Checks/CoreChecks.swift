@@ -1166,6 +1166,17 @@ struct CoreChecks {
       try expect(!carvedV6.contains { $0.destinationAddress == "fc00::" && $0.destinationNetworkPrefixLength.intValue <= 18 }, "IPv6 exclusion carved out FakeDNS")
       try expect(!carvedV6.contains { $0.destinationAddress == "2001:2::" && $0.destinationNetworkPrefixLength.intValue <= 48 }, "IPv6 exclusion carved out IPv6 DNS")
       try expect(carvedV6.contains { $0.destinationAddress == "fd00::" && $0.destinationNetworkPrefixLength.intValue == 8 }, "non-overlapping ULA remainder lost")
+      // Included routes completely covered by excludedRoutes must be rejected; partial cover succeeds.
+      for (included, excluded) in [
+        (["10.0.0.0/8"], ["10.0.0.0/8"]),
+        (["10.0.0.0/8"], ["10.0.0.0/9", "10.128.0.0/9"]),
+        (["0.0.0.0/0", "::/0"], ["0.0.0.0/0", "::/0"]),
+      ] {
+        try expect(!TunnelSettingsFactory.hasEffectiveUserRoutes(included: included, excluded: excluded), "completely covered routes reported effective")
+        let covered = try plan(settings: ["includedRoutes": included, "excludedRoutes": excluded])
+        try rejects { _ = try TunnelSettingsFactory.make(plan: covered, excludedEndpointAddresses: ["203.0.113.1"]) }
+      }
+      try expect(TunnelSettingsFactory.hasEffectiveUserRoutes(included: ["10.0.0.0/8"], excluded: ["10.0.0.0/9"]), "partial cover rejected")
       for family in ["ipv4", "ipv6"] {
         let one = try TunnelSettingsFactory.make(plan: plan(settings: ["preferredIP": family]), excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"])
         try expect(one.ipv4Settings != nil && one.ipv6Settings != nil, "preferred family still routes both families")

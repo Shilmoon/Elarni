@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows, Linux, macOS, and iOS: protect FakeDNS (`198.18.0.0/15`, `fc00::/18`) and desktop tunnel DNS (`198.51.100.252/30`, `fd76:6f75:7465::/126`) routes from `excludedRoutes` on Windows/Linux, compute IPv6 routing from post-exclusion user routes, mirror those protected ranges in Desktop "Check a site", and reject settings whose `includedRoutes` are completely covered by `excludedRoutes` across Go, Desktop, macOS, and iOS.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

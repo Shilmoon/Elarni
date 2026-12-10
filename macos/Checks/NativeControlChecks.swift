@@ -113,6 +113,24 @@ struct NativeControlChecks {
       _ = try AppTunnelSettings(arguments: ["excludedRoutes": ["ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/\(prefix)"]], base: .defaults)
     }
     print("PASS non-byte-aligned CIDR routes canonicalize without trapping")
+    for (included, excluded) in [
+      (["10.0.0.0/8"], ["10.0.0.0/8"]),
+      (["10.0.0.0/8"], ["10.0.0.0/9", "10.128.0.0/9"]),
+      (["0.0.0.0/0", "::/0"], ["0.0.0.0/0", "::/0"]),
+    ] {
+      do {
+        _ = try AppTunnelSettings(arguments: ["includedRoutes": included, "excludedRoutes": excluded], base: .defaults)
+        throw Failure(message: "completely excluded routes were accepted: \(included) minus \(excluded)")
+      } catch RunnerTunnelError.invalidSettings {}
+    }
+    let partialRoutes = try AppTunnelSettings(arguments: [
+      "includedRoutes": ["10.0.0.0/8"],
+      "excludedRoutes": ["10.0.0.0/9"],
+    ], base: .defaults)
+    guard partialRoutes.includedRoutes == ["10.0.0.0/8"], partialRoutes.excludedRoutes == ["10.0.0.0/9"] else {
+      throw Failure(message: "partially excluded routes were altered or rejected")
+    }
+    print("PASS macOS settings reject completely covered includedRoutes and accept partial cover")
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])
       throw Failure(message: "a routing link without a selected server was accepted")

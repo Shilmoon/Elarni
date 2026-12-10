@@ -143,6 +143,26 @@ enum TunnelSettingsFactory {
     return result
   }
 
+  /// Whether subtracting `excluded` from `included` (or the dual-stack defaults when `included`
+  /// is empty) leaves at least one effective user route.
+  static func hasEffectiveUserRoutes(included: [String], excluded: [String]) -> Bool {
+    let base = included.isEmpty ? ["0.0.0.0/0", "::/0"] : included
+    let parsedIncluded = base.compactMap(CIDR.init(parsing:))
+    let parsedExcluded = excluded.compactMap(CIDR.init(parsing:))
+    guard parsedIncluded.count == base.count, !parsedIncluded.isEmpty,
+          parsedExcluded.count == excluded.count else { return false }
+    func hasRemainder(_ prefix: CIDR, from start: Int) -> Bool {
+      for index in start..<parsedExcluded.count {
+        let removed = parsedExcluded[index]
+        guard prefix.overlaps(removed) else { continue }
+        if removed.covers(prefix) { return false }
+        return prefix.subtracting(removed).contains { hasRemainder($0, from: index + 1) }
+      }
+      return true
+    }
+    return parsedIncluded.contains { hasRemainder($0, from: 0) }
+  }
+
   private static func covers(_ outer: String, _ inner: String) -> Bool {
     guard let a = CIDR(parsing: outer), let b = CIDR(parsing: inner) else { return false }
     return a.covers(b)
@@ -153,6 +173,9 @@ enum TunnelSettingsFactory {
     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "192.0.2.1")
     settings.mtu = NSNumber(value: plan.mtu)
     let runtime = plan.runtimeSettings
+    guard Self.hasEffectiveUserRoutes(included: runtime.includedRoutes, excluded: runtime.excludedRoutes) else {
+      throw SettingsError.noEffectiveRoutes
+    }
     let discovery = keepDiscovery ? [] : discoveryRoutes
     let included = routed(runtime.includedRoutes)
     let ipv4Included = included.compactMap(ipv4Route)
@@ -233,4 +256,4 @@ enum TunnelSettingsFactory {
   }
 }
 
-enum SettingsError: Error { case missingEndpointExclusion, noReachableDNS }
+enum SettingsError: Error { case missingEndpointExclusion, noReachableDNS, noEffectiveRoutes }

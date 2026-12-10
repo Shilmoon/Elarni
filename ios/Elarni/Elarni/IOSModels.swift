@@ -357,6 +357,7 @@ struct IOSTunnelSettings: Codable, Equatable {
           fragmentPackets == "tlshello" || range(fragmentPackets, low: 1, high: 65535),
           range(fragmentLength, low: 1, high: 65535), range(fragmentInterval, low: 0, high: 1000),
           includedRoutes.allSatisfy(Self.validCIDR), excludedRoutes.allSatisfy(Self.validCIDR),
+          TunnelSettingsFactory.hasEffectiveUserRoutes(included: includedRoutes, excluded: excludedRoutes),
           (trustedWiFiNetworks ?? []).count <= 64,
           (trustedWiFiNetworks ?? []).allSatisfy({ (1...32).contains($0.utf8.count) &&
             $0.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) }),
