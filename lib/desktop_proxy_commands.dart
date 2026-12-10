@@ -1179,7 +1179,7 @@ extension _ProxyCommands on DesktopProxy {
         },
         _ => candidate.routingSnapshot(),
       };
-    }, subscriptionRefresh: method == 'refreshSubscription');
+    }, subscriptionRefresh: method == 'refreshSubscription', automatic: automatic);
     final CatalogMap result;
     try {
       result = await publication;

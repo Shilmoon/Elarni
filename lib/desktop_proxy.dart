@@ -37,6 +37,7 @@ final class DesktopProxy {
     DesktopRequest? catalogIO,
     DesktopRequest? platformIO,
     DesktopRequest? domainIO,
+    DomainRequest? domainSync,
     Future<String> Function(Future<String> Function(Uint8List))? cameraScan,
     void Function()? cancelCamera,
     Future<bool> Function(String prompt)? confirmLink,
@@ -64,6 +65,7 @@ final class DesktopProxy {
        _catalogIO = catalogIO,
        _platformIO = platformIO,
        _domainIO = domainIO,
+       _domainSync = domainSync,
        _cameraScan = cameraScan,
        _cancelCamera = cancelCamera,
        _confirmLink = confirmLink,
@@ -111,6 +113,7 @@ final class DesktopProxy {
   ]) => _invoke(method, arguments);
   final Future<Process> Function(String) _startProcess;
   final DesktopRequest? _catalogIO, _platformIO, _domainIO;
+  final DomainRequest? _domainSync;
   final Future<String> Function(Future<String> Function(Uint8List))?
   _cameraScan;
   final void Function()? _cancelCamera;
