@@ -1792,18 +1792,8 @@ final class SubscriptionStore {
 
   func normalizeClientInput(_ text: String) throws -> (text: String, name: String?, shareLink: String?, kind: String?) {
     guard text.utf8.count <= Self.maxFeedBytes else { throw SubscriptionError.feedTooLarge }
-    let data = try JSONSerialization.data(withJSONObject: ["apiVersion": 1,
-      "method": "normalizeClientInput", "payload": ["text": text]])
-    guard let request = String(data: data, encoding: .utf8), let pointer = strdup(request) else {
-      throw SubscriptionError.invalidFeed
-    }
-    defer { free(pointer) }
-    guard let response = CGoInvoke(pointer) else { throw SubscriptionError.invalidFeed }
-    defer { CGoFree(response) }
-    guard let bytes = String(cString: response).data(using: .utf8),
-          let envelope = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-          envelope["success"] as? Bool == true,
-          let value = envelope["data"] as? [String: Any], let content = value["text"] as? String else {
+    guard let value = try? RoutingDomainDecoder.request("normalizeClientInput", payload: ["text": text]),
+          let content = value["text"] as? String else {
       throw SubscriptionError.invalidFeed
     }
     return (content, value["name"] as? String, value["shareLink"] as? String, value["kind"] as? String)
@@ -1832,16 +1822,10 @@ final class SubscriptionStore {
     }
     var payload: [String: Any] = ["text": text, "sourceURL": sourceURL ?? ""]
     if let headers { payload["headers"] = headers }
-    let request: [String: Any] = ["apiVersion": 1, "method": "importClientProfiles", "payload": payload]
-    let requestData = try JSONSerialization.data(withJSONObject: request)
-    guard let requestText = String(data: requestData, encoding: .utf8),
-          let pointer = strdup(requestText) else { throw SubscriptionError.invalidFeed }
-    defer { free(pointer) }
-    guard let responsePointer = CGoInvoke(pointer) else { throw SubscriptionError.invalidFeed }
-    defer { CGoFree(responsePointer) }
-    let response = String(cString: responsePointer)
-    guard let responseData = response.data(using: .utf8),
-          let envelope = try JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+    let envelope: [String: Any]
+    do {
+      envelope = try SubscriptionFeedFetcher.invokeEnvelope("importClientProfiles", payload)
+    } catch {
       throw SubscriptionError.invalidFeed
     }
     guard envelope["success"] as? Bool == true else {

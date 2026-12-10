@@ -99,7 +99,12 @@ struct FeedResponse {
   var formatLinks: [String: String] = [:]
 }
 enum SubscriptionFeedFetcher {
-  static func invokeEnvelope(_ method: String, _ payload: [String: Any]) throws -> [String: Any] {
+#if !os(iOS)
+  fileprivate static let fetchSlotGate = ProbeProcess.SlotGate(limit: 32)
+#endif
+
+  static func invokeEnvelope(_ method: String, _ payload: [String: Any], timeout: Int = 30) throws -> [String: Any] {
+#if os(iOS)
     let data = try JSONSerialization.data(withJSONObject: ["apiVersion": 1, "method": method, "payload": payload])
     guard let text = String(data: data, encoding: .utf8), let pointer = strdup(text) else { throw SubscriptionError.invalidFeed }
     defer { free(pointer) }
@@ -108,13 +113,39 @@ enum SubscriptionFeedFetcher {
     guard let bytes = String(cString: response).data(using: .utf8),
           let envelope = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { throw SubscriptionError.fetchFailed }
     return envelope
+#else
+    do {
+      return try ProbeProcess.invokeEnvelopeSync(method: method, payload: payload, timeout: timeout)
+    } catch {
+      throw SubscriptionError.fetchFailed
+    }
+#endif
   }
+
+#if !os(iOS)
+  static func invokeEnvelopeAsync(_ method: String, _ payload: [String: Any], timeout: Int = 30) async throws -> [String: Any] {
+    do {
+      return try await ProbeProcess.invokeEnvelope(method: method, payload: payload, timeout: timeout)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      throw SubscriptionError.fetchFailed
+    }
+  }
+
+  static func invokeAsync(_ method: String, _ payload: [String: Any], timeout: Int = 30) async throws -> [String: Any] {
+    let envelope = try await invokeEnvelopeAsync(method, payload, timeout: timeout)
+    guard envelope["success"] as? Bool == true else { throw error(from: envelope) }
+    guard let result = envelope["data"] as? [String: Any] else { throw SubscriptionError.fetchFailed }
+    return result
+  }
+#endif
 
   static func error(from envelope: [String: Any]) -> Error {
     switch envelope["error"] as? String {
     case "hwid_limit": return SubscriptionError.hwidLimit
     case "hwid_required": return SubscriptionError.hwidRequired
-    case "invalid_target", "invalid_fetch_options": return SubscriptionError.invalidURL
+    case "invalid_target", "invalid_fetch_options", "invalid_settings": return SubscriptionError.invalidURL
     case "input_too_large": return SubscriptionError.feedTooLarge
     case "invalid_feed": return SubscriptionError.invalidFeed
     case "canceled", "fetch_cancelled": return CancellationError()
@@ -183,6 +214,7 @@ enum SubscriptionFeedFetcher {
 
   /// Runs one fetch method under its own operation, which a cancelled task cancels in the core.
   private static func run(_ method: String, _ request: [String: Any]) async throws -> [String: Any] {
+#if os(iOS)
     let id = UUID().uuidString.lowercased()
     _ = try invoke("prepareFetch", ["operationId": id])
     defer { _ = try? invoke("releaseFetch", ["operationId": id]) }
@@ -197,6 +229,14 @@ enum SubscriptionFeedFetcher {
     } onCancel: {
       _ = try? invoke("cancelFetch", ["operationId": id])
     }
+#else
+    guard fetchSlotGate.acquire() else { throw SubscriptionError.fetchFailed }
+    defer { fetchSlotGate.release() }
+    try Task.checkCancellation()
+    let result = try await invokeAsync(method, request, timeout: 35)
+    try Task.checkCancellation()
+    return result
+#endif
   }
 }
 /// The ETag and Last-Modified a server sent with a stored geofile.
@@ -229,6 +269,7 @@ enum RoutingResourceFetcher {
 
   /// Prepares routing assets in the core under a cancellable fetch operation (420 s budget).
   static func prepareRoutingAssets(_ request: [String: Any]) async throws -> [String: Any] {
+#if os(iOS)
     let id = UUID().uuidString.lowercased()
     var arguments = request
     arguments["operationId"] = id
@@ -246,6 +287,16 @@ enum RoutingResourceFetcher {
     } onCancel: {
       _ = try? SubscriptionFeedFetcher.invoke("cancelFetch", ["operationId": id])
     }
+#else
+    guard SubscriptionFeedFetcher.fetchSlotGate.acquire() else { throw SubscriptionError.fetchFailed }
+    defer { SubscriptionFeedFetcher.fetchSlotGate.release() }
+    var arguments = request
+    arguments["resourceKind"] = "routingAssets"
+    try Task.checkCancellation()
+    let envelope = try await SubscriptionFeedFetcher.invokeEnvelopeAsync("prepareRoutingAssets", arguments, timeout: 430)
+    try Task.checkCancellation()
+    return try decodeRoutingAssetsResponse(envelope)
+#endif
   }
 
   /// Removes unreferenced 64-hex (and, when enabled, legacy UUID) asset directories in the core.
@@ -291,6 +342,7 @@ enum RoutingResourceFetcher {
 
   private static func fetchResource(_ url: URL, kind: String, approvedChain: [String], stored: GeofileValidators?,
     destination: URL?) async throws -> [String: Any] {
+#if os(iOS)
     let id = UUID().uuidString.lowercased()
     var request: [String: Any] = ["operationId": id, "url": url.absoluteString, "resourceKind": kind,
       "approvedChain": approvedChain, "etag": stored?.etag ?? "", "lastModified": stored?.lastModified ?? ""]
@@ -311,5 +363,22 @@ enum RoutingResourceFetcher {
     } onCancel: {
       _ = try? SubscriptionFeedFetcher.invoke("cancelFetch", ["operationId": id])
     }
+#else
+    guard SubscriptionFeedFetcher.fetchSlotGate.acquire() else { throw SubscriptionError.fetchFailed }
+    defer { SubscriptionFeedFetcher.fetchSlotGate.release() }
+    var request: [String: Any] = ["url": url.absoluteString, "resourceKind": kind,
+      "approvedChain": approvedChain, "etag": stored?.etag ?? "", "lastModified": stored?.lastModified ?? ""]
+    if let destination { request["destination"] = destination.path }
+    let timeout = kind == "geofile" ? 190 : 35
+    try Task.checkCancellation()
+    let result = try await SubscriptionFeedFetcher.invokeAsync("fetchResource", request, timeout: timeout)
+    try Task.checkCancellation()
+    if let warning = result["warning"] as? [String: Any],
+       let codes = warning["riskCodes"] as? [String], let chain = warning["chain"] as? [String] {
+      throw SubscriptionApprovalRequirement(riskCodes: codes.compactMap(SubscriptionRiskCode.init(rawValue:)), candidateChain: chain,
+        destinations: warning["destinations"] as? [String] ?? [])
+    }
+    return result
+#endif
   }
 }

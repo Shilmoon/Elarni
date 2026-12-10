@@ -326,7 +326,7 @@ final class TunnelMethodChannel {
             case "inboundCredentials":
               result(try self.settingsStore.current.inboundCredentialRef.map { try self.subscriptionStore().inboundCredentials(ref: $0) } ?? [:])
             case "systemInfo":
-              result(Self.systemInfo())
+              result(await Self.systemInfo())
             case "setLaunchAtLogin":
               guard let enabled = try Self.arguments(call)["enabled"] as? Bool else {
                 throw RunnerTunnelError.invalidSettings
@@ -340,13 +340,13 @@ final class TunnelMethodChannel {
                 } else if service.status != .notRegistered {
                   try await service.unregister()
                 }
-                result(Self.systemInfo())
+                result(await Self.systemInfo())
               } catch {
                 let failure = error as NSError
                 result(FlutterError(
                   code: "login_registration_failed",
                   message: "macOS could not update launch at login (\(failure.domain): \(failure.code)).",
-                  details: Self.systemInfo()
+                  details: await Self.systemInfo()
                 ))
               }
             case "routeTable":
@@ -359,9 +359,7 @@ final class TunnelMethodChannel {
                 throw RunnerTunnelError.invalidSettings
               }
               let apps = arguments["apps"] as? [String] ?? []
-              result(try await Task.detached {
-                try SubscriptionFeedFetcher.invoke("checkProcessRules", ["rules": rules, "apps": apps])
-              }.value)
+              result(try await SubscriptionFeedFetcher.invokeAsync("checkProcessRules", ["rules": rules, "apps": apps]))
             case "updateTunnelSettings":
               let settings = try AppTunnelSettings(arguments: Self.arguments(call), base: self.settingsStore.current)
               let applied = try await self.apply(settings: settings)
@@ -498,7 +496,8 @@ final class TunnelMethodChannel {
               guard let password = try Self.arguments(call)["password"] as? String else { throw SubscriptionError.invalidFeed }
               // Subscriptions a backup may not hold are left out; the result names them.
               let backup = try self.subscriptionStore().backupCatalog()
-              let sealed = try Self.invokeLibXray(method: "sealCatalogBackup", payload: ["catalog": backup.document, "password": password])
+              let sealed = try await Self.invokeCore(method: "sealCatalogBackup",
+                payload: ["catalog": backup.document, "password": password], timeout: 60)
               guard let text = sealed["text"] as? String else { throw SubscriptionError.invalidFeed }
               if (call.arguments as? [String: Any])?["headless"] as? Bool == true {
                 result(["text": text, "excluded": backup.excluded])
@@ -516,8 +515,8 @@ final class TunnelMethodChannel {
                       content.utf8.count <= 12 * 1024 * 1024 else { throw SubscriptionError.invalidFeed }
                 text = content
               } else { text = try CatalogBackupFile.open() }
-              let opened = try Self.invokeLibXray(method: "openCatalogBackup",
-                payload: ["text": text, "password": password])
+              let opened = try await Self.invokeCore(method: "openCatalogBackup",
+                payload: ["text": text, "password": password], timeout: 60)
               guard let payload = opened["catalog"] as? [String: Any] else { throw SubscriptionError.invalidFeed }
               let disabled = AutomationConfiguration()
               let disabledData = try JSONEncoder().encode(disabled)
@@ -565,7 +564,7 @@ final class TunnelMethodChannel {
               let args = try Self.arguments(call)
               guard let id = args["id"] as? String else { throw SubscriptionError.notFound }
               let text = try self.subscriptionStore().sharingText(id: id, subscription: args["subscription"] as? Bool == true)
-              var shared = try Self.invokeLibXray(method: "clientQR", payload: ["text": text])
+              var shared = try await Self.invokeCore(method: "clientQR", payload: ["text": text])
               shared["text"] = text
               result(shared)
             // A local group has no subscription link; its servers share as links. Flutter words a refusal
@@ -585,7 +584,7 @@ final class TunnelMethodChannel {
               }
             case "qrCode":
               guard let text = try Self.arguments(call)["text"] as? String, !text.isEmpty else { throw SubscriptionError.invalidFeed }
-              result(try Self.invokeLibXray(method: "clientQR", payload: ["text": text]))
+              result(try await Self.invokeCore(method: "clientQR", payload: ["text": text]))
             // Showing a server's config is subject to the same provider limits as sharing it.
             case "nodeConfig":
               guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
@@ -1852,7 +1851,7 @@ final class TunnelMethodChannel {
     if let validatePlanOverride { try await validatePlanOverride(plan); return }
     guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any],
           let reference = object["secretRef"] as? String,
-          let executable = Bundle.main.url(forAuxiliaryExecutable: "elarni-core") else {
+          let executable = ProbeProcess.executableURL() else {
       throw RunnerTunnelError.invalidSettings
     }
     let store = try subscriptionStore()
@@ -1950,7 +1949,18 @@ final class TunnelMethodChannel {
     }
   }
 
-  nonisolated private static func systemInfo() -> [String: Any] {
+  private nonisolated static let coreVersionLock = NSLock()
+  private nonisolated(unsafe) static var cachedCoreVersion: String?
+
+  nonisolated private static func coreVersion() async -> String? {
+    if let cached = coreVersionLock.withLock({ cachedCoreVersion }) { return cached }
+    guard let version = (try? await SubscriptionFeedFetcher.invokeAsync("xrayVersion", [:], timeout: 10))?["version"] as? String,
+          !version.isEmpty else { return nil }
+    coreVersionLock.withLock { cachedCoreVersion = version }
+    return version
+  }
+
+  nonisolated private static func systemInfo() async -> [String: Any] {
     let process = ProcessInfo.processInfo
     let loginStatus: String
     switch SMAppService.mainApp.status {
@@ -1976,7 +1986,7 @@ final class TunnelMethodChannel {
       "launchAtLoginStatus": loginStatus,
     ]
     if let version = bundleVersion { info["appVersion"] = version }
-    if let version = (try? SubscriptionFeedFetcher.invoke("xrayVersion", [:]))?["version"] as? String { info["coreVersion"] = version }
+    if let version = await coreVersion() { info["coreVersion"] = version }
     return info
   }
 

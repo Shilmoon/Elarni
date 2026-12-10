@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- macOS: unlinked `libXray.a` and `libelarni_shadowquic.a` from the `Elarni` GUI process (while keeping them in `ElarniPacketTunnel.appex`), porting `normalizeClientInput` to Rust `elarni-domain`, moving `freePort` to POSIX socket binding, and routing remaining one-shot native calls through the bundled `elarni-core` helper to eliminate Go runtime startup memory, idle threads, and ~48 MB of GUI binary size.
+
 ### Fixed
 
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).

@@ -31,6 +31,10 @@ struct NativeControlChecks {
   }
 
   static func main() async {
+    if CommandLine.arguments.count > 1 {
+      let core = URL(fileURLWithPath: CommandLine.arguments[1])
+      ProbeProcess.setExecutableResolver { core }
+    }
     DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
       fputs("FAIL [\(currentCheck)] native control checks timed out\n", stderr)
       exit(1)
@@ -3075,8 +3079,8 @@ struct NativeControlChecks {
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
     let password = "per-app-restore-check"
     let document = try elsewhere.backupCatalog().document
-    func sealed(_ document: [String: Any]) throws -> String {
-      try TunnelMethodChannel.invokeLibXray(method: "sealCatalogBackup", payload: ["catalog": document, "password": password])["text"] as! String
+    func sealed(_ document: [String: Any]) async throws -> String {
+      try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": document, "password": password])["text"] as! String
     }
 
     // A restore that fails leaves the settings as they were: here the Mac refuses a group choice the
@@ -3090,7 +3094,7 @@ struct NativeControlChecks {
     let before = store.snapshot() as NSDictionary
     do {
       _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true,
-        "content": try sealed(refused)])
+        "content": try await sealed(refused)])
       throw Failure(message: "the Mac restored a backup with a group choice its server does not offer")
     } catch let failure as Failure where failure.message.hasPrefix("restoreCatalogBackup: ") {}
     guard try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [app: "node:\(selected.node)"],
@@ -3099,7 +3103,7 @@ struct NativeControlChecks {
     }
 
     _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true,
-      "content": try sealed(document)])
+      "content": try await sealed(document)])
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
     let restoredNodes = groups.count == 1 ? groups[0]["nodes"] as? [[String: Any]] ?? [] : []
     let restored = restoredNodes.count == 1 ? restoredNodes[0]["id"] as? String : nil
@@ -3152,7 +3156,7 @@ struct NativeControlChecks {
       throw Failure(message: "a headless delete changed the per-app targets")
     }
     let password = "per-app-restore-fallback-check"
-    let sealed = try TunnelMethodChannel.invokeLibXray(method: "sealCatalogBackup",
+    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup",
       payload: ["catalog": try elsewhere.backupCatalog().document, "password": password])["text"] as! String
     _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": sealed])
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
@@ -3208,7 +3212,7 @@ struct NativeControlChecks {
     document["subscriptions"] = sources
     document["selectedNodeId"] = nodes[0]["id"]
     let password = "per-app-restore-hidden-check"
-    let sealed = try TunnelMethodChannel.invokeLibXray(method: "sealCatalogBackup",
+    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup",
       payload: ["catalog": document, "password": password])["text"] as! String
     do {
       _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": sealed])

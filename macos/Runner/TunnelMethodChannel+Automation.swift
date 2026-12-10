@@ -729,37 +729,29 @@ extension TunnelMethodChannel {
   }
 
   typealias NativeProbeResult = (delay: Double, delays: [Double], diagnostics: [String: Any])
+  private nonisolated static let probeSlotGate = ProbeProcess.SlotGate(limit: 32)
 
   nonisolated static func automaticNativeProbe(_ payload: [String: Any]) async throws -> NativeProbeResult {
-    let id = UUID().uuidString.lowercased()
-    // A sampled probe's warm-up and samples keep the timeout each; the operation gets their sum.
-    var prepare: [String: Any] = ["operationId": id, "timeout": 5]
-    if let samples = payload["samples"] as? Int { prepare["samples"] = samples }
-    _ = try invokeLibXray(method: "prepareProbe", payload: prepare)
-    defer { _ = try? invokeLibXray(method: "releaseProbe", payload: ["operationId": id]) }
+    guard probeSlotGate.acquire() else { throw RunnerTunnelError.pingFailure }
+    defer { probeSlotGate.release() }
     var request = payload
-    request["operationId"] = id
+    request.removeValue(forKey: "operationId")
     request["timeout"] = 5
-    let arguments = request
-    return try await withTaskCancellationHandler {
-      try Task.checkCancellation()
-      let response: [String: Any]
-      do {
-        response = try await Task.detached { try invokeLibXray(method: "ping", payload: arguments) }.value
-      } catch let failure as RunnerProbeFailure {
-        if ["pending", "failed"].contains(failure.details["cleanupState"] as? String ?? "") {
-          throw AutomationFailure.quarantine
-        }
-        throw failure
+    try Task.checkCancellation()
+    let response: [String: Any]
+    do {
+      response = try await invokeCore(method: "ping", payload: request)
+    } catch let failure as RunnerProbeFailure {
+      if ["pending", "failed"].contains(failure.details["cleanupState"] as? String ?? "") {
+        throw AutomationFailure.quarantine
       }
-      try Task.checkCancellation()
-      guard let delay = response["delay"] as? NSNumber, delay.doubleValue >= 0,
-            delay.doubleValue < 5000 else { throw AutomationFailure.endpointFailure }
-      let delays = (response["delays"] as? [NSNumber] ?? []).map(\.doubleValue)
-      return (delay.doubleValue, delays, sanitizedProbeDiagnostics(response["diagnostics"]) ?? [:])
-    } onCancel: {
-      _ = try? invokeLibXray(method: "cancelProbe", payload: ["operationId": id])
+      throw failure
     }
+    try Task.checkCancellation()
+    guard let delay = response["delay"] as? NSNumber, delay.doubleValue >= 0,
+          delay.doubleValue < 5000 else { throw AutomationFailure.endpointFailure }
+    let delays = (response["delays"] as? [NSNumber] ?? []).map(\.doubleValue)
+    return (delay.doubleValue, delays, sanitizedProbeDiagnostics(response["diagnostics"]) ?? [:])
   }
 
   /// One transfer check over `AutomationConfiguration.transferTargets` on the probe path `payload` names
@@ -767,25 +759,23 @@ extension TunnelMethodChannel {
   nonisolated private static func automaticTransfer(_ payload: [String: Any]) async throws -> String {
     var verdicts: [String] = []
     for url in AutomationConfiguration.transferTargets where !verdicts.contains("ok") {
-      let id = UUID().uuidString.lowercased()
       var request = payload
-      request["operationId"] = id
+      request.removeValue(forKey: "operationId")
       request["url"] = url
       request["method"] = "GET"
       request["timeout"] = 8
       request["transfer"] = true
       if let idle = AutomationConfiguration.transferIdleMs { request["transferIdleMs"] = idle }
-      let arguments = request
+      // A check that got no probe slot (all of them busy) did not run either.
+      guard probeSlotGate.acquire() else {
+        verdicts.append("inconclusive")
+        try Task.checkCancellation()
+        continue
+      }
       do {
-        // A check that got no probe slot (all of them busy) did not run either.
-        _ = try invokeLibXray(method: "prepareProbe", payload: ["operationId": id, "timeout": 8, "transfer": true])
-        defer { _ = try? invokeLibXray(method: "releaseProbe", payload: ["operationId": id]) }
-        let response = try await withTaskCancellationHandler {
-          try Task.checkCancellation()
-          return try await Task.detached { try invokeLibXray(method: "ping", payload: arguments) }.value
-        } onCancel: {
-          _ = try? invokeLibXray(method: "cancelProbe", payload: ["operationId": id])
-        }
+        defer { probeSlotGate.release() }
+        try Task.checkCancellation()
+        let response = try await invokeCore(method: "ping", payload: request)
         verdicts.append(response["verdict"] as? String ?? "inconclusive")
       } catch let failure as RunnerProbeFailure {
         if ["pending", "failed"].contains(failure.details["cleanupState"] as? String ?? "") {
