@@ -127,7 +127,7 @@ final class IOSVPNController {
     updateStatus()
   }
 
-  private func updateStatus() {
+  func updateStatus() {
     let wasActive = active, wasStatus = status
     status = manager?.connection.status ?? .disconnected
     connectedAt = manager?.connection.connectedDate

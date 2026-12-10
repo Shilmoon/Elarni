@@ -1663,6 +1663,93 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.vpn.savedPlan, savedPlanBefore)
   }
 
+  // R1-1: saveSettings rechecks connection state after makePlan suspends so an On Demand transition
+  // from waiting to connected reconnects with the new plan (keeping On Demand and savedPlan) and a
+  // transition to connecting aborts with .busy without stopping or disarming anything.
+  func testSaveSettingsRechecksStateWhenOnDemandConnectsDuringMakePlan() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let original = model.settings
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#SaveSuspend%20Node")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var base = original; base.onDemandEnabled = true; base.includeAllNetworks = false; base.connectOnUntrustedWiFi = false
+    if base != model.settings { try await model.saveSettings(base) }
+    let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: node.id))
+    tunnel.session.fixtureStatus = .disconnected
+    tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    model.vpn.manager = tunnel; model.vpn.allowSimulatorConnect = true
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
+
+    let server = try IOSAssetFixtureServer { _ in .data(fixtureGeosite(category: "TEST", count: 1)) }
+    let profile = #"{"Name":"SaveSuspendProfile","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#
+    addTeardownBlock { @MainActor in
+      server.stop()
+      model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
+      if model.settings != original { try? await model.saveSettings(original) }
+      try? await model.delete(group)
+      model.reload()
+      for routing in model.routingProfiles where routing.name == "SaveSuspendProfile" {
+        try? await model.editRouting { _ = try $0.delete(id: routing.id) }
+      }
+    }
+
+    // 1. On Demand transitions from waiting (.disconnected) to .connected while makePlan suspends.
+    try model.store?.routing.importProvider(profile, subscriptionID: group.id)
+    var suspendedCount = 0
+    model.store?.routing.prepareRoutingAssets = { req in
+      let prepared = try await server.prepare(req)
+      await MainActor.run {
+        suspendedCount += 1
+        tunnel.session.fixtureStatus = .connected
+      }
+      try await model.vpn.refreshProvider()
+      return prepared
+    }
+    let stopsBefore = tunnel.session.stops, startsBefore = tunnel.session.starts
+    var changed = base; changed.disconnectOnSleep.toggle()
+    try await model.saveSettings(changed)
+    XCTAssertEqual(suspendedCount, 1, "makePlan did not suspend in prepareRoutingAssets")
+    XCTAssertEqual(model.settings, changed)
+    XCTAssertTrue(model.vpn.connected, "saveSettings left tunnel disconnected after On Demand connected mid-save")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "saveSettings erased On Demand after waiting-to-connected transition")
+    XCTAssertEqual(tunnel.session.stops, stopsBefore + 1)
+    XCTAssertEqual(tunnel.session.starts, startsBefore + 1)
+    let expectedPlan = try await model.makePlan(nodeID: node.id)
+    XCTAssertEqual(model.vpn.savedPlan, expectedPlan, "saveSettings erased or failed to persist new plan")
+
+    // 2. On Demand transitions from waiting (.disconnected) to .connecting while makePlan suspends -> .busy, untouched.
+    tunnel.session.fixtureStatus = .disconnected
+    tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    try await model.vpn.refreshProvider()
+    try model.store?.routing.importProvider(
+      profile.replacingOccurrences(of: "geosite.dat", with: "geosite2.dat"),
+      subscriptionID: group.id)
+    model.store?.routing.prepareRoutingAssets = { req in
+      let prepared = try await server.prepare(req)
+      await MainActor.run {
+        suspendedCount += 1
+        tunnel.session.fixtureStatus = .connecting
+      }
+      try await model.vpn.refreshProvider()
+      return prepared
+    }
+    let stopsBeforeBusy = tunnel.session.stops, savedBeforeBusy = model.vpn.savedPlan
+    var changed2 = changed; changed2.disconnectOnSleep.toggle()
+    do {
+      try await model.saveSettings(changed2)
+      XCTFail("saveSettings succeeded while tunnel transitioned to connecting")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .busy)
+    }
+    XCTAssertEqual(suspendedCount, 2)
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeBusy, "busy saveSettings stopped connecting tunnel")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "busy saveSettings disarmed On Demand")
+    XCTAssertEqual(model.vpn.savedPlan, savedBeforeBusy, "busy saveSettings erased savedPlan")
+    XCTAssertEqual(model.settings, changed)
+  }
+
   // #6: Crashed core (reasserting + protectedFailure, !bridgeLost) live-restarts up to 2x/10m when Recovery is off
   // (including under Kill Switch), skips quarantined/bridgeLost/reconciliation/Recovery-on, and connect() recovers it.
   func testStoppedCoreLiveRestartsWithinBudgetAndConnectRecoversFailedProvider() async throws {
@@ -1745,6 +1832,82 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(tunnel.session.switches, switchesBeforeSkips)
   }
 
+  // R1-3: On live-switch error during failed-core connect(), a "restored" reply with the previous plan B's
+  // digest must not persist candidate plan A; connect() must fall through to disconnect+connect.
+  func testExplicitConnectDoesNotPersistCandidatePlanOnRestoredOtherDigest() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Candidate%20A\nsocks://127.0.0.1:1081#Saved%20B")
+    let nodeA = try XCTUnwrap(group.nodes.first), nodeB = try XCTUnwrap(group.nodes.last)
+    try await model.select(nodeA)
+    var recoveryOff = originalPrefs; recoveryOff.automation.enabled = false
+    try model.savePreferences(recoveryOff)
+    var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
+    if strict != model.settings { try await model.saveSettings(strict) }
+    let planA = try await model.makePlan(nodeID: nodeA.id)
+    let planB = try await model.makePlan(nodeID: nodeB.id)
+    let digestA = IOSAppModel.planDigest(planA), digestB = IOSAppModel.planDigest(planB)
+    XCTAssertNotEqual(digestA, digestB)
+    XCTAssertTrue(IOSVPNController.canSwitchLive(from: planB, to: planA))
+
+    let tunnel = FixtureTunnel(plan: planB)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    model.vpn.manager = tunnel
+    addTeardownBlock { @MainActor in
+      model.vpn.allowSimulatorConnect = false
+      await model.disconnect(); model.vpn.manager = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      try? await model.delete(group)
+    }
+
+    func prepareRestoredFailure(runningDigest: String) async throws {
+      tunnel.setPlan(planB)
+      (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+      tunnel.session.running = runningDigest
+      tunnel.session.reply = "restored"
+      tunnel.session.bridgeLost = false
+      tunnel.session.fixtureStatus = .reasserting
+      tunnel.session.providerState = "protectedFailure"
+      tunnel.session.onSwitchCount = { _ in
+        tunnel.session.providerState = "connected"
+        tunnel.session.fixtureStatus = .connected
+      }
+      try await model.vpn.refreshProvider()
+      XCTAssertTrue(model.vpn.status == .reasserting && model.vpn.failed)
+    }
+
+    // 1. Provider replies "restored" and becomes healthy with B's digest: A must never be persisted on that evidence.
+    model.vpn.allowSimulatorConnect = false
+    try await prepareRestoredFailure(runningDigest: digestB)
+    let switches1 = tunnel.session.switches, stops1 = tunnel.session.stops
+    await model.connect()
+    XCTAssertEqual(tunnel.session.switches, switches1 + 1)
+    XCTAssertEqual(tunnel.session.stops, stops1 + 1, "connect() accepted rolled-back B digest instead of falling through")
+    XCTAssertEqual(model.vpn.savedPlan, planB, "connect() persisted candidate plan A on restored B digest evidence")
+
+    // 2. With simulator connect allowed, connect() falls through to disconnect+connect and starts A fresh.
+    model.vpn.allowSimulatorConnect = true
+    try await prepareRestoredFailure(runningDigest: digestB)
+    let switches2 = tunnel.session.switches, stops2 = tunnel.session.stops, starts2 = tunnel.session.starts
+    await model.connect()
+    XCTAssertEqual(tunnel.session.switches, switches2 + 1)
+    XCTAssertEqual(tunnel.session.stops, stops2 + 1)
+    XCTAssertEqual(tunnel.session.starts, starts2 + 1)
+    XCTAssertEqual(model.vpn.savedPlan, planA)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    // 3. Contrast: when provider is healthy with A's own digest on error path, live recovery succeeds with 0 stops.
+    try await prepareRestoredFailure(runningDigest: digestA)
+    let stops3 = tunnel.session.stops, starts3 = tunnel.session.starts
+    await model.connect()
+    XCTAssertEqual(tunnel.session.stops, stops3, "matching candidate digest unexpectedly fell through to disconnect")
+    XCTAssertEqual(tunnel.session.starts, starts3)
+    XCTAssertEqual(model.vpn.savedPlan, planA)
+    XCTAssertTrue(model.vpn.providerReady)
+  }
+
   // #7: Failed bridge restart after disconnect restores On Demand, retries once, re-arms On Demand,
   // sets bridgeRestartFailed without misreporting unexpected disconnect, and retries on next tick.
   func testFailedBridgeRestartRestoresOnDemandAndRetriesOnNextTick() async throws {
@@ -1807,7 +1970,29 @@ final class ElarniTests: XCTestCase {
     await model.restartLostBridgeIfNeeded(requireForeground: false)
     XCTAssertTrue(model.bridgeRestartFailed)
     XCTAssertNotNil(model.recovery.retryAt, "failed bridge restart did not wake recovery")
-    await model.disconnect()
+    // R1-2: A due recoverIfNeeded() retry that fails with Kill Switch off must keep On Demand enabled.
+    model.foreground = true
+    defer { model.foreground = false }
+    let attemptsBeforeRecovery = tunnel.session.startAttempts
+    model.recovery.rearm(now: ProcessInfo.processInfo.systemUptime - 60)
+    _ = model.recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime - 60, jitter: 0)
+    await model.recoverIfNeeded()
+    XCTAssertEqual(tunnel.session.startAttempts, attemptsBeforeRecovery + 1, "due recoverIfNeeded() did not attempt connect")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "failed recovery retry after bridgeRestartFailed disarmed On Demand")
+    XCTAssertTrue(model.bridgeRestartFailed, "failed recovery retry cleared bridgeRestartFailed")
+    XCTAssertNotNil(model.vpn.savedPlan)
+    // Explicit Stop cancellation during a recovery retry must not re-arm On Demand.
+    tunnel.pauseSave = true
+    model.recovery.rearm(now: ProcessInfo.processInfo.systemUptime - 60)
+    _ = model.recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime - 60, jitter: 0)
+    let recoveryTask = Task { await model.recoverIfNeeded() }
+    while tunnel.pendingSave == nil { await Task.yield() }
+    let stopTask = Task { await model.disconnect() }
+    await Task.yield()
+    tunnel.resumeSave(error: IOSAppError.providerUnavailable)
+    await recoveryTask.value
+    await stopTask.value
+    XCTAssertFalse(tunnel.isOnDemandEnabled, "explicit Stop cancellation re-armed On Demand")
     XCTAssertFalse(model.bridgeRestartFailed, "disconnect() must clear bridgeRestartFailed")
   }
 
@@ -3190,6 +3375,67 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(ElarniShortcuts.appShortcuts.count, 3)
     model.vpn.manager = nil
     try await model.delete(group)
+  }
+
+  // R1-4: Shortcuts ConnectIntent / ConnectionIntents.set(true) refreshes a reasserting provider and
+  // routes failed-core recovery through model.connect() after the automatic core restart budget is spent.
+  func testConnectIntentRecoversFailedCoreAfterBudgetExhausted() async throws {
+    let app = IOSAppModel.shared, model = IOSAppModel()
+    IOSAppModel.shared = model
+    defer { IOSAppModel.shared = app }
+    await model.start(); restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    var clock = 2_000.0
+    model.coreRestartNow = { clock }; model.coreRestarts = CoreRestartBudget()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#IntentRecover%20Node")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
+    if strict != model.settings { try await model.saveSettings(strict) }
+    var recoveryOff = originalPrefs; recoveryOff.automation.enabled = false
+    try model.savePreferences(recoveryOff)
+    let tunnel = try await fixtureTunnel(model, on: node)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    model.vpn.allowSimulatorConnect = true
+    addTeardownBlock { @MainActor in
+      model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      try? await model.delete(group)
+    }
+
+    func crashCore() async throws {
+      tunnel.session.fixtureStatus = .reasserting
+      tunnel.session.providerState = "protectedFailure"
+      tunnel.session.bridgeLost = false
+      try await model.vpn.refreshProvider()
+      XCTAssertTrue(model.vpn.failed)
+    }
+
+    // Exhaust the 2-per-10m automatic core restart budget, leaving the 3rd crash in reasserting protectedFailure.
+    try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    clock += 60; try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    clock += 60; try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(model.vpn.status, .reasserting)
+    XCTAssertTrue(model.vpn.failed)
+
+    let switchesBefore = tunnel.session.switches, stopsBefore = tunnel.session.stops
+    _ = try await ConnectIntent().perform()
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 1, "ConnectIntent skipped failed-core live recovery")
+    XCTAssertEqual(tunnel.session.stops, stopsBefore, "ConnectIntent stopped kill-switch tunnel instead of live switch")
+    XCTAssertTrue(model.vpn.providerReady)
+    XCTAssertFalse(model.vpn.failed)
+
+    // Healthy connected and non-failed reasserting states stay idempotent.
+    _ = try await ConnectIntent().perform()
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 1)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    tunnel.session.fixtureStatus = .reasserting
+    tunnel.session.providerState = "connecting"
+    try await model.vpn.refreshProvider()
+    _ = try await ConnectIntent().perform()
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 1)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
   }
 
   // A publish while iOS is still connecting is refused as busy. Its rollback must

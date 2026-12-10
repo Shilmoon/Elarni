@@ -880,6 +880,7 @@ final class IOSAppModel {
             } catch {
               try? await vpn.refreshProvider()
               liveRecovered = vpn.providerReady
+                && vpn.provider["configurationDigest"] as? String == Self.planDigest(plan)
             }
             try Task.checkCancellation()
             if liveRecovered {
@@ -1271,11 +1272,15 @@ final class IOSAppModel {
         } else {
           nextPlan = nil
         }
+        try Task.checkCancellation()
+        if nextPlan != nil { vpn.updateStatus() }
+        let currentPlan = vpn.savedPlan ?? previousPlan
+        let isWaiting = onDemandWaiting
         if willArmUntrustedWiFi { commands.armUntrustedWiFi() }
         do {
           settings = next
           if onDemandChanged {
-            if vpn.active, let existingPlan = previousPlan {
+            if vpn.active, let existingPlan = currentPlan {
               try await vpn.persist(existingPlan, settings: next, allowOnDemand: commands.intent == .connected)
             } else if onDemandWaiting, let nextPlan {
               try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
@@ -1287,8 +1292,8 @@ final class IOSAppModel {
         } catch {
           settings = previous
           try Task.checkCancellation()
-          if onDemandChanged, vpn.active || waiting, let previousPlan {
-            do { try await vpn.persist(previousPlan, settings: previous, allowOnDemand: commands.intent == .connected) }
+          if onDemandChanged, vpn.active || isWaiting, let currentPlan {
+            do { try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected) }
             catch { throw IOSAppError.switchRestoreFailed }
           }
           throw error
@@ -1303,27 +1308,33 @@ final class IOSAppModel {
       } else {
         nextPlan = nil
       }
+      try Task.checkCancellation()
+      if nextPlan != nil { vpn.updateStatus() }
+      guard vpn.connected || !vpn.active else { throw IOSAppError.busy }
+      let isConnected = vpn.connected
+      let isWaiting = onDemandWaiting
+      let currentPlan = vpn.savedPlan ?? previousPlan
+      if isConnected { try await vpn.disconnect() }
       if willArmUntrustedWiFi { commands.armUntrustedWiFi() }
-      if vpn.active { try await vpn.disconnect() }
       do {
         settings = next
-        if wasConnected, let nextPlan { try await vpn.connect(nextPlan, settings: next) }
+        if isConnected, let nextPlan { try await vpn.connect(nextPlan, settings: next) }
         else if onDemandWaiting, let nextPlan {
           try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
         } else { try await vpn.clearSavedPlan() }
         try write(next, name: "ios-settings.json")
         recovery.invalidate(configuration: true)
       } catch {
-        if let nextPlan, wasConnected { noteRolledBackPlan(nextPlan, restored: previousPlan) }
+        if let nextPlan, isConnected { noteRolledBackPlan(nextPlan, restored: currentPlan) }
         settings = previous
         try Task.checkCancellation()
-        if wasConnected, let previousPlan {
+        if isConnected, let currentPlan {
           do {
-            try await vpn.replacePlan(previousPlan, settings: previous)
-            try await vpn.persist(previousPlan, settings: previous, allowOnDemand: commands.intent == .connected)
+            try await vpn.replacePlan(currentPlan, settings: previous)
+            try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected)
           } catch { throw IOSAppError.switchRestoreFailed }
-        } else if waiting, let previousPlan {
-          do { try await vpn.persist(previousPlan, settings: previous, allowOnDemand: commands.intent == .connected) }
+        } else if isWaiting, let currentPlan {
+          do { try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected) }
           catch { throw IOSAppError.switchRestoreFailed }
         }
         throw error
@@ -2355,9 +2366,21 @@ final class IOSAppModel {
               }
             } else {
               // Without the kill switch, full restart recovers wedged, timed-out, or quarantined providers too.
+              let wasBridgeRestartFailed = bridgeRestartFailed
               if vpn.active { try await vpn.disconnect() }
               try Task.checkCancellation()
-              try await vpn.connect(plan, settings: settings)
+              do {
+                try await vpn.connect(plan, settings: settings)
+              } catch is CancellationError {
+                throw CancellationError()
+              } catch {
+                try Task.checkCancellation()
+                if wasBridgeRestartFailed { bridgeRestartFailed = true }
+                if bridgeRestartFailed && commands.intent == .connected && !vpn.active {
+                  try? await vpn.persist(plan, settings: settings, allowOnDemand: true)
+                }
+                throw error
+              }
             }
           }
         }
