@@ -1,6 +1,7 @@
 import Cocoa
 import Darwin
 import FlutterMacOS
+import ServiceManagement
 import UserNotifications
 
 class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
@@ -15,6 +16,8 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
   private let statusLabel = NSMenuItem(title: "Elarni", action: nil, keyEquivalent: "")
   private let connectItem = NSMenuItem(title: String(localized: "Connect"), action: #selector(desktopConnect), keyEquivalent: "")
   private let disconnectItem = NSMenuItem(title: String(localized: "Disconnect"), action: #selector(desktopDisconnect), keyEquivalent: "")
+  // The window waits for the launch event, which AppDelegate passes to finishStart.
+  private var startWaits = false
 
   override func awakeFromNib() {
 #if DEBUG
@@ -56,7 +59,10 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     installDesktop(messenger: flutterViewController.engine.binaryMessenger)
 
     super.awakeFromNib()
-    makeKeyAndOrderFront(nil)
+    // Start hidden in the menu bar: a start that may be the login item's waits for the launch event.
+    startWaits = LoginStart.waits(chosen: LoginStart.chosen(in: .standard),
+      loginItem: SMAppService.mainApp.status, menuBarItem: statusItem?.button != nil)
+    if !startWaits { makeKeyAndOrderFront(nil) }
 #if DEBUG && ELARNI_DIAGNOSTICS
     // Wait until the main nib has finished installing the application menu.
     DispatchQueue.main.async { [weak self] in self?.installDiagnostics(collecting: collecting) }
@@ -261,6 +267,18 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
 
   private func returnToDock() {
     if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) }
+  }
+
+  /// Ends a start that waited for the launch event: the login item's start keeps the window hidden,
+  /// any other shows it. The menu bar item, the Dock and another launch show it later.
+  func finishStart(event: NSAppleEventDescriptor?) {
+    guard startWaits else { return }
+    startWaits = false
+    guard LoginStart.launchedAsLoginItem(event) else { return makeKeyAndOrderFront(nil) }
+    // As on Windows and Linux: the engine reports a state only when activation or visibility
+    // changes, and without one Dart takes the window as shown and polls rates for nobody.
+    (contentViewController as? FlutterViewController)?.engine.binaryMessenger.send(
+      onChannel: "flutter/lifecycle", message: Data("AppLifecycleState.hidden".utf8))
   }
 
   // The Dock icon comes back before the app activates, so the app menu shows at once.

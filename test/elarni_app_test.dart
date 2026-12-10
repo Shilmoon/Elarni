@@ -3579,6 +3579,10 @@ void main() {
           'Start hidden in the tray',
         );
         await reveal(tester, hidden);
+        expect(
+          find.widgetWithText(ElarniSwitchTile, 'Start hidden in the menu bar'),
+          findsNothing,
+        );
         ElarniSwitchTile row() => tester.widget<ElarniSwitchTile>(hidden);
         expect(row().value, isFalse);
         expect(row().onChanged, isNull);
@@ -3697,23 +3701,43 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  // A login item cannot tell the app how it was started on macOS.
-  testWidgets('macOS has no start hidden in the tray', (tester) async {
+  // macOS keeps the choice beside its login item, which starts the app with no
+  // argument, and has a menu bar item instead of a tray icon.
+  testWidgets('macOS starts hidden in the menu bar', (tester) async {
     final control = FakeTunnelControl()
-      ..systemInfoValue = {'launchAtLoginStatus': 'enabled'};
+      ..systemInfoValue = {
+        'launchAtLoginStatus': 'notRegistered',
+        'launchHidden': false,
+      };
     await pumpApp(tester, control);
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.general);
-    final login = find.widgetWithText(
+    final login = find.widgetWithText(ElarniSwitchTile, 'Launch app at login');
+    final hidden = find.widgetWithText(
       ElarniSwitchTile,
-      'Launch app at login',
+      'Start hidden in the menu bar',
     );
-    await reveal(tester, login);
-    expect(login, findsOneWidget);
+    await reveal(tester, hidden);
     expect(
       find.widgetWithText(ElarniSwitchTile, 'Start hidden in the tray'),
       findsNothing,
     );
+    ElarniSwitchTile row() => tester.widget<ElarniSwitchTile>(hidden);
+    expect(row().value, isFalse);
+    expect(row().onChanged, isNull);
+    await tester.tap(hidden);
+    await tester.pumpAndSettle();
+    expect(control.launchAtLoginChanges, isEmpty);
+
+    await tester.tap(login);
+    await tester.pumpAndSettle();
+    expect(control.launchAtLoginChanges, [(enabled: true, hidden: false)]);
+    expect(row().onChanged, isNotNull);
+    expect(row().value, isFalse);
+    await tester.tap(hidden);
+    await tester.pumpAndSettle();
+    expect(control.launchAtLoginChanges.last, (enabled: true, hidden: true));
+    expect(row().value, isTrue);
   });
 
   testWidgets('Windows lets this account connect without the approval prompt', (

@@ -1188,7 +1188,8 @@ class _ElarniHomeState extends State<ElarniHome> {
         ],
       );
     }
-    // "Launch app at login" shows it on, and "Start hidden in the tray" can change, alike.
+    // "Launch app at login" shows it on, and "Start hidden in the tray" (the menu
+    // bar on macOS) can change, alike.
     final loginOn = const [
       'enabled',
       'requiresApproval',
@@ -1281,19 +1282,22 @@ class _ElarniHomeState extends State<ElarniHome> {
               ? null
               : (value) => _refreshSystemInfo(launchAtLogin: value),
         ),
-        // The login entry carries the choice on Windows and Linux; a macOS login
-        // item cannot, so macOS starts with its window.
-        if (widget.desktopCore)
-          ElarniSwitchTile(
-            title: Text(l10n.startHiddenInTray),
-            value: _systemInfo['launchHidden'] == true,
-            onChanged: _systemBusy || !loginOn
-                ? null
-                : (value) => _refreshSystemInfo(
-                    launchAtLogin: true,
-                    launchHidden: value,
-                  ),
+        // The login entry carries the choice on Windows and Linux; macOS keeps it
+        // beside its login item, which tells the app it started it.
+        ElarniSwitchTile(
+          title: Text(
+            widget.desktopCore
+                ? l10n.startHiddenInTray
+                : l10n.startHiddenInMenuBar,
           ),
+          value: _systemInfo['launchHidden'] == true,
+          onChanged: _systemBusy || !loginOn
+              ? null
+              : (value) => _refreshSystemInfo(
+                  launchAtLogin: true,
+                  launchHidden: value,
+                ),
+        ),
         if (_systemError != null) errorNotice(_systemError!),
         // macOS: the host keeps both, as a Cmd-drag out of the menu bar
         // removes the icon.

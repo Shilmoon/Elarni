@@ -3,6 +3,7 @@ import FlutterMacOS
 import Foundation
 import NetworkExtension
 import Security
+import ServiceManagement
 
 // Exercises the registered production handler, with no OS VPN preferences,
 // subscriptions, network observers or automation timers available to the fixture.
@@ -95,8 +96,13 @@ struct NativeControlChecks {
     }
     print("PASS native Stop is idempotent without a saved VPN profile and persists intent")
     // scripts/check-macos-control embeds NativeControlInfo.plist in this binary.
-    guard try await messenger.call("systemInfo")["appVersion"] as? String == "1.2.3+45" else {
+    let systemInfo = try await messenger.call("systemInfo")
+    guard systemInfo["appVersion"] as? String == "1.2.3+45" else {
       throw Failure(message: "systemInfo has no app version for Settings")
+    }
+    // This binary has no login item, so its hidden start is off.
+    guard systemInfo["launchHidden"] as? Bool == false else {
+      throw Failure(message: "systemInfo has no launchHidden for Settings")
     }
     print("PASS systemInfo reports the bundle's version and build")
     // The extension runs a 40-50 MB limit unlimited, as plans saved when that was the only range need;
@@ -397,6 +403,7 @@ struct NativeControlChecks {
     await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
+    await record("loginStartCheck") { try await loginStartCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -417,7 +424,85 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("42 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("43 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+  }
+
+  // Start hidden in the menu bar. No login item is registered and no app defaults are written: the
+  // decision is pure and the choice goes to a suite of the check's own.
+  static func loginStartCheck() async throws {
+    func event(_ id: AEEventID, _ property: OSType?) -> NSAppleEventDescriptor {
+      let event = NSAppleEventDescriptor.appleEvent(withEventClass: AEEventClass(kCoreEventClass),
+        eventID: id, targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+        transactionID: AETransactionID(kAnyTransactionID))
+      if let property {
+        event.setParam(NSAppleEventDescriptor(enumCode: property), forKeyword: AEKeyword(keyAEPropData))
+      }
+      return event
+    }
+    let events: [(name: String, event: NSAppleEventDescriptor?, loginItem: Bool)] = [
+      ("no event", nil, false),
+      ("open documents with the login-item property", event(kAEOpenDocuments, keyAELaunchedAsLogInItem), false),
+      ("open application", event(kAEOpenApplication, nil), false),
+      ("open application as a service item", event(kAEOpenApplication, keyAELaunchedAsServiceItem), false),
+      ("open application as the login item", event(kAEOpenApplication, keyAELaunchedAsLogInItem), true),
+    ]
+    let statuses: [SMAppService.Status] = [.notRegistered, .enabled, .requiresApproval, .notFound]
+    for chosen in [false, true] {
+      for status in statuses {
+        for menuBarItem in [false, true] {
+          let waits = LoginStart.waits(chosen: chosen, loginItem: status, menuBarItem: menuBarItem)
+          guard waits == (chosen && status == .enabled && menuBarItem) else {
+            throw Failure(message: "start waits=\(waits) with choice \(chosen), login item \(status.rawValue), menu bar item \(menuBarItem)")
+          }
+          for launch in events {
+            // As MainFlutterWindow: a start that did not wait was shown in awakeFromNib.
+            let hidden = waits && LoginStart.launchedAsLoginItem(launch.event)
+            guard hidden == (chosen && status == .enabled && menuBarItem && launch.loginItem) else {
+              throw Failure(message: "hidden=\(hidden) for \(launch.name), choice \(chosen), login item \(status.rawValue), menu bar item \(menuBarItem)")
+            }
+          }
+        }
+      }
+    }
+    print("PASS only the login item's start, with the choice on and the item enabled, keeps the window hidden")
+
+    let suite = "com.elarni.control-checks.login-start.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    struct Refused: Error {}
+    func expect(_ value: Bool, _ step: String) throws {
+      guard defaults.object(forKey: LoginStart.hiddenKey) as? Bool == value else {
+        throw Failure(message: "stored choice is not \(value) after \(step)")
+      }
+      let reported = statuses.filter { LoginStart.reported(in: defaults, loginItem: $0) }
+      guard reported == (value ? [.enabled, .requiresApproval] : []) else {
+        throw Failure(message: "launchHidden reported for \(reported.map(\.rawValue)) after \(step)")
+      }
+    }
+    func refused(enabled: Bool, hidden: Bool?) async throws {
+      do {
+        try await LoginStart.apply(enabled: enabled, hidden: hidden, in: defaults) { throw Refused() }
+        throw Failure(message: "a refused change did not fail")
+      } catch is Refused {}
+    }
+    var registrations = 0
+    await LoginStart.apply(enabled: true, hidden: true, in: defaults) { registrations += 1 }
+    try expect(true, "a registration with hidden")
+    await LoginStart.apply(enabled: true, hidden: nil, in: defaults) { registrations += 1 }
+    try expect(true, "a registration without hidden")
+    try await refused(enabled: true, hidden: false)
+    try expect(true, "a refused registration")
+    await LoginStart.apply(enabled: true, hidden: false, in: defaults) { registrations += 1 }
+    try expect(false, "a registration without the hidden start")
+    await LoginStart.apply(enabled: true, hidden: true, in: defaults) { registrations += 1 }
+    try await refused(enabled: false, hidden: nil)
+    try expect(true, "a refused removal")
+    await LoginStart.apply(enabled: false, hidden: true, in: defaults) { registrations += 1 }
+    try expect(false, "a removal")
+    await LoginStart.apply(enabled: true, hidden: nil, in: defaults) { registrations += 1 }
+    try expect(false, "a registration without hidden after a removal")
+    guard registrations == 6 else { throw Failure(message: "\(registrations) of 6 registrations ran") }
+    print("PASS the hidden start is stored only after macOS took the change, and cleared with the login item")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
