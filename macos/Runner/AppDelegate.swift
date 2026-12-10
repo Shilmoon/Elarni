@@ -113,6 +113,15 @@ enum LoginStart {
     event?.eventID == AEEventID(kAEOpenApplication)
       && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
   }
+
+  /// Ends a start that waited for the launch event. The login item's start keeps the window hidden,
+  /// so it runs the engine itself, which Flutter otherwise starts when the window first appears, and
+  /// then tells Dart the window is hidden. Any other start, or an engine that did not start, shows
+  /// the window.
+  static func finish(loginItem: Bool, run: () -> Bool, hidden: () -> Void, show: () -> Void) {
+    guard loginItem, run() else { return show() }
+    hidden()
+  }
 }
 
 enum RoutingDeepLinkInbox {

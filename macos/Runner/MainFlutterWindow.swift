@@ -274,11 +274,16 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
   func finishStart(event: NSAppleEventDescriptor?) {
     guard startWaits else { return }
     startWaits = false
-    guard LoginStart.launchedAsLoginItem(event) else { return makeKeyAndOrderFront(nil) }
-    // As on Windows and Linux: the engine reports a state only when activation or visibility
-    // changes, and without one Dart takes the window as shown and polls rates for nobody.
-    (contentViewController as? FlutterViewController)?.engine.binaryMessenger.send(
-      onChannel: "flutter/lifecycle", message: Data("AppLifecycleState.hidden".utf8))
+    let engine = (contentViewController as? FlutterViewController)?.engine
+    LoginStart.finish(loginItem: LoginStart.launchedAsLoginItem(event),
+      // The menu bar item's actions and the control socket are Dart's: they need the engine now.
+      run: { engine?.run(withEntrypoint: nil) == true },
+      // As on Windows and Linux: the engine reports a state only when activation or visibility
+      // changes, and without one Dart takes the window as shown and polls rates for nobody.
+      hidden: {
+        engine?.binaryMessenger.send(onChannel: "flutter/lifecycle", message: Data("AppLifecycleState.hidden".utf8))
+      },
+      show: { makeKeyAndOrderFront(nil) })
   }
 
   // The Dock icon comes back before the app activates, so the app menu shows at once.

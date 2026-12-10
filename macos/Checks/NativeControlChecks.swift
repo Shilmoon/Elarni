@@ -466,6 +466,19 @@ struct NativeControlChecks {
     }
     print("PASS only the login item's start, with the choice on and the item enabled, keeps the window hidden")
 
+    // A window that stays hidden never starts the engine by appearing: the hidden start runs it
+    // first, then reports the window hidden, and shows the window when the engine did not start.
+    for (loginItem, runs, expected) in [(true, true, ["run", "hidden"]), (true, false, ["run", "show"]),
+                                        (false, true, ["show"]), (false, false, ["show"])] {
+      var steps: [String] = []
+      LoginStart.finish(loginItem: loginItem, run: { steps.append("run"); return runs },
+        hidden: { steps.append("hidden") }, show: { steps.append("show") })
+      guard steps == expected else {
+        throw Failure(message: "a waiting start (login item \(loginItem), engine started \(runs)) did \(steps)")
+      }
+    }
+    print("PASS the hidden start runs the engine before reporting the window hidden, and shows the window when it does not start")
+
     let suite = "com.elarni.control-checks.login-start.\(UUID())"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
