@@ -61,9 +61,12 @@ func TestLinuxNotificationsRecordLosses(t *testing.T) {
 	if got := linuxAddressLoss(netlink.AddrUpdate{LinkIndex: 7, NewAddr: true}); !reflect.DeepEqual(got, pathChange{}) {
 		t.Errorf("an added address: %+v, want no loss", got)
 	}
-	// Temporary (privacy), deprecated, tentative, DAD-failed, and link-local address expirations do not count as path losses.
+	if got := linuxAddressLoss(netlink.AddrUpdate{LinkIndex: 7, Flags: unix.IFA_F_SECONDARY, LinkAddress: net.IPNet{IP: net.ParseIP("192.0.2.20"), Mask: net.CIDRMask(24, 32)}}); !reflect.DeepEqual(got, pathChange{loss: true, interfaces: []uint32{7}}) {
+		t.Errorf("secondary IPv4 removal: %+v, want loss on link 7", got)
+	}
+	// IPv6 temporary (privacy), deprecated, tentative, DAD-failed, and link-local address expirations do not count as path losses.
 	for _, ignored := range []netlink.AddrUpdate{
-		{LinkIndex: 7, Flags: unix.IFA_F_TEMPORARY},
+		{LinkIndex: 7, Flags: unix.IFA_F_TEMPORARY, LinkAddress: net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)}},
 		{LinkIndex: 7, Flags: unix.IFA_F_DEPRECATED},
 		{LinkIndex: 7, Flags: unix.IFA_F_TENTATIVE},
 		{LinkIndex: 7, Flags: unix.IFA_F_DADFAILED},
@@ -101,26 +104,29 @@ func TestLinuxStablePathAddresses(t *testing.T) {
 			t.Errorf("addr %+v accepted as %v, want excluded", excluded, ip)
 		}
 	}
-	v4 := linuxStableAddressesSignature([]netlink.Addr{
-		addr("192.0.2.20/24", unix.IFA_F_PERMANENT, unix.RT_SCOPE_UNIVERSE),
+	v4Addrs := []netlink.Addr{
+		addr("192.0.2.20/24", unix.IFA_F_PERMANENT|unix.IFA_F_SECONDARY, unix.RT_SCOPE_UNIVERSE),
 		addr("169.254.1.1/16", 0, unix.RT_SCOPE_LINK),
 		addr("192.0.2.10/24", 0, unix.RT_SCOPE_UNIVERSE),
-	})
-	if v4 != "192.0.2.10,192.0.2.20" {
-		t.Fatalf("IPv4 stable signature %q, want %q", v4, "192.0.2.10,192.0.2.20")
+	}
+	if v4A, v4B := linuxStableAddressesSignature(v4Addrs, net.ParseIP("192.0.2.10")), linuxStableAddressesSignature(v4Addrs, net.ParseIP("192.0.2.20")); v4A != "192.0.2.10|192.0.2.10,192.0.2.20" || v4B != "192.0.2.20|192.0.2.10,192.0.2.20" {
+		t.Fatalf("IPv4 stable signatures with secondary + source: %q / %q", v4A, v4B)
 	}
 	stableA := addr("2001:db8::10/64", unix.IFA_F_PERMANENT, unix.RT_SCOPE_UNIVERSE)
 	stableB := addr("2001:db8::2/64", 0, unix.RT_SCOPE_UNIVERSE)
 	linkLocal := addr("fe80::1/64", 0, unix.RT_SCOPE_LINK)
-	temp1 := addr("2001:db8::cafe/64", unix.IFA_F_TEMPORARY, unix.RT_SCOPE_UNIVERSE)
-	temp2 := addr("2001:db8::beef/64", unix.IFA_F_TEMPORARY, unix.RT_SCOPE_UNIVERSE)
-	before := linuxStableAddressesSignature([]netlink.Addr{stableA, temp1, linkLocal, stableB})
-	after := linuxStableAddressesSignature([]netlink.Addr{stableB, linkLocal, temp2, stableA})
+	temp1 := addr("2001:db8:1::cafe/64", unix.IFA_F_TEMPORARY, unix.RT_SCOPE_UNIVERSE)
+	temp2 := addr("2001:db8:1::beef/64", unix.IFA_F_TEMPORARY, unix.RT_SCOPE_UNIVERSE)
+	tempOther := addr("2001:db8:2::beef/64", unix.IFA_F_TEMPORARY, unix.RT_SCOPE_UNIVERSE)
+	before := linuxStableAddressesSignature([]netlink.Addr{stableA, temp1, linkLocal, stableB}, temp1.IP)
+	after := linuxStableAddressesSignature([]netlink.Addr{stableB, linkLocal, temp2, stableA}, temp2.IP)
 	if before != "2001:db8::2,2001:db8::10" || before != after {
 		t.Fatalf("IPv6 temp rotation changed signature: before=%q after=%q", before, after)
 	}
-	if got1, got2 := linuxStableAddressesSignature([]netlink.Addr{temp1, linkLocal}), linuxStableAddressesSignature([]netlink.Addr{temp2, linkLocal}); got1 != "" || got1 != got2 {
-		t.Fatalf("temp-only signatures %q -> %q, want empty and equal", got1, got2)
+	t1, t2 := linuxStableAddressesSignature([]netlink.Addr{temp1, linkLocal}, temp1.IP), linuxStableAddressesSignature([]netlink.Addr{temp2, linkLocal}, temp2.IP)
+	tOther := linuxStableAddressesSignature([]netlink.Addr{tempOther, linkLocal}, tempOther.IP)
+	if t1 != "temp:2001:db8:1::/64" || t1 != t2 || t1 == tOther {
+		t.Fatalf("temp-only prefix signatures: %q, %q, %q", t1, t2, tOther)
 	}
 }
 
@@ -356,6 +362,29 @@ func TestLinuxPathUnderAFilteredSampleAddressFollowsTheDefaultInANamespace(t *te
 	case <-moves:
 		t.Fatal("the filter changed under the same default moved the path")
 	case <-time.After(settle + 500*time.Millisecond):
+	}
+}
+
+func TestLinuxPreferredSourceReplaceMovesPathInANamespace(t *testing.T) {
+	namespace, links := linuxPathNamespace(t, map[string]string{"eth9": "10.98.0.10/24"})
+	second, _ := netlink.ParseAddr("10.98.0.20/24")
+	if err := netlink.AddrAdd(&netlink.GenericLink{LinkAttrs: netlink.LinkAttrs{Index: links["eth9"]}}, second); err != nil {
+		t.Fatal(err)
+	}
+	route := linuxDefaultVia(t, links["eth9"], "10.98.0.1", 10)
+	route.Src = net.ParseIP("10.98.0.10")
+	if err := netlink.RouteAdd(route); err != nil {
+		t.Fatal(err)
+	}
+	moves, _ := observeLinuxPathIn(t, namespace, 100*time.Millisecond)
+	route.Src = net.ParseIP("10.98.0.20")
+	if err := netlink.RouteReplace(route); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-moves:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacing preferred source between stable addresses did not move path")
 	}
 }
 

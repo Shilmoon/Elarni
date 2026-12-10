@@ -1249,7 +1249,7 @@ func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
 	for i, destination := range []string{"192.0.2.1", "2001:db8::1"} {
 		routes, err := netlink.RouteGetWithOptions(net.ParseIP(destination), &netlink.RouteGetOptions{Mark: mark})
 		if err == nil && len(routes) > 0 && routes[0].Type == unix.RTN_UNICAST {
-			source := linuxStableLinkAddresses(routes[0].LinkIndex, families[i])
+			source := linuxStableLinkAddresses(routes[0].LinkIndex, families[i], routes[0].Src)
 			path[i] = linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), source, routes[0].Table}
 			continue
 		}
@@ -1288,7 +1288,7 @@ func linuxMainDefault(family int) linuxRoute {
 	if link == 0 && len(first.MultiPath) > 0 && first.MultiPath[0] != nil {
 		link, gateway = first.MultiPath[0].LinkIndex, first.MultiPath[0].Gw
 	}
-	return linuxRoute{link, gateway.String(), linuxStableLinkAddresses(link, family), first.Table}
+	return linuxRoute{link, gateway.String(), linuxStableLinkAddresses(link, family, first.Src), first.Table}
 }
 
 // linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on any of the
