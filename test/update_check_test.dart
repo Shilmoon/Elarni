@@ -1863,6 +1863,50 @@ void main() {
         await pumpEventQueue();
         expect(afterMigration.updateStage, UpdateStage.none);
         expect(control.installRelaunches, isEmpty);
+
+        // 4. Temporarily unavailable installer (update_unsupported / empty kind)
+        // keeps pending discard persisted so a later restart discards the old MSI
+        // before silent startup install can run.
+        stored = [
+          jsonEncode({
+            'updateFeedURL': 'https://old.example/latest.json',
+          }),
+        ];
+        control = FakeTunnelControl()
+          ..phase = 'disconnected'
+          ..checkUpdateError = PlatformException(code: 'fetch_failed')
+          ..updateStatusValue = const {'kind': '', 'silent': false}
+          ..discardUpdateError = PlatformException(code: 'update_unsupported');
+        final unavailable = await start();
+        await unavailable.update(
+          updateFeedURL: 'https://new.example/latest.json',
+        );
+        await pumpEventQueue();
+        expect(control.discardUpdateCalls, greaterThanOrEqualTo(1));
+        expect(saved()['updateDiscardPending'], isTrue);
+
+        final returnEvents = <String>[];
+        control = FakeTunnelControl()
+          ..phase = 'disconnected'
+          ..checkUpdateError = PlatformException(code: 'fetch_failed')
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          }
+          ..onDiscardUpdate = () async {
+            returnEvents.add('discard');
+            control.updateStatusValue = const {'kind': 'msi', 'silent': true};
+          }
+          ..onUpdateStatus = () async {
+            returnEvents.add('status');
+          };
+        final recovered = await start();
+        expect(returnEvents, ['discard', 'status']);
+        expect(recovered.updateStage, UpdateStage.none);
+        expect(recovered.updateVersion, isNull);
+        expect(control.installRelaunches, isEmpty);
+        expect(saved()['updateDiscardPending'], isFalse);
       },
     );
   });

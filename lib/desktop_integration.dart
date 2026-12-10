@@ -584,12 +584,11 @@ final class DesktopIntegration extends ChangeNotifier {
       try {
         await control.discardUpdate();
         cleared = true;
-      } on PlatformException catch (error) {
-        // Portable and diagnostics builds have no update cache to clear.
-        cleared = error.code == 'update_unsupported';
       } on Object {
-        // Keep discard pending so the next check or launch retries before
-        // trusting anything left in the update cache.
+        // Keep discard pending (including on update_unsupported, where a
+        // temporarily missing installer helper prevented Go from reaching
+        // update.Discard) so the next launch retries once installer support
+        // returns.
       }
       if (_closed) return false;
       if (cleared &&
@@ -760,11 +759,6 @@ final class DesktopIntegration extends ChangeNotifier {
     final kind = status['kind'], ready = status['ready'];
     final failed = status['failed'];
     if (_closed || kind is! String || kind.isEmpty) {
-      if (!_closed && kind is String && kind.isEmpty && _discardPending) {
-        final epoch = _discardEpoch;
-        _discardPending = false;
-        unawaited(_clearPersistedDiscard(epoch));
-      }
       return;
     }
     final support = updateSupport = (
