@@ -2570,6 +2570,103 @@ for line in sys.stdin:
     expect((await backend.control.tunnelSettings()).toMap(), before.toMap());
   });
 
+  // A refresh that turns a per-app server into a chained server publishes
+  // without rolling back, keeps the running tunnel while connected, emits its
+  // notice, and refuses subsequent edits or connects naming the app.
+  test('a refresh that chains a per-app server publishes while disconnected and connected, keeps the tunnel, and notices', () async {
+    final port = Uri.parse(profile).port;
+    CatalogMap serverJson(String remarks, String id, {bool chained = false}) => {
+      'remarks': remarks,
+      'outbounds': [
+        {
+          'tag': 'proxy', 'protocol': 'vless',
+          'settings': {'vnext': [{'address': '127.0.0.1', 'port': port, 'users': [{'id': id, 'encryption': 'none'}]}]},
+          if (chained) 'streamSettings': {'sockopt': {'dialerProxy': 'hop'}},
+        },
+        if (chained) {'tag': 'hop', 'protocol': 'freedom'},
+      ],
+    };
+    var chained = false;
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => feed.close(force: true));
+    feed.listen((request) async {
+      request.response.write(jsonEncode([
+        serverJson('Fixture', userID),
+        serverJson('Pinned', '00000000-0000-4000-8000-000000000002', chained: chained),
+      ]));
+      await request.response.close();
+    });
+    final added = await backend.control.addSubscription('http://127.0.0.1:${feed.port}/feed');
+    final subId = added.snapshot.subscriptions.single.id;
+    final nodes = (await backend.control.refreshSubscription(subId, challenge: added.warning!.challenge)).snapshot.subscriptions.single.nodes;
+    final pinned = nodes.singleWhere((node) => node.name == 'Pinned').id;
+    await backend.control.selectNode(nodes.singleWhere((node) => node.name == 'Fixture').id);
+    final settings = (await backend.control.tunnelSettings()).copyWith(
+      xrayTunEnabled: true, perAppMode: 'bypass', perAppProcesses: ['fixture.exe'], perAppTargets: {'fixture.exe': 'node:$pinned'},
+    );
+    await backend.control.updateTunnelSettings(settings);
+    final notices = <String>[];
+    backend.control.setImportListener((notice) { if (notice != null) notices.add(notice); });
+    final chainedError = throwsA(isA<PlatformException>()
+      .having((e) => e.code, 'code', 'per_app_target_chained')
+      .having((e) => e.details, 'details', ['fixture.exe']));
+    try {
+      // Disconnected refresh turning the per-app target chained publishes and notices once.
+      chained = true;
+      await backend.control.refreshSubscription(subId);
+      expect(notices, ['per_app_target_chained']);
+      await backend.control.refreshSubscription(subId);
+      expect(notices, ['per_app_target_chained']);
+      await expectLater(backend.control.connect(), chainedError);
+
+      // Unchain, connect, then chain via refresh while connected: keeps running tunnel.
+      chained = false;
+      await backend.control.refreshSubscription(subId);
+      notices.clear();
+      final events = File.fromUri(temporary.uri.resolve('vpn-chained-refresh-events'));
+      await useStub('''
+import json, socket, subprocess, sys
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method in ('runVPN', 'reloadVPN', 'stopVPN'):
+        with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
+    if method == 'runVPN':
+        for inbound in json.loads(request['payload']['configJSON'])['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                s = socket.socket(); s.bind(('127.0.0.1', inbound['port'])); s.listen(32); listeners.append(s)
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    elif method in ('reloadVPN', 'stopVPN'):
+        if method == 'stopVPN':
+            for s in listeners: s.close()
+            listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    else:
+        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child.stdin.write(line); child.stdin.flush()
+        print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close(); child.wait(timeout=10); break
+''');
+      await backend.control.connect();
+      expect(await events.readAsLines(), ['runVPN']);
+      chained = true;
+      await backend.control.refreshSubscription(subId);
+      expect(await backend.control.state(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+      expect(notices, ['per_app_target_chained_kept']);
+
+      // Non-refresh restart edit fails naming the app before stopping the tunnel.
+      await expectLater(backend.control.updateTunnelSettings(settings.copyWith(excludedRoutes: ['203.0.113.0/24'])), chainedError);
+      expect(await backend.control.state(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+      await backend.control.disconnect();
+      await expectLater(backend.control.connect(), chainedError);
+    } finally {
+      backend.control.setImportListener(null);
+    }
+  });
+
   // A crashed Windows helper leaves its kill switch, which lets the next
   // helper through: clearing it before the reconnect let traffic out until the
   // new tunnel was up.

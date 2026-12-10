@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Per-app routing: aligned chained `dialerProxy` pre-checks on macOS, Windows, Linux, and Android with the Rust compiler (accepting empty `dialerProxy`, checking `echSockopt` and `xhttp`/`splithttp` `downloadSettings` including `echSockopt` under `penetrate`, and leaving non-string values to the compiler); on Windows, Linux, and Android, subscription refreshes that turn a per-app target server into a chained server now publish cleanly, keep the running tunnel active until Disconnect, and emit a notice naming the affected apps (and Android `per_app_target_chained` errors now name the affected apps).
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

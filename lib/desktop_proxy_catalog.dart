@@ -530,6 +530,13 @@ extension _ProxyCatalog on DesktopProxy {
         }
       }
       _checkGeneration(generation);
+      if (!subscriptionRefresh &&
+          candidate.missingPerAppTargets(candidate.settings).isEmpty) {
+        final newlyChained = candidate.perAppTargetsChainedSince(before);
+        if (newlyChained.isNotEmpty) {
+          throw desktopError('per_app_target_chained', missing: newlyChained);
+        }
+      }
       if (!forceRestart &&
           jsonEncode(candidate.data) == jsonEncode(before.data))
         return result;
@@ -578,16 +585,26 @@ extension _ProxyCatalog on DesktopProxy {
       // Another change that would restart the tunnel without that server fails
       // before the tunnel stops.
       var targetGone = false;
+      var targetChained = false;
       if (restart && candidate.selected != null) {
         try {
-          candidate.perAppTargets(candidate.settings);
+          final targets = candidate.perAppTargets(candidate.settings);
+          final chained = DesktopCatalog.chainedPerAppTargets(targets);
+          if (chained.isNotEmpty) {
+            throw desktopError('per_app_target_chained', missing: chained);
+          }
         } on PlatformException catch (error) {
-          if (error.code != 'per_app_target_missing' ||
+          if ((error.code != 'per_app_target_missing' &&
+                  error.code != 'per_app_target_chained') ||
               !subscriptionRefresh ||
               !wasConnected)
             rethrow;
           restart = false;
-          targetGone = true;
+          if (error.code == 'per_app_target_chained') {
+            targetChained = true;
+          } else {
+            targetGone = true;
+          }
         }
       }
       // A change of routing rules alone, as per-app routing makes, goes to the
@@ -696,11 +713,18 @@ extension _ProxyCatalog on DesktopProxy {
           subscriptionRefresh &&
           !wasConnected &&
           candidate.perAppTargetsGoneSince(before).isNotEmpty;
+      final targetNewlyChained =
+          subscriptionRefresh &&
+          candidate.perAppTargetsChainedSince(before).isNotEmpty;
       _listener?.call(
         targetGone
             ? 'per_app_target_missing'
+            : (targetChained || (wasConnected && targetNewlyChained))
+            ? 'per_app_target_chained_kept'
             : targetLeft
             ? 'per_app_target_gone'
+            : targetNewlyChained
+            ? 'per_app_target_chained'
             : null,
       );
       return _currentResult(result, candidate);

@@ -219,6 +219,8 @@ class RepositoryTest {
         // The apps a failure names go with its event and its issue, as they were when it failed; the next event names its own.
         val named = Repository.reported(start, "per_app_target_missing", null, null, JSONObject().put("code", "per_app_target_missing"), apps = listOf("com.a", "com.b"))
         assertEquals(listOf("com.a", "com.b"), named.eventApps)
+        val chained = Repository.reported(start, "per_app_target_chained", null, null, JSONObject().put("code", "per_app_target_chained"), apps = listOf("com.c"))
+        assertEquals(listOf("com.c"), chained.eventApps)
         assertEquals(emptyList<String>(), Repository.reported(named, "invalid_settings", null, null).eventApps)
         // An error that was no refusal stays, as does its event's code.
         val connect = Repository.succeeded(Repository.reported(start, "connection_failed", source = null, refused = null))
@@ -275,5 +277,16 @@ class RepositoryTest {
         assertEquals(20L, kept.getLong("download"))
         assertEquals(100L, kept.getLong("total"))
         assertEquals(0L, kept.getLong("expire"))
+    }
+
+    @Test fun keepsRunningAfterPerAppTargetMissingOrChainedUnlessLockdownChanged() {
+        for (code in listOf("per_app_target_missing", "per_app_target_chained")) {
+            assertTrue(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = null))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = false, lockdownChange = null))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = true))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = false))
+        }
+        assertFalse(Repository.keepsRunningAfter("connection_failed", running = true, lockdownChange = null))
+        assertTrue("per_app_target_chained" in Repository.perAppTargetErrors)
     }
 }

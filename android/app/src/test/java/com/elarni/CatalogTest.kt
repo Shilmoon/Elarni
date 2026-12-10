@@ -416,4 +416,44 @@ class CatalogTest {
         val disabledErr = runCatching { forbidden.replaceNodeConfig("hidden-1", "{}") }.exceptionOrNull() as? AppFailure
         assertEquals("sharing_disabled", disabledErr?.code)
     }
+
+    @Test fun chainedTargetsMatchesFourPathSpecAndNamesAffectedApps() {
+        fun server(id: String, stream: JSONObject) = obj("id" to id, "format" to "xrayProfile",
+            "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless", "streamSettings" to stream)))))
+        val nodes = listOf(
+            server("null-d", obj("sockopt" to obj("dialerProxy" to JSONObject.NULL))),
+            server("empty-d", obj("sockopt" to obj("dialerProxy" to ""))),
+            server("nonstring-d", obj("sockopt" to obj("dialerProxy" to 1))),
+            server("mixed-invalid", obj("sockopt" to obj("dialerProxy" to "hop"), "tlsSettings" to obj("echSockopt" to obj("dialerProxy" to 1)))),
+            server("direct-c", obj("sockopt" to obj("dialerProxy" to "hop"))),
+            server("ech-c", obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "hop")))),
+            server("xhttp-c", obj("network" to "xhttp", "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop")))))),
+            server("xhttp-pen", obj("network" to "xhttp", "sockopt" to obj("penetrate" to true),
+                "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop")))))),
+            server("xhttp-pen-ech", obj("network" to "xhttp", "sockopt" to obj("penetrate" to true),
+                "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "hop"))))))),
+            server("nonobj-extra", obj("network" to "xhttp", "xhttpSettings" to obj("extra" to "bad",
+                "downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop"))))),
+        )
+        val processes = nodes.map { "com.${it.getString("id")}" }
+        val targets = JSONObject().apply { nodes.forEach { put("com.${it.getString("id")}", "node:${it.getString("id")}") } }
+        val settings = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(processes), "perAppTargets" to targets)
+        val expected = listOf("com.direct-c", "com.ech-c", "com.xhttp-c", "com.xhttp-pen-ech")
+        assertEquals(expected, Catalog.chainedTargets(settings, nodes))
+        assertEquals(emptyList<String>(), Catalog.chainedTargets(JSONObject(settings.toString()).put("perAppMode", "off"), nodes))
+        // UID sharing: second app on same UID inherits first app's unchained rule.
+        val uids = mapOf("com.empty-d" to 10100, "com.direct-c" to 10100)
+        assertEquals(listOf("com.ech-c", "com.xhttp-c", "com.xhttp-pen-ech"), Catalog.chainedTargets(settings, nodes, uids::get))
+        // perAppTargets throws per_app_target_chained naming affected apps; missing still wins when present.
+        val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(nodes))))))
+        val err = runCatching { catalog.perAppTargets(settings) { it } }.exceptionOrNull() as? AppFailure
+        assertEquals("per_app_target_chained", err?.code)
+        assertEquals(expected, err?.apps)
+        val withMissing = JSONObject(settings.toString())
+            .put("perAppProcesses", JSONArray(processes + "com.gone"))
+            .put("perAppTargets", JSONObject(targets.toString()).put("com.gone", "node:gone"))
+        val missErr = runCatching { catalog.perAppTargets(withMissing) { it } }.exceptionOrNull() as? AppFailure
+        assertEquals("per_app_target_missing", missErr?.code)
+        assertEquals(listOf("com.gone"), missErr?.apps)
+    }
 }

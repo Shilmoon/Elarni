@@ -238,6 +238,8 @@ String listenerNotice(String value) {
     'scheduled_refresh_needs_review' => l10n.scheduledRefreshNeedsReview,
     'per_app_target_missing' => l10n.perAppTargetGoneKept,
     'per_app_target_gone' => l10n.perAppTargetGone,
+    'per_app_target_chained_kept' => l10n.perAppTargetChainedKept,
+    'per_app_target_chained' => l10n.perAppTargetChained,
     'per_app_target_unresolved' => l10n.perAppTargetUnresolved,
     'selected_server_replaced' => l10n.selectedServerReplaced,
     'managed_list_missing' => l10n.managedListMissing,

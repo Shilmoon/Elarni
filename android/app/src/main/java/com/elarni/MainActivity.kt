@@ -288,6 +288,7 @@ class MainActivity : ComponentActivity() {
     private fun resultNotice(result: JSONObject): String? = listOfNotNull(
         tr(R.string.selected_server_replaced).takeIf { result.optBoolean("selectedServerReplaced") },
         result.strings("perAppTargetsLeft").takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.per_app_target_server_left, it) },
+        result.strings("perAppTargetsChained").takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.per_app_target_server_chained, it) },
         result.strings("perAppTargetsRouted").takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.backup_restored_per_app_targets, it) },
     ).joinToString(" ").ifEmpty { null }
     /** Saves an editor's draft and closes the editor, or with [move] makes that move, once the draft is stored. */

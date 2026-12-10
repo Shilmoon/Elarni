@@ -731,8 +731,10 @@ extension _ProxyCommands on DesktopProxy {
               final unchecked = {
                 for (final node in nodes)
                   if (!visible.contains(node['id']) ||
-                      semantics[node['id']]?.compiled ==
-                          'per_app_target_missing')
+                      const {
+                        'per_app_target_missing',
+                        'per_app_target_chained',
+                      }.contains(semantics[node['id']]?.compiled))
                     node['id']! as String,
               };
               refused = unchecked.isEmpty
@@ -845,7 +847,11 @@ extension _ProxyCommands on DesktopProxy {
               // server is gone; it is checked here.
               final unchecked = {
                 for (final id in added)
-                  if (semantics[id]?.compiled == 'per_app_target_missing') id,
+                  if (const {
+                    'per_app_target_missing',
+                    'per_app_target_chained',
+                  }.contains(semantics[id]?.compiled))
+                    id,
               };
               if (unchecked.isNotEmpty) {
                 final refused = await DesktopProxy._refusedOff(

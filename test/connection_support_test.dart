@@ -24,6 +24,12 @@ void main() {
     // A refresh took a per-app server while the tunnel was down.
     'per_app_target_gone':
         'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.',
+    // A refresh chained a per-app server; the running tunnel kept its settings.
+    'per_app_target_chained_kept':
+        'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server for that app in Per-app routing.',
+    // A refresh chained a per-app server while the tunnel was down.
+    'per_app_target_chained':
+        'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. Choose another server for that app in Per-app routing.',
     // The tunnel started without a per-app server whose name did not resolve.
     'per_app_target_unresolved':
         'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.',

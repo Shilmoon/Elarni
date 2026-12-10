@@ -1551,6 +1551,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.';
 
   @override
+  String get perAppTargetChainedKept =>
+      'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server for that app in Per-app routing.';
+
+  @override
+  String get perAppTargetChained =>
+      'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. Choose another server for that app in Per-app routing.';
+
+  @override
   String get perAppTargetUnresolved =>
       'A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.';
 

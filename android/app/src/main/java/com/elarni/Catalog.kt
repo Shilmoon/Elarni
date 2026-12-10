@@ -39,6 +39,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     fun danglingTargets(context: Context? = null) = Catalog.danglingTargets(settings, targetServers) { name ->
         context?.let { runCatching { it.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
     }
+    /** The listed apps whose server target dials through another server: compiling the tunnel fails for them. With [context],
+     *  apps that share a UID take one rule, as compiling does ([Catalog.chainedTargets]). */
+    fun chainedTargets(context: Context? = null) = Catalog.chainedTargets(settings, nodes) { name ->
+        context?.let { runCatching { it.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
+    }
     /** Gives the apps routed through [ids], servers that leave the shown ones, the routing rules instead ([Catalog.routeInstead]). */
     fun routeInstead(ids: Collection<String>) {
         val value = data.mapObject("settings")
@@ -603,21 +608,27 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         return config
     }
     // Apps sharing a UID share one rule, so the first listed app's target wins. The failure names every app whose server is
-    // gone, as [danglingTargets] finds them.
-    private fun perAppTargets(setting: JSONObject, process: (String) -> String): JSONArray {
+    // gone or dials through another server, as [danglingTargets] and [chainedTargets] find them.
+    internal fun perAppTargets(setting: JSONObject, process: (String) -> String): JSONArray {
         val targets = setting.mapObject("perAppTargets"); val seen = mutableSetOf<String>()
         val missing = mutableListOf<String>()
+        val chained = mutableListOf<String>()
         val rules = JSONArray(setting.strings("perAppProcesses").filter(targets::has).mapNotNull { name ->
             val id = process(name).takeIf(seen::add) ?: return@mapNotNull null
             val target = targets.getString(name)
             when {
                 target.startsWith("node:") -> nodes.firstOrNull { it.string("id") == target.substring(5) && it.string("format") == "xrayProfile" }
-                    ?.let { obj("process" to id, "target" to "server", "server" to it.getJSONObject("config")) } ?: null.also { missing += name }
+                    ?.let { node ->
+                        val config = node.getJSONObject("config")
+                        if (dialsThrough(config)) chained += name
+                        obj("process" to id, "target" to "server", "server" to config)
+                    } ?: null.also { missing += name }
                 target.startsWith("proxy:") -> obj("process" to id, "target" to "proxy", "proxy" to target.substring(6))
                 else -> obj("process" to id, "target" to target)
             }
         })
         if (missing.isNotEmpty()) throw AppFailure("per_app_target_missing", apps = missing)
+        if (chained.isNotEmpty()) throw AppFailure("per_app_target_chained", apps = chained)
         return rules
     }
     /** Compiles each server in turn, which validates it: 4,096 compiled trees at once outgrew the API 30 heap.
@@ -863,6 +874,49 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             val seen = HashSet<String>()
             return settings.strings("perAppProcesses").filter { targets.has(it) && seen.add(uid(it)?.toString() ?: it) }
                 .filter { app -> targets.string(app).let { it.startsWith("node:") && it.substring(5) !in servers } }
+        }
+        /** Whether [config]'s first outbound dials through another server, matching native/elarni-domain/src/compiler.rs.
+         *  Empty "" and null are unchained; non-null non-string values return false so the compiler rejects them as unsupported_profile. */
+        fun dialsThrough(config: JSONObject): Boolean {
+            val outbound = if (config.has("outbounds")) config.optJSONArray("outbounds")?.optJSONObject(0) else config
+            val stream = outbound?.optJSONObject("streamSettings") ?: return false
+            fun dialer(sockopt: JSONObject?): Any? = sockopt?.opt("dialerProxy")
+            fun invalid(value: Any?) = value != null && value !== JSONObject.NULL && value !is String
+            fun chained(value: Any?) = value is String && value.isNotEmpty()
+            val sockopt = stream.optJSONObject("sockopt")
+            val mainDialer = dialer(sockopt)
+            val echDialer = dialer(stream.optJSONObject("tlsSettings")?.optJSONObject("echSockopt"))
+            val download = downloadSettings(stream)
+            val downloadDialer = dialer(download?.optJSONObject("sockopt"))
+            val downloadEchDialer = dialer(download?.optJSONObject("tlsSettings")?.optJSONObject("echSockopt"))
+            if (invalid(mainDialer) || invalid(echDialer) || invalid(downloadDialer) || invalid(downloadEchDialer)) return false
+            if (chained(mainDialer) || chained(echDialer)) return true
+            val penetrate = sockopt?.opt("penetrate") == true
+            return (!penetrate && chained(downloadDialer)) || chained(downloadEchDialer)
+        }
+        private fun downloadSettings(stream: JSONObject): JSONObject? {
+            val rawMethod = stream.opt("method").takeIf { it != null && it !== JSONObject.NULL }
+            val rawNetwork = rawMethod ?: stream.opt("network")
+            val network = (rawNetwork as? String)?.lowercase() ?: "raw"
+            if (network != "xhttp" && network != "splithttp") return null
+            val key = if (stream.optJSONObject("xhttpSettings") != null) "xhttpSettings" else "splithttpSettings"
+            val transport = stream.optJSONObject(key) ?: return null
+            val rawExtra = transport.opt("extra").takeIf { it != null && it !== JSONObject.NULL }
+            val container = if (rawExtra != null) rawExtra as? JSONObject else transport
+            return container?.optJSONObject("downloadSettings")
+        }
+        /** The listed apps, in list order, whose server target dials through another server: compiling the tunnel fails for them.
+         *  Per-app routing off sends no target. Apps that share a UID ([uid], null for one not installed) share one rule, as compiling does. */
+        fun chainedTargets(settings: JSONObject, nodes: List<JSONObject>, uid: (String) -> Int? = { null }): List<String> {
+            if (settings.string("perAppMode", "off") == "off") return emptyList()
+            val targets = settings.optJSONObject("perAppTargets") ?: return emptyList()
+            val byId = nodes.filter { it.string("format") == "xrayProfile" }.associateBy { it.string("id") }
+            val seen = HashSet<String>()
+            return settings.strings("perAppProcesses").filter { targets.has(it) && seen.add(uid(it)?.toString() ?: it) }
+                .filter { app ->
+                    val target = targets.string(app)
+                    target.startsWith("node:") && byId[target.substring(5)]?.optJSONObject("config")?.let(::dialsThrough) == true
+                }
         }
         /** A server's protocol and address, such as "VLESS 203.0.113.1:443", from its first proxy outbound; "" without either.
          *  It tells apart servers whose names and subscriptions are the same ([PerAppList.serverLabels]). */
