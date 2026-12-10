@@ -3275,6 +3275,7 @@ void main() {
     WidgetTester tester, {
     String phase = 'connected',
     bool windows = false,
+    bool linux = false,
     List<Map<Object?, Object?>>? statuses,
   }) async {
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -3292,7 +3293,7 @@ void main() {
       messenger.setMockMethodCallHandler(DesktopIntegration.channel, null);
     });
     final control = FakeTunnelControl()..phase = phase;
-    await pumpApp(tester, control, windows: windows);
+    await pumpApp(tester, control, windows: windows, linux: linux);
     setLifecycle(tester, AppLifecycleState.hidden);
     await tester.pump();
     return control;
@@ -3439,14 +3440,33 @@ void main() {
     expect(control.subscriptionReads, reads + 1);
   });
 
-  testWidgets('hidden Windows window still reads state every 1 s', (
-    tester,
-  ) async {
-    final control = await pumpHidden(tester, windows: true);
-    final reads = control.stateReads;
-    await pumpSeconds(tester, 10);
-    expect(control.stateReads - reads, 10);
-  });
+  for (final linux in [false, true])
+    testWidgets(
+      'hidden ${linux ? 'Linux' : 'Windows'} window calms polling, reacts to stateListener, and refreshes on reveal',
+      (tester) async {
+        final statuses = <Map<Object?, Object?>>[];
+        final control = await pumpHidden(tester, windows: !linux, linux: linux, statuses: statuses);
+        final stateBefore = control.stateReads, autoBefore = control.automationReads;
+        await pumpSeconds(tester, 30);
+        expect(control.stateReads - stateBefore, inInclusiveRange(2, 4));
+        expect(control.automationReads, autoBefore);
+        await pumpSeconds(tester, 30);
+        expect(control.automationReads, autoBefore + 1);
+        final pushed = control.stateReads;
+        control.phase = 'disconnected';
+        control.stateListener!();
+        await tester.pump();
+        expect(control.stateReads, pushed + 1);
+        expect(statuses.last, containsPair('state', 'disconnected'));
+        final before = (control.stateReads, control.automationReads, control.subscriptionReads);
+        setLifecycle(tester, AppLifecycleState.resumed);
+        await tester.pump();
+        expect(
+          (control.stateReads, control.automationReads, control.subscriptionReads),
+          (before.$1 + 1, before.$2 + 1, before.$3 + 1),
+        );
+      },
+    );
 
   for (final linux in [false, true])
     testWidgets(

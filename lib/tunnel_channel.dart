@@ -110,7 +110,7 @@ typedef BackupExclusion = ({String name, String reason});
 abstract interface class TunnelControl implements RoutingExplain {
   void setImportListener(void Function(String? error)? listener);
 
-  /// The platform says its connection status changed; only macOS calls it.
+  /// The platform says its connection status changed.
   void setStateListener(void Function()? listener);
   Future<SubscriptionSnapshot> setNodeFavorite(String nodeId, bool favorite);
 
@@ -333,10 +333,13 @@ final class NativeTunnelControl implements TunnelControl {
     Future<Map<String, Object?>> Function(String, Map<String, Object?>?)?
     invoke,
     void Function(void Function(String?)?)? importListener,
+    void Function(void Function()?)? stateListener,
   }) : _invoke = invoke,
-       _importListener = importListener;
+       _importListener = importListener,
+       _stateListenerRegistrar = stateListener;
 
   final void Function(void Function(String?)?)? _importListener;
+  final void Function(void Function()?)? _stateListenerRegistrar;
   void Function()? _stateListener;
 
   @override
@@ -407,6 +410,10 @@ final class NativeTunnelControl implements TunnelControl {
 
   @override
   void setStateListener(void Function()? listener) {
+    if (_stateListenerRegistrar != null) {
+      _stateListenerRegistrar(listener);
+      return;
+    }
     _stateListener = listener;
   }
 

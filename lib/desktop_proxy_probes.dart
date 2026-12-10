@@ -615,16 +615,16 @@ extension _ProxyProbes on DesktopProxy {
   // Callers validate this revision after awaiting cleanup so a newer Stop wins.
   Future<int> _interruptManualProbes() async {
     if (_manualProbes == 0) return _generation;
-    _interruptingProbes = true;
+    _interruptingProbes++;
     final generation = ++_generation;
     try {
       for (final worker in _workers.toList()) {
         worker.kill();
       }
-      await _operation?.future;
+      await _manualProbesDone?.future;
       return generation;
     } finally {
-      _interruptingProbes = false;
+      _interruptingProbes--;
     }
   }
 }

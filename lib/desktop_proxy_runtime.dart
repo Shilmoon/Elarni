@@ -8,11 +8,14 @@ extension _ProxyRuntime on DesktopProxy {
         _operation != null ||
         !{'disconnected', 'prepared', 'failed'}.contains(_state))
       throw desktopError('busy');
-    final done = _operation = Completer<void>(), generation = _generation;
+    final done = _operation = Completer<void>();
+    var generation = _generation;
     // Before any check can fail: an earlier port failure must not stand for
     // this attempt's, which would drop the Block without VPN system proxy.
     _listenerFailure = null;
     try {
+      generation = await _interruptManualProbes();
+      _checkGeneration(generation);
       await _stopProcess(hold: true);
       _checkGeneration(generation);
       if (Platform.isWindows || Platform.isLinux) {
@@ -67,6 +70,7 @@ extension _ProxyRuntime on DesktopProxy {
       _guardStale = false;
       _operation = null;
       done.complete();
+      _scheduleAutomation();
     }
   }
 
@@ -285,8 +289,12 @@ extension _ProxyRuntime on DesktopProxy {
   // server. The catalog is unchanged, so nothing is saved.
   Future<void> _restart() async {
     if (_operation != null || _state != 'connected') throw desktopError('busy');
-    final done = _operation = Completer<void>(), generation = _generation;
+    final done = _operation = Completer<void>();
+    var generation = _generation;
     try {
+      generation = await _interruptManualProbes();
+      _checkGeneration(generation);
+      if (_state != 'connected') throw desktopError('busy');
       _state = 'reconnecting';
       await _stopProcess(hold: true);
       _checkGeneration(generation);
@@ -302,6 +310,7 @@ extension _ProxyRuntime on DesktopProxy {
     } finally {
       _operation = null;
       done.complete();
+      _scheduleAutomation();
     }
   }
 
@@ -420,6 +429,8 @@ extension _ProxyRuntime on DesktopProxy {
     _transferNow = false;
     if (_stallRestart != _ProxyAutomation._serverRevision(catalog))
       _stallRestart = null;
+    _checkLivenessChanged();
+    _scheduleAutomation();
   }
 
   // What the app keeps of the servers a core changes between by itself:
@@ -861,12 +872,15 @@ extension _ProxyRuntime on DesktopProxy {
       if (stalled) _transferNow = true;
     }
     _automation.corePathChanged(_now);
+    _checkLivenessChanged();
+    _scheduleAutomation();
   }
 
   void _reportUnexpectedStop({required bool session}) {
     _state = 'failed';
     if (session && _catalog?.settings.blockWithoutVPN == true)
       _guardKept = true;
+    unawaited(_syncSystemProxy());
     // Settings edits reconnect, so the catalog matches the running session.
     final settings = _catalog?.settings;
     _listener?.call(
@@ -1142,6 +1156,7 @@ extension _ProxyRuntime on DesktopProxy {
     }
     await _stopProcess(release: release, deadline: deadline);
     await _operation?.future;
+    await _manualProbesDone?.future;
     // A launch can cross the first cancellation.
     await _stopProcess(release: release, deadline: deadline);
     // No helper took the stop: one that crashed or was reaped leaves its kill

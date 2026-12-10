@@ -469,17 +469,17 @@ extension _ProxyCatalog on DesktopProxy {
     // it touches the running core.
     int? automationEpoch,
   }) async {
-    _checkGeneration(await _interruptManualProbes());
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>();
-    final generation = _generation,
-        before = _catalog!,
-        candidate = _catalog!.copy();
+    var generation = _generation;
+    final before = _catalog!, candidate = _catalog!.copy();
     final previousState = _state;
     final wasConnected = previousState == 'connected';
     var checkpoint = false, runtimeChanged = false;
     try {
+      generation = await _interruptManualProbes();
+      _checkGeneration(generation);
       final result = await edit(candidate);
       _checkGeneration(generation);
       // Validate before fetching assets, journaling, or touching the runtime.
@@ -760,6 +760,7 @@ extension _ProxyCatalog on DesktopProxy {
         await _retireAssets();
       _operation = null;
       done.complete();
+      _scheduleAutomation();
     }
   }
 

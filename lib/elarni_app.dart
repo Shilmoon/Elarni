@@ -648,7 +648,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     _adoptPingSettings();
     _wasWindowShown = _windowShown;
     // The rates are read only while the window is shown; returning from hidden
-    // on macOS refreshes state, recovery and servers at once.
+    // refreshes state, recovery and servers at once.
     _lifecycle = AppLifecycleListener(
       onStateChange: (_) {
         if (!mounted) return;
@@ -656,7 +656,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         final revealed = shown && !_wasWindowShown;
         _wasWindowShown = shown;
         _followMonitoring();
-        if (revealed && !widget.desktopCore) {
+        if (revealed) {
           unawaited(_refreshState(queue: true));
           unawaited(_refreshAutomation());
           unawaited(_refreshSubscriptions());
@@ -675,8 +675,8 @@ class _ElarniHomeState extends State<ElarniHome> {
       if (mounted) unawaited(_refreshState(queue: true));
     });
     _load(pingOnLoad: true);
-    // A hidden macOS window reads a calm connection every 10 s because each
-    // read wakes the tunnel extension; the platform tells status changes.
+    // A hidden window reads a calm connection every 10 s; the backend pushes
+    // status changes as they happen.
     _localStateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (mounted && !_busy && timer.tick % 60 == 0) {
         unawaited(widget.desktop.remindExpiring(_subscriptions));

@@ -1019,7 +1019,6 @@ extension _HomeController on _ElarniHomeState {
       _stateAvailable && _state == TunnelState.connected && _windowShown;
 
   bool get _hiddenCalm =>
-      !widget.desktopCore &&
       !_windowShown &&
       _stateAvailable &&
       !_busy &&
