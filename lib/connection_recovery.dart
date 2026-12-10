@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import 'connection_support.dart';
@@ -84,6 +85,99 @@ List<AutomationTarget> resolveRecoveryTargets({
   return [primary, _withId('target2', second)];
 }
 
+AutomationTarget? _parseOwnTarget(
+  String rawUrl,
+  String rawStatus,
+  String body,
+) {
+  final text = rawUrl.trim(), url = Uri.tryParse(text);
+  final status = int.tryParse(rawStatus.trim());
+  if (url == null ||
+      !{'https', 'http'}.contains(url.scheme) ||
+      _host(text).isEmpty ||
+      url.userInfo.isNotEmpty ||
+      url.hasFragment ||
+      RegExp(r'[\x00-\x20\x7f]').hasMatch(text) ||
+      url.port < 1 ||
+      url.port > 65535 ||
+      status == null ||
+      status < 200 ||
+      status > 299) {
+    return null;
+  }
+  return _target('target1', text, status, body);
+}
+
+AutomationSelectionPolicy _parsePolicy(Object? value) => switch (value) {
+  'lowestLatency' => AutomationSelectionPolicy.lowestLatency,
+  'orderedFallback' => AutomationSelectionPolicy.orderedFallback,
+  _ => AutomationSelectionPolicy.fixed,
+};
+
+Set<String> _vpnNodeIds(List<SubscriptionGroup> groups) => {
+  for (final g in groups)
+    for (final n in g.nodes)
+      if (n.isVPN) n.id,
+};
+
+AutomationConfiguration deriveRecoveryConfiguration({
+  required List<SubscriptionGroup> groups,
+  required String selectedId,
+  required bool enabled,
+  required bool planEdited,
+  required List<String> backups,
+  required bool fastest,
+  required bool ownAddress,
+  required AutomationTarget? typedTarget,
+  required AutomationSelectionPolicy savedPolicy,
+  required List<String> savedNodeIds,
+  required List<AutomationTarget> savedTargets,
+}) {
+  final available = _vpnNodeIds(groups);
+  final preserve = !enabled && !planEdited;
+  final seen = preserve ? <String>{} : {selectedId};
+  final filtered = [
+    for (final id in preserve ? savedNodeIds : backups)
+      if (available.contains(id) && seen.add(id)) id,
+  ];
+  final nodeIds = preserve ? filtered : [selectedId, ...filtered];
+  final policy = preserve
+      ? savedPolicy
+      : filtered.isEmpty
+      ? AutomationSelectionPolicy.fixed
+      : fastest
+      ? AutomationSelectionPolicy.lowestLatency
+      : AutomationSelectionPolicy.orderedFallback;
+  final targets = preserve || (!enabled && ownAddress && typedTarget == null)
+      ? List.of(savedTargets)
+      : resolveRecoveryTargets(
+          ownAddress: ownAddress,
+          typedTarget: typedTarget,
+          savedTargets: savedTargets,
+          hasBackups: filtered.isNotEmpty,
+        );
+  final nodes = {
+    for (final g in groups)
+      for (final n in g.nodes) n.id: n,
+  };
+  return AutomationConfiguration(
+    enabled: enabled,
+    policy: policy,
+    subscriptionId: groups
+        .firstWhere(
+          (g) => g.nodes.any((n) => n.id == selectedId),
+          orElse: () => groups.first,
+        )
+        .id,
+    nodeIds: nodeIds,
+    russianEntryNodeIds: [
+      for (final id in nodeIds)
+        if (nodes[id] case final n? when ServerLocation.isRussianEntry(n)) id,
+    ],
+    targets: targets,
+  );
+}
+
 Column _col(List<Widget> children) => Column(
   mainAxisSize: MainAxisSize.min,
   crossAxisAlignment: CrossAxisAlignment.start,
@@ -110,27 +204,35 @@ class ConnectionRecoveryDialog extends StatefulWidget {
 
 class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
   late bool _enabled, _fastest, _ownAddress;
-  late final List<String> _backups;
+  late final List<String> _backups, _initialBackups, _savedNodeIds;
+  late final AutomationSelectionPolicy _savedPolicy;
   late final List<AutomationTarget> _savedTargets;
   late final TextEditingController _url, _status, _body;
+  late final (bool, bool, String, String, String) _initialPlan;
   bool _checksExpanded = false, _saving = false;
   String? _error;
+
+  (bool, bool, String, String, String) get _plan =>
+      (_fastest, _ownAddress, _url.text, _status.text, _body.text);
+
+  bool get _planEdited =>
+      _plan != _initialPlan || !listEquals(_backups, _initialBackups);
 
   @override
   void initState() {
     super.initState();
     final config = widget.snapshot['configuration'] as Map? ?? {};
-    final policy = config['policy'];
+    _savedPolicy = _parsePolicy(config['policy']);
+    _savedNodeIds = ((config['nodeIDs'] as List?) ?? [])
+        .whereType<String>()
+        .toList();
     _enabled = config['enabled'] == true;
-    _fastest = policy == 'lowestLatency';
-    final available = {
-      for (final g in widget.groups) ...g.nodes.map((n) => n.id),
-    };
+    _fastest = _savedPolicy == AutomationSelectionPolicy.lowestLatency;
+    final available = _vpnNodeIds(widget.groups);
     final seen = {widget.selectedId};
     _backups = [
-      if (policy != 'fixed')
-        for (final id
-            in ((config['nodeIDs'] as List?) ?? []).whereType<String>())
+      if (_savedPolicy != AutomationSelectionPolicy.fixed)
+        for (final id in _savedNodeIds)
           if (available.contains(id) && seen.add(id)) id,
     ];
     final raw = ((config['targets'] as List?) ?? []).whereType<Map>().toList();
@@ -149,6 +251,8 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
       ..addListener(_onUrlChanged);
     _status = TextEditingController(text: '${first?.expectedStatus ?? 204}');
     _body = TextEditingController(text: first?.expectedBody ?? '');
+    _initialBackups = List.of(_backups);
+    _initialPlan = _plan;
   }
 
   void _onUrlChanged() => setState(() {});
@@ -206,63 +310,31 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
   }
 
   Future<void> _save() async {
-    List<AutomationTarget> targets = const [];
-    if (_enabled && !_ownAddress) {
-      targets = resolveRecoveryTargets(
-        ownAddress: false,
-        hasBackups: _backups.isNotEmpty,
-      );
-    } else if (_enabled) {
-      final text = _url.text.trim();
-      final url = Uri.tryParse(text);
-      final status = int.tryParse(_status.text.trim());
-      if (url == null ||
-          !{'https', 'http'}.contains(url.scheme) ||
-          _host(text).isEmpty ||
-          url.userInfo.isNotEmpty ||
-          url.hasFragment ||
-          status == null ||
-          status < 200 ||
-          status > 299) {
-        setState(() {
-          _checksExpanded = true;
-          _error = l10n.recoveryTargetInvalid(1);
-        });
-        return;
-      }
-      targets = _ownTargets(text, status, _body.text);
+    final typedTarget = _ownAddress
+        ? _parseOwnTarget(_url.text, _status.text, _body.text)
+        : null;
+    if (_enabled && _ownAddress && typedTarget == null) {
+      setState(() {
+        _checksExpanded = true;
+        _error = l10n.recoveryTargetInvalid(1);
+      });
+      return;
     }
     _update(() => _saving = true);
-    final hasBackups = _enabled && _backups.isNotEmpty;
-    final nodeIds = hasBackups
-        ? [widget.selectedId, ..._backups]
-        : [widget.selectedId];
-    final nodes = {
-      for (final g in widget.groups)
-        for (final n in g.nodes) n.id: n,
-    };
     try {
       await widget.save(
-        AutomationConfiguration(
+        deriveRecoveryConfiguration(
+          groups: widget.groups,
+          selectedId: widget.selectedId,
           enabled: _enabled,
-          policy: !hasBackups
-              ? AutomationSelectionPolicy.fixed
-              : _fastest
-              ? AutomationSelectionPolicy.lowestLatency
-              : AutomationSelectionPolicy.orderedFallback,
-          subscriptionId: widget.groups
-              .firstWhere(
-                (g) => g.nodes.any((n) => n.id == widget.selectedId),
-                orElse: () => widget.groups.first,
-              )
-              .id,
-          nodeIds: nodeIds,
-          russianEntryNodeIds: [
-            for (final id in nodeIds)
-              if (nodes[id] case final n? when ServerLocation.isRussianEntry(n))
-                id,
-          ],
-          targets: targets,
+          planEdited: _planEdited,
+          backups: _backups,
+          fastest: _fastest,
+          ownAddress: _ownAddress,
+          typedTarget: typedTarget,
+          savedPolicy: _savedPolicy,
+          savedNodeIds: _savedNodeIds,
+          savedTargets: _savedTargets,
         ),
       );
       if (mounted) Navigator.pop(context);
@@ -516,9 +588,7 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
                 contentPadding: EdgeInsets.zero,
                 title: Text(l10n.recoveryUseFastestBackup),
                 value: _fastest,
-                onChanged: _saving
-                    ? null
-                    : (v) => setState(() => _fastest = v),
+                onChanged: _saving ? null : (v) => setState(() => _fastest = v),
               ),
               Text(l10n.recoveryTcpFirstHelp, style: subtle),
             ],
