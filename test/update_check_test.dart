@@ -1600,6 +1600,271 @@ void main() {
         expect(desktop.availableUpdate, isNull);
       },
     );
+
+    test(
+      'in-flight download invalidated by no-newer check on same feed is discarded across completion, refusal and error paths',
+      () async {
+        for (final outcome in ['complete', 'refused', 'error']) {
+          stored = [jsonEncode({'updateFeedURL': feedURL})];
+          quits.clear();
+          final downloadGate = Completer<void>();
+          control = FakeTunnelControl()
+            ..checkUpdateValue = releaseReply('0.7.0')
+            ..updateStatusValue = {'kind': 'msi', 'silent': true}
+            ..downloadUpdateValue = outcome == 'refused'
+                ? const {'refused': 'approval_required'}
+                : downloaded
+            ..downloadUpdateError = outcome == 'error'
+                ? PlatformException(code: 'cancelled')
+                : null
+            ..onDownloadUpdate = () async {
+              await downloadGate.future;
+              // Simulate a signed package present on disk when the download settles.
+              control.updateStatusValue = {
+                'kind': 'msi',
+                'silent': true,
+                'ready': '0.7.0',
+              };
+            }
+            ..onDiscardUpdate = () async {
+              control.updateStatusValue = const {'kind': 'msi', 'silent': true};
+            };
+          final desktop = await start();
+          expect(desktop.updateStage, UpdateStage.downloading, reason: outcome);
+
+          // Re-saving the same URL returns newer: false while download is open.
+          control.checkUpdateValue = releaseReply('0.6.1', newer: false);
+          await desktop.update(updateFeedURL: feedURL);
+          await pumpEventQueue();
+          expect(control.discardUpdateCalls, 0, reason: outcome);
+          expect(saved()['updateDiscardPending'], isTrue, reason: outcome);
+
+          downloadGate.complete();
+          await pumpEventQueue();
+          expect(control.discardUpdateCalls, 1, reason: outcome);
+          expect(desktop.updateStage, UpdateStage.none, reason: outcome);
+          expect(desktop.updateVersion, isNull, reason: outcome);
+          expect(saved()['updateDiscardPending'], isFalse, reason: outcome);
+
+          // Fresh startup with unreachable feed does not recover or auto-install.
+          control
+            ..phase = 'disconnected'
+            ..checkUpdateError = PlatformException(code: 'fetch_failed');
+          final restarted = await start();
+          expect(restarted.updateStage, UpdateStage.none, reason: outcome);
+          expect(restarted.updateVersion, isNull, reason: outcome);
+          expect(control.installRelaunches, isEmpty, reason: outcome);
+        }
+      },
+    );
+
+    test(
+      'declined or failed install after feed clear, feed change, or no-newer reply discards package and never restores ready',
+      () async {
+        for (final (trigger, installError) in [
+          ('feed clear', 'elevation_denied'),
+          ('feed change', 'elevation_denied'),
+          ('no-newer reply', 'elevation_denied'),
+          ('feed clear failed marker', 'update_failed'),
+        ]) {
+          stored = [jsonEncode({'updateFeedURL': feedURL})];
+          quits.clear();
+          final installGate = Completer<void>();
+          control = FakeTunnelControl()
+            ..checkUpdateValue = releaseReply('0.7.0')
+            ..updateStatusValue = {
+              'kind': 'msi',
+              'silent': false,
+              'ready': '0.7.0',
+            }
+            ..installUpdateError = PlatformException(code: installError)
+            ..onInstallUpdate = () async {
+              await installGate.future;
+              if (installError == 'update_failed') {
+                control.updateStatusValue = const {
+                  'kind': 'msi',
+                  'silent': false,
+                  'failed': '0.7.0',
+                };
+              }
+            }
+            ..onDiscardUpdate = () async {
+              control.updateStatusValue = const {
+                'kind': 'msi',
+                'silent': false,
+              };
+            };
+          final desktop = await start();
+          expect(desktop.updateStage, UpdateStage.ready, reason: trigger);
+
+          final installing = desktop.installUpdate(reconnect: true);
+          await pumpEventQueue();
+          expect(desktop.updateStage, UpdateStage.installing, reason: trigger);
+
+          if (trigger == 'feed clear' || trigger == 'feed clear failed marker') {
+            await desktop.update(updateFeedURL: '');
+          } else if (trigger == 'feed change') {
+            control.checkUpdateError = PlatformException(code: 'fetch_failed');
+            await desktop.update(
+              updateFeedURL: 'https://other.example/latest.json',
+            );
+          } else {
+            control.checkUpdateValue = releaseReply('0.6.1', newer: false);
+            desktop.appVersion = '0.6.1+1';
+          }
+          await pumpEventQueue();
+          expect(control.discardUpdateCalls, 0, reason: trigger);
+          expect(desktop.updateStage, UpdateStage.installing, reason: trigger);
+          expect(saved()['updateDiscardPending'], isTrue, reason: trigger);
+
+          final observedStages = <UpdateStage>[];
+          desktop.addListener(() => observedStages.add(desktop.updateStage));
+          installGate.complete();
+          await installing;
+
+          expect(control.discardUpdateCalls, 1, reason: trigger);
+          expect(desktop.updateStage, UpdateStage.none, reason: trigger);
+          expect(desktop.updateVersion, isNull, reason: trigger);
+          expect(desktop.reconnectAfterUpdate, isFalse, reason: trigger);
+          expect(saved()['updateDiscardPending'], isFalse, reason: trigger);
+          expect(
+            observedStages,
+            isNot(anyElement(anyOf(UpdateStage.ready, UpdateStage.failed))),
+            reason: '$trigger published $observedStages',
+          );
+
+          // Fresh startup sees clean cache and does not recover the invalidated package.
+          control
+            ..phase = 'disconnected'
+            ..checkUpdateError = PlatformException(code: 'fetch_failed');
+          final restarted = await start();
+          expect(restarted.updateStage, UpdateStage.none, reason: trigger);
+          expect(restarted.updateVersion, isNull, reason: trigger);
+        }
+      },
+    );
+
+    test(
+      'canceled or failed discard persists pending flag and blocks stale startup install across restarts and legacy migration',
+      () async {
+        // 1. Canceled discard on feed change is honored before updateStatus on restart.
+        final discardGate = Completer<void>();
+        control = FakeTunnelControl()
+          ..phase = 'connected'
+          ..checkUpdateError = PlatformException(code: 'fetch_failed')
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          }
+          ..onDiscardUpdate = () => discardGate.future;
+        final desktop = DesktopIntegration()
+          ..updateControl = control
+          ..onQuit = quit;
+        await desktop.load();
+        desktop.appVersion = '0.6.1';
+        await pumpEventQueue();
+        expect(desktop.updateStage, UpdateStage.ready);
+        await desktop.update(
+          updateFeedURL: 'https://other.example/latest.json',
+        );
+        expect(saved()['updateFeedURL'], 'https://other.example/latest.json');
+        expect(saved()['updateDiscardPending'], isTrue);
+        expect(control.discardUpdateCalls, 1);
+        // Dispose simulates app exit canceling the in-flight discard while 0.7.0 stays on disk.
+        desktop.dispose();
+
+        final events = <String>[];
+        control = FakeTunnelControl()
+          ..phase = 'disconnected'
+          ..checkUpdateError = PlatformException(code: 'fetch_failed')
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          }
+          ..onDiscardUpdate = () async {
+            events.add('discard');
+            control.updateStatusValue = const {'kind': 'msi', 'silent': true};
+          }
+          ..onUpdateStatus = () async {
+            events.add('status');
+          };
+        final restarted = await start();
+        expect(events, ['discard', 'status']);
+        expect(restarted.updateStage, UpdateStage.none);
+        expect(restarted.updateVersion, isNull);
+        expect(control.installRelaunches, isEmpty);
+        expect(saved()['updateDiscardPending'], isFalse);
+
+        // 2. If discard continues to fail on restart, _readUpdateStatus still refuses to arm or install.
+        stored = [
+          jsonEncode({
+            'updateFeedURL': 'https://other.example/latest.json',
+            'updateDiscardPending': true,
+          }),
+        ];
+        control = FakeTunnelControl()
+          ..phase = 'disconnected'
+          ..checkUpdateError = PlatformException(code: 'fetch_failed')
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          }
+          ..discardUpdateError = PlatformException(code: 'update_failed');
+        final stuck = await start();
+        expect(control.discardUpdateCalls, greaterThanOrEqualTo(1));
+        expect(stuck.updateStage, UpdateStage.none);
+        expect(stuck.updateVersion, isNull);
+        expect(control.installRelaunches, isEmpty);
+        expect(saved()['updateDiscardPending'], isTrue);
+
+        // 3. Legacy credentialed feed migration clears URL and discards staged package.
+        stored = [
+          jsonEncode({
+            'updateFeedURL': 'https://user@mirror.example/feed.json',
+          }),
+        ];
+        control = FakeTunnelControl()
+          ..phase = 'disconnected'
+          ..checkUpdateError = PlatformException(code: 'fetch_failed')
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          }
+          ..discardUpdateError = PlatformException(code: 'update_failed');
+        final migrated = await start();
+        expect(migrated.updateFeedURL, '');
+        expect(saved()['updateFeedURL'], '');
+        expect(saved()['updateDiscardPending'], isTrue);
+        expect(control.discardUpdateCalls, 1);
+        expect(control.installRelaunches, isEmpty);
+
+        // Next start completes the pending discard cleanly before trusting disk state.
+        control = FakeTunnelControl()
+          ..phase = 'disconnected'
+          ..checkUpdateError = PlatformException(code: 'fetch_failed')
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          }
+          ..onDiscardUpdate = () async {
+            control.updateStatusValue = const {'kind': 'msi', 'silent': true};
+          };
+        final afterMigration = await start();
+        expect(control.discardUpdateCalls, 1);
+        expect(saved()['updateDiscardPending'], isFalse);
+        await afterMigration.update(
+          updateFeedURL: 'https://other.example/latest.json',
+        );
+        await pumpEventQueue();
+        expect(afterMigration.updateStage, UpdateStage.none);
+        expect(control.installRelaunches, isEmpty);
+      },
+    );
   });
 }
 

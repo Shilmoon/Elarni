@@ -132,9 +132,12 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 	}
 	switch method {
 	case "discardUpdate":
-		update.Discard(directory)
-		if err := os.Remove(filepath.Join(directory, failedUpdate)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err, true
+		discardErr := update.Discard(directory)
+		if err := os.Remove(filepath.Join(directory, failedUpdate)); err != nil && !errors.Is(err, os.ErrNotExist) && discardErr == nil {
+			discardErr = err
+		}
+		if discardErr != nil {
+			return nil, errors.New("update_failed"), true
 		}
 		return map[string]any{}, nil, true
 	case "updateStatus":
@@ -151,7 +154,7 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 			status["ready"] = staged.Version
 		} else {
 			// The installed build caught up with the download, or the download is damaged.
-			update.Discard(directory)
+			_ = update.Discard(directory)
 		}
 		return status, nil, true
 	case "downloadUpdate":
@@ -179,7 +182,7 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 		return nil, errors.New("update_invalid"), true
 	}
 	if _, err := update.Staged(directory, kind, appVersion()); err != nil {
-		update.Discard(directory)
+		_ = update.Discard(directory)
 		return nil, err, true
 	}
 	data, err := installUpdate(kind, directory, request.Relaunch)
@@ -235,6 +238,6 @@ func installStagedUpdateWith(root, directory string, stage func(source, target s
 
 // markFailedUpdate replaces a download whose install failed with its version alone.
 func markFailedUpdate(directory, version string) {
-	update.Discard(directory)
+	_ = update.Discard(directory)
 	_ = os.WriteFile(filepath.Join(directory, failedUpdate), []byte(version+"\n"), 0o600)
 }

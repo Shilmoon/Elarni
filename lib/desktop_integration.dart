@@ -122,9 +122,13 @@ final class DesktopIntegration extends ChangeNotifier {
   // offers only their release page.
   final _refusedUpdates = <String>{};
   Future<void>? _updateStatus;
-  Future<void>? _discardingUpdate;
+  Future<bool>? _discardingUpdate;
   int _feedGeneration = 0;
+  int _discardEpoch = 0;
+  bool _discardPending = false;
+  bool _persistedDiscardPending = false;
   bool _downloadingUpdate = false;
+  bool _downloadInFlight = false;
   // When the automatic download may run again after one the network cut.
   DateTime? _downloadRetry;
 
@@ -192,6 +196,7 @@ final class DesktopIntegration extends ChangeNotifier {
         onAction?.call(call.arguments as String);
       }
     });
+    var migratedLegacyFeed = false;
     try {
       final raw = await channel.invokeMethod<String>('getPreferences');
       hostAvailable = true;
@@ -221,6 +226,7 @@ final class DesktopIntegration extends ChangeNotifier {
             uri.host.isNotEmpty &&
             uri.userInfo.isNotEmpty) {
           nextFeed = '';
+          migratedLegacyFeed = true;
         } else {
           throw const FormatException();
         }
@@ -289,6 +295,11 @@ final class DesktopIntegration extends ChangeNotifier {
       autoUpdate = value['autoUpdate'] != false;
       // Asked for once: the app connects at this start only.
       _connectPending = value['reconnectAfterUpdate'] == true;
+      _persistedDiscardPending = value['updateDiscardPending'] == true;
+      _discardPending =
+          updateControl != null &&
+          (_persistedDiscardPending || migratedLegacyFeed);
+      if (_discardPending) _discardEpoch++;
       updateAttempted = nextAttempted;
       available = true;
     } on MissingPluginException {
@@ -298,9 +309,17 @@ final class DesktopIntegration extends ChangeNotifier {
       if (!_closed) error = l10n.appPreferencesNotLoaded;
     }
     if (!_closed) notifyListeners();
-    if (_connectPending) await _store(reconnectAfterUpdate: false);
+    if (available && (_connectPending || migratedLegacyFeed)) {
+      await _store(
+        reconnectAfterUpdate: _connectPending ? false : null,
+        updateDiscardPending: migratedLegacyFeed && updateControl != null
+            ? true
+            : null,
+      );
+    }
     _loaded = true;
     _deliverConnect();
+    if (_discardPending) unawaited(_discardStagedUpdate());
     unawaited(checkForUpdate());
   }
 
@@ -323,6 +342,7 @@ final class DesktopIntegration extends ChangeNotifier {
     String? updateAttempted,
     String? pausedPerAppMode,
     bool? trayHintShown,
+    bool? updateDiscardPending,
   }) async {
     while (saving && !_closed) await _saved?.future;
     if (_closed || !available) return false;
@@ -332,6 +352,7 @@ final class DesktopIntegration extends ChangeNotifier {
         updateAttempted: updateAttempted,
         pausedPerAppMode: pausedPerAppMode,
         trayHintShown: trayHintShown,
+        updateDiscardPending: updateDiscardPending,
       );
       return true;
     } on Object {
@@ -369,6 +390,7 @@ final class DesktopIntegration extends ChangeNotifier {
     bool? reconnectAfterUpdate,
     String? updateAttempted,
     String? pausedPerAppMode,
+    bool? updateDiscardPending,
   }) async {
     if (_closed || saving || !available)
       throw StateError('Desktop preferences unavailable');
@@ -387,6 +409,12 @@ final class DesktopIntegration extends ChangeNotifier {
           await channel.invokeMethod<bool>('requestNotifications') != true) {
         throw PlatformException(code: 'notifications_denied');
       }
+      final feedChanged =
+          updateFeedURL != null &&
+          (updateFeedURL != this.updateFeedURL || updateFeedURL.isEmpty);
+      final nextDiscardPending =
+          updateDiscardPending ??
+          (feedChanged && updateControl != null ? true : _discardPending);
       final next = {
         'version': 1,
         'theme': (theme ?? this.theme).name,
@@ -416,11 +444,13 @@ final class DesktopIntegration extends ChangeNotifier {
             reconnectAfterUpdate ?? this.reconnectAfterUpdate,
         'updateAttempted': updateAttempted ?? this.updateAttempted,
         'pausedPerAppMode': pausedPerAppMode ?? this.pausedPerAppMode,
+        'updateDiscardPending': nextDiscardPending,
       };
       await channel.invokeMethod<void>('setPreferences', {
         'json': jsonEncode(next),
       });
       if (_closed) return;
+      _persistedDiscardPending = nextDiscardPending;
       this.theme = theme ?? this.theme;
       this.accent = accent ?? this.accent;
       this.language = language ?? this.language;
@@ -449,9 +479,6 @@ final class DesktopIntegration extends ChangeNotifier {
       this.updateAttempted = updateAttempted ?? this.updateAttempted;
       this.pausedPerAppMode = pausedPerAppMode ?? this.pausedPerAppMode;
       if (updateFeedURL != null) {
-        final previousFeed = this.updateFeedURL;
-        final feedChanged =
-            updateFeedURL != previousFeed || updateFeedURL.isEmpty;
         // Saving the feed, even unchanged, checks it again now.
         this.updateFeedURL = updateFeedURL;
         _updateCheckedFor = null;
@@ -468,6 +495,7 @@ final class DesktopIntegration extends ChangeNotifier {
           _feedGeneration++;
           _refusedUpdates.clear();
           _downloadRetry = null;
+          _requestDiscard();
           if (updateStage != UpdateStage.installing) {
             unawaited(_discardStagedUpdate());
           }
@@ -499,13 +527,47 @@ final class DesktopIntegration extends ChangeNotifier {
     unawaited(checkForUpdate());
   }
 
+  int _requestDiscard() {
+    if (updateControl == null) return _discardEpoch;
+    _discardPending = true;
+    return ++_discardEpoch;
+  }
+
+  Future<void> _persistDiscardPending(int epoch) async {
+    if (updateControl == null) return;
+    while (saving && !_closed) await _saved?.future;
+    if (_closed ||
+        !available ||
+        _persistedDiscardPending ||
+        !_discardPending ||
+        epoch != _discardEpoch) {
+      return;
+    }
+    await _store(updateDiscardPending: true);
+  }
+
+  Future<void> _clearPersistedDiscard(int epoch) async {
+    while (saving && !_closed) await _saved?.future;
+    if (_closed ||
+        !available ||
+        !_persistedDiscardPending ||
+        _discardPending ||
+        epoch != _discardEpoch ||
+        _downloadInFlight ||
+        updateStage == UpdateStage.installing) {
+      return;
+    }
+    await _store(updateDiscardPending: false);
+  }
+
   // Serializes update cache cleanup so a concurrent status read or download
-  // cannot race ahead of or resurrect a discarded package.
-  Future<void> _discardStagedUpdate() {
+  // cannot race ahead of or resurrect a discarded package. Returns true once
+  // the cache is confirmed empty (or this install has no update cache).
+  Future<bool> _discardStagedUpdate() {
     final control = updateControl;
-    if (control == null) return Future<void>.value();
+    if (control == null) return Future<bool>.value(true);
     final prior = _discardingUpdate;
-    late final Future<void> task;
+    late final Future<bool> task;
     task = () async {
       if (prior != null) {
         try {
@@ -514,12 +576,33 @@ final class DesktopIntegration extends ChangeNotifier {
           // A prior discard failure does not prevent the next cleanup.
         }
       }
-      if (_closed) return;
+      if (_closed) return false;
+      final epoch = _discardEpoch;
+      final hadDownload = _downloadInFlight;
+      final wasInstalling = updateStage == UpdateStage.installing;
+      var cleared = false;
       try {
         await control.discardUpdate();
+        cleared = true;
+      } on PlatformException catch (error) {
+        // Portable and diagnostics builds have no update cache to clear.
+        cleared = error.code == 'update_unsupported';
       } on Object {
-        // Best-effort cleanup if the core cannot discard (e.g. portable build).
+        // Keep discard pending so the next check or launch retries before
+        // trusting anything left in the update cache.
       }
+      if (_closed) return false;
+      if (cleared &&
+          epoch == _discardEpoch &&
+          !hadDownload &&
+          !_downloadInFlight &&
+          !wasInstalling &&
+          updateStage != UpdateStage.installing) {
+        _discardPending = false;
+        await _clearPersistedDiscard(epoch);
+        return true;
+      }
+      return false;
     }().whenComplete(() {
       if (identical(_discardingUpdate, task)) _discardingUpdate = null;
     });
@@ -534,12 +617,16 @@ final class DesktopIntegration extends ChangeNotifier {
     final generation = _feedGeneration;
     final last = updateChecked;
     final reader = feedControl ?? updateControl;
+    var startedStatus = false;
     if (!_closed &&
         available &&
         feed.isNotEmpty &&
         version != null &&
-        updateControl != null)
-      _updateStatus ??= _readUpdateStatus();
+        updateControl != null &&
+        _updateStatus == null) {
+      startedStatus = true;
+      _updateStatus = _readUpdateStatus();
+    }
     // A download the network cut starts again once its hour has passed.
     _startDownload();
     if (_closed ||
@@ -564,6 +651,14 @@ final class DesktopIntegration extends ChangeNotifier {
       // Wait for updateStatus first so its staged version is sent as held and
       // decides which notice the release raises.
       await _updateStatus;
+      if (_closed || feed != updateFeedURL || generation != _feedGeneration)
+        return;
+      if (!startedStatus &&
+          _discardPending &&
+          !_downloadingUpdate &&
+          updateStage != UpdateStage.installing) {
+        await _discardStagedUpdate();
+      }
       if (_closed || feed != updateFeedURL || generation != _feedGeneration)
         return;
       final held = updateVersion;
@@ -592,21 +687,27 @@ final class DesktopIntegration extends ChangeNotifier {
     availableUpdate = found;
     _supersededHeld = supersededHeld;
     _updateAssets = assets;
-    if (read &&
-        found == null &&
-        updateStage != UpdateStage.installing &&
-        updateStage != UpdateStage.installed) {
-      if (updateStage == UpdateStage.ready ||
-          updateStage == UpdateStage.failed) {
+    if (read && found == null && updateStage != UpdateStage.installed) {
+      final defer = _downloadInFlight || updateStage == UpdateStage.installing;
+      final hadStaged =
+          updateStage == UpdateStage.ready || updateStage == UpdateStage.failed;
+      if (updateStage != UpdateStage.installing) {
         updateStage = UpdateStage.none;
         updateVersion = null;
       }
-      if (!_downloadingUpdate) {
-        final discard = _discardStagedUpdate();
-        notifyListeners();
-        await discard;
-        return;
+      if (_downloadInFlight) _feedGeneration++;
+      final epoch = _requestDiscard();
+      notifyListeners();
+      if (defer || hadStaged) await _persistDiscardPending(epoch);
+      if (!defer &&
+          !_closed &&
+          !await _discardStagedUpdate() &&
+          !_closed &&
+          _discardPending &&
+          epoch == _discardEpoch) {
+        await _persistDiscardPending(epoch);
       }
+      return;
     }
     // A failed install holds back its own version, not another one.
     if (updateStage == UpdateStage.failed &&
@@ -642,6 +743,13 @@ final class DesktopIntegration extends ChangeNotifier {
       await _discardingUpdate;
     }
     if (_closed) return;
+    if (_discardPending) {
+      await _discardStagedUpdate();
+      while (_discardingUpdate != null) {
+        await _discardingUpdate;
+      }
+      if (_closed) return;
+    }
     final generation = _feedGeneration;
     final Map<String, Object?> status;
     try {
@@ -651,14 +759,23 @@ final class DesktopIntegration extends ChangeNotifier {
     }
     final kind = status['kind'], ready = status['ready'];
     final failed = status['failed'];
-    if (_closed || kind is! String || kind.isEmpty) return;
+    if (_closed || kind is! String || kind.isEmpty) {
+      if (!_closed && kind is String && kind.isEmpty && _discardPending) {
+        final epoch = _discardEpoch;
+        _discardPending = false;
+        unawaited(_clearPersistedDiscard(epoch));
+      }
+      return;
+    }
     final support = updateSupport = (
       kind: kind,
       silent: status['silent'] == true,
     );
-    // A feed change or clear while updateStatus ran discarded what was on disk;
-    // do not resurrect its stale package or failed marker.
-    if (generation != _feedGeneration || updateFeedURL.isEmpty) {
+    // A feed change, clear, or unresolved pending discard means whatever is on
+    // disk is stale; do not resurrect its package or failed marker.
+    if (generation != _feedGeneration ||
+        updateFeedURL.isEmpty ||
+        _discardPending) {
       notifyListeners();
       return;
     }
@@ -723,6 +840,7 @@ final class DesktopIntegration extends ChangeNotifier {
         found.version == dismissedUpdate ||
         updateStage != UpdateStage.none ||
         _downloadingUpdate ||
+        _discardPending ||
         (_downloadRetry?.isAfter(DateTime.now()) ?? false) ||
         !updateInstallable)
       return;
@@ -744,23 +862,37 @@ final class DesktopIntegration extends ChangeNotifier {
     updateVersion = found.version;
     notifyListeners();
     var downloaded = false;
+    var discardAfter = false;
     try {
       while (_discardingUpdate != null) {
         await _discardingUpdate;
       }
+      if (!_closed && _discardPending) {
+        await _discardStagedUpdate();
+      }
       if (_closed ||
+          _discardPending ||
           generation != _feedGeneration ||
-          updateStage != UpdateStage.downloading)
+          updateStage != UpdateStage.downloading) {
+        if (!_closed && updateStage == UpdateStage.downloading) {
+          updateStage = UpdateStage.none;
+          updateVersion = null;
+        }
         return false;
-      final reply = await control.downloadUpdate(assets);
+      }
+      final Map<String, Object?> reply;
+      _downloadInFlight = true;
+      try {
+        reply = await control.downloadUpdate(assets);
+      } finally {
+        _downloadInFlight = false;
+      }
       if (_closed) return false;
       final refused = reply['refused'];
-      if (generation != _feedGeneration) {
-        // The feed changed while downloading; discard the stale package on disk
-        // and never mark it ready.
-        if (refused is! String || refused.isEmpty) {
-          await _discardStagedUpdate();
-        }
+      if (generation != _feedGeneration || _discardPending) {
+        // The feed changed or reported no newer release while downloading;
+        // discard whatever is on disk once this download settles.
+        discardAfter = true;
         return false;
       }
       if (refused is String && refused.isNotEmpty) {
@@ -786,7 +918,9 @@ final class DesktopIntegration extends ChangeNotifier {
       downloaded = updateStage == UpdateStage.ready;
     } on Object {
       if (_closed) return false;
-      if (generation == _feedGeneration) {
+      if (generation != _feedGeneration || _discardPending) {
+        discardAfter = true;
+      } else {
         // A download the network cut, or sleep cancelled, is tried again in an hour.
         _downloadRetry = DateTime.now().add(const Duration(hours: 1));
         if (updateStage == UpdateStage.downloading) {
@@ -795,6 +929,13 @@ final class DesktopIntegration extends ChangeNotifier {
         }
       }
     } finally {
+      if (!_closed && discardAfter) {
+        if (updateStage == UpdateStage.downloading) {
+          updateStage = UpdateStage.none;
+          updateVersion = null;
+        }
+        await _discardStagedUpdate();
+      }
       _downloadingUpdate = false;
       if (!_closed) {
         notifyListeners();
@@ -873,9 +1014,28 @@ final class DesktopIntegration extends ChangeNotifier {
         return;
       }
     }
+    final generation = _feedGeneration;
+    Future<void> discardInvalidated() async {
+      await releaseReservation();
+      updateStage = UpdateStage.none;
+      updateVersion = null;
+      await _discardStagedUpdate();
+      if (_closed) return;
+      notifyListeners();
+      if (reconnectAfterUpdate) await _store(reconnectAfterUpdate: false);
+      if (!_closed) _startDownload();
+    }
+
     updateStage = UpdateStage.installing;
     notifyListeners();
     if (reconnect) await _store(reconnectAfterUpdate: true);
+    if (_closed) {
+      await releaseReservation();
+      return;
+    }
+    if (_discardPending || generation != _feedGeneration) {
+      return discardInvalidated();
+    }
     Map<String, Object?>? reply;
     Object? failure;
     try {
@@ -897,10 +1057,15 @@ final class DesktopIntegration extends ChangeNotifier {
     await releaseReservation();
     if (reply?['restart'] == true) {
       updateStage = UpdateStage.installed;
+      if (_discardPending) await _discardStagedUpdate();
+      if (_closed) return;
       notifyListeners();
       // An automatic swap keeps the running build until the user restarts.
       if (user) await onQuit?.call(restart: true);
       return;
+    }
+    if (_discardPending || generation != _feedGeneration) {
+      return discardInvalidated();
     }
     final denied =
         failure is PlatformException && failure.code == 'elevation_denied';

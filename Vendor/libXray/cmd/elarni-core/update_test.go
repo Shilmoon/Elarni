@@ -377,3 +377,58 @@ func TestDiscardUpdateRemovesStagedPackageAndFailedMarker(t *testing.T) {
 		t.Fatalf("invalid dir discardUpdate: err=%v handled=%v", err, handled)
 	}
 }
+
+func TestDiscardUpdateReportsDeletionFailure(t *testing.T) {
+	savedMode, savedDir := updateMode, updateCacheDir
+	t.Cleanup(func() { updateMode, updateCacheDir = savedMode, savedDir })
+	updateMode = func() (update.Kind, bool) { return update.MSI, true }
+
+	// A cache path that cannot be read as a directory returns a fixed error code.
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updateCacheDir = func() (string, error) { return notADir, nil }
+	reply := dispatch(`{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
+	var parsed struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil || parsed.Success || parsed.Error != "update_failed" {
+		t.Fatalf("non-directory discardUpdate: %s (%v)", reply.text, err)
+	}
+
+	// An undeletable staged package fails discardUpdate instead of reporting success.
+	locked := t.TempDir()
+	stagedFile := filepath.Join(locked, "Elarni-0.8.0-1-windows-x64.msi")
+	if err := os.WriteFile(stagedFile, []byte("pkg"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		handle, err := os.Open(stagedFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer handle.Close()
+	} else {
+		if os.Geteuid() == 0 {
+			return
+		}
+		if err := os.Chmod(locked, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	}
+	updateCacheDir = func() (string, error) { return locked, nil }
+	reply = dispatch(`{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
+	parsed = struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}{}
+	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil || parsed.Success || parsed.Error != "update_failed" {
+		t.Fatalf("locked dir discardUpdate: %s (%v)", reply.text, err)
+	}
+	if _, err := os.Stat(stagedFile); err != nil {
+		t.Fatalf("expected locked file to remain: %v", err)
+	}
+}
