@@ -291,21 +291,55 @@ final class IOSAppModel {
     }
   }
 
+  private func currentStorageFailure() -> StorageFailure? {
+    do {
+      let root = try storageRoot()
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      directory = root
+      _ = try read(IOSPreferences.self, name: "ios-preferences.json")
+      _ = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
+      _ = try loadValidatedSettings()
+      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
+      _ = try SubscriptionStore(directory: root, routing: routing, secretAccess: Self.defaultSecretAccess())
+      return nil
+    } catch {
+      return StorageFailure.classify(error)
+    }
+  }
+
   func resetStorage() async {
     guard storageResettable else { return }
+    if let failure = currentStorageFailure() {
+      storageFailure = failure
+      guard failure.resettable else { show(failure); return }
+    } else {
+      errorMessage = nil
+      await start()
+      return
+    }
     probeTask?.cancel()
     for change in tunnelChanges.values { change.cancel() }
+    var didReset = false
     let reset = await perform(intent: .disconnected) {
       guard self.storageResettable else { return }
+      if let failure = self.currentStorageFailure() {
+        self.storageFailure = failure
+        guard failure.resettable else { throw failure }
+      } else {
+        self.errorMessage = nil
+        await self.initialize()
+        return
+      }
       do {
         let root: URL
         do { root = try self.storageRoot() } catch { throw StorageFailure.classify(error) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         self.directory = root
-        if self.vpn.manager == nil { try? await self.vpn.load() }
+        if self.vpn.manager == nil || self.vpn.duplicateManagers { try await self.vpn.load() }
         try await self.vpn.disconnect()
         try await self.vpn.clearSavedPlan()
         try Task.checkCancellation()
+        try self.commands.requireReadableIntent()
         let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("Routing", isDirectory: true))
         let checks: [(String, () throws -> Void)] = [
           ("ios-preferences.json", { _ = try self.read(IOSPreferences.self, name: "ios-preferences.json") }),
@@ -332,13 +366,14 @@ final class IOSAppModel {
         self.recoveryStatus = String(localized: "Off")
         try self.saveEpisode()
         self.errorMessage = nil
+        didReset = true
         await self.initialize()
       } catch let failure as StorageFailure {
         self.storageFailure = failure
         throw failure
       }
     }
-    if reset && loaded {
+    if reset && didReset && loaded {
       notice = String(localized: "Elarni was reset. Restore a backup or add a subscription.")
     }
   }
@@ -2191,6 +2226,7 @@ final class IOSAppModel {
   private static func issueCode(_ error: Error) -> String {
     switch error {
     case let failure as StorageFailure: failure.code
+    case TunnelCommandCoordinator.Failure.unreadableIntent: "connection_intent_unreadable"
     case let failure as IOSProbeFailure: failure.receivedHTTP || failure.code == "target_dns_failed" ? "check_target_failed" : "check_failed"
     case IOSAppError.providerUnavailable: "provider_unavailable"
     case IOSAppError.cleanupFailed: "disconnect_unconfirmed"

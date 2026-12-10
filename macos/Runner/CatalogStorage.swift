@@ -51,17 +51,19 @@ struct CatalogStorage {
 
   /// Opens with `open`, which opens the catalog as the app does, its routing store first, and sets aside
   /// what fails as `storage_corrupt` until it opens: the routing file when it does not open alone, else
-  /// the catalog and its journal. Returns the new name of the catalog (of its journal when only that
-  /// existed), else of the routing file; nil when it opened at once. Any other failure is thrown.
+  /// the journal first when present and then the catalog if opening still fails as `storage_corrupt`.
+  /// Returns the new name of the catalog, else of its journal, else of the routing file; nil when it
+  /// opened at once. Any other failure is thrown.
   @MainActor
   func reset(open: () throws -> Void) throws -> String? {
     var routingName: String?
-    var catalogNames: [String]?
+    var journalName: String?
+    var catalogName: String?
     while true {
       let failure: StorageFailure
       do {
         try open()
-        return catalogNames?.first ?? routingName
+        return catalogName ?? journalName ?? routingName
       } catch { failure = StorageFailure(error) }
       guard failure.resettable else { throw failure }
       let routing: StorageFailure?
@@ -73,11 +75,16 @@ struct CatalogStorage {
         guard routing.resettable, routingName == nil else { throw routing }
         routingName = try setAside(routingDirectory.appendingPathComponent("routing-v1.json"))
       } else {
-        // The routing store opens alone, so the failure is the catalog's.
-        guard catalogNames == nil else { throw failure }
-        catalogNames = try ["subscriptions-v1.json", "refresh-transaction-v1.json"].compactMap { name in
-          let file = directory.appendingPathComponent(name)
-          return FileManager.default.fileExists(atPath: file.path) ? try setAside(file) : nil
+        // The routing store opens alone, so the failure is the catalog's: set aside a corrupt journal
+        // first so a valid subscriptions file beside it survives.
+        let journal = directory.appendingPathComponent("refresh-transaction-v1.json")
+        if journalName == nil, FileManager.default.fileExists(atPath: journal.path) {
+          journalName = try setAside(journal)
+        } else {
+          guard catalogName == nil else { throw failure }
+          let catalog = directory.appendingPathComponent("subscriptions-v1.json")
+          guard FileManager.default.fileExists(atPath: catalog.path) else { throw failure }
+          catalogName = try setAside(catalog)
         }
       }
     }

@@ -3739,6 +3739,59 @@ struct NativeControlChecks {
         throw Failure(message: "\(round) after an interrupted routing edit: subscriptions \(listed), profiles \(profiles), \(listing(interrupted))")
       }
     }
+
+    // 7. A malformed journal beside a populated valid catalog: Reset sets aside only the journal,
+    // keeping subscriptions-v1.json and its subscriptions intact.
+    let badJournal = storage("bad-journal")
+    let validStore = try open(badJournal)
+    let keptID = try validStore.registerProfiles("socks://127.0.0.1:1080#Kept")
+    _ = try await validStore.refresh(id: keptID)
+    let validCatalogURL = badJournal.directory.appendingPathComponent("subscriptions-v1.json")
+    let validCatalogBytes = try Data(contentsOf: validCatalogURL)
+    try journalBytes.write(to: badJournal.directory.appendingPathComponent("refresh-transaction-v1.json"))
+    for round in ["reset", "reopened"] {
+      let (messenger, controller) = channel(badJournal)
+      defer { withExtendedLifetime(controller) {} }
+      if round == "reset" {
+        let code = await failure(messenger, "subscriptions")
+        guard code == "storage_corrupt", try await status(messenger) == "storage_corrupt true" else {
+          throw Failure(message: "a malformed journal beside a valid catalog: \(code)")
+        }
+        let reset = try await messenger.call("resetStorage")
+        let name = reset["name"] as? String ?? ""
+        guard reset["setAside"] as? Bool == true, stamped(name, "refresh-transaction-v1"),
+              try Data(contentsOf: badJournal.directory.appendingPathComponent(name)) == journalBytes,
+              aside(badJournal.directory, "subscriptions-v1").isEmpty,
+              try Data(contentsOf: validCatalogURL) == validCatalogBytes else {
+          throw Failure(message: "a malformed journal reset touched the valid catalog: \(reset), \(listing(badJournal))")
+        }
+      }
+      let listed = (try await messenger.call("subscriptions")["subscriptions"] as? [[String: Any]] ?? [])
+        .compactMap { $0["id"] as? String }
+      guard listed == [keptID], try await status(messenger) == "null false" else {
+        throw Failure(message: "\(round) after a malformed journal reset: subscriptions \(listed), \(listing(badJournal))")
+      }
+    }
+
+    // 8. An unreadable saved connection intent beside a corrupt catalog: Reset fails with
+    // connection_intent_unreadable and leaves the catalog file untouched.
+    let badIntent = storage("bad-intent")
+    try files.createDirectory(at: badIntent.directory, withIntermediateDirectories: true)
+    let badIntentCatalog = badIntent.directory.appendingPathComponent("subscriptions-v1.json")
+    try catalogBytes.write(to: badIntentCatalog)
+    defaults.set(Data("corrupt intent".utf8), forKey: intentKey)
+    do {
+      let (messenger, controller) = channel(badIntent)
+      defer { withExtendedLifetime(controller) {} }
+      let code = await failure(messenger, "subscriptions")
+      let resetCode = await failure(messenger, "resetStorage")
+      guard code == "storage_corrupt", resetCode == "connection_intent_unreadable",
+            try await status(messenger) == "storage_corrupt true",
+            aside(badIntent.directory, "subscriptions-v1").isEmpty,
+            try Data(contentsOf: badIntentCatalog) == catalogBytes else {
+        throw Failure(message: "unreadable intent reset: open \(code), reset \(resetCode), \(listing(badIntent))")
+      }
+    }
     print("PASS storage_corrupt offers Reset, which keeps only what does not open under a new name and starts empty")
   }
 

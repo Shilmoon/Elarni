@@ -1374,6 +1374,7 @@ final class TunnelMethodChannel {
     try await stopForCatalogChange()
     try await removeSavedPlan()
     try Task.checkCancellation()
+    try commands.requireReadableIntent()
     let name = try storage.reset { _ = try self.subscriptionStore() }
     let disabled = AutomationConfiguration()
     let disabledData = try JSONEncoder().encode(disabled)
