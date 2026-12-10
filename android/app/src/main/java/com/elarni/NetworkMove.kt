@@ -282,3 +282,40 @@ class NetworkWatch {
     fun changed(left: Long? = null, link: Long? = null, used: Long?, selected: Long?, selfOnly: Boolean = false): Boolean =
         changedDetails(left, link, used, selected, selfOnly).moved
 }
+
+/** Tracks screen-off sleep and Doze intervals while the core stays running (`disconnectOnSleep` off) so waking after a
+ *  long sleep or Doze on an unchanged network tells the core to recycle stale pooled sockets. Not thread-safe. */
+class SleepClock {
+    private var sleepStarted: Long? = null
+    private var lastWake: Long? = null
+    private var accumulated = 0L
+    private var inDoze = false
+
+    fun noteSleep(nowMs: Long) {
+        if (sleepStarted != null) return
+        if (lastWake != null && nowMs - lastWake!! >= BRIEF_WAKE_MS) accumulated = 0L
+        sleepStarted = nowMs
+    }
+    fun noteWake(nowMs: Long): Boolean {
+        val begin = sleepStarted ?: return if (inDoze) { noteReset(); true } else false
+        sleepStarted = null; lastWake = nowMs
+        accumulated += (nowMs - begin).coerceAtLeast(0L)
+        if (inDoze || accumulated >= LONG_SLEEP_MS) { noteReset(); return true }
+        return false
+    }
+    fun noteDozeEnter(nowMs: Long) { inDoze = true; noteSleep(nowMs) }
+    fun noteDozeExit(nowMs: Long): Boolean {
+        val elapsed = sleepStarted?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L
+        if (!inDoze && accumulated + elapsed < LONG_SLEEP_MS) return false
+        noteReset(); return true
+    }
+    /** Clears accumulated sleep/Doze; with [nowMs], rebases an active sleep after a network-change notify. */
+    fun noteReset(nowMs: Long? = null) {
+        sleepStarted = if (sleepStarted != null && nowMs != null) nowMs else null
+        lastWake = null; accumulated = 0L; inDoze = false
+    }
+    companion object {
+        const val LONG_SLEEP_MS = 600_000L
+        const val BRIEF_WAKE_MS = 60_000L
+    }
+}
