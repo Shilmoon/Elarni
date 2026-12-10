@@ -893,9 +893,29 @@ class AndroidVpnE2E {
                     } }
                     assertTrue("Home shows the lockdown notice", sawLockdown)
                     assertTrue("Home shows the unresolved-target notice", sawUnresolved)
-                    runCatching { ui.waitUntil(20_000) { !repo.state.value.perAppTargetUnresolvedPending &&
-                        ui.onAllNodesWithText(lockdownText).fetchSemanticsNodes().isEmpty() && ui.onAllNodesWithText(unresolvedText).fetchSemanticsNodes().isEmpty() } }
-                    assertFalse("Unresolved-target notice is consumed once shown", repo.state.value.perAppTargetUnresolvedPending)
+                    // Close the activity while the unresolved-target snackbar is visible, then reopen a fresh
+                    // activity while the tunnel stays connected: the notice must already be cleared and stay absent.
+                    val appContext = ui.activity.applicationContext; val appRepo = repo; val oldActivity = ui.activity
+                    ui.runOnUiThread { oldActivity.finish() }
+                    val destroyDeadline = android.os.SystemClock.uptimeMillis() + 5_000L
+                    while (!oldActivity.isDestroyed && android.os.SystemClock.uptimeMillis() < destroyDeadline) Thread.sleep(50)
+                    assertTrue("Old activity destroyed", oldActivity.isDestroyed)
+                    assertFalse("Disposing the activity clears the displayed unresolved-target notice", appRepo.state.value.perAppTargetUnresolvedPending)
+                    assertEquals("connected", appRepo.state.value.connection)
+                    appContext.startActivity(android.content.Intent(launchIntent).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    val reopenDeadline = android.os.SystemClock.uptimeMillis() + 10_000L
+                    while (android.os.SystemClock.uptimeMillis() < reopenDeadline &&
+                        !runCatching { ui.activityRule.scenario.state == Lifecycle.State.RESUMED && ui.activity !== oldActivity }.getOrDefault(false)) Thread.sleep(50)
+                    assertTrue("Reopened fresh MainActivity", runCatching { ui.activityRule.scenario.state == Lifecycle.State.RESUMED && ui.activity !== oldActivity }.getOrDefault(false))
+                    assertEquals("Fresh activity starts with lastUnresolvedNoticeEvent == 0", 0L, ui.activity.interaction.lastUnresolvedNoticeEvent)
+                    val absenceDeadline = android.os.SystemClock.uptimeMillis() + 2_500L
+                    var sawAgain = false
+                    while (android.os.SystemClock.uptimeMillis() < absenceDeadline) {
+                        if (runCatching { ui.onAllNodesWithText(unresolvedText).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)) { sawAgain = true; break }
+                        Thread.sleep(100)
+                    }
+                    assertFalse("Reopening the activity must not display the unresolved-target notice twice", sawAgain)
+                    assertFalse("Unresolved-target notice stays consumed after reopen", repo.state.value.perAppTargetUnresolvedPending)
                     assertEquals("Lockdown on stays the state's error", "per_app_lockdown_on", repo.state.value.error)
                     assertTrue("Recent issues keep both notices",
                         repo.state.value.issues.take(2).map { it.string("code") }.containsAll(listOf("per_app_lockdown_on", "per_app_target_unresolved")))

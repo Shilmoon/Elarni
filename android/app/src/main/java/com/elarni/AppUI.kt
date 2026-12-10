@@ -411,9 +411,14 @@ private val LocalReselect = compositionLocalOf { 0 }
             // does not mark it already shown.
             snapshotFlow { snackbar.currentSnackbarData }.first { it == null }
             activity.interaction.lastUnresolvedNoticeEvent = noticeEvent
-            snackbar.showSnackbar(errorMessage(message), withDismissAction = true)
+            try {
+                snackbar.showSnackbar(errorMessage(message), withDismissAction = true)
+            } finally {
+                activity.repository.clearPerAppTargetUnresolved(noticeEvent)
+            }
+        } else {
+            activity.repository.clearPerAppTargetUnresolved(noticeEvent)
         }
-        activity.repository.clearPerAppTargetUnresolved(noticeEvent)
     }
     BackHandler(detail.isNotEmpty() || page != "home") { if (detail.isNotEmpty()) leave("back") else primary("home") }
     ElarniTheme(activity, catalog.settings) {
