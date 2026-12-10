@@ -3440,12 +3440,12 @@ void main() {
     expect(control.subscriptionReads, reads + 1);
   });
 
-  for (final linux in [false, true])
+  for (final (linux, phase) in [(false, 'connected'), (true, 'connected'), (false, 'prepared'), (true, 'prepared')])
     testWidgets(
-      'hidden ${linux ? 'Linux' : 'Windows'} window calms polling, reacts to stateListener, and refreshes on reveal',
+      'hidden ${linux ? 'Linux' : 'Windows'} window in $phase calms polling, reacts to stateListener, and refreshes on reveal',
       (tester) async {
         final statuses = <Map<Object?, Object?>>[];
-        final control = await pumpHidden(tester, windows: !linux, linux: linux, statuses: statuses);
+        final control = await pumpHidden(tester, phase: phase, windows: !linux, linux: linux, statuses: statuses);
         final stateBefore = control.stateReads, autoBefore = control.automationReads;
         await pumpSeconds(tester, 30);
         expect(control.stateReads - stateBefore, inInclusiveRange(2, 4));
@@ -3453,11 +3453,12 @@ void main() {
         await pumpSeconds(tester, 30);
         expect(control.automationReads, autoBefore + 1);
         final pushed = control.stateReads;
-        control.phase = 'disconnected';
+        final nextPhase = phase == 'connected' ? 'disconnected' : 'connected';
+        control.phase = nextPhase;
         control.stateListener!();
         await tester.pump();
         expect(control.stateReads, pushed + 1);
-        expect(statuses.last, containsPair('state', 'disconnected'));
+        expect(statuses.last, containsPair('state', nextPhase));
         final before = (control.stateReads, control.automationReads, control.subscriptionReads);
         setLifecycle(tester, AppLifecycleState.resumed);
         await tester.pump();

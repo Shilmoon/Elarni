@@ -52,6 +52,8 @@ extension _ProxyProbes on DesktopProxy {
     // A round's end (in [_now] seconds): a probe that no longer fits by
     // then is not sent and fails with "deadline".
     double? deadline,
+    int? manualProbe,
+    Stopwatch? probeClock,
   }) async {
     final catalog = usingCatalog ?? _catalog!;
     final protocol = args['protocol']! as String;
@@ -98,13 +100,14 @@ extension _ProxyProbes on DesktopProxy {
         await Future<void>.delayed(Duration(milliseconds: nextStart - now));
       }
     }
-    final clock = Stopwatch()..start();
+    final clock = probeClock ?? (Stopwatch()..start());
     Duration timeLeft() {
-      _checkGeneration(generation);
+      _checkGeneration(generation, manualProbe);
       final remaining = Duration(seconds: budget) - clock.elapsed;
       if (remaining <= Duration.zero) throw desktopError('ping_failed');
       return remaining;
     }
+    if (!automatic) timeLeft();
 
     // Xray's userspace ICMP echo does not measure the remote endpoint.
     if (protocol == 'icmp' &&
@@ -132,8 +135,9 @@ extension _ProxyProbes on DesktopProxy {
           endpoint,
           DesktopProxy._nodeSettings(catalog, catalog.node(id)),
           mapping: await mapping,
+          manualProbe: manualProbe,
         );
-        _checkGeneration(generation);
+        _checkGeneration(generation, manualProbe);
         if (protocol == 'tcp') {
           // Only a running VPN captures this app's own connections. Elsewhere
           // a core per probe (about 33 MiB while it waits) measures the same.
@@ -144,17 +148,12 @@ extension _ProxyProbes on DesktopProxy {
               'address': addresses.first.address,
               'port': endpoint['port'],
               'timeout': timeout,
-            }, timeout: timeLeft());
+            }, timeout: timeLeft(), manualProbe: manualProbe);
             latency = result['delay']! as int;
           } else {
-            final watch = Stopwatch()..start();
-            final socket = await Socket.connect(
-              addresses.first,
-              endpoint['port']! as int,
-              timeout: timeLeft(),
+            latency = await _directTcpConnect(
+              addresses.first, endpoint['port']! as int, timeLeft(), generation, manualProbe,
             );
-            latency = watch.elapsedMilliseconds;
-            socket.destroy();
           }
         } else {
           latency = await _icmp(addresses.first, timeout, generation);
@@ -230,7 +229,7 @@ extension _ProxyProbes on DesktopProxy {
           payload['configJSON'] = await _prepareConfig(probe, probe.node(id));
           payload['proxy'] = 'socks5://$username:$password@127.0.0.1:$port';
         }
-        _checkGeneration(generation);
+        _checkGeneration(generation, manualProbe);
         // Pacing, the port and the config took their time.
         fits();
         // Automatic probes keep their whole timeout for the core, which ends
@@ -239,6 +238,7 @@ extension _ProxyProbes on DesktopProxy {
           'ping',
           payload,
           timeout: automatic ? Duration(seconds: budget + 5) : timeLeft(),
+          manualProbe: manualProbe,
         );
         latency = response['delay']! as int;
         if (latency < 0) throw desktopError('ping_failed');
@@ -251,7 +251,7 @@ extension _ProxyProbes on DesktopProxy {
         }
         if (transfer && verdict is! String) throw desktopError('ping_failed');
       }
-      _checkGeneration(generation);
+      _checkGeneration(generation, manualProbe);
       return {
         'nodeId': id,
         'configurationRevision':
@@ -268,10 +268,10 @@ extension _ProxyProbes on DesktopProxy {
     } on Object catch (error) {
       if (error is PlatformException &&
           {'unsupported_ping_method', 'deadline'}.contains(error.code)) {
-        _checkGeneration(generation);
+        _checkGeneration(generation, manualProbe);
         rethrow;
       }
-      _checkGeneration(generation);
+      _checkGeneration(generation, manualProbe);
       const code = 'ping_failed';
       throw PlatformException(
         code: code,
@@ -281,6 +281,19 @@ extension _ProxyProbes on DesktopProxy {
     } finally {
       if (reserved != null) _probePorts.remove(reserved);
     }
+  }
+
+  Future<int> _directTcpConnect(InternetAddress address, int port, Duration timeout, int generation, int? manualProbe) async {
+    final watch = Stopwatch()..start();
+    final (:connected, :cancel) = await _tcpDial(address, port);
+    final done = connected.then((_) => watch.elapsedMilliseconds);
+    unawaited(done.then<void>((_) {}, onError: (Object _) {}));
+    if (_stale(generation, manualProbe)) { cancel(); throw desktopError('cancelled'); }
+    final aborted = Completer<int>();
+    void abort() { cancel(); if (!aborted.isCompleted) aborted.completeError(desktopError('cancelled')); }
+    _manualProbeCancels.add(abort);
+    try { return await Future.any<int>([done, aborted.future]).timeout(timeout, onTimeout: () { cancel(); throw desktopError('ping_failed'); }); }
+    finally { _manualProbeCancels.remove(abort); }
   }
 
   Future<int> _icmp(
@@ -347,7 +360,7 @@ extension _ProxyProbes on DesktopProxy {
     final target = () async {
       final config = await _compile(catalog, node);
       final endpoint = catalogList(
-        (await DesktopProxy._domainOff(domainPath, 'profileEndpoints', {
+        (await _domainOffCall('profileEndpoints', {
           'config': jsonDecode(config),
         }))['endpoints'],
       ).where((e) => e['physical'] == true).firstOrNull;
@@ -374,6 +387,7 @@ extension _ProxyProbes on DesktopProxy {
     TunnelSettings settings, {
     Map? mapping,
     bool optional = false,
+    int? manualProbe,
   }) async {
     if (mapping?['blocked'] == true) throw desktopError('connection_failed');
     final host = mapping?['alias'] as String? ?? endpoint['host']! as String;
@@ -385,7 +399,7 @@ extension _ProxyProbes on DesktopProxy {
         ? hints.map(InternetAddress.new).toList()
         : literal != null
         ? [literal]
-        : await _hostLookup(host, optional: optional);
+        : await _hostLookup(host, optional: optional, manualProbe: manualProbe);
     final preferred = settings.profilePreferredIP == 'inherit'
         ? settings.preferredIP
         : settings.profilePreferredIP;
@@ -424,6 +438,7 @@ extension _ProxyProbes on DesktopProxy {
   Future<List<InternetAddress>> _hostLookup(
     String host, {
     bool optional = false,
+    int? manualProbe,
   }) async {
     if (_guardKept) {
       // A kept kill switch answers no lookup. A restart looked the name up
@@ -447,7 +462,7 @@ extension _ProxyProbes on DesktopProxy {
         _state == 'connected' && _catalog?.settings.xrayTunEnabled == true
         ? [
             for (final address
-                in (await _native('lookupHost', {'host': host}))['addresses']!
+                in (await _native('lookupHost', {'host': host}, manualProbe: manualProbe))['addresses']!
                     as List)
               InternetAddress(address as String),
           ]
@@ -614,13 +629,12 @@ extension _ProxyProbes on DesktopProxy {
 
   // Callers validate this revision after awaiting cleanup so a newer Stop wins.
   Future<int> _interruptManualProbes() async {
-    if (_manualProbes == 0) return _generation;
+    final generation = _generation;
+    if (_manualProbes == 0) return generation;
     _interruptingProbes++;
-    final generation = ++_generation;
+    _manualProbeGeneration++;
     try {
-      for (final worker in _workers.toList()) {
-        worker.kill();
-      }
+      for (final cancel in _manualProbeCancels.toList()) cancel();
       await _manualProbesDone?.future;
       return generation;
     } finally {

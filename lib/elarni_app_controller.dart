@@ -1022,7 +1022,9 @@ extension _HomeController on _ElarniHomeState {
       !_windowShown &&
       _stateAvailable &&
       !_busy &&
-      (_state == TunnelState.connected || _state == TunnelState.disconnected) &&
+      (_state == TunnelState.connected ||
+          _state == TunnelState.disconnected ||
+          widget.desktopCore && _state == TunnelState.prepared) &&
       (_liveness == null || _liveness == 'ok');
 
   void _configureMonitoring() {

@@ -87,6 +87,14 @@ final class SystemProxySession {
     return () => watch.elapsed;
   }
 
+  /// Remaining time until [sync] for [port] will next act, or null when idle.
+  Duration? nextSyncDelay(int? port) {
+    final since = port == _failed ? _failedAt : port == _port && port != null && !_yielded ? _checkedAt : null;
+    if (since == null) return port != _port ? Duration.zero : null;
+    final left = _recheck - (_clock() - since);
+    return left.isNegative ? Duration.zero : left;
+  }
+
   /// Moves the OS setting to [port], or back to the user's when null. Returns
   /// a code for the window to word: a failure, or another program's change
   /// to a setting pointed here. A target that failed is tried again after

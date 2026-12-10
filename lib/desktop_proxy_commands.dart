@@ -303,18 +303,27 @@ extension _ProxyCommands on DesktopProxy {
         if (_interruptingProbes > 0 ||
             {'connecting', 'disconnecting'}.contains(_state))
           throw desktopError('busy');
+        final probeClock = Stopwatch()..start();
+        final budget = Duration(seconds: DesktopAutomation.probeSeconds(pingTimeout, args['samples'] is int ? args['samples']! as int : 0));
         while (_operation != null) {
-          await _operation!.future;
+          final remaining = budget - probeClock.elapsed;
+          if (remaining <= Duration.zero) throw desktopError('ping_failed');
+          try {
+            await _operation!.future.timeout(remaining);
+          } on TimeoutException {
+            throw desktopError(_disposed ? 'cancelled' : 'ping_failed');
+          }
           if (_disposed) throw desktopError('cancelled');
           if (_interruptingProbes > 0 ||
               _disconnecting != null ||
               {'connecting', 'disconnecting'}.contains(_state))
             throw desktopError('busy');
         }
+        if (probeClock.elapsed >= budget) throw desktopError('ping_failed');
         final done = _manualProbesDone ??= Completer<void>();
         _manualProbes++;
         try {
-          return await _ping(args, _generation);
+          return await _ping(args, _generation, manualProbe: _manualProbeGeneration, probeClock: probeClock);
         } finally {
           if (--_manualProbes == 0) {
             _manualProbesDone = null;

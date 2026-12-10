@@ -58,6 +58,7 @@ final class DesktopProxy {
     Duration? wifiInterval,
     SystemProxySession? systemProxy,
     bool? coreFailover,
+    Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
@@ -95,7 +96,8 @@ final class DesktopProxy {
        _wifiNetwork = wifiNetwork ?? readWiFiNetwork,
        _wifiInterval = wifiInterval ?? const Duration(seconds: 5),
        _systemProxy = systemProxy,
-       _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows);
+       _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
+       _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel)));
   final String corePath, domainPath;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
@@ -110,6 +112,7 @@ final class DesktopProxy {
     CatalogMap arguments = const {},
   ]) => _invoke(method, arguments);
   final Future<Process> Function(String) _startProcess;
+  final Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int) _tcpDial;
   final DesktopRequest? _catalogIO, _platformIO, _domainIO;
   final Future<String> Function(Future<String> Function(Uint8List))?
   _cameraScan;
@@ -279,9 +282,11 @@ final class DesktopProxy {
   Completer<CatalogMap>? _vpnReply;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
+  final Set<void Function()> _manualProbeCancels = {};
   Completer<void>? _operation;
   Completer<void>? _manualProbesDone;
   int _manualProbes = 0;
+  int _manualProbeGeneration = 0;
   int _interruptingProbes = 0;
   String? _coreVersion;
   ({Object? enabled, int at})? _vpnService;
@@ -1064,8 +1069,14 @@ final class DesktopProxy {
         : {};
   }
 
-  void _checkGeneration(int generation) {
-    if (_disposed || generation != _generation) throw desktopError('cancelled');
+  bool _stale(int generation, [int? manualProbe]) =>
+      _disposed || generation != _generation || manualProbe != null && manualProbe != _manualProbeGeneration;
+  void _checkGeneration(int generation, [int? manualProbe]) {
+    if (_stale(generation, manualProbe)) throw desktopError('cancelled');
+  }
+  void _killWorkers() {
+    for (final worker in _workers.toList()) worker.kill();
+    for (final cancel in _manualProbeCancels.toList()) cancel();
   }
 
   Future<void> handleSleep(bool sleeping) async {
@@ -1074,9 +1085,7 @@ final class DesktopProxy {
       _cancelCamera?.call();
       // Cancel probes even when the connection is allowed to remain up.
       _generation++;
-      for (final worker in _workers.toList()) {
-        worker.kill();
-      }
+      _killWorkers();
       if (_catalog?.settings.disconnectOnSleep == true) {
         final existing = _disconnecting;
         if (existing != null) {
@@ -1178,6 +1187,8 @@ final class DesktopProxy {
         _state == 'connected' &&
         catalog.settings.xrayTunEnabled)
       consider(_otherVPNs.nextCheck ?? now);
+    if (_systemProxy?.nextSyncDelay(_wantedSystemProxyPort()) case final delay?)
+      consider(now + delay.inMilliseconds / 1000);
     if (earliest == null) return _maxAutomationDelay;
     final remainingMs = ((earliest! - now) * 1000).ceil();
     final targetMs = remainingMs > 0 ? remainingMs + 15 : remainingMs;
@@ -1211,7 +1222,13 @@ final class DesktopProxy {
   }) async {
     // Once dispose has begun, releaseSystemProxy already owns proxy restoration;
     // avoid chaining _disconnect or unwinding connect ops behind a hung queue.
-    if (_disposed && !bypassDisposed) return;
+    if (_disposed && !bypassDisposed || _systemProxy == null) return;
+    final code = await _systemProxy.sync(_proxyPort = _wantedSystemProxyPort(), force: force);
+    _scheduleAutomation();
+    if (code != null) _listener?.call(code);
+  }
+
+  int? _wantedSystemProxyPort() {
     final settings = _catalog?.settings;
     final wanted =
         !_disposed &&
@@ -1229,11 +1246,7 @@ final class DesktopProxy {
           'failed' => settings.blockWithoutVPN && _listenerFailure == null,
           _ => false,
         };
-    final code = await _systemProxy?.sync(
-      _proxyPort = wanted ? settings.httpPort : null,
-      force: force,
-    );
-    if (code != null) _listener?.call(code);
+    return wanted ? settings.httpPort : null;
   }
 
   // Another VPN that cannot work beside this connection is named to the user:

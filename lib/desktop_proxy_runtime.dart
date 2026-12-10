@@ -546,6 +546,7 @@ extension _ProxyRuntime on DesktopProxy {
     CatalogMap payload, {
     Duration? timeout,
     bool allowDisposed = false,
+    int? manualProbe,
   }) async {
     final generation = _generation;
     final session = {'runVPN', 'stopVPN', 'reloadVPN'}.contains(method);
@@ -597,7 +598,9 @@ extension _ProxyRuntime on DesktopProxy {
     }
     if (!reused)
       unawaited(process.stderr.drain<void>().catchError((Object _) {}));
+    void cancelProbe() => process.kill();
     if (cancellable) _workers.add(process);
+    if (manualProbe != null) _manualProbeCancels.add(cancelProbe);
     var retained = leased;
     if (!reused)
       unawaited(
@@ -615,7 +618,10 @@ extension _ProxyRuntime on DesktopProxy {
         }),
       );
     try {
-      if (cancellable && !allowDisposed) _checkGeneration(generation);
+      if (cancellable && !allowDisposed && _stale(generation, manualProbe)) {
+        process.kill();
+        throw desktopError('cancelled');
+      }
       if (runtime) {
         _metricsProcess = process;
         _latestMetrics = {};
@@ -705,13 +711,14 @@ extension _ProxyRuntime on DesktopProxy {
       }
       return catalogMap(reply['data'] ?? {});
     } on Object catch (error) {
-      // A worker ended by Stop must stop its caller's loop, not read as failed.
-      if (cancellable && !allowDisposed && generation != _generation)
+      // A worker ended by Stop or probe preemption must stop its caller's loop.
+      if (cancellable && !allowDisposed && _stale(generation, manualProbe))
         throw desktopError('cancelled');
       if (error is PlatformException) rethrow;
       throw desktopError('operation_failed');
     } finally {
       _workers.remove(process);
+      if (manualProbe != null) _manualProbeCancels.remove(cancelProbe);
       if (!retained) {
         if (timeout != null && !runtime && !lease) process.kill();
         await _reap(launch);
@@ -1151,9 +1158,7 @@ extension _ProxyRuntime on DesktopProxy {
     final deadline = _disposed ? DateTime.now().add(_helperExitGrace) : null;
     // A connect clears this mark when it ends, which may be before the stops do.
     final stale = _guardStale;
-    for (final worker in _workers.toList()) {
-      worker.kill();
-    }
+    _killWorkers();
     await _stopProcess(release: release, deadline: deadline);
     await _operation?.future;
     await _manualProbesDone?.future;
