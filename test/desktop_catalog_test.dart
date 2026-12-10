@@ -376,6 +376,40 @@ void main() {
       // An empty catalog has nothing left out and saves as before.
       expect(catalogOf({}).backup().excluded, isEmpty);
     });
+
+    test('replaceNodeConfig requires refresh on unrefreshed remotes', () async {
+      final edited = node('e', 'edited.example')['config']! as CatalogMap;
+      final catalog = DesktopCatalog(
+        {
+          ...DesktopCatalog.empty(),
+          'subscriptions': [
+            source('local', 'Local', [node('local-1', 'local.example')]),
+            source('provider', 'Allowed', [node('provider-1', 'ok.example')],
+                url: 'https://ok.example/sub', hideURL: false),
+            source('forbidden', 'Hidden', [node('forbidden-1', 'no.example')],
+                url: 'https://no.example/sub', hideURL: true),
+            source('fresh', 'Fresh', [node('fresh-1', 'fresh.example')],
+                url: 'https://fresh.example/sub'),
+          ],
+        },
+        (m, _) async => m == 'importClientProfiles'
+            ? {'profiles': [{'format': 'xrayProfile', 'config': edited}]}
+            : throw StateError(m),
+        (op, _) => throw StateError(op),
+      );
+      await expectLater(
+        catalog.replaceNodeConfig('fresh-1', '{}'),
+        refused('sharing_refresh_required'),
+      );
+      await expectLater(
+        catalog.replaceNodeConfig('forbidden-1', '{}'),
+        refused('sharing_disabled'),
+      );
+      for (final id in ['local-1', 'provider-1']) {
+        await catalog.replaceNodeConfig(id, '{}');
+        expect(catalog.node(id)['config'], edited);
+      }
+    });
   });
 
   test(

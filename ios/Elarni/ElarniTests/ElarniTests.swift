@@ -3317,6 +3317,28 @@ final class ElarniTests: XCTestCase {
     try await model.delete(source)
   }
 
+  func testServerConfigEditOfUnrefreshedRemoteSubscriptionIsRefused() async throws {
+    let fixture = try CatalogFixture(); defer { fixture.remove() }
+    let store = try fixture.store()
+    let config: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
+    let payload: [String: Any] = [
+      "version": 1,
+      "subscriptions": [[
+        "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub",
+        "fallbackHosts": [], "fetchOptions": [:],
+        "nodes": [["id": "fresh-1", "name": "Fresh", "format": "xrayProfile", "config": config, "groupOverrides": [:], "ipPreference": NSNull()]],
+      ]],
+      "routes": [], "assignments": [:],
+    ]
+    _ = try store.beginBackupRestore(payload)
+    try store.finishBackupRestore()
+    let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
+    let nodeID = try XCTUnwrap((groups.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String)
+    let edit = #"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1082}]},"tag":"proxy"}]}"#
+    do { _ = try await store.replaceNodeConfig(nodeID: nodeID, content: edit); XCTFail("an unrefreshed remote server was edited") }
+    catch { XCTAssertEqual(error as? NodeConfigRefusal, .refreshRequired, "\(error)") }
+  }
+
   func testLegacyUUIDRoutingPlanAndReductionText() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-ios-migration-\(UUID())", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: dir) }

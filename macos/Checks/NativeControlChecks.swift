@@ -2413,7 +2413,42 @@ struct NativeControlChecks {
           try store.configurationRevision(nodeID: local.node) != revision else {
       throw Failure(message: "a valid edit was not saved as the server's config with a new revision: \(saved)")
     }
-    print("PASS a server's config shows and takes one Xray server; hidden providers and other edits are refused")
+    var remoteValues: [String: Data] = [:]
+    let remoteSecrets = SubscriptionSecretAccess(
+      add: { q, _ in let k = (q as NSDictionary)[kSecAttrAccount] as! String; guard remoteValues[k] == nil else { return errSecDuplicateItem }; remoteValues[k] = (q as NSDictionary)[kSecValueData] as? Data; return errSecSuccess },
+      copy: { q, out in guard let d = remoteValues[(q as NSDictionary)[kSecAttrAccount] as! String] else { return errSecItemNotFound }; out?.pointee = d as CFData; return errSecSuccess },
+      update: { q, a in remoteValues[(q as NSDictionary)[kSecAttrAccount] as! String] = (a as NSDictionary)[kSecValueData] as? Data; return errSecSuccess },
+      delete: { q in remoteValues.removeValue(forKey: (q as NSDictionary)[kSecAttrAccount] as! String); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.other-assets-checks" })
+    let remoteDir = directory.appendingPathComponent("remote")
+    func openRemote() throws -> SubscriptionStore {
+      let s = try SubscriptionStore(directory: remoteDir, routing: RoutingStore(directory: remoteDir.appendingPathComponent("routing")), secretAccess: remoteSecrets)
+      s.publishRefresh = { _ = try s.beginPublication($0); try s.finishPublication($0) }
+      return s
+    }
+    let remoteStore = try openRemote()
+    let remoteConfig: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
+    _ = try remoteStore.beginBackupRestore(["version": 1, "routes": [], "assignments": [:], "subscriptions": [[
+      "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub", "fallbackHosts": [], "fetchOptions": [:],
+      "nodes": [["id": "fresh-1", "name": "Fresh", "format": "xrayProfile", "config": remoteConfig, "groupOverrides": [:], "ipPreference": NSNull()]],
+    ]]])
+    try remoteStore.finishBackupRestore()
+    let remoteNode = ((remoteStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]["id"] as! String
+    do { _ = try await remoteStore.replaceNodeConfig(nodeID: remoteNode, content: edit); throw Failure(message: "replaceNodeConfig allowed an unrefreshed remote subscription") }
+    catch NodeConfigRefusal.refreshRequired {}
+    let remoteCatalogURL = remoteDir.appendingPathComponent("subscriptions-v1.json")
+    var remoteCatalog = try JSONSerialization.jsonObject(with: Data(contentsOf: remoteCatalogURL)) as! [String: Any]
+    var remoteSubs = remoteCatalog["subscriptions"] as! [[String: Any]]
+    var remoteMeta = remoteSubs[0]["metadata"] as? [String: Any] ?? [:]
+    remoteMeta["hideURL"] = false
+    remoteSubs[0]["metadata"] = remoteMeta
+    remoteCatalog["subscriptions"] = remoteSubs
+    try JSONSerialization.data(withJSONObject: remoteCatalog).write(to: remoteCatalogURL)
+    let refreshedRemote = try openRemote()
+    _ = try await refreshedRemote.replaceNodeConfig(nodeID: remoteNode, content: edit)
+    let refreshedConfig = String(decoding: try JSONSerialization.data(withJSONObject: try refreshedRemote.nodeConfig(nodeID: remoteNode)), as: UTF8.self)
+    guard refreshedConfig.contains("1090") else { throw Failure(message: "remote subscription with hideURL == false did not store edit") }
+    print("PASS a server's config shows and takes one Xray server; hidden, unrefreshed remote and other edits are refused")
 
     guard try await messenger.call("qrCode", arguments: ["text": "elarni-check"])["png"] is String else {
       throw Failure(message: "qrCode returned no image")

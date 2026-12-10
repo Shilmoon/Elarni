@@ -1237,13 +1237,14 @@ final class DesktopCatalog {
   /// refresh replaces it like any other change.
   Future<void> replaceNodeConfig(String id, String content) async {
     final current = node(id);
-    if (current['hideURL'] == true ||
-        sources.any(
-          (source) =>
-              catalogMap(source['metadata'] ?? {})['hideURL'] == true &&
-              catalogList(source['nodes']).any((node) => node['id'] == id),
-        ))
+    final source = sources.firstWhere(
+      (source) => catalogList(source['nodes']).any((node) => node['id'] == id),
+    );
+    final metadata = catalogMap(source['metadata'] ?? {});
+    if (current['hideURL'] == true || metadata['hideURL'] == true)
       throw desktopError('sharing_disabled');
+    if (source['url'] != null && metadata['hideURL'] == null)
+      throw desktopError('sharing_refresh_required');
     if (current['format'] != 'xrayProfile')
       throw desktopError('unsupported_profile');
     final profiles = catalogList(
