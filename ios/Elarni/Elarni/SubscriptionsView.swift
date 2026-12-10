@@ -38,6 +38,7 @@ struct SubscriptionDetailView: View {
   @Environment(\.openURL) private var openURL
   @Environment(\.scenePhase) private var scenePhase
   let sourceID: String
+  var onDeviceIDLoaded: ((String?, @escaping () -> Void) -> Void)? = nil
   @State private var renaming = false
   @State private var name = ""
   @State private var deleting = false
@@ -61,14 +62,17 @@ struct SubscriptionDetailView: View {
     default: action.capitalized
     }
   }
-  static func deviceIDTaskKey(sourceID: String, source: ServerSubscription?, retryCount: Int = 0) -> String {
+  static func deviceIDTaskKey(sourceID: String, source: ServerSubscription?, version: Int = 0, retryCount: Int = 0) -> String {
     let presence = source.map { $0.local ? "local" : "remote" } ?? "missing"
     let format = source?.format ?? ""
     let host = (source?.raw["fetchOptions"] as? [String: Any])?["httpHost"] as? String ?? ""
     let lastRefresh = source?.lastRefresh?.timeIntervalSince1970.description ?? ""
     let revision = source?.raw["publishedRevision"] as? String ?? ""
     let salt = source?.raw["deviceSalt"] as? String ?? ""
-    return [sourceID, presence, format, host, lastRefresh, revision, salt, "\(retryCount)"].joined(separator: "|")
+    return [sourceID, presence, format, host, lastRefresh, revision, salt, "\(version)", "\(retryCount)"].joined(separator: "|")
+  }
+  private func copyDeviceID() {
+    if let deviceID { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: deviceID]], options: [.localOnly: true]) }
   }
   private var source: ServerSubscription? { model.subscriptions.first { $0.id == sourceID } }
   private var chosenCount: Int { source?.nodes.filter { chosen.contains($0.id) }.count ?? 0 }
@@ -128,9 +132,7 @@ struct SubscriptionDetailView: View {
               }
             }
             HStack {
-              Button("Copy", systemImage: "doc.on.doc") {
-                if let deviceID { UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: deviceID]], options: [.localOnly: true]) }
-              }.disabled(deviceID == nil)
+              Button("Copy", systemImage: "doc.on.doc", action: copyDeviceID).disabled(deviceID == nil)
               Spacer()
               Button("Reset device ID", role: .destructive) { resettingDevice = true }.foregroundStyle(.red).disabled(model.busy)
             }.buttonStyle(.borderless)
@@ -219,11 +221,12 @@ struct SubscriptionDetailView: View {
     }
     .navigationTitle(source?.name ?? String(localized: "Subscription")).navigationBarTitleDisplayMode(.inline)
     // The ID belongs to the origin the downloads go to, and a refresh or another format can move it.
-    .task(id: Self.deviceIDTaskKey(sourceID: sourceID, source: source, retryCount: deviceIDRetry)) {
+    .task(id: Self.deviceIDTaskKey(sourceID: sourceID, source: source, version: model.deviceIDVersions[sourceID, default: 0], retryCount: deviceIDRetry)) {
       deviceID = nil; deviceIDFailed = false
       if source?.local == false {
         do { deviceID = try model.deviceID(subscriptionID: sourceID) } catch { deviceIDFailed = true }
       }
+      onDeviceIDLoaded?(deviceID, copyDeviceID)
     }
     .onChange(of: scenePhase) { _, phase in
       if phase == .active && deviceIDFailed { deviceIDRetry += 1 }

@@ -52,6 +52,8 @@ final class IOSAppModel {
   var routingViewedID: String?
   /// Set while a setting saves itself and for a moment after; the page title shows it.
   var saveStatus: SaveStatus?
+  private(set) var deviceIDVersions: [String: Int] = [:]
+  @ObservationIgnored var accountPageLoader: ((SubscriptionStore, String) async throws -> SubscriptionAccountPage?)?
   @ObservationIgnored private var store: SubscriptionStore?
   @ObservationIgnored private var startup: Task<Void, Never>?
   @ObservationIgnored private var directory: URL?
@@ -611,11 +613,14 @@ final class IOSAppModel {
   /// The provider's account page, asked live (D-4); nil when there is none or it cannot be read now. The format links
   /// it names and a URL it hides are kept.
   func accountInfo(subscriptionID: String) async -> [String: Any]? {
-    guard let store = try? catalog(), let page = (try? await store.accountPage(subscriptionID: subscriptionID)) ?? nil else { return nil }
-    if (try? store.learn(from: page)) == true { reload() }
+    guard let store = try? catalog() else { return nil }
+    let loaded: SubscriptionAccountPage? = if let loader = accountPageLoader { (try? await loader(store, subscriptionID)) ?? nil }
+      else { (try? await store.accountPage(subscriptionID: subscriptionID)) ?? nil }
+    guard let page = loaded else { return nil }
+    if (try? store.learn(from: page)) == true { deviceIDVersions[subscriptionID, default: 0] += 1; reload() }
     return page.info
   }
-  func resetDeviceID(subscriptionID: String) throws { _ = try catalog().resetDeviceID(subscriptionID: subscriptionID) }
+  func resetDeviceID(subscriptionID: String) throws { _ = try catalog().resetDeviceID(subscriptionID: subscriptionID); deviceIDVersions[subscriptionID, default: 0] += 1 }
   func deleteNode(_ node: ServerNode) throws { try deleteNodes([node]) }
   /// Hides provider servers and deletes local ones, all or none.
   func deleteNodes(_ values: [ServerNode]) throws {

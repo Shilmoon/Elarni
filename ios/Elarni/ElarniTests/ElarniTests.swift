@@ -4214,8 +4214,68 @@ final class ElarniTests: XCTestCase {
     XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(fetch: 2000)), "lastRefresh change")
     XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(rev: "r2")), "publishedRevision change")
     XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(salt: "salt-2")), "deviceSalt change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(), version: 1), "learned version change")
     XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(), retryCount: 1), "retry counter")
     XCTAssertEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub()), "identical inputs stay stable")
+  }
+
+  func testSubscriptionDetailDeviceIDRefreshesWhenAccountPageLearnsActiveFormatHost() async throws {
+    let queue = DispatchQueue(label: "ios-device-id-account-fixture"), params = NWParameters.tcp
+    params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    let server = try NWListener(using: params)
+    var serverPort: UInt16 = 0
+    server.newConnectionHandler = { peer in
+      peer.start(queue: queue)
+      peer.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+        let path = (data.flatMap { String(data: $0, encoding: .utf8) } ?? "").split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+        let (body, type) = path.hasPrefix("/feed.json")
+          ? ("{\"outbounds\":[{\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":1080}]}}]}", "application/json")
+          : path.hasPrefix("/feed.raw") ? ("socks://127.0.0.1:1080#NodeA", "text/plain")
+          : ("{\"sId\":\"s1\",\"enabled\":true,\"subUrl\":\"http://127.0.0.1:\(serverPort)/feed.raw\",\"subJsonUrl\":\"http://127.0.0.1:\(serverPort)/feed.json\"}", "application/json")
+        let reply = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        peer.send(content: Data(reply.utf8), completion: .contentProcessed { _ in peer.cancel() })
+      }
+    }
+    let port: UInt16 = try await withCheckedThrowingContinuation { c in
+      server.stateUpdateHandler = { if case .ready = $0 { server.stateUpdateHandler = nil; c.resume(returning: server.port!.rawValue) } else if case .failed(let e) = $0 { server.stateUpdateHandler = nil; c.resume(throwing: e) } }
+      server.start(queue: queue)
+    }
+    serverPort = port; defer { server.cancel() }
+    let model = IOSAppModel(); await model.start()
+    let beforeIDs = Set(model.subscriptions.map(\.id))
+    try await model.importInput("http://127.0.0.1:\(port)/feed?format=info")
+    let id = try XCTUnwrap(model.subscriptions.first(where: { !beforeIDs.contains($0.id) })?.id)
+    do {
+      for _ in 0..<6 { guard let c = model.approval?.challenge else { break }; try await model.refresh(id, challenge: c, explicitImport: true) }
+      try await model.refresh(id, format: "json")
+      for _ in 0..<6 { guard let c = model.approval?.challenge else { break }; try await model.refresh(id, challenge: c) }
+      model.reload()
+      let initial = try XCTUnwrap(model.subscriptions.first(where: { $0.id == id })), idA = try model.deviceID(subscriptionID: id)
+      XCTAssertEqual(initial.format, "json")
+      let refreshBefore = initial.lastRefresh, revisionBefore = initial.raw["publishedRevision"] as? String
+      var release: CheckedContinuation<Void, Never>?, entered = false, observedID: String?, copyLatest: (() -> Void)?
+      model.accountPageLoader = { store, subID in
+        await withCheckedContinuation { c in Task { @MainActor in entered = true; release = c } }
+        return try store.accountPage(subscriptionID: subID, info: ["enabled": true, "formatLinks": ["json": "https://host-b.example/feed.json"]])
+      }
+      let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+      let prev = scene.windows.first(where: \.isKeyWindow), window = UIWindow(windowScene: scene)
+      defer { window.isHidden = true; prev?.makeKeyAndVisible() }
+      window.rootViewController = UIHostingController(rootView: NavigationStack {
+        SubscriptionDetailView(sourceID: id) { observedID = $0; copyLatest = $1 }
+      }.environment(model))
+      window.makeKeyAndVisible()
+      let tA = ProcessInfo.processInfo.systemUptime
+      while (observedID != idA || !entered) && ProcessInfo.processInfo.systemUptime - tA < 5 { try await Task.sleep(for: .milliseconds(20)) }
+      XCTAssertEqual(observedID, idA); copyLatest?(); XCTAssertEqual(UIPasteboard.general.string, idA)
+      release?.resume()
+      let tB = ProcessInfo.processInfo.systemUptime
+      while observedID == idA && ProcessInfo.processInfo.systemUptime - tB < 5 { try await Task.sleep(for: .milliseconds(20)) }
+      let after = try XCTUnwrap(model.subscriptions.first(where: { $0.id == id })), idB = try model.deviceID(subscriptionID: id)
+      XCTAssertEqual(after.lastRefresh, refreshBefore); XCTAssertEqual(after.raw["publishedRevision"] as? String, revisionBefore)
+      XCTAssertNotEqual(idA, idB); XCTAssertEqual(observedID, idB); copyLatest?(); XCTAssertEqual(UIPasteboard.general.string, idB)
+      if let s = model.subscriptions.first(where: { $0.id == id }) { try await model.delete(s) }
+    } catch { if let s = model.subscriptions.first(where: { $0.id == id }) { try? await model.delete(s) }; throw error }
   }
 }
 
