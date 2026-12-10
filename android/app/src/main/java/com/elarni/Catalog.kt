@@ -525,7 +525,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val failures = if (error == null) 0 else route.optInt("managedFailures") + 1
         val computed = time + if (error == null) 86400 else retryDelay(failures)
         val existing = route.optDouble("nextManagedRefreshAt", Double.NaN)
-        val next = if (waiting.isNotEmpty() && !existing.isNaN() && existing <= time + 86400 && existing > computed) existing else computed
+        val keepExisting = waiting.isNotEmpty() && !existing.isNaN() && existing <= time + 86400 && (onlyMissing || existing > computed)
+        val next = if (keepExisting) existing else computed
         route.put("managedError", error ?: JSONObject.NULL).put("managedFailures", failures).put("nextManagedRefreshAt", next)
     }
     /** With a stored copy's [validators] (etag, lastModified) the reply may be notModified, with no body.

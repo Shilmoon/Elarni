@@ -2134,7 +2134,12 @@ final class DesktopCatalog {
         : (item['managedFailures'] as int? ?? 0) + 1;
     final computedNext = now + (error == null ? 86400 : retryDelay(failures));
     final previousNext = item['nextManagedRefreshAt'] as num?;
-    final nextRefresh = approvalRequired.isNotEmpty && previousNext != null && previousNext <= now + 86400 && previousNext > computedNext ? previousNext : computedNext;
+    final keepExisting =
+        approvalRequired.isNotEmpty &&
+        previousNext != null &&
+        previousNext <= now + 86400 &&
+        (sourceId != null || previousNext > computedNext);
+    final nextRefresh = keepExisting ? previousNext : computedNext;
     final sortedApproval = approvalRequired.toList()..sort();
     putRoute({
       ...item,

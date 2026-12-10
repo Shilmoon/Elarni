@@ -12367,13 +12367,13 @@ sys.exit(child.wait())
     expect(await backend.control.connect(), 'connected');
     expect(log.readAsLinesSync(), expected..addAll(['fetch https://broken.example/list', 'run']));
     final secondBackoff = storedRoute(routeId)['nextManagedRefreshAt']! as num;
-    expect(secondBackoff, greaterThanOrEqualTo(backoff));
+    expect(secondBackoff, backoff);
     File('${log.path}.fix').createSync();
     expect(await backend.control.disconnect(), 'disconnected');
     expect(await backend.control.connect(), 'connected');
     expect(log.readAsLinesSync(), expected..addAll(['fetch https://broken.example/list', 'run']));
     expect(catalogMap(storedRoute(routeId)['lists']).keys, ['broken']);
-    expect(storedRoute(routeId)['nextManagedRefreshAt'], secondBackoff);
+    expect(storedRoute(routeId)['nextManagedRefreshAt'], backoff);
   });
 
   test(
