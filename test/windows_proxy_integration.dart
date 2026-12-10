@@ -11418,6 +11418,12 @@ sys.exit(child.wait())
   test(
     'connect prepares pending geofiles after restoring a backup and reports missing assets offline',
     () async {
+      final os = FakeSystemProxy();
+      final proxyBackup = File.fromUri(
+        temporary.uri.resolve('restored-system-proxy.json'),
+      );
+      await backend.dispose();
+      backend = createBackend(systemProxy: SystemProxySession(os, proxyBackup));
       final assets = '${coreEnvironment['LOCALAPPDATA']}/Elarni/assets';
       final preparations = File.fromUri(
         temporary.uri.resolve('restored-assets'),
@@ -11459,6 +11465,11 @@ threading.Thread(target=forward_eof, daemon=True).start()
 sys.exit(child.wait())
 ''');
       await prepare();
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        systemProxyEnabled: true,
+        blockWithoutVPN: true,
+      );
+      await backend.control.updateTunnelSettings(settings);
       final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(feed.close);
       feed.listen((request) async {
@@ -11522,8 +11533,9 @@ sys.exit(child.wait())
           challenge: review.warning!.challenge,
         );
       }
-      // Offline: Connect reports assets_missing (not connection_failed) and
-      // records geofileStatus == failed on the route.
+      // Offline: Connect reports assets_missing (not connection_failed),
+      // records geofileStatus == failed, transitions to failed, and arms the
+      // system-proxy kill switch.
       await offline.create();
       await expectLater(
         backend.control.connect(),
@@ -11531,6 +11543,8 @@ sys.exit(child.wait())
           isA<PlatformException>().having((e) => e.code, 'code', 'assets_missing'),
         ),
       );
+      expect(await backend.control.state(), 'failed');
+      expect(os.current, {'port': settings.httpPort});
       expect(
         (await backend.control.routingProfiles()).profiles
             .singleWhere((p) => p.name == 'First geo route')
@@ -11574,6 +11588,131 @@ sys.exit(child.wait())
             .singleWhere((p) => p.name == 'Second geo route')
             .geofileStatus,
         'ready',
+      );
+      await checkSocks(
+        (await backend.control.tunnelSettings()).socksPort,
+        target.port,
+      );
+    },
+  );
+
+  test(
+    'recovery skips servers whose routing profile lacks geofiles and lands on a ready backup',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        coreFailover: false,
+      );
+      await useStub('''
+import json, subprocess, sys, threading
+line = sys.stdin.readline()
+request = json.loads(line)
+if request['method'] == 'prepareRoutingAssets':
+    print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
+    sys.exit()
+child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+child.stdin.write(line.encode())
+child.stdin.flush()
+def forward_eof():
+    sys.stdin.read()
+    child.stdin.close()
+threading.Thread(target=forward_eof, daemon=True).start()
+sys.exit(child.wait())
+''');
+      await prepare();
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(feed.close);
+      feed.listen((request) async {
+        final name = request.uri.path.replaceFirst('/', '');
+        request.response.write(
+          Uri.parse(profile).replace(fragment: name).toString(),
+        );
+        await request.response.close();
+      });
+      Future<({String source, String node})> addFeed(String name) async {
+        final added = await backend.control.addSubscription(
+          'http://127.0.0.1:${feed.port}/$name',
+        );
+        final sourceId = added.snapshot.subscriptions.last.id;
+        final refreshed = await backend.control.refreshSubscription(
+          sourceId,
+          challenge: added.warning!.challenge,
+        );
+        final nodeId = refreshed.snapshot.subscriptions
+            .singleWhere((s) => s.id == sourceId)
+            .nodes
+            .single
+            .id;
+        return (source: sourceId, node: nodeId);
+      }
+
+      final readyBackup = (await backend.control.subscriptions())
+          .subscriptions
+          .single
+          .nodes
+          .single
+          .id;
+      final primary = await addFeed('Primary');
+      final skippedBackup = await addFeed('SkippedBackup');
+      CatalogMap offlineRoute(String name) => {
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DirectSites': ['geosite:test'],
+        'Geositeurl': 'https://fixture.invalid/$name.dat',
+        'UseChunkFiles': 'true',
+      };
+      final r1 = (await backend.control.importRouting(
+        jsonEncode(offlineRoute('unprepared-1')),
+      )).profiles.single.id;
+      final r2 = (await backend.control.importRouting(
+        jsonEncode(offlineRoute('unprepared-2')),
+      )).profiles.singleWhere((p) => p.name == 'unprepared-2').id;
+      await backend.control.assignRoutingProfile(primary.source, r1);
+      await backend.control.assignRoutingProfile(skippedBackup.source, r2);
+      await backend.control.selectNode(primary.node);
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: primary.source,
+          nodeIds: [primary.node, skippedBackup.node, readyBackup],
+          targets: [
+            AutomationTarget(
+              id: 'fixture',
+              url: 'http://127.0.0.1:${target.port}/fixture',
+              expectedStatus: 200,
+              expectedBody: body,
+            ),
+          ],
+        ),
+      );
+      await backend.dispose();
+      storedCatalog!['committed'] = {
+        ...catalogMap(storedCatalog!['committed']),
+        'connectionIntent': true,
+      };
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        coreFailover: false,
+      );
+      for (var i = 0; i < 150; i++) {
+        if (await backend.control.state() == 'connected' &&
+            (await backend.control.subscriptions()).selectedNodeId ==
+                readyBackup) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(await backend.control.state(), 'connected');
+      expect(
+        (await backend.control.subscriptions()).selectedNodeId,
+        readyBackup,
       );
       await checkSocks(
         (await backend.control.tunnelSettings()).socksPort,

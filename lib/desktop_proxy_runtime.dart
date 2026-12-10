@@ -83,7 +83,16 @@ extension _ProxyRuntime on DesktopProxy {
         _missingLists(_catalog!) != null &&
         await _downloadMissingLists();
     if (_catalog != null && _missingGeofiles(_catalog!) != null) {
-      await _prepareMissingGeofiles();
+      try {
+        await _prepareMissingGeofiles();
+      } on PlatformException catch (error) {
+        if (const {'assets_missing', 'missing_geodata'}.contains(error.code)) {
+          _listenerFailure = null;
+          _state = 'failed';
+          await _syncSystemProxy();
+        }
+        rethrow;
+      }
     }
     try {
       return await _connect(listsMissing: listsMissing);

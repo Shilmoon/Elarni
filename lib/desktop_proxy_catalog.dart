@@ -601,6 +601,7 @@ extension _ProxyCatalog on DesktopProxy {
         }
       }
       if (restart &&
+          next == null &&
           candidate.selected != null &&
           _ProxyRuntime._missingGeofiles(candidate) != null) {
         if (selectedGeoFailure?.code == 'missing_geodata') {
@@ -651,6 +652,10 @@ extension _ProxyCatalog on DesktopProxy {
         for (;;) {
           if (candidate.selected != null) await beforeAttempt?.call(candidate);
           try {
+            if (candidate.selected != null &&
+                _ProxyRuntime._missingGeofiles(candidate) != null) {
+              throw desktopError('assets_missing');
+            }
             // A running VPN captures this app's lookups too, so the
             // replacement's servers would resolve through the old tunnel,
             // which may be dead.

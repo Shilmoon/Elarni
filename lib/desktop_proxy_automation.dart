@@ -913,7 +913,13 @@ extension _ProxyAutomation on DesktopProxy {
           await _invoke('connect', {}, automatic: true);
         } on PlatformException catch (error) {
           _checkAutomation(epoch, failover: false);
-          if (!failover || error.code != 'connection_failed') rethrow;
+          if (!failover ||
+              !const {
+                'connection_failed',
+                'assets_missing',
+                'missing_geodata',
+              }.contains(error.code))
+            rethrow;
           await _recoverAllowed(epoch);
           await _persistAutomation();
           return;
