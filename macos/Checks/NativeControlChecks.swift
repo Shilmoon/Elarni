@@ -217,6 +217,59 @@ struct NativeControlChecks {
       }
     }
     print("PASS unreadable catalog does not prevent Stop or profile repair")
+    guard !TunnelMethodChannel.automationMutationMethods.contains("checkUpdate") else {
+      throw Failure(message: "checkUpdate must not be an automation mutation")
+    }
+    for badURL in [
+      "http://mirror.example/feed.json",
+      "https://user:pass@mirror.example/feed.json",
+      "https://mirror.example/a b",
+      "https://mirror.example/a\"b",
+    ] {
+      do {
+        _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": badURL])
+        throw Failure(message: "bad checkUpdate URL \(badURL) was accepted")
+      } catch let failure as Failure where failure.message == "checkUpdate: invalid_url" {}
+    }
+    do {
+      _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": "https://mirror.example/feed.json", "held": 7])
+      throw Failure(message: "non-string checkUpdate held was accepted")
+    } catch let failure as Failure where failure.message == "checkUpdate: invalid_feed" {}
+    for blockedURL in [
+      "https://127.0.0.1:9/feed.json",
+      "https://10.0.0.1/feed.json",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::1]:9/feed.json",
+    ] {
+      do {
+        _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": blockedURL, "held": "0.6.0"])
+        throw Failure(message: "SSRF checkUpdate feed \(blockedURL) was accepted")
+      } catch let failure as Failure where failure.message == "checkUpdate: fetch_failed" {}
+    }
+    var forwardedURL: String?
+    var forwardedHeld: String?
+    damagedController.checkUpdateFetcher = { url, held in
+      forwardedURL = url.absoluteString
+      forwardedHeld = held
+      return [
+        "version": "0.8.0",
+        "url": "https://mirror.example/elarni/0.8.0",
+        "newer": true,
+        "newerThanHeld": true,
+      ]
+    }
+    let updateReply = try await damagedMessenger.call("checkUpdate", arguments: [
+      "url": "https://mirror.example/feed.json",
+      "held": "0.7.0",
+    ])
+    guard forwardedURL == "https://mirror.example/feed.json",
+          forwardedHeld == "0.7.0",
+          updateReply["version"] as? String == "0.8.0",
+          updateReply["newer"] as? Bool == true,
+          updateReply["newerThanHeld"] as? Bool == true else {
+      throw Failure(message: "checkUpdate did not forward feed response: \(updateReply)")
+    }
+    print("PASS checkUpdate runs through the core without a catalog, refuses SSRF targets, and returns valid replies")
 
     try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "subscriptions": [],
       "runtimeReconciliationRequired": true]).write(to: catalog, options: .atomic)

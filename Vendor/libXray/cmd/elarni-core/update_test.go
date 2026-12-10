@@ -171,8 +171,17 @@ func TestCheckUpdateAnswersWithoutSelfReplacingInstall(t *testing.T) {
 	if _, err, handled := updateRequest("checkUpdate", json.RawMessage(`{"url":"http://mirror.example/feed.json"}`)); !handled || err == nil || err.Error() != "update_invalid" {
 		t.Fatalf("http feed: err=%v handled=%v", err, handled)
 	}
-	if _, err, handled := updateRequest("checkUpdate", json.RawMessage(`{"url":"https://127.0.0.1:9/feed.json"}`)); !handled || err == nil || err.Error() != "approval_required" {
-		t.Fatalf("loopback feed: err=%v handled=%v", err, handled)
+	for _, target := range []string{
+		"https://127.0.0.1:9/feed.json",
+		"https://10.0.0.1/feed.json",
+		"https://192.168.1.1/feed.json",
+		"https://169.254.169.254/latest/meta-data",
+		"https://[::1]:9/feed.json",
+	} {
+		payload := json.RawMessage(`{"url":"` + target + `"}`)
+		if _, err, handled := updateRequest("checkUpdate", payload); !handled || err == nil || err.Error() != "approval_required" {
+			t.Fatalf("%s: err=%v handled=%v, want approval_required", target, err, handled)
+		}
 	}
 
 	// Full dispatch forwards url, held and proxy and serializes the release reply.
@@ -203,5 +212,168 @@ func TestCheckUpdateAnswersWithoutSelfReplacingInstall(t *testing.T) {
 	}
 	if gotURL != "https://mirror.example/latest.json" || gotHeld != "0.7.0" || gotProxy != "socks5://127.0.0.1:1080" {
 		t.Fatalf("forwarded (%q, %q, %q)", gotURL, gotHeld, gotProxy)
+	}
+}
+
+func TestDownloadUpdateTurnsPermanentRefusalsIntoSuccessReply(t *testing.T) {
+	savedMode, savedDir, savedDownload := updateMode, updateCacheDir, downloadUpdate
+	t.Cleanup(func() {
+		updateMode, updateCacheDir, downloadUpdate = savedMode, savedDir, savedDownload
+	})
+	dir := t.TempDir()
+	updateMode = func() (update.Kind, bool) { return update.MSI, true }
+	updateCacheDir = func() (string, error) { return dir, nil }
+
+	for _, code := range []string{
+		"update_unsigned",
+		"update_signature_invalid",
+		"update_invalid",
+		"update_package_missing",
+		"update_not_newer",
+		"update_checksum_mismatch",
+		"approval_required",
+	} {
+		downloadUpdate = func(context.Context, update.Request, string) (any, error) {
+			return nil, errors.New(code)
+		}
+		reply := dispatch(`{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
+		var parsed struct {
+			Success bool              `json:"success"`
+			Error   string            `json:"error"`
+			Data    map[string]string `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil {
+			t.Fatalf("%s: decode %s: %v", code, reply.text, err)
+		}
+		if !parsed.Success || parsed.Error != "" || parsed.Data["refused"] != code {
+			t.Errorf("%s: got %s, want success with refused=%q", code, reply.text, code)
+		}
+	}
+
+	for _, code := range []string{"fetch_failed", "dns_failed", "provider_unreachable", "rate_limited"} {
+		downloadUpdate = func(context.Context, update.Request, string) (any, error) {
+			return nil, errors.New(code)
+		}
+		reply := dispatch(`{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
+		var parsed struct {
+			Success bool   `json:"success"`
+			Error   string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil {
+			t.Fatalf("%s: decode %s: %v", code, reply.text, err)
+		}
+		if parsed.Success || parsed.Error != code {
+			t.Errorf("%s: got %s, want error %q", code, reply.text, code)
+		}
+	}
+
+	downloadUpdate = func(context.Context, update.Request, string) (any, error) {
+		return map[string]any{"version": "0.8.0", "name": "Elarni-0.8.0-1-windows-x64.msi"}, nil
+	}
+	reply := dispatch(`{"apiVersion":1,"method":"downloadUpdate","payload":{"assets":[]}}`)
+	var parsed struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil {
+		t.Fatalf("success decode %s: %v", reply.text, err)
+	}
+	if !parsed.Success || parsed.Data["version"] != "0.8.0" || parsed.Data["silent"] != true {
+		t.Fatalf("unexpected success reply: %s", reply.text)
+	}
+}
+
+func TestUpdateStatusFiltersAndDiscardsStaleFailedMarkers(t *testing.T) {
+	savedMode, savedDir, savedVersion := updateMode, updateCacheDir, appVersion
+	t.Cleanup(func() {
+		updateMode, updateCacheDir, appVersion = savedMode, savedDir, savedVersion
+	})
+	updateMode = func() (update.Kind, bool) { return update.MSI, true }
+	appVersion = func() string { return "0.7.0" }
+
+	newerDir := t.TempDir()
+	updateCacheDir = func() (string, error) { return newerDir, nil }
+	markFailedUpdate(newerDir, "v0.7.1+2")
+	status, err, handled := updateRequest("updateStatus", nil)
+	if !handled || err != nil {
+		t.Fatalf("newer marker: err=%v handled=%v", err, handled)
+	}
+	if got := status.(map[string]any)["failed"]; got != "0.7.1" {
+		t.Fatalf("newer marker: got %v, want 0.7.1", got)
+	}
+	if _, err := os.Stat(filepath.Join(newerDir, failedUpdate)); err != nil {
+		t.Fatalf("newer marker was removed: %v", err)
+	}
+
+	for name, content := range map[string]string{
+		"equal":     "0.7.0\n",
+		"older":     "0.6.9\n",
+		"malformed": "next\n",
+		"two_part":  "0.8\n",
+		"oversized": strings.Repeat("9", 33),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			updateCacheDir = func() (string, error) { return dir, nil }
+			failedPath := filepath.Join(dir, failedUpdate)
+			if err := os.WriteFile(failedPath, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			status, err, handled := updateRequest("updateStatus", nil)
+			if !handled || err != nil {
+				t.Fatalf("err=%v handled=%v", err, handled)
+			}
+			if _, present := status.(map[string]any)["failed"]; present {
+				t.Fatalf("stale marker reported: %v", status)
+			}
+			if _, err := os.Stat(failedPath); !os.IsNotExist(err) {
+				t.Fatalf("stale marker not discarded: %v", err)
+			}
+		})
+	}
+}
+
+func TestDiscardUpdateRemovesStagedPackageAndFailedMarker(t *testing.T) {
+	savedMode, savedDir := updateMode, updateCacheDir
+	t.Cleanup(func() { updateMode, updateCacheDir = savedMode, savedDir })
+
+	// Portable builds (kind == "") refuse discardUpdate.
+	if _, err, handled := updateRequest("discardUpdate", nil); !handled || err == nil || err.Error() != "update_unsupported" {
+		t.Fatalf("portable discardUpdate: err=%v handled=%v", err, handled)
+	}
+
+	updateMode = func() (update.Kind, bool) { return update.MSI, true }
+	dir := t.TempDir()
+	updateCacheDir = func() (string, error) { return dir, nil }
+	for _, name := range []string{update.SumsName, update.SignatureName, "Elarni-0.8.0-1-windows-x64.msi", failedUpdate} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reply := dispatch(`{"apiVersion":1,"method":"discardUpdate","payload":{}}`)
+	var parsed struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(reply.text), &parsed); err != nil || !parsed.Success {
+		t.Fatalf("discardUpdate reply: %s (%v)", reply.text, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("directory not emptied: entries=%v err=%v", entries, err)
+	}
+
+	// Empty and nonexistent directories succeed cleanly.
+	if _, err, handled := updateRequest("discardUpdate", nil); !handled || err != nil {
+		t.Fatalf("empty dir discardUpdate: err=%v handled=%v", err, handled)
+	}
+	updateCacheDir = func() (string, error) { return filepath.Join(dir, "absent"), nil }
+	if _, err, handled := updateRequest("discardUpdate", nil); !handled || err != nil {
+		t.Fatalf("absent dir discardUpdate: err=%v handled=%v", err, handled)
+	}
+
+	// Invalid directory path is refused.
+	updateCacheDir = func() (string, error) { return "relative/update", nil }
+	if _, err, handled := updateRequest("discardUpdate", nil); !handled || err == nil || err.Error() != "update_unsupported" {
+		t.Fatalf("invalid dir discardUpdate: err=%v handled=%v", err, handled)
 	}
 }

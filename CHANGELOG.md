@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Desktop (Windows, Linux, macOS): route update feed checks through the Go core (`checkUpdate`) with private-IP, loopback, link-local, and redirect protections instead of a direct Dart HTTP client, and discard any staged update package and failed-install marker on disk when the update feed URL changes, is cleared, finishes downloading after a feed change, or reports no newer release.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

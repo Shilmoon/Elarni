@@ -165,6 +165,14 @@ enum SubscriptionFeedFetcher {
     } catch SubscriptionError.invalidFeed { return nil }
   }
 
+  /// Reads the https update feed at `url` through the core and compares it against the running
+  /// build and an optional `held` version: `{version, url, newer, newerThanHeld, assets?}`.
+  static func checkUpdate(_ url: URL, held: String? = nil) async throws -> [String: Any] {
+    var request: [String: Any] = ["url": url.absoluteString]
+    if let held, !held.isEmpty { request["held"] = held }
+    return try await run("checkUpdate", request)
+  }
+
   /// What every subscription request sends: the URL, its approvals, the device and the subscription's options.
   private static func request(_ url: URL, approvedChain: [String], installationID: String?, deviceSalt: String?,
                               fallbackHosts: [String], fallbackURL: String?, options: [String: String]) -> [String: Any] {

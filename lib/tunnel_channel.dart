@@ -169,14 +169,24 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// Opens the https release page an update feed named.
   Future<void> openUpdateLink(String url);
 
+  /// Reads the https update feed [url] through the core and compares it
+  /// against the running build and an optional [held] version:
+  /// `{'version', 'url', 'newer', 'newerThanHeld', 'assets'?: [{name, url}]}`.
+  Future<Map<String, Object?>> checkUpdate(String url, {String? held});
+
   /// Desktop core only (Windows and Linux): how this install replaces itself,
   /// `{'kind': 'msi'|'deb'|'appimage'|'', 'silent': bool, 'ready'?: version,
   /// 'failed'?: version}`. An empty kind cannot replace itself.
   Future<Map<String, Object?>> updateStatus();
 
   /// Desktop core only: downloads a release's files and verifies its
-  /// signature, checksum and version, `{'version', 'name', 'silent'}`.
+  /// signature, checksum and version, `{'version', 'name', 'silent'}`, or
+  /// `{'refused': code}` when the core permanently refuses the release.
   Future<Map<String, Object?>> downloadUpdate(List<UpdateAsset> assets);
+
+  /// Desktop core only: deletes any staged update package and failed-install
+  /// marker from the update cache directory.
+  Future<void> discardUpdate();
 
   /// Desktop core only: installs the verified download. Windows answers
   /// `{'exit': true}`: a helper installs once this app exits and, with
@@ -553,6 +563,13 @@ final class NativeTunnelControl implements TunnelControl {
   }
 
   @override
+  Future<Map<String, Object?>> checkUpdate(String url, {String? held}) =>
+      _mapResult('checkUpdate', <String, Object?>{
+        'url': url,
+        if (held != null && held.isNotEmpty) 'held': held,
+      });
+
+  @override
   Future<Map<String, Object?>> updateStatus() =>
       _mapResult('updateStatus', <String, Object?>{});
 
@@ -563,6 +580,11 @@ final class NativeTunnelControl implements TunnelControl {
           for (final asset in assets) {'name': asset.name, 'url': asset.url},
         ],
       });
+
+  @override
+  Future<void> discardUpdate() async {
+    await _mapResult('discardUpdate', <String, Object?>{});
+  }
 
   @override
   Future<Map<String, Object?>> installUpdate({required bool relaunch}) =>

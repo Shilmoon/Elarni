@@ -19,141 +19,45 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   const channel = DesktopIntegration.channel;
 
-  test(
-    'a feed names a release in Elarni\'s own form or as a GitHub release',
-    () {
-      expect(
-        parseUpdateFeed(
-          '{"version":"0.4.0","url":"https://mirror.example/elarni/"}',
-        ),
-        (version: '0.4.0', url: 'https://mirror.example/elarni/'),
-      );
-      expect(
-        parseUpdateFeed(
-          jsonEncode({
-            // GitHub's own url is the API address, not the release page.
-            'url': 'https://api.github.com/repos/o/elarni/releases/1',
-            'tag_name': 'v0.4.1',
-            'html_url': 'https://github.com/o/elarni/releases/tag/v0.4.1',
-            'assets': [],
-          }),
-        ),
-        (
-          version: '0.4.1',
-          url: 'https://github.com/o/elarni/releases/tag/v0.4.1',
-        ),
-      );
-      for (final body in [
-        'not json',
-        '[]',
-        '{"version":"0.4.0"}',
-        '{"version":"0.4.0","url":"http://mirror.example/"}',
-        '{"version":"0.4.0","url":"javascript:alert(1)"}',
-        '{"version":"next","url":"https://mirror.example/"}',
-        '{"version":4,"url":"https://mirror.example/"}',
-      ])
-        expect(parseUpdateFeed(body), isNull, reason: body);
-    },
-  );
-
-  test('a feed lists its release files in GitHub\'s form or its own', () {
-    expect(
-      parseUpdateAssets(
-        jsonEncode({
-          'tag_name': 'v0.7.0',
-          'html_url': 'https://mirror.example/elarni/0.7.0',
-          'assets': [
-            {
-              'name': 'Elarni-0.7.0-x64.msi',
-              // GitHub's own url is the API address, not the file.
-              'url': 'https://api.github.com/repos/o/elarni/releases/assets/1',
-              'browser_download_url':
-                  'https://mirror.example/elarni/Elarni-0.7.0-x64.msi',
-            },
-            {
-              'name': 'SHA256SUMS',
-              'browser_download_url':
-                  'https://mirror.example/elarni/SHA256SUMS',
-            },
-          ],
-        }),
-      ),
-      [
-        (
-          name: 'Elarni-0.7.0-x64.msi',
-          url: 'https://mirror.example/elarni/Elarni-0.7.0-x64.msi',
-        ),
-        (name: 'SHA256SUMS', url: 'https://mirror.example/elarni/SHA256SUMS'),
+  test('readUpdateReply validates version, https URLs and asset bounds', () {
+    final parsed = readUpdateReply({
+      'version': '0.7.0',
+      'url': 'https://mirror.example/elarni/0.7.0',
+      'newer': true,
+      'newerThanHeld': true,
+      'assets': [
+        {'name': 'Elarni.msi', 'url': 'https://mirror.example/a.msi'},
+        {'name': 'http', 'url': 'http://mirror.example/b.msi'},
+        {'name': '', 'url': 'https://mirror.example/c.msi'},
+        'bad',
       ],
-    );
-    expect(
-      parseUpdateAssets(
-        jsonEncode({
-          'version': '0.7.0',
-          'url': 'https://mirror.example/elarni/',
-          'assets': [
-            {
-              'name': 'elarni_0.7.0_amd64.deb',
-              'url': 'https://mirror.example/a',
-            },
-            {'name': 'http', 'url': 'http://mirror.example/b'},
-            {'name': 'script', 'url': 'javascript:alert(1)'},
-            {'name': 7, 'url': 'https://mirror.example/c'},
-            {'url': 'https://mirror.example/d'},
-            {'name': 'no address'},
-            'https://mirror.example/e',
-            null,
-          ],
-        }),
-      ),
-      [(name: 'elarni_0.7.0_amd64.deb', url: 'https://mirror.example/a')],
-    );
-    final many = parseUpdateAssets(
-      jsonEncode({
-        'version': '0.7.0',
-        'url': 'https://mirror.example/elarni/',
-        'assets': [
-          for (var i = 0; i < 300; i++)
-            {'name': 'file$i', 'url': 'https://mirror.example/$i'},
-        ],
-      }),
-    );
-    expect(many, hasLength(200));
-    expect(many.last, (name: 'file199', url: 'https://mirror.example/199'));
-    for (final body in [
-      'not json',
-      '[]',
-      '{"version":"0.7.0","url":"https://mirror.example/"}',
-      '{"version":"0.7.0","url":"https://mirror.example/","assets":{}}',
-    ])
-      expect(parseUpdateAssets(body), isEmpty, reason: body);
-  });
-
-  test('versions compare by number and ignore the build', () {
-    expect(compareVersions('0.3.10', '0.3.9'), greaterThan(0));
-    expect(compareVersions('v0.4.0', '0.3.6+9'), greaterThan(0));
-    expect(compareVersions('0.3.6', '0.3.6+9'), 0);
-    expect(compareVersions('0.3', '0.3.0'), 0);
-    expect(compareVersions('0.3.5', '0.3.6'), lessThan(0));
-    expect(compareVersions('0.4.0-beta', '0.3.6'), isNull);
-    expect(compareVersions('', '0.3.6'), isNull);
-  });
-
-  test('a feed is read over https only', () async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    addTearDown(() => server.close(force: true));
-    var requests = 0;
-    server.listen((request) {
-      requests++;
-      request.response
-        ..write('{"version":"9.0.0","url":"https://mirror.example/"}')
-        ..close();
     });
-    await expectLater(
-      fetchUpdateFeed(Uri.parse('http://127.0.0.1:${server.port}/feed')),
-      throwsA(isA<FormatException>()),
-    );
-    expect(requests, 0);
+    expect(parsed, isNotNull);
+    expect(parsed!.version, '0.7.0');
+    expect(parsed.url, 'https://mirror.example/elarni/0.7.0');
+    expect(parsed.newer, isTrue);
+    expect(parsed.newerThanHeld, isTrue);
+    expect(parsed.assets, [
+      (name: 'Elarni.msi', url: 'https://mirror.example/a.msi'),
+    ]);
+    final capped = readUpdateReply({
+      'version': '0.7.0',
+      'url': 'https://mirror.example/',
+      'newer': true,
+      'assets': [
+        for (var i = 0; i < 250; i++)
+          {'name': 'file$i', 'url': 'https://mirror.example/$i'},
+      ],
+    });
+    expect(capped?.assets, hasLength(200));
+    for (final bad in [
+      <String, Object?>{},
+      {'version': '', 'url': 'https://mirror.example/', 'newer': true},
+      {'version': '0.7.0', 'url': 'http://mirror.example/', 'newer': true},
+      {'version': '0.7.0', 'url': 'https://mirror.example/'},
+    ]) {
+      expect(readUpdateReply(bad), isNull, reason: '$bad');
+    }
   });
 
   test('Windows and Linux open only an https release page', () async {
@@ -185,7 +89,10 @@ void main() {
       final requests = <List<Object?>>[];
       final replies = [
         '{"success":true,"data":{"kind":"msi","silent":true}}',
-        '{"success":false,"error":"update_signature_invalid"}',
+        '{"success":true,"data":{"version":"0.8.0","url":"https://mirror.example/0.8.0","newer":true,"newerThanHeld":true}}',
+        '{"success":true,"data":{}}',
+        '{"success":true,"data":{"refused":"update_signature_invalid"}}',
+        '{"success":false,"error":"fetch_failed"}',
         '{"success":false,"error":"elevation_denied"}',
         '{"success":true,"data":{"exit":true}}',
       ];
@@ -207,14 +114,53 @@ void main() {
         'kind': 'msi',
         'silent': true,
       });
+      await expectLater(
+        proxy.control.checkUpdate('http://mirror.example/feed.json'),
+        throwsA(
+          isA<PlatformException>().having(
+            (error) => error.code,
+            'code',
+            'invalid_url',
+          ),
+        ),
+      );
+      await expectLater(
+        proxy.request('checkUpdate', {
+          'url': 'https://mirror.example/feed.json',
+          'held': 7,
+        }),
+        throwsA(
+          isA<PlatformException>().having(
+            (error) => error.code,
+            'code',
+            'invalid_request',
+          ),
+        ),
+      );
+      expect(
+        await proxy.control.checkUpdate(
+          'https://mirror.example/feed.json',
+          held: '0.7.0',
+        ),
+        {
+          'version': '0.8.0',
+          'url': 'https://mirror.example/0.8.0',
+          'newer': true,
+          'newerThanHeld': true,
+        },
+      );
+      await proxy.control.discardUpdate();
       const asset = (name: 'Elarni.msi', url: 'https://mirror.example/a.msi');
+      expect(await proxy.control.downloadUpdate([asset]), {
+        'refused': 'update_signature_invalid',
+      });
       await expectLater(
         proxy.control.downloadUpdate([asset]),
         throwsA(
           isA<PlatformException>().having(
             (error) => error.code,
             'code',
-            'update_signature_invalid',
+            'fetch_failed',
           ),
         ),
       );
@@ -237,6 +183,19 @@ void main() {
       );
       expect(requests, [
         ['updateStatus', {}],
+        [
+          'checkUpdate',
+          {'url': 'https://mirror.example/feed.json', 'held': '0.7.0'},
+        ],
+        ['discardUpdate', {}],
+        [
+          'downloadUpdate',
+          {
+            'assets': [
+              {'name': 'Elarni.msi', 'url': 'https://mirror.example/a.msi'},
+            ],
+          },
+        ],
         [
           'downloadUpdate',
           {
@@ -293,36 +252,33 @@ void main() {
 
   group('the update notice', () {
     late List<String> stored;
-    late List<Uri> fetched;
-    late String feed;
     late FakeTunnelControl control;
 
     setUp(() {
       stored = ['{}'];
-      fetched = [];
-      feed = '{"version":"0.4.0","url":"https://mirror.example/elarni/"}';
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'getPreferences') return stored.last;
         if (call.method == 'setPreferences')
           stored.add((call.arguments as Map)['json'] as String);
         return null;
       });
-      updateFeedFetch = (url) async {
-        fetched.add(url);
-        return feed;
-      };
       control = FakeTunnelControl()
-        ..systemInfoValue = {'appVersion': '0.3.6+9'};
+        ..systemInfoValue = {'appVersion': '0.3.6+9'}
+        ..checkUpdateValue = const {
+          'version': '0.4.0',
+          'url': 'https://mirror.example/elarni/',
+          'newer': true,
+          'newerThanHeld': false,
+        };
     });
     tearDown(() {
       messenger.setMockMethodCallHandler(channel, null);
-      updateFeedFetch = fetchUpdateFeed;
     });
 
     testWidgets('stays off and silent until a feed is set', (tester) async {
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
-      expect(fetched, isEmpty);
+      expect(control.checkedFeeds, isEmpty);
       expect(find.textContaining('is available'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
@@ -333,9 +289,15 @@ void main() {
       stored = [
         jsonEncode({'updateFeedURL': 'https://mirror.example/feed.json'}),
       ];
-      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
-      await tester.pumpAndSettle();
-      expect(fetched, [Uri.parse('https://mirror.example/feed.json')]);
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(
+          ElarniApp(tunnelControl: control, windows: true),
+        );
+        await tester.pumpAndSettle();
+      }, createHttpClient: (_) => throw StateError('direct Dart HTTP forbidden'));
+      expect(control.checkedFeeds, [
+        (url: 'https://mirror.example/feed.json', held: null),
+      ]);
       const notice = 'Elarni 0.4.0 is available';
       expect(find.text(notice), findsOneWidget);
       expect(find.textContaining('You have 0.3.6+9'), findsOneWidget);
@@ -362,7 +324,12 @@ void main() {
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
       expect(find.text(notice), findsNothing);
-      feed = '{"version":"0.4.1","url":"https://mirror.example/elarni/"}';
+      control.checkUpdateValue = const {
+        'version': '0.4.1',
+        'url': 'https://mirror.example/elarni/',
+        'newer': true,
+        'newerThanHeld': false,
+      };
       await tester.pumpWidget(const SizedBox());
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
@@ -376,13 +343,18 @@ void main() {
       stored = [
         jsonEncode({'updateFeedURL': 'https://mirror.example/feed.json'}),
       ];
-      feed = '{"version":"0.3.6","url":"https://mirror.example/elarni/"}';
+      control.checkUpdateValue = const {
+        'version': '0.3.6',
+        'url': 'https://mirror.example/elarni/',
+        'newer': false,
+        'newerThanHeld': false,
+      };
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
-      expect(fetched, hasLength(1));
+      expect(control.checkedFeeds, hasLength(1));
       expect(find.textContaining('is available'), findsNothing);
       await tester.pumpWidget(const SizedBox());
-      updateFeedFetch = (url) async => throw const SocketException('blocked');
+      control.checkUpdateError = PlatformException(code: 'fetch_failed');
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
       expect(find.textContaining('is available'), findsNothing);
@@ -425,7 +397,9 @@ void main() {
         jsonDecode(stored.last)['updateFeedURL'],
         'https://mirror.example/feed.json',
       );
-      expect(fetched, [Uri.parse('https://mirror.example/feed.json')]);
+      expect(control.checkedFeeds, [
+        (url: 'https://mirror.example/feed.json', held: null),
+      ]);
       expect(find.text('https://mirror.example/feed.json'), findsOneWidget);
       expect(find.text('Elarni 0.4.0 is available'), findsOneWidget);
       // Clearing the address turns the check and its notice off.
@@ -450,14 +424,23 @@ void main() {
       ),
       (name: 'SHA256SUMS', url: 'https://mirror.example/elarni/SHA256SUMS'),
     ];
-    final release = jsonEncode({
-      'tag_name': 'v0.7.0',
-      'html_url': page,
+    Map<String, Object?> releaseReply(
+      String version, {
+      bool newer = true,
+      bool newerThanHeld = false,
+    }) => {
+      'version': version,
+      'url': page.replaceAll('0.7.0', version),
+      'newer': newer,
+      'newerThanHeld': newerThanHeld,
       'assets': [
         for (final asset in assets)
-          {'name': asset.name, 'browser_download_url': asset.url},
+          {
+            'name': asset.name.replaceAll('0.7.0', version),
+            'url': asset.url.replaceAll('0.7.0', version),
+          },
       ],
-    });
+    };
     const downloaded = {
       'version': '0.7.0',
       'name': 'Elarni-0.7.0-x64.msi',
@@ -481,14 +464,13 @@ void main() {
           stored.add((call.arguments as Map)['json'] as String);
         return null;
       });
-      updateFeedFetch = (url) async => release;
       control = FakeTunnelControl()
         ..systemInfoValue = {'appVersion': '0.6.1'}
+        ..checkUpdateValue = releaseReply('0.7.0')
         ..downloadUpdateValue = downloaded;
     });
     tearDown(() {
       messenger.setMockMethodCallHandler(channel, null);
-      updateFeedFetch = fetchUpdateFeed;
     });
 
     // The desktop integration alone, as the app starts it on Windows and Linux.
@@ -701,21 +683,95 @@ void main() {
     test(
       'Not now stops the download of that release; the next one downloads',
       () async {
+        for (final (kind, dismissed) in [
+          ('msi', '0.7.0'),
+          ('appimage', '0.7.0+1'),
+        ]) {
+          stored = [
+            jsonEncode({
+              'updateFeedURL': feedURL,
+              'dismissedUpdate': dismissed,
+            }),
+          ];
+          control = FakeTunnelControl()
+            ..systemInfoValue = {'appVersion': '0.6.1'}
+            ..checkUpdateValue = releaseReply('0.7.0')
+            ..updateStatusValue = {'kind': kind, 'silent': true}
+            ..downloadUpdateValue = downloaded
+            ..installUpdateValue = kind == 'msi'
+                ? const {'exit': true}
+                : const {'restart': true};
+          final desktop = await start();
+          expect(desktop.dismissedUpdate, '0.7.0', reason: kind);
+          expect(desktop.availableUpdate?.version, '0.7.0', reason: kind);
+          expect(control.downloadedAssets, isEmpty, reason: kind);
+          expect(control.installRelaunches, isEmpty, reason: kind);
+          expect(desktop.updateStage, UpdateStage.none, reason: kind);
+          control.checkUpdateValue = releaseReply('0.7.1');
+          control.downloadUpdateValue = {...downloaded, 'version': '0.7.1'};
+          desktop.appVersion = '0.6.1+1';
+          await pumpEventQueue();
+          expect(control.downloadedAssets, hasLength(1), reason: kind);
+          expect(
+            control.installRelaunches,
+            kind == 'appimage' ? [true] : isEmpty,
+            reason: kind,
+          );
+          expect(
+            desktop.updateStage,
+            kind == 'appimage' ? UpdateStage.installed : UpdateStage.ready,
+            reason: kind,
+          );
+          expect(desktop.updateVersion, '0.7.1', reason: kind);
+        }
+        // A legacy dismissed version with +build also stops an already-staged
+        // AppImage from installing at start.
         stored = [
-          jsonEncode({'updateFeedURL': feedURL, 'dismissedUpdate': '0.7.0'}),
+          jsonEncode({'updateFeedURL': feedURL, 'dismissedUpdate': '0.7.0+1'}),
         ];
-        control.updateStatusValue = {'kind': 'msi', 'silent': true};
-        final desktop = await start();
-        expect(desktop.availableUpdate?.version, '0.7.0');
+        control = FakeTunnelControl()
+          ..systemInfoValue = {'appVersion': '0.6.1'}
+          ..checkUpdateValue = releaseReply('0.7.0')
+          ..updateStatusValue = {
+            'kind': 'appimage',
+            'silent': true,
+            'ready': '0.7.0',
+          }
+          ..installUpdateValue = const {'restart': true};
+        final staged = await start();
+        expect(staged.dismissedUpdate, '0.7.0');
+        expect(staged.updateStage, UpdateStage.ready);
         expect(control.downloadedAssets, isEmpty);
-        expect(desktop.updateStage, UpdateStage.none);
-        updateFeedFetch = (url) async => release.replaceAll('0.7.0', '0.7.1');
-        control.downloadUpdateValue = {...downloaded, 'version': '0.7.1'};
-        desktop.appVersion = '0.6.1+1';
+        expect(control.installRelaunches, isEmpty);
+      },
+    );
+
+    test(
+      'a legacy credentialed feed URL clears itself without disabling preferences',
+      () async {
+        stored = [
+          jsonEncode({
+            'language': 'ru',
+            'updateFeedURL': 'https://user@mirror.example/feed.json',
+          }),
+        ];
+        final desktop = await start();
+        expect(desktop.available, isTrue);
+        expect(desktop.error, isNull);
+        expect(desktop.language, 'ru');
+        expect(desktop.updateFeedURL, '');
+        expect(control.checkedFeeds, isEmpty);
+        await expectLater(
+          desktop.update(
+            updateFeedURL: 'https://user@mirror.example/feed.json',
+          ),
+          throwsArgumentError,
+        );
+        await desktop.update(updateFeedURL: feedURL);
         await pumpEventQueue();
-        expect(control.downloadedAssets, hasLength(1));
-        expect(desktop.updateStage, UpdateStage.ready);
-        expect(desktop.updateVersion, '0.7.1');
+        expect(desktop.updateFeedURL, feedURL);
+        expect(saved()['updateFeedURL'], feedURL);
+        expect(control.checkedFeeds, [(url: feedURL, held: null)]);
       },
     );
 
@@ -735,10 +791,11 @@ void main() {
         expect(desktop.updateStage, UpdateStage.ready);
         expect(control.installRelaunches, isEmpty);
         // The downloaded release does not hide the next one, which swaps by itself.
-        updateFeedFetch = (url) async => release.replaceAll('0.7.0', '0.7.1');
+        control.checkUpdateValue = releaseReply('0.7.1', newerThanHeld: true);
         control.downloadUpdateValue = {...downloaded, 'version': '0.7.1'};
         desktop.appVersion = '0.6.1+1';
         await pumpEventQueue();
+        expect(control.checkedFeeds.last.held, '0.7.0');
         expect(control.downloadedAssets, hasLength(2));
         expect(control.installRelaunches, [true]);
         expect(desktop.updateStage, UpdateStage.installed);
@@ -758,6 +815,7 @@ void main() {
           ];
           quits = [];
           control = FakeTunnelControl()
+            ..checkUpdateValue = releaseReply('0.7.0', newerThanHeld: false)
             ..updateStatusValue = {
               'kind': kind,
               'silent': true,
@@ -773,10 +831,11 @@ void main() {
           expect(desktop.updateStage, UpdateStage.ready, reason: kind);
           expect(desktop.updateVersion, '0.7.1', reason: kind);
           // A release newer than the put-off one downloads in its place.
-          updateFeedFetch = (url) async => release.replaceAll('0.7.0', '0.7.2');
+          control.checkUpdateValue = releaseReply('0.7.2', newerThanHeld: true);
           control.downloadUpdateValue = {...downloaded, 'version': '0.7.2'};
           desktop.appVersion = '0.6.1+1';
           await pumpEventQueue();
+          expect(control.checkedFeeds.last.held, '0.7.1', reason: kind);
           expect(control.downloadedAssets, hasLength(1), reason: kind);
           expect(
             control.downloadedAssets.single.first.name,
@@ -784,7 +843,6 @@ void main() {
             reason: kind,
           );
           expect(desktop.updateVersion, '0.7.2', reason: kind);
-          updateFeedFetch = (url) async => release;
         }
       },
     );
@@ -811,9 +869,10 @@ void main() {
           expect(desktop.updateStage, UpdateStage.downloading);
           expect(desktop.updateVersion, '0.7.0');
           if (!afterDownload) await desktop.update(dismissedUpdate: '0.7.0');
-          updateFeedFetch = (url) async => release.replaceAll('0.7.0', '0.7.1');
+          control.checkUpdateValue = releaseReply('0.7.1', newerThanHeld: true);
           desktop.appVersion = '0.6.1+1';
           await pumpEventQueue();
+          expect(control.checkedFeeds.last.held, '0.7.0');
           expect(desktop.availableUpdate?.version, '0.7.1');
           expect(control.downloadedAssets, hasLength(1));
           first.complete();
@@ -965,7 +1024,7 @@ void main() {
     ) async {
       control
         ..updateStatusValue = {'kind': 'msi', 'silent': true}
-        ..downloadUpdateError = PlatformException(code: 'update_unsigned');
+        ..downloadUpdateValue = const {'refused': 'update_unsigned'};
       await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
       await tester.pumpAndSettle();
       expect(control.downloadedAssets, hasLength(1));
@@ -981,7 +1040,7 @@ void main() {
     test('a refused download is not tried again in this run', () async {
       control
         ..updateStatusValue = {'kind': 'msi', 'silent': true}
-        ..downloadUpdateError = PlatformException(code: 'update_unsigned');
+        ..downloadUpdateValue = const {'refused': 'update_unsigned'};
       final desktop = await start();
       expect(desktop.updateStage, UpdateStage.none);
       expect(desktop.updateInstallable, isFalse);
@@ -990,6 +1049,7 @@ void main() {
       await pumpEventQueue();
       expect(desktop.availableUpdate?.version, '0.7.0');
       expect(control.downloadedAssets, hasLength(1));
+      expect(control.discardUpdateCalls, 0);
       await desktop.installUpdate(reconnect: false);
       expect(control.downloadedAssets, hasLength(1));
       expect(control.installRelaunches, isEmpty);
@@ -1134,24 +1194,27 @@ void main() {
       },
     );
 
-    testWidgets('macOS keeps the release page link and asks the core nothing', (
-      tester,
-    ) async {
-      control.updateStatusValue = {
-        'kind': 'msi',
-        'silent': true,
-        'ready': '0.7.0',
-      };
-      await tester.pumpWidget(ElarniApp(tunnelControl: control));
-      await tester.pumpAndSettle();
-      expect(control.updateStatusCalls, 0);
-      expect(control.downloadedAssets, isEmpty);
-      expect(control.installRelaunches, isEmpty);
-      expect(find.text('Elarni 0.7.0 is available'), findsOneWidget);
-      expect(find.text('Download'), findsOneWidget);
-      expect(find.text('Install'), findsNothing);
-      await tester.pumpWidget(const SizedBox());
-    });
+    testWidgets(
+      'macOS reads the feed through the core, keeps the release page link and skips install status',
+      (tester) async {
+        control.updateStatusValue = {
+          'kind': 'msi',
+          'silent': true,
+          'ready': '0.7.0',
+        };
+        await tester.pumpWidget(ElarniApp(tunnelControl: control));
+        await tester.pumpAndSettle();
+        expect(control.checkedFeeds, [(url: feedURL, held: null)]);
+        expect(control.updateStatusCalls, 0);
+        expect(control.discardUpdateCalls, 0);
+        expect(control.downloadedAssets, isEmpty);
+        expect(control.installRelaunches, isEmpty);
+        expect(find.text('Elarni 0.7.0 is available'), findsOneWidget);
+        expect(find.text('Download'), findsOneWidget);
+        expect(find.text('Install'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
 
     for (final connected in [false, true])
       testWidgets(
@@ -1314,239 +1377,18 @@ void main() {
     });
 
     test(
-      'fetchUpdateFeed enforces total deadline, force-closes on timeout, and skips draining redirect/error bodies',
-      () async {
-        // 1. Slow trickling/hanging body hits total timeout and calls close(force: true).
-        var forceClosed = false;
-        final hangController = StreamController<List<int>>();
-        addTearDown(hangController.close);
-        final started = DateTime.now();
-        await expectLater(
-          fetchUpdateFeed(
-            Uri.parse('https://releases.example/feed.json'),
-            timeout: const Duration(milliseconds: 100),
-            clientFactory: () => _FakeHttpClient(
-              onGet: (_) async => _FakeHttpRequest(
-                _FakeHttpResponse(
-                  statusCode: HttpStatus.ok,
-                  stream: hangController.stream,
-                ),
-              ),
-              onClose: ({required bool force}) {
-                forceClosed = forceClosed || force;
-                if (!hangController.isClosed) {
-                  hangController.addError(const SocketException('closed'));
-                }
-              },
-            ),
-          ),
-          throwsA(isA<TimeoutException>()),
-        );
-        expect(forceClosed, isTrue);
-        expect(
-          DateTime.now().difference(started),
-          lessThan(const Duration(seconds: 2)),
-        );
-
-        // 2. Redirect with an endless body cancels without draining and follows Location.
-        var redirectCancelled = false;
-        final endlessRedirect = StreamController<List<int>>(
-          onCancel: () => redirectCancelled = true,
-        );
-        addTearDown(endlessRedirect.close);
-        final body = await fetchUpdateFeed(
-          Uri.parse('https://releases.example/latest'),
-          timeout: const Duration(seconds: 2),
-          clientFactory: () => _FakeHttpClient(
-            onGet: (uri) async {
-              if (uri.path == '/latest') {
-                return _FakeHttpRequest(
-                  _FakeHttpResponse(
-                    statusCode: HttpStatus.found,
-                    location: 'https://releases.example/final.json',
-                    stream: endlessRedirect.stream,
-                  ),
-                );
-              }
-              return _FakeHttpRequest(
-                _FakeHttpResponse(
-                  statusCode: HttpStatus.ok,
-                  stream: Stream.value(utf8.encode('{"version":"0.7.0"}')),
-                ),
-              );
-            },
-            onClose: ({required bool force}) {},
-          ),
-        );
-        expect(redirectCancelled, isTrue);
-        expect(body, '{"version":"0.7.0"}');
-
-        // 3. Error response with an endless body throws HttpException without draining.
-        var errorClosed = false;
-        var errorListened = false;
-        final endlessError = StreamController<List<int>>.broadcast(
-          onListen: () => errorListened = true,
-        );
-        addTearDown(endlessError.close);
-        await expectLater(
-          fetchUpdateFeed(
-            Uri.parse('https://releases.example/error'),
-            timeout: const Duration(seconds: 2),
-            clientFactory: () => _FakeHttpClient(
-              onGet: (_) async => _FakeHttpRequest(
-                _FakeHttpResponse(
-                  statusCode: HttpStatus.internalServerError,
-                  stream: endlessError.stream,
-                ),
-              ),
-              onClose: ({required bool force}) =>
-                  errorClosed = errorClosed || force,
-            ),
-          ),
-          throwsA(isA<HttpException>()),
-        );
-        expect(errorClosed, isTrue);
-        expect(errorListened, isFalse);
-      },
-    );
-
-    test(
-      'fetchUpdateFeed routes initial request and redirects through http and socks5 proxies',
-      () async {
-        // 1. HTTP proxy applies to both initial URL and redirect target with credentials.
-        final observedProxy = <String>[];
-        final observedCreds = <String>[];
-        late _FakeHttpClient fakeClient;
-        final body = await fetchUpdateFeed(
-          Uri.parse('https://releases.example/latest'),
-          proxy: 'http://alice:s%3Aecret@127.0.0.1:10891',
-          timeout: const Duration(seconds: 2),
-          clientFactory: () => fakeClient = _FakeHttpClient(
-            onGet: (uri) async {
-              observedProxy.add('${fakeClient.findProxy?.call(uri)} -> $uri');
-              if (uri.path == '/latest') {
-                return _FakeHttpRequest(
-                  _FakeHttpResponse(
-                    statusCode: HttpStatus.found,
-                    location: 'https://mirror.example/feed.json',
-                    stream: const Stream.empty(),
-                  ),
-                );
-              }
-              return _FakeHttpRequest(
-                _FakeHttpResponse(
-                  statusCode: HttpStatus.ok,
-                  stream: Stream.value(utf8.encode('{"version":"0.8.0"}')),
-                ),
-              );
-            },
-            onClose: ({required bool force}) {},
-            onProxyCredentials: (host, port, realm) {
-              observedCreds.add('$host:$port:$realm');
-            },
-          ),
-        );
-        expect(body, '{"version":"0.8.0"}');
-        expect(observedProxy, [
-          'PROXY 127.0.0.1:10891 -> https://releases.example/latest',
-          'PROXY 127.0.0.1:10891 -> https://mirror.example/feed.json',
-        ]);
-        expect(observedCreds, ['127.0.0.1:10891:']);
-
-        // 2. Real loopback SOCKS5 listener receives CONNECT (domain ATYP 0x03) + auth + TLS ClientHello
-        //    for an unresolvable .invalid hostname (proving no direct DNS/TCP occurred).
-        final socks = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-        addTearDown(socks.close);
-        final seenTarget = Completer<String>();
-        final seenAuth = Completer<String>();
-        final sawClientHello = Completer<bool>();
-        unawaited(() async {
-          final client = await socks.first;
-          final iterator = StreamIterator<List<int>>(client);
-          try {
-            final buf = <int>[];
-            Future<List<int>> readN(int n) async {
-              while (buf.length < n) {
-                if (!await iterator.moveNext()) {
-                  throw StateError('SOCKS5 client closed early');
-                }
-                buf.addAll(iterator.current);
-              }
-              final out = buf.sublist(0, n);
-              buf.removeRange(0, n);
-              return out;
-            }
-
-            // Greeting: VER=5, NMETHODS=2, METHODS=[0, 2]
-            final greetHead = await readN(2);
-            expect(greetHead[0], 0x05);
-            final methods = await readN(greetHead[1]);
-            expect(methods, contains(0x02));
-            client.add(const [0x05, 0x02]);
-
-            // RFC 1929 user/pass auth
-            final authVer = await readN(2);
-            expect(authVer[0], 0x01);
-            final user = utf8.decode(await readN(authVer[1]));
-            final passLen = (await readN(1))[0];
-            final pass = utf8.decode(await readN(passLen));
-            seenAuth.complete('$user:$pass');
-            client.add(const [0x01, 0x00]);
-
-            // CONNECT request: VER=5, CMD=1, RSV=0, ATYP=3 (domain)
-            final reqHead = await readN(4);
-            expect(reqHead, [0x05, 0x01, 0x00, 0x03]);
-            final hostLen = (await readN(1))[0];
-            final host = utf8.decode(await readN(hostLen));
-            final portBytes = await readN(2);
-            final port = (portBytes[0] << 8) | portBytes[1];
-            seenTarget.complete('$host:$port');
-            client.add(const [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
-
-            // TLS ClientHello starts with record type 0x16, version 0x03.
-            final tlsHead = await readN(2);
-            sawClientHello.complete(tlsHead[0] == 0x16 && tlsHead[1] == 0x03);
-          } finally {
-            await iterator.cancel();
-            client.destroy();
-          }
-        }());
-
-        await expectLater(
-          HttpOverrides.runWithHttpOverrides(
-            () => fetchUpdateFeed(
-              Uri.parse('https://feed.invalid/latest'),
-              proxy: 'socks5://alice:secret@127.0.0.1:${socks.port}',
-              timeout: const Duration(seconds: 3),
-            ),
-            _RealHttpOverrides(),
-          ),
-          throwsA(isA<Object>()),
-        );
-        expect(await seenAuth.future, 'alice:secret');
-        expect(await seenTarget.future, 'feed.invalid:443');
-        expect(await sawClientHello.future, isTrue);
-      },
-    );
-
-    test(
-      'DesktopIntegration.checkForUpdate forwards updateControl.fetchProxy and serializes silent install with Connect',
+      'silent startup install serializes reserveIdleUpdate before saving updateAttempted',
       () async {
         final savedPrefs = <Map<String, Object?>>[];
-        final feedProxies = <String?>[];
         final control = FakeTunnelControl()
-          ..fetchProxyValue = 'socks5://127.0.0.1:10890'
+          ..checkUpdateValue = releaseReply('0.8.0')
           ..updateStatusValue = {
             'kind': 'msi',
             'silent': true,
             'ready': '0.8.0',
           };
         final desktop = DesktopIntegration()..updateControl = control;
-        addTearDown(() {
-          desktop.dispose();
-          updateFeedFetchWithProxy = null;
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null);
-        });
+        addTearDown(desktop.dispose);
         messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
           call,
         ) async {
@@ -1562,18 +1404,15 @@ void main() {
           }
           return null;
         });
-        updateFeedFetchWithProxy = (url, {proxy}) async {
-          feedProxies.add(proxy);
-          return '{"version":"0.8.0","url":"https://updates.example/0.8.0"}';
-        };
 
-        // 1. Refuse reservation (simulating Connect awaiting persistence while
-        //    state still reads disconnected): must NOT save updateAttempted or install.
+        // 1. Refuse reservation: must NOT save updateAttempted or install.
         control.onReserveIdleUpdate = () async => false;
         await desktop.load();
         desktop.appVersion = '0.7.0';
         await pumpEventQueue();
-        expect(feedProxies, ['socks5://127.0.0.1:10890']);
+        expect(control.checkedFeeds, [
+          (url: 'https://updates.example/feed', held: '0.8.0'),
+        ]);
         expect(control.reserveIdleUpdateCalls, 1);
         expect(control.installRelaunches, isEmpty);
         expect(
@@ -1622,37 +1461,143 @@ void main() {
     );
 
     test(
-      'fetchUpdateFeed cancels timeout timer and closes client when proxy scheme is unsupported',
+      'changing or clearing updateFeedURL discards staged package, clears refusals, and blocks stale auto-install',
       () async {
-        final createdTimers = <Timer>[];
-        await runZoned(
-          () async {
-            await expectLater(
-              fetchUpdateFeed(
-                Uri.parse('https://updates.example/feed'),
-                proxy: 'ftp://127.0.0.1:8080',
-                timeout: const Duration(seconds: 30),
-              ),
-              throwsA(isA<FormatException>()),
-            );
-          },
-          zoneSpecification: ZoneSpecification(
-            createTimer: (self, parent, zone, duration, f) {
-              final timer = parent.createTimer(zone, duration, f);
-              createdTimers.add(timer);
-              return timer;
-            },
-          ),
+        // Simulate on-disk staged state cleared by discardUpdate().
+        control.updateStatusValue = {
+          'kind': 'msi',
+          'silent': true,
+          'ready': '0.7.0',
+        };
+        control.onDiscardUpdate = () async {
+          control.updateStatusValue = const {'kind': 'msi', 'silent': true};
+        };
+        control.phase = 'connected';
+        final desktop = await start();
+        expect(desktop.updateStage, UpdateStage.ready);
+        expect(desktop.updateVersion, '0.7.0');
+
+        // Switching to a new feed whose check fails clears memory + disk state.
+        control.checkUpdateError = PlatformException(code: 'fetch_failed');
+        await desktop.update(
+          updateFeedURL: 'https://other.example/latest.json',
         );
-        expect(createdTimers, isNotEmpty);
-        for (final timer in createdTimers) {
-          expect(
-            timer.isActive,
-            isFalse,
-            reason:
-                'timeout killer timer must be cancelled in finally on invalid proxy',
-          );
-        }
+        await pumpEventQueue();
+        expect(control.discardUpdateCalls, 1);
+        expect(desktop.updateStage, UpdateStage.none);
+        expect(desktop.updateVersion, isNull);
+        expect(desktop.availableUpdate, isNull);
+
+        // Next start reads cleared disk state and does not auto-install.
+        control.phase = 'disconnected';
+        final restarted = await start();
+        expect(restarted.updateStage, UpdateStage.none);
+        expect(control.installRelaunches, isEmpty);
+
+        // Clearing the feed also discards staged packages and clears refusals.
+        stored = [jsonEncode({'updateFeedURL': feedURL})];
+        control = FakeTunnelControl()
+          ..checkUpdateValue = releaseReply('0.7.0')
+          ..updateStatusValue = {'kind': 'msi', 'silent': true}
+          ..downloadUpdateValue = const {'refused': 'update_unsigned'};
+        final refusedDesktop = await start();
+        expect(refusedDesktop.updateInstallable, isFalse);
+        await refusedDesktop.update(updateFeedURL: '');
+        await pumpEventQueue();
+        expect(control.discardUpdateCalls, 1);
+        expect(refusedDesktop.updateStage, UpdateStage.none);
+        // Switching to a new feed retries the version instead of keeping old refusals.
+        control.downloadUpdateValue = downloaded;
+        await refusedDesktop.update(
+          updateFeedURL: 'https://fresh.example/latest.json',
+        );
+        await pumpEventQueue();
+        expect(control.downloadedAssets, hasLength(2));
+        expect(refusedDesktop.updateStage, UpdateStage.ready);
+      },
+    );
+
+    test(
+      'in-flight _readUpdateStatus and _download cannot resurrect a package after feed change',
+      () async {
+        // 1. In-flight updateStatus completes after updateFeedURL changes.
+        final statusGate = Completer<void>();
+        control.updateStatusValue = {
+          'kind': 'msi',
+          'silent': true,
+          'ready': '0.7.0',
+        };
+        control.onUpdateStatus = () => statusGate.future;
+        final desktop = DesktopIntegration()
+          ..updateControl = control
+          ..onQuit = quit;
+        addTearDown(desktop.dispose);
+        await desktop.load();
+        desktop.appVersion = '0.6.1';
+        await pumpEventQueue();
+        expect(control.updateStatusCalls, 1);
+
+        control.checkUpdateError = PlatformException(code: 'fetch_failed');
+        await desktop.update(
+          updateFeedURL: 'https://other.example/latest.json',
+        );
+        statusGate.complete();
+        await pumpEventQueue();
+        expect(control.discardUpdateCalls, 1);
+        expect(desktop.updateStage, UpdateStage.none);
+        expect(desktop.updateVersion, isNull);
+        expect(control.installRelaunches, isEmpty);
+
+        // 2. In-flight download completes after updateFeedURL changes -> immediately discarded.
+        stored = [jsonEncode({'updateFeedURL': feedURL})];
+        final downloadGate = Completer<void>();
+        control = FakeTunnelControl()
+          ..checkUpdateValue = releaseReply('0.7.0')
+          ..updateStatusValue = {'kind': 'msi', 'silent': true}
+          ..downloadUpdateValue = downloaded
+          ..onDownloadUpdate = () => downloadGate.future;
+        final downloading = await start();
+        expect(downloading.updateStage, UpdateStage.downloading);
+        control.checkUpdateError = PlatformException(code: 'fetch_failed');
+        await downloading.update(
+          updateFeedURL: 'https://other.example/latest.json',
+        );
+        expect(control.discardUpdateCalls, 1);
+        downloadGate.complete();
+        await pumpEventQueue();
+        expect(control.discardUpdateCalls, 2);
+        expect(downloading.updateStage, UpdateStage.none);
+        expect(downloading.updateVersion, isNull);
+      },
+    );
+
+    test(
+      'successful feed check with no newer release discards stale package; transient failure preserves it',
+      () async {
+        control
+          ..phase = 'connected'
+          ..updateStatusValue = {
+            'kind': 'msi',
+            'silent': true,
+            'ready': '0.7.0',
+          }
+          ..checkUpdateError = PlatformException(code: 'fetch_failed');
+        final desktop = await start();
+        // Transient error on the same feed keeps staged package ready.
+        expect(desktop.updateStage, UpdateStage.ready);
+        expect(desktop.updateVersion, '0.7.0');
+        expect(control.discardUpdateCalls, 0);
+
+        // Successful feed check with newer == false discards stale staged package.
+        control
+          ..checkUpdateError = null
+          ..checkUpdateValue = releaseReply('0.6.1', newer: false);
+        desktop.appVersion = '0.6.1+1';
+        await pumpEventQueue();
+        expect(control.discardUpdateCalls, 1);
+        expect(desktop.updateStage, UpdateStage.none);
+        expect(desktop.updateVersion, isNull);
+        expect(desktop.availableUpdate, isNull);
       },
     );
   });
@@ -1700,99 +1645,6 @@ final class _Requests implements IOSink {
   Future<void> flush() async {}
   @override
   Future<void> close() async {}
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
-final class _RealHttpOverrides extends HttpOverrides {}
-
-final class _FakeHttpClient implements HttpClient {
-  _FakeHttpClient({
-    required this.onGet,
-    required this.onClose,
-    this.onProxyCredentials,
-  });
-  final Future<HttpClientRequest> Function(Uri) onGet;
-  final void Function({required bool force}) onClose;
-  final void Function(String host, int port, String realm)? onProxyCredentials;
-  @override
-  Duration? connectionTimeout;
-  @override
-  String? userAgent;
-  @override
-  String Function(Uri url)? findProxy;
-  @override
-  void addProxyCredentials(
-    String host,
-    int port,
-    String realm,
-    HttpClientCredentials credentials,
-  ) => onProxyCredentials?.call(host, port, realm);
-  @override
-  Future<HttpClientRequest> getUrl(Uri url) {
-    // Exercise findProxy on every request and redirect hop.
-    if (findProxy != null) {
-      final route = findProxy!(url);
-      if (route != 'DIRECT' && !route.startsWith('PROXY ')) {
-        throw StateError('Unexpected proxy directive: $route');
-      }
-    }
-    return onGet(url);
-  }
-  @override
-  void close({bool force = false}) => onClose(force: force);
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
-final class _FakeHttpRequest implements HttpClientRequest {
-  _FakeHttpRequest(this._response);
-  final HttpClientResponse _response;
-  @override
-  bool followRedirects = true;
-  @override
-  Future<HttpClientResponse> close() async => _response;
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
-final class _FakeHttpHeaders implements HttpHeaders {
-  _FakeHttpHeaders(this._location);
-  final String? _location;
-  @override
-  String? value(String name) =>
-      name.toLowerCase() == HttpHeaders.locationHeader ? _location : null;
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
-final class _FakeHttpResponse extends Stream<List<int>>
-    implements HttpClientResponse {
-  _FakeHttpResponse({
-    required this.statusCode,
-    required Stream<List<int>> stream,
-    String? location,
-  }) : _stream = stream,
-       headers = _FakeHttpHeaders(location);
-  final Stream<List<int>> _stream;
-  @override
-  final int statusCode;
-  @override
-  final HttpHeaders headers;
-  @override
-  bool get isRedirect => statusCode >= 300 && statusCode < 400;
-  @override
-  StreamSubscription<List<int>> listen(
-    void Function(List<int> event)? onData, {
-    Function? onError,
-    void Function()? onDone,
-    bool? cancelOnError,
-  }) => _stream.listen(
-    onData,
-    onError: onError,
-    onDone: onDone,
-    cancelOnError: cancelOnError,
-  );
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

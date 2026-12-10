@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -64,8 +65,39 @@ func updateArgument(directory string) bool {
 	return update.ValidLocalDirectory(directory)
 }
 
-// checkUpdate reads the update feed; tests swap it for a stub.
-var checkUpdate = share.CheckUpdate
+// Test seams; production uses the platform and share implementations.
+var (
+	checkUpdate    = share.CheckUpdate
+	downloadUpdate = share.DownloadUpdate
+	updateMode     = updateInstall
+	updateCacheDir = updateDirectory
+	appVersion     = share.AppVersion
+)
+
+// newerFailedUpdate parses a failed-install marker and returns its canonical X.Y.Z version only
+// when it is newer than current.
+func newerFailedUpdate(data []byte, current string) (string, bool) {
+	if len(data) > 32 {
+		return "", false
+	}
+	failed, ok := update.ParseVersion(strings.TrimSpace(string(data)))
+	if !ok {
+		return "", false
+	}
+	running, ok := update.ParseVersion(current)
+	if !ok {
+		return "", false
+	}
+	for i := range failed {
+		if failed[i] != running[i] {
+			if failed[i] > running[i] {
+				return fmt.Sprintf("%d.%d.%d", failed[0], failed[1], failed[2]), true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
 
 func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 	// Portable and diagnostics installs cannot replace themselves, yet still check the feed
@@ -82,13 +114,16 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 		data, err := checkUpdate(context.Background(), request.URL, request.Held, request.Proxy)
 		return data, err, true
 	}
-	if method != "updateStatus" && method != "downloadUpdate" && method != "installUpdate" {
+	if method != "updateStatus" && method != "downloadUpdate" && method != "installUpdate" && method != "discardUpdate" {
 		return nil, nil, false
 	}
 	// kind is empty for an install that does not replace itself: a portable folder, a
 	// diagnostics build.
-	kind, silent := updateInstall()
-	directory, err := updateDirectory()
+	kind, silent := updateMode()
+	directory, err := updateCacheDir()
+	if err == nil {
+		directory = resolveUpdateDirectory(directory)
+	}
 	if kind == "" || diagnosticsBuild || err != nil || !updateArgument(directory) {
 		if method == "updateStatus" {
 			return map[string]any{"kind": ""}, nil, true
@@ -96,11 +131,23 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 		return nil, errors.New("update_unsupported"), true
 	}
 	switch method {
+	case "discardUpdate":
+		update.Discard(directory)
+		if err := os.Remove(filepath.Join(directory, failedUpdate)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err, true
+		}
+		return map[string]any{}, nil, true
 	case "updateStatus":
 		status := map[string]any{"kind": kind, "silent": silent}
-		if failed, err := os.ReadFile(filepath.Join(directory, failedUpdate)); err == nil && len(failed) <= 32 {
-			status["failed"] = strings.TrimSpace(string(failed))
-		} else if staged, err := update.Staged(directory, kind, share.AppVersion()); err == nil {
+		failedPath := filepath.Join(directory, failedUpdate)
+		if failed, err := os.ReadFile(failedPath); err == nil {
+			if version, ok := newerFailedUpdate(failed, appVersion()); ok {
+				status["failed"] = version
+				return status, nil, true
+			}
+			_ = os.Remove(failedPath)
+		}
+		if staged, err := update.Staged(directory, kind, appVersion()); err == nil {
 			status["ready"] = staged.Version
 		} else {
 			// The installed build caught up with the download, or the download is damaged.
@@ -115,8 +162,11 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 		if json.Unmarshal(payload, &request) != nil {
 			return nil, errors.New("update_invalid"), true
 		}
-		data, err := share.DownloadUpdate(context.Background(), update.Request{Assets: request.Assets, Kind: kind, Directory: directory}, request.Proxy)
+		data, err := downloadUpdate(context.Background(), update.Request{Assets: request.Assets, Kind: kind, Directory: directory}, request.Proxy)
 		if err != nil {
+			if update.Permanent(err) || err.Error() == "approval_required" {
+				return map[string]any{"refused": err.Error()}, nil, true
+			}
 			return nil, err, true
 		}
 		data.(map[string]any)["silent"] = silent
@@ -128,7 +178,7 @@ func updateRequest(method string, payload json.RawMessage) (any, error, bool) {
 	if json.Unmarshal(payload, &request) != nil {
 		return nil, errors.New("update_invalid"), true
 	}
-	if _, err := update.Staged(directory, kind, share.AppVersion()); err != nil {
+	if _, err := update.Staged(directory, kind, appVersion()); err != nil {
 		update.Discard(directory)
 		return nil, err, true
 	}

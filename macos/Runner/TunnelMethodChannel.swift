@@ -27,6 +27,10 @@ final class TunnelMethodChannel {
   var validatePlanOverride: ((Data) async throws -> Void)?
   /// Test hook overriding the link confirmation sheet when running without NSApp.
   var confirmLinkAction: ((_ message: String, _ action: String) async -> Bool)?
+  /// Test hook overriding `checkUpdate` core fetch; production routes through `SubscriptionFeedFetcher.checkUpdate`.
+  var checkUpdateFetcher: (URL, String?) async throws -> [String: Any] = {
+    try await SubscriptionFeedFetcher.checkUpdate($0, held: $1)
+  }
   var automationUnreadable = false
   var automationStatus = "disabled"
   var automationCandidateFailures: [String: String] = [:]
@@ -189,6 +193,22 @@ final class TunnelMethodChannel {
           // Bytes the app made, such as share text or a QR image, need no catalog.
           if call.method == "saveFile" {
             return result(try self.saveFile(Self.arguments(call)))
+          }
+          // Reading the update feed needs neither the catalog nor the connection command owner.
+          if call.method == "checkUpdate" {
+            let arguments = try Self.arguments(call)
+            guard let text = arguments["url"] as? String, text.utf8.count <= 2048,
+                  !text.unicodeScalars.contains(where: {
+                    $0.value <= 0x20 || $0.value == 0x7f || $0 == "\"" || $0 == "'"
+                  }),
+                  let url = URL(string: text), url.scheme?.lowercased() == "https",
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil else {
+              throw SubscriptionError.invalidURL
+            }
+            guard arguments["held"] == nil || arguments["held"] is NSNull || arguments["held"] is String else {
+              throw SubscriptionError.invalidFeed
+            }
+            return result(try await self.checkUpdateFetcher(url, arguments["held"] as? String))
           }
           // Stop must remain available even if the catalog cannot be opened.
           let stopping = ["disconnect", "repairTunnel"].contains(call.method)
@@ -596,7 +616,7 @@ final class TunnelMethodChannel {
               guard NSWorkspace.shared.open(url) else { throw SubscriptionError.invalidURL }
               result(["opened": true])
             case "openUpdateLink":
-              // Only the https page an update feed named; the Flutter UI reads the feed itself.
+              // Only the https page an update feed named; the core reads the feed through checkUpdate.
               guard let text = try Self.arguments(call)["url"] as? String, text.utf8.count <= 2048,
                     let url = URL(string: text), url.scheme == "https", url.host?.isEmpty == false else {
                 throw SubscriptionError.invalidURL
