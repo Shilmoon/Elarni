@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- macOS: saved subscriptions or routing profiles that can no longer be read now say why and offer Reset (in the message and in Settings › Backup and repair), which keeps the unreadable file under a new name and starts empty, as on Windows and Linux.
+
 ### Fixed
 
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).

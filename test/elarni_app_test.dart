@@ -4165,19 +4165,25 @@ void main() {
     Finder toastReset() => find.widgetWithText(TextButton, 'Reset');
     Finder resetTile() => find.text('Reset Elarni');
 
-    for (final (code, linux, text) in [
-      ('storage_busy', false, busy),
-      ('storage_corrupt', false, corrupt),
-      ('storage_corrupt', true, corrupt),
-      ('storage_unavailable', false, unavailableWindows),
-      ('storage_unavailable', true, unavailableLinux),
-      ('storage_conflict', true, unavailableLinux),
+    // macOS reports its own catalog with the same codes (TunnelMethodChannel).
+    for (final (code, platform, text) in [
+      ('storage_busy', 'Windows', busy),
+      ('storage_corrupt', 'Windows', corrupt),
+      ('storage_corrupt', 'Linux', corrupt),
+      ('storage_corrupt', 'macOS', corrupt),
+      ('storage_unavailable', 'Windows', unavailableWindows),
+      ('storage_unavailable', 'Linux', unavailableLinux),
+      ('storage_unavailable', 'macOS', unavailableWindows),
+      ('storage_conflict', 'Linux', unavailableLinux),
     ]) {
-      testWidgets('$code says what it is on ${linux ? 'Linux' : 'Windows'}', (
-        tester,
-      ) async {
+      testWidgets('$code says what it is on $platform', (tester) async {
         final control = _UnreadableStore(code);
-        await pumpApp(tester, control, windows: !linux, linux: linux);
+        await pumpApp(
+          tester,
+          control,
+          windows: platform == 'Windows',
+          linux: platform == 'Linux',
+        );
         expect(find.text(text), findsOneWidget);
         expect(
           find.textContaining('restore an encrypted backup'),
@@ -4199,54 +4205,59 @@ void main() {
       });
     }
 
-    testWidgets('Reset asks first, then starts empty', (tester) async {
-      final control = _UnreadableStore('storage_corrupt');
-      await pumpApp(tester, control, windows: true);
-      Finder dialogButton(String label) => find.descendant(
-        of: find.byType(AlertDialog),
-        matching: find.ancestor(
-          of: find.text(label),
-          matching: find.byWidgetPredicate(
-            (widget) => widget is ButtonStyleButton,
+    for (final windows in [true, false]) {
+      final platform = windows ? '' : ' on macOS';
+      testWidgets('Reset asks first, then starts empty$platform', (
+        tester,
+      ) async {
+        final control = _UnreadableStore('storage_corrupt');
+        await pumpApp(tester, control, windows: windows);
+        Finder dialogButton(String label) => find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.ancestor(
+            of: find.text(label),
+            matching: find.byWidgetPredicate(
+              (widget) => widget is ButtonStyleButton,
+            ),
           ),
-        ),
-      );
-      await tester.tap(toastReset());
-      await tester.pumpAndSettle();
-      expect(find.text('Reset Elarni?'), findsOneWidget);
-      expect(
-        find.text(
-          'Elarni’s saved data on this computer cannot be read. Reset keeps '
-          'the unreadable file and starts with an empty list: subscriptions, '
-          'servers and settings must be restored from a backup or added '
-          'again. Providers that count devices will see this computer as a '
-          'new device.',
-        ),
-        findsOneWidget,
-      );
-      await tester.tap(dialogButton('Cancel'));
-      await tester.pumpAndSettle();
-      expect(control.resetStorageCalls, 0);
-      expect(find.byType(AlertDialog), findsNothing);
+        );
+        await tester.tap(toastReset());
+        await tester.pumpAndSettle();
+        expect(find.text('Reset Elarni?'), findsOneWidget);
+        expect(
+          find.text(
+            'Elarni’s saved data on this computer cannot be read. Reset keeps '
+            'the unreadable file and starts with an empty list: subscriptions, '
+            'servers and settings must be restored from a backup or added '
+            'again. Providers that count devices will see this computer as a '
+            'new device.',
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(dialogButton('Cancel'));
+        await tester.pumpAndSettle();
+        expect(control.resetStorageCalls, 0);
+        expect(find.byType(AlertDialog), findsNothing);
 
-      await openSettings(tester);
-      await selectCategory(tester, SettingsCategory.backup);
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Reset'));
-      await tester.pumpAndSettle();
-      final reads = control.subscriptionReads;
-      await tester.tap(dialogButton('Reset'));
-      await tester.pumpAndSettle();
-      expect(control.resetStorageCalls, 1);
-      expect(control.subscriptionReads, greaterThan(reads));
-      expect(
-        find.text('Elarni was reset. Restore a backup or add a subscription.'),
-        findsOneWidget,
-      );
-      expect(resetTile(), findsNothing);
-      expect(toastReset(), findsNothing);
-      expect(find.text(corrupt), findsNothing);
-      expect(tester.takeException(), isNull);
-    });
+        await openSettings(tester);
+        await selectCategory(tester, SettingsCategory.backup);
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Reset'));
+        await tester.pumpAndSettle();
+        final reads = control.subscriptionReads;
+        await tester.tap(dialogButton('Reset'));
+        await tester.pumpAndSettle();
+        expect(control.resetStorageCalls, 1);
+        expect(control.subscriptionReads, greaterThan(reads));
+        expect(
+          find.text('Elarni was reset. Restore a backup or add a subscription.'),
+          findsOneWidget,
+        );
+        expect(resetTile(), findsNothing);
+        expect(toastReset(), findsNothing);
+        expect(find.text(corrupt), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+    }
 
     testWidgets('a failed Reset shows its own storage text', (tester) async {
       final control = _UnreadableStore('storage_corrupt')

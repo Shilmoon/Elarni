@@ -305,7 +305,7 @@ extension TunnelMethodChannel {
 
   @MainActor
   func automationCommandReceived(_ method: String) {
-    if ["disconnect", "restoreCatalogBackup", "repairTunnel"].contains(method) {
+    if ["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(method) {
       connectListDownload?.cancel()
       invalidateAutomation()
       automation.stop()

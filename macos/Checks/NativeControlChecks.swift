@@ -275,6 +275,7 @@ struct NativeControlChecks {
     await record("icmpKillSwitchGuardAndSettingsRestartCheck") { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
     await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
     await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
+    await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
 
     currentCheck = "icmpProbeChecks"
 
@@ -3538,6 +3539,171 @@ struct NativeControlChecks {
         wrong.joined(separator: "; "))
     }
     print("PASS the error for deleted per-app servers names every rule routed through one, in list order, for Connect and a settings change")
+  }
+
+  // Saved data that can never be read again (storage_corrupt) fails every call with the desktop core's code;
+  // resetStorage renames only what does not open, in its folder and never over another file, then starts
+  // empty. A read that fails otherwise (storage_unavailable) or a catalog that opens is never reset.
+  static func storageResetCheck(defaults: UserDefaults) async throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent("elarni-storage-reset-\(UUID())")
+    defer { try? files.removeItem(at: root) }
+    let intentKey = "ElarniConnectionIntentV1"
+    let kept = [intentKey, TunnelMethodChannel.automationKey].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    func storage(_ name: String, now: Date? = nil) -> CatalogStorage {
+      let directory = root.appendingPathComponent(name, isDirectory: true)
+      var storage = CatalogStorage(directory: directory,
+        routingDirectory: directory.appendingPathComponent("routing", isDirectory: true))
+      if let now { storage.now = { now } }
+      return storage
+    }
+    // keychainStore keeps the routing store in "routing" beside the catalog, as storage(_:) names it.
+    func open(_ storage: CatalogStorage) throws -> SubscriptionStore {
+      try keychainStore(storage.directory, group: "TEST.com.elarni.storage-reset-checks").store
+    }
+    func channel(_ storage: CatalogStorage) -> (ControlMessenger, TunnelMethodChannel) {
+      let messenger = ControlMessenger()
+      return (messenger, TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { try open(storage) }, storageFolders: { storage }, loadPreferences: { [] }))
+    }
+    func failure(_ messenger: ControlMessenger, _ method: String) async -> String {
+      do { _ = try await messenger.callAny(method); return "none" } catch { return messenger.lastError?.code ?? "\(error)" }
+    }
+    func status(_ messenger: ControlMessenger) async throws -> String {
+      let value = try await messenger.call("storageStatus")
+      return "\(value["code"] as? String ?? "null") \(value["resettable"] as? Bool == true)"
+    }
+    func listing(_ storage: CatalogStorage) -> [String] {
+      [storage.directory, storage.routingDirectory].flatMap { folder in
+        ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+      }
+    }
+    func aside(_ folder: URL, _ stem: String) -> [String] {
+      ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(stem + ".unreadable-") }.sorted()
+    }
+    func stamped(_ name: String, _ stem: String) -> Bool {
+      name.range(of: "^\(stem)\\.unreadable-[0-9]{8}T[0-9]{6}Z\\.json$", options: .regularExpression) != nil
+    }
+    func intent() -> TunnelCommandCoordinator.Intent? { TunnelCommandCoordinator(defaults: defaults).intent }
+
+    // 1. A damaged catalog and journal: Reset keeps both, byte for byte, under new names and starts empty.
+    let damaged = storage("damaged")
+    try files.createDirectory(at: damaged.directory, withIntermediateDirectories: true)
+    let catalogBytes = Data(#"{"schemaVersion":1,"subscriptions":["#.utf8)
+    let journalBytes = Data("not a journal".utf8)
+    try catalogBytes.write(to: damaged.directory.appendingPathComponent("subscriptions-v1.json"))
+    try journalBytes.write(to: damaged.directory.appendingPathComponent("refresh-transaction-v1.json"))
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    do {
+      let (messenger, controller) = channel(damaged)
+      defer { withExtendedLifetime(controller) {} }
+      for method in ["state", "subscriptions", "routingProfiles"] {
+        let code = await failure(messenger, method)
+        guard code == "storage_corrupt" else { throw Failure(message: "\(method) on a damaged catalog: \(code)") }
+      }
+      let before = listing(damaged)
+      guard try await status(messenger) == "storage_corrupt true", listing(damaged) == before else {
+        throw Failure(message: "storageStatus did not offer to reset a damaged catalog, or changed its files")
+      }
+      let reset = try await messenger.call("resetStorage")
+      let name = reset["name"] as? String ?? ""
+      let journal = aside(damaged.directory, "refresh-transaction-v1")
+      guard reset["setAside"] as? Bool == true, reset["state"] as? String == "disconnected",
+            stamped(name, "subscriptions-v1"),
+            try Data(contentsOf: damaged.directory.appendingPathComponent(name)) == catalogBytes,
+            journal.count == 1, stamped(journal[0], "refresh-transaction-v1"),
+            try Data(contentsOf: damaged.directory.appendingPathComponent(journal[0])) == journalBytes else {
+        throw Failure(message: "resetStorage did not keep the damaged catalog and journal: \(reset), \(listing(damaged))")
+      }
+      let listed = try await messenger.call("subscriptions")["subscriptions"] as? [Any]
+      guard listed?.isEmpty == true, try await status(messenger) == "null false", intent() == .disconnected else {
+        throw Failure(message: "after a reset the catalog did not open empty, or the reset did not take Stop's intent")
+      }
+      let again = await failure(messenger, "resetStorage")
+      guard again == "busy" else { throw Failure(message: "a catalog that opens was reset again: \(again)") }
+    }
+
+    // 2. A damaged routing file alone: only it is set aside; the subscriptions stay as they were.
+    let routing = storage("routing")
+    let content = try open(routing)
+    let id = try content.registerProfiles("socks://127.0.0.1:1080#Kept")
+    _ = try await content.refresh(id: id)
+    let catalogURL = routing.directory.appendingPathComponent("subscriptions-v1.json")
+    let savedCatalog = try Data(contentsOf: catalogURL)
+    let routingBytes = Data("{ damaged routing".utf8)
+    try routingBytes.write(to: routing.routingDirectory.appendingPathComponent("routing-v1.json"))
+    do {
+      let (messenger, controller) = channel(routing)
+      defer { withExtendedLifetime(controller) {} }
+      let code = await failure(messenger, "subscriptions")
+      guard code == "storage_corrupt", try await status(messenger) == "storage_corrupt true" else {
+        throw Failure(message: "a damaged routing file was not reported as storage_corrupt: \(code)")
+      }
+      let reset = try await messenger.call("resetStorage")
+      let name = reset["name"] as? String ?? ""
+      let listed = (try await messenger.call("subscriptions")["subscriptions"] as? [[String: Any]] ?? [])
+        .compactMap { $0["id"] as? String }
+      guard reset["setAside"] as? Bool == true, stamped(name, "routing-v1"),
+            try Data(contentsOf: routing.routingDirectory.appendingPathComponent(name)) == routingBytes,
+            aside(routing.directory, "subscriptions-v1").isEmpty, aside(routing.directory, "refresh-transaction-v1").isEmpty,
+            try Data(contentsOf: catalogURL) == savedCatalog, listed == [id] else {
+        throw Failure(message: "a reset of the routing file touched the subscriptions: \(reset), \(listed), \(listing(routing))")
+      }
+    }
+
+    // 3. A set-aside name already taken gets the next number, as the desktop core counts; nothing is replaced.
+    let stamp = "20231114T221320Z"
+    let collision = storage("collision", now: Date(timeIntervalSince1970: 1_700_000_000))
+    try files.createDirectory(at: collision.directory, withIntermediateDirectories: true)
+    let earlier = collision.directory.appendingPathComponent("subscriptions-v1.unreadable-\(stamp).json")
+    try Data("earlier".utf8).write(to: earlier)
+    var names: [String?] = []
+    for round in 1...2 {
+      try Data("damaged \(round)".utf8).write(to: collision.directory.appendingPathComponent("subscriptions-v1.json"))
+      names.append(try collision.reset { _ = try open(collision) })
+    }
+    guard names == ["subscriptions-v1.unreadable-\(stamp)-2.json", "subscriptions-v1.unreadable-\(stamp)-3.json"],
+          try Data(contentsOf: earlier) == Data("earlier".utf8),
+          try Data(contentsOf: collision.directory.appendingPathComponent(names[0] ?? "")) == Data("damaged 1".utf8) else {
+      throw Failure(message: "set-aside names collided or replaced a file: \(names), \(listing(collision))")
+    }
+
+    // 4. A folder in the catalog's place cannot be read but is not damaged: no Reset, and a refused one
+    // takes no Stop intent (which would stop a running tunnel).
+    let blocked = storage("blocked")
+    try files.createDirectory(at: blocked.directory.appendingPathComponent("subscriptions-v1.json"), withIntermediateDirectories: true)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    do {
+      let (messenger, controller) = channel(blocked)
+      defer { withExtendedLifetime(controller) {} }
+      let code = await failure(messenger, "subscriptions")
+      let before = listing(blocked)
+      let refused = await failure(messenger, "resetStorage")
+      guard code == "storage_unavailable", try await status(messenger) == "storage_unavailable false",
+            refused == "busy", listing(blocked) == before, intent() == .connected else {
+        throw Failure(message: "an unreadable, undamaged catalog: \(code), reset \(refused), \(intent().map { "\($0)" } ?? "nil")")
+      }
+    }
+    do {
+      _ = try blocked.reset { _ = try open(blocked) }
+      throw Failure(message: "CatalogStorage reset a catalog that is not damaged")
+    } catch let failure as StorageFailure where failure.code == "storage_unavailable" {}
+
+    // 5. A catalog that opens: no code, no Reset, no change.
+    let healthy = storage("healthy")
+    do {
+      let (messenger, controller) = channel(healthy)
+      defer { withExtendedLifetime(controller) {} }
+      _ = try await messenger.call("subscriptions")
+      let before = listing(healthy)
+      let refused = await failure(messenger, "resetStorage")
+      guard try await status(messenger) == "null false", refused == "busy", listing(healthy) == before,
+            intent() == .connected else {
+        throw Failure(message: "a catalog that opens was offered or given a reset: \(refused)")
+      }
+    }
+    print("PASS storage_corrupt offers Reset, which keeps only what does not open under a new name and starts empty")
   }
 
   final class FixtureKeychain {
