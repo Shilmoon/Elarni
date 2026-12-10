@@ -570,6 +570,8 @@
         "Vendor/libXray/cmd/elarni-core/reload.go",
         "Vendor/libXray/cmd/elarni-core/routes_windows.go",
         "Vendor/libXray/cmd/elarni-core/routes_windows_test.go",
+        "Vendor/libXray/cmd/elarni-core/service_linux.go",
+        "Vendor/libXray/cmd/elarni-core/service_linux_test.go",
         "Vendor/libXray/cmd/elarni-core/service_windows.go",
         "Vendor/libXray/cmd/elarni-core/service_windows_test.go",
         "Vendor/libXray/cmd/elarni-core/socket_path.go",
