@@ -762,30 +762,38 @@ extension TunnelMethodChannel {
     }
   }
 
+  nonisolated static func automaticNativeTransfer(_ payload: [String: Any]) async throws -> [String: Any] {
+    let id = UUID().uuidString.lowercased()
+    var request = payload
+    request["operationId"] = id
+    let arguments = request
+    // A check that got no probe slot (all of them busy) did not run either.
+    _ = try invokeLibXray(method: "prepareProbe", payload: ["operationId": id, "timeout": 8, "transfer": true])
+    defer { _ = try? invokeLibXray(method: "releaseProbe", payload: ["operationId": id]) }
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      return try await Task.detached { try invokeLibXray(method: "ping", payload: arguments) }.value
+    } onCancel: {
+      _ = try? invokeLibXray(method: "cancelProbe", payload: ["operationId": id])
+    }
+  }
+
   /// One transfer check over `AutomationConfiguration.transferTargets` on the probe path `payload` names
   /// (the tunnel's packet path or a probe core): "ok", "stalled" or "inconclusive".
-  nonisolated private static func automaticTransfer(_ payload: [String: Any]) async throws -> String {
+  @MainActor
+  func automaticTransfer(_ nodeID: String, payload: [String: Any], keys: Set<String>? = nil,
+                         context: AutomationContext? = nil) async throws -> String {
     var verdicts: [String] = []
     for url in AutomationConfiguration.transferTargets where !verdicts.contains("ok") {
-      let id = UUID().uuidString.lowercased()
+      try await spaceProbe(nodeID, keys: keys, context: context)
       var request = payload
-      request["operationId"] = id
       request["url"] = url
       request["method"] = "GET"
       request["timeout"] = 8
       request["transfer"] = true
       if let idle = AutomationConfiguration.transferIdleMs { request["transferIdleMs"] = idle }
-      let arguments = request
       do {
-        // A check that got no probe slot (all of them busy) did not run either.
-        _ = try invokeLibXray(method: "prepareProbe", payload: ["operationId": id, "timeout": 8, "transfer": true])
-        defer { _ = try? invokeLibXray(method: "releaseProbe", payload: ["operationId": id]) }
-        let response = try await withTaskCancellationHandler {
-          try Task.checkCancellation()
-          return try await Task.detached { try invokeLibXray(method: "ping", payload: arguments) }.value
-        } onCancel: {
-          _ = try? invokeLibXray(method: "cancelProbe", payload: ["operationId": id])
-        }
+        let response = try await automationTransferProbe(request)
         verdicts.append(response["verdict"] as? String ?? "inconclusive")
       } catch let failure as RunnerProbeFailure {
         if ["pending", "failed"].contains(failure.details["cleanupState"] as? String ?? "") {
@@ -1308,9 +1316,11 @@ extension TunnelMethodChannel {
     var skipped = false
     while chosen != current.nodeID, !AutomationConfiguration.transferTargets.isEmpty {
       if skipped && automationNow() >= deadline { return }
-      guard let config = (try? probeConfig(chosen))?.config else { break }
-      let port = try socksPort(config)
-      let verdict = try await Self.automaticTransfer(["configJSON": config, "proxy": "socks5://127.0.0.1:\(port)"])
+      guard let prepared = try? probeConfig(chosen) else { break }
+      let port = try socksPort(prepared.config)
+      let verdict = try await automaticTransfer(chosen,
+        payload: ["configJSON": prepared.config, "proxy": "socks5://127.0.0.1:\(port)"],
+        keys: prepared.keys, context: current)
       try requireAutomationContext(current)
       guard verdict == "stalled" else { break }
       automation.observe(node: chosen, passed: false, russianEntry: russianEntry(chosen))
@@ -1374,7 +1384,7 @@ extension TunnelMethodChannel {
       try requireAutomationContext(candidate)
       // A candidate whose transfers stall is skipped with the 60 s cooldown, as one that failed its check.
       if checkTransfer, !AutomationConfiguration.transferTargets.isEmpty {
-        let verdict = try await Self.automaticTransfer(["packetPath": true])
+        let verdict = try await automaticTransfer(candidate.nodeID, payload: ["packetPath": true], context: candidate)
         try requireAutomationContext(candidate)
         if verdict == "stalled" {
           automation.observe(node: candidate.nodeID, passed: false, russianEntry: russianEntry(candidate.nodeID))

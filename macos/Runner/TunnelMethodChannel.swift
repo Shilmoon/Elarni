@@ -122,6 +122,8 @@ final class TunnelMethodChannel {
   private var explicitStopGeneration: UInt64 = 0
   /// Latency measurement of a server through a probe core of its own.
   var automationProbe: ([String: Any]) async throws -> NativeProbeResult = { try await TunnelMethodChannel.automaticNativeProbe($0) }
+  /// Single transfer check request; overridden in tests that run without `libXray`.
+  var automationTransferProbe: ([String: Any]) async throws -> [String: Any] = { try await TunnelMethodChannel.automaticNativeTransfer($0) }
   /// Shared with the extension: the log level it reads and the lines it kept when it stopped.
   var logsDirectory: () -> URL? = {
     FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")?

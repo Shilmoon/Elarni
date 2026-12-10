@@ -1504,12 +1504,14 @@ final class IOSAppModel {
     }
   }
 
-  private func probe(_ node: ServerNode, mode: String, target: AutomationConfiguration.Target? = nil, expectedPlan: Data? = nil) async throws -> Int {
-    try await measure(node, mode: mode, target: target, expectedPlan: expectedPlan).delay
+  private func probe(_ node: ServerNode, mode: String, target: AutomationConfiguration.Target? = nil,
+                     expectedPlan: Data? = nil, space: Bool = false, validate: (() throws -> Void)? = nil) async throws -> Int {
+    try await measure(node, mode: mode, target: target, expectedPlan: expectedPlan, space: space, validate: validate).delay
   }
 
   private func measure(_ node: ServerNode, mode: String, target: AutomationConfiguration.Target? = nil, expectedPlan: Data? = nil,
-                       trace: Bool = false, samples: Int? = nil, deadline: Double? = nil) async throws -> (delay: Int, exit: [String: Any]?, delays: [Double]) {
+                       trace: Bool = false, samples: Int? = nil, deadline: Double? = nil, space: Bool = false,
+                       validate: (() throws -> Void)? = nil) async throws -> (delay: Int, exit: [String: Any]?, delays: [Double]) {
     let store = try catalog()
     let revision = try store.configurationRevision(nodeID: node.id)
     let intentRevision = commands.revision
@@ -1537,7 +1539,13 @@ final class IOSAppModel {
         "timeout": target == nil ? preferences.probeTimeout : 5]
       if trace { payload["trace"] = true }
       if let samples { payload["samples"] = samples }
-      let reply = try await coreReply(node, payload: payload, mode: mode, expectedPlan: expectedPlan, store: store, config: config, deadline: deadline)
+      let check: (() throws -> Void)? = space ? {
+        guard self.commands.revision == intentRevision,
+              try store.configurationRevision(nodeID: node.id) == revision else { throw AutomationFailure.staleContext }
+        try validate?()
+      } : nil
+      let reply = try await coreReply(node, payload: payload, mode: mode, expectedPlan: expectedPlan, store: store, config: config,
+                                      deadline: deadline, space: space, validate: check)
       delay = reply["delay"] as? Int ?? 0
       exit = reply["exit"] as? [String: Any]
       delays = (reply["delays"] as? [NSNumber] ?? []).map(\.doubleValue)
@@ -1551,10 +1559,12 @@ final class IOSAppModel {
   /// The core's reply to a ping `payload` for `node`: through the tunnel's packet path while it runs the
   /// selected server (or `expectedPlan`), else through a probe core.
   private func coreReply(_ node: ServerNode, payload: [String: Any], mode: String, expectedPlan: Data?,
-                         store: SubscriptionStore, config: [String: Any], deadline: Double? = nil) async throws -> [String: Any] {
+                         store: SubscriptionStore, config: [String: Any], deadline: Double? = nil,
+                         space: Bool = false, validate: (() throws -> Void)? = nil) async throws -> [String: Any] {
     var payload = payload
     let timeout = payload["timeout"] as? Int ?? 5
     let samples = payload["samples"] as? Int ?? 0
+    let budget = AutomationPolicy.probeSeconds(timeout: timeout, samples: samples)
     func checkDeadline() throws {
       guard AutomationPolicy.probeFits(now: probeNow(), deadline: deadline, timeout: timeout, samples: samples) else {
         throw AutomationFailure.deadline
@@ -1574,17 +1584,25 @@ final class IOSAppModel {
       // its answer says nothing of `node`.
       let reference = try store.outboundRef(nodeID: node.id)
       guard AutomationPolicy.coreOn(before["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
+      func contextHolds() throws {
+        guard vpn.connected, expectedPlan != nil || selectedID == node.id,
+              vpn.provider["state"] as? String == "connected", vpn.provider["instanceID"] as? String == instance,
+              vpn.provider["generation"] as? UInt64 == generation, vpn.provider["configurationDigest"] as? String == digest,
+              vpn.provider["bridgeLost"] as? Bool != true,
+              vpn.provider["resourceRecoveryRequired"] as? Bool != true, vpn.savedPlan == savedPlan,
+              AutomationPolicy.coreOn(vpn.provider["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
+        try validate?()
+      }
       payload["packetPath"] = true
+      if space {
+        try await spaceProbe(node, in: store, deadline: deadline, budget: budget, validate: contextHolds)
+      }
       try checkDeadline()
       let outcome: Result<[String: Any], Error>
       do { outcome = .success(try await nativeProbeReply(payload)) } catch { outcome = .failure(error) }
       try Task.checkCancellation()
       try await vpn.refreshProvider()
-      guard vpn.connected, vpn.provider["state"] as? String == "connected", vpn.provider["instanceID"] as? String == instance,
-            vpn.provider["generation"] as? UInt64 == generation, vpn.provider["configurationDigest"] as? String == digest,
-            vpn.provider["bridgeLost"] as? Bool != true,
-            vpn.provider["resourceRecoveryRequired"] as? Bool != true, vpn.savedPlan == savedPlan,
-            AutomationPolicy.coreOn(vpn.provider["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
+      try contextHolds()
       return try outcome.get()
     } else {
       guard !vpn.active else { throw IOSAppError.busy }
@@ -1594,6 +1612,12 @@ final class IOSAppModel {
       if let assets = context.assetDirectory { compiled["env"] = ["xray.location.asset": assets] }
       payload["configJSON"] = try prettyJSON(compiled)
       payload["proxy"] = "socks5://127.0.0.1:\(port)"
+      if space {
+        try await spaceProbe(node, in: store, deadline: deadline, budget: budget) {
+          guard !self.vpn.active else { throw IOSAppError.busy }
+          try validate?()
+        }
+      }
       try checkDeadline()
       return try await nativeProbeReply(payload)
     }
@@ -1704,8 +1728,9 @@ final class IOSAppModel {
       order: recoveryOrder(current: node.id), current: node.id, now: ProcessInfo.processInfo.systemUptime).isEmpty
     for target in preferences.automation.targets {
       do {
-        try await spaceProbe(node)
-        _ = try await probe(node, mode: "activeProxy", target: target, expectedPlan: expectedPlan)
+        _ = try await probe(node, mode: "activeProxy", target: target, expectedPlan: expectedPlan, space: true) {
+          try self.requireRecoveryPolicy(node)
+        }
         healthPassedNode = node.id
         healthFailureUnverified.remove(node.id)
         recovery.observe(node: node.id, passed: true, russianEntry: russianEntry); whitelistMode = recovery.whitelist

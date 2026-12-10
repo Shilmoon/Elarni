@@ -106,9 +106,9 @@ extension _ProxyProbes on DesktopProxy {
       }
     }
     final clock = Stopwatch()..start();
-    Duration timeLeft({Duration grace = Duration.zero}) {
+    Duration timeLeft() {
       _checkGeneration(generation);
-      final remaining = limit + grace - clock.elapsed;
+      final remaining = limit - clock.elapsed;
       if (remaining <= Duration.zero) throw desktopError('ping_failed');
       return remaining;
     }
@@ -239,13 +239,14 @@ extension _ProxyProbes on DesktopProxy {
         fits();
         // Automatic probes keep their whole timeout for the core, which ends
         // them itself; the margin only bounds a hung core. Manual ping
-        // subprocesses get a short flush grace past Go's ProbeLimit.
+        // subprocesses start Go's ProbeLimit at dispatch, so give them the
+        // full limit plus a short flush grace.
         final response = await _native(
           'ping',
           payload,
           timeout: automatic
               ? limit + const Duration(seconds: 5)
-              : timeLeft(grace: const Duration(milliseconds: 250)),
+              : limit + const Duration(milliseconds: 250),
         );
         latency = response['delay']! as int;
         if (latency < 0) throw desktopError('ping_failed');

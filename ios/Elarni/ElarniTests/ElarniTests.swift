@@ -4224,7 +4224,7 @@ final class ElarniTests: XCTestCase {
       if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       for source in model.subscriptions where source.id == group.id { try? await model.delete(source) }
     }
-    _ = try await fixtureTunnel(model, on: node)
+    let tunnel = try await fixtureTunnel(model, on: node)
     var prefs = model.preferences
     prefs.automation = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: group.id,
       nodeIDs: group.nodes.map(\.id), targets: [
@@ -4232,9 +4232,14 @@ final class ElarniTests: XCTestCase {
         AutomationConfiguration.Target(id: "t2", url: "https://two.invalid/204", expectedStatus: 204, expectedBody: ""),
       ])
     try model.savePreferences(prefs)
-    var clock = 10.0, probeTimes: [Double] = []
+    var clock = 10.0, stateQueries = 0, probeTimes: [Double] = []
     model.probeNow = { clock }
     model.probeSleep = { clock += $0 }
+    tunnel.session.onStateQuery = {
+      stateQueries += 1
+      // A slow provider state reply before target 1's native ping must not consume its spacing window.
+      if stateQueries == 2 { clock += 0.6 }
+    }
     model.probeReplyOverride = { _ in
       probeTimes.append(clock)
       throw IOSProbeFailure(code: "timeout", stage: "target_request", cleanupPending: false, receivedHTTP: false)
@@ -4242,6 +4247,7 @@ final class ElarniTests: XCTestCase {
     do { try await model.activeHealth(node); XCTFail("expected endpointFailure") }
     catch AutomationFailure.endpointFailure {}
     XCTAssertEqual(probeTimes.count, 2)
+    XCTAssertGreaterThanOrEqual(probeTimes[0], 10.6 - 1e-6)
     XCTAssertGreaterThanOrEqual(probeTimes[1] - probeTimes[0], 0.5 - 1e-6)
     XCTAssertGreaterThanOrEqual(model.probeStarts.earliestStart(model.pacingKeys(for: node)), probeTimes[1] + 0.5 - 1e-6)
 
@@ -4420,6 +4426,7 @@ private final class FixtureSession: NETunnelProviderSession {
   var adopted: Data?
   // The digest of the plan the fixture runs, as the extension reports it; empty leaves it out.
   var running = ""
+  var onStateQuery: (() -> Void)?
   override var status: NEVPNStatus { fixtureStatus }
   override var connectedDate: Date? { nil }
   override func startTunnel(options: [String: Any]? = nil) throws {
@@ -4432,9 +4439,9 @@ private final class FixtureSession: NETunnelProviderSession {
   }
   override func stopVPNTunnel() { stops += 1; fixtureStatus = .disconnected }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
-    if failStateQuery && messageData == Data("state".utf8) {
-      responseHandler?(nil)
-      return
+    if messageData == Data("state".utf8) {
+      onStateQuery?()
+      if failStateQuery { responseHandler?(nil); return }
     }
     var response: [String: Any] = [
       "state": providerState,

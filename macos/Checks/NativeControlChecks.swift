@@ -1151,9 +1151,15 @@ struct NativeControlChecks {
       "policy": "lowestLatency", "subscriptionID": try store.subscriptionID(nodeID: current), "nodeIDs": [current, other],
       "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""],
                   ["id": "two", "url": "https://two.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+    try await controller.commands.perform {}
+    await Task.yield()
     var clock = 10.0, starts: [Double] = []
     controller.automationNow = { clock }
-    controller.automationSleep = { clock += $0 }
+    controller.automationSleep = { seconds in
+      try Task.checkCancellation()
+      if seconds > 1 { try await Task.sleep(for: .seconds(seconds)); return }
+      clock += seconds
+    }
     controller.automation.pathChanged("fixture", available: true, now: clock)
     let ctx = try controller.automationContext(nodeID: current)
     manager.fixtureSession.providerState = "connected"
@@ -1176,7 +1182,31 @@ struct NativeControlChecks {
     guard clock - starts[2] >= 0.5 - 1e-6, clock > beforeManual else {
       throw Failure(message: "shared probeStarts did not space follow-up probe: before=\(beforeManual) after=\(clock)")
     }
-    print("PASS shared ProbeStartSpacing spaces activeHealth targets, selectAutomatically, and manual probes")
+    // Fast health success followed by two transfer attempts on the same candidate must space all three starts.
+    let previous = try controller.automationContext(nodeID: current)
+    let candidate = try controller.automationContext(nodeID: other)
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": previous.plan]
+    manager.fixtureSession.configurationDigest = Data(SHA256.hash(data: candidate.plan)).base64EncodedString()
+    var transferStarts: [Double] = []
+    clock = 20.0
+    controller.automationProbe = { _ in
+      transferStarts.append(clock)
+      return (12.0, [], [:])
+    }
+    controller.automationTransferProbe = { _ in
+      transferStarts.append(clock)
+      return ["verdict": transferStarts.count == 2 ? "stalled" : "ok"]
+    }
+    defer { try? store.commitSelection(nodeID: current) }
+    try await controller.commands.perform(automatic: true) {
+      try await controller.replaceAutomatically(candidate, previousHealthy: false, checkTransfer: true)
+    }
+    guard transferStarts.count == 3,
+          transferStarts[1] - transferStarts[0] >= 0.5 - 1e-6,
+          transferStarts[2] - transferStarts[1] >= 0.5 - 1e-6 else {
+      throw Failure(message: "automaticTransfer did not space after activeHealth and across targets: \(transferStarts)")
+    }
+    print("PASS shared ProbeStartSpacing spaces activeHealth targets, selectAutomatically, automaticTransfer, and manual probes")
   }
 
   // A failed switch puts the previous server back under the mark that an interrupted switch leaves

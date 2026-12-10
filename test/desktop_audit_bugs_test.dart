@@ -186,14 +186,16 @@ void main() {
       catalogIO: (m, _) async => m == 'loadCatalog'
           ? {'revision': '1', 'catalog': {'version': 1, 'committed': catalog}} : {},
       platformIO: (_, _) async => {},
-      domainIO: (op, _) async => switch (op) {
-        'compileProfile' || 'compileOutbound' => {'configUtf8': '{"inbounds":[],"outbounds":[{"protocol":"freedom"}]}'},
-        'profileEndpoints' => {'endpoints': const <Object?>[]},
-        _ => {},
+      domainIO: (op, _) async {
+        if (op == 'compileProfile' || op == 'compileOutbound') {
+          await Future<void>.delayed(const Duration(milliseconds: 650));
+          return {'configUtf8': '{"inbounds":[],"outbounds":[{"protocol":"freedom"}]}'};
+        }
+        return op == 'profileEndpoints' ? {'endpoints': const <Object?>[]} : {};
       },
       startProcess: (_) async => _DelayedPingProcess((req) async {
         if (req['method'] == 'ping') {
-          await Future<void>.delayed(const Duration(milliseconds: 1200));
+          await Future<void>.delayed(const Duration(milliseconds: 1300));
           return jsonEncode({'success': true, 'data': {'delay': 42}});
         }
         return jsonEncode({'success': true, 'data': {}});
