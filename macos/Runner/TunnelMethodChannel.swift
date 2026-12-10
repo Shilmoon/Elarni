@@ -134,7 +134,7 @@ final class TunnelMethodChannel {
 
   init(messenger: FlutterBinaryMessenger, defaults: UserDefaults = .standard,
        observesSystem: Bool = true,
-       makeSubscriptions: @escaping @MainActor () throws -> SubscriptionStore = { try SubscriptionStore() },
+       makeSubscriptions: (@MainActor () throws -> SubscriptionStore)? = nil,
        loadPreferences: @escaping () async throws -> [NETunnelProviderManager] = {
          try await NETunnelProviderManager.loadAllFromPreferences()
        }) {
@@ -144,7 +144,10 @@ final class TunnelMethodChannel {
     bridgeRestarts = CoreRestartBudget(defaults: defaults, now: Date().timeIntervalSince1970)
     self.observesSystem = observesSystem
     self.loadPreferences = loadPreferences
-    self.makeSubscriptions = makeSubscriptions
+    let settingsStore = self.settingsStore
+    self.makeSubscriptions = makeSubscriptions ?? {
+      try SubscriptionStore(restorePerAppTargets: { try settingsStore.restorePerAppTargets($0) })
+    }
     channel = FlutterMethodChannel(name: "com.elarni/tunnel", binaryMessenger: messenger)
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(Self.flutterError("unavailable")) }
@@ -619,14 +622,19 @@ final class TunnelMethodChannel {
                 runningSecret.map { store.holdsSecret($0, subscriptionID: id) } == true
               let previousIntent = self.commands.intent
               let previousSettings = self.settingsStore.current
-              let rewrittenSettings = previousSettings.routingPerAppServersInstead(store.nodeIDs(subscriptionID: id))
+              let deletedNodes = store.nodeIDs(subscriptionID: id)
+              let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedNodes)
+              let affectedTargets = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
+              let requiresPerAppSync = removesSelection ? false : try await self.runningPlanUsesPerAppTargets(
+                affectedTargets, deletedNodeIDs: deletedNodes, subscriptionID: id, store: store)
+              let previousCorePlanStale = self.corePlanStale
               var synchronized = false, stopped = false, savedSettings = false
               let deleted: (snapshot: [String: Any], removedSelection: Bool)
               do {
-                deleted = try await store.delete(id: id) {
+                deleted = try await store.delete(id: id, perAppTargets: affectedTargets) {
                   // The store has journaled and saved the deletion by now. One that fails earlier leaves
                   // the subscription, so the tunnel, its saved plan and the intent stay as they were.
-                  if rewrittenSettings != previousSettings {
+                  if !affectedTargets.isEmpty {
                     try self.settingsStore.save(rewrittenSettings)
                     savedSettings = true
                   }
@@ -646,11 +654,12 @@ final class TunnelMethodChannel {
                   } else {
                     // Its servers leave the tunnel whose core may move to them: deleting a keychain entry
                     // does not take a server from a core that already has it.
-                    try await self.reconcileCorePlan()
+                    try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresPerAppSync)
                   }
                 }
               } catch {
                 if savedSettings { try? self.settingsStore.save(previousSettings) }
+                if self.corePlanUnsaved == nil { self.corePlanStale = previousCorePlanStale }
                 if synchronized && !Task.isCancelled {
                   _ = try await self.performRoutingMutation(store) { store.routing.snapshot() }
                 }
@@ -1348,6 +1357,7 @@ final class TunnelMethodChannel {
       return subscriptions
     }
     let store = try makeSubscriptions()
+    store.restorePerAppTargets = { [weak self] in try self?.settingsStore.restorePerAppTargets($0) }
     store.recovery = { [weak self] in
       guard let self else { return (false, []) }
       return (self.automationConfiguration.enabled, self.automationConfiguration.nodeIDs)
@@ -1519,24 +1529,63 @@ final class TunnelMethodChannel {
     await reclaimRoutingFiles()
   }
 
-  /// Deletes [ids], rewriting per-app server targets naming them to follow routing rules so headless
-  /// callers never leave broken targets. Settings roll back if the store deletion throws.
+  /// Whether a running/transitioning tunnel's plan uses any rewritten per-app target or deleted server secret.
   @MainActor
-  private func deleteNodesAndCleanup(ids: [String]) async throws -> [String: Any] {
-    let store = try subscriptionStore()
-    let previousSettings = settingsStore.current
-    let rewrittenSettings = previousSettings.routingPerAppServersInstead(Set(ids))
-    let snapshot: [String: Any]
-    do {
-      if rewrittenSettings != previousSettings { try settingsStore.save(rewrittenSettings) }
-      snapshot = try store.deleteNodes(ids: ids)
-    } catch {
-      if rewrittenSettings != previousSettings { try? settingsStore.save(previousSettings) }
+  private func runningPlanUsesPerAppTargets(_ affected: [String: String], deletedNodeIDs: Set<String>,
+                                            subscriptionID: String? = nil, store: SubscriptionStore) async throws -> Bool {
+    guard !affected.isEmpty else { return false }
+    let selected: NETunnelProviderManager
+    do { selected = try await loadManager() } catch RunnerTunnelError.notPrepared { return false }
+    guard ![.disconnected, .invalid].contains(selected.connection.status) else { return false }
+    let refs = Set(deletedNodeIDs.compactMap { try? store.outboundRef(nodeID: $0) })
+    let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    return [saved, corePlanUnsaved].compactMap { $0 }.contains {
+      (((try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["settings"] as? [String: Any])?["perAppTargets"] as? [String: String] ?? [:]).contains { rule, value in
+        value.hasPrefix("server:") && {
+          let ref = String(value.dropFirst(7))
+          return affected[rule] != nil || refs.contains(ref) || subscriptionID.map { store.holdsSecret(ref, subscriptionID: $0) } == true
+        }()
+      }
+    }
+  }
+
+  @MainActor
+  private func reconcileDeleteCorePlan(store: SubscriptionStore, requirePerAppTargetSync: Bool) async throws {
+    do { try await reconcileCorePlan(requirePerAppTargetSync: requirePerAppTargetSync) }
+    catch {
+      let restoreFailed = { if case RunnerTunnelError.nodeSwitchRestoreFailed = error { return true }; return false }()
+      if (restoreFailed || corePlanUnsaved != nil), store.publicationInProgress { try store.rollbackPublication(recoveringAfterInterruption: true) }
       throw error
     }
-    // A server the tunnel's core may move to leaves the tunnel with it. The deletion is saved by
-    // now: a tunnel that does not take its plan is offered it again, and the call does not fail.
-    await reconcileCorePlanLater()
+  }
+
+  /// Deletes [ids], rewriting per-app server targets naming them to follow routing rules so headless
+  /// callers never leave broken targets. Settings roll back if the store deletion or running sync fails.
+  @MainActor
+  private func deleteNodesAndCleanup(ids: [String]) async throws -> [String: Any] {
+    let store = try subscriptionStore(), deletedIDs = Set(ids), previousSettings = settingsStore.current
+    let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedIDs)
+    let affected = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
+    let snapshot: [String: Any]
+    if affected.isEmpty {
+      snapshot = try store.deleteNodes(ids: ids)
+      await reconcileCorePlanLater()
+      return snapshot
+    }
+    let requiresSync = try await runningPlanUsesPerAppTargets(affected, deletedNodeIDs: deletedIDs, store: store)
+    let previousStale = corePlanStale
+    var savedSettings = false
+    do {
+      snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected) {
+        try self.settingsStore.save(rewrittenSettings); savedSettings = true
+        if requiresSync { try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: true) }
+      }
+    } catch {
+      if savedSettings { try? settingsStore.save(previousSettings) }
+      if corePlanUnsaved == nil { corePlanStale = previousStale }
+      throw error
+    }
+    if !requiresSync { await reconcileCorePlanLater() }
     return snapshot
   }
 

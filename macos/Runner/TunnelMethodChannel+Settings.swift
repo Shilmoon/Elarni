@@ -579,4 +579,12 @@ final class TunnelSettingsStore {
     defaults.set(try JSONEncoder().encode(value), forKey: Self.key)
     current = value
   }
+
+  /// Restores original per-app server targets saved in a deletion journal on rollback or recovery.
+  func restorePerAppTargets(_ targets: [String: String]) throws {
+    var restored = current
+    let listed = Set(restored.perAppProcesses ?? [])
+    for (rule, target) in targets where listed.contains(rule) { restored.perAppTargets[rule] = target }
+    if restored != current { try save(restored) }
+  }
 }

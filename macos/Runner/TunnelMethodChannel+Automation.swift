@@ -138,8 +138,9 @@ extension TunnelMethodChannel {
   /// start by the system reads. `configuration`: recovery's, when it is not the current one yet. An
   /// error leaves the plan that was, and is the caller's to report.
   @MainActor
-  func reconcileCorePlan(for configuration: AutomationConfiguration? = nil) async throws {
-    do { try await takeCorePlan(for: configuration) }
+  func reconcileCorePlan(for configuration: AutomationConfiguration? = nil, automatic: Bool = false,
+                         requirePerAppTargetSync: Bool = false) async throws {
+    do { try await takeCorePlan(for: configuration, automatic: automatic, requirePerAppTargetSync: requirePerAppTargetSync) }
     catch {
       // What the catalog or recovery says and what the tunnel has may differ now: a recovery round takes
       // the plan up again (runAutomationCycle), as the next call here does.
@@ -159,7 +160,8 @@ extension TunnelMethodChannel {
   }
 
   @MainActor
-  private func takeCorePlan(for configuration: AutomationConfiguration?) async throws {
+  private func takeCorePlan(for configuration: AutomationConfiguration?, automatic: Bool,
+                            requirePerAppTargetSync: Bool = false) async throws {
     func failover(_ plan: [String: Any]?) -> NSDictionary? { plan?["failover"] as? NSDictionary }
     func perAppTargets(_ plan: [String: Any]?) -> NSDictionary? {
       (plan?["settings"] as? [String: Any])?["perAppTargets"] as? NSDictionary
@@ -167,18 +169,25 @@ extension TunnelMethodChannel {
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { return }
+    let status = selected.connection.status, runningTunnel = ![.disconnected, .invalid].contains(status)
     let store = try subscriptionStore()
     // A saved plan of another server than the selected one is a change of server's to replace.
     guard let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data,
           let running = try? JSONSerialization.jsonObject(with: saved) as? [String: Any],
           let node = store.selectedNodeID(), let reference = try? store.outboundRef(nodeID: node),
-          running["secretRef"] as? String == reference else { return }
-    let status = selected.connection.status
+          running["secretRef"] as? String == reference else {
+      if requirePerAppTargetSync && runningTunnel { throw RunnerTunnelError.invalidState }; return
+    }
     let active = commands.intent == .connected && [.connected, .reasserting].contains(status)
+    if requirePerAppTargetSync && runningTunnel && !active {
+      throw [.connected, .reasserting].contains(status) ? RunnerTunnelError.connectionIntentRequired : RunnerTunnelError.busy
+    }
     let revision = try store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: node))
     guard let plan = try planUnlessTargetMissing(secretRef: reference, routingRevision: revision, active: active,
                                                 automation: configuration),
-          let next = try JSONSerialization.jsonObject(with: plan) as? [String: Any] else { return }
+          let next = try JSONSerialization.jsonObject(with: plan) as? [String: Any] else {
+      if requirePerAppTargetSync && runningTunnel { throw RunnerTunnelError.invalidState }; return
+    }
     // A plan the provider took and the system did not save (below) is the one that runs.
     let runs = corePlanUnsaved.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? running
     guard failover(next) != failover(runs) || failover(next) != failover(running)
@@ -195,11 +204,11 @@ extension TunnelMethodChannel {
     // the caller, told of a failure, keeps recovery as it was. When the system does not save the plan the
     // provider goes back to the saved one.
     try await Task { @MainActor in
-      try await self.switchProvider(plan: plan, selected: selected)
+      try await self.switchProvider(plan: plan, selected: selected, automatic: automatic)
       do { try await self.persistPlan(plan) }
       catch {
         do {
-          try await self.switchProvider(plan: saved, selected: selected)
+          try await self.switchProvider(plan: saved, selected: selected, automatic: automatic, rollback: true)
           self.corePlanUnsaved = nil
         } catch { self.corePlanUnsaved = plan }
         throw error
@@ -948,7 +957,7 @@ extension TunnelMethodChannel {
   func runAutomationCycle() async throws {
     // A plan the tunnel did not take when the servers changed is offered again first.
     if corePlanStale {
-      do { try await reconcileCorePlan() }
+      do { try await reconcileCorePlan(automatic: true) }
       catch is CancellationError { throw CancellationError() }
       catch { /* The next round offers it again. */ }
     }

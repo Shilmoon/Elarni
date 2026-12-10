@@ -3576,8 +3576,8 @@ struct NativeControlChecks {
   }
 
   // A store over an in-memory keychain whose entries the check reads and replaces.
-  static func keychainStore(_ directory: URL, group: String) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
-    let keychain = FixtureKeychain()
+  static func keychainStore(_ directory: URL, group: String, keychain: FixtureKeychain = FixtureKeychain(),
+                            restorePerAppTargets: (([String: String]) throws -> Void)? = nil) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
     func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
     let secrets = SubscriptionSecretAccess(add: { query, _ in
       let account = key(query)
@@ -3593,7 +3593,8 @@ struct NativeControlChecks {
     }, delete: { query in keychain.values.removeValue(forKey: key(query)); return errSecSuccess },
       accessGroup: { group })
     let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets,
+      restorePerAppTargets: restorePerAppTargets)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
@@ -3847,19 +3848,24 @@ struct NativeControlChecks {
       .map { ($0, defaults.object(forKey: $0)) }
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    let (store, selected, other) = try await twoSubscriptions(directory)
-    let subA = try store.registerProfiles("socks://127.0.0.1:1081#N1\nsocks://127.0.0.1:1082#N2\nsocks://127.0.0.1:1083#N3\nsocks://127.0.0.1:1084#N4")
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-delete-cleanup")
+    let subA = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#N1\nsocks://127.0.0.1:1082#N2\nsocks://127.0.0.1:1083#N3\nsocks://127.0.0.1:1084#N4")
     _ = try await store.refresh(id: subA)
-    let subNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == subA }?["nodes"]
-      as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }.filter { $0 != selected.node }
-    guard subNodes.count == 4 else { throw Failure(message: "delete cleanup fixture import") }
+    let otherSub = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1085#Other")
+    _ = try await store.refresh(id: otherSub)
+    let groups = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let aNodes = (groups.first { $0["id"] as? String == subA }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let otherNodes = (groups.first { $0["id"] as? String == otherSub }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    guard aNodes.count == 5, otherNodes.count == 1 else { throw Failure(message: "delete cleanup fixture import") }
+    let selected = (subscription: subA, node: aNodes[0]), other = (subscription: otherSub, node: otherNodes[0]), subNodes = Array(aNodes.dropFirst())
+    try store.commitSelection(nodeID: selected.node)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
     manager.fixtureSession.startable = true
     let messenger = ControlMessenger()
     let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+      makeSubscriptions: { store }, loadPreferences: { manager.system() })
     defer { withExtendedLifetime(controller) {} }
     let apps = ["/Applications/One.app/", "/Applications/Two.app/", "/Applications/Three.app/",
                 "/Applications/Four.app/", "/Applications/Sub.app/"]
@@ -3876,8 +3882,41 @@ struct NativeControlChecks {
     guard storedSettings(defaults).perAppTargets[apps[3]] == "node:\(selected.node)" else {
       throw Failure(message: "refused deleteNode did not roll back perAppTargets")
     }
-    // deleteNode rewrites target to "routing" and reconciles connected plan.
-    _ = try await messenger.call("deleteNode", arguments: ["nodeId": subNodes[0]])
+    // Restored startup failure (recovery disabled) rolls back catalog+settings; interrupted delete recovers both on reopen.
+    func verifyFailureAndCrash(_ method: String, _ args: [String: Any], app: String, node: String) async throws {
+      let ref = try store.outboundRef(nodeID: node)
+      manager.fixtureSession.failNextStart = true
+      do { _ = try await messenger.call(method, arguments: args); throw Failure(message: "\(method) succeeded after restored failure") }
+      catch let failure as Failure where failure.message == "\(method): node_switch_failed_restored" {}
+      guard (try? store.outboundRef(nodeID: node)) == ref, storedSettings(defaults).perAppTargets[app] == "node:\(node)",
+            (planSettings(manager)?["perAppTargets"] as? [String: String])?[app] == "server:\(ref)",
+            manager.fixtureSession.fixtureStatus == .connected, !store.runtimeReconciliationRequired else {
+        throw Failure(message: "restored startup failure did not roll back \(method) catalog and settings")
+      }
+      let crashDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-crash-\(UUID())")
+      let crashSuite = "com.elarni.crash-check.\(UUID())"
+      defer { try? FileManager.default.removeItem(at: crashDir); UserDefaults(suiteName: crashSuite)?.removePersistentDomain(forName: crashSuite) }
+      var captured = false
+      manager.fixtureSession.onStop = {
+        guard !captured else { return }; captured = true
+        try? FileManager.default.copyItem(at: directory, to: crashDir)
+        UserDefaults(suiteName: crashSuite)?.set(defaults.data(forKey: "ElarniTunnelSettingsV1"), forKey: "ElarniTunnelSettingsV1")
+      }
+      defer { manager.fixtureSession.onStop = nil }
+      _ = try await messenger.call(method, arguments: args)
+      let crashedDefaults = UserDefaults(suiteName: crashSuite)!, journal = crashDir.appendingPathComponent("refresh-transaction-v1.json").path
+      guard captured, FileManager.default.fileExists(atPath: journal), storedSettings(crashedDefaults).perAppTargets[app] == "routing" else {
+        throw Failure(message: "\(method) crash fixture did not capture post-settings journal")
+      }
+      let reopenedSettings = TunnelSettingsStore(defaults: crashedDefaults)
+      let (reopenedStore, _) = try keychainStore(crashDir, group: "TEST.com.elarni.per-app-delete-cleanup",
+        keychain: keychain, restorePerAppTargets: { try reopenedSettings.restorePerAppTargets($0) })
+      guard !FileManager.default.fileExists(atPath: journal), (try? reopenedStore.outboundRef(nodeID: node)) != nil,
+            reopenedSettings.current.perAppTargets[app] == "node:\(node)", storedSettings(crashedDefaults).perAppTargets[app] == "node:\(node)" else {
+        throw Failure(message: "interrupted \(method) did not restore server and original perAppTargets together")
+      }
+    }
+    try await verifyFailureAndCrash("deleteNode", ["nodeId": subNodes[0]], app: apps[0], node: subNodes[0])
     guard storedSettings(defaults).perAppTargets[apps[0]] == "routing",
           (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "routing" else {
       throw Failure(message: "deleteNode did not rewrite perAppTargets or reconcile plan")
@@ -3889,11 +3928,34 @@ struct NativeControlChecks {
           storedSettings(defaults).perAppTargets[apps[4]] == "node:\(other.node)" else {
       throw Failure(message: "deleteNodes did not rewrite targets cleanly")
     }
-    // deleteSubscription rewrites targets pointing at that subscription's servers.
-    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    try await verifyFailureAndCrash("deleteSubscription", ["id": other.subscription], app: apps[4], node: other.node)
     guard storedSettings(defaults).perAppTargets[apps[4]] == "routing",
           (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[4]] == "routing" else {
       throw Failure(message: "deleteSubscription did not rewrite perAppTargets or reconcile plan")
+    }
+    // Fixed recovery + Include All Networks: an automatic cycle must not stop the tunnel for a pending target rewrite.
+    let sub3Ref = try store.outboundRef(nodeID: subNodes[3])
+    manager.fixtureSession.fixtureStatus = .disconnected
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": true,
+      "perAppMode": "bypass", "perAppProcesses": [apps[0]], "perAppTargets": [apps[0]: "node:\(subNodes[3])"]])
+    _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true, "policy": "fixed",
+      "subscriptionID": selected.subscription, "nodeIDs": [selected.node],
+      "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+    manager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": subNodes[3]])
+    _ = try await controller.loadManager()
+    guard controller.corePlanStale, storedSettings(defaults).perAppTargets[apps[0]] == "routing",
+          (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "server:\(sub3Ref)" else {
+      throw Failure(message: "kill-switch fixture did not leave a pending target rewrite")
+    }
+    let stopsBefore = manager.fixtureSession.stops, startsBefore = manager.fixtureSession.starts
+    manager.fixtureSession.fixtureStatus = .connected; manager.fixtureSession.providerState = "connected"
+    _ = controller.automation.pathChanged("path", available: true, now: controller.automationNow())
+    try await controller.runAutomationCycle()
+    guard manager.fixtureSession.stops == stopsBefore, manager.fixtureSession.starts == startsBefore,
+          controller.corePlanStale, manager.fixtureSession.fixtureStatus == .connected,
+          (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "server:\(sub3Ref)" else {
+      throw Failure(message: "automatic cycle stopped kill-switch tunnel or cleared pending target rewrite")
     }
     print("PASS direct deleteNode, deleteNodes and deleteSubscription rewrite per-app targets to routing")
   }
@@ -3983,6 +4045,8 @@ struct NativeControlChecks {
     // A hidden import keeps a subscription of its own.
     let other = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: other)
+    let third = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1084#ThirdA\nsocks://127.0.0.1:1085#ThirdB")
+    _ = try await store.refresh(id: third)
     func nodes(_ id: String) -> [String] {
       ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
         as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -3994,6 +4058,7 @@ struct NativeControlChecks {
     let (selected, routed, fallback) = (ids[0], ids[1], otherIDs[0])
     try store.commitSelection(nodeID: selected)
     let selectedRef = try store.outboundRef(nodeID: selected)
+    let thirdTarget = nodes(third)[0], thirdRef = try store.outboundRef(nodeID: thirdTarget)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     let session = manager.fixtureSession
@@ -4008,8 +4073,9 @@ struct NativeControlChecks {
       makeSubscriptions: { store }, loadPreferences: { [manager] })
     defer { withExtendedLifetime(controller) {} }
     let app = "/Applications/A.app/"
+    let app3 = "/Applications/Third.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
-      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(routed)"]])
+      "perAppMode": "bypass", "perAppProcesses": [app, app3], "perAppTargets": [app: "node:\(routed)", app3: "node:\(thirdTarget)"]])
     // Recovery's first allowed server is the other subscription's: the refresh falls back to it.
     _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true, "policy": "fixed",
       "subscriptionID": local, "nodeIDs": [fallback, selected],
@@ -4031,6 +4097,16 @@ struct NativeControlChecks {
           savedPlan() == running, keychain.values[selectedRef] != nil else {
       throw Failure(message: "the retired-secret deletion fixture's refresh did not keep the tunnel on the dropped " +
         "server with the other subscription's server selected: \(session.stops) stops")
+    }
+    // Deleting a targeted server or subscription from a third subscription while the retained plan runs
+    // cannot reconcile onto the mismatched primary, so both catalog and settings roll back.
+    for (method, args) in [("deleteNode", ["nodeId": thirdTarget]), ("deleteSubscription", ["id": third])] {
+      do { _ = try await messenger.call(method, arguments: args); throw Failure(message: "\(method) succeeded against retained plan") }
+      catch let failure as Failure where failure.message == "\(method): connection_failed" {}
+      guard (try? store.outboundRef(nodeID: thirdTarget)) == thirdRef, keychain.values[thirdRef] != nil,
+            storedSettings(defaults).perAppTargets[app3] == "node:\(thirdTarget)", savedPlan() == running, session.stops == 0 else {
+        throw Failure(message: "\(method) against refresh-retained plan did not roll back catalog and settings")
+      }
     }
     do { _ = try await messenger.call("deleteSubscription", arguments: ["id": local]) }
     catch let failure as Failure {
