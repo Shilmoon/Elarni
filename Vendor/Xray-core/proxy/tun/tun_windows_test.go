@@ -76,12 +76,20 @@ func TestWindowsTunBeforeStartHook(t *testing.T) {
 	const wantLUID = 42
 	wantErr := errors.New("wfp failed")
 
-	// Failing hook propagates before routes, addresses, DNS, or cache flush.
+	// Failing hook propagates before routes, addresses, DNS, or cache flush,
+	// and Close() after a hook rejection skips flushing the resolver cache.
+	flushes := 0
+	prevFlush := flushResolverCache
+	flushResolverCache = func() error { flushes++; return nil }
+	t.Cleanup(func() { flushResolverCache = prevFlush })
 	var gotLUID uint64
 	SetBeforeStart(func(luid uint64) error { gotLUID = luid; return wantErr })
 	device := &WindowsTun{options: &Config{Gateway: []string{"10.0.0.1/24"}, DNS: []string{"10.0.0.2"}, AutoSystemRoutingTable: []string{"0.0.0.0/0"}}, luid: wantLUID}
-	if err := device.Start(); !errors.Is(err, wantErr) || gotLUID != wantLUID || device.started || device.beforeStartDone {
-		t.Fatalf("failing hook: err=%v luid=%d started=%v done=%v", err, gotLUID, device.started, device.beforeStartDone)
+	if err := device.Start(); !errors.Is(err, wantErr) || gotLUID != wantLUID || device.started || device.beforeStartDone || !device.beforeStartFailed {
+		t.Fatalf("failing hook: err=%v luid=%d started=%v done=%v failed=%v", err, gotLUID, device.started, device.beforeStartDone, device.beforeStartFailed)
+	}
+	if err := device.Close(); err != nil || flushes != 0 {
+		t.Fatalf("close after rejected beforeStart: err=%v flushes=%d, want nil/0", err, flushes)
 	}
 
 	// Succeeding hook runs once before interface configuration and does not re-run on retry.
@@ -91,10 +99,10 @@ func TestWindowsTunBeforeStartHook(t *testing.T) {
 	if retry.Start() == nil || retry.Start() == nil {
 		t.Fatal("start with synthetic LUID unexpectedly succeeded")
 	}
-	if calls != 1 || gotLUID != wantLUID || !retry.beforeStartDone {
-		t.Fatalf("retry hook: calls=%d luid=%d done=%v, want 1/%d/true", calls, gotLUID, retry.beforeStartDone, wantLUID)
+	if calls != 1 || gotLUID != wantLUID || !retry.beforeStartDone || retry.beforeStartFailed {
+		t.Fatalf("retry hook: calls=%d luid=%d done=%v failed=%v, want 1/%d/true/false", calls, gotLUID, retry.beforeStartDone, retry.beforeStartFailed, wantLUID)
 	}
-	if SetBeforeStart(nil); currentBeforeStart() != nil {
+	if SetBeforeStart(nil); BeforeStart() != nil {
 		t.Fatal("SetBeforeStart(nil) did not clear the hook")
 	}
 }

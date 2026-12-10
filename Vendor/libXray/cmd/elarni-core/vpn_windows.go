@@ -1008,7 +1008,6 @@ func (p *preStartGuard) beforeStart(luid uint64) error {
 }
 
 func (p *preStartGuard) finish() (installed bool, dnsErr error) {
-	tun.SetBeforeStart(nil)
 	p.mu.Lock()
 	p.abandoned = true
 	installed, dnsErr = p.installed, p.dnsErr
@@ -1137,8 +1136,13 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	preStart := &preStartGuard{guard: guard, protected: protected, named: placement.named, protect: protectDNS}
 	tun.SetBeforeStart(preStart.beforeStart)
 	// The caller lifts the DNS guard after this returns, so DNS stays blocked until
-	// the tunnel is gone.
-	go func() { started <- xray.RunXrayFromJSON(string(config)) }()
+	// the tunnel is gone. Clear the pre-start hook only after RunXrayFromJSON exits so
+	// an abandoned start still sees the registered callback and aborts before Wintun setup.
+	go func() {
+		err := xray.RunXrayFromJSON(string(config))
+		tun.SetBeforeStart(nil)
+		started <- err
+	}()
 	defer func() {
 		done := make(chan error, 1)
 		go func() { done <- xray.StopXray() }()

@@ -58,7 +58,8 @@ type WindowsTun struct {
 	closed   bool
 	started  bool // a failed start gets a fresh adapter next time (Elarni)
 
-	beforeStartDone bool // beforeStart hook ran for this adapter start (Elarni)
+	beforeStartDone   bool // beforeStart hook ran for this adapter start (Elarni)
+	beforeStartFailed bool // beforeStart hook rejected start before routes/DNS ran (Elarni)
 
 	diagnosticID                                         uint64
 	diagnosticStop                                       chan struct{}
@@ -86,11 +87,14 @@ func SetBeforeStart(fn func(luid uint64) error) {
 	beforeStartHook.Unlock()
 }
 
-func currentBeforeStart() func(luid uint64) error {
+// BeforeStart returns the currently registered pre-start hook, if any (Elarni).
+func BeforeStart() func(luid uint64) error {
 	beforeStartHook.Lock()
 	defer beforeStartHook.Unlock()
 	return beforeStartHook.fn
 }
+
+var flushResolverCache = flushDNSCache
 
 // NewTun creates a Wintun interface with the given name. Should a Wintun
 // interface with the same name exist, it tried to be reused.
@@ -408,11 +412,13 @@ func (t *WindowsTun) Start() (err error) {
 	}
 
 	if !t.beforeStartDone {
-		if fn := currentBeforeStart(); fn != nil {
+		if fn := BeforeStart(); fn != nil {
 			if err = fn(uint64(t.luid)); err != nil {
+				t.beforeStartFailed = true
 				return err
 			}
 		}
+		t.beforeStartFailed = false
 		t.beforeStartDone = true
 	}
 
@@ -706,8 +712,8 @@ func (t *WindowsTun) Close() error {
 		<-t.skipDone
 	}
 	internet.SkipDNSServers(nil)
-	if len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0 {
-		flushDNSCache()
+	if !t.beforeStartFailed && (len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0) {
+		flushResolverCache()
 	}
 	if t.adapter != nil && (!t.started || flushed != nil || t.park() != nil) {
 		t.adapter.Close()

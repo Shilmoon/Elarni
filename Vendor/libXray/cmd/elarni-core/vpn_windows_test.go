@@ -706,12 +706,17 @@ func TestPreStartGuardOrderingAndFailureLifecycle(t *testing.T) {
 		})
 	}
 
-	t.Run("abandoned start skips protectDNS", func(t *testing.T) {
+	t.Run("abandoned start keeps hook registered and rejects late lookup", func(t *testing.T) {
 		called := 0
 		pre := &preStartGuard{guard: &childGuard{}, protect: func(uint64, []uint64, []netip.Prefix, []netip.Prefix) error { called++; return nil }}
+		tun.SetBeforeStart(pre.beforeStart)
 		pre.finish()
-		if err := pre.beforeStart(wantLUID); err == nil || called != 0 || pre.guard.installed {
-			t.Fatalf("abandoned beforeStart: err=%v called=%d installed=%v", err, called, pre.guard.installed)
+		cb := tun.BeforeStart()
+		if cb == nil {
+			t.Fatal("finish cleared hook before startup goroutine exited")
+		}
+		if err := cb(wantLUID); err == nil || err.Error() != "vpn_start_cancelled" || called != 0 || pre.guard.installed {
+			t.Fatalf("abandoned registered hook: err=%v called=%d installed=%v", err, called, pre.guard.installed)
 		}
 	})
 }
