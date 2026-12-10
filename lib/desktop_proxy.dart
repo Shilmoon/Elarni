@@ -1116,11 +1116,19 @@ final class DesktopProxy {
     _automationTimer = null;
     _automationTicks++;
     unawaited(_automationTick());
-    unawaited(_transferTick());
     unawaited(_livenessTick());
+    unawaited(_transferTick());
     unawaited(_syncSystemProxy());
     unawaited(_otherVPNTick());
     _scheduleAutomation();
+  }
+
+  bool get _coreFollowPending {
+    final active = _coreNodes[_coreStatus?['active']];
+    return _state == 'connected' &&
+        active != null &&
+        active != _catalog?.selected &&
+        !_followingCore;
   }
 
   Duration _nextAutomationDelay() {
@@ -1131,12 +1139,7 @@ final class DesktopProxy {
       if (at != null && (earliest == null || at < earliest!)) earliest = at;
     }
 
-    final coreActive = _coreNodes[_coreStatus?['active']];
-    if (_state == 'connected' &&
-        coreActive != null &&
-        coreActive != catalog.selected &&
-        !_followingCore)
-      consider(now);
+    if (_coreFollowPending) consider(now);
     if (!_automationBusy && _automation.intent && catalog.selected != null) {
       if (_automation.sleeping) {
         // stillSleeping counts 60 ticks as a 1-minute missed-wake fallback.

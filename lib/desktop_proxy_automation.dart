@@ -654,7 +654,11 @@ extension _ProxyAutomation on DesktopProxy {
         _state != 'connected' ||
         _operation != null ||
         _disconnecting != null ||
-        _catalog == null)
+        _catalog == null ||
+        _transferNow &&
+            !_coreSelecting &&
+            _transferTargets.isNotEmpty &&
+            _transferAt != null)
       return;
     int? counter(String key) => (_latestMetrics[key] as num?)?.toInt();
     if (_livenessAt != null) {
@@ -847,7 +851,7 @@ extension _ProxyAutomation on DesktopProxy {
 
   Future<void> _automationTick() async {
     // A change of server the core made while the controller was busy.
-    await _followCore();
+    if (_coreFollowPending) await _followCore();
     if (_disposed ||
         _disconnecting != null ||
         _automationBusy ||
