@@ -3933,7 +3933,7 @@ struct NativeControlChecks {
           (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[4]] == "routing" else {
       throw Failure(message: "deleteSubscription did not rewrite perAppTargets or reconcile plan")
     }
-    // Fixed recovery + Include All Networks: an automatic cycle must not stop the tunnel for a pending target rewrite.
+    // Disconnected deleteNode must reconcile the saved plan inside the journaled transaction: a save error rolls back both.
     let sub3Ref = try store.outboundRef(nodeID: subNodes[3])
     manager.fixtureSession.fixtureStatus = .disconnected
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": true,
@@ -3942,12 +3942,28 @@ struct NativeControlChecks {
       "subscriptionID": selected.subscription, "nodeIDs": [selected.node],
       "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
     manager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
-    _ = try await messenger.call("deleteNode", arguments: ["nodeId": subNodes[3]])
+    do {
+      _ = try await messenger.call("deleteNode", arguments: ["nodeId": subNodes[3]])
+      throw Failure(message: "disconnected deleteNode succeeded after saved-plan write failure")
+    } catch let failure as Failure where failure.message.hasPrefix("deleteNode: ") {}
     _ = try await controller.loadManager()
-    guard controller.corePlanStale, storedSettings(defaults).perAppTargets[apps[0]] == "routing",
+    guard !controller.corePlanStale, (try? store.outboundRef(nodeID: subNodes[3])) == sub3Ref,
+          storedSettings(defaults).perAppTargets[apps[0]] == "node:\(subNodes[3])",
           (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "server:\(sub3Ref)" else {
-      throw Failure(message: "kill-switch fixture did not leave a pending target rewrite")
+      throw Failure(message: "disconnected deleteNode save failure did not roll back node and perAppTargets")
     }
+    // Fixed recovery + Include All Networks: an automatic cycle must not stop the tunnel for a pending target rewrite.
+    let stalePlan = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"]
+    manager.saveError = nil
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": subNodes[3]])
+    guard storedSettings(defaults).perAppTargets[apps[0]] == "routing",
+          (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "routing" else {
+      throw Failure(message: "disconnected deleteNode did not update saved plan after saveError cleared")
+    }
+    if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+      var config = proto.providerConfiguration ?? [:]; config["planPayload"] = stalePlan; proto.providerConfiguration = config
+    }
+    controller.corePlanStale = true
     let stopsBefore = manager.fixtureSession.stops, startsBefore = manager.fixtureSession.starts
     manager.fixtureSession.fixtureStatus = .connected; manager.fixtureSession.providerState = "connected"
     _ = controller.automation.pathChanged("path", available: true, now: controller.automationNow())

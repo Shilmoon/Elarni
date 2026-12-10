@@ -1578,14 +1578,13 @@ final class TunnelMethodChannel {
     do {
       snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected) {
         try self.settingsStore.save(rewrittenSettings); savedSettings = true
-        if requiresSync { try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: true) }
+        try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresSync)
       }
     } catch {
       if savedSettings { try? settingsStore.save(previousSettings) }
       if corePlanUnsaved == nil { corePlanStale = previousStale }
       throw error
     }
-    if !requiresSync { await reconcileCorePlanLater() }
     return snapshot
   }
 
