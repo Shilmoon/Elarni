@@ -11,7 +11,7 @@ import ServiceManagement
 extension TunnelMethodChannel {
   @MainActor
   func prepareSelectedConnection() async throws {
-    managerMissing = false
+    invalidateManagerCache()
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared {
@@ -35,7 +35,7 @@ extension TunnelMethodChannel {
     try Task.checkCancellation()
     guard commands.intent == .connected else { throw RunnerTunnelError.connectionIntentRequired }
     try settingsStore.current.validateRoutePolicy()
-    managerMissing = false
+    invalidateManagerCache()
     let selected = try await loadManager()
 #if DEBUG
     if options != nil, selected.connection.status != .disconnected { throw RunnerTunnelError.invalidState }
@@ -131,7 +131,7 @@ extension TunnelMethodChannel {
       debugStopIdentity = (instance, generation)
     }
 #endif
-    managerMissing = false
+    invalidateManagerCache()
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared {
@@ -161,7 +161,7 @@ extension TunnelMethodChannel {
   @MainActor
   func repairTunnel() async throws {
     guard commands.intent == .disconnected else { throw RunnerTunnelError.invalidState }
-    managerMissing = false
+    invalidateManagerCache()
     bridgeRestartFailed = false
     let stopRequestedAt = Date()
     let matching = try await loadAllOwnedManagers()
@@ -196,9 +196,10 @@ extension TunnelMethodChannel {
     coreFailover = nil
     observedProviderStatus = .disconnected
     rolledBackPlanDigests.removeAll()
+    let generation = currentManagerCacheGeneration()
     let remaining = try await loadAllOwnedManagers()
     guard remaining.isEmpty else { throw firstError ?? RunnerTunnelError.invalidState }
-    managerMissing = true
+    if currentManagerCacheGeneration() == generation { managerMissing = true }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
     await reclaimRoutingFiles()
@@ -213,7 +214,7 @@ extension TunnelMethodChannel {
   @MainActor
   func removeSavedPlan() async throws {
     guard commands.intent == .disconnected else { throw RunnerTunnelError.invalidState }
-    managerMissing = false
+    invalidateManagerCache()
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { return }
@@ -619,7 +620,7 @@ extension TunnelMethodChannel {
   @MainActor
   func persistPlan(_ plan: Data) async throws {
     try Task.checkCancellation()
-    managerMissing = false
+    invalidateManagerCache()
     let planDigest = Data(SHA256.hash(data: plan))
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
@@ -766,19 +767,20 @@ extension TunnelMethodChannel {
       manager = nil
     }
     if managerMissing { throw RunnerTunnelError.notPrepared }
+    let generation = currentManagerCacheGeneration()
     let matching = try await loadAllOwnedManagers()
     guard matching.count <= 1 else { throw RunnerTunnelError.invalidState }
     guard let selected = matching.first else {
-      managerMissing = true
+      if currentManagerCacheGeneration() == generation { managerMissing = true }
       throw RunnerTunnelError.notPrepared
     }
     manager = selected
-    managerMissing = false
+    invalidateManagerCache()
     return selected
   }
   private func save(_ manager: NETunnelProviderManager) async throws {
     try Task.checkCancellation()
-    managerMissing = false
+    invalidateManagerCache()
     try await withCheckedThrowingContinuation {
       (continuation: CheckedContinuation<Void, Error>) in
       manager.saveToPreferences { error in

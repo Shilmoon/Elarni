@@ -416,19 +416,23 @@ extension TunnelMethodChannel {
       }
     })
     automationObservers.append(NotificationCenter.default.addObserver(
-      forName: .NEVPNConfigurationChange, object: nil, queue: .main
+      forName: .NSSystemClockDidChange, object: nil, queue: .main
     ) { [weak self] _ in
       Task { @MainActor in
-        guard let self else { return }
-        self.handleConfigurationChange()
+        self?.handleSystemClockChange()
       }
     })
     scheduleAutomation()
   }
 
   @MainActor
+  func handleSystemClockChange() {
+    scheduleMaintenance(force: true)
+  }
+
+  @MainActor
   func handleConfigurationChange() {
-    managerMissing = false
+    invalidateManagerCache()
     if manager?.connection.status == .invalid {
       manager = nil
     }
@@ -453,7 +457,7 @@ extension TunnelMethodChannel {
     }
     if connection.status == .invalid {
       self.manager = nil
-      self.managerMissing = false
+      self.invalidateManagerCache()
     }
     // A core or bridge that stops by itself leaves the provider reasserting behind its routes.
     if connection.status == .reasserting, let selected = self.manager {

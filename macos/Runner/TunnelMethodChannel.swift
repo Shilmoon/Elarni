@@ -14,6 +14,8 @@ final class TunnelMethodChannel {
   /// True after `loadAllOwnedManagers()` confirmed no Elarni VPN profile exists, avoiding repeated
   /// preferences reads during idle polls until configuration changes or a local mutation runs.
   var managerMissing = false
+  private var managerCacheGeneration: UInt64 = 0
+  private var maintenancePendingCatalog = false
   var subscriptions: SubscriptionStore?
   let settingsStore: TunnelSettingsStore
   let commands: TunnelCommandCoordinator
@@ -92,7 +94,7 @@ final class TunnelMethodChannel {
   ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
-  private var maintenanceNow: () -> Date = Date.init
+  var maintenanceNow: () -> Date = Date.init
   /// Count of `scheduleMaintenance()` evaluations while observing the system (for tests).
   var maintenanceScheduleCount = 0
   /// Connect's download of routing lists never downloaded; Stop ends it.
@@ -182,7 +184,7 @@ final class TunnelMethodChannel {
         let checksRevision = Self.automationMutationMethods.contains(call.method)
         let revision = checksRevision ? self.automationRevision() : nil
         let readOnly = Self.readOnlyMethods.contains(call.method)
-        if !readOnly { self.managerMissing = false }
+        if !readOnly { self.invalidateManagerCache() }
         defer {
           self.scheduleAutomation()
           if !readOnly { self.scheduleMaintenance() }
@@ -884,6 +886,16 @@ final class TunnelMethodChannel {
         await self?.processDeepLinks(RoutingDeepLinkInbox.takeAll())
       }
     }
+    // Observe VPN configuration changes before startup's first preferences lookup so an
+    // invalidation during startup cannot be lost behind a negative-cached miss.
+    automationObservers.append(NotificationCenter.default.addObserver(
+      forName: .NEVPNConfigurationChange, object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        guard let self else { return }
+        self.handleConfigurationChange()
+      }
+    })
     Task { @MainActor [weak self] in
       await self?.processDeepLinks(RoutingDeepLinkInbox.takeAll())
     }
@@ -970,7 +982,7 @@ final class TunnelMethodChannel {
     NSApp?.mainWindow?.deminiaturize(nil)
     NSApp?.activate(ignoringOtherApps: true)
     if method == "status" { return }
-    managerMissing = false
+    invalidateManagerCache()
     automationCommandReceived(method)
     defer { scheduleAutomation(); scheduleMaintenance() }
     if !stopping { try await downloadMissingLists() }
@@ -1417,6 +1429,10 @@ final class TunnelMethodChannel {
         }
       }
     }
+    if maintenancePendingCatalog {
+      maintenancePendingCatalog = false
+      scheduleMaintenance()
+    }
     return store
   }
 
@@ -1488,7 +1504,7 @@ final class TunnelMethodChannel {
   private func reconcileInterruptedPublication(allowProtectedTeardown: Bool = true) async throws {
     let store = try subscriptionStore()
     guard store.runtimeReconciliationRequired else { return }
-    managerMissing = false
+    invalidateManagerCache()
     let selected: NETunnelProviderManager?
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { selected = nil }
@@ -1915,17 +1931,37 @@ final class TunnelMethodChannel {
   }
 
   @MainActor
-  func scheduleMaintenance() {
+  func invalidateManagerCache() {
+    managerMissing = false
+    managerCacheGeneration &+= 1
+  }
+
+  @MainActor
+  func currentManagerCacheGeneration() -> UInt64 {
+    managerCacheGeneration
+  }
+
+  @MainActor
+  func scheduleMaintenance(force: Bool = false) {
     guard observesSystem else { return }
     maintenanceScheduleCount += 1
-    guard maintenanceWork == nil, !automation.sleeping, automation.online,
-          let store = try? subscriptionStore(), !store.runtimeReconciliationRequired,
+    guard maintenanceWork == nil, !automation.sleeping, automation.online else {
+      maintenanceTimer?.cancel(); maintenanceTimer = nil; maintenanceTimerDue = nil
+      return
+    }
+    guard let store = try? subscriptionStore() else {
+      maintenancePendingCatalog = true
+      maintenanceTimer?.cancel(); maintenanceTimer = nil; maintenanceTimerDue = nil
+      return
+    }
+    maintenancePendingCatalog = false
+    guard !store.runtimeReconciliationRequired,
           let due = [store.nextRefreshDate(), store.routing.nextManagedDate(), store.routing.nextGeofileDate()]
             .compactMap({ $0 }).min() else {
       maintenanceTimer?.cancel(); maintenanceTimer = nil; maintenanceTimerDue = nil
       return
     }
-    if let timer = maintenanceTimer, !timer.isCancelled, maintenanceTimerDue == due { return }
+    if !force, let timer = maintenanceTimer, !timer.isCancelled, maintenanceTimerDue == due { return }
     maintenanceTimer?.cancel()
     maintenanceTimerDue = due
     let delay = max(0, due.timeIntervalSince(maintenanceNow()))
