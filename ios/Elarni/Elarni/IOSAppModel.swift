@@ -60,7 +60,10 @@ final class IOSAppModel {
   @ObservationIgnored private var maintenance: Task<Void, Never>?
   @ObservationIgnored private var trafficTask: Task<Void, Never>?
   @ObservationIgnored private var probeTask: Task<Void, Never>?
-  @ObservationIgnored private let probeStarts = ProbeStartSpacing()
+  @ObservationIgnored let probeStarts = ProbeStartSpacing()
+  @ObservationIgnored var probeNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
+  @ObservationIgnored var probeSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+  @ObservationIgnored var probeReplyOverride: (([String: Any]) async throws -> [String: Any])?
   @ObservationIgnored var foreground = false
   @ObservationIgnored var recovery = AutomationPolicy()
   // Full provider restarts after a lost packet bridge: at most twice in ten minutes, recovery on or off.
@@ -1355,7 +1358,8 @@ final class IOSAppModel {
           case laneReady
         }
         try await withThrowingTaskGroup(of: BulkProbeEvent.self) { group in
-          var lanes = ProbeLanes(eligible, starts: self.probeStarts) { $0.probeKeys }
+          let pacingStore = try? self.catalog()
+          var lanes = ProbeLanes(eligible, starts: self.probeStarts) { self.pacingKeys(for: $0, in: pacingStore) }
           var keys: [String: Set<String>] = [:]
           var running = 0
           var waiting = false
@@ -1467,14 +1471,22 @@ final class IOSAppModel {
     return reply["delay"] as? Int ?? 0
   }
 
+  static func prepareProbePayload(_ payload: [String: Any], operationID: String) -> [String: Any] {
+    var prepare: [String: Any] = ["operationId": operationID, "timeout": payload["timeout"] as? Int ?? 5]
+    if payload["transfer"] as? Bool == true { prepare["transfer"] = true }
+    // A sampled probe's warm-up and samples keep the timeout each; the operation gets their sum.
+    if let samples = payload["samples"] as? Int { prepare["samples"] = samples }
+    // Forward probe mode so libXray budgets doubleModeGap (500 ms) on op.ctx.
+    if let mode = payload["mode"] as? String { prepare["mode"] = mode }
+    return prepare
+  }
+
   /// The core's whole ping reply, which for a trace names the exit.
   func nativeProbeReply(_ payload: [String: Any]) async throws -> [String: Any] {
     guard !probeQuarantined else { throw IOSAppError.busy }
     let operation = UUID().uuidString.lowercased()
-    var prepare: [String: Any] = ["operationId": operation, "timeout": payload["timeout"] as? Int ?? 5]
-    if payload["transfer"] as? Bool == true { prepare["transfer"] = true }
-    // A sampled probe's warm-up and samples keep the timeout each; the operation gets their sum.
-    if let samples = payload["samples"] as? Int { prepare["samples"] = samples }
+    let prepare = Self.prepareProbePayload(payload, operationID: operation)
+    if let override = probeReplyOverride { return try await override(prepare) }
     _ = try NativeAPI.invoke("prepareProbe", prepare)
     defer { _ = try? NativeAPI.invoke("releaseProbe", ["operationId": operation]) }
     var request = payload; request["operationId"] = operation
@@ -1544,7 +1556,7 @@ final class IOSAppModel {
     let timeout = payload["timeout"] as? Int ?? 5
     let samples = payload["samples"] as? Int ?? 0
     func checkDeadline() throws {
-      guard AutomationPolicy.probeFits(now: ProcessInfo.processInfo.systemUptime, deadline: deadline, timeout: timeout, samples: samples) else {
+      guard AutomationPolicy.probeFits(now: probeNow(), deadline: deadline, timeout: timeout, samples: samples) else {
         throw AutomationFailure.deadline
       }
     }
@@ -1639,7 +1651,36 @@ final class IOSAppModel {
   /// An inconclusive check leaves it: the server is as unverified as before, so a retry does not reconnect it.
   @ObservationIgnored private var healthFailureUnverified: Set<String> = []
 
-  private func activeHealth(_ node: ServerNode, expectedPlan: Data? = nil) async throws {
+  func pacingKeys(for node: ServerNode, outbound: [String: Any]? = nil, in store: SubscriptionStore? = nil) -> Set<String> {
+    guard let store = store ?? (try? catalog()) else { return node.probeKeys }
+    if let persisted = store.persistedPacingKeys(nodeID: node.id) { return node.probeKeys.isEmpty ? persisted : node.probeKeys }
+    if let outbound { return store.pacingKeys(nodeID: node.id, outbound: outbound) }
+    if let loaded = try? store.outbound(nodeID: node.id) { return store.pacingKeys(nodeID: node.id, outbound: loaded) }
+    let fallback = store.pacingKeys(nodeID: node.id)
+    return fallback.isEmpty ? node.probeKeys : fallback
+  }
+
+  func spaceProbe(_ node: ServerNode, in store: SubscriptionStore? = nil, deadline: Double? = nil,
+                  budget: Double = 0, validate: (() throws -> Void)? = nil) async throws {
+    let keys = pacingKeys(for: node, in: store)
+    while true {
+      let now = probeNow(), start = max(now, probeStarts.earliestStart(keys))
+      if let deadline, start + budget >= deadline { throw AutomationFailure.deadline }
+      if start <= now {
+        try Task.checkCancellation(); try validate?()
+        probeStarts.started(keys, at: now); return
+      }
+      try await probeSleep(max(0, start - now))
+      try Task.checkCancellation(); try validate?()
+      let after = probeNow()
+      if after <= now {
+        if let deadline, after + budget >= deadline { throw AutomationFailure.deadline }
+        probeStarts.started(keys, at: max(after, start)); return
+      }
+    }
+  }
+
+  func activeHealth(_ node: ServerNode, expectedPlan: Data? = nil) async throws {
     try requireRecoveryPolicy(node)
     // As on macOS and desktop: every target gets its probe before the check is classified.
     var timeouts = 0, verified = 0, invalidTarget = false
@@ -1663,6 +1704,7 @@ final class IOSAppModel {
       order: recoveryOrder(current: node.id), current: node.id, now: ProcessInfo.processInfo.systemUptime).isEmpty
     for target in preferences.automation.targets {
       do {
+        try await spaceProbe(node)
         _ = try await probe(node, mode: "activeProxy", target: target, expectedPlan: expectedPlan)
         healthPassedNode = node.id
         healthFailureUnverified.remove(node.id)
@@ -1691,14 +1733,14 @@ final class IOSAppModel {
       russianEntry: Set(config.russianEntryNodeIDs ?? []))
   }
 
-  private func chooseBeforeConnecting(current: String) async throws -> String {
+  func chooseBeforeConnecting(current: String) async throws -> String {
     let config = preferences.automation
     guard nodes.contains(where: { $0.id == current }),
           config.nodeIDs.contains(current), let target = config.targets.first else { throw IOSAppError.invalidRecovery }
     let store = try catalog()
     let epoch = recovery.epoch
-    let deadline = ProcessInfo.processInfo.systemUptime + 60
-    let round = recovery.round(nodes: config.nodeIDs, current: current, now: ProcessInfo.processInfo.systemUptime)
+    let deadline = probeNow() + 60
+    let round = recovery.round(nodes: config.nodeIDs, current: current, now: probeNow())
     // The probe's warm-up and samples keep their timeout each; one that cannot end by the deadline does not start.
     let budget = AutomationPolicy.probeSeconds(timeout: 5, samples: AutomationPolicy.roundSamples)
     defer { testingIDs = [] }
@@ -1708,16 +1750,14 @@ final class IOSAppModel {
     for id in round {
       try Task.checkCancellation()
       guard foreground, epoch == recovery.epoch else { throw CancellationError() }
-      guard ProcessInfo.processInfo.systemUptime + budget < deadline else { unmeasured = unmeasured ?? id; break }
+      guard probeNow() + budget < deadline else { unmeasured = unmeasured ?? id; break }
       guard let node = nodes.first(where: { $0.id == id }) else { continue }
       recoveryStatus = String(localized: "Comparing allowed servers")
       testingIDs = [id]
       do {
-        let start = max(ProcessInfo.processInfo.systemUptime, probeStarts.earliestStart(node.probeKeys))
-        guard start + budget < deadline else { throw AutomationFailure.deadline }
-        try await Task.sleep(for: .seconds(max(0, start - ProcessInfo.processInfo.systemUptime)))
-        guard foreground, epoch == recovery.epoch else { throw CancellationError() }
-        probeStarts.started(node.probeKeys, at: ProcessInfo.processInfo.systemUptime)
+        try await spaceProbe(node, in: store, deadline: deadline, budget: budget) {
+          guard self.foreground, epoch == self.recovery.epoch else { throw CancellationError() }
+        }
         let result = try await measure(node, mode: "activeProxy", target: target, samples: AutomationPolicy.roundSamples, deadline: deadline)
         try Task.checkCancellation()
         guard foreground, epoch == recovery.epoch else { throw CancellationError() }
@@ -1958,7 +1998,7 @@ final class IOSAppModel {
     let config = preferences.automation
     guard config.enabled, foreground, commands.intent == .connected, !busy, !probeQuarantined,
           let node = selected, config.nodeIDs.contains(node.id) else { return }
-    let now = ProcessInfo.processInfo.systemUptime
+    let now = probeNow()
     guard recovery.online else { recoveryStatus = String(localized: "Waiting for network"); return }
     // A spent episode starts over by itself after a wait, as on the other platforms.
     if recovery.episode.exhausted && recovery.rearmUnattended(now: now, intent: true) { try? saveEpisode() }
@@ -2054,20 +2094,18 @@ final class IOSAppModel {
           if config.policy != .fixed && confirmedFailure {
             for id in self.recovery.recoveryCandidates(policy: config.policy, order: self.recoveryOrder(current: node.id), current: node.id, now: now) {
               guard let candidate = self.nodes.first(where: { $0.id == id }) else { continue }
-              let start = max(ProcessInfo.processInfo.systemUptime, self.probeStarts.earliestStart(candidate.probeKeys))
-              if start + 10 >= deadline { break }
               do {
-                try await Task.sleep(for: .seconds(max(0, start - ProcessInfo.processInfo.systemUptime)))
-                self.probeStarts.started(candidate.probeKeys, at: ProcessInfo.processInfo.systemUptime)
+                try await self.spaceProbe(candidate, deadline: deadline, budget: 10)
                 try self.requireRecoveryPolicy(candidate)
                 try await self.replaceAutomatically(candidate)
-                self.recovery.switched(now: ProcessInfo.processInfo.systemUptime)
-                self.recovery.healthy(now: ProcessInfo.processInfo.systemUptime, jitter: 0)
+                self.recovery.switched(now: self.probeNow())
+                self.recovery.healthy(now: self.probeNow(), jitter: 0)
                 self.recoveryStatus = String(localized: "Recovered"); try self.saveEpisode(); return
               } catch is CancellationError { throw CancellationError() }
+              catch AutomationFailure.deadline { break }
               catch {
                 if self.store?.runtimeReconciliationRequired == true { self.recovery.expireEpisode(); try self.saveEpisode(); self.recoveryStatus = String(localized: "Recovery stopped. Disconnect to reconcile the previous connection."); return }
-                self.recovery.reject(node: candidate.id, transient: true, now: ProcessInfo.processInfo.systemUptime)
+                self.recovery.reject(node: candidate.id, transient: true, now: self.probeNow())
               }
             }
           }

@@ -59,18 +59,25 @@ extension _ProxyProbes on DesktopProxy {
     if (id is! String || catalog.node(id)['format'] != 'xrayProfile')
       throw desktopError('invalid_profile');
     final timeout = args['timeout']! as int;
-    // A sampled probe's warm-up and each sample keep the timeout; the core
-    // bounds the whole probe by their sum.
-    final budget = DesktopAutomation.probeSeconds(
-      timeout,
-      args['samples'] as int? ?? 0,
-    );
+    // A transfer check (N9-01) instead of a latency probe: its answer is a
+    // verdict, whatever the bytes did.
+    final transfer = args['transfer'] == true;
+    // A sampled probe's warm-up and each sample keep the timeout; double mode
+    // without samples adds its 500 ms inter-dial gap. Direct TCP/ICMP stay at
+    // strict [timeout].
+    final limit = !transfer && protocol != 'tcp' && protocol != 'icmp'
+        ? DesktopAutomation.probeLimit(
+            timeout,
+            args['samples'] as int? ?? 0,
+            mode: args['mode'] as String? ?? 'default',
+          )
+        : Duration(seconds: timeout);
     final active =
         _state == 'connected' &&
         id == catalog.selected &&
         {'proxy', 'activeProxy'}.contains(protocol);
     void fits() {
-      if (deadline != null && _now + budget > deadline)
+      if (deadline != null && _now + limit.inMilliseconds / 1000 > deadline)
         throw desktopError('deadline');
     }
 
@@ -99,9 +106,9 @@ extension _ProxyProbes on DesktopProxy {
       }
     }
     final clock = Stopwatch()..start();
-    Duration timeLeft() {
+    Duration timeLeft({Duration grace = Duration.zero}) {
       _checkGeneration(generation);
-      final remaining = Duration(seconds: budget) - clock.elapsed;
+      final remaining = limit + grace - clock.elapsed;
       if (remaining <= Duration.zero) throw desktopError('ping_failed');
       return remaining;
     }
@@ -112,9 +119,6 @@ extension _ProxyProbes on DesktopProxy {
         catalog.settings.xrayTunEnabled)
       throw desktopError('unavailableProbePath');
     int? reserved;
-    // A transfer check (N9-01) instead of a latency probe: its answer is a
-    // verdict, whatever the bytes did.
-    final transfer = args['transfer'] == true;
     try {
       int latency;
       Object? exit, verdict, transferBytes;
@@ -234,11 +238,14 @@ extension _ProxyProbes on DesktopProxy {
         // Pacing, the port and the config took their time.
         fits();
         // Automatic probes keep their whole timeout for the core, which ends
-        // them itself; the margin only bounds a hung core.
+        // them itself; the margin only bounds a hung core. Manual ping
+        // subprocesses get a short flush grace past Go's ProbeLimit.
         final response = await _native(
           'ping',
           payload,
-          timeout: automatic ? Duration(seconds: budget + 5) : timeLeft(),
+          timeout: automatic
+              ? limit + const Duration(seconds: 5)
+              : timeLeft(grace: const Duration(milliseconds: 250)),
         );
         latency = response['delay']! as int;
         if (latency < 0) throw desktopError('ping_failed');

@@ -742,12 +742,19 @@ extension _HomeController on _ElarniHomeState {
           });
         }
         final bound = _pingTimeout.clamp(5, 7);
+        final isProxy =
+            _pingProtocol == 'proxy' || _pingProtocol == 'activeProxy';
+        final bulkTimeout = isProxy && _pingMode == 'double'
+            ? Duration(seconds: max(7, bound + 1))
+            : isProxy && bound == 7
+            ? const Duration(seconds: 7, milliseconds: 500)
+            : const Duration(seconds: 7);
         final watch = Stopwatch()..start();
         try {
           final result = await _measureNode(
             nodeId,
             timeout: bound,
-          ).timeout(const Duration(seconds: 7));
+          ).timeout(bulkTimeout);
           if (mounted && run == _pingRun) {
             _set(() {
               _pingResults[nodeId] = result;

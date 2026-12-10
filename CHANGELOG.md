@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Probes: preserve the 500 ms double-mode inter-dial gap across iOS `prepareProbe` and Windows/Linux `DesktopProxy` and bulk-test timeouts, share one `ProbeStartSpacing` ledger across macOS and iOS active health checks, recovery rounds, and manual probes, fall back to outbound address+SNI pacing keys for legacy iOS profiles, and recheck iOS probe deadlines after spacing sleeps before stamping `probeStarts`.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

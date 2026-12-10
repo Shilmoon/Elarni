@@ -23,6 +23,8 @@ final class TunnelMethodChannel {
   static weak var shared: TunnelMethodChannel?
   var automation = AutomationPolicy()
   var automationConfiguration = AutomationConfiguration()
+  /// Shared pacing ledger across active health checks, recovery/optimization rounds, and manual probes.
+  let probeStarts = ProbeStartSpacing()
   /// Test hook for standalone CLI checks without a bundled elarni-core executable.
   var validatePlanOverride: ((Data) async throws -> Void)?
   /// Test hook overriding the link confirmation sheet when running without NSApp.

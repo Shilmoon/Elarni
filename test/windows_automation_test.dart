@@ -43,6 +43,10 @@ void main() {
       expect(DesktopAutomation.probeSeconds(5, 0), 5);
       expect(DesktopAutomation.probeSeconds(5, 3), 20);
       expect(DesktopAutomation.probeSeconds(2, 3), 8);
+      expect(DesktopAutomation.probeLimit(5, 0), const Duration(seconds: 5));
+      expect(DesktopAutomation.probeLimit(5, 0, mode: 'double'), const Duration(seconds: 5, milliseconds: 500));
+      expect(DesktopAutomation.probeLimit(5, 3, mode: 'double'), const Duration(seconds: 20));
+      expect(DesktopAutomation.probeLimit(5, 0, mode: 'keepalive'), const Duration(seconds: 5));
       expect(DesktopAutomation.sampledProbeFits(40, 60, 5), true);
       expect(DesktopAutomation.sampledProbeFits(40.5, 60, 5), false);
       // Five seconds left fit a single probe, never a sampled one.
