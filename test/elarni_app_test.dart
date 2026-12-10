@@ -3189,6 +3189,126 @@ void main() {
     expect(find.textContaining('Let desktop apps'), findsNothing);
   });
 
+  Future<void> openTrustedWiFi(WidgetTester tester) async {
+    await openSettings(tester);
+    final edit = find.descendant(
+      of: find.widgetWithText(ElarniSelectTile, 'Trusted Wi-Fi networks'),
+      matching: find.text('Edit'),
+    );
+    await reveal(tester, edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+  }
+
+  String trustedWiFiField(WidgetTester tester) =>
+      tester.widget<TextField>(find.byType(TextField).last).controller!.text;
+  final trustButton = find.widgetWithText(OutlinedButton, 'Trust');
+  const notTrustedHere = 'Not trusted. The VPN connects here.';
+  const trustedHere = 'Trusted. The VPN stays as it is here.';
+
+  testWidgets('the trusted Wi-Fi editor trusts the joined network', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        connectOnUntrustedWiFi: true,
+        trustedWiFiNetworks: ['Home'],
+      )
+      ..currentWiFiReply = () async => {'name': 'Cafe', 'denied': false};
+    await pumpApp(tester, control, windows: true);
+    await openTrustedWiFi(tester);
+    expect(find.text('Connected now'), findsOneWidget);
+    expect(find.text('Cafe'), findsOneWidget);
+    expect(find.text(notTrustedHere), findsOneWidget);
+    await tester.tap(trustButton);
+    await tester.pumpAndSettle();
+    expect(trustedWiFiField(tester), 'Home\nCafe');
+    expect(find.text(trustedHere), findsOneWidget);
+    expect(trustButton, findsNothing);
+    expect(control.settings.trustedWiFiNetworks, [
+      'Home',
+    ], reason: 'Nothing is saved until Save');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(control.settings.trustedWiFiNetworks, ['Home', 'Cafe']);
+    expect(control.currentWiFiCalls, 1);
+  });
+
+  testWidgets('the trusted Wi-Fi editor follows the field as it is edited', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        connectOnUntrustedWiFi: true,
+        trustedWiFiNetworks: ['Home', 'Cafe'],
+      )
+      ..currentWiFiReply = () async => {'name': 'Cafe', 'denied': false};
+    await pumpApp(tester, control, linux: true);
+    await openTrustedWiFi(tester);
+    expect(find.text('Cafe'), findsOneWidget);
+    expect(find.text(trustedHere), findsOneWidget);
+    expect(trustButton, findsNothing);
+    await tester.enterText(find.byType(TextField).last, 'Home\n Cafe ');
+    await tester.pump();
+    expect(find.text(trustedHere), findsOneWidget, reason: 'Lines are trimmed');
+    await tester.enterText(find.byType(TextField).last, 'Home\n');
+    await tester.pump();
+    expect(find.text(notTrustedHere), findsOneWidget);
+    await tester.tap(trustButton);
+    await tester.pump();
+    expect(trustedWiFiField(tester), 'Home\nCafe');
+    expect(find.text(trustedHere), findsOneWidget);
+  });
+
+  testWidgets(
+    'the trusted Wi-Fi editor shows no joined network without a name',
+    (tester) async {
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(connectOnUntrustedWiFi: true);
+      await pumpApp(tester, control, windows: true);
+      final pending = Completer<Map<String, Object?>>();
+      for (final reply in <Future<Map<String, Object?>> Function()>[
+        // Wired or mobile, a name the system keeps from Elarni, a failed read.
+        () async => {'name': null, 'denied': false},
+        () async => {'name': null, 'denied': true},
+        () async => throw PlatformException(code: 'unsupported_method'),
+        () => pending.future,
+      ]) {
+        control.currentWiFiReply = reply;
+        await openTrustedWiFi(tester);
+        expect(find.text('Trusted Wi-Fi networks'), findsWidgets);
+        expect(find.text('Connected now'), findsNothing);
+        expect(trustButton, findsNothing);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      }
+      // A reading that comes after the editor closed is dropped.
+      pending.complete({'name': 'Cafe', 'denied': false});
+      await tester.pumpAndSettle();
+      expect(find.text('Connected now'), findsNothing);
+      expect(control.currentWiFiCalls, 4);
+      control.currentWiFiReply = () async => {'name': null, 'denied': false};
+      await openTrustedWiFi(tester);
+      await tester.enterText(find.byType(TextField).last, 'Office');
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(control.settings.trustedWiFiNetworks, ['Office']);
+    },
+  );
+
+  testWidgets('macOS does not ask the desktop core for the joined network', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(connectOnUntrustedWiFi: true)
+      ..currentWiFiReply = () async => {'name': 'Cafe', 'denied': false};
+    await pumpApp(tester, control);
+    await openTrustedWiFi(tester);
+    expect(find.byType(TextField), findsWidgets);
+    expect(find.text('Connected now'), findsNothing);
+    expect(control.currentWiFiCalls, 0);
+  });
+
   testWidgets('macOS offers Connect on untrusted Wi-Fi through On Demand', (
     tester,
   ) async {

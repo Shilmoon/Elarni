@@ -3801,6 +3801,18 @@ class AppLocalizationsRu extends AppLocalizations {
   String get oneNetworkPerLine => 'Одно имя сети на строку';
 
   @override
+  String get wifiConnectedNow => 'Подключена сейчас';
+
+  @override
+  String get trustWifi => 'Доверять';
+
+  @override
+  String get wifiNotTrustedHere => 'Недоверенная. VPN здесь подключается.';
+
+  @override
+  String get wifiTrustedHere => 'Доверенная. VPN здесь остаётся как есть.';
+
+  @override
   String get oneCidrPerLine => 'Один CIDR на строку';
 
   @override

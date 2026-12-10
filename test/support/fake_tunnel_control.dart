@@ -230,6 +230,19 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return storageStatusValue;
   }
 
+  /// The desktop core's reading of the joined Wi-Fi network: none by default.
+  Future<Map<String, Object?>> Function() currentWiFiReply = () async => const {
+    'name': null,
+    'denied': false,
+  };
+  int currentWiFiCalls = 0;
+
+  @override
+  Future<Map<String, Object?>> currentWiFi() {
+    currentWiFiCalls++;
+    return currentWiFiReply();
+  }
+
   @override
   Future<Map<String, Object?>> resetStorage() async {
     resetStorageCalls++;

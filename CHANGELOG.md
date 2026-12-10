@@ -19,6 +19,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Added
 
 - macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
+- Windows and Linux: the Trusted Wi-Fi networks editor shows the network this computer has joined ("Connected now") and whether it is trusted, with a Trust button that adds it to the list.
 
 ### Fixed
 

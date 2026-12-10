@@ -738,6 +738,64 @@ extension _HomeEditors on _ElarniHomeState {
       text: _settings.trustedWiFiNetworks.join('\n'),
     );
     String? error;
+    // Windows and Linux read the joined network's name; the dialog opens
+    // without waiting, and a failed or late reading shows nothing.
+    final joined = widget.desktopCore
+        ? widget.tunnelControl.currentWiFi().then<String?>(
+            (reading) => switch (reading) {
+              {'name': final String name, 'denied': false}
+                  when name.isNotEmpty =>
+                name,
+              _ => null,
+            },
+            onError: (Object _) => null,
+          )
+        : null;
+    void trust(String name) {
+      final text = controller.text;
+      final lines = text.isEmpty || text.endsWith('\n') ? text : '$text\n';
+      controller.value = TextEditingValue(
+        text: '$lines$name',
+        selection: TextSelection.collapsed(offset: lines.length + name.length),
+      );
+    }
+
+    Widget joinedNetwork(BuildContext context, String name) =>
+        ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) {
+            final trusted = controller.text
+                .split('\n')
+                .any((line) => line.trim() == name);
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  l10n.wifiConnectedNow,
+                  style: elarniFieldLabelStyle(context),
+                ),
+                const SizedBox(height: elarniFieldLabelGap),
+                // A plain ListTile: the scrollable AlertDialog measures its
+                // content's intrinsic size, which a LayoutBuilder cannot give.
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(name),
+                  subtitle: Text(
+                    trusted ? l10n.wifiTrustedHere : l10n.wifiNotTrustedHere,
+                  ),
+                  onTap: trusted ? null : () => trust(name),
+                  trailing: trusted
+                      ? const SizedBox.shrink()
+                      : OutlinedButton(
+                          onPressed: () => trust(name),
+                          child: Text(l10n.trustWifi),
+                        ),
+                ),
+                const SizedBox(height: 12),
+              ],
+            );
+          },
+        );
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -747,18 +805,32 @@ extension _HomeEditors on _ElarniHomeState {
           scrollable: true,
           content: SizedBox(
             width: 460,
-            child: Semantics(
-              label: l10n.trustedWifiNetworks,
-              child: TextField(
-                controller: controller,
-                minLines: 6,
-                maxLines: 12,
-                decoration: InputDecoration(
-                  hintText: l10n.oneNetworkPerLine,
-                  errorText: error,
-                  errorMaxLines: 4,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (joined != null)
+                  FutureBuilder<String?>(
+                    future: joined,
+                    builder: (context, reading) => switch (reading.data) {
+                      final name? => joinedNetwork(context, name),
+                      null => const SizedBox.shrink(),
+                    },
+                  ),
+                Semantics(
+                  label: l10n.trustedWifiNetworks,
+                  child: TextField(
+                    controller: controller,
+                    minLines: 6,
+                    maxLines: 12,
+                    decoration: InputDecoration(
+                      hintText: l10n.oneNetworkPerLine,
+                      errorText: error,
+                      errorMaxLines: 4,
+                    ),
+                  ),
                 ),
-              ),
+              ],
             ),
           ),
           actions: <Widget>[
