@@ -684,6 +684,9 @@ void main() {
     SystemProxySession? systemProxy,
     Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
     List<Map<String, Object?>> endpoints = const [],
+    List<Map<String, Object?>> Function(String? nodeId)? endpointsFor,
+    bool xrayTunEnabled = false,
+    Map<String, Object?>? dns,
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -704,7 +707,7 @@ void main() {
     });
     catalog.data['selectedNodeId'] = 'node-a';
     catalog.data['settings'] = catalog.settings
-        .copyWith(xrayTunEnabled: false, socksPort: socksPort, httpPort: httpPort ?? catalog.settings.httpPort, httpInboundEnabled: httpPort != null, systemProxyEnabled: httpPort != null)
+        .copyWith(xrayTunEnabled: xrayTunEnabled, socksPort: socksPort, httpPort: httpPort ?? catalog.settings.httpPort, httpInboundEnabled: httpPort != null, systemProxyEnabled: httpPort != null)
         .toMap();
     var committed = copyCatalog(catalog.data), revision = 1;
     final proxy = DesktopProxy(
@@ -727,11 +730,16 @@ void main() {
         'compileTunnel' || 'compileProfile' => {
           'configUtf8': jsonEncode({
             'elarniTestNode': payload['nodeId'],
+            if (dns != null) 'dns': dns,
             'inbounds': [{'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort}],
             'outbounds': [{'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}}],
           }),
         },
-        'profileEndpoints' => {'endpoints': endpoints},
+        'profileEndpoints' => {
+          'endpoints': endpointsFor != null
+              ? endpointsFor((payload['config'] as Map?)?['elarniTestNode'] as String?)
+              : endpoints,
+        },
         'digests' => {for (final id in (payload['nodeIds'] as List).cast<String>()) id: '$id-off'},
         'prepareConfig' => {'config': payload['config']},
         _ => {},
@@ -740,7 +748,7 @@ void main() {
         late final _FakeSessionProcess proc;
         return proc = _FakeSessionProcess((request) async {
           final method = request['method'] as String;
-          if (method == 'runXrayFromJson') {
+          if (method == 'runXrayFromJson' || method == 'runVPN') {
             runtimeProcess = proc;
             activeNode = (jsonDecode(catalogMap(request['payload'])['configJSON']! as String) as Map)['elarniTestNode'] as String?;
             socksServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, socksPort);
@@ -750,9 +758,12 @@ void main() {
             }));
             return {'success': true, 'data': {}};
           }
+          if (const {'stopVPN', 'staleVPNGuard', 'otherVPNNames', 'otherVPNs'}.contains(method)) {
+            return {'success': true, 'data': {'stale': false, 'names': const [], 'vpns': const []}};
+          }
           if (method == 'validateConfig') return {'success': true, 'data': {'valid': true}};
           return onCore(request, proc);
-        }, keepOpen: (r) => r['method'] == 'runXrayFromJson');
+        }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN'}.contains(r['method']));
       },
     );
     addTearDown(() async { await proxy.dispose(); await socksServer?.close(); await httpServer?.close(); });
@@ -942,6 +953,53 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 1200));
     releaseOp.complete(); await Future.wait(batch); await Future<void>.delayed(const Duration(milliseconds: 100));
     expect(manualStarted, 0);
+  });
+
+  test('transfer check preempts manual probe preparation DNS workers before lookup releases', () async {
+    for (final stalledMethod in ['lookupHost', 'profileHostMappings']) {
+      final workerEntered = Completer<void>(), releaseWorker = Completer<void>(), transferSeen = Completer<void>();
+      var workerKilled = false;
+      final fixture = await connectedProxy(
+        xrayTunEnabled: true,
+        dns: stalledMethod == 'profileHostMappings' ? {'hosts': {'other.test': '1.2.3.4'}} : null,
+        livenessTargets: const [],
+        transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
+        transferDelay: const Duration(milliseconds: 400),
+        endpointsFor: (nodeId) => nodeId == 'node-b'
+            ? [{'physical': true, 'host': 'probe.example.test', 'port': 443, 'addressPath': '/outbounds/0/settings/servers/0/address'}]
+            : const [],
+        onCore: (request, proc) async {
+          final method = request['method'] as String;
+          final payload = catalogMap(request['payload'] ?? {});
+          if (method == stalledMethod) {
+            if (!workerEntered.isCompleted) workerEntered.complete();
+            unawaited(proc.exitCode.then((_) {
+              if (!releaseWorker.isCompleted) workerKilled = true;
+            }));
+            await Future.any([releaseWorker.future, proc.exitCode]);
+            return {'success': true, 'data': stalledMethod == 'lookupHost' ? {'addresses': ['203.0.113.10']} : {}};
+          }
+          if (payload['transfer'] == true && !transferSeen.isCompleted) transferSeen.complete();
+          return {'success': true, 'data': {'delay': 5, 'verdict': 'ok'}};
+        },
+      );
+      await fixture.proxy.request('connect');
+      final cancelled = throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'));
+      final probe = expectLater(
+        fixture.proxy.request('pingNode', {
+          'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 15,
+          'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default',
+        }),
+        cancelled,
+      );
+      await workerEntered.future.timeout(const Duration(seconds: 3));
+      await transferSeen.future.timeout(const Duration(seconds: 4));
+      expect(releaseWorker.isCompleted, isFalse);
+      await probe;
+      expect(workerKilled, isTrue);
+      releaseWorker.complete();
+      await fixture.proxy.dispose();
+    }
   });
 }
 

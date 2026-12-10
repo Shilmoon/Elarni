@@ -123,7 +123,11 @@ extension _ProxyProbes on DesktopProxy {
       Object? exit, verdict, transferBytes;
       List<int>? delays;
       if (protocol == 'tcp' || protocol == 'icmp') {
-        final (:endpoint, :mapping) = await _probeTarget(catalog, id);
+        final (:endpoint, :mapping) = await _probeTarget(
+          catalog,
+          id,
+          manualProbe: manualProbe,
+        );
         if (protocol == 'tcp' && endpoint['supportsTcpProbe'] != true) {
           throw PlatformException(
             code: 'unsupported_ping_method',
@@ -156,7 +160,12 @@ extension _ProxyProbes on DesktopProxy {
             );
           }
         } else {
-          latency = await _icmp(addresses.first, timeout, generation);
+          latency = await _icmp(
+            addresses.first,
+            timeout,
+            generation,
+            manualProbe,
+          );
         }
       } else {
         final payload = <String, Object?>{
@@ -226,7 +235,11 @@ extension _ProxyProbes on DesktopProxy {
                 .toMap(),
           });
           payload.addAll(DesktopProxy._runtimeAssets(probe));
-          payload['configJSON'] = await _prepareConfig(probe, probe.node(id));
+          payload['configJSON'] = await _prepareConfig(
+            probe,
+            probe.node(id),
+            manualProbe: manualProbe,
+          );
           payload['proxy'] = 'socks5://$username:$password@127.0.0.1:$port';
         }
         _checkGeneration(generation, manualProbe);
@@ -299,14 +312,17 @@ extension _ProxyProbes on DesktopProxy {
   Future<int> _icmp(
     InternetAddress address,
     int timeout,
-    int generation,
-  ) async {
+    int generation, [
+    int? manualProbe,
+  ]) async {
     if (Platform.isLinux) {
-      final result = await _native('pingICMP', {
-        'address': address.address,
-        'timeout': timeout,
-      }, timeout: Duration(seconds: timeout + 5));
-      _checkGeneration(generation);
+      final result = await _native(
+        'pingICMP',
+        {'address': address.address, 'timeout': timeout},
+        timeout: Duration(seconds: timeout + 5),
+        manualProbe: manualProbe,
+      );
+      _checkGeneration(generation, manualProbe);
       return result['milliseconds']! as int;
     }
     if (!Platform.isWindows) throw desktopError('unsupported_operation');
@@ -325,18 +341,22 @@ extension _ProxyProbes on DesktopProxy {
       '-EncodedCommand',
       base64Encode(encoded.buffer.asUint8List()),
     ]);
+    void cancelProbe() => process.kill();
     _workers.add(process);
+    if (manualProbe != null) _manualProbeCancels.add(cancelProbe);
     try {
-      _checkGeneration(generation);
+      _checkGeneration(generation, manualProbe);
       final output = process.stdout.transform(utf8.decoder).join();
       unawaited(process.stderr.drain<void>());
       final code = await process.exitCode.timeout(
         Duration(seconds: timeout + 5),
       );
+      _checkGeneration(generation, manualProbe);
       if (code != 0) throw desktopError('ping_failed');
       return int.parse((await output).trim());
     } finally {
       _workers.remove(process);
+      if (manualProbe != null) _manualProbeCancels.remove(cancelProbe);
       process.kill();
     }
   }
@@ -347,8 +367,9 @@ extension _ProxyProbes on DesktopProxy {
   // server once, not on each run.
   Future<({CatalogMap endpoint, Future<Map?> mapping})> _probeTarget(
     DesktopCatalog catalog,
-    String id,
-  ) {
+    String id, {
+    int? manualProbe,
+  }) {
     final node = catalog.node(id);
     final revision = node['configurationRevision'] ?? id;
     final known = _probeTargets[id];
@@ -369,6 +390,7 @@ extension _ProxyProbes on DesktopProxy {
         config,
         [endpoint],
         assets: DesktopProxy._runtimeAssets(catalog, nodeId: id),
+        manualProbe: manualProbe,
       ).then((mappings) => mappings[endpoint['host']] as Map?);
       // Whoever awaits it gets the failure; the next probe tries again.
       mapping.then((_) {}, onError: forget);
@@ -541,6 +563,7 @@ extension _ProxyProbes on DesktopProxy {
     List<CatalogMap> endpoints, {
     CatalogMap assets = const {},
     bool Function(CatalogMap endpoint)? optional,
+    int? manualProbe,
   }) async {
     final outbounds = config['outbounds'] as List? ?? const [];
     final sets = switch (config['elarniRuleSets']) {
@@ -567,13 +590,20 @@ extension _ProxyProbes on DesktopProxy {
         () async {
           final allOptional = optional != null && its.every(optional);
           try {
-            final mappings = await _hostMappings(section, its, assets: assets);
+            final mappings = await _hostMappings(
+              section,
+              its,
+              assets: assets,
+              manualProbe: manualProbe,
+            );
             for (final endpoint in its) {
               if (mappings[endpoint['host']] case final Map mapping)
                 found[endpoint['addressPath']! as String] = mapping;
             }
           } on Object {
-            if (!allOptional) rethrow;
+            if (!allOptional ||
+                (manualProbe != null && _manualProbeGeneration != manualProbe))
+              rethrow;
             for (final endpoint in its) {
               failed.add(endpoint['addressPath']! as String);
             }
@@ -587,6 +617,7 @@ extension _ProxyProbes on DesktopProxy {
     String config,
     List<CatalogMap> endpoints, {
     CatalogMap assets = const {},
+    int? manualProbe,
   }) {
     final hosts = endpoints
         .map((e) => e['host']! as String)
@@ -599,7 +630,7 @@ extension _ProxyProbes on DesktopProxy {
             'configJSON': config,
             'hosts': hosts,
             ...assets,
-          });
+          }, manualProbe: manualProbe);
   }
 
   // Skips a core launch only where the core would return no mappings: null or
