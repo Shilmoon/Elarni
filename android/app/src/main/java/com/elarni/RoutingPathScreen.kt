@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -124,7 +125,7 @@ internal fun actionName(action: PathAction) = when (action) {
     Row(modifier.background(colors.first, RoundedCornerShape(50)).padding(start = if (icon == null) 8.dp else 7.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) { RouteIcon(icon, color = colors.second, iconSize = 12.dp); Spacer(Modifier.width(4.dp)) }
-        Text(label, color = colors.second, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, color = colors.second, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 @Composable internal fun Outcome(action: PathAction, compact: Boolean = false) =
@@ -209,18 +210,19 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
     }
 }
 
-/** A row of the path: [tag] in a column of its own beside [chips]. */
-@Composable private fun Lane(tag: @Composable () -> Unit, chips: List<ChipSpec>, dim: Boolean, testTag: String, more: (Int) -> String = { trPlural(R.plurals.routing_more_rules, it, it) }) {
+/** A row of the path: [tag] in a column of its own, at most [tagMax] wide, beside [chips]. */
+@Composable private fun Lane(tag: @Composable () -> Unit, chips: List<ChipSpec>, dim: Boolean, testTag: String, tagMax: Dp = Dp.Unspecified,
+    more: (Int) -> String = { trPlural(R.plurals.routing_more_rules, it, it) }) {
     val alpha by animateFloatAsState(if (dim) FADED else 1f, label = "lane")
     Row(Modifier.fillMaxWidth().testTag(testTag).semantics { routingDimmed = dim }.alpha(alpha).padding(vertical = 6.dp)) {
-        Box(Modifier.widthIn(min = 84.dp).padding(end = 8.dp, top = 2.dp)) { tag() }
+        Box(Modifier.widthIn(min = 84.dp, max = tagMax).padding(end = 8.dp, top = 2.dp)) { tag() }
         Box(Modifier.weight(1f)) { ChipRows(chips, more, moreKey = "$testTag-more") }
     }
 }
 
-/** One check of the path: its number, and a card that opens its editor. [number] null leaves the number's place empty. */
+/** One check of the path: its number, and a card that opens its editor. [number] null leaves the number's place empty; [badge] follows the title. */
 @Composable private fun PathStep(number: Int?, title: String, testTag: String, stop: Boolean = false, dim: Boolean = false, subtitle: String? = null,
-    trailing: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit = {}) {
+    badge: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit = {}) {
     val scheme = MaterialTheme.colorScheme
     val alpha by animateFloatAsState(if (dim) FADED else 1f, label = "step")
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, bottom = 10.dp).testTag(testTag).semantics { routingDimmed = dim }.alpha(alpha),
@@ -234,6 +236,7 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                badge?.invoke()
                 if (subtitle != null) Text(subtitle, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 else Spacer(Modifier.weight(1f))
                 trailing?.invoke()
@@ -430,23 +433,55 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             PathStep(1, tr(R.string.network_routes), "routing-step-network", stop = step == 1, dim = step != null && step != 1,
                 onClick = { navigate("settingsEditor", "Apps & routes") }) { NetworkRoutes(settings) }
         }
+        // The Apps list is in use: step 2 sorts the listed apps by where they go, and a row after it says which go on to the rules.
+        val appList = apps.tun && apps.listed
         item(key = "apps") {
+            val scheme = MaterialTheme.colorScheme
             // The app the check names is marked in it.
             PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = step != null && step != 2 && found.app == null,
+                badge = if (!appList) null else {{
+                    PathTag("${tr(if (apps.mode == "bypass") R.string.per_app_bypass_selected else R.string.per_app_only_selected)} · ${formatted(apps.processes.size)}",
+                        scheme.primary.copy(alpha = 0.16f) to scheme.primary, modifier = Modifier.testTag("routing-apps-mode"))
+                }},
                 onClick = { navigate("perApp", "") }) {
                 when {
                     !apps.tun -> Subtle(tr(R.string.per_app_turn_on_system_vpn_first))
                     !apps.listed -> Subtle(tr(R.string.per_app_all_follow_rules))
                     else -> {
                         val others = step == 2 && found.app == null
-                        val neutral = MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface
-                        Lane({ PathTag(tr(if (apps.mode == "bypass") R.string.per_app_bypass_selected else R.string.per_app_only_selected), neutral) },
-                            apps.processes.map { ChipSpec("app:$it", label(it), targetLabel(apps.target(it)), ring = it == found?.app) } +
-                                ChipSpec("other-apps", tr(R.string.other_apps), targetLabel(if (apps.mode == "bypass") "routing" else "direct"), ring = others, tail = true),
-                            dim = false, testTag = "routing-lane-apps") { trPlural(R.plurals.routing_more_apps, it, it) }
+                        val neutral = scheme.surfaceContainerHighest to scheme.onSurface
+                        // One lane per target; the last one holds the apps outside the list.
+                        apps.lanes().forEachIndexed { index, lane ->
+                            if (index > 0) HorizontalDivider(color = scheme.outlineVariant)
+                            Lane({ if (lane.target == "routing") PathTag(tr(R.string.routing_by_rules), neutral) else TargetTag(lane.target) },
+                                lane.apps.map { ChipSpec("app:$it", label(it), ring = it == found?.app) } +
+                                    listOfNotNull(if (lane.others) ChipSpec("other-apps", tr(R.string.all_other_apps), ring = others, tail = true) else null),
+                                dim = false, testTag = "routing-lane-apps-$index", tagMax = 160.dp) { trPlural(R.plurals.routing_more_apps, it, it) }
+                        }
                     }
                 }
             }
+        }
+        if (appList) item(key = "fork") {
+            val scheme = MaterialTheme.colorScheme
+            val dim = step == 1 || step == 2
+            val alpha by animateFloatAsState(if (dim) FADED else 1f, label = "fork")
+            fun names(list: List<String>) = list.joinToString(", ", transform = ::label)
+            // Only selected: the listed apps that follow the rules go on. Bypass selected: every app but the listed ones with a target of their own.
+            val (lead, rest) = if (apps.mode == "proxyOnly") apps.followers.let { followers -> when {
+                followers.isEmpty() -> tr(R.string.routing_fork_none) to null
+                followers.size <= 3 -> trPlural(R.plurals.routing_fork_only, followers.size, names(followers)) to tr(R.string.routing_fork_only_rest)
+                else -> trPlural(R.plurals.routing_fork_only_count, followers.size, followers.size) to tr(R.string.routing_fork_only_rest)
+            } } else apps.leavers.let { leavers -> when {
+                leavers.isEmpty() -> tr(R.string.routing_fork_all) to null
+                leavers.size <= 3 -> tr(R.string.routing_fork_except, names(leavers)) to null
+                else -> trPlural(R.plurals.routing_fork_except_count, leavers.size, leavers.size) to null
+            } }
+            Text(buildAnnotatedString { append(lead); rest?.let { withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append(" $it") } } },
+                Modifier.padding(start = (12 + 26 + 10).dp, end = 16.dp, bottom = 10.dp).fillMaxWidth().testTag("routing-apps-fork").semantics { routingDimmed = dim }.alpha(alpha)
+                    .border(1.dp, scheme.primary.copy(alpha = 0.45f), RoundedCornerShape(12.dp)).background(scheme.primary.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                color = scheme.onSurface, style = MaterialTheme.typography.bodySmall)
         }
         item(key = "rules") {
             PathStep(3, tr(R.string.routing_step_rules), "routing-step-rules", stop = step == 3, dim = step != null && step != 3,

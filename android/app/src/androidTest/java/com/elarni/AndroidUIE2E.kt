@@ -2215,7 +2215,7 @@ class AndroidUIE2E {
         // A step's card opens its editor, so TalkBack reads it as one control: its lanes and chips are in the unmerged tree.
         fun inner(tag: String) = ui.onNodeWithTag(tag, useUnmergedTree = true)
         fun scroll(tag: String) {
-            val item = when { tag.startsWith("routing-chip:app:") -> "routing-step-apps"; tag.startsWith("routing-lane-") || tag.startsWith("routing-chip:") -> "routing-step-rules"; else -> tag }
+            val item = when { tag.startsWith("routing-chip:app:") || tag.startsWith("routing-lane-apps-") -> "routing-step-apps"; tag.startsWith("routing-lane-") || tag.startsWith("routing-chip:") -> "routing-step-rules"; else -> tag }
             ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag(item))
         }
         fun flag(key: androidx.compose.ui.semantics.SemanticsPropertyKey<Boolean>, tag: String): Boolean {
@@ -2246,6 +2246,10 @@ class AndroidUIE2E {
         scroll("routing-step-other")
         ui.onNode(hasText("Proxy") and hasAnyAncestor(hasTestTag("routing-step-other")), useUnmergedTree = true).assertExists()
         assertFalse(steps.any(::dimmed))
+        // Bypass selected sends Settings directly: every other app goes on to the rules. The app names load off the main thread.
+        scroll("routing-apps-fork")
+        ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("routing-apps-fork") and hasText("All apps go on, except Settings.")).fetchSemanticsNodes().isNotEmpty() }
+        node("routing-apps-fork").assertExists().assert(hasText("All apps go on, except Settings."))
         top(); capture("routing-path-en")
 
         // A site the Direct group takes: one answer, at step 3, by its rule; the rule is ringed, the rest of the path dims.

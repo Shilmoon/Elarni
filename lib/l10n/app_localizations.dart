@@ -1520,6 +1520,60 @@ abstract class AppLocalizations {
   /// **'All apps follow the rules below.'**
   String get perAppAllFollowRules;
 
+  /// Tag of the Routing page's Apps step row whose apps go on to the rules.
+  ///
+  /// In en, this message translates to:
+  /// **'By the rules'**
+  String get routingByRules;
+
+  /// Last chip of the Routing page's Apps step: every app the Apps list does not name.
+  ///
+  /// In en, this message translates to:
+  /// **'All other apps'**
+  String get allOtherApps;
+
+  /// Between the Apps and Rules steps in Only selected mode: the listed apps that go on to the rules, by name; count is how many.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{Only {apps} goes on.} other{Only {apps} go on.}}'**
+  String routingForkOnly(int count, String apps);
+
+  /// Between the Apps and Rules steps in Only selected mode, when more than three listed apps go on to the rules.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{Only 1 app from the list goes on.} other{Only {count} apps from the list go on.}}'**
+  String routingForkOnlyCount(int count);
+
+  /// After routingForkOnly or routingForkOnlyCount: apps outside the list connect directly.
+  ///
+  /// In en, this message translates to:
+  /// **'Other apps do not reach the rules.'**
+  String get routingForkOthersStop;
+
+  /// Between the Apps and Rules steps in Only selected mode, when every listed app has a target of its own.
+  ///
+  /// In en, this message translates to:
+  /// **'No app goes on: every selected app has its own target.'**
+  String get routingForkNone;
+
+  /// Between the Apps and Rules steps in Bypass selected mode: the listed apps that do not go on to the rules, by name.
+  ///
+  /// In en, this message translates to:
+  /// **'All apps go on, except {apps}.'**
+  String routingForkExcept(String apps);
+
+  /// Between the Apps and Rules steps in Bypass selected mode, when more than three listed apps do not go on to the rules.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{All apps go on, except 1 selected.} other{All apps go on, except {count} selected.}}'**
+  String routingForkExceptCount(int count);
+
+  /// Between the Apps and Rules steps in Bypass selected mode, when every listed app follows the rules.
+  ///
+  /// In en, this message translates to:
+  /// **'All apps go on.'**
+  String get routingForkAll;
+
   /// No description provided for @routingNoServer.
   ///
   /// In en, this message translates to:

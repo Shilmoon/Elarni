@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- Routing page (desktop and Android): while the app list is in use, the Apps step shows the mode and the number of apps, lists the apps by where their traffic goes, and a line after it says which apps go on to the rules.
+
 ### Fixed
 
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).

@@ -866,6 +866,62 @@ class AppLocalizationsRu extends AppLocalizations {
   String get perAppAllFollowRules => 'Все приложения следуют правилам ниже.';
 
   @override
+  String get routingByRules => 'По правилам';
+
+  @override
+  String get allOtherApps => 'Все остальные приложения';
+
+  @override
+  String routingForkOnly(int count, String apps) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Дальше идут только $apps.',
+      one: 'Дальше идёт только $apps.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingForkOnlyCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Дальше идут только $count приложений из списка.',
+      few: 'Дальше идут только $count приложения из списка.',
+      one: 'Дальше идёт только $count приложение из списка.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get routingForkOthersStop =>
+      'Остальные приложения до правил не доходят.';
+
+  @override
+  String get routingForkNone =>
+      'Дальше не идёт ни одно приложение: у каждого выбранного своя цель.';
+
+  @override
+  String routingForkExcept(String apps) {
+    return 'Дальше идут все приложения, кроме $apps.';
+  }
+
+  @override
+  String routingForkExceptCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Дальше идут все приложения, кроме $count выбранных.',
+      one: 'Дальше идут все приложения, кроме $count выбранного.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get routingForkAll => 'Дальше идут все приложения.';
+
+  @override
   String get routingNoServer =>
       'Выберите сервер, чтобы увидеть, какие правила он использует.';
 
