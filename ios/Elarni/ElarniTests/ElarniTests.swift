@@ -4196,6 +4196,27 @@ final class ElarniTests: XCTestCase {
     let gateway = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
     XCTAssertEqual(IOSAppModel.gatewaysText([gateway]), "\(gateway)")
   }
+
+  func testSubscriptionDetailDeviceIDTaskKeyInvalidation() {
+    func sub(format: String = "source", host: String = "", fetch: Double? = 1000, rev: String? = "r1", local: Bool = false, salt: String? = nil) -> ServerSubscription {
+      var raw: [String: Any] = ["id": "sub-1", "isLocal": local, "format": format, "fetchOptions": host.isEmpty ? [:] : ["httpHost": host]]
+      if let fetch { raw["lastSuccessfulFetch"] = fetch }
+      if let rev { raw["publishedRevision"] = rev }
+      if let salt { raw["deviceSalt"] = salt }
+      return ServerSubscription(raw: raw)
+    }
+    let missing = SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: nil)
+    let base = SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub())
+    XCTAssertNotEqual(missing, base, "nil to loaded transition must trigger reload")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-2", source: sub()), "sourceID change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(format: "json")), "format change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(host: "cdn.example")), "httpHost change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(fetch: 2000)), "lastRefresh change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(rev: "r2")), "publishedRevision change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(salt: "salt-2")), "deviceSalt change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(), retryCount: 1), "retry counter")
+    XCTAssertEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub()), "identical inputs stay stable")
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

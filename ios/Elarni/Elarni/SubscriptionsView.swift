@@ -36,6 +36,7 @@ struct SubscriptionDetailView: View {
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
   let sourceID: String
   @State private var renaming = false
   @State private var name = ""
@@ -46,6 +47,7 @@ struct SubscriptionDetailView: View {
   @State private var showingHidden = false
   @State private var deviceID: String?
   @State private var deviceIDFailed = false
+  @State private var deviceIDRetry = 0
   /// The provider's account page, asked when the details open and after each refresh, never stored (D-4).
   @State private var accountInfo: [String: Any]?
   @State private var resettingDevice = false
@@ -58,6 +60,15 @@ struct SubscriptionDetailView: View {
     case "account": String(localized: "Account")
     default: action.capitalized
     }
+  }
+  static func deviceIDTaskKey(sourceID: String, source: ServerSubscription?, retryCount: Int = 0) -> String {
+    let presence = source.map { $0.local ? "local" : "remote" } ?? "missing"
+    let format = source?.format ?? ""
+    let host = (source?.raw["fetchOptions"] as? [String: Any])?["httpHost"] as? String ?? ""
+    let lastRefresh = source?.lastRefresh?.timeIntervalSince1970.description ?? ""
+    let revision = source?.raw["publishedRevision"] as? String ?? ""
+    let salt = source?.raw["deviceSalt"] as? String ?? ""
+    return [sourceID, presence, format, host, lastRefresh, revision, salt, "\(retryCount)"].joined(separator: "|")
   }
   private var source: ServerSubscription? { model.subscriptions.first { $0.id == sourceID } }
   private var chosenCount: Int { source?.nodes.filter { chosen.contains($0.id) }.count ?? 0 }
@@ -141,7 +152,12 @@ struct SubscriptionDetailView: View {
         }
         Section {
           if !source.local {
-            AppActionRow("Refresh", systemImage: "arrow.clockwise") { model.launch { try await model.refresh(source.id) } }
+            AppActionRow("Refresh", systemImage: "arrow.clockwise") {
+              model.launch {
+                defer { if deviceIDFailed { deviceIDRetry += 1 } }
+                try await model.refresh(source.id)
+              }
+            }
             Picker("Download format", selection: Binding(get: { source.format }, set: { value in model.launch { try await model.refresh(source.id, format: value) } })) {
               // As on Android: only formats the provider offers, and the one in use.
               ForEach([("source", String(localized: "Original")), ("raw", String(localized: "Share links")), ("json", "Xray JSON"), ("clash", "Clash")].filter { $0.0 == "source" || $0.0 == source.format || source.actions.contains($0.0) }, id: \.0) { Text($0.1).tag($0.0) }
@@ -202,17 +218,23 @@ struct SubscriptionDetailView: View {
       }
     }
     .navigationTitle(source?.name ?? String(localized: "Subscription")).navigationBarTitleDisplayMode(.inline)
-    // The HTTP host override is part of the ID.
-    .task(id: (source?.raw["fetchOptions"] as? [String: String])?["httpHost"] ?? "") {
+    // The ID belongs to the origin the downloads go to, and a refresh or another format can move it.
+    .task(id: Self.deviceIDTaskKey(sourceID: sourceID, source: source, retryCount: deviceIDRetry)) {
+      deviceID = nil; deviceIDFailed = false
       if source?.local == false {
-        deviceID = nil; deviceIDFailed = false
         do { deviceID = try model.deviceID(subscriptionID: sourceID) } catch { deviceIDFailed = true }
       }
+    }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active && deviceIDFailed { deviceIDRetry += 1 }
     }
     // Nothing shows while it loads or when the provider has no account page.
     .task(id: "\(sourceID)|\(source?.lastRefresh?.timeIntervalSince1970 ?? 0)") {
       accountInfo = nil
-      if source?.local == false { accountInfo = await model.accountInfo(subscriptionID: sourceID) }
+      if source?.local == false {
+        accountInfo = await model.accountInfo(subscriptionID: sourceID)
+        if deviceIDFailed { deviceIDRetry += 1 }
+      }
     }
     .alert("Reset device ID for \(source?.name ?? "this subscription")?", isPresented: $resettingDevice) {
       Button("Reset", role: .destructive) {
