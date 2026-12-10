@@ -141,6 +141,7 @@ extension TunnelMethodChannel {
 #endif
       try commands.requireReadableIntent()
       rolledBackPlanDigests.removeAll()
+      perAppUnresolvedNotified = nil
       return
     }
     try await prepareProviderStop(selected)
@@ -150,6 +151,7 @@ extension TunnelMethodChannel {
     catch { suspensionFailed = true }
     try await disconnectAndWait(selected, since: stopRequestedAt)
     rolledBackPlanDigests.removeAll()
+    perAppUnresolvedNotified = nil
     if suspensionFailed { throw RunnerTunnelError.onDemandSuspensionFailed }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
@@ -192,6 +194,7 @@ extension TunnelMethodChannel {
     coreFailover = nil
     observedProviderStatus = .disconnected
     rolledBackPlanDigests.removeAll()
+    perAppUnresolvedNotified = nil
     let remaining = try await loadAllOwnedManagers()
     guard remaining.isEmpty else { throw firstError ?? RunnerTunnelError.invalidState }
     try commands.requireReadableIntent()

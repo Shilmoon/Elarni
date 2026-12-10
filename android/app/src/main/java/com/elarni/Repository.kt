@@ -156,9 +156,9 @@ class Repository(private val app: ElarniApplication) {
             noListedAppInstalled -> "per_app_none_installed"
             else -> "per_app_lockdown_off"
         }
-        /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
+        /** The codes [report] passes on that are one-shot notices: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
-        val notices = setOf("per_app_lockdown_off")
+        val notices = setOf("per_app_lockdown_off", "per_app_target_unresolved")
         /** Whether a completed lockdown tunnel rebuild should report a per-app lockdown notice: only when the
          *  tunnel's per-app split state actually changed (not when only local-discovery routing toggled). */
         fun shouldReportLockdownNotice(
@@ -574,8 +574,9 @@ class Repository(private val app: ElarniApplication) {
                     // Stop remains effective even when persistence becomes unavailable.
                     runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }
                     state("disconnecting"); engine.stop(); approval = null
-                    // Lockdown's notice speaks of the tunnel, which is gone; cleared before Disconnected is shown.
+                    // Tunnel-scoped notices speak of the tunnel, which is gone; cleared before Disconnected is shown.
                     clearError("per_app_lockdown_on")
+                    clearError("per_app_target_unresolved")
                     state("disconnected")
                     (engine.service ?: owner)?.finish(startId)
                 } catch (error: Exception) { state("failed"); report(error) }
@@ -712,7 +713,7 @@ class Repository(private val app: ElarniApplication) {
             if (revoked) {
                 automation.stop(); catalog.data.put("connectionIntent", false)
                 runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked"))
-            }
+            } else clearError("per_app_target_unresolved")
             state("disconnected")
         }
     }
@@ -739,6 +740,8 @@ class Repository(private val app: ElarniApplication) {
         check(generation)
         engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }) { check(generation) }
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
+        if (engine.perAppTargetUnresolved) report(AppFailure("per_app_target_unresolved"))
+        else clearError("per_app_target_unresolved")
     }
     /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not, nor a delete
      *  or hide that only gave the apps routed through its servers the routing rules ([targetsMoved]). Such a change restarts

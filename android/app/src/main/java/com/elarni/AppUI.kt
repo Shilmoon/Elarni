@@ -1862,6 +1862,7 @@ fun errorMessage(code: String, unreadable: Boolean = false, apps: List<String> =
     // The code itself names no app: it goes into the issue list and the diagnostics export.
     "per_app_target_missing" -> apps.takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.per_app_target_missing_named, it) } ?: tr(R.string.an_app_in_per_app_routing)
     "per_app_target_chained" -> tr(R.string.an_app_in_per_app_routing_is)
+    "per_app_target_unresolved" -> tr(R.string.per_app_target_unresolved)
     "per_app_none_installed" -> tr(R.string.none_of_the_apps_chosen_for_the_vpn)
     "per_app_lockdown_on" -> tr(R.string.android_s_block_connections_without_vpn)
     "per_app_lockdown_off" -> tr(R.string.block_connections_without_vpn_is_off)

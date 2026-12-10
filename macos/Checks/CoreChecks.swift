@@ -1062,6 +1062,67 @@ struct CoreChecks {
         "per-app routing off still sent targets")
     }
 
+    try check("perAppOnlyEndpoint matches Dart semantics for per-app-only outbounds") {
+      func path(_ index: Int) -> String { "/outbounds/\(index)/settings/vnext/0/address" }
+      for prefix in ["elarni-", "elarni1-"] {
+        let own = prefix == "elarni-" ? "provider-app" : "elarni-app-0"
+        let compiled: [String: Any] = [
+          "outbounds": [
+            ["tag": "proxy", "protocol": "vless"],
+            ["tag": own, "protocol": "vless"],
+            ["tag": "\(prefix)direct", "protocol": "freedom"],
+            ["tag": "\(prefix)app-0", "protocol": "vless"],
+            ["tag": "\(prefix)app-1", "protocol": "socks"],
+            ["tag": "elarni-failover-1", "protocol": "vless"],
+          ],
+          "routing": [
+            "rules": [
+              ["ruleTag": "elarni-per-app-listed-0", "outboundTag": "\(prefix)app-0"],
+              ["ruleTag": "elarni-per-app-listed-1", "outboundTag": "\(prefix)direct"],
+              ["ruleTag": "provider-rule", "outboundTag": own],
+              ["outboundTag": "proxy"],
+            ],
+          ],
+        ]
+        try expect(PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: [path(3)]), "\(prefix) per-app outbound")
+        try expect(PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: [path(0), path(3)]), "\(prefix) mixed with main")
+        try expect(!PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: [path(0), path(1), path(2), path(4), path(5)]),
+                   "\(prefix) main, stand-in, and unreferenced outbounds ignored")
+        try expect(!PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: []), "\(prefix) empty paths")
+        try expect(!PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: ["/outbounds/99/address", "/inbounds/3/address", "host"]),
+                   "\(prefix) out-of-range or non-outbound paths")
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: compiled), as: UTF8.self)
+        try expect(PreparedXray.perAppOnlyEndpoint(configJSON: json, unavailablePaths: [path(3)]), "\(prefix) configJSON helper")
+        try expect(!PreparedXray.perAppOnlyEndpoint(configJSON: json, unavailablePaths: [path(5)]), "\(prefix) configJSON ignores stand-in")
+      }
+      let hashed: [String: Any] = [
+        "outbounds": [
+          ["tag": "proxy", "protocol": "vless"],
+          ["tag": "elarni-app-9f86d081884c7d65", "protocol": "vless"],
+          ["tag": "elarni2-app-9f86d081884c7d65-1", "protocol": "vless"],
+          ["tag": "elarni-app-gateway", "protocol": "vless"],
+          ["tag": "elarni-app-4e07408562bedb8b", "protocol": "vless"],
+        ],
+        "routing": [
+          "rules": [
+            ["ruleTag": "elarni-per-app-listed-0", "outboundTag": "elarni-app-9f86d081884c7d65"],
+            ["ruleTag": "elarni-per-app-listed-1", "outboundTag": "elarni2-app-9f86d081884c7d65-1"],
+            ["ruleTag": "elarni-per-app-listed-2", "outboundTag": "elarni-app-gateway"],
+            ["ruleTag": "provider-rule", "outboundTag": "elarni-app-4e07408562bedb8b"],
+          ],
+        ],
+      ]
+      try expect(PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(1)]), "16-hex per-app tag")
+      try expect(PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(2)]), "16-hex suffixed per-app tag")
+      try expect(!PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(3)]), "non-hex tag ignored")
+      try expect(!PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(4)]), "provider-rule tag ignored")
+      try expect(!PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(0)]), "main outbound ignored")
+      let defaultPrepared = PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      let unresolvedPrepared = PreparedXray(config: "", addresses: [], memoryLimitBytes: 0, perAppTargetUnresolved: true)
+      try expect(!defaultPrepared.perAppTargetUnresolved && unresolvedPrepared.perAppTargetUnresolved,
+                 "PreparedXray defaults perAppTargetUnresolved to false and carries true when set")
+    }
+
     try check("desktop memory policy migrates old plans without forcing zero-byte GC") {
       try expect(TunnelRuntimeSettings.defaults.memoryLimitMB == 0, "desktop default must be automatic")
       for limit in [0, 40, 45, 50] {

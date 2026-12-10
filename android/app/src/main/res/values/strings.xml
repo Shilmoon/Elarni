@@ -46,6 +46,7 @@
     <string name="discard_changes">Discard changes</string>
     <string name="keep_editing">Keep editing</string>
     <string name="an_app_in_per_app_routing_is">An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app\'s target. Choose another server for that app in Per-app routing.</string>
+    <string name="per_app_target_unresolved">A server that an app is routed through could not be found by its address. That app has no network until you reconnect or choose another server for it in Per-app routing.</string>
     <string name="none_of_the_apps_chosen_for_the_vpn">None of the apps chosen for the VPN is installed. Choose apps in Per-app routing or turn it off.</string>
     <string name="android_s_block_connections_without_vpn">Android\'s \"Block connections without VPN\" is on. Apps that per-app routing keeps out of the VPN now pass through Elarni, which sends them directly.</string>
     <string name="block_connections_without_vpn_is_off">\"Block connections without VPN\" is off. Per-app routing keeps its apps out of the VPN again.</string>

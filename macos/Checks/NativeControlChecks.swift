@@ -1057,6 +1057,7 @@ struct NativeControlChecks {
     await record("restoringSwitchCheck") { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("restoringSwitchEdgeCasesCheck") { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("extensionVersionCheck") { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("perAppTargetUnresolvedCheck") { try await perAppTargetUnresolvedCheck(store: store, defaults: defaults, plan: candidate) }
     await record("stateDuringAutomaticWorkCheck") { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
     await record("stoppedCoreCheck") { try await stoppedCoreCheck(store: store, defaults: defaults, plan: candidate) }
     await record("lostBridgeRecoveryCheck") { try await lostBridgeRecoveryCheck(store: store, defaults: defaults, plan: candidate) }
@@ -2263,6 +2264,65 @@ struct NativeControlChecks {
     _ = try await messenger.call("state")
     guard messenger.notices.count == 2 else { throw Failure(message: "an extension too old to report its version was not reported") }
     print("PASS the app warns once per instance when the running extension is not its own version")
+  }
+
+  // A per-app target server whose address failed resolution emits per_app_target_unresolved once per
+  // (instanceID, generation, configurationDigest) and resets on disconnect or resolution recovery.
+  static func perAppTargetUnresolvedCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: plan)
+    manager.fixtureSession.providerState = "connected"
+    manager.fixtureSession.configurationDigest = "digest-a"
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    _ = try await messenger.call("state")
+    guard messenger.notices.isEmpty else { throw Failure(message: "emitted notice when perAppTargetUnresolved was false: \(messenger.notices)") }
+    manager.fixtureSession.perAppTargetUnresolved = true
+    manager.fixtureSession.providerState = "reasserting"
+    _ = try await messenger.call("state")
+    guard messenger.notices.isEmpty else { throw Failure(message: "emitted notice while provider was reasserting: \(messenger.notices)") }
+    manager.fixtureSession.providerState = "connected"
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("runtimeMetrics")
+    guard messenger.notices == ["per_app_target_unresolved"] else {
+      throw Failure(message: "notice was not emitted once per session digest: \(messenger.notices)")
+    }
+    // A transient IPC drop while connected must not cause a duplicate notice on the next poll.
+    manager.fixtureSession.dropState = true
+    _ = try await messenger.call("state")
+    manager.fixtureSession.dropState = false
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 1 else { throw Failure(message: "transient state drop re-emitted notice: \(messenger.notices)") }
+    // A live switch (new digest) or new generation notifies once more.
+    manager.fixtureSession.configurationDigest = "digest-b"
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 2 else { throw Failure(message: "new configurationDigest did not emit once: \(messenger.notices)") }
+    manager.fixtureSession.generation = 2
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 3 else { throw Failure(message: "new generation did not emit once: \(messenger.notices)") }
+    // Disconnect resets tracking so reconnecting with the same identity notifies again.
+    manager.fixtureSession.fixtureStatus = .disconnected
+    _ = try await messenger.call("state")
+    manager.fixtureSession.fixtureStatus = .connected
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 4 else {
+      throw Failure(message: "disconnect did not reset perAppTargetUnresolved notice tracking: \(messenger.notices)")
+    }
+    // Resolution recovery while connected resets tracking so a later unresolved restart notifies again.
+    manager.fixtureSession.perAppTargetUnresolved = false
+    _ = try await messenger.call("state")
+    manager.fixtureSession.perAppTargetUnresolved = true
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 5, messenger.notices.allSatisfy({ $0 == "per_app_target_unresolved" }) else {
+      throw Failure(message: "resolution recovery did not reset perAppTargetUnresolved notice tracking: \(messenger.notices)")
+    }
+    print("PASS per_app_target_unresolved is emitted once per (instanceID, generation, configurationDigest) and resets on disconnect or recovery")
   }
 
   // Settings hide the test URL for TCP and ICMP, so the app sends it empty.
@@ -4607,8 +4667,10 @@ final class SwitchSession: NETunnelProviderSession {
   var startedStatus: NEVPNStatus = .connected
   var logReads: [Int] = []
   var instanceID = "fixture"
+  var generation: UInt64 = 1
   // As NativeControlInfo.plist gives this check binary; nil models an extension from before the field.
   var extensionVersion: String? = "1.2.3+45"
+  var perAppTargetUnresolved = false
   // The provider's lifecycle in its state answer (ProviderLifecycleState.label); nil leaves it out.
   var providerState: String?
   var bridgeLost = false
@@ -4668,7 +4730,7 @@ final class SwitchSession: NETunnelProviderSession {
     fixtureStatus = startedStatus
   }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
-    let identity: [String: Any] = ["instanceID": instanceID, "generation": 1]
+    let identity: [String: Any] = ["instanceID": instanceID, "generation": generation]
     if messageData == Data("state".utf8) {
       if dropState { responseHandler?(nil); return }
       var state = identity
@@ -4676,6 +4738,7 @@ final class SwitchSession: NETunnelProviderSession {
       state["state"] = providerState
       state["bridgeLost"] = bridgeLost
       state["resourceRecoveryRequired"] = bridgeLost
+      state["perAppTargetUnresolved"] = perAppTargetUnresolved
       if transferStalled { state["transferStalled"] = true }
       if transferPassed { state["transferPassed"] = true }
       state["failover"] = failover

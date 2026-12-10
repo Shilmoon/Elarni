@@ -276,4 +276,13 @@ class RepositoryTest {
         assertEquals(100L, kept.getLong("total"))
         assertEquals(0L, kept.getLong("expire"))
     }
+    @Test fun perAppTargetUnresolvedIsAOneShotNoticeWithLocalizedResource() {
+        assertTrue("per_app_target_unresolved must be cleared after display", "per_app_target_unresolved" in Repository.notices)
+        assertTrue("Localized string resource must exist", R.string.per_app_target_unresolved != 0)
+        val start = AppState(catalog = JSONObject(), connection = "connected")
+        val reported = Repository.reported(start, "per_app_target_unresolved", null, null, JSONObject().put("code", "per_app_target_unresolved"))
+        assertEquals("per_app_target_unresolved", Repository.succeeded(reported).error)
+        assertEquals("per_app_target_unresolved", Repository.eventMessage(reported, opened = reported.event))
+        assertNull("Cleared once shown so it does not reappear", Repository.eventMessage(reported.copy(error = null), opened = reported.event))
+    }
 }
