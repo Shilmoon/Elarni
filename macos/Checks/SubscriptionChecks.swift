@@ -56,6 +56,12 @@ struct SubscriptionChecks {
       passed += 1
       print("PASS \(name)")
     }
+    func checkAsync(_ name: String, _ body: () async throws -> Void) async throws {
+      currentCheck = name
+      try await body()
+      passed += 1
+      print("PASS \(name)")
+    }
 
     // Force atomic replacement to fail without permissions assumptions. Only
     // these disposable fixture files are moved, and the original bytes survive.
@@ -890,15 +896,15 @@ struct SubscriptionChecks {
     try check("a backup with a multi-scalar emoji name up to 256 Characters restores cleanly") {
       try expect(joinerNodes().first?["name"] as? String == flags, "multi-scalar backup name was rejected or altered")
     }
-    try check("a local group shares its servers as links in group order") {
+    try await checkAsync("a local group shares its servers as links in group order") {
       let group = (localStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == localID }!
       let ids = (group["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
       try expect(localStore.linkableNodeIDs(subscriptionID: localID) == Set(ids.prefix(2)), "a profile with several outbounds was offered as a link")
-      let links = try localStore.shareLinks(subscriptionID: localID, nodeIDs: [ids[1], ids[0]]).components(separatedBy: "\n")
+      let links = try await localStore.shareLinks(subscriptionID: localID, nodeIDs: [ids[1], ids[0]]).components(separatedBy: "\n")
       try expect(links.map { URL(string: $0)?.scheme } == ["vless", "tg"], "shared links lost their group order")
       try expect(try localStore.parseImport(Data(links[0].utf8)).nodes.first?.name == "Test", "a shared link lost its server name")
-      try rejects { _ = try localStore.shareLinks(subscriptionID: localID, nodeIDs: [ids[2]]) }
-      try rejects { _ = try localStore.shareLinks(subscriptionID: hiddenID, nodeIDs: [ids[0]]) }
+      try await rejectsAsync { _ = try await localStore.shareLinks(subscriptionID: localID, nodeIDs: [ids[2]]) }
+      try await rejectsAsync { _ = try await localStore.shareLinks(subscriptionID: hiddenID, nodeIDs: [ids[0]]) }
     }
     let wireRoot = directory.appendingPathComponent("wireguard")
     let wireSecrets = MemorySecrets()
@@ -2347,6 +2353,11 @@ struct SubscriptionChecks {
 
   static func rejects(_ body: () throws -> Void) throws {
     do { try body() } catch { return }
+    throw Failure(message: "invalid operation was accepted")
+  }
+
+  static func rejectsAsync(_ body: () async throws -> Void) async throws {
+    do { try await body() } catch { return }
     throw Failure(message: "invalid operation was accepted")
   }
 

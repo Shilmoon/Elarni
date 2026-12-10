@@ -373,6 +373,60 @@ fn subscription_import_separates_fragment_name_and_distinguishes_http_proxies() 
 }
 
 #[test]
+fn url_path_preserves_opaque_bytes_and_brackets_when_stripping_fragment() {
+    let opaque = normalize_client_input("https://example.test/café/%FF#Plan")
+        .expect("opaque byte path with fragment");
+    assert_eq!(opaque.text, "https://example.test/caf%C3%A9/%FF");
+    assert_eq!(opaque.name.as_deref(), Some("Plan"));
+    assert_eq!(opaque.kind, ClientInputKind::Subscription);
+
+    let bracketed = normalize_client_input("https://example.test/a[b]/c%2Fd#Plan")
+        .expect("bracketed path with escaped slash");
+    assert_eq!(bracketed.text, "https://example.test/a[b]/c%2Fd");
+    assert_eq!(bracketed.name.as_deref(), Some("Plan"));
+    assert_eq!(bracketed.kind, ClientInputKind::Subscription);
+}
+
+#[test]
+fn base64_accepts_nonzero_unused_trailing_bits_matching_go() {
+    // Flip an unused trailing bit on the published crypt1 vector (-Sg -> -Sh).
+    let crypt1_trailing = format!(
+        "{}-Sh",
+        PINNED_CRYPT1_VECTOR
+            .strip_suffix("-Sg")
+            .expect("pinned vector ends with -Sg")
+    );
+    let got_crypt1 =
+        normalize_client_input(&crypt1_trailing).expect("crypt1 with nonzero trailing bit");
+    assert_eq!(got_crypt1.text, "https://sub.example.com/test-vector");
+    assert_eq!(
+        got_crypt1.share_link.as_deref(),
+        Some(crypt1_trailing.as_str())
+    );
+    assert_eq!(got_crypt1.kind, ClientInputKind::Subscription);
+
+    // Standard padded Base64 subscription URL with a nonzero unused trailing bit (ZA== -> ZB==).
+    let url = "https://sub.example.com/feed";
+    let encoded = STANDARD.encode(url);
+    assert!(
+        encoded.ends_with("ZA=="),
+        "unexpected base64 tail: {encoded}"
+    );
+    let std_trailing = format!("{}ZB==", &encoded[..encoded.len() - 4]);
+    let got_std =
+        normalize_client_input(&std_trailing).expect("plain base64 subscription with trailing bit");
+    assert_eq!(got_std.text, url);
+    assert_eq!(got_std.kind, ClientInputKind::Subscription);
+
+    // Raw unpadded Base64 subscription URL with a nonzero unused trailing bit.
+    let raw_trailing = std_trailing.trim_end_matches('=');
+    let got_raw =
+        normalize_client_input(raw_trailing).expect("raw base64 subscription with trailing bit");
+    assert_eq!(got_raw.text, url);
+    assert_eq!(got_raw.kind, ClientInputKind::Subscription);
+}
+
+#[test]
 fn ffi_normalize_client_input_roundtrip_and_errors() {
     let (status, body) = call_ffi(json!({
         "schemaVersion": 1,

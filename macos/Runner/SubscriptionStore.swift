@@ -126,6 +126,12 @@ final class SubscriptionStore {
   /// Recovery's state: whether it is on and its list, in order. A refresh that removes the selected server
   /// hands over in that order (D-5).
   var recovery: () -> (enabled: Bool, nodeIDs: [String]) = { (false, []) }
+#if !os(iOS)
+  /// Testable conversion hook for share links; runs off the main actor through `elarni-core`.
+  var convertShareLink: @Sendable (String) async throws -> String? = { json in
+    (try? await SubscriptionFeedFetcher.invokeAsync("convertXrayJsonToShareLinks", ["xrayJson": json]))?["links"] as? String
+  }
+#endif
   var publishRefresh: ((RefreshCandidate) async throws -> Void)?
   var compilePreview: (([String: Any], [String: Any]?, String?) throws -> [String: Any])?
   var previewContext: () -> String = { "" }
@@ -1380,14 +1386,90 @@ final class SubscriptionStore {
     return try outbound(nodeID: nodeID)
   }
 
-  /// Share links for servers of a local group, which has no subscription link, in group order.
-  func shareLinks(subscriptionID: String, nodeIDs: [String]) throws -> String {
+  private enum PreparedShareItem: Sendable {
+    case direct(String)
+    case convert(json: String, refusalMessage: String)
+    case refuse(String)
+  }
+
+  /// Prepares selected share entries on the main actor in group order so helper conversion can run off-actor.
+  private func prepareShareItems(subscriptionID: String, nodeIDs: [String]) throws -> [PreparedShareItem] {
     guard let record = catalog.subscriptions.first(where: { $0.id == subscriptionID }), record.isLocal == true else { throw SubscriptionError.notFound }
     guard record.metadata?.hideURL != true else { throw SubscriptionError.incompatibleProfile(Self.sharingDisabledMessage) }
-    let links = try record.nodes.filter { nodeIDs.contains($0.id) }.map(shareLink)
-    guard !links.isEmpty else { throw SubscriptionError.notFound }
+    let selected = record.nodes.filter { nodeIDs.contains($0.id) }
+    guard !selected.isEmpty else { throw SubscriptionError.notFound }
+    return try selected.map { node in
+      if node.format == "telegram" {
+        return .direct(try telegramURL(nodeID: node.id).absoluteString)
+      }
+      let message = node.displayName + Self.noShareLinkSuffix
+      var config = try outbound(nodeID: node.id)
+      if node.format == "xrayProfile" {
+        guard let outbounds = config["outbounds"] as? [[String: Any]], outbounds.count == 1 else {
+          return .refuse(message)
+        }
+        config = outbounds[0]
+      }
+      // The link takes its name from the outbound tag.
+      config["tag"] = node.displayName
+      let json = String(decoding: try JSONSerialization.data(withJSONObject: ["outbounds": [config]]), as: UTF8.self)
+      return .convert(json: json, refusalMessage: message)
+    }
+  }
+
+#if os(iOS)
+  /// Share links for servers of a local group, which has no subscription link, in group order.
+  func shareLinks(subscriptionID: String, nodeIDs: [String]) throws -> String {
+    let items = try prepareShareItems(subscriptionID: subscriptionID, nodeIDs: nodeIDs)
+    var links: [String] = []
+    links.reserveCapacity(items.count)
+    for item in items {
+      switch item {
+      case .direct(let url):
+        links.append(url)
+      case .refuse(let message):
+        throw SubscriptionError.incompatibleProfile(message)
+      case .convert(let json, let refusalMessage):
+        // An outbound whose link would lose settings comes back as the JSON it was given.
+        guard let converted = (try? SubscriptionFeedFetcher.invoke("convertXrayJsonToShareLinks", ["xrayJson": json]))?["links"] as? String,
+              !converted.hasPrefix("{") else { throw SubscriptionError.incompatibleProfile(refusalMessage) }
+        links.append(converted)
+      }
+    }
     return links.joined(separator: "\n")
   }
+#else
+  /// Share links for servers of a local group, which has no subscription link, in group order.
+  /// Gathers configurations on the main actor, then awaits helper conversion off the main actor.
+  func shareLinks(subscriptionID: String, nodeIDs: [String]) async throws -> String {
+    let items = try prepareShareItems(subscriptionID: subscriptionID, nodeIDs: nodeIDs)
+    let converter = convertShareLink
+    return try await Self.convertPreparedShareItems(items, using: converter)
+  }
+
+  nonisolated private static func convertPreparedShareItems(
+    _ items: [PreparedShareItem],
+    using converter: @Sendable (String) async throws -> String?
+  ) async throws -> String {
+    var links: [String] = []
+    links.reserveCapacity(items.count)
+    for item in items {
+      try Task.checkCancellation()
+      switch item {
+      case .direct(let url):
+        links.append(url)
+      case .refuse(let message):
+        throw SubscriptionError.incompatibleProfile(message)
+      case .convert(let json, let refusalMessage):
+        // An outbound whose link would lose settings comes back as the JSON it was given.
+        guard let converted = try await converter(json),
+              !converted.hasPrefix("{") else { throw SubscriptionError.incompatibleProfile(refusalMessage) }
+        links.append(converted)
+      }
+    }
+    return links.joined(separator: "\n")
+  }
+#endif
 
   /// Servers of a group that have a share link: a profile with several outbounds has none,
   /// nor do protocols libXray share/generate_share.go writes no link for, such as WireGuard.
@@ -1399,23 +1481,6 @@ final class SubscriptionStore {
       guard outbounds.count == 1 else { return false }
       return ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic"].contains(outbounds[0]["protocol"] as? String ?? "")
     }.map(\.id) ?? [])
-  }
-
-  private func shareLink(_ node: SubscriptionNode) throws -> String {
-    if node.format == "telegram" { return try telegramURL(nodeID: node.id).absoluteString }
-    let none = SubscriptionError.incompatibleProfile(node.displayName + Self.noShareLinkSuffix)
-    var config = try outbound(nodeID: node.id)
-    if node.format == "xrayProfile" {
-      guard let outbounds = config["outbounds"] as? [[String: Any]], outbounds.count == 1 else { throw none }
-      config = outbounds[0]
-    }
-    // The link takes its name from the outbound tag.
-    config["tag"] = node.displayName
-    let json = String(decoding: try JSONSerialization.data(withJSONObject: ["outbounds": [config]]), as: UTF8.self)
-    // An outbound whose link would lose settings comes back as the JSON it was given.
-    guard let links = (try? SubscriptionFeedFetcher.invoke("convertXrayJsonToShareLinks", ["xrayJson": json]))?["links"] as? String,
-          !links.hasPrefix("{") else { throw none }
-    return links
   }
 
   /// The backup `document`, without the subscriptions a backup may not hold, which `excluded` names with the reason: their

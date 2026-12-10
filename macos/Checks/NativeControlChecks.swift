@@ -2452,7 +2452,7 @@ struct NativeControlChecks {
     defer { withExtendedLifetime(controller) {} }
     let text = try await messenger.call("shareLinks",
       arguments: ["subscriptionId": local.subscription, "nodeIds": [local.node]])["text"] as? String
-    guard let text, text == (try store.shareLinks(subscriptionID: local.subscription, nodeIDs: [local.node])),
+    guard let text, text == (try await store.shareLinks(subscriptionID: local.subscription, nodeIDs: [local.node])),
           text.hasPrefix("socks://"), text.hasSuffix("#Selected") else {
       throw Failure(message: "shareLinks did not return the store's link of a local group's server: \(text ?? "none")")
     }
@@ -2460,6 +2460,58 @@ struct NativeControlChecks {
       arguments: ["subscriptionId": local.subscription, "nodeIds": [web]])["text"] as? String
     guard let httpText, httpText.hasPrefix("http://"), httpText.hasSuffix("#Web") else {
       throw Failure(message: "shareLinks did not return an http:// link for an HTTP proxy: \(httpText ?? "none")")
+    }
+    // Bulk sharing runs conversion off the main actor so another callback can complete while pending.
+    let originalConverter = store.convertShareLink
+    defer { store.convertShareLink = originalConverter }
+    final class ShareGate: @unchecked Sendable {
+      let lock = NSLock()
+      var entered = false
+      var continuation: CheckedContinuation<Void, Never>?
+      func waitIfFirst() async {
+        let shouldWait: Bool = lock.withLock {
+          if entered { return false }
+          entered = true
+          return true
+        }
+        if shouldWait {
+          await withCheckedContinuation { cont in
+            lock.withLock { continuation = cont }
+          }
+        }
+      }
+      func isWaiting() -> Bool { lock.withLock { continuation != nil } }
+      func release() {
+        let cont = lock.withLock { let c = continuation; continuation = nil; return c }
+        cont?.resume()
+      }
+    }
+    let gate = ShareGate()
+    defer { gate.release() }
+    store.convertShareLink = { json in
+      await gate.waitIfFirst()
+      return try await originalConverter(json)
+    }
+    let bulkShare = Task {
+      try await messenger.call("shareLinks",
+        arguments: ["subscriptionId": local.subscription, "nodeIds": [web, local.node]])["text"] as? String
+    }
+    for _ in 0..<200 where !gate.isWaiting() {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    guard gate.isWaiting() else {
+      throw Failure(message: "bulk shareLinks did not enter off-actor conversion")
+    }
+    // Service another main-actor callback while bulk share conversion is suspended.
+    let concurrentState = try await messenger.call("state")
+    guard concurrentState["state"] as? String == "disconnected" else {
+      gate.release()
+      throw Failure(message: "main actor could not service state callback while bulk shareLinks was pending")
+    }
+    gate.release()
+    let bulkLines = (try await bulkShare.value)?.components(separatedBy: "\n") ?? []
+    guard bulkLines.count == 2, bulkLines[0].hasPrefix("socks://"), bulkLines[1].hasPrefix("http://") else {
+      throw Failure(message: "bulk shareLinks did not preserve group order off-actor: \(bulkLines)")
     }
     let refusals: [(arguments: [String: Any], code: String, details: String?)] = [
       (["subscriptionId": local.subscription, "nodeIds": [local.node, wg]], "no_share_link", "WG"),

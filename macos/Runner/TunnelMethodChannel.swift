@@ -575,7 +575,7 @@ final class TunnelMethodChannel {
                 throw SubscriptionError.notFound
               }
               do {
-                result(["text": try self.subscriptionStore().shareLinks(subscriptionID: id, nodeIDs: nodeIDs)])
+                result(["text": try await self.subscriptionStore().shareLinks(subscriptionID: id, nodeIDs: nodeIDs)])
               } catch SubscriptionError.incompatibleProfile(let message) where message.hasSuffix(SubscriptionStore.noShareLinkSuffix) {
                 result(FlutterError(code: "no_share_link", message: message,
                                     details: String(message.dropLast(SubscriptionStore.noShareLinkSuffix.count))))

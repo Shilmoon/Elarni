@@ -5,9 +5,31 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::alphabet::{STANDARD as STANDARD_ALPHABET, URL_SAFE as URL_SAFE_ALPHABET};
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+// Match Go's encoding/base64 (non-Strict): ignore nonzero unused trailing bits.
+const GO_STD_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &STANDARD_ALPHABET,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+);
+const GO_URL_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &URL_SAFE_ALPHABET,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+);
+const GO_RAW_URL_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &URL_SAFE_ALPHABET,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+);
 
 const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CRYPT1_BYTES: usize = 32 * 1024;
@@ -185,10 +207,10 @@ fn decode_base64_text_go(text: &str) -> Option<String> {
         .chars()
         .filter(|&c| c != '\r' && c != '\n')
         .collect();
-    if let Ok(bytes) = STANDARD.decode(&stripped) {
+    if let Ok(bytes) = GO_STD_BASE64.decode(&stripped) {
         return String::from_utf8(bytes).ok();
     }
-    if let Ok(bytes) = URL_SAFE.decode(&stripped) {
+    if let Ok(bytes) = GO_URL_BASE64.decode(&stripped) {
         return String::from_utf8(bytes).ok();
     }
     let mut normalized = String::with_capacity(stripped.len() + 3);
@@ -205,7 +227,7 @@ fn decode_base64_text_go(text: &str) -> Option<String> {
             normalized.push('=');
         }
     }
-    let bytes = STANDARD.decode(&normalized).ok()?;
+    let bytes = GO_STD_BASE64.decode(&normalized).ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -245,7 +267,7 @@ fn decrypt_crypt1_link(link: &str) -> Option<DecryptedCrypt1> {
         .chars()
         .filter(|&c| c != '\r' && c != '\n')
         .collect();
-    let wire = URL_SAFE_NO_PAD.decode(&cleaned).ok()?;
+    let wire = GO_RAW_URL_BASE64.decode(&cleaned).ok()?;
     if wire.len() < CRYPT1_IV_LEN + CRYPT1_TAG_LEN + 1 {
         return None;
     }
@@ -277,7 +299,7 @@ struct GoHttpUrl {
     host: String,
     hostname: String,
     raw_path: String,
-    path: String,
+    path: Vec<u8>,
     raw_query: Option<String>,
     fragment: String,
 }
@@ -323,7 +345,7 @@ fn parse_go_http_url(input: &str) -> Option<GoHttpUrl> {
         None => (false, authority),
     };
     let (host, hostname) = parse_go_host(raw_host)?;
-    let path = go_unescape_lossy(raw_path, false)?;
+    let path = go_unescape_bytes(raw_path, false)?;
     Some(GoHttpUrl {
         scheme,
         has_userinfo,
@@ -440,11 +462,11 @@ impl GoHttpUrl {
         out.push_str(&escape_go_host(&self.host));
         if !self.raw_path.is_empty()
             && valid_encoded_path(&self.raw_path)
-            && go_unescape_lossy(&self.raw_path, false).as_deref() == Some(self.path.as_str())
+            && go_unescape_bytes(&self.raw_path, false).as_deref() == Some(self.path.as_slice())
         {
             out.push_str(&self.raw_path);
         } else {
-            out.push_str(&escape_go_path(&self.path));
+            out.push_str(&escape_go_path_bytes(&self.path));
         }
         if let Some(query) = &self.raw_query {
             out.push('?');
@@ -460,14 +482,14 @@ fn is_subscription_url(u: &GoHttpUrl, named: bool, crypt1: bool) -> bool {
         || u.hostname.is_empty()
         || ((u.hostname.eq_ignore_ascii_case("t.me")
             || u.hostname.eq_ignore_ascii_case("telegram.me"))
-            && u.path == "/proxy")
+            && u.path == b"/proxy")
     {
         return false;
     }
     if crypt1 {
         return true;
     }
-    !u.path.is_empty() && (u.path != "/" || (named && u.scheme == "https"))
+    !u.path.is_empty() && (u.path != b"/" || (named && u.scheme == "https"))
 }
 
 fn is_storable_subscription_url(text: &str) -> bool {
@@ -511,9 +533,9 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Percent-unescapes following Go's url.PathUnescape (`plus_as_space = false`) or
-/// url.QueryUnescape (`plus_as_space = true`). Rejects malformed `%` escapes.
-fn go_unescape_lossy(input: &str, plus_as_space: bool) -> Option<String> {
+/// Percent-unescapes into raw bytes following Go's url.PathUnescape (`plus_as_space = false`)
+/// or url.QueryUnescape (`plus_as_space = true`). Rejects malformed `%` escapes.
+fn go_unescape_bytes(input: &str, plus_as_space: bool) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -538,6 +560,12 @@ fn go_unescape_lossy(input: &str, plus_as_space: bool) -> Option<String> {
             }
         }
     }
+    Some(out)
+}
+
+/// Lossy UTF-8 string wrapper around `go_unescape_bytes` for text fields (display names, query text).
+fn go_unescape_lossy(input: &str, plus_as_space: bool) -> Option<String> {
+    let out = go_unescape_bytes(input, plus_as_space)?;
     Some(match String::from_utf8(out) {
         Ok(valid) => valid,
         Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
@@ -594,7 +622,7 @@ fn valid_encoded_path(raw: &str) -> bool {
             i += 3;
             continue;
         }
-        // Matches Go's validEncoded(s, encodePath): unreserved + sub-delims + ':' '@' '/'
+        // Matches Go's validEncoded(s, encodePath): unreserved + sub-delims + ':' '@' '/' '[' ']'
         if !(b.is_ascii_alphanumeric()
             || matches!(
                 b,
@@ -615,6 +643,8 @@ fn valid_encoded_path(raw: &str) -> bool {
                     | b':'
                     | b'@'
                     | b'/'
+                    | b'['
+                    | b']'
             ))
         {
             return false;
@@ -631,9 +661,9 @@ fn push_percent_encoded(out: &mut String, b: u8) {
     out.push(HEX[(b & 0x0f) as usize] as char);
 }
 
-fn escape_go_path(path: &str) -> String {
+fn escape_go_path_bytes(path: &[u8]) -> String {
     let mut out = String::with_capacity(path.len());
-    for b in path.bytes() {
+    for &b in path {
         if should_escape_path(b) {
             push_percent_encoded(&mut out, b);
         } else {
@@ -754,5 +784,5 @@ pub(crate) fn encrypt_crypt1_for_test(url: &str, name: &str, iv: [u8; 12]) -> St
             .encrypt(nonce, plaintext.as_slice())
             .expect("encrypt crypt1 test vector"),
     );
-    format!("{CRYPT1_PREFIX}{}", URL_SAFE_NO_PAD.encode(&wire))
+    format!("{CRYPT1_PREFIX}{}", GO_RAW_URL_BASE64.encode(&wire))
 }
