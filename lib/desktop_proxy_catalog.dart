@@ -486,6 +486,10 @@ extension _ProxyCatalog on DesktopProxy {
       candidate.validate();
       _validateSettings(candidate.settings);
       final beforeSemantics = await _semantics(before);
+      final selectedMissingGeo = wasConnected || forceRestart
+          ? _ProxyRuntime._missingGeofiles(candidate)
+          : null;
+      PlatformException? selectedGeoFailure;
       for (final route in refreshAssets ? candidate.routes : <CatalogMap>[]) {
         final old = before.routes
             .where((old) => old['id'] == route['id'])
@@ -502,7 +506,12 @@ extension _ProxyCatalog on DesktopProxy {
             profile['UseChunkFiles'] != oldProfile['UseChunkFiles'] ||
             jsonEncode(_assetSelectors(candidate, route)) !=
                 jsonEncode(old == null ? {} : _assetSelectors(before, old));
-        if (old != null && !changedURLs && !assetInputsChanged) continue;
+        final needsSelectedAssets = route['id'] == selectedMissingGeo;
+        if (old != null &&
+            !changedURLs &&
+            !assetInputsChanged &&
+            !needsSelectedAssets)
+          continue;
         try {
           await _refreshGeofiles(
             candidate,
@@ -512,6 +521,7 @@ extension _ProxyCatalog on DesktopProxy {
         } on PlatformException catch (error) {
           _checkGeneration(generation);
           candidate.geofilesFailed(route['id']! as String, error);
+          if (needsSelectedAssets) selectedGeoFailure = error;
         }
       }
       candidate.validate();
@@ -589,6 +599,14 @@ extension _ProxyCatalog on DesktopProxy {
           restart = false;
           targetGone = true;
         }
+      }
+      if (restart &&
+          candidate.selected != null &&
+          _ProxyRuntime._missingGeofiles(candidate) != null) {
+        if (selectedGeoFailure?.code == 'missing_geodata') {
+          throw selectedGeoFailure!;
+        }
+        throw desktopError('assets_missing');
       }
       // A change of routing rules alone, as per-app routing makes, goes to the
       // running tunnel, which keeps its connections; a restart cuts them all.

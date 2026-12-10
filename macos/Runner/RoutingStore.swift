@@ -80,11 +80,22 @@ final class RoutingStore {
   private let catalogURL: URL
   private let revisionsURL: URL
   private let assetsURL: URL
+  private final class GeofileJob {
+    let token = UUID()
+    let generation: UUID?
+    var task: Task<Void, Never>?
+    var result: Result<ManagedCandidate?, Error>?
+    var waiters: [UUID: CheckedContinuation<ManagedCandidate?, Error>] = [:]
+    var activeCallers = 0
+    var published = false
+    init(generation: UUID?) { self.generation = generation }
+  }
   private var refreshingGeofiles = Set<String>()
+  private var geofileJobs: [String: GeofileJob] = [:]
   // A failed publication restores the old record, which is due again at once;
   // without this backoff maintenance re-downloads the geofiles in a tight loop.
   private var geofileRetryAfter: [String: Date] = [:]
-  private var pendingAssetRevisions: [String: Set<String>] = [:]
+  private var pendingAssetRevisions: [UUID: Set<String>] = [:]
   private var managedTasks: [String: Task<Void, Error>] = [:]
   var publishManaged: ((ManagedCandidate) async throws -> Void)?
   var now: () -> Date = Date.init
@@ -792,33 +803,48 @@ final class RoutingStore {
 
   // Called inside the existing catalog transaction, before changing the active plan.
   func prepareAssets(subscriptionID: String?) async throws {
-    guard let subscriptionID, let id = catalog.assignments[subscriptionID],
-          let index = catalog.profiles.firstIndex(where: { $0.id == id }),
-          catalog.profiles[index].enabled else { return }
-    // Reconcile missing on-disk Assets/ before checking readiness (e.g. restored backup or removed directory).
-    if !refreshingGeofiles.contains(id), reconcileMissingAssets(at: index) {
-      try save()
-    }
-    let record = catalog.profiles[index]
-    // Servers whose own rules name other codes need the geofiles reduced again. Their configs
-    // are read only after one changed, so connecting reads no secrets of servers it does not use.
-    var reapply = false
-    let refs = serverRefs(assignedSubscriptions(id))
-    if record.geofileStatus == "ready", record.originalAssetRevision != nil, !refreshingGeofiles.contains(id),
-       refs != (record.serverGeodataRefs ?? []) {
-      reapply = try serverSelectors(id) != (record.serverGeodata ?? [])
-      if !reapply, let index = catalog.profiles.firstIndex(where: { $0.id == id }) {
-        catalog.profiles[index].serverGeodataRefs = refs
+    guard let subscriptionID else { return }
+    for pass in 0..<2 {
+      guard let id = catalog.assignments[subscriptionID],
+            let index = catalog.profiles.firstIndex(where: { $0.id == id }),
+            catalog.profiles[index].enabled else { return }
+      // Reconcile missing on-disk Assets/ before checking readiness (e.g. restored backup or removed directory).
+      if !refreshingGeofiles.contains(id), reconcileMissingAssets(at: index) {
         try save()
       }
-    }
-    // The other profiles over the same links name other lists than the files were made for.
-    if record.geofileStatus == "ready", record.originalAssetRevision != nil, !refreshingGeofiles.contains(id),
-       otherSelectors(id) != (record.otherGeodata ?? []) { reapply = true }
-    guard record.geofileStatus == "pending" || reapply else { return }
-    guard !refreshingGeofiles.contains(id) else { throw RoutingStoreError.invalidImport }
-    _ = try await refreshGeofiles(id: id, force: false, file: nil, reapply: reapply) { candidate in
-      try self.publish(candidate)
+      let record = catalog.profiles[index]
+      // Servers whose own rules name other codes need the geofiles reduced again. Their configs
+      // are read only after one changed, so connecting reads no secrets of servers it does not use.
+      var reapply = false
+      let refs = serverRefs(assignedSubscriptions(id))
+      if record.geofileStatus == "ready", record.originalAssetRevision != nil, !refreshingGeofiles.contains(id),
+         refs != (record.serverGeodataRefs ?? []) {
+        reapply = try serverSelectors(id) != (record.serverGeodata ?? [])
+        if !reapply, let index = catalog.profiles.firstIndex(where: { $0.id == id }) {
+          catalog.profiles[index].serverGeodataRefs = refs
+          try save()
+        }
+      }
+      // The other profiles over the same links name other lists than the files were made for.
+      if record.geofileStatus == "ready", record.originalAssetRevision != nil, !refreshingGeofiles.contains(id),
+         otherSelectors(id) != (record.otherGeodata ?? []) { reapply = true }
+      // Also retry a failed profile that still lacks any usable asset revision (e.g. after backup restore).
+      let missingAssets = !requiredGeofileNames(for: record).isEmpty && record.assetRevision == nil
+      guard record.geofileStatus == "pending" || missingAssets || reapply else { return }
+      if let job = geofileJobs[id] {
+        // An in-flight download for an earlier profile generation is obsolete and must not block or publish.
+        guard job.generation == record.publicationGeneration else { throw RoutingStoreError.invalidImport }
+        try await joinGeofileJob(job, id: id) { candidate in
+          try self.publish(candidate)
+        }
+        if pass == 0 { continue }
+        return
+      }
+      guard !refreshingGeofiles.contains(id) else { throw RoutingStoreError.invalidImport }
+      _ = try await refreshGeofiles(id: id, force: false, file: nil, reapply: reapply) { candidate in
+        try self.publish(candidate)
+      }
+      return
     }
   }
 
@@ -839,6 +865,254 @@ final class RoutingStore {
     catalog.assignments.filter { $0.value == id }.map(\.key).sorted()
   }
 
+  private func recordGeofileFailure(id: String, generation: UUID?, error: Error) {
+    geofileRetryAfter[id] = now().addingTimeInterval(15 * 60)
+    if let currentIndex = catalog.profiles.firstIndex(where: { $0.id == id }),
+       catalog.profiles[currentIndex].publicationGeneration == generation {
+      catalog.profiles[currentIndex].geofileStatus = "failed"
+      catalog.profiles[currentIndex].geofileError = "Refresh failed; the previous usable revision is retained."
+      if case RoutingStoreError.missingGeodata(let missing) = error {
+        catalog.profiles[currentIndex].geofileError = "Proxy rules and servers need codes the geofiles lack: " +
+          "\(missing.joined(separator: ", ")). Fix the profile or its geofile links."
+      }
+      if case RoutingStoreError.geofileTooLarge = error { catalog.profiles[currentIndex].geofileError = Self.geofileTooLargeMessage }
+      try? save()
+    }
+  }
+
+  private func finishGeofileJob(_ job: GeofileJob, id: String, outcome: Result<ManagedCandidate?, Error>) {
+    job.result = outcome
+    job.task = nil
+    refreshingGeofiles.remove(id)
+    if geofileJobs[id] === job {
+      geofileJobs.removeValue(forKey: id)
+    }
+    let waiters = job.waiters
+    job.waiters.removeAll()
+    if job.activeCallers == 0 {
+      pendingAssetRevisions.removeValue(forKey: job.token)
+    }
+    for continuation in waiters.values {
+      continuation.resume(with: outcome)
+    }
+  }
+
+  private func awaitGeofileJob(_ job: GeofileJob, id: String) async throws -> ManagedCandidate? {
+    if let result = job.result {
+      return try result.get()
+    }
+    let waiterID = UUID()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        if let result = job.result {
+          continuation.resume(with: result)
+          return
+        }
+        if Task.isCancelled {
+          if job.waiters.isEmpty {
+            // Last/only waiter: cancel the underlying job and wait for its cleanup to finish.
+            job.waiters[waiterID] = continuation
+            job.task?.cancel()
+          } else {
+            continuation.resume(throwing: CancellationError())
+          }
+          return
+        }
+        job.waiters[waiterID] = continuation
+      }
+    } onCancel: {
+      Task { @MainActor [weak job] in
+        guard let job, job.result == nil, job.waiters[waiterID] != nil else { return }
+        if job.waiters.count > 1 {
+          job.waiters.removeValue(forKey: waiterID)?.resume(throwing: CancellationError())
+        } else {
+          // Last waiter: cancel the underlying job and let its completion resume after stage cleanup.
+          job.task?.cancel()
+        }
+      }
+    }
+  }
+
+  private func joinGeofileJob(
+    _ job: GeofileJob,
+    id: String,
+    publish: (ManagedCandidate) async throws -> Void
+  ) async throws {
+    job.activeCallers += 1
+    defer {
+      job.activeCallers -= 1
+      if job.activeCallers == 0, job.result != nil {
+        pendingAssetRevisions.removeValue(forKey: job.token)
+      }
+    }
+    guard let candidate = try await awaitGeofileJob(job, id: id) else { return }
+    try Task.checkCancellation()
+    guard let current = catalog.profiles.first(where: { $0.id == id }) else {
+      throw CancellationError()
+    }
+    if current.publicationGeneration == candidate.generation {
+      do {
+        try await publish(candidate)
+        job.published = true
+        geofileRetryAfter.removeValue(forKey: id)
+      } catch is CancellationError {
+        if !Task.isCancelled && job.published { return }
+        throw CancellationError()
+      } catch {
+        recordGeofileFailure(id: id, generation: candidate.generation, error: error)
+        throw error
+      }
+    } else if job.published {
+      return
+    } else {
+      throw CancellationError()
+    }
+  }
+
+  private func startGeofileJob(
+    id: String,
+    previous: RoutingRecord,
+    force: Bool,
+    file: String?,
+    reapply: Bool,
+    fresh: Bool,
+    sources: [(name: String, url: String, downloadedSource: String?, validators: GeofileValidators?)]
+  ) -> GeofileJob {
+    let job = GeofileJob(generation: previous.publicationGeneration)
+    geofileJobs[id] = job
+    refreshingGeofiles.insert(id)
+    pendingAssetRevisions[job.token] = Set([previous.assetRevision, previous.originalAssetRevision].compactMap { $0 })
+    job.task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      do {
+        try Task.checkCancellation()
+        let profile = try JSONSerialization.jsonObject(with: previous.workingProfile) as? [String: Any]
+        let chunked = profile?["UseChunkFiles"] as? Bool == true || profile?["UseChunkFiles"] as? String == "true"
+        let refs = serverRefs(assignedSubscriptions(id))
+        let servers = try serverSelectors(id)
+        let others = otherSelectors(id)
+        let collected = try Self.collectAssetSelectors(routes: previous.routeModel, servers: servers, others: others)
+
+        var previousHex = "", seededLegacy = false
+        if let legacyBase = previous.originalAssetRevision ?? previous.assetRevision {
+          if Self.isHexAssetRevision(legacyBase) {
+            previousHex = legacyBase
+          } else if Self.isLegacyUUIDAssetRevision(legacyBase) {
+            let seedRevision = try Self.randomHexRevision()
+            pendingAssetRevisions[job.token, default: []].insert(seedRevision)
+            let assets = assetsURL
+            let seeded = try await Self.offMain {
+              try Self.seedLegacyAssets(assets: assets, legacyRevision: legacyBase, seedRevision: seedRevision, sources: sources)
+            }
+            try Task.checkCancellation()
+            guard catalog.profiles.first(where: { $0.id == id })?.publicationGeneration == previous.publicationGeneration else {
+              throw CancellationError()
+            }
+            if seeded { previousHex = seedRevision; seededLegacy = true }
+          }
+        }
+
+        // Named before its files exist, so a concurrent reclaimUnusedFiles never removes the in-flight stage.
+        let reservedRevision = try Self.randomHexRevision()
+        pendingAssetRevisions[job.token, default: []].insert(reservedRevision)
+
+        let files = Dictionary(uniqueKeysWithValues: sources.map { ($0.name, $0.url) })
+        let changedFiles = sources.filter { $0.downloadedSource != nil && $0.url != $0.downloadedSource }.map(\.name)
+        let requestRefresh: Bool
+        let requestFile: String
+        if force || !fresh || previous.geofileStatus == "failed" {
+          requestRefresh = true
+          requestFile = file.flatMap { name in changedFiles.contains(where: { $0 != name }) ? nil : name } ?? ""
+        } else if !changedFiles.isEmpty {
+          requestRefresh = true
+          requestFile = changedFiles.count == 1 ? changedFiles[0] : ""
+        } else {
+          requestRefresh = false
+          requestFile = ""
+        }
+        let request: [String: Any] = [
+          "root": assetsURL.standardizedFileURL.path,
+          "revision": reservedRevision,
+          "allowReuse": !seededLegacy && !previousHex.isEmpty,
+          "previous": previousHex,
+          "files": files,
+          "selectors": collected.selectors,
+          "optional": collected.optional,
+          "reduce": chunked,
+          "dropUnreferenced": true,
+          "refresh": requestRefresh,
+          "file": requestFile,
+        ]
+        let prepared = try await prepareRoutingAssets(request)
+        try Task.checkCancellation()
+        guard let currentIndex = catalog.profiles.firstIndex(where: { $0.id == id }),
+              catalog.profiles[currentIndex].publicationGeneration == previous.publicationGeneration else {
+          throw CancellationError()
+        }
+        guard let revision = prepared["assetRevision"] as? String,
+              Self.isHexAssetRevision(revision),
+              let preparedFiles = prepared["geofiles"] as? [[String: Any]],
+              let reductionStatus = prepared["reductionStatus"] as? String,
+              ["ready", "disabled", "fullFileFallback"].contains(reductionStatus) else {
+          throw RoutingStoreError.invalidImport
+        }
+
+        var updated = catalog.profiles[currentIndex]
+        let completedAt = now()
+        var digests: [String: String] = [:]
+        for entry in preparedFiles {
+          guard let name = entry["name"] as? String,
+                let sha = entry["originalSha256"] as? String, !sha.isEmpty else {
+            throw RoutingStoreError.invalidImport
+          }
+          digests[name] = sha
+          let downloaded = entry["downloaded"] as? Bool == true
+          if name == "geoip" {
+            if downloaded {
+              updated.geoipUpdatedAt = completedAt
+              updated.geoipDownloadedSource = files["geoip"]
+            } else if updated.geoipDownloadedSource == nil {
+              updated.geoipDownloadedSource = files["geoip"]
+            }
+          } else if name == "geosite" {
+            if downloaded {
+              updated.geositeUpdatedAt = completedAt
+              updated.geositeDownloadedSource = files["geosite"]
+            } else if updated.geositeDownloadedSource == nil {
+              updated.geositeDownloadedSource = files["geosite"]
+            }
+          }
+        }
+        guard Set(digests.keys) == Set(files.keys) else { throw RoutingStoreError.invalidImport }
+        if files["geoip"] == nil { updated.geoipDownloadedSource = nil }
+        if files["geosite"] == nil { updated.geositeDownloadedSource = nil }
+        updated.assetRevision = revision
+        updated.originalAssetRevision = revision
+        updated.originalGeofileDigests = digests.isEmpty ? nil : digests
+        // Validators now live in each revision's <name>.source.json.
+        updated.geoipValidators = nil
+        updated.geositeValidators = nil
+        updated.reductionStatus = reductionStatus
+        updated.skippedGeodata = prepared["skippedGeodata"] as? [String] ?? []
+        updated.serverGeodataRefs = refs
+        updated.serverGeodata = servers
+        updated.otherGeodata = others
+        updated.lastGeoRefresh = completedAt
+        updated.geofileStatus = "ready"
+        updated.geofileError = nil
+        updated.publicationGeneration = UUID()
+        let candidate = ManagedCandidate(record: updated, generation: previous.publicationGeneration)
+        finishGeofileJob(job, id: id, outcome: .success(candidate))
+      } catch is CancellationError {
+        finishGeofileJob(job, id: id, outcome: .failure(CancellationError()))
+      } catch {
+        recordGeofileFailure(id: id, generation: previous.publicationGeneration, error: error)
+        finishGeofileJob(job, id: id, outcome: .failure(error))
+      }
+    }
+    return job
+  }
+
   private func refreshGeofiles(id: String, force: Bool, file: String?, reapply: Bool = false,
     publish: ((ManagedCandidate) async throws -> Void)?) async throws -> [String: Any] {
     guard let index = catalog.profiles.firstIndex(where: { $0.id == id }) else {
@@ -847,12 +1121,10 @@ final class RoutingStore {
     guard file == nil || file == "geoip" || file == "geosite" else {
       throw RoutingStoreError.invalidImport
     }
-    guard refreshingGeofiles.insert(id).inserted else { return snapshot() }
-    defer { refreshingGeofiles.remove(id) }
+    guard !refreshingGeofiles.contains(id) else { return snapshot() }
+    try Task.checkCancellation()
     if catalog.profiles[index].publicationGeneration == nil { catalog.profiles[index].publicationGeneration = UUID() }
     let previous = catalog.profiles[index]
-    pendingAssetRevisions[id] = Set([previous.assetRevision, previous.originalAssetRevision].compactMap { $0 })
-    defer { pendingAssetRevisions.removeValue(forKey: id) }
     // Fresh until due, by the rule dueGeofiles applies; otherwise a refresh it finds due would do nothing.
     let started = now()
     let fresh = Self.nextGeofileRefresh(last: previous.lastGeoRefresh, now: started).map { $0 > started } ?? false
@@ -869,6 +1141,8 @@ final class RoutingStore {
       return (name, source, downloaded, validators)
     }
     if sources.isEmpty {
+      refreshingGeofiles.insert(id)
+      defer { refreshingGeofiles.remove(id) }
       var updated = previous
       updated.geofileStatus = "ready"
       updated.lastGeoRefresh = now()
@@ -884,142 +1158,17 @@ final class RoutingStore {
       try await publish(ManagedCandidate(record: updated, generation: previous.publicationGeneration))
       return snapshot()
     }
-    do {
-      let profile = try JSONSerialization.jsonObject(with: previous.workingProfile) as? [String: Any]
-      let chunked = profile?["UseChunkFiles"] as? Bool == true || profile?["UseChunkFiles"] as? String == "true"
-      let refs = serverRefs(assignedSubscriptions(id))
-      let servers = try serverSelectors(id)
-      let others = otherSelectors(id)
-      let collected = try Self.collectAssetSelectors(routes: previous.routeModel, servers: servers, others: others)
-
-      var previousHex = "", seededLegacy = false
-      if let legacyBase = previous.originalAssetRevision ?? previous.assetRevision {
-        if Self.isHexAssetRevision(legacyBase) {
-          previousHex = legacyBase
-        } else if Self.isLegacyUUIDAssetRevision(legacyBase) {
-          let seedRevision = try Self.randomHexRevision()
-          pendingAssetRevisions[id, default: []].insert(seedRevision)
-          let assets = assetsURL
-          let seeded = try await Self.offMain {
-            try Self.seedLegacyAssets(assets: assets, legacyRevision: legacyBase, seedRevision: seedRevision, sources: sources)
-          }
-          try Task.checkCancellation()
-          guard catalog.profiles.first(where: { $0.id == id })?.publicationGeneration == previous.publicationGeneration else {
-            throw CancellationError()
-          }
-          if seeded { previousHex = seedRevision; seededLegacy = true }
-        }
-      }
-
-      // Named before its files exist, so a concurrent reclaimUnusedFiles never removes the in-flight stage.
-      let reservedRevision = try Self.randomHexRevision()
-      pendingAssetRevisions[id, default: []].insert(reservedRevision)
-
-      let files = Dictionary(uniqueKeysWithValues: sources.map { ($0.name, $0.url) })
-      let changedFiles = sources.filter { $0.downloadedSource != nil && $0.url != $0.downloadedSource }.map(\.name)
-      let requestRefresh: Bool
-      let requestFile: String
-      if force || !fresh || previous.geofileStatus == "failed" {
-        requestRefresh = true
-        requestFile = file.flatMap { name in changedFiles.contains(where: { $0 != name }) ? nil : name } ?? ""
-      } else if !changedFiles.isEmpty {
-        requestRefresh = true
-        requestFile = changedFiles.count == 1 ? changedFiles[0] : ""
-      } else {
-        requestRefresh = false
-        requestFile = ""
-      }
-      let request: [String: Any] = [
-        "root": assetsURL.standardizedFileURL.path,
-        "revision": reservedRevision,
-        "allowReuse": !seededLegacy && !previousHex.isEmpty,
-        "previous": previousHex,
-        "files": files,
-        "selectors": collected.selectors,
-        "optional": collected.optional,
-        "reduce": chunked,
-        "dropUnreferenced": true,
-        "refresh": requestRefresh,
-        "file": requestFile,
-      ]
-      let prepared = try await prepareRoutingAssets(request)
-      try Task.checkCancellation()
-      guard let currentIndex = catalog.profiles.firstIndex(where: { $0.id == id }),
-            catalog.profiles[currentIndex].publicationGeneration == previous.publicationGeneration else {
-        throw CancellationError()
-      }
-      guard let revision = prepared["assetRevision"] as? String,
-            Self.isHexAssetRevision(revision),
-            let preparedFiles = prepared["geofiles"] as? [[String: Any]],
-            let reductionStatus = prepared["reductionStatus"] as? String,
-            ["ready", "disabled", "fullFileFallback"].contains(reductionStatus) else {
-        throw RoutingStoreError.invalidImport
-      }
-
-      var updated = catalog.profiles[currentIndex]
-      let completedAt = now()
-      var digests: [String: String] = [:]
-      for entry in preparedFiles {
-        guard let name = entry["name"] as? String,
-              let sha = entry["originalSha256"] as? String, !sha.isEmpty else {
-          throw RoutingStoreError.invalidImport
-        }
-        digests[name] = sha
-        let downloaded = entry["downloaded"] as? Bool == true
-        if name == "geoip" {
-          if downloaded {
-            updated.geoipUpdatedAt = completedAt
-            updated.geoipDownloadedSource = files["geoip"]
-          } else if updated.geoipDownloadedSource == nil {
-            updated.geoipDownloadedSource = files["geoip"]
-          }
-        } else if name == "geosite" {
-          if downloaded {
-            updated.geositeUpdatedAt = completedAt
-            updated.geositeDownloadedSource = files["geosite"]
-          } else if updated.geositeDownloadedSource == nil {
-            updated.geositeDownloadedSource = files["geosite"]
-          }
-        }
-      }
-      guard Set(digests.keys) == Set(files.keys) else { throw RoutingStoreError.invalidImport }
-      if files["geoip"] == nil { updated.geoipDownloadedSource = nil }
-      if files["geosite"] == nil { updated.geositeDownloadedSource = nil }
-      updated.assetRevision = revision
-      updated.originalAssetRevision = revision
-      updated.originalGeofileDigests = digests.isEmpty ? nil : digests
-      // Validators now live in each revision's <name>.source.json.
-      updated.geoipValidators = nil
-      updated.geositeValidators = nil
-      updated.reductionStatus = reductionStatus
-      updated.skippedGeodata = prepared["skippedGeodata"] as? [String] ?? []
-      updated.serverGeodataRefs = refs
-      updated.serverGeodata = servers
-      updated.otherGeodata = others
-      updated.lastGeoRefresh = completedAt
-      updated.geofileStatus = "ready"
-      updated.geofileError = nil
-      updated.publicationGeneration = UUID()
-      try await publish(ManagedCandidate(record: updated, generation: previous.publicationGeneration))
-      geofileRetryAfter.removeValue(forKey: id)
-      return snapshot()
-    } catch is CancellationError {
-      throw CancellationError()
-    } catch {
-      geofileRetryAfter[id] = now().addingTimeInterval(15 * 60)
-      if let currentIndex = catalog.profiles.firstIndex(where: { $0.id == id }),
-         catalog.profiles[currentIndex].publicationGeneration == previous.publicationGeneration {
-        catalog.profiles[currentIndex].geofileStatus = "failed"
-        catalog.profiles[currentIndex].geofileError = "Refresh failed; the previous usable revision is retained."
-        if case RoutingStoreError.missingGeodata(let missing) = error {
-          catalog.profiles[currentIndex].geofileError = "Proxy rules and servers need codes the geofiles lack: " +
-            "\(missing.joined(separator: ", ")). Fix the profile or its geofile links."
-        }
-        if case RoutingStoreError.geofileTooLarge = error { catalog.profiles[currentIndex].geofileError = Self.geofileTooLargeMessage }
-        try? save()
-      }
-      throw error
-    }
+    let job = startGeofileJob(
+      id: id,
+      previous: previous,
+      force: force,
+      file: file,
+      reapply: reapply,
+      fresh: fresh,
+      sources: sources
+    )
+    try await joinGeofileJob(job, id: id, publish: publish)
+    return snapshot()
   }
 
   /// Copies a legacy UUID directory's originals and stored validators into a temporary 64-hex directory

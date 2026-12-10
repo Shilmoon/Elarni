@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Desktop (Windows, Linux, macOS) and iOS: connecting right after restoring an encrypted backup (or after an initial geofile download failure) now prepares missing routing geofiles before starting Xray instead of failing every server with `connection_failed`, reports `assets_missing` when offline, and joins an in-flight background geofile download cleanly on Apple platforms.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

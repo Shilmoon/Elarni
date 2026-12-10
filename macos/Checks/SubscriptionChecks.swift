@@ -1795,7 +1795,76 @@ struct SubscriptionChecks {
       FileManager.default.fileExists(atPath: restoredDir.appendingPathComponent("Assets/\(rebuiltRuntime.assetRevision!)/geosite.dat").path),
       "prepareAssets did not detect and rebuild runtime-missing asset directory")
     print("PASS restored catalog with missing excluded Assets/ and Revisions/ reconciles to pending and rebuilds")
-    return 9
+
+    // A failed initial download (assetRevision == nil, geofileStatus == "failed") must still be retried
+    // immediately by prepareAssets() on Connect instead of skipping until the 15-minute backoff expires.
+    let retryDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-failed-missing-assets-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: retryDir) }
+    let retryRoutes = try RoutingStore(directory: retryDir)
+    retryRoutes.publishManaged = { try retryRoutes.publish($0) }
+    var shouldFail = true
+    var retryCalls = 0
+    retryRoutes.prepareRoutingAssets = { req in
+      retryCalls += 1
+      if shouldFail { throw SubscriptionError.fetchFailed }
+      return try await restoreServer.prepare(req)
+    }
+    try retryRoutes.importProvider(
+      #"{"Name":"Failed initial","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+      subscriptionID: "source"
+    )
+    let retryProfileID = ((retryRoutes.snapshot()["profiles"] as! [[String: Any]]).first!["id"] as! String)
+    do {
+      _ = try await retryRoutes.refreshGeofiles(id: retryProfileID)
+      throw Failure(message: "initial offline geofile refresh unexpectedly succeeded")
+    } catch SubscriptionError.fetchFailed { }
+    let failedSnapshot = (retryRoutes.snapshot()["profiles"] as! [[String: Any]]).first!
+    try expect(failedSnapshot["geofileStatus"] as? String == "failed" &&
+      (try retryRoutes.runtimeRevision(subscriptionID: "source")?.assetRevision == nil),
+      "failed initial refresh did not leave failed status without assetRevision")
+    shouldFail = false
+    try await retryRoutes.prepareAssets(subscriptionID: "source")
+    let recovered = try retryRoutes.runtimeRevision(subscriptionID: "source")!
+    try expect(recovered.assetRevision != nil && retryCalls == 2,
+      "prepareAssets did not retry a failed profile with missing assetRevision")
+    print("PASS prepareAssets retries a failed profile that has no assetRevision yet")
+
+    // Concurrent same-generation refreshGeofiles and prepareAssets share one in-flight job without
+    // throwing invalidImport or double-fetching, and cancelling one waiter leaves the other intact.
+    let joinDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-join-assets-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: joinDir) }
+    let joinRoutes = try RoutingStore(directory: joinDir)
+    var joinPublications = 0
+    joinRoutes.publishManaged = { candidate in joinPublications += 1; try joinRoutes.publish(candidate) }
+    var joinGate: CheckedContinuation<Void, Error>?
+    var joinCalls = 0
+    joinRoutes.prepareRoutingAssets = { req in
+      joinCalls += 1
+      try await withCheckedThrowingContinuation { joinGate = $0 }
+      return try await restoreServer.prepare(req)
+    }
+    try joinRoutes.importProvider(
+      #"{"Name":"Joined refresh","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:ALPHA"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+      subscriptionID: "source"
+    )
+    let joinProfileID = ((joinRoutes.snapshot()["profiles"] as! [[String: Any]]).first!["id"] as! String)
+    let bgRefresh = Task { @MainActor in try await joinRoutes.refreshGeofiles(id: joinProfileID) }
+    let joinDeadline = Date().addingTimeInterval(2)
+    while joinGate == nil && Date() < joinDeadline { await Task.yield() }
+    guard let gate = joinGate else { bgRefresh.cancel(); throw Failure(message: "joined refresh did not start") }
+    let connectPrepare = Task { @MainActor in try await joinRoutes.prepareAssets(subscriptionID: "source") }
+    let cancelledWaiter = Task { @MainActor in try await joinRoutes.prepareAssets(subscriptionID: "source") }
+    await Task.yield()
+    cancelledWaiter.cancel()
+    do { try await cancelledWaiter.value; throw Failure(message: "cancelled waiter succeeded") } catch is CancellationError { }
+    gate.resume(returning: ())
+    try await connectPrepare.value
+    _ = try await bgRefresh.value
+    try expect(joinCalls == 1 && (try joinRoutes.runtimeRevision(subscriptionID: "source")?.assetRevision != nil) &&
+      joinPublications <= 1,
+      "same-generation refreshGeofiles and prepareAssets did not share one job cleanly: calls=\(joinCalls) pubs=\(joinPublications)")
+    print("PASS same-generation refreshGeofiles and prepareAssets share one in-flight job")
+    return 11
   }
 
   static func routingMigrationChecks(directory: URL) async throws -> Int {

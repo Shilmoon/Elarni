@@ -11415,6 +11415,173 @@ sys.exit(child.wait())
     );
   });
 
+  test(
+    'connect prepares pending geofiles after restoring a backup and reports missing assets offline',
+    () async {
+      final assets = '${coreEnvironment['LOCALAPPDATA']}/Elarni/assets';
+      final preparations = File.fromUri(
+        temporary.uri.resolve('restored-assets'),
+      );
+      final offline = File.fromUri(
+        temporary.uri.resolve('restored-assets-offline'),
+      );
+      // Only geofile downloads are simulated: the stub writes a real protobuf
+      // geosite.dat containing TEST so Xray actually validates geosite:test
+      // and fails to start if no asset revision is provided.
+      await useStub('''
+import json, os, subprocess, sys, threading, uuid
+def pb_bytes(num, payload):
+    return bytes([(num << 3) | 2, len(payload)]) + payload
+def geosite_test():
+    domain = pb_bytes(2, bytes([8, 3]) + pb_bytes(2, b'example.com'))
+    return pb_bytes(1, pb_bytes(1, b'TEST') + domain)
+line = sys.stdin.readline()
+request = json.loads(line)
+if request['method'] == 'prepareRoutingAssets':
+    with open(${jsonEncode(preparations.path)}, 'a') as log: print(request['payload']['previous'], file=log)
+    if os.path.exists(${jsonEncode(offline.path)}):
+        print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
+        sys.exit()
+    revision = uuid.uuid4().hex + uuid.uuid4().hex
+    target_dir = os.path.join(${jsonEncode(assets)}, revision)
+    os.makedirs(target_dir, exist_ok=True)
+    with open(os.path.join(target_dir, 'geosite.dat'), 'wb') as out:
+        out.write(geosite_test())
+    print(json.dumps({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
+    sys.exit()
+child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+child.stdin.write(line.encode())
+child.stdin.flush()
+def forward_eof():
+    sys.stdin.read()
+    child.stdin.close()
+threading.Thread(target=forward_eof, daemon=True).start()
+sys.exit(child.wait())
+''');
+      await prepare();
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(feed.close);
+      feed.listen((request) async {
+        request.response.write(profile);
+        await request.response.close();
+      });
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final remoteId = added.snapshot.subscriptions.last.id;
+      await backend.control.refreshSubscription(
+        remoteId,
+        challenge: added.warning!.challenge,
+      );
+      final localId =
+          (await backend.control.subscriptions()).subscriptions.first.id;
+      CatalogMap geoRoute(String name, String path) => {
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DirectSites': ['geosite:test'],
+        'Geositeurl': 'https://fixture.invalid/$path.dat',
+        'UseChunkFiles': 'true',
+      };
+      final firstRoute = (await backend.control.importRouting(
+        jsonEncode(geoRoute('First geo route', 'first')),
+      )).profiles.single.id;
+      final secondRoute = (await backend.control.importRouting(
+        jsonEncode(geoRoute('Second geo route', 'second')),
+      )).profiles.singleWhere((p) => p.name == 'Second geo route').id;
+      await backend.control.assignRoutingProfile(localId, firstRoute);
+      await backend.control.assignRoutingProfile(remoteId, secondRoute);
+      final password = 'synthetic backup password';
+      await backend.control.exportCatalogBackup(password);
+      final backupFile = File.fromUri(
+        temporary.uri.resolve('geo-backup.json'),
+      );
+      await backupFile.writeAsString(savedBackup!);
+      pickedPath = backupFile.path;
+      final restored = await backend.control.restoreCatalogBackup(password);
+      // Restored routes start pending with no prepared asset revision.
+      final restoredRoutes = await backend.control.routingProfiles();
+      expect(
+        restoredRoutes.profiles.every((p) => p.geofileStatus == 'pending'),
+        isTrue,
+      );
+      final restoredRemote = restored.subscriptions.singleWhere(
+        (s) => !s.isLocal,
+      );
+      final restoredRemoteNode = restoredRemote.nodes.single.id;
+      // Refreshing the subscription (like a user refreshing after backup
+      // restore) must not leave Connect failing with connection_failed.
+      final review = await backend.control.refreshSubscription(
+        restoredRemote.id,
+      );
+      if (review.warning != null) {
+        await backend.control.refreshSubscription(
+          restoredRemote.id,
+          challenge: review.warning!.challenge,
+        );
+      }
+      // Offline: Connect reports assets_missing (not connection_failed) and
+      // records geofileStatus == failed on the route.
+      await offline.create();
+      await expectLater(
+        backend.control.connect(),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'assets_missing'),
+        ),
+      );
+      expect(
+        (await backend.control.routingProfiles()).profiles
+            .singleWhere((p) => p.name == 'First geo route')
+            .geofileStatus,
+        'failed',
+      );
+      // Back online: Connect retries preparing the failed route without waiting
+      // for the background schedule, and Xray starts with the prepared geosite.
+      await offline.delete();
+      expect(await backend.control.connect(), 'connected');
+      expect(
+        (await backend.control.routingProfiles()).profiles
+            .singleWhere((p) => p.name == 'First geo route')
+            .geofileStatus,
+        'ready',
+      );
+      await checkSocks(
+        (await backend.control.tunnelSettings()).socksPort,
+        target.port,
+      );
+      // Switching while connected to another restored server whose route still
+      // has pending geofiles: offline refuses with assets_missing without
+      // dropping the working tunnel; online prepares and switches.
+      await offline.create();
+      await expectLater(
+        backend.control.selectNode(restoredRemoteNode),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'assets_missing'),
+        ),
+      );
+      expect(await backend.control.state(), 'connected');
+      await checkSocks(
+        (await backend.control.tunnelSettings()).socksPort,
+        target.port,
+      );
+      await offline.delete();
+      final switched = await backend.control.selectNode(restoredRemoteNode);
+      expect(switched.state, 'connected');
+      expect(
+        (await backend.control.routingProfiles()).profiles
+            .singleWhere((p) => p.name == 'Second geo route')
+            .geofileStatus,
+        'ready',
+      );
+      await checkSocks(
+        (await backend.control.tunnelSettings()).socksPort,
+        target.port,
+      );
+    },
+  );
+
   // The VPN's FakeDNS answers system lookups from 198.18.0.0/15, which the
   // download refuses as private; through the listener it resolves in the tunnel.
   test('geofiles download through the running VPN listener', () async {

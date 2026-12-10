@@ -15,7 +15,8 @@ extension TunnelMethodChannel {
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared {
       let store = try subscriptionStore()
-      guard store.selectedNodeID() != nil else { throw RunnerTunnelError.notPrepared }
+      guard let nodeID = store.selectedNodeID() else { throw RunnerTunnelError.notPrepared }
+      try await store.routing.prepareAssets(subscriptionID: try store.subscriptionID(nodeID: nodeID))
       try await synchronizeSelectedPlan(store)
       return
     }
@@ -25,7 +26,8 @@ extension TunnelMethodChannel {
           let plan = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
           ["xrayOutbound", "xrayProfile"].contains(plan["outboundFormat"] as? String ?? "") else { return }
     let store = try subscriptionStore()
-    guard store.selectedNodeID() != nil else { throw RunnerTunnelError.notPrepared }
+    guard let nodeID = store.selectedNodeID() else { throw RunnerTunnelError.notPrepared }
+    try await store.routing.prepareAssets(subscriptionID: try store.subscriptionID(nodeID: nodeID))
     // A cancelled switch may have saved its candidate without committing selection.
     try await synchronizeSelectedPlan(store)
   }
