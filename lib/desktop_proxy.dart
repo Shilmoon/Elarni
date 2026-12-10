@@ -59,6 +59,7 @@ final class DesktopProxy {
     Duration? wifiInterval,
     SystemProxySession? systemProxy,
     bool? coreFailover,
+    bool? linux,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
@@ -96,7 +97,8 @@ final class DesktopProxy {
        _wifiNetwork = wifiNetwork ?? readWiFiNetwork,
        _wifiInterval = wifiInterval ?? const Duration(seconds: 5),
        _systemProxy = systemProxy,
-       _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows);
+       _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
+       _linux = linux ?? Platform.isLinux;
   final String corePath, domainPath;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
@@ -125,7 +127,7 @@ final class DesktopProxy {
   // Whether the core is given the allowed backups and moves new connections
   // to one by itself, without a restart (Vendor/libXray/xray/failover.go).
   // On Linux and Windows, which run this class; tests choose.
-  final bool _coreFailover;
+  final bool _coreFailover, _linux;
   // The server each outbound of the running tunnel's failover is, and the
   // core's last status of it: null until its first, and with no failover.
   Map<String, String> _coreNodes = const {};

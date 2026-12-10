@@ -2524,4 +2524,39 @@ void main() {
     expect(partial.includedRoutes, const ['10.0.0.0/8']);
     expect(partial.excludedRoutes, const ['10.0.0.0/9']);
   });
+
+  test('updateTunnelSettings enforces platform implicit discovery and hideVPNIcon exclusions in TUN mode', () async {
+    final invalid = throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_settings'));
+    for (final linux in [false, true]) {
+      Object? stored;
+      var rev = 0;
+      final proxy = DesktopProxy(
+        corePath: 'unused-core', domainPath: 'unused-domain', linux: linux,
+        catalogIO: (m, p) async {
+          if (m == 'loadCatalog') return {'catalog': stored, 'revision': '$rev'};
+          if (m == 'saveCatalog') { stored = p['catalog']; return {'revision': '${++rev}'}; }
+          return {};
+        },
+        platformIO: (_, _) async => {},
+      );
+      addTearDown(proxy.dispose);
+      final base = (await proxy.control.tunnelSettings()).copyWith(xrayTunEnabled: true);
+      await expectLater(proxy.control.updateTunnelSettings(
+        base.copyWith(includedRoutes: const ['10.0.0.0/8', 'ff00::/8'], excludedRoutes: const ['10.0.0.0/8']),
+      ), invalid);
+      await expectLater(proxy.control.updateTunnelSettings(base.copyWith(includedRoutes: const ['224.0.0.0/4'])), invalid);
+      final kept = await proxy.control.updateTunnelSettings(base.copyWith(
+        blockWithoutVPN: true, includedRoutes: const ['10.0.0.0/8', 'ff00::/8'], excludedRoutes: const ['10.0.0.0/8'],
+      ));
+      expect(kept.blockWithoutVPN, isTrue);
+      final hideOnly = base.copyWith(hideVPNIcon: true, includedRoutes: const ['::/128']);
+      if (!linux) {
+        await expectLater(proxy.control.updateTunnelSettings(hideOnly), invalid);
+        await expectLater(proxy.control.updateTunnelSettings(base.copyWith(hideVPNIcon: true, includedRoutes: const ['0.0.0.0/8'])), invalid);
+        expect((await proxy.control.updateTunnelSettings(base.copyWith(includedRoutes: const ['::/128']))).includedRoutes, const ['::/128']);
+      } else {
+        expect((await proxy.control.updateTunnelSettings(hideOnly)).includedRoutes, const ['::/128']);
+      }
+    }
+  });
 }

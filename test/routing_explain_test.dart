@@ -419,6 +419,17 @@ void main() {
       )!;
       expect(v6ExcludedCustom.included, ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', '198.51.100.252/30']);
       expect(v6ExcludedCustom.excluded, contains('2001:db8::/32'));
+
+      final macosV6Excluded = effectiveRoutes(
+        const TunnelSettings(
+          includedRoutes: ['10.0.0.0/8', '2001:db8::/32'],
+          excludedRoutes: ['2001:db8::/32', 'fc00::/7'],
+        ),
+        desktopCore: false,
+        linux: false,
+      )!;
+      expect(macosV6Excluded.included, ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15']);
+      expect(macosV6Excluded.excluded, containsAll(['2001:db8::/32', 'fc00::/7']));
     });
   });
 

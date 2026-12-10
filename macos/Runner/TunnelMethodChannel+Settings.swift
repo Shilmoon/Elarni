@@ -116,6 +116,7 @@ extension TunnelMethodChannel {
   /// that error names every rule routed through such a server. A catalog that cannot be read fails as it is.
   func connectionPlanSettings(_ settings: AppTunnelSettings,
                               store: @autoclosure () throws -> SubscriptionStore) throws -> [String: Any] {
+    try settings.validate()
     var map = settings.connectionPlanMap
     guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return map }
     var targets = settings.perAppTargets.filter { !$0.value.hasPrefix("node:") }
@@ -260,7 +261,18 @@ struct AppTunnelSettings: Codable, Equatable {
     if base == nil, (40...50).contains(memoryLimitMB) { memoryLimitMB = 0 }
     includedRoutes = included
     excludedRoutes = excluded
-    try validate()
+    try validate(requireEffectiveRoutes: base != nil)
+  }
+
+  private var effectiveExcludedRoutes: [String] {
+    excludedRoutes
+      + (includeAllNetworks ? [] : ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"])
+      + (hideVPNIcon ? ["0.0.0.0/8", "::/128"] : [])
+  }
+
+  var routesIPv6: Bool {
+    let ipv6 = includedRoutes.filter { $0.contains(":") }
+    return !ipv6.isEmpty && Self.hasEffectiveUserRoutes(included: ipv6, excluded: effectiveExcludedRoutes)
   }
 
   func validateRoutePolicy() throws {
@@ -277,7 +289,7 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
-  func validate() throws {
+  func validate(requireEffectiveRoutes: Bool = true) throws {
     func range(_ value: String, _ min: Int, _ max: Int) -> Bool {
       let parts = value.split(separator: "-", omittingEmptySubsequences: false)
       guard value.utf8.count <= 11, (1...2).contains(parts.count),
@@ -317,9 +329,9 @@ struct AppTunnelSettings: Codable, Equatable {
           Set(excludedRoutes).count == excludedRoutes.count,
           includedRoutes.allSatisfy(Self.validCIDR),
           excludedRoutes.allSatisfy(Self.validCIDR),
-          Self.hasEffectiveUserRoutes(
+          !requireEffectiveRoutes || Self.hasEffectiveUserRoutes(
             included: includedRoutes.isEmpty ? ["0.0.0.0/0", "::/0"] : includedRoutes,
-            excluded: excludedRoutes
+            excluded: effectiveExcludedRoutes
           ),
           perAppTargets.allSatisfy({ process, target in
             (perAppProcesses ?? []).contains(process) && (["direct", "routing", "block"].contains(target) ||

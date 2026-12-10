@@ -5,6 +5,8 @@ enum TunnelSettingsFactory {
   /// LAN discovery (multicast, the limited broadcast) reaches no device through the tunnel, so it
   /// stays on the physical network unless the kill switch keeps everything inside.
   static let discoveryRoutes = ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"]
+  /// The route exclusions of the hide-VPN-icon workaround.
+  static let hideVPNIconRoutes = ["0.0.0.0/8", "::/128"]
   /// The tunnel's own address ranges, as `make` sets them: a connection from them runs through it.
   static let tunnelPrefixes = ["192.0.2.0/30", "2001:db8::/126"]
 
@@ -13,20 +15,24 @@ enum TunnelSettingsFactory {
   /// resolves to an address that leaves by the physical network.
   static let requiredRoutes = ["198.18.0.0/15", "fc00::/18", "2001:2::1/128"]
 
-  /// Whether the configured `includedRoutes` carry IPv6 routes, IPv6 DNS, and IPv6 FakeDNS protection.
-  static func routesIPv6(includedRoutes: [String]) -> Bool {
-    includedRoutes.contains { ipv6Route($0) != nil }
+  /// Whether subtracting `excludedRoutes` from `includedRoutes` leaves at least one IPv6 route.
+  static func routesIPv6(includedRoutes: [String], excludedRoutes: [String] = []) -> Bool {
+    let v6 = includedRoutes.filter { $0.contains(":") && CIDR(parsing: $0) != nil }
+    return !v6.isEmpty && hasEffectiveUserRoutes(
+      included: v6,
+      excluded: excludedRoutes.filter { $0.contains(":") && CIDR(parsing: $0) != nil }
+    )
   }
 
   /// The tunnel DNS resolvers advertised for `includedRoutes` (IPv6 DNS only when IPv6 is routed).
-  static func dnsServers(includedRoutes: [String]) -> [String] {
-    routesIPv6(includedRoutes: includedRoutes) ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"]
+  static func dnsServers(includedRoutes: [String], excludedRoutes: [String] = []) -> [String] {
+    routesIPv6(includedRoutes: includedRoutes, excludedRoutes: excludedRoutes) ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"]
   }
 
   /// The included routes with the required ones a list does not cover; the IPv6 ones join a list
   /// that routes IPv6.
-  static func routed(_ included: [String]) -> [String] {
-    let hasIPv6 = routesIPv6(includedRoutes: included)
+  static func routed(_ included: [String], excluded: [String] = []) -> [String] {
+    let hasIPv6 = routesIPv6(includedRoutes: included, excludedRoutes: excluded)
     return included + requiredRoutes.filter { needed in
       (hasIPv6 || !needed.contains(":")) && !included.contains { covers($0, needed) }
     }
@@ -173,14 +179,15 @@ enum TunnelSettingsFactory {
     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "192.0.2.1")
     settings.mtu = NSNumber(value: plan.mtu)
     let runtime = plan.runtimeSettings
-    guard Self.hasEffectiveUserRoutes(included: runtime.includedRoutes, excluded: runtime.excludedRoutes) else {
+    let discovery = keepDiscovery ? [] : discoveryRoutes
+    let effectiveExclusions = runtime.excludedRoutes + discovery + (runtime.hideVPNIcon ? hideVPNIconRoutes : [])
+    guard Self.hasEffectiveUserRoutes(included: runtime.includedRoutes, excluded: effectiveExclusions) else {
       throw SettingsError.noEffectiveRoutes
     }
-    let discovery = keepDiscovery ? [] : discoveryRoutes
-    let included = routed(runtime.includedRoutes)
+    let routesIPv6 = Self.routesIPv6(includedRoutes: runtime.includedRoutes, excludedRoutes: effectiveExclusions)
+    let included = routed(runtime.includedRoutes, excluded: effectiveExclusions)
     let ipv4Included = included.compactMap(ipv4Route)
     let ipv6Included = included.compactMap(ipv6Route)
-    let routesIPv6 = Self.routesIPv6(includedRoutes: runtime.includedRoutes)
     let userExcluded = protectedExclusions(runtime.excludedRoutes, routesIPv6: routesIPv6, dnsServers: plan.dnsServers)
 
     let ipv4 = NEIPv4Settings(addresses: ["192.0.2.2"], subnetMasks: ["255.255.255.252"])

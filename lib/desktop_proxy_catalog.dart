@@ -881,7 +881,14 @@ extension _ProxyCatalog on DesktopProxy {
         settings.includeAllNetworks || settings.blockWithoutVPN
         ? const ['0.0.0.0/0', '::/0']
         : included;
-    if (!hasEffectiveUserRoutes(baseIncluded, excluded)) {
+    final effectiveExcluded = [
+      ...excluded,
+      if (settings.xrayTunEnabled && !settings.blockWithoutVPN)
+        ...const ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'],
+      if (settings.xrayTunEnabled && settings.hideVPNIcon && !_linux)
+        ...const ['0.0.0.0/8', '::/128'],
+    ];
+    if (!hasEffectiveUserRoutes(baseIncluded, effectiveExcluded)) {
       throw desktopError('invalid_settings');
     }
   }

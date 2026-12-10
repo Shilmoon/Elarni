@@ -34,6 +34,7 @@ extension TunnelMethodChannel {
     try Task.checkCancellation()
     guard commands.intent == .connected else { throw RunnerTunnelError.connectionIntentRequired }
     try settingsStore.current.validateRoutePolicy()
+    try settingsStore.current.validate()
     let selected = try await loadManager()
 #if DEBUG
     if options != nil, selected.connection.status != .disconnected { throw RunnerTunnelError.invalidState }
@@ -721,6 +722,7 @@ extension TunnelMethodChannel {
   @MainActor
   func fullRestartProvider(_ selected: NETunnelProviderManager, plan: Data? = nil) async throws {
     try settingsStore.current.validateRoutePolicy()
+    try settingsStore.current.validate()
     providerRestartDepth += 1
     defer { providerRestartDepth -= 1 }
     try await stopForRestart(selected)
@@ -897,7 +899,7 @@ extension TunnelMethodChannel {
     let nodeID = try store.nodeID(secretRef: secretRef)
     let baseSettings = overrideSettings ?? settingsStore.current
     let settings = baseSettings.applyingIPPreference(try store.ipPreference(nodeID: nodeID))
-    let routesIPv6 = settings.includedRoutes.contains { $0.contains(":") }
+    let routesIPv6 = settings.routesIPv6
     var plan: [String: Any] = [
       "schemaVersion": 1,
       "secretRef": secretRef,

@@ -1151,6 +1151,21 @@ struct CoreChecks {
       let incompatible = try plan(["dnsServers": ["2001:2::1"]], settings: ["includedRoutes": ["10.0.0.0/8"]])
       try rejects { try incompatible.validate() }
       try rejects { _ = try TunnelSettingsFactory.make(plan: incompatible, excludedEndpointAddresses: ["203.0.113.1"]) }
+      // Post-exclusion IPv6 detection: excluding the only IPv6 include disables IPv6 routes, FakeDNS, and DNS.
+      let splitIncluded = ["10.0.0.0/8", "2001:db8::/32"]
+      let splitExcluded = ["2001:db8::/32"]
+      try expect(!TunnelSettingsFactory.routesIPv6(includedRoutes: splitIncluded, excludedRoutes: splitExcluded), "excluded IPv6 route still claimed IPv6")
+      try expect(TunnelSettingsFactory.dnsServers(includedRoutes: splitIncluded, excludedRoutes: splitExcluded) == ["198.18.0.1"], "excluded IPv6 route advertised IPv6 DNS")
+      try expect(TunnelSettingsFactory.routed(splitIncluded, excluded: splitExcluded) == ["10.0.0.0/8", "2001:db8::/32", "198.18.0.0/15"], "excluded IPv6 route added IPv6 FakeDNS/DNS")
+      let split = try TunnelSettingsFactory.make(
+        plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: ["includedRoutes": splitIncluded, "excludedRoutes": splitExcluded]),
+        excludedEndpointAddresses: ["203.0.113.1"]
+      )
+      try expect(split.ipv6Settings == nil && split.dnsSettings?.servers == ["198.18.0.1"], "split route installed IPv6 settings or DNS")
+      try expect(split.ipv4Settings?.includedRoutes?.map(\.destinationAddress) == ["10.0.0.0", "198.18.0.0"], "split route IPv4 includes")
+      let splitV6DNSOnly = try plan(["dnsServers": ["2001:2::1"]], settings: ["includedRoutes": splitIncluded, "excludedRoutes": splitExcluded])
+      try rejects { try splitV6DNSOnly.validate() }
+      try rejects { _ = try TunnelSettingsFactory.make(plan: splitV6DNSOnly, excludedEndpointAddresses: ["203.0.113.1"]) }
       // User exclusions overlapping tunnel DNS or FakeDNS are subtracted so they cannot carve out required ranges.
       let carving = try TunnelSettingsFactory.make(
         plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: [

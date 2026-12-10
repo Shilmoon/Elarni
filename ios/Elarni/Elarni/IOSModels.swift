@@ -341,7 +341,13 @@ struct IOSTunnelSettings: Codable, Equatable {
   var includedRoutes = ["0.0.0.0/0", "::/0"]
   var excludedRoutes: [String] = []
 
-  func validate() throws {
+  var effectiveExcludedRoutes: [String] {
+    excludedRoutes
+      + (includeAllNetworks ? [] : TunnelSettingsFactory.discoveryRoutes)
+      + (hideVPNIcon == true ? TunnelSettingsFactory.hideVPNIconRoutes : [])
+  }
+
+  func validate(requireEffectiveRoutes: Bool = true) throws {
     func range(_ text: String, low: Int, high: Int) -> Bool {
       let parts = text.split(separator: "-", omittingEmptySubsequences: false)
       guard (1...2).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
@@ -357,7 +363,8 @@ struct IOSTunnelSettings: Codable, Equatable {
           fragmentPackets == "tlshello" || range(fragmentPackets, low: 1, high: 65535),
           range(fragmentLength, low: 1, high: 65535), range(fragmentInterval, low: 0, high: 1000),
           includedRoutes.allSatisfy(Self.validCIDR), excludedRoutes.allSatisfy(Self.validCIDR),
-          TunnelSettingsFactory.hasEffectiveUserRoutes(included: includedRoutes, excluded: excludedRoutes),
+          !requireEffectiveRoutes || TunnelSettingsFactory.hasEffectiveUserRoutes(
+            included: includedRoutes, excluded: effectiveExcludedRoutes),
           (trustedWiFiNetworks ?? []).count <= 64,
           (trustedWiFiNetworks ?? []).allSatisfy({ (1...32).contains($0.utf8.count) &&
             $0.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) }),

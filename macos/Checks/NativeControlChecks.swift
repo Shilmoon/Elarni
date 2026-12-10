@@ -131,6 +131,38 @@ struct NativeControlChecks {
       throw Failure(message: "partially excluded routes were altered or rejected")
     }
     print("PASS macOS settings reject completely covered includedRoutes and accept partial cover")
+    // Upgrade regression: legacy covered routes load intact, refuse connect, and allow route recovery.
+    do {
+      let suite = "elarni-legacy-routes-\(UUID().uuidString)"
+      let legacyDefaults = UserDefaults(suiteName: suite)!
+      let legacyDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+      defer { legacyDefaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: legacyDir) }
+      var legacy = AppTunnelSettings.defaults
+      legacy.includeAllNetworks = true; legacy.muxEnabled = true
+      legacy.includedRoutes = ["10.0.0.0/8"]; legacy.excludedRoutes = ["10.0.0.0/8"]
+      legacyDefaults.set(try JSONEncoder().encode(legacy), forKey: "ElarniTunnelSettingsV1")
+      let (legacyStore, legacySelected, _) = try await twoSubscriptions(legacyDir)
+      let legacyManager = SwitchManager(plan: Data("{}".utf8)); legacyManager.fixtureSession.startable = true
+      let legacyMessenger = ControlMessenger()
+      let legacyController = TunnelMethodChannel(messenger: legacyMessenger, defaults: legacyDefaults,
+        observesSystem: false, makeSubscriptions: { legacyStore }, loadPreferences: { [legacyManager] })
+      defer { withExtendedLifetime(legacyController) {} }
+      let loaded = legacyController.settingsStore.current
+      guard loaded.includeAllNetworks, loaded.muxEnabled, loaded.includedRoutes == ["10.0.0.0/8"],
+            loaded.excludedRoutes == ["10.0.0.0/8"] else { throw Failure(message: "legacy covered routes lost on load") }
+      do { _ = try legacyController.connectionPlanSettings(loaded, store: legacyStore); throw Failure(message: "plan accepted covered routes") }
+      catch RunnerTunnelError.invalidSettings {}
+      do { _ = try await legacyMessenger.call("connect"); throw Failure(message: "connect accepted covered routes") }
+      catch let failure as Failure where failure.message == "connect: invalid_settings" {}
+      guard legacyManager.fixtureSession.starts == 0 else { throw Failure(message: "connect started tunnel with covered routes") }
+      do { _ = try await legacyMessenger.call("updateTunnelSettings", arguments: ["muxEnabled": false]); throw Failure(message: "save kept covered routes") }
+      catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
+      let fixed = try await legacyMessenger.call("updateTunnelSettings", arguments: ["excludedRoutes": ["10.0.0.0/9"]])
+      guard fixed["includeAllNetworks"] as? Bool == true, fixed["muxEnabled"] as? Bool == true,
+            fixed["excludedRoutes"] as? [String] == ["10.0.0.0/9"] else { throw Failure(message: "route edit lost unrelated settings") }
+      _ = try legacyController.makePlan(secretRef: legacyStore.outboundRef(nodeID: legacySelected.node))
+      print("PASS macOS legacy covered routes load intact, refuse connect, and allow route recovery")
+    }
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])
       throw Failure(message: "a routing link without a selected server was accepted")
