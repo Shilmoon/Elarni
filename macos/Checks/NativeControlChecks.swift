@@ -275,6 +275,7 @@ struct NativeControlChecks {
     await record("icmpKillSwitchGuardAndSettingsRestartCheck") { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
     await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
     await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
+    await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
 
     currentCheck = "icmpProbeChecks"
 
@@ -295,7 +296,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("41 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("42 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -788,6 +789,151 @@ struct NativeControlChecks {
       } catch let failure as Failure where failure.message == "\(method): \(expectedCode)" {}
     }
     print("PASS macOS routing explain channel runs all five elarni-domain operations without catalog and maps errors")
+  }
+
+  static func idlePerformanceAndCachingCheck(defaults: UserDefaults) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-idle-\(UUID())")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 1. Unscheduled/never-fetched remote subscriptions omit moving `now` from snapshot()
+    //    while remaining immediately due; scheduled subscriptions keep bit-identical nextRefreshAt.
+    let store = try makeFixtureStore(in: dir)
+    var clock = Date(timeIntervalSince1970: 1_767_225_600.123456)
+    store.now = { clock }
+    let unscheduledID = try store.register(urlText: "https://provider.example/feed")
+    let snap1 = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == unscheduledID }
+    guard snap1?["nextRefreshAt"] is NSNull else {
+      throw Failure(message: "unscheduled subscription emitted non-null nextRefreshAt: \(String(describing: snap1?["nextRefreshAt"]))")
+    }
+    clock = clock.addingTimeInterval(15.75)
+    let snap2 = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == unscheduledID }
+    guard snap2?["nextRefreshAt"] is NSNull else {
+      throw Failure(message: "unscheduled subscription emitted moving nextRefreshAt after clock advance")
+    }
+    guard store.dueSubscriptions().contains(unscheduledID), store.nextRefreshDate() == clock else {
+      throw Failure(message: "unscheduled subscription lost immediate refresh scheduling")
+    }
+
+    let scheduledDir = dir.appendingPathComponent("scheduled")
+    try FileManager.default.createDirectory(at: scheduledDir, withIntermediateDirectories: true)
+    let wallNow = Date()
+    let last = wallNow.addingTimeInterval(-600)
+    let storedNext = wallNow.addingTimeInterval(3600)
+    try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1,
+      "subscriptions": [[
+        "id": "sched",
+        "providerName": "Scheduled",
+        "sourceRef": "synthetic",
+        "nodes": [],
+        "status": "ready",
+        "isLocal": false,
+        "lastSuccessfulFetch": last.timeIntervalSinceReferenceDate,
+        "refreshInterval": 4 * 3600,
+        "refreshSchedule": [
+          "nextRefreshAt": storedNext.timeIntervalSinceReferenceDate,
+          "retryIndex": 0,
+          "paused": false,
+        ],
+      ]],
+    ]).write(to: scheduledDir.appendingPathComponent("subscriptions-v1.json"))
+    let scheduledStore = try makeFixtureStore(in: scheduledDir)
+    var scheduledClock = wallNow.addingTimeInterval(0.111111)
+    scheduledStore.now = { scheduledClock }
+    let firstNext = ((scheduledStore.snapshot()["subscriptions"] as? [[String: Any]])?.first)?["nextRefreshAt"] as? Double
+    scheduledClock = scheduledClock.addingTimeInterval(5.123456)
+    let secondNext = ((scheduledStore.snapshot()["subscriptions"] as? [[String: Any]])?.first)?["nextRefreshAt"] as? Double
+    scheduledClock = scheduledClock.addingTimeInterval(37.987654)
+    let thirdNext = ((scheduledStore.snapshot()["subscriptions"] as? [[String: Any]])?.first)?["nextRefreshAt"] as? Double
+    guard let firstNext, firstNext == secondNext, firstNext == thirdNext else {
+      throw Failure(message: "scheduled nextRefreshAt drifted across snapshots: \(String(describing: firstNext)), \(String(describing: secondNext)), \(String(describing: thirdNext))")
+    }
+
+    // 2. readOnlyMethods do not invoke scheduleMaintenance(), while startup and mutations do.
+    let maintMessenger = ControlMessenger()
+    let maintController = TunnelMethodChannel(messenger: maintMessenger, defaults: defaults,
+      observesSystem: true, makeSubscriptions: { scheduledStore }, loadPreferences: { [] })
+    defer { withExtendedLifetime(maintController) {} }
+    for _ in 0..<200 where maintController.maintenanceScheduleCount == 0 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    maintController.pathMonitors.forEach { $0.cancel() }
+    // Allow any already-enqueued path update Task to settle on MainActor before snapshotting count.
+    try await Task.sleep(for: .milliseconds(25))
+    guard maintController.maintenanceScheduleCount >= 1 else {
+      throw Failure(message: "startup did not evaluate scheduleMaintenance()")
+    }
+    let beforeReadOnly = maintController.maintenanceScheduleCount
+    for method in ["state", "subscriptions", "automationStatus", "tunnelSettings", "routingProfiles"] {
+      _ = try await maintMessenger.call(method)
+    }
+    await Task.yield()
+    guard maintController.maintenanceScheduleCount == beforeReadOnly else {
+      throw Failure(message: "readOnlyMethods triggered scheduleMaintenance() (\(beforeReadOnly) -> \(maintController.maintenanceScheduleCount))")
+    }
+    _ = try await maintMessenger.call("renameSubscription", arguments: ["id": "sched", "name": "Renamed"])
+    for _ in 0..<50 where maintController.maintenanceScheduleCount == beforeReadOnly {
+      await Task.yield()
+    }
+    guard maintController.maintenanceScheduleCount == beforeReadOnly + 1 else {
+      throw Failure(message: "mutation did not trigger scheduleMaintenance()")
+    }
+
+    // 3. loadManager() negative-caches notPrepared, does not cache transient errors,
+    //    and invalidates on NEVPNConfigurationChange and mutations.
+    var loadCalls = 0
+    var failLoad = true
+    var profiles: [NETunnelProviderManager] = []
+    let cacheMessenger = ControlMessenger()
+    let cacheController = TunnelMethodChannel(messenger: cacheMessenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { scheduledStore }, loadPreferences: {
+        loadCalls += 1
+        if failLoad { throw NSError(domain: NEVPNErrorDomain, code: 5) }
+        return profiles
+      })
+    defer { withExtendedLifetime(cacheController) {} }
+    do {
+      _ = try await cacheMessenger.call("state")
+      throw Failure(message: "transient preferences error was ignored")
+    } catch let failure as Failure where failure.message == "state: vpn_configuration_failed" {}
+    guard loadCalls == 1, !cacheController.managerMissing else {
+      throw Failure(message: "transient load error polluted negative cache")
+    }
+
+    failLoad = false
+    for _ in 0..<3 {
+      let reply = try await cacheMessenger.call("state")
+      guard reply["state"] as? String == "disconnected" else {
+        throw Failure(message: "unexpected state without VPN profile: \(reply)")
+      }
+    }
+    guard loadCalls == 2, cacheController.managerMissing else {
+      throw Failure(message: "loadManager did not negative-cache notPrepared (loadCalls=\(loadCalls))")
+    }
+
+    let created = SwitchManager(plan: Data("{}".utf8))
+    created.fixtureSession.fixtureStatus = .disconnected
+    profiles = [created]
+    cacheController.handleConfigurationChange()
+    let afterChange = try await cacheMessenger.call("state")
+    guard afterChange["state"] as? String == "disconnected", loadCalls == 3, cacheController.manager === created else {
+      throw Failure(message: "handleConfigurationChange did not invalidate negative cache")
+    }
+
+    // Mutation also invalidates the negative cache without needing a configuration change notification.
+    cacheController.manager = nil
+    profiles = []
+    _ = try await cacheMessenger.call("state")
+    guard loadCalls == 4, cacheController.managerMissing else {
+      throw Failure(message: "did not re-establish negative cache after clearing manager")
+    }
+    profiles = [created]
+    _ = try await cacheMessenger.call("disconnect")
+    guard loadCalls == 5, cacheController.manager === created, !cacheController.managerMissing else {
+      throw Failure(message: "mutation did not invalidate negative cache (loadCalls=\(loadCalls))")
+    }
+    print("PASS idle maintenance guard, loadManager negative cache, and stable nextRefreshAt snapshots")
   }
 
   // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).

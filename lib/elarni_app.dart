@@ -109,7 +109,7 @@ void registerShippedNotices() {
 
 bool _sameJson(Object? a, Object? b) {
   try {
-    return jsonEncode(a) == jsonEncode(b);
+    return canonicalJsonEncode(a) == canonicalJsonEncode(b);
   } on Object {
     return false;
   }
@@ -676,14 +676,21 @@ class _ElarniHomeState extends State<ElarniHome> {
     });
     _load(pingOnLoad: true);
     // A hidden macOS window reads a calm connection every 10 s because each
-    // read wakes the tunnel extension; the platform tells status changes.
+    // read wakes the tunnel extension; a visible calmly disconnected macOS
+    // window polls every 5 s as a fallback because the platform pushes status
+    // changes immediately via `setStateListener`.
     _localStateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (mounted && !_busy && timer.tick % 60 == 0) {
         unawaited(widget.desktop.remindExpiring(_subscriptions));
       }
+      final statePeriod = _hiddenCalm
+          ? 10
+          : _disconnectedCalm
+          ? 5
+          : 1;
       if (mounted &&
           !_busy &&
-          (!_hiddenCalm || timer.tick % 10 == 0) &&
+          timer.tick % statePeriod == 0 &&
           // Unreadable cosmetic preferences must not stop connection status.
           (widget.desktop.hostAvailable ||
               widget.desktopCore && _state == TunnelState.connected))

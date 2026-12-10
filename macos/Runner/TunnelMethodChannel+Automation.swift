@@ -415,7 +415,23 @@ extension TunnelMethodChannel {
         self.handleProviderStatusChange(connection)
       }
     })
+    automationObservers.append(NotificationCenter.default.addObserver(
+      forName: .NEVPNConfigurationChange, object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        guard let self else { return }
+        self.handleConfigurationChange()
+      }
+    })
     scheduleAutomation()
+  }
+
+  @MainActor
+  func handleConfigurationChange() {
+    managerMissing = false
+    if manager?.connection.status == .invalid {
+      manager = nil
+    }
   }
 
   @MainActor
@@ -437,6 +453,7 @@ extension TunnelMethodChannel {
     }
     if connection.status == .invalid {
       self.manager = nil
+      self.managerMissing = false
     }
     // A core or bridge that stops by itself leaves the provider reasserting behind its routes.
     if connection.status == .reasserting, let selected = self.manager {

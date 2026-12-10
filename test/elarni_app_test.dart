@@ -3448,6 +3448,95 @@ void main() {
     expect(control.stateReads - reads, 10);
   });
 
+  testWidgets(
+    'reordered subscription and automation maps trigger zero macOS rebuilds',
+    (tester) async {
+      var flip = false;
+      final control = _ReorderingPollControl(() {
+        flip = !flip;
+        return flip;
+      });
+      await pumpApp(tester, control);
+      final initialSubs = control.subscriptionReads;
+      final initialAuto = control.automationReads;
+      var rebuilds = 0;
+      debugOnRebuildDirtyWidget = (element, _) {
+        if (element.widget is ElarniHome) rebuilds++;
+      };
+      try {
+        await pumpSeconds(tester, 15);
+        expect(control.subscriptionReads, greaterThan(initialSubs));
+        expect(control.automationReads, greaterThan(initialAuto));
+        expect(rebuilds, 0);
+
+        // An actual value change still triggers a rebuild.
+        control.nodeName = 'Tokyo';
+        await pumpSeconds(tester, 5);
+        await tester.pump();
+        expect(rebuilds, greaterThan(0));
+      } finally {
+        debugOnRebuildDirtyWidget = null;
+      }
+    },
+  );
+
+  testWidgets('sidebar brand icon decodes at bounded Retina cache dimensions', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl();
+    await pumpApp(tester, control);
+    final images = tester
+        .widgetList<Image>(find.byType(Image))
+        .where((widget) {
+          final provider = widget.image;
+          return provider is ResizeImage &&
+              provider.imageProvider is AssetImage &&
+              (provider.imageProvider as AssetImage).assetName ==
+                  'assets/branding/elarni-app-icon.png';
+        })
+        .toList();
+    expect(images, hasLength(1));
+    final resized = images.single.image as ResizeImage;
+    expect(resized.width, 84);
+    expect(resized.height, 84);
+  });
+
+  testWidgets(
+    'visible disconnected macOS window polls state every 5 s and reacts to stateChanged at once',
+    (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+        call,
+      ) async {
+        return call.method == 'getPreferences' ? '{}' : null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      final control = FakeTunnelControl()..phase = 'disconnected';
+      await pumpApp(tester, control);
+      final reads = control.stateReads;
+      await pumpSeconds(tester, 4);
+      expect(control.stateReads, reads);
+      await tester.pump(const Duration(seconds: 1));
+      expect(control.stateReads, reads + 1);
+
+      // Platform push still delivers state changes immediately between 5 s polls.
+      control.phase = 'connected';
+      control.stateListener!();
+      await tester.pump();
+      expect(control.stateReads, reads + 2);
+
+      // Connected visible macOS window resumes 1 s state polling.
+      final connectedReads = control.stateReads;
+      await pumpSeconds(tester, 3);
+      expect(control.stateReads - connectedReads, 3);
+    },
+  );
+
   for (final linux in [false, true])
     testWidgets(
       'start hidden in the tray needs launch at login (${linux ? 'Linux' : 'Windows'})',
@@ -5264,5 +5353,76 @@ final class _DeletingControl extends FakeTunnelControl {
   Future<SubscriptionSnapshot> deleteSubscription(String id) async {
     deleted.add(id);
     return snapshot;
+  }
+}
+
+/// Emits equivalent subscription and automation maps with alternating key order,
+/// matching Swift's per-instance Dictionary hashing on macOS/iOS.
+final class _ReorderingPollControl extends FakeTunnelControl {
+  _ReorderingPollControl(this.nextFlip);
+  final bool Function() nextFlip;
+  String nodeName = 'Frankfurt';
+
+  @override
+  Future<SubscriptionSnapshot> subscriptions() async {
+    subscriptionReads++;
+    final reversed = nextFlip();
+    final node = reversed
+        ? <String, Object?>{
+            'security': 'tls',
+            'transport': 'tcp',
+            'protocol': 'VLESS',
+            'name': nodeName,
+            'id': 'a',
+            'selected': true,
+          }
+        : <String, Object?>{
+            'id': 'a',
+            'name': nodeName,
+            'protocol': 'VLESS',
+            'transport': 'tcp',
+            'security': 'tls',
+            'selected': true,
+          };
+    final group = reversed
+        ? <String, Object?>{
+            'nodes': [node],
+            'status': 'ready',
+            'name': 'Provider',
+            'id': 'sub-1',
+            'nextRefreshAt': null,
+          }
+        : <String, Object?>{
+            'id': 'sub-1',
+            'name': 'Provider',
+            'status': 'ready',
+            'nextRefreshAt': null,
+            'nodes': [node],
+          };
+    final map = reversed
+        ? <String, Object?>{'subscriptions': [group], 'selectedNodeId': 'a'}
+        : <String, Object?>{'selectedNodeId': 'a', 'subscriptions': [group]};
+    return SubscriptionSnapshot.fromMap(map);
+  }
+
+  @override
+  Future<Map<String, Object?>> automationStatus() async {
+    automationReads++;
+    final reversed = nextFlip();
+    return reversed
+        ? <String, Object?>{
+            'healthAgeSeconds': 5.0,
+            'healthNodeID': 'a',
+            'status': 'healthy',
+            'policySupported': true,
+            'enabled': true,
+          }
+        : <String, Object?>{
+            'enabled': true,
+            'policySupported': true,
+            'status': 'healthy',
+            'healthNodeID': 'a',
+            'healthAgeSeconds': 5.0,
+          };
   }
 }

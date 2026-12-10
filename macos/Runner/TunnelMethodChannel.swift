@@ -11,6 +11,9 @@ import ServiceManagement
 final class TunnelMethodChannel {
   let channel: FlutterMethodChannel
   var manager: NETunnelProviderManager?
+  /// True after `loadAllOwnedManagers()` confirmed no Elarni VPN profile exists, avoiding repeated
+  /// preferences reads during idle polls until configuration changes or a local mutation runs.
+  var managerMissing = false
   var subscriptions: SubscriptionStore?
   let settingsStore: TunnelSettingsStore
   let commands: TunnelCommandCoordinator
@@ -90,6 +93,8 @@ final class TunnelMethodChannel {
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
   private var maintenanceNow: () -> Date = Date.init
+  /// Count of `scheduleMaintenance()` evaluations while observing the system (for tests).
+  var maintenanceScheduleCount = 0
   /// Connect's download of routing lists never downloaded; Stop ends it.
   var connectListDownload: Task<Bool, Never>?
   var automationObservers: [NSObjectProtocol] = []
@@ -176,7 +181,12 @@ final class TunnelMethodChannel {
       Task { @MainActor in
         let checksRevision = Self.automationMutationMethods.contains(call.method)
         let revision = checksRevision ? self.automationRevision() : nil
-        defer { self.scheduleAutomation(); self.scheduleMaintenance() }
+        let readOnly = Self.readOnlyMethods.contains(call.method)
+        if !readOnly { self.managerMissing = false }
+        defer {
+          self.scheduleAutomation()
+          if !readOnly { self.scheduleMaintenance() }
+        }
         do {
           // The recording stays reachable when the catalog cannot be opened, and never reconciles a connection.
           if call.method == "markRecording" {
@@ -193,7 +203,6 @@ final class TunnelMethodChannel {
           // Stop must remain available even if the catalog cannot be opened.
           let stopping = ["disconnect", "repairTunnel"].contains(call.method)
           let explicitStop = stopping || call.method == "restoreCatalogBackup"
-          let readOnly = Self.readOnlyMethods.contains(call.method)
           let allowsTeardown = Self.explicitTeardownMethods.contains(call.method)
           if explicitStop { self.explicitStopGeneration += 1 }
           let stopGeneration = self.explicitStopGeneration
@@ -925,6 +934,7 @@ final class TunnelMethodChannel {
         if routing {
           try await commands.perform { _ = try await self.importRoutingContent(input.text) }
         } else {
+          defer { scheduleMaintenance() }
           var id = ""
           try await commands.perform { id = try store.registerProfiles(value) }
           _ = try await store.refresh(id: id, explicitImport: true)
@@ -960,6 +970,7 @@ final class TunnelMethodChannel {
     NSApp?.mainWindow?.deminiaturize(nil)
     NSApp?.activate(ignoringOtherApps: true)
     if method == "status" { return }
+    managerMissing = false
     automationCommandReceived(method)
     defer { scheduleAutomation(); scheduleMaintenance() }
     if !stopping { try await downloadMissingLists() }
@@ -1477,6 +1488,7 @@ final class TunnelMethodChannel {
   private func reconcileInterruptedPublication(allowProtectedTeardown: Bool = true) async throws {
     let store = try subscriptionStore()
     guard store.runtimeReconciliationRequired else { return }
+    managerMissing = false
     let selected: NETunnelProviderManager?
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { selected = nil }
@@ -1512,6 +1524,7 @@ final class TunnelMethodChannel {
     try Task.checkCancellation()
     try commands.requireReadableIntent()
     try store.finishRuntimeReconciliation()
+    scheduleMaintenance()
     try? store.reclaimRetiredSecrets()
     await reclaimRoutingFiles()
   }
@@ -1904,11 +1917,12 @@ final class TunnelMethodChannel {
   @MainActor
   func scheduleMaintenance() {
     guard observesSystem else { return }
+    maintenanceScheduleCount += 1
     guard maintenanceWork == nil, !automation.sleeping, automation.online,
           let store = try? subscriptionStore(), !store.runtimeReconciliationRequired,
           let due = [store.nextRefreshDate(), store.routing.nextManagedDate(), store.routing.nextGeofileDate()]
             .compactMap({ $0 }).min() else {
-      maintenanceTimer?.cancel(); maintenanceTimer = nil
+      maintenanceTimer?.cancel(); maintenanceTimer = nil; maintenanceTimerDue = nil
       return
     }
     if let timer = maintenanceTimer, !timer.isCancelled, maintenanceTimerDue == due { return }

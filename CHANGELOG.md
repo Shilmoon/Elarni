@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- macOS and iOS: eliminated spurious 5-second idle UI rebuilds caused by non-deterministic Swift dictionary key order and moving unscheduled `nextRefreshAt` timestamps, bounded sidebar brand icon decoding to 84×84 px, skipped maintenance rescheduling on read-only channel calls, negative-cached absent VPN manager state until configuration change or mutation, and slowed visible disconnected macOS state fallback polling to 5 seconds.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
