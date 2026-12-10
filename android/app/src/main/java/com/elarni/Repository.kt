@@ -164,8 +164,22 @@ class Repository(private val app: ElarniApplication) {
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
         val notices = setOf("per_app_lockdown_off", "per_app_target_server_chained")
-        internal fun keepsTunnelOnRefresh(wasRunning: Boolean, refresh: Boolean, hasSelection: Boolean, compileBlocked: Boolean): Boolean =
-            wasRunning && refresh && hasSelection && compileBlocked
+        internal fun keepsTunnelOnRefresh(wasRunning: Boolean, refresh: Boolean, hasSelection: Boolean, compileBlocked: () -> Boolean): Boolean =
+            wasRunning && refresh && hasSelection && compileBlocked()
+        internal fun importSubscription(
+            candidate: Catalog,
+            text: String,
+            normalize: (String) -> JSONObject = { Native.call("normalizeClientInput", obj("text" to it)) },
+            decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
+            publishExisting: (String) -> JSONObject,
+            refreshNew: (String) -> JSONObject?,
+        ): Pair<JSONObject?, JSONObject?> {
+            var published: JSONObject? = null
+            val warning = candidate.importText(text, normalize = normalize, decodeRouting = decodeRouting) { subId, existing ->
+                if (existing) { published = publishExisting(subId); null } else refreshNew(subId)
+            }
+            return published to warning
+        }
         internal fun annotateRefresh(result: JSONObject, before: Catalog, after: Catalog, uid: (String) -> Int? = { null }): JSONObject = result.apply {
             if (after.replacedSelection(before.selected)) put("selectedServerReplaced", true)
             val beforeSettings = before.data.mapObject("settings"); val afterSettings = after.data.mapObject("settings")
@@ -799,7 +813,7 @@ class Repository(private val app: ElarniApplication) {
         // And reads the geofiles of the server it was started with, wherever the selection has followed it since.
         fun heldAssets(catalog: Catalog) = (engine.coreNodes?.values?.firstOrNull()?.takeIf { catalog.nodeOrNull(it) != null } ?: catalog.selected)
             .takeIf(String::isNotEmpty)?.let { catalog.routeFor(it)?.string("assetRevision") }
-        val runtimeChanged = wasRunning && !keepsTunnelOnRefresh(wasRunning, refresh, candidate.selected.isNotEmpty(), next == null) &&
+        val runtimeChanged = wasRunning && !keepsTunnelOnRefresh(wasRunning, refresh, candidate.selected.isNotEmpty()) { next == null } &&
             (before.selected != candidate.selected || candidate.selected.isEmpty() || next != runtime(before) ||
             runtimeSettings(before) != runtimeSettings(candidate) || coreInputs(before) != coreInputs(candidate) || coreLeft() ||
             coreRules(before) != coreRules(candidate) || heldAssets(before) != heldAssets(candidate))
@@ -1042,14 +1056,13 @@ class Repository(private val app: ElarniApplication) {
         var targetsMoved = false
         when (command) {
             "import" -> {
-                var published: JSONObject? = null
-                warning = candidate.importText(args.getString("text")) { subId, existing ->
-                    if (existing) {
-                        published = publishRefresh(subId, candidate, generation, manual = true, explicitImport = true) { candidate.refresh(subId, explicitImport = true) }
-                        null
-                    } else candidate.refresh(subId, explicitImport = true)
-                }
+                val (published, importWarning) = importSubscription(
+                    candidate, args.getString("text"),
+                    publishExisting = { subId -> publishRefresh(subId, candidate, generation, manual = true, explicitImport = true) { candidate.refresh(subId, explicitImport = true) } },
+                    refreshNew = { subId -> candidate.refresh(subId, explicitImport = true) },
+                )
                 published?.let { return it }
+                warning = importWarning
                 // The import of a stored subscription that needs a review waits for it as its refresh would (D-2); approving it
                 // finishes the user's import (D-6).
                 if (warning != null) { awaitApproval(warning.getString("subscriptionId"), warning, generation); check(generation); return challenge(candidate, warning, explicitImport = true) }

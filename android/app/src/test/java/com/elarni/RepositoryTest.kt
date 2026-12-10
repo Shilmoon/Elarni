@@ -300,12 +300,26 @@ class RepositoryTest {
             ))))),
         ))
         val before = cat(false); val after = cat(true)
-        var existingFlag = false
-        before.copy().importText("https://example.com/sub", normalize = { obj("kind" to "subscription", "text" to it) }, decodeRouting = { null }) { _, existing -> existingFlag = existing; null }
-        assertTrue(existingFlag)
-        assertTrue(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = existingFlag, hasSelection = true, compileBlocked = true))
-        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = false, hasSelection = true, compileBlocked = true))
-        assertEquals(listOf("com.a"), Repository.annotateRefresh(obj("saved" to true), before, after).strings("perAppTargetsChained"))
+        // Deleting the active subscription clears selection and must NOT evaluate compileBlocked (next).
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = false, hasSelection = false) { error("must short-circuit") })
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = false) { error("must short-circuit") })
+        // Exercise Repository.importSubscription in both connected and disconnected states.
+        for (connected in listOf(true, false)) {
+            var restarted = false; var publishedExisting = false
+            val (published, warning) = Repository.importSubscription(
+                before.copy(), "https://example.com/sub",
+                normalize = { obj("kind" to "subscription", "text" to it) },
+                decodeRouting = { null },
+                publishExisting = { subId ->
+                    assertEquals("sub", subId); publishedExisting = true
+                    if (connected && !Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = true) { true }) restarted = true
+                    Repository.annotateRefresh(obj("saved" to true), before, after)
+                },
+                refreshNew = { error("existing URL must route through publishExisting") },
+            )
+            assertTrue(publishedExisting); assertFalse(restarted); assertNull(warning)
+            assertEquals(listOf("com.a"), published!!.strings("perAppTargetsChained"))
+        }
         assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).has("perAppTargetsChained"))
         var state = AppState(catalog = before.data); var current = before
         Repository.runScheduledRefreshes(before.sources, isDue = { false }, refresh = { error("not due") }) { error("unexpected") }

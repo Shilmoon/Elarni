@@ -2689,6 +2689,13 @@ for line in sys.stdin:
       expect(await backend.control.state(), 'connected');
       expect(await events.readAsLines(), ['runVPN']);
 
+      // Connected refresh dropping other.exe while fixture.exe is already blocked still emits the missing-target notice.
+      notices.clear(); dropOther = true;
+      await backend.control.refreshSubscription(subId);
+      expect(await backend.control.state(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+      expect(listenerNotice(notices.single), contains('gone from its subscription'));
+
       // Connected re-import of existing subscription URL & connected combined missing+chained keep tunnel and preserve notices.
       for (final (drop, action, expected) in [
         (false, () => backend.control.importClientProfiles(content: feedUrl), contains('keeps the old settings')),

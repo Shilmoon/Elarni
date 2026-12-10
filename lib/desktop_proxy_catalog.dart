@@ -711,14 +711,13 @@ extension _ProxyCatalog on DesktopProxy {
       // show at the next Connect, which it fails.
       final targetLeft =
           subscriptionRefresh &&
-          !wasConnected &&
           candidate.perAppTargetsGoneSince(before).isNotEmpty;
       final newlyChained = subscriptionRefresh
           ? candidate.perAppTargetsChainedSince(before)
           : const <String>[];
       final chainedRules = chainedKept.isNotEmpty ? chainedKept : newlyChained;
       final notices = <String>[
-        if (targetGone)
+        if (targetGone || (wasConnected && targetLeft))
           'per_app_target_missing'
         else if (targetLeft)
           'per_app_target_gone',
