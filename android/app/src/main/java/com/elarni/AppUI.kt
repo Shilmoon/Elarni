@@ -84,6 +84,7 @@ import java.util.Date
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 @Composable fun RouteIcon(kind: String, description: String? = null, color: Color = MaterialTheme.colorScheme.onSurface, iconSize: Dp = 24.dp) {
@@ -400,6 +401,19 @@ private val LocalReselect = compositionLocalOf { 0 }
             // A rotation cut the notice's message short: it does not come back, so it must not stay as the error either.
             } else if (error in Repository.notices) activity.repository.clearError(error)
         }
+    }
+    LaunchedEffect(state.perAppTargetUnresolvedEvent, state.perAppTargetUnresolvedPending) {
+        if (!state.perAppTargetUnresolvedPending) return@LaunchedEffect
+        val noticeEvent = state.perAppTargetUnresolvedEvent
+        val message = Repository.perAppTargetUnresolvedMessage(state, activity.interaction.lastUnresolvedNoticeEvent)
+        if (message != null) {
+            // Wait for any active snackbar (such as a lockdown notice) so a rotation before this notice appears
+            // does not mark it already shown.
+            snapshotFlow { snackbar.currentSnackbarData }.first { it == null }
+            activity.interaction.lastUnresolvedNoticeEvent = noticeEvent
+            snackbar.showSnackbar(errorMessage(message), withDismissAction = true)
+        }
+        activity.repository.clearPerAppTargetUnresolved(noticeEvent)
     }
     BackHandler(detail.isNotEmpty() || page != "home") { if (detail.isNotEmpty()) leave("back") else primary("home") }
     ElarniTheme(activity, catalog.settings) {

@@ -56,6 +56,12 @@ data class AppState(
     val eventApps: List<String> = emptyList(),
     /** The event was a refused command's ([Repository.refusedMark]): its snackbar shows although a command cleared it since. */
     val eventRefused: Boolean = false,
+    /** Monotonic ID of the latest unresolved per-app target notice, kept separate from [event]/[error] so a
+     *  concurrent tunnel event (such as a lockdown rebuild) neither overwrites it nor gets overwritten by it. */
+    val perAppTargetUnresolvedEvent: Long = 0,
+    /** Whether [perAppTargetUnresolvedEvent] is still waiting for the UI to show it (cleared once shown,
+     *  when a start resolves every per-app target, or when the tunnel ends). */
+    val perAppTargetUnresolvedPending: Boolean = false,
     val issues: List<JSONObject> = emptyList(),
     val approval: JSONObject? = null,
     val metrics: JSONObject = JSONObject(),
@@ -156,9 +162,9 @@ class Repository(private val app: ElarniApplication) {
             noListedAppInstalled -> "per_app_none_installed"
             else -> "per_app_lockdown_off"
         }
-        /** The codes [report] passes on that are one-shot notices: once the app has shown one, it is no longer the
+        /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
-        val notices = setOf("per_app_lockdown_off", "per_app_target_unresolved")
+        val notices = setOf("per_app_lockdown_off")
         /** Whether a completed lockdown tunnel rebuild should report a per-app lockdown notice: only when the
          *  tunnel's per-app split state actually changed (not when only local-discovery routing toggled). */
         fun shouldReportLockdownNotice(
@@ -197,6 +203,22 @@ class Repository(private val app: ElarniApplication) {
          *  that ended, such as the package watcher's once a listed app is installed. */
         fun eventMessage(state: AppState, opened: Long): String? =
             state.eventError?.takeIf { it == state.error || state.eventRefused && state.event != opened }
+        /** Records a pending one-shot notice for a per-app target whose hostname failed DNS resolution without overwriting
+         *  [AppState.error]/[AppState.eventError]. An [issue] goes first in the recent issues. */
+        fun reportedPerAppTargetUnresolved(state: AppState, issue: JSONObject? = null) = state.copy(
+            perAppTargetUnresolvedEvent = state.perAppTargetUnresolvedEvent + 1,
+            perAppTargetUnresolvedPending = true,
+            issues = if (issue == null) state.issues else (listOf(issue) + state.issues).take(40))
+        /** Clears the pending unresolved-target notice: unconditionally when [event] is null (the condition cleared or the
+         *  tunnel ended), or only while [event] is still the latest notice (once the UI has shown it). */
+        fun clearedPerAppTargetUnresolved(state: AppState, event: Long? = null) =
+            if (!state.perAppTargetUnresolvedPending || event != null && state.perAppTargetUnresolvedEvent != event) state
+            else state.copy(perAppTargetUnresolvedPending = false)
+        /** The code the snackbar shows for a pending unresolved-target notice when it has not already been shown ([lastShown]). */
+        fun perAppTargetUnresolvedMessage(state: AppState, lastShown: Long): String? =
+            "per_app_target_unresolved".takeIf { state.perAppTargetUnresolvedPending && state.perAppTargetUnresolvedEvent != lastShown }
+        /** Whether a connection state [connection] keeps a pending tunnel-scoped unresolved-target notice. */
+        fun keepsUnresolvedNotice(connection: String): Boolean = connection == "connected" || connection == "connecting"
         /** Seconds between ticks while anything is in progress or the app shows. */
         const val TICK = 2.0
         /** The longest wait for a tick while nothing is in progress; instrumentation shortens it. */
@@ -367,6 +389,13 @@ class Repository(private val app: ElarniApplication) {
     }
     /** The state's error is no longer [code], if it still is: the app showed that notice ([notices]). A newer error stays. */
     fun clearError(code: String) = mutable.update { it.copy(error = it.error.takeUnless { error -> error == code }) }
+    /** Records a pending one-shot notice for a per-app target whose hostname failed DNS resolution. */
+    private fun reportPerAppTargetUnresolved() {
+        val issue = obj("code" to "per_app_target_unresolved", "timestamp" to now())
+        mutable.update { reportedPerAppTargetUnresolved(it, issue) }
+    }
+    /** Clears the pending unresolved-target notice once the UI showed [event], or unconditionally when [event] is null. */
+    fun clearPerAppTargetUnresolved(event: Long? = null) = mutable.update { clearedPerAppTargetUnresolved(it, event) }
     private var published: String? = null
     private fun publish(loading: Boolean = mutable.value.loading) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
@@ -405,8 +434,9 @@ class Repository(private val app: ElarniApplication) {
             val kept = value == "connected" && mutable.value.connection == "connected"
             if (!kept) trafficSampler.reset()
             mutable.update {
-                it.copy(connection = value, liveness = it.liveness.takeIf { kept }, noTrafficSince = it.noTrafficSince.takeIf { kept }, rate = it.rate.takeIf { kept },
-                    stalled = it.stalled && kept)
+                val base = if (keepsUnresolvedNotice(value)) it else clearedPerAppTargetUnresolved(it)
+                base.copy(connection = value, liveness = base.liveness.takeIf { kept }, noTrafficSince = base.noTrafficSince.takeIf { kept }, rate = base.rate.takeIf { kept },
+                    stalled = base.stalled && kept)
             }
         }
         publish()
@@ -576,7 +606,7 @@ class Repository(private val app: ElarniApplication) {
                     state("disconnecting"); engine.stop(); approval = null
                     // Tunnel-scoped notices speak of the tunnel, which is gone; cleared before Disconnected is shown.
                     clearError("per_app_lockdown_on")
-                    clearError("per_app_target_unresolved")
+                    clearPerAppTargetUnresolved()
                     state("disconnected")
                     (engine.service ?: owner)?.finish(startId)
                 } catch (error: Exception) { state("failed"); report(error) }
@@ -710,10 +740,11 @@ class Repository(private val app: ElarniApplication) {
             val lockdown = Build.VERSION.SDK_INT >= 29 && owner.readLockdown()
             engine.detach(owner); waiting = null; startRetry.reset(); withoutListedApp = false; wakeResuming = false
             syncTunnelState(tunnelOpen = false, keepDiscovery = false, lockdown = lockdown)
+            clearPerAppTargetUnresolved()
             if (revoked) {
                 automation.stop(); catalog.data.put("connectionIntent", false)
                 runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked"))
-            } else clearError("per_app_target_unresolved")
+            }
             state("disconnected")
         }
     }
@@ -740,8 +771,8 @@ class Repository(private val app: ElarniApplication) {
         check(generation)
         engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }) { check(generation) }
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
-        if (engine.perAppTargetUnresolved) report(AppFailure("per_app_target_unresolved"))
-        else clearError("per_app_target_unresolved")
+        if (engine.perAppTargetUnresolved) reportPerAppTargetUnresolved()
+        else clearPerAppTargetUnresolved()
     }
     /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not, nor a delete
      *  or hide that only gave the apps routed through its servers the routing rules ([targetsMoved]). Such a change restarts

@@ -228,11 +228,15 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         }
         return select(values, preference(settings), endpoint.string("domainStrategy")).ifEmpty { throw AppFailure("connection_failed") }
     }
+    /** Host lookup implementation used by [lookUp]; instrumentation tests may swap it to simulate DNS failures. */
+    @Volatile var lookupHost: (Network?, String) -> List<InetAddress> = { network, host ->
+        (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList()
+    }
     /** Sends a DNS query for each of [names] on [network], by default the physical network now; the answers come with
      *  [Lookups.await], which needs no lock. Connection-critical callers keep [bulk] false so bulk probes cannot
      *  starve startup, handover, or start-retry lookups on dead Wi-Fi. */
     fun lookUp(names: Collection<String>, network: Network? = physical(), bulk: Boolean = false): Lookups =
-        dnsPools.lookUp(names, bulk) { host -> (network?.getAllByName(host) ?: InetAddress.getAllByName(host)).toList() }
+        dnsPools.lookUp(names, bulk) { host -> lookupHost(network, host) }
     /** The names a start of server [id] looks up in DNS: not one its host mapping blocks or gives addresses, nor an address. */
     fun names(catalog: Catalog, id: String): List<String> {
         // A start of the selected server takes the servers its core may move to as well.
