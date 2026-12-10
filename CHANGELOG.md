@@ -6,6 +6,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- Windows, Linux and Android: Connect no longer re-fetches managed routing lists awaiting user approval or resets their retry backoff.
+- Windows and Linux: changing a routing geofile URL now downloads from the new URL on a subsequent rule edit or single-file refresh of the other geofile instead of reusing the previous URL's stored original.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

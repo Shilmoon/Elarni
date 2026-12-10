@@ -12172,7 +12172,7 @@ else:
   Future<File> useManagedListCore(String name) async {
     final log = File.fromUri(temporary.uri.resolve(name));
     await useStub('''
-import json, subprocess, sys, threading, time
+import json, os, subprocess, sys, threading, time
 line = sys.stdin.readline()
 request = json.loads(line)
 method = request['method']
@@ -12185,7 +12185,9 @@ if method == 'fetchSubscription':
     url = request['payload']['url']
     if 'hang' in url:
         time.sleep(60)
-    if 'broken' in url:
+    if 'approve' in url and os.path.exists(${jsonEncode(log.path)} + '.gate'):
+        print(json.dumps({'success': True, 'data': {'warning': {'riskCodes': ['privateTarget']}}}), flush=True)
+    elif 'broken' in url:
         print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
     else:
         print(json.dumps({'success': True, 'data': {'body': url.split('/')[2] + '\\n'}}), flush=True)
@@ -12308,6 +12310,100 @@ sys.exit(child.wait())
       await checkSocks(
         (await backend.control.tunnelSettings()).socksPort,
         target.port,
+      );
+    },
+  );
+
+  test(
+    'connect skips approval-required managed list without resetting backoff',
+    () async {
+      await backend.dispose();
+      backend = createBackend(refreshInterval: const Duration(hours: 1));
+      final log = await useManagedListCore('managed-connect-approval');
+      final gate = File('${log.path}.gate')..createSync();
+      await prepare();
+      final routeId = await importManagedRoute(['approve']);
+      expect(await backend.control.connect(), 'connected');
+      expect(log.readAsLinesSync(), [
+        'fetch https://approve.example/list',
+        'run',
+      ]);
+      final first = storedRoute(routeId);
+      expect(first['managedError'], 'approval_required');
+      final backoff = first['nextManagedRefreshAt']! as num;
+      expect(backoff, greaterThan(nowSeconds() + 30));
+
+      expect(await backend.control.disconnect(), 'disconnected');
+      expect(await backend.control.connect(), 'connected');
+      expect(log.readAsLinesSync(), [
+        'fetch https://approve.example/list',
+        'run',
+        'run',
+      ]);
+      expect(storedRoute(routeId)['nextManagedRefreshAt'], backoff);
+
+      await gate.delete();
+      final refreshed = await backend.control.refreshManagedLists(routeId);
+      expect(refreshed.profiles.single.managedError, isNull);
+      expect(catalogMap(storedRoute(routeId)['lists']).keys, ['approve']);
+    },
+  );
+
+  test(
+    'changed geofile URL refreshes on rule edit or other-file refresh',
+    () async {
+      final calls = File.fromUri(temporary.uri.resolve('geo-url-calls'));
+      final offline = File.fromUri(temporary.uri.resolve('geo-url-offline'));
+      await useStub('''
+import json, os, subprocess, sys, uuid
+line = sys.stdin.readline()
+request = json.loads(line)
+if request['method'] == 'prepareRoutingAssets':
+    p = request['payload']
+    with open(${jsonEncode(calls.path)}, 'a') as out:
+        out.write(json.dumps({'refresh': p['refresh'], 'file': p['file'], 'files': p['files']}) + '\\n')
+    if os.path.exists(${jsonEncode(offline.path)}):
+        print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
+        sys.exit()
+    rev = uuid.uuid4().hex + uuid.uuid4().hex
+    geos = [{'name': k, 'source': v, 'bytes': 10, 'originalBytes': 10, 'originalSha256': '0'*64, 'updatedAt': 1.0} for k, v in sorted(p['files'].items())]
+    print(json.dumps({'success': True, 'data': {'assetRevision': rev, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': geos, 'skippedGeodata': []}}), flush=True)
+    sys.exit()
+elif request['method'] == 'retireRoutingAssets':
+    print(json.dumps({'success': True, 'data': {}}), flush=True)
+    sys.exit()
+child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+child.stdin.write(line); child.stdin.flush()
+print(child.stdout.readline(), end='', flush=True)
+child.stdin.close(); child.wait(timeout=10)
+''');
+      await prepare();
+      String routeJson(String geoip, List<String> sites) => jsonEncode({
+        'Name': 'Geo URL refresh', 'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU', 'DomesticDNSIP': '8.8.8.8', 'DirectSites': sites,
+        'Geoipurl': geoip, 'Geositeurl': 'https://fixture.invalid/site.dat',
+      });
+      final id = (await backend.control.importRouting(
+        routeJson('https://fixture.invalid/ip-a.dat', ['geosite:a']),
+      )).profiles.single.id;
+      CatalogMap lastCall() => catalogMap(jsonDecode(calls.readAsLinesSync().last));
+
+      await offline.create();
+      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-b.dat', ['geosite:a']));
+      await offline.delete();
+      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-b.dat', ['geosite:b']));
+      expect(lastCall()['refresh'], isTrue);
+      expect(lastCall()['file'], 'geoip');
+
+      await offline.create();
+      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-c.dat', ['geosite:b']));
+      await offline.delete();
+      await backend.control.refreshRoutingGeofiles(id, file: 'geosite');
+      expect(lastCall()['refresh'], isTrue);
+      expect(lastCall()['file'], '');
+      expect(
+        catalogList(storedRoute(id)['geofiles']).firstWhere((e) => e['name'] == 'geoip')['source'],
+        'https://fixture.invalid/ip-c.dat',
       );
     },
   );

@@ -416,4 +416,33 @@ class CatalogTest {
         val disabledErr = runCatching { forbidden.replaceNodeConfig("hidden-1", "{}") }.exceptionOrNull() as? AppFailure
         assertEquals("sharing_disabled", disabledErr?.code)
     }
+
+    @Test fun managedListAwaitingApprovalIsSkippedOnStartAndClearedOnSourceChange() {
+        fun source(url: String) = obj("id" to "m1", "url" to url, "destination" to "proxy", "matchMode" to "exact")
+        val route = obj(
+            "id" to "r1",
+            "profile" to obj("ManagedSources" to JSONArray(listOf(source("https://a.example/list")))),
+            "lists" to JSONObject(),
+            "nextManagedRefreshAt" to 100.0,
+        )
+        assertTrue("Missing managed list fetches on start", Catalog.needsManagedFetchOnStart(route))
+        Catalog.markManagedApprovalRequired(route, time = 1000.0)
+        assertEquals("approval_required", route.string("managedError"))
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        assertFalse("Approval-required route is skipped on start", Catalog.needsManagedFetchOnStart(route))
+
+        // Unchanged managed sources keep approval_required; editing the URL clears it so start fetches again.
+        Catalog.reconcileManagedApproval(route, listOf(source("https://a.example/list")), listOf(source("https://a.example/list")))
+        assertEquals("approval_required", route.string("managedError"))
+        Catalog.reconcileManagedApproval(route, listOf(source("https://a.example/list")), listOf(source("https://b.example/list")))
+        assertTrue(route.isNull("managedError"))
+        assertEquals(0, route.optInt("managedFailures"))
+        assertTrue(Catalog.needsManagedFetchOnStart(route))
+
+        // Manual refresh / approval clearing managedError and populating lists leaves nothing to fetch on start.
+        Catalog.markManagedApprovalRequired(route, time = 1000.0)
+        route.put("managedError", JSONObject.NULL)
+        route.getJSONObject("lists").put("m1", JSONArray(listOf("full:a.example")))
+        assertFalse(Catalog.needsManagedFetchOnStart(route))
+    }
 }

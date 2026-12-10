@@ -400,14 +400,40 @@ extension _ProxyCatalog on DesktopProxy {
       });
       return;
     }
+    final recorded = <String, String>{
+      for (final entry in catalogList(route['geofiles']))
+        if (entry['name'] is String && entry['source'] is String)
+          entry['name']! as String: entry['source']! as String,
+    };
+    final changedFiles = [
+      for (final entry in files.entries)
+        if (recorded[entry.key] case final String source
+            when source != entry.value)
+          entry.key,
+    ];
+    final target = file != null && file.isNotEmpty ? file : null;
+    final bool requestRefresh;
+    final String requestFile;
+    if (refresh) {
+      requestRefresh = true;
+      requestFile = target != null && changedFiles.any((name) => name != target)
+          ? ''
+          : (target ?? '');
+    } else if (changedFiles.isNotEmpty) {
+      requestRefresh = true;
+      requestFile = changedFiles.length == 1 ? changedFiles.single : '';
+    } else {
+      requestRefresh = false;
+      requestFile = '';
+    }
     final proxy = _tunnelFetchProxy();
     final assets = await _native('prepareRoutingAssets', {
       'files': files,
       'previous': route['assetRevision'] ?? '',
       ..._assetSelectors(candidate, route),
       'reduce': profile['UseChunkFiles'] == 'true',
-      'refresh': refresh,
-      'file': file ?? '',
+      'refresh': requestRefresh,
+      'file': requestFile,
       if (proxy != null) 'proxy': proxy,
     });
     candidate.putRoute({

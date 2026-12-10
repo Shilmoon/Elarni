@@ -2033,6 +2033,7 @@ final class DesktopCatalog {
       'lists': retained,
     })['routeModel'];
     activate();
+    final managedChanged = jsonEncode(managed) != jsonEncode(oldSources);
     putRoute({
       if (previous != null) ...previous,
       'id': id,
@@ -2055,9 +2056,13 @@ final class DesktopCatalog {
           (profile['UseChunkFiles'] == 'true' ? 'pending' : 'disabled'),
       'nextManagedRefreshAt': managed.isEmpty
           ? null
-          : jsonEncode(managed) == jsonEncode(oldSources)
+          : !managedChanged
           ? (previous?['nextManagedRefreshAt'] ?? now)
           : now,
+      if (previous != null && (managed.isEmpty || managedChanged)) ...{
+        'managedError': null,
+        'managedFailures': 0,
+      },
     });
     return id;
   }

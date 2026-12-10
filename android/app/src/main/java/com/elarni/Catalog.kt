@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 
-class ResourceReview(val catalog: Catalog, val routeID: String, val url: String, val warning: JSONObject) : Exception()
+class ResourceReview(val catalog: Catalog, val routeID: String, val url: String, val warning: JSONObject, val kind: String = "") : Exception()
 
 /** A backup to seal, and the subscriptions it left out: each a name and a reason, sharing_disabled or sharing_refresh_required. */
 data class Backup(val document: JSONObject, val excluded: List<JSONObject>)
@@ -483,8 +483,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             else value.remove("originalAssetRevision")
             value.remove("assetRevision")
         }
+        val oldSources = previous?.mapObject("profile")?.objects("ManagedSources").orEmpty()
+        val newSources = profile.objects("ManagedSources")
+        if (previous != null) reconcileManagedApproval(value, oldSources, newSources)
         value.put("geofileStatus", if (listOf("Geoipurl", "Geositeurl").any { profile.string(it).isNotEmpty() }) "pending" else "ready")
-        value.put("nextManagedRefreshAt", if (profile.objects("ManagedSources").isEmpty()) JSONObject.NULL else now())
+        value.put("nextManagedRefreshAt", if (newSources.isEmpty()) JSONObject.NULL else now())
         putRoute(value)
         return id
     }
@@ -524,7 +527,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             "approvedChain" to (route(routeID).mapObject("approvedResources").optJSONArray(url) ?: JSONArray()),
             "etag" to validators.string("etag"), "lastModified" to validators.string("lastModified"))
             .put("proxy", Engine.fetchProxy ?: JSONObject.NULL).put("destination", destination?.absolutePath))
-        feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it) }
+        feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it, kind) }
         return feed
     }
     fun compile(id: String, context: Context? = null, vpn: Boolean = settings.getBoolean("xrayTunEnabled"), inboundAuth: JSONObject? = null): JSONObject =
@@ -914,6 +917,24 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         // Managed lists and geodata retry a failed refresh after 60, 300, then 1800 s; subscriptions follow the shared schedule.
         fun retryDelay(failures: Int) = listOf(60, 300, 1800)[(failures - 1).coerceIn(0, 2)]
+        /** Whether [Repository.start] fetches missing managed lists for [route]; one awaiting user approval waits for the user or its retry. */
+        fun needsManagedFetchOnStart(route: JSONObject): Boolean =
+            route.string("managedError") != "approval_required" &&
+                route.mapObject("profile").objects("ManagedSources").any { !route.mapObject("lists").has(it.string("id")) }
+        /** Records that a managed list on [route] needs user approval, preserving at least a two-hour retry backoff. */
+        fun markManagedApprovalRequired(route: JSONObject, time: Double = now()) {
+            route.put("managedError", "approval_required")
+            val retryAt = time + 7200
+            if (route.isNull("nextManagedRefreshAt") || route.optDouble("nextManagedRefreshAt") < retryAt) {
+                route.put("nextManagedRefreshAt", retryAt)
+            }
+        }
+        /** Clears a route's managed-list error state when its managed sources are removed or edited. */
+        fun reconcileManagedApproval(route: JSONObject, oldSources: List<JSONObject>, newSources: List<JSONObject>) {
+            if (newSources.isEmpty() || canonical(JSONArray(oldSources)) != canonical(JSONArray(newSources))) {
+                route.put("managedError", JSONObject.NULL).put("managedFailures", 0)
+            }
+        }
         /** Whether a refresh stored for [at] is due at [time]. [longest] is the furthest ahead its schedule writes a time; one further
          *  away than that, and an hour for a clock corrected by minutes, was written under a clock since set back and would take years. */
         fun refreshDue(at: Double, time: Double, longest: Double) = at <= time || at > time + longest + 3600
