@@ -3703,6 +3703,42 @@ struct NativeControlChecks {
         throw Failure(message: "a catalog that opens was offered or given a reset: \(refused)")
       }
     }
+
+    // 6. A routing edit was interrupted, which leaves its journal, and the routing file is damaged. Reset
+    // sets aside only the routing file: the journal still reads, so the open that follows replays it as
+    // any start does, and the subscriptions and profiles of before that edit are there, now and reopened.
+    let interrupted = storage("interrupted")
+    let edited = try open(interrupted)
+    let editedID = try edited.registerProfiles("socks://127.0.0.1:1080#Kept")
+    _ = try await edited.refresh(id: editedID)
+    _ = try edited.routing.importContent(
+      #"{"Name":"Before","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+      selectedSubscriptionID: nil)
+    try edited.beginRoutingPublication()
+    let journalURL = interrupted.directory.appendingPathComponent("refresh-transaction-v1.json")
+    guard files.fileExists(atPath: journalURL.path) else { throw Failure(message: "the routing edit left no journal") }
+    try routingBytes.write(to: interrupted.routingDirectory.appendingPathComponent("routing-v1.json"))
+    for round in ["reset", "reopened"] {
+      let (messenger, controller) = channel(interrupted)
+      defer { withExtendedLifetime(controller) {} }
+      if round == "reset" {
+        let code = await failure(messenger, "subscriptions")
+        guard code == "storage_corrupt" else { throw Failure(message: "a damaged routing file beside a journal: \(code)") }
+        let reset = try await messenger.call("resetStorage")
+        guard stamped(reset["name"] as? String ?? "", "routing-v1"), aside(interrupted.directory, "subscriptions-v1").isEmpty,
+              aside(interrupted.directory, "refresh-transaction-v1").isEmpty else {
+          throw Failure(message: "a reset beside a journal set aside more than the routing file: \(reset), \(listing(interrupted))")
+        }
+      }
+      let listed = (try await messenger.call("subscriptions")["subscriptions"] as? [[String: Any]] ?? [])
+        .compactMap { $0["id"] as? String }
+      let profiles = (try await messenger.call("routingProfiles")["profiles"] as? [[String: Any]] ?? [])
+        .compactMap { $0["name"] as? String }
+      guard listed == [editedID], profiles == ["Before"], !files.fileExists(atPath: journalURL.path),
+            try await status(messenger) == "null false" else {
+        throw Failure(message: "\(round) after an interrupted routing edit: subscriptions \(listed), profiles \(profiles), \(listing(interrupted))")
+      }
+    }
     print("PASS storage_corrupt offers Reset, which keeps only what does not open under a new name and starts empty")
   }
 

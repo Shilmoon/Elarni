@@ -58,7 +58,9 @@ file to `catalog.unreadable-<UTC time>.enc` (Linux) or `.dpapi` (Windows) in the
 same folder and starts with an empty catalog. On macOS it renames only what does
 not open, each in its own folder: `subscriptions-v1.json` with its journal
 `refresh-transaction-v1.json`, or `routing-v1.json`, to
-`<name>.unreadable-<UTC time>.json`. Restore a backup or add the subscriptions
+`<name>.unreadable-<UTC time>.json`. What still reads stays: after a damaged
+`routing-v1.json` the subscriptions are kept, and a change that was interrupted is
+undone from its journal as on any start. Restore a backup or add the subscriptions
 again afterward. A busy store, a file that cannot be read for another reason, a
 locked keyring or a missing `secret-tool` is never reset.
 
