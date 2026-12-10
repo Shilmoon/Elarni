@@ -1,3 +1,5 @@
+import 'dart:convert' show utf8;
+
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
@@ -93,18 +95,25 @@ AutomationTarget? _parseOwnTarget(
   final text = rawUrl.trim(), url = Uri.tryParse(text);
   final status = int.tryParse(rawStatus.trim());
   if (url == null ||
+      utf8.encode(text).length > 4096 ||
+      utf8.encode(body).length > 4096 ||
       !{'https', 'http'}.contains(url.scheme) ||
       _host(text).isEmpty ||
       url.userInfo.isNotEmpty ||
       url.hasFragment ||
       RegExp(r'[\x00-\x20\x7f]').hasMatch(text) ||
-      url.port < 1 ||
-      url.port > 65535 ||
       status == null ||
       status < 200 ||
       status > 299) {
     return null;
   }
+  final int port;
+  try {
+    port = url.port;
+  } on FormatException {
+    return null;
+  }
+  if (port < 1 || port > 65535) return null;
   return _target('target1', text, status, body);
 }
 
@@ -239,7 +248,9 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
     _savedTargets = [
       for (final (i, m) in raw.indexed)
         _target(
-          'target${i + 1}',
+          m['id'] is String && (m['id'] as String).isNotEmpty
+              ? m['id'] as String
+              : 'target${i + 1}',
           m['url'] as String? ?? '',
           (m['expectedStatus'] as num?)?.toInt() ?? 204,
           m['expectedBody'] as String? ?? '',

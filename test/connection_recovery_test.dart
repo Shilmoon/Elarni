@@ -809,36 +809,48 @@ void main() {
 
   testWidgets('switching recovery off preserves saved plan', (tester) async {
     const custom = {
+      'id': 'custom_health',
       'url': 'https://one.example/check',
       'expectedStatus': 200,
       'expectedBody': 'ok',
     };
-    for (final (name, policy, target, want) in [
+    for (final (name, policy, targets, want) in [
       (
         'orderedFallback',
         AutomationSelectionPolicy.orderedFallback,
-        const {
-          'url': 'https://www.gstatic.com/generate_204',
-          'expectedStatus': 204,
-        },
-        ('target1', 'https://www.gstatic.com/generate_204', 204, ''),
+        const [
+          {
+            'id': 'gstatic',
+            'url': 'https://www.gstatic.com/generate_204',
+            'expectedStatus': 204,
+          },
+          {
+            'id': 'cloudflare',
+            'url': 'https://cp.cloudflare.com/generate_204',
+            'expectedStatus': 204,
+          },
+        ],
+        const [
+          ('gstatic', 'https://www.gstatic.com/generate_204', 204, ''),
+          ('cloudflare', 'https://cp.cloudflare.com/generate_204', 204, ''),
+        ],
       ),
       (
         'lowestLatency',
         AutomationSelectionPolicy.lowestLatency,
-        custom,
-        ('target1', 'https://one.example/check', 200, 'ok'),
+        const [custom],
+        const [('custom_health', 'https://one.example/check', 200, 'ok')],
       ),
     ]) {
       final saves = await _openRecoveryDialog(
         tester,
-        snapshot: _recoverySnapshot(policy: name, targets: [target]),
+        snapshot: _recoverySnapshot(policy: name, targets: targets),
       );
       await _tapKey(tester, 'recovery-enabled');
       expect(find.byKey(const Key('recovery-add-backup')), findsNothing);
       await _tapText(tester, 'Save');
       _expectCfg(saves.single, policy, ['a', 'b'], enabled: false);
-      expect(_targetTuples(saves.single.targets), [want]);
+      expect(_targetTuples(saves.single.targets), want);
     }
   });
 
@@ -877,17 +889,30 @@ void main() {
     tester,
   ) async {
     const saved = {
+      'id': 'custom_saved',
       'url': 'https://one.example/check',
       'expectedStatus': 200,
       'expectedBody': 'one',
     };
-    for (final badUrl in ['', 'ftp://bad.example']) {
+    final longUrl = 'https://one.example/${'a' * 4100}';
+    final longBody = 'b' * 4100;
+    for (final (badUrl, badBody) in [
+      ('', 'one'),
+      ('ftp://bad.example', 'one'),
+      (longUrl, 'one'),
+      ('https://one.example:999999999999999999999999/check', 'one'),
+      ('https://one.example/check', longBody),
+    ]) {
       final saves = await _openRecoveryDialog(
         tester,
         snapshot: _recoverySnapshot(targets: const [saved]),
       );
       await _tapKey(tester, 'recovery-checks');
       await _enterKey(tester, 'recovery-url:0', badUrl);
+      final bodyField = find.byType(TextField).last;
+      await tester.ensureVisible(bodyField);
+      await tester.enterText(bodyField, badBody);
+      await tester.pump();
       await _tapKey(tester, 'recovery-enabled');
       await _tapText(tester, 'Save');
       _expectCfg(saves.single, AutomationSelectionPolicy.orderedFallback, [
@@ -895,7 +920,7 @@ void main() {
         'b',
       ], enabled: false);
       expect(_targetTuples(saves.single.targets), [
-        ('target1', 'https://one.example/check', 200, 'one'),
+        ('custom_saved', 'https://one.example/check', 200, 'one'),
       ]);
     }
   });
