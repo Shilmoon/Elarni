@@ -12187,7 +12187,7 @@ if method == 'fetchSubscription':
         time.sleep(60)
     if 'approve' in url and os.path.exists(${jsonEncode(log.path)} + '.gate'):
         print(json.dumps({'success': True, 'data': {'warning': {'riskCodes': ['privateTarget']}}}), flush=True)
-    elif 'broken' in url:
+    elif 'broken' in url and not os.path.exists(${jsonEncode(log.path)} + '.fix'):
         print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
     else:
         print(json.dumps({'success': True, 'data': {'body': url.split('/')[2] + '\\n'}}), flush=True)
@@ -12349,6 +12349,33 @@ sys.exit(child.wait())
     },
   );
 
+  test('connect skips approval-required sibling after fetch_failed without resetting backoff', () async {
+    await backend.dispose();
+    backend = createBackend(refreshInterval: const Duration(hours: 1));
+    final log = await useManagedListCore('managed-connect-mixed-approval');
+    File('${log.path}.gate').createSync();
+    await prepare();
+    final routeId = await importManagedRoute(['broken', 'approve']);
+    final expected = ['fetch https://broken.example/list', 'fetch https://approve.example/list', 'run'];
+    expect(await backend.control.connect(), 'connected');
+    expect(log.readAsLinesSync(), expected);
+    final backoff = storedRoute(routeId)['nextManagedRefreshAt']! as num;
+    expect(storedRoute(routeId)['managedError'], 'fetch_failed');
+    expect(storedRoute(routeId)['managedApprovalRequired'], ['https://approve.example/list']);
+    expect(backoff, greaterThan(nowSeconds() + 30));
+    expect(await backend.control.disconnect(), 'disconnected');
+    expect(await backend.control.connect(), 'connected');
+    expect(log.readAsLinesSync(), expected..addAll(['fetch https://broken.example/list', 'run']));
+    final secondBackoff = storedRoute(routeId)['nextManagedRefreshAt']! as num;
+    expect(secondBackoff, greaterThanOrEqualTo(backoff));
+    File('${log.path}.fix').createSync();
+    expect(await backend.control.disconnect(), 'disconnected');
+    expect(await backend.control.connect(), 'connected');
+    expect(log.readAsLinesSync(), expected..addAll(['fetch https://broken.example/list', 'run']));
+    expect(catalogMap(storedRoute(routeId)['lists']).keys, ['broken']);
+    expect(storedRoute(routeId)['nextManagedRefreshAt'], secondBackoff);
+  });
+
   test(
     'changed geofile URL refreshes on rule edit or other-file refresh',
     () async {
@@ -12391,12 +12418,15 @@ child.stdin.close(); child.wait(timeout=10)
       await offline.create();
       await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-b.dat', ['geosite:a']));
       await offline.delete();
-      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-b.dat', ['geosite:b']));
+      final beforePlain = calls.readAsLinesSync().length;
+      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-b.dat', ['geosite:a', 'full:plain.example']));
+      expect(calls.readAsLinesSync().length, beforePlain + 1);
       expect(lastCall()['refresh'], isTrue);
       expect(lastCall()['file'], 'geoip');
+      expect(catalogList(storedRoute(id)['geofiles']).firstWhere((e) => e['name'] == 'geoip')['source'], 'https://fixture.invalid/ip-b.dat');
 
       await offline.create();
-      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-c.dat', ['geosite:b']));
+      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-c.dat', ['geosite:a', 'full:plain.example']));
       await offline.delete();
       await backend.control.refreshRoutingGeofiles(id, file: 'geosite');
       expect(lastCall()['refresh'], isTrue);

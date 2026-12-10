@@ -123,15 +123,16 @@ extension _ProxyRuntime on DesktopProxy {
     final id = source == null ? null : catalog.assignments[source['id']];
     if (id == null) return null;
     final route = catalog.route(id as String);
-    if (route['enabled'] != true ||
-        route['managedError'] == 'approval_required')
-      return null;
+    if (route['enabled'] != true) return null;
     final lists = catalogMap(route['lists'] ?? {});
+    final approvalRequired = DesktopCatalog.managedApprovalRequired(route);
     final missing = [
       for (final item in catalogList(
         catalogMap(route['profile'])['ManagedSources'],
       ))
-        if (!lists.containsKey(item['id'])) item['id']! as String,
+        if (!lists.containsKey(item['id']) &&
+            !approvalRequired.contains(item['url']))
+          item['id']! as String,
     ];
     return missing.isEmpty ? null : (route: id, sources: missing);
   }
@@ -180,8 +181,9 @@ extension _ProxyRuntime on DesktopProxy {
             );
         }
         if (_missingLists(candidate) != null &&
-            candidate.route(missing.route)['managedError'] !=
-                'approval_required')
+            DesktopCatalog.managedApprovalRequired(
+              candidate.route(missing.route),
+            ).isEmpty)
           candidate.putRoute({
             ...candidate.route(missing.route),
             'nextManagedRefreshAt': candidate.now,

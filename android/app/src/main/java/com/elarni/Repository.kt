@@ -731,7 +731,7 @@ class Repository(private val app: ElarniApplication) {
         if (requireListedApp && engine.noListedAppInstalled(value.settings)) throw AppFailure("per_app_none_installed")
         val route = value.routeFor(value.selected)
         if (route != null) {
-            if (Catalog.needsManagedFetchOnStart(route)) { value.refreshManaged(route.getString("id")); edits++ }
+            if (Catalog.needsManagedFetchOnStart(route)) { value.refreshManaged(route.getString("id"), onlyMissing = true); edits++ }
             // The files also keep the lists of the other profiles over the same links, whose servers the core may move to with
             // their own rules; files made for other lists are reduced again, from the download they came with.
             if (route.string("assetRevision").isEmpty() || value.assetsStale(route.getString("id"))) { assets.prepare(value, route.getString("id")); edits++ }
@@ -911,7 +911,9 @@ class Repository(private val app: ElarniApplication) {
                 if (value.command.isEmpty() || value.token != args.string("token") || value.base != revision || value.expires < now()) throw AppFailure("approval_expired")
                 val candidate = value.candidate.copy()
                 val route = candidate.route(value.warning.getString("routeId"))
-                route.put("approvedResources", route.mapObject("approvedResources").put(value.warning.getString("resourceURL"), value.warning.getJSONArray("chain")))
+                val resourceURL = value.warning.getString("resourceURL")
+                route.put("approvedResources", route.mapObject("approvedResources").put(resourceURL, value.warning.getJSONArray("chain")))
+                Catalog.clearManagedApprovalRequired(route, resourceURL)
                 approval = null
                 try {
                     when (value.command) {
@@ -919,7 +921,7 @@ class Repository(private val app: ElarniApplication) {
                         "refreshGeofiles" -> assets.prepare(candidate, value.args.getString("id"), true, value.args.string("kind"))
                         "prepareConnection" -> {
                             val target = candidate.routeFor(candidate.selected) ?: throw AppFailure("not_found")
-                            if (target.mapObject("profile").objects("ManagedSources").isNotEmpty()) candidate.refreshManaged(target.getString("id"))
+                            if (Catalog.needsManagedFetchOnStart(target)) candidate.refreshManaged(target.getString("id"), onlyMissing = true)
                             assets.prepare(candidate, target.getString("id"))
                         }
                         else -> {
@@ -1229,7 +1231,7 @@ class Repository(private val app: ElarniApplication) {
                 route.string("id") == review.routeID &&
                     route.mapObject("profile").objects("ManagedSources").any { it.string("url") == review.url }
             }?.let {
-                Catalog.markManagedApprovalRequired(it)
+                Catalog.markManagedApprovalRequired(it, review.url)
                 runCatching { persist(catalog) }
                 revision++
             }

@@ -358,11 +358,14 @@ void main() {
     final id = catalog.importRouting('https://a.example/list')!;
     expect(await catalog.refreshManaged(id), 'approval_required');
     expect(catalog.route(id)['managedError'], 'approval_required');
+    expect(catalog.route(id)['managedApprovalRequired'], ['https://a.example/list']);
     expect(catalog.route(id)['nextManagedRefreshAt'], catalog.now + 60);
     catalog.importRouting('https://a.example/list', update: id);
     expect(catalog.route(id)['managedError'], 'approval_required');
+    expect(catalog.route(id)['managedApprovalRequired'], ['https://a.example/list']);
     catalog.importRouting('https://b.example/list', update: id);
     expect(catalog.route(id)['managedError'], isNull);
     expect(catalog.route(id)['managedFailures'], 0);
+    expect(catalog.route(id)['managedApprovalRequired'], isEmpty);
   });
 }
