@@ -220,7 +220,7 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
     }
 }
 
-/** One check of the path: its number, and a card that opens its editor. [number] null leaves the number's place empty; [badge] follows the title. */
+/** One check of the path: its number, and a card that opens its editor. [number] null leaves the number's place empty; [badge] follows the title, below it on a narrow screen. */
 @Composable private fun PathStep(number: Int?, title: String, testTag: String, stop: Boolean = false, dim: Boolean = false, subtitle: String? = null,
     badge: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit = {}) {
     val scheme = MaterialTheme.colorScheme
@@ -235,10 +235,12 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier).padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                badge?.invoke()
+                val name = @Composable { Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold) }
+                // The badge goes below the title when the two do not fit in one row, so a narrow screen does not cut its text.
+                if (badge == null) name() else FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically) { name(); badge() }
                 if (subtitle != null) Text(subtitle, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                else Spacer(Modifier.weight(1f))
+                else if (badge == null) Spacer(Modifier.weight(1f))
                 trailing?.invoke()
                 if (onClick != null) RouteIcon("forward", color = scheme.onSurfaceVariant, iconSize = 18.dp)
             }
