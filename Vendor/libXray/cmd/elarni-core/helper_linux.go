@@ -137,5 +137,11 @@ func installLinuxHelper() error {
 		}
 		files = append(files, helperFile{name: shadowquicProgram, source: filepath.Join(filepath.Dir(executable), shadowquicProgram), digest: shadowquicSHA256})
 	}
-	return installHelper(linuxHelperRoot, digest, files)
+	if err := installHelper(linuxHelperRoot, digest, files); err != nil {
+		return err
+	}
+	// The install removed the last build's copy: a VPN service unit follows this one, so an
+	// update keeps its accounts connecting without a prompt. The helper is installed either way.
+	_ = linuxServiceSystem.repoint(filepath.Join(helperDirectory(linuxHelperRoot, digest), "elarni-core"))
+	return nil
 }

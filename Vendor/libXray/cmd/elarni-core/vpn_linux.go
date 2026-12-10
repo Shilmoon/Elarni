@@ -109,14 +109,19 @@ type linuxReply struct {
 	Lost     bool                 `json:"lost,omitempty"` // the tunnel ended without a stop; its supervisor waits
 	// The worker's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
 	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
+	// "ready" is the VPN service's first frame on a connection it admitted (service_linux.go).
+	Service string `json:"service,omitempty"`
 }
+
+// linuxChild is a root supervisor: a pkexec process, or a connection to one the VPN service started.
 type linuxChild struct {
-	command *exec.Cmd
-	input   io.WriteCloser
-	replies chan linuxReply
-	done    chan struct{}
-	err     error       // published by closing done
-	up      atomic.Bool // a started tunnel that was neither stopped nor lost, in pipe order
+	command    *exec.Cmd     // nil for a service connection
+	connection *net.UnixConn // nil for a process
+	input      io.WriteCloser
+	replies    chan linuxReply
+	done       chan struct{}
+	err        error       // published by closing done
+	up         atomic.Bool // a started tunnel that was neither stopped nor lost, in pipe order
 }
 
 var linuxBroker struct {
@@ -232,41 +237,59 @@ func startLinuxChild(command *exec.Cmd, events func(linuxReply)) (*linuxChild, e
 		return nil, err
 	}
 	child := &linuxChild{command: command, input: input, replies: make(chan linuxReply, 1), done: make(chan struct{})}
-	go func() {
-		defer func() {
-			input.Close()
-			output.Close()
-			child.err = command.Wait()
-			close(child.done)
-			close(child.replies)
-		}()
-		for {
-			var reply linuxReply
-			if linuxReadFrame(output, &reply) != nil {
-				break
-			}
-			// Metrics, log lines, connections, the failover's status, the path generation and a tunnel loss are events,
-			// not replies.
-			if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil {
-				if reply.Lost {
-					child.up.Store(false)
-				}
-				if events != nil {
-					events(reply)
-				}
-				continue
-			}
-			child.up.Store(reply.Ready && reply.Adapter != "")
-			select {
-			case child.replies <- reply:
-			default:
-				output.Close()
-				input.Close()
-				return
-			}
-		}
-	}()
+	go child.read(output, func() {
+		input.Close()
+		output.Close()
+	}, command.Wait, events)
 	return child, nil
+}
+
+// linuxWriteHalf ends only what the app sends on a service connection: the supervisor reads the
+// end of its input and still answers, as through a pkexec child's closed stdin.
+type linuxWriteHalf struct{ *net.UnixConn }
+
+func (half linuxWriteHalf) Close() error { return half.CloseWrite() }
+
+// startLinuxSocketChild serves a connection the VPN service admitted (after its hello).
+func startLinuxSocketChild(connection *net.UnixConn, events func(linuxReply)) *linuxChild {
+	child := &linuxChild{connection: connection, input: linuxWriteHalf{connection}, replies: make(chan linuxReply, 1), done: make(chan struct{})}
+	go child.read(connection, func() { connection.Close() }, func() error { return nil }, events)
+	return child
+}
+
+// read passes the supervisor's frames to requests and events until its output ends; then shut
+// closes both directions and finish says how the supervisor ended.
+func (child *linuxChild) read(output io.Reader, shut func(), finish func() error, events func(linuxReply)) {
+	defer func() {
+		shut()
+		child.err = finish()
+		close(child.done)
+		close(child.replies)
+	}()
+	for {
+		var reply linuxReply
+		if linuxReadFrame(output, &reply) != nil {
+			break
+		}
+		// Metrics, log lines, connections, the failover's status, the path generation and a tunnel loss are events,
+		// not replies.
+		if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil {
+			if reply.Lost {
+				child.up.Store(false)
+			}
+			if events != nil {
+				events(reply)
+			}
+			continue
+		}
+		child.up.Store(reply.Ready && reply.Adapter != "")
+		select {
+		case child.replies <- reply:
+		default:
+			shut()
+			return
+		}
+	}
 }
 func (child *linuxChild) exitedWith(exit **exec.ExitError) bool {
 	select {
@@ -285,6 +308,16 @@ func (child *linuxChild) stop() error {
 		}
 		return nil
 	case <-time.After(5 * time.Second):
+		if child.command == nil {
+			// No process here: the root supervisor read the end of its input and cleans up by
+			// itself. Closing the connection ends the reader.
+			child.connection.Close()
+			select {
+			case <-child.done:
+			case <-time.After(3 * time.Second):
+			}
+			return errors.New("vpn_cleanup_failed")
+		}
 		// Only the root supervisor can kill its root worker. An unelevated launcher
 		// closes both ownership pipes; the supervisor then reaps the worker itself.
 		_ = child.command.Process.Kill()
@@ -356,13 +389,18 @@ func startVPN(payload json.RawMessage) (any, error) {
 	idle := linuxBroker.child == nil
 	linuxBroker.Unlock()
 	var command *exec.Cmd
+	var service *net.UnixConn
 	if idle {
 		executable, err := os.Executable()
 		if err != nil {
 			return nil, errors.New("native_unavailable")
 		}
 		command = exec.Command(executable, "--linux-supervisor")
+		// An administrator may have let this account start the supervisor through the VPN service.
 		if os.Geteuid() != 0 {
+			service = linuxServiceConnection(executable)
+		}
+		if os.Geteuid() != 0 && service == nil {
 			// Installing the helper waits for authentication; keep the broker unlocked.
 			helper, err := linuxHelper(executable)
 			if err != nil {
@@ -371,38 +409,48 @@ func startVPN(payload json.RawMessage) (any, error) {
 			command = exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), helper, "--linux-supervisor")
 		}
 	}
+	events := func(reply linuxReply) {
+		linuxBroker.Lock()
+		defer linuxBroker.Unlock()
+		if linuxBroker.child != nil && !linuxBroker.closed {
+			if reply.Metrics != nil || reply.Lost {
+				linuxBroker.metrics = reply.Metrics
+			}
+			if reply.PathGeneration != nil {
+				linuxBroker.path = reply.PathGeneration
+			} else if reply.Lost {
+				linuxBroker.path = nil
+			}
+			xray.AppendLogs(reply.Logs)
+			relayedConnections.add(reply.Connections)
+			if reply.Failover != nil || reply.Lost {
+				relayFailover(reply.Failover)
+			}
+		}
+	}
 	linuxBroker.Lock()
 	child := linuxBroker.child
 	if linuxBroker.closed {
 		linuxBroker.Unlock()
+		if service != nil {
+			service.Close()
+		}
 		return nil, errors.New("cancelled")
 	}
 	// Only a stop clears the child, and it closes the broker too: a child seen above is still here.
-	if child == nil {
-		child, err = startLinuxChild(command, func(reply linuxReply) {
-			linuxBroker.Lock()
-			defer linuxBroker.Unlock()
-			if linuxBroker.child != nil && !linuxBroker.closed {
-				if reply.Metrics != nil || reply.Lost {
-					linuxBroker.metrics = reply.Metrics
-				}
-				if reply.PathGeneration != nil {
-					linuxBroker.path = reply.PathGeneration
-				} else if reply.Lost {
-					linuxBroker.path = nil
-				}
-				xray.AppendLogs(reply.Logs)
-				relayedConnections.add(reply.Connections)
-				if reply.Failover != nil || reply.Lost {
-					relayFailover(reply.Failover)
-				}
-			}
-		})
+	if child == nil && service != nil {
+		child = startLinuxSocketChild(service, events)
+		linuxBroker.child = child
+	} else if child == nil {
+		child, err = startLinuxChild(command, events)
 		if err != nil {
 			linuxBroker.Unlock()
 			return nil, errors.New("elevation_failed")
 		}
 		linuxBroker.child = child
+	} else if service != nil {
+		// Another start won the race: its supervisor serves this one too.
+		service.Close()
 	}
 	linuxBroker.metrics = nil
 	linuxBroker.path = nil
@@ -571,6 +619,27 @@ func platformMain() (bool, int) {
 		}
 		return true, 0
 	}
+	// Through pkexec: lists or unlists the approving account in the VPN service.
+	if len(os.Args) == 3 && os.Args[1] == "--vpn-service" {
+		if os.Geteuid() != 0 || changeLinuxVPNService(os.Args[2]) != nil {
+			return true, 1
+		}
+		return true, 0
+	}
+	// From the VPN service's socket, one connection on stdin and stdout; the accounts it may serve.
+	if len(os.Args) == 3 && os.Args[1] == "--linux-broker" {
+		if os.Geteuid() != 0 {
+			return true, 1
+		}
+		keepLinuxServiceSocket()
+		executable, err := os.Executable()
+		trusted := err == nil && linuxTrusted(executable)
+		output := os.Stdout
+		os.Stdout = os.Stderr
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		defer cancel()
+		return true, linuxServiceBroker(ctx, os.Stdin, output, os.Args[2], trusted, linuxSupervisor)
+	}
 	if len(os.Args) != 2 {
 		return false, 0
 	}
@@ -602,7 +671,16 @@ func platformMain() (bool, int) {
 	if mode == "--linux-worker" {
 		return true, linuxWorker(ctx, os.Stdin, output)
 	}
-	return true, linuxSupervisor(ctx, os.Stdin, output)
+	// pkexec names the account that approved the supervisor.
+	owner := os.Getuid()
+	if value := os.Getenv("PKEXEC_UID"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 0 {
+			return true, 1
+		}
+		owner = parsed
+	}
+	return true, linuxSupervisor(ctx, os.Stdin, output, owner)
 }
 
 func linuxCommands(ctx context.Context, input io.Reader) (<-chan linuxCommand, <-chan struct{}) {
@@ -648,15 +726,8 @@ type linuxTunnelHost struct {
 	worker  func(events func(linuxReply)) (*linuxChild, error)
 }
 
-func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer) int {
-	uid := os.Getuid()
-	if value := os.Getenv("PKEXEC_UID"); value != "" {
-		parsed, err := strconv.Atoi(value)
-		if err != nil || parsed < 0 {
-			return 1
-		}
-		uid = parsed
-	}
+// linuxSupervisor serves one app session for uid, the account that started it.
+func linuxSupervisor(ctx context.Context, input io.Reader, output io.Writer, uid int) int {
 	commands, closed := linuxCommands(ctx, input)
 	var stableMark atomic.Uint32
 	var writer sync.Mutex

@@ -323,9 +323,10 @@ abstract interface class TunnelControl implements RoutingExplain {
     bool hidden = false,
   });
 
-  /// Windows: lets this account connect System-wide VPN through the Elarni VPN
-  /// service, without a consent prompt each app session; changing it asks once.
-  /// Returns `{'vpnService': bool}`.
+  /// Windows and Linux: lets this account connect System-wide VPN through the
+  /// Elarni VPN service, without a consent prompt each app session; changing it
+  /// asks once. Linux offers it only where systemInfo reports
+  /// `vpnServiceSupported`. Returns `{'vpnService': bool}`.
   Future<Map<String, Object?>> setVPNService(bool enabled);
   Future<Map<String, Object?>> exportEvidence({
     List<String> issueCodes = const [],

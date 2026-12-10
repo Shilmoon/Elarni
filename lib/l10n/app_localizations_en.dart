@@ -2152,6 +2152,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Connect without administrator approval';
 
   @override
+  String get connectWithoutAdminApprovalLinuxHelp =>
+      'A system service starts the VPN helper for this account, so connecting asks for no password. Turning this on or off asks for approval once.';
+
+  @override
   String get accentColor => 'Accent color';
 
   @override

@@ -112,6 +112,11 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 	case "clearVPNGuard":
 		data, err := clearVPNGuard(payload)
 		return data, err, true
+	case "vpnServiceStatus":
+		return vpnServiceStatus(), nil, true
+	case "setVPNService":
+		data, err := setVPNService(payload)
+		return data, err, true
 	case "pingICMP":
 		data, err := linuxICMP(payload)
 		return data, err, true

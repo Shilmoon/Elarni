@@ -19,6 +19,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Added
 
 - macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
+- Linux: **Connect without administrator approval** (Settings > Connection, with systemd) lets an administrator approve once so this account connects System-wide VPN without a password, as on Windows.
 
 ### Fixed
 

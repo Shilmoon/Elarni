@@ -30,6 +30,15 @@ sudo apt install libgtk-3-0 libayatana-appindicator3-1 libgstreamer1.0-0 \
   doesn't. The AppImage and portable archive copy their VPN helper to
   `/opt/elarni-vpn-helper` on the first connection; remove it with
   `sudo rm -r /opt/elarni-vpn-helper` after deleting them.
+- With systemd, **Connect without administrator approval** in Settings > Connection lets
+  the listed accounts connect System-wide VPN without a password. Turning it on asks once
+  and installs `elarni-vpn.socket` and `elarni-vpn@.service` in `/etc/systemd/system`:
+  systemd then starts the VPN helper as root for each connection from a listed account.
+  Turning it off for the last account removes both, as does removing the Debian package.
+  After deleting an AppImage or portable archive with the setting on, remove them by hand:
+  `sudo systemctl disable --now elarni-vpn.socket`, then
+  `sudo rm /etc/systemd/system/elarni-vpn.socket /etc/systemd/system/elarni-vpn@.service`
+  and `sudo systemctl daemon-reload`.
 - Profiles are encrypted with a key kept in the Secret Service keyring
   (gnome-keyring on GNOME). Minimal desktops need `gnome-keyring` and
   `policykit-1-gnome`.

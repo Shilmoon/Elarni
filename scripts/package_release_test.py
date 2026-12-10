@@ -538,6 +538,8 @@ class PackageReleaseChecks(unittest.TestCase):
             self.assertEqual(list(cache_dir.glob('*')) if cache_dir.exists() else [], [])
         source = (ROOT / 'scripts/package-linux').read_text(encoding='utf-8')
         self.assertIn('systemctl disable elarni.service || true', source)
+        self.assertIn('systemctl disable --now elarni-vpn.socket || true', source)
+        self.assertIn('rm -f /etc/systemd/system/elarni-vpn.socket /etc/systemd/system/elarni-vpn@.service', source)
 
 
 if __name__ == '__main__':

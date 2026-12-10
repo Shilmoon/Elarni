@@ -1193,6 +1193,10 @@ class _ElarniHomeState extends State<ElarniHome> {
       'enabled',
       'requiresApproval',
     ].contains(_systemInfo['launchAtLoginStatus']);
+    // Windows always has its VPN service; Linux only with systemd.
+    final vpnServiceShown =
+        widget.windows ||
+        widget.linux && _systemInfo['vpnServiceSupported'] == true;
     // Built for the open category only: together they are most of this page.
     final settingsSections = <SettingsCategory, List<Widget> Function()>{
       SettingsCategory.general: () => [
@@ -1478,7 +1482,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           ElarniSelectTile(
             title: ElarniHelpLabel(
               l10n.connectionMode,
-              help: widget.windows
+              help: vpnServiceShown
                   ? l10n.connectionModeServiceHelp
                   : l10n.connectionModeHelp,
             ),
@@ -1519,11 +1523,13 @@ class _ElarniHomeState extends State<ElarniHome> {
             (value) => _settings.copyWith(xrayTunEnabled: value),
             save: _saveVpnMode,
           ),
-        if (widget.windows) ...[
+        if (vpnServiceShown) ...[
           ElarniSwitchTile(
             title: ElarniHelpLabel(
               l10n.connectWithoutAdminApproval,
-              help: l10n.connectWithoutAdminApprovalHelp,
+              help: widget.linux
+                  ? l10n.connectWithoutAdminApprovalLinuxHelp
+                  : l10n.connectWithoutAdminApprovalHelp,
             ),
             value: _systemInfo['vpnService'] == true,
             onChanged: _systemBusy

@@ -1,19 +1,37 @@
 #!/usr/bin/env python3
 """Verify real pkexec denial and VPN ownership using a private polkit/system bus."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import pwd
 import runpy
+import socket
+import stat
 import subprocess
 import sys
+import threading
 import time
 
 ROOT=Path(__file__).resolve().parent.parent
 vpn=runpy.run_path(str(ROOT/'scripts/check-linux-vpn'))
 run=vpn['run']
 Core=vpn['Core']
+# What the core's VPN service unit holds (service_linux.go); the client takes only this exact text.
+SERVICE_UNIT=('[Unit]\nDescription=Elarni VPN helper\nCollectMode=inactive-or-failed\n\n[Service]\n'
+    'ExecStart={helper} --linux-broker {users}\nStandardInput=socket\nStandardOutput=socket\n'
+    'StandardError=null\nKillMode=mixed\n')
+
+
+def root_only(path):
+    """Whether only root can replace path, as the core's linuxTrusted decides."""
+    try:
+        for part in (path,*path.parents):
+            info=os.lstat(part)
+            if stat.S_ISLNK(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:return False
+    except OSError:return False
+    return True
 
 
 def isolated(core, user, protocol='vless', appimage=None):
@@ -77,7 +95,7 @@ def isolated(core, user, protocol='vless', appimage=None):
         probe=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(probe)
         assert probe.request('pingEndpoint',{'address':vpn['PEER4'],'port':18080,'timeout':2})['delay']>=0
         probe.close()
-        for result in ('no','yes'):
+        def authorize(result):
             policy=policies/'50-local.d/elarni-fixture.pkla'
             policy.write_text('[Elarni isolated acceptance]\nIdentity=unix-user:'+user+
                 '\nAction=org.freedesktop.policykit.exec\nResultAny='+result+
@@ -91,6 +109,13 @@ def isolated(core, user, protocol='vless', appimage=None):
                 if authority.poll() is not None:raise AssertionError('Private polkit daemon exited')
                 time.sleep(.05)
             else:raise AssertionError('Private polkit daemon did not register')
+            return authority
+        def traffic():
+            for address in (vpn['TARGET4'],vpn['TARGET6']):
+                vpn['check_http'](address);vpn['check_udp'](address)
+            for kind in (1,28):vpn['check_dns'](vpn['STUB_DNS'],kind)
+        for result in ('no','yes'):
+            authority=authorize(result)
             owner=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(owner)
             status=Path('/proc/'+str(owner.process.pid)+'/status').read_text()
             assert 'Uid:\t'+str(account.pw_uid)+'\t' in status,'Launcher retained root'
@@ -114,20 +139,69 @@ def isolated(core, user, protocol='vless', appimage=None):
                 probe.close()
                 assert headless.stat().st_mode & 0o777 == 0o700,'Broker exposed private headless directory'
                 assert sentinel.read_text()=='private headless state'
-                for address in (vpn['TARGET4'],vpn['TARGET6']):
-                    vpn['check_http'](address);vpn['check_udp'](address)
-                for kind in (1,28):vpn['check_dns'](vpn['STUB_DNS'],kind)
+                traffic()
                 owner.request('stopVPN',{});vpn['wait_clean']()
                 again=owner.request('runVPN',request)
                 assert ready['helperPid']==again['helperPid'],'Reconnect did not reuse elevated owner'
-                for address in (vpn['TARGET4'],vpn['TARGET6']):
-                    vpn['check_http'](address);vpn['check_udp'](address)
-                for kind in (1,28):vpn['check_dns'](vpn['STUB_DNS'],kind)
+                traffic()
                 owner.close();vpn['wait_clean']()
                 assert not Path('/proc/'+str(ready['helperPid'])).exists(),'Privileged owner survived exit'
                 print('elevation-success-traffic-reconnect-cleanup: passed',flush=True)
             authority.kill();authority.wait(timeout=5)
-        print(json.dumps({'passed':2,'failed':0,'skipped':0}),flush=True)
+        # The VPN service, with polkit refusing: a root acceptor stands in for systemd's socket
+        # (Accept=yes) and starts what the unit's ExecStart names with the connection as stdin
+        # and stdout; the unit lives in a private mount over /etc/systemd/system. The helper is
+        # this build's: the installed copy the run above made, or a root-owned core itself.
+        client_path=Path(os.path.realpath(client))
+        helper=str(client_path) if root_only(client_path) else \
+            '/opt/elarni-vpn-helper/'+hashlib.sha256(Path(core).read_bytes()).hexdigest()[:16]+'/elarni-core'
+        units=Path('/run/elarni-units');units.mkdir(mode=0o755)
+        run('mount','--bind',str(units),'/etc/systemd/system')
+        unit=units/'elarni-vpn@.service'
+        unit.write_text(SERVICE_UNIT.format(helper=helper,users=account.pw_uid))
+        listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        listener.bind('/run/elarni-vpn.sock');os.chmod('/run/elarni-vpn.sock',0o666);listener.listen(16)
+        accepted,services=[],[]
+        def accept():
+            while True:
+                try:connection,_=listener.accept()
+                except OSError:return
+                line=next(line for line in unit.read_text().splitlines() if line.startswith('ExecStart='))
+                accepted.append(line)
+                with connection:
+                    service=subprocess.Popen(line.removeprefix('ExecStart=').split(),stdin=connection,
+                        stdout=connection,stderr=subprocess.DEVNULL)
+                children.append(service);services.append(service)
+        threading.Thread(target=accept,daemon=True).start()
+        try:
+            authority=authorize('no')
+            owner=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(owner)
+            ready=owner.request('runVPN',request)
+            assert len(accepted)==1 and services[0].pid==ready['helperPid'],'The service was not used: '+str(accepted)
+            status=Path('/proc/'+str(ready['helperPid'])+'/status').read_text()
+            assert 'Uid:\t0\t0\t0\t0' in status,'Service supervisor was not root'
+            assert os.readlink('/proc/'+str(ready['helperPid'])+'/exe')==helper,'Service started another program'
+            traffic()
+            owner.request('stopVPN',{});vpn['wait_clean']()
+            again=owner.request('runVPN',request)
+            assert ready['helperPid']==again['helperPid'] and len(accepted)==1,'Reconnect did not reuse the service supervisor'
+            traffic()
+            owner.close();vpn['wait_clean']()
+            try:services[0].wait(timeout=10)
+            except subprocess.TimeoutExpired:raise AssertionError('Service supervisor survived its connection')
+            # Without this account in the unit, Connect takes pkexec, which polkit refuses.
+            unit.write_text(SERVICE_UNIT.format(helper=helper,users=account.pw_uid+1))
+            owner=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(owner)
+            owner.send('runVPN',request)
+            reply=owner.replies.get(timeout=15)
+            assert reply.get('success') is False and reply.get('error')=='elevation_denied',reply
+            assert len(accepted)==1,'An unlisted account dialed the service'
+            owner.close();vpn['wait_clean']()
+            authority.kill();authority.wait(timeout=5)
+        finally:
+            listener.close()
+        print('vpn-service-without-prompt-reconnect-cleanup-denied: passed',flush=True)
+        print(json.dumps({'passed':3,'failed':0,'skipped':0}),flush=True)
     finally:
         for owner in reversed(owners):owner.close()
         for child in reversed(children):

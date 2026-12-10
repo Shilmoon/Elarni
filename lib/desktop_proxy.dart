@@ -295,7 +295,7 @@ final class DesktopProxy {
   int _manualProbeGeneration = 0;
   int _interruptingProbes = 0;
   String? _coreVersion;
-  ({Object? enabled, int at})? _vpnService;
+  ({Object? enabled, bool supported, int at})? _vpnService;
   Timer? _timer, _initRetry;
   // Why the last load failed, until one succeeds: its error code, and the
   // revision of a stored catalog that decrypted but was not one ('' else).

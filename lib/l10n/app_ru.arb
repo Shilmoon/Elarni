@@ -572,6 +572,7 @@
   "killSwitch": "Kill switch",
   "connectWithoutAdminApprovalHelp": "Служба Elarni VPN запускает помощник VPN для этой учётной записи Windows, поэтому подключение не требует разрешения. Включение и выключение один раз запросят разрешение.",
   "connectWithoutAdminApproval": "Подключаться без разрешения администратора",
+  "connectWithoutAdminApprovalLinuxHelp": "Системная служба запускает помощник VPN для этой учётной записи, поэтому подключение не спрашивает пароль. Включение и выключение один раз запросят разрешение.",
   "accentColor": "Цвет акцента",
   "accentEvergreen": "Вечнозелёный",
   "accentBlue": "Синий",
