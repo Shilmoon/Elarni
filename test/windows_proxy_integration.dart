@@ -2689,13 +2689,6 @@ for line in sys.stdin:
       expect(await backend.control.state(), 'connected');
       expect(await events.readAsLines(), ['runVPN']);
 
-      // Connected refresh dropping other.exe while fixture.exe is already blocked still emits the missing-target notice.
-      notices.clear(); dropOther = true;
-      await backend.control.refreshSubscription(subId);
-      expect(await backend.control.state(), 'connected');
-      expect(await events.readAsLines(), ['runVPN']);
-      expect(listenerNotice(notices.single), contains('gone from its subscription'));
-
       // Connected re-import of existing subscription URL & connected combined missing+chained keep tunnel and preserve notices.
       for (final (drop, action, expected) in [
         (false, () => backend.control.importClientProfiles(content: feedUrl), contains('keeps the old settings')),
@@ -2707,6 +2700,17 @@ for line in sys.stdin:
         expect(await backend.control.state(), 'connected');
         expect(await events.readAsLines(), hasLength(eventCount));
         expect(listenerNotice(notices.single), allOf(contains('fixture.exe'), expected));
+        if (!drop) {
+          // While fixture.exe is already blocked (restart == false), dropping other.exe still emits missing-target notice.
+          notices.clear(); dropOther = true;
+          await backend.control.refreshSubscription(subId);
+          expect(await backend.control.state(), 'connected');
+          expect(await events.readAsLines(), hasLength(eventCount));
+          expect(listenerNotice(notices.single), contains('gone from its subscription'));
+          dropOther = false; chained = false;
+          final other3 = (await backend.control.refreshSubscription(subId)).snapshot.subscriptions.single.nodes.singleWhere((n) => n.name == 'Other').id;
+          await backend.control.updateTunnelSettings(both2.copyWith(perAppTargets: {'other.exe': 'node:$other3', 'fixture.exe': 'node:$pinned'}));
+        }
       }
       await backend.control.disconnect();
       await backend.control.updateTunnelSettings(settings);
