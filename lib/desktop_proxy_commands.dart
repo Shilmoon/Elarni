@@ -1019,7 +1019,14 @@ extension _ProxyCommands on DesktopProxy {
                     : Uri.parse(source['url']! as String).host),
           });
         case 'deleteSubscription':
-          final id = candidate.source(args['id']! as String)['id'];
+          final source = candidate.source(args['id']! as String);
+          final id = source['id'];
+          candidate.routePerAppTargetsInstead([
+            for (final node in catalogList(source['nodes']))
+              node['id']! as String,
+            for (final node in catalogList(source['hiddenNodes']))
+              node['id']! as String,
+          ]);
           candidate.data['subscriptions'] = candidate.sources
               .where((item) => item['id'] != id)
               .toList();

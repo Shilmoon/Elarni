@@ -161,6 +161,9 @@ extension TunnelMethodChannel {
   @MainActor
   private func takeCorePlan(for configuration: AutomationConfiguration?) async throws {
     func failover(_ plan: [String: Any]?) -> NSDictionary? { plan?["failover"] as? NSDictionary }
+    func perAppTargets(_ plan: [String: Any]?) -> NSDictionary? {
+      (plan?["settings"] as? [String: Any])?["perAppTargets"] as? NSDictionary
+    }
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { return }
@@ -178,7 +181,8 @@ extension TunnelMethodChannel {
           let next = try JSONSerialization.jsonObject(with: plan) as? [String: Any] else { return }
     // A plan the provider took and the system did not save (below) is the one that runs.
     let runs = corePlanUnsaved.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? running
-    guard failover(next) != failover(runs) || failover(next) != failover(running) else { return }
+    guard failover(next) != failover(runs) || failover(next) != failover(running)
+       || perAppTargets(next) != perAppTargets(runs) || perAppTargets(next) != perAppTargets(running) else { return }
     // A tunnel on its way up or down has read the saved plan, or is about to.
     guard active || [.disconnected, .invalid].contains(status) else { throw RunnerTunnelError.busy }
     guard active else {

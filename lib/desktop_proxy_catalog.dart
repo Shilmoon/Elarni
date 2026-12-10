@@ -872,11 +872,29 @@ extension _ProxyCatalog on DesktopProxy {
           'automatic',
         }.contains(settings.profilePreferredIP) ||
         !{'inherit', 'default', 'routing'}.contains(settings.profileDNSMode) ||
-        !settings.validPerApp ||
         !settings.validTrustedWiFi)
       throw desktopError('invalid_settings');
     _canonicalRoutes(settings.includedRoutes);
     _canonicalRoutes(settings.excludedRoutes);
+    if (settings.perAppError case final error?) {
+      if (error.cause == 'ownPort') {
+        final seen = <String>{};
+        final rules = [
+          for (final rule in settings.perAppProcesses)
+            if (seen.add(rule))
+              if (settings.perAppTargets[rule] case final target?
+                  when target.startsWith('proxy:') &&
+                      TunnelSettings.perAppProxyError(
+                            target.substring(6),
+                            settings,
+                          ) ==
+                          'ownPort')
+                rule,
+        ];
+        throw desktopError('per_app_proxy_own_port', missing: rules);
+      }
+      throw desktopError('invalid_settings');
+    }
   }
 
   List<String> _canonicalRoutes(List<String> routes) => routes

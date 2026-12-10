@@ -140,15 +140,35 @@ extension TunnelMethodChannel {
     var chained: Set<String> = []
     for (rule, node) in servers {
       guard let config = try? catalog.outbound(nodeID: node) else { continue }
-      // A profile's first outbound is the server, as the compiler takes it.
-      let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
-      let sockopt = (outbound?["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any]
-      // Any value but null, as the compiler judges it.
-      if let dialer = sockopt?["dialerProxy"], !(dialer is NSNull) { chained.insert(rule) }
+      if Self.isChainedOutbound(config) { chained.insert(rule) }
     }
     guard chained.isEmpty else { throw RunnerTunnelError.perAppTargetChained(named(chained)) }
     map["perAppTargets"] = targets
     return map
+  }
+
+  /// Per-app server targets whose server is missing or dials through another server.
+  func perAppBrokenTargets(store: SubscriptionStore) -> (missing: Set<String>, chained: Set<String>) {
+    let settings = settingsStore.current
+    guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return ([], []) }
+    var missing: Set<String> = [], chained: Set<String> = []
+    for (rule, target) in settings.perAppTargets where target.hasPrefix("node:") {
+      let node = String(target.dropFirst(5))
+      do { _ = try store.outboundRef(nodeID: node) }
+      catch SubscriptionError.notFound { missing.insert(rule); continue }
+      catch { continue }
+      if let config = try? store.outbound(nodeID: node), Self.isChainedOutbound(config) { chained.insert(rule) }
+    }
+    return (missing, chained)
+  }
+
+  static func isChainedOutbound(_ config: [String: Any]) -> Bool {
+    // A profile's first outbound is the server, as the compiler takes it.
+    let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
+    let sockopt = (outbound?["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any]
+    // Any value but null, as the compiler judges it.
+    if let dialer = sockopt?["dialerProxy"], !(dialer is NSNull) { return true }
+    return false
   }
   @MainActor
   private func applyOnDemand(_ enabled: Bool, updatePlan: Bool = true) async throws {
@@ -320,7 +340,7 @@ struct AppTunnelSettings: Codable, Equatable {
           perAppTargets.allSatisfy({ process, target in
             (perAppProcesses ?? []).contains(process) && (["direct", "routing", "block"].contains(target) ||
               target.hasPrefix("node:") && (6...133).contains(target.count) ||
-              target.hasPrefix("proxy:") && validProxy(String(target.dropFirst(6))))
+              target.hasPrefix("proxy:") && proxyPort(String(target.dropFirst(6))) != nil)
           }) else {
       throw RunnerTunnelError.invalidSettings
     }
@@ -337,19 +357,27 @@ struct AppTunnelSettings: Codable, Equatable {
           encodedSettings.count <= Self.maxSettingsPayloadBytes else {
       throw RunnerTunnelError.invalidSettings
     }
+    var seen: Set<String> = []
+    let ownPortRules = (perAppProcesses ?? []).filter { process in
+      guard seen.insert(process).inserted,
+            let target = perAppTargets[process], target.hasPrefix("proxy:"),
+            let port = proxyPort(String(target.dropFirst(6))) else { return false }
+      return port == socksPort || (httpInboundEnabled && port == httpPort)
+    }
+    guard ownPortRules.isEmpty else { throw RunnerTunnelError.perAppProxyOwnPort(ownPortRules) }
   }
 
-  /// A per-app proxy: SOCKS5 or HTTP on this Mac without a login, and none of Elarni's own listeners.
-  private func validProxy(_ text: String) -> Bool {
+  /// A per-app proxy's port when it is SOCKS5 or HTTP on this Mac without a login, else nil.
+  private func proxyPort(_ text: String) -> Int? {
     guard let url = URLComponents(string: text), let scheme = url.scheme?.lowercased(),
           ["socks", "socks5", "http"].contains(scheme),
           let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
           host.lowercased() == "localhost" || IPv4Address(host)?.isLoopback == true || IPv6Address(host)?.isLoopback == true,
           // HTTP defaults to port 80; SOCKS has no default.
           let port = url.port ?? (scheme == "http" ? 80 : nil), (1...65_535).contains(port),
-          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil, ["", "/"].contains(url.path),
-          port != socksPort, !httpInboundEnabled || port != httpPort else { return false }
-    return true
+          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil, ["", "/"].contains(url.path)
+    else { return nil }
+    return port
   }
 
   /// These settings after a restore renumbered servers ([nodeIDs] from the old IDs to the new ones). A
@@ -360,6 +388,18 @@ struct AppTunnelSettings: Codable, Equatable {
     result.perAppTargets = perAppTargets.mapValues { target in
       guard target.hasPrefix("node:") else { return target }
       return nodeIDs[String(target.dropFirst(5))].map { "node:" + $0 } ?? "routing"
+    }
+    return result
+  }
+
+  /// These settings after servers [nodeIDs] are deleted or hidden: apps routed through them follow
+  /// the routing rules instead of pointing at a server that is no longer available.
+  func routingPerAppServersInstead(_ nodeIDs: Set<String>) -> AppTunnelSettings {
+    guard !nodeIDs.isEmpty, !perAppTargets.isEmpty else { return self }
+    var result = self
+    result.perAppTargets = perAppTargets.mapValues { target in
+      guard target.hasPrefix("node:"), nodeIDs.contains(String(target.dropFirst(5))) else { return target }
+      return "routing"
     }
     return result
   }

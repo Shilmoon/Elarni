@@ -2484,4 +2484,35 @@ void main() {
     await catalog.fetchFeed('feed');
     expect(fetchedURL, 'https://provider.example/old-json');
   });
+
+  test('deleteNode and routePerAppTargetsInstead rewrite deleted server targets to routing', () {
+    final catalog = DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(),
+        'selectedNodeId': 'keep',
+        'settings': const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['a.exe', 'b.exe', 'c.exe'],
+          perAppTargets: {'a.exe': 'node:drop', 'b.exe': 'node:keep', 'c.exe': 'direct'},
+        ).toMap(),
+        'subscriptions': [
+          {
+            'id': 'local',
+            'name': 'Local',
+            'nodes': [
+              {'id': 'keep', 'name': 'Keep', 'format': 'xrayProfile', 'config': {'protocol': 'vless'}},
+              {'id': 'drop', 'name': 'Drop', 'format': 'xrayProfile', 'config': {'protocol': 'vless'}},
+            ],
+          },
+        ],
+      },
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => throw StateError(operation),
+    );
+    catalog.deleteNode('drop');
+    expect(catalog.settings.perAppTargets, {'a.exe': 'routing', 'b.exe': 'node:keep', 'c.exe': 'direct'});
+    catalog.routePerAppTargetsInstead(['keep']);
+    expect(catalog.settings.perAppTargets['b.exe'], 'routing');
+  });
 }

@@ -401,17 +401,11 @@ final class TunnelMethodChannel {
             case "deleteNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
-              let snapshot = try self.subscriptionStore().deleteNode(id: id)
-              // A server the tunnel's core may move to leaves the tunnel with it. The deletion is saved by
-              // now: a tunnel that does not take its plan is offered it again, and the call does not fail.
-              await self.reconcileCorePlanLater()
-              result(snapshot)
+              result(try await self.deleteNodesAndCleanup(ids: [id]))
             case "deleteNodes":
               let arguments = try Self.arguments(call)
               guard let ids = arguments["nodeIds"] as? [String] else { throw SubscriptionError.invalidState }
-              let snapshot = try self.subscriptionStore().deleteNodes(ids: ids)
-              await self.reconcileCorePlanLater()
-              result(snapshot)
+              result(try await self.deleteNodesAndCleanup(ids: ids))
             case "showNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
@@ -624,12 +618,18 @@ final class TunnelMethodChannel {
               let removesSelection = store.removesSelection(subscriptionID: id) ||
                 runningSecret.map { store.holdsSecret($0, subscriptionID: id) } == true
               let previousIntent = self.commands.intent
-              var synchronized = false, stopped = false
+              let previousSettings = self.settingsStore.current
+              let rewrittenSettings = previousSettings.routingPerAppServersInstead(store.nodeIDs(subscriptionID: id))
+              var synchronized = false, stopped = false, savedSettings = false
               let deleted: (snapshot: [String: Any], removedSelection: Bool)
               do {
                 deleted = try await store.delete(id: id) {
                   // The store has journaled and saved the deletion by now. One that fails earlier leaves
                   // the subscription, so the tunnel, its saved plan and the intent stay as they were.
+                  if rewrittenSettings != previousSettings {
+                    try self.settingsStore.save(rewrittenSettings)
+                    savedSettings = true
+                  }
                   if removesSelection {
                     stopped = true
                     try self.commands.persist(.disconnected)
@@ -650,6 +650,7 @@ final class TunnelMethodChannel {
                   }
                 }
               } catch {
+                if savedSettings { try? self.settingsStore.save(previousSettings) }
                 if synchronized && !Task.isCancelled {
                   _ = try await self.performRoutingMutation(store) { store.routing.snapshot() }
                 }
@@ -810,6 +811,8 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "per_app_target_missing", message: "An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.", details: rules))
         } catch RunnerTunnelError.perAppTargetChained(let rules) {
           result(FlutterError(code: "per_app_target_chained", message: "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.", details: rules))
+        } catch RunnerTunnelError.perAppProxyOwnPort(let rules) {
+          result(FlutterError(code: "per_app_proxy_own_port", message: "An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app's target first.", details: rules))
         } catch RunnerTunnelError.invalidRouteEnforcement {
           result(FlutterError(code: "invalid_route_enforcement", message: "Route enforcement requires specific included routes and Include all networks off. For a full tunnel, turn enforcement off and use Include all networks.", details: nil))
         } catch let failure as RunnerProbeFailure {
@@ -1516,6 +1519,27 @@ final class TunnelMethodChannel {
     await reclaimRoutingFiles()
   }
 
+  /// Deletes [ids], rewriting per-app server targets naming them to follow routing rules so headless
+  /// callers never leave broken targets. Settings roll back if the store deletion throws.
+  @MainActor
+  private func deleteNodesAndCleanup(ids: [String]) async throws -> [String: Any] {
+    let store = try subscriptionStore()
+    let previousSettings = settingsStore.current
+    let rewrittenSettings = previousSettings.routingPerAppServersInstead(Set(ids))
+    let snapshot: [String: Any]
+    do {
+      if rewrittenSettings != previousSettings { try settingsStore.save(rewrittenSettings) }
+      snapshot = try store.deleteNodes(ids: ids)
+    } catch {
+      if rewrittenSettings != previousSettings { try? settingsStore.save(previousSettings) }
+      throw error
+    }
+    // A server the tunnel's core may move to leaves the tunnel with it. The deletion is saved by
+    // now: a tunnel that does not take its plan is offered it again, and the call does not fail.
+    await reconcileCorePlanLater()
+    return snapshot
+  }
+
   /// A refresh's result for the window, with the notice its publication left.
   @MainActor
   private func refreshMap(_ result: SubscriptionOperationResult, id: String) -> [String: Any] {
@@ -1541,6 +1565,8 @@ final class TunnelMethodChannel {
     // What the window called the selected server, which this publication may remove.
     let previousNode = store.selectedNodeID()
     let previousNames = previousNode.flatMap { store.names(nodeID: $0) }
+    let watchPerApp = !active && !Self.publishingEdit
+    let brokenBefore = watchPerApp ? perAppBrokenTargets(store: store) : (missing: [], chained: [])
     let automatic = !candidate.interactive || Self.automaticPublication
     let removed = try store.beginPublication(candidate)
     var released = selected == nil || selected?.connection.status == .disconnected || selected?.connection.status == .invalid
@@ -1705,6 +1731,9 @@ final class TunnelMethodChannel {
       }
       throw error
     }
+    let brokenAfter = watchPerApp ? perAppBrokenTargets(store: store) : (missing: [], chained: [])
+    let newlyMissing = watchPerApp && !brokenAfter.missing.subtracting(brokenBefore.missing).isEmpty
+    let newlyChained = watchPerApp && !brokenAfter.chained.subtracting(brokenBefore.chained).isEmpty
     // The refresh result or the scheduled refresh's reload says which server took over.
     if removed, let previousNames, let node = store.selectedNodeID(), node != previousNode,
        let next = store.names(nodeID: node) {
@@ -1712,13 +1741,21 @@ final class TunnelMethodChannel {
         ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and a server that an app is routed through now connects through another server, so it cannot be an app's target. The connection keeps the old settings; choose another server for that app in Per-app routing. \(next.server) is selected now.")
         : perAppTargetGone
           ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and so is a server that an app is routed through. The connection keeps the old settings; choose another server for that app in Per-app routing. \(next.server) is selected now.")
-          : active
-            ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). Connected to \(next.server).")
-            : String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). \(next.server) is selected now.")
+          : newlyMissing
+            ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and so is a server that an app is routed through. Choose another server for that app in Per-app routing. \(next.server) is selected now.")
+            : newlyChained
+              ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and a server that an app is routed through now connects through another server, so it cannot be an app's target. Choose another server for that app in Per-app routing. \(next.server) is selected now.")
+              : active
+                ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). Connected to \(next.server).")
+                : String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). \(next.server) is selected now.")
     } else if perAppTargetChained {
       refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through now connects through another server, so it cannot be an app's target. The connection keeps the old settings; choose another server for that app in Per-app routing.")
     } else if perAppTargetGone {
       refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.")
+    } else if newlyMissing {
+      refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.")
+    } else if newlyChained {
+      refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through now connects through another server, so it cannot be an app's target. Choose another server for that app in Per-app routing.")
     }
     if released {
       try? store.reclaimRetiredSecrets()
@@ -2058,6 +2095,8 @@ enum RunnerTunnelError: Error {
   /// The per-app rules whose server dials through another server, which a target's lone outbound cannot,
   /// in the order of the app list.
   case perAppTargetChained([String])
+  /// The per-app rules whose local proxy uses one of Elarni's own listener ports, in the order of the app list.
+  case perAppProxyOwnPort([String])
   case invalidState
   case bridgeLost
   /// Automatic non-live provider restart refused because kill switch (`includeAllNetworks`) is enabled.

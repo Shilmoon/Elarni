@@ -1322,6 +1322,11 @@ final class SubscriptionStore {
     return subscription.nodes.contains(where: { $0.id == selected })
   }
 
+  func nodeIDs(subscriptionID: String) -> Set<String> {
+    guard let record = catalog.subscriptions.first(where: { $0.id == subscriptionID }) else { return [] }
+    return Set(record.allNodes.map(\.id))
+  }
+
   func selectedOutboundRef() -> String? {
     guard let selectedNodeID = catalog.selectedNodeID else { return nil }
     return catalog.subscriptions.lazy.flatMap(\.nodes)
