@@ -155,6 +155,15 @@ func AdapterGUID(name string) *windows.GUID {
 	return (*windows.GUID)(unsafe.Pointer(&id[0]))
 }
 
+// windowsDNSFlusher keeps Windows' DNS cache flush off the TUN startup path
+// while Close flushes synchronously so FakeDNS answers do not linger (Elarni).
+var windowsDNSFlusher = &dnsCacheFlusher{
+	flush: flushDNSCache,
+	onError: func(err error) {
+		errors.LogInfoInner(context.Background(), err, "[tun] unable to flush DNS cache")
+	},
+}
+
 // parked keeps one closed runtime's adapter for the next runtime in this
 // process, saving Wintun's ~1 s create and ~1 s remove per reconnect (Elarni).
 // Wintun removes it when the process exits, crash included.
@@ -605,11 +614,6 @@ startOver:
 			t.resolver = resolveOnOwn()
 		}
 	}
-	if len(dns) > 0 || route4 || route6 {
-		if err := flushDNSCache(); err != nil {
-			errors.LogInfoInner(context.Background(), err, "[tun] unable to flush DNS cache")
-		}
-	}
 
 	if updater != nil {
 		// Xray's own connections have to stay out of the IP versions routed
@@ -640,6 +644,13 @@ startOver:
 			return err
 		}
 		t.cbi = cbi
+	}
+	// Elarni: flush Windows' DNS resolver cache in the background on connect.
+	// Right after adapter setup, DnsFlushResolverCache stalls ~0.6-1.2 s behind
+	// Dnscache's interface-change work, delaying the connected state while IP
+	// traffic already flows. Close keeps the flush synchronous.
+	if len(dns) > 0 || route4 || route6 {
+		windowsDNSFlusher.trigger()
 	}
 	return nil
 }
@@ -693,7 +704,7 @@ func (t *WindowsTun) Close() error {
 	}
 	internet.SkipDNSServers(nil)
 	if len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0 {
-		flushDNSCache()
+		_ = windowsDNSFlusher.flushSync()
 	}
 	if t.adapter != nil && (!t.started || flushed != nil || t.park() != nil) {
 		t.adapter.Close()
