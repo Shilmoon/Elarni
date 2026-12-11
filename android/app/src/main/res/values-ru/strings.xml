@@ -948,7 +948,6 @@
     <string name="routing_step_rules">Правила</string>
     <string name="routing_step_other">Всё остальное</string>
     <string name="routing_by_rules">По правилам</string>
-    <string name="all_other_apps">Все остальные приложения</string>
     <plurals name="routing_fork_only">
         <item quantity="one">Дальше идёт только %1$s.</item>
         <item quantity="few">Дальше идут только %1$s.</item>

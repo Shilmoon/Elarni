@@ -900,7 +900,6 @@
     <string name="routing_step_rules">Rules</string>
     <string name="routing_step_other">Everything else</string>
     <string name="routing_by_rules">By the rules</string>
-    <string name="all_other_apps">All other apps</string>
     <plurals name="routing_fork_only">
         <item quantity="one">Only %1$s goes on.</item>
         <item quantity="other">Only %1$s go on.</item>

@@ -3044,7 +3044,7 @@ struct NativeControlChecks {
     }
     let remoteStore = try openRemote()
     let remoteConfig: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
-    _ = try remoteStore.beginBackupRestore(["version": 1, "routes": [], "assignments": [:], "subscriptions": [[
+    _ = try await remoteStore.beginBackupRestore(["version": 1, "routes": [], "assignments": [:], "subscriptions": [[
       "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub", "fallbackHosts": [], "fetchOptions": [:],
       "nodes": [["id": "fresh-1", "name": "Fresh", "format": "xrayProfile", "config": remoteConfig, "groupOverrides": [:], "ipPreference": NSNull()]],
     ]]])
@@ -4360,7 +4360,7 @@ struct NativeControlChecks {
     // 2. A damaged routing file alone: only it is set aside; the subscriptions stay as they were.
     let routing = storage("routing")
     let content = try open(routing)
-    let id = try content.registerProfiles("socks://127.0.0.1:1080#Kept")
+    let id = try await content.registerProfiles("socks://127.0.0.1:1080#Kept")
     _ = try await content.refresh(id: id)
     let catalogURL = routing.directory.appendingPathComponent("subscriptions-v1.json")
     let savedCatalog = try Data(contentsOf: catalogURL)
@@ -4442,7 +4442,7 @@ struct NativeControlChecks {
     // any start does, and the subscriptions and profiles of before that edit are there, now and reopened.
     let interrupted = storage("interrupted")
     let edited = try open(interrupted)
-    let editedID = try edited.registerProfiles("socks://127.0.0.1:1080#Kept")
+    let editedID = try await edited.registerProfiles("socks://127.0.0.1:1080#Kept")
     _ = try await edited.refresh(id: editedID)
     _ = try edited.routing.importContent(
       #"{"Name":"Before","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
@@ -4477,7 +4477,7 @@ struct NativeControlChecks {
     // keeping subscriptions-v1.json and its subscriptions intact.
     let badJournal = storage("bad-journal")
     let validStore = try open(badJournal)
-    let keptID = try validStore.registerProfiles("socks://127.0.0.1:1080#Kept")
+    let keptID = try await validStore.registerProfiles("socks://127.0.0.1:1080#Kept")
     _ = try await validStore.refresh(id: keptID)
     let validCatalogURL = badJournal.directory.appendingPathComponent("subscriptions-v1.json")
     let validCatalogBytes = try Data(contentsOf: validCatalogURL)
@@ -4800,7 +4800,7 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-disc-notice")
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#RoutedA\nsocks://127.0.0.1:1082#RoutedB")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#RoutedA\nsocks://127.0.0.1:1082#RoutedB")
     _ = try await store.refresh(id: id)
     let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
       as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -4852,9 +4852,9 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-delete-cleanup")
-    let subA = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#N1\nsocks://127.0.0.1:1082#N2\nsocks://127.0.0.1:1083#N3\nsocks://127.0.0.1:1084#N4")
+    let subA = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#N1\nsocks://127.0.0.1:1082#N2\nsocks://127.0.0.1:1083#N3\nsocks://127.0.0.1:1084#N4")
     _ = try await store.refresh(id: subA)
-    let otherSub = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1085#Other")
+    let otherSub = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1085#Other")
     _ = try await store.refresh(id: otherSub)
     let groups = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
     let aNodes = (groups.first { $0["id"] as? String == subA }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -5064,7 +5064,7 @@ struct NativeControlChecks {
     // A hidden import keeps a subscription of its own.
     let other = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: other)
-    let third = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1084#ThirdA\nsocks://127.0.0.1:1085#ThirdB")
+    let third = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1084#ThirdA\nsocks://127.0.0.1:1085#ThirdB")
     _ = try await store.refresh(id: third)
     func nodes(_ id: String) -> [String] {
       ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
@@ -5616,7 +5616,7 @@ struct NativeControlChecks {
       subscriptionID: selected.subscription
     )
     let password = "restore-connect-assets-check"
-    let sealed = try TunnelMethodChannel.invokeLibXray(
+    let sealed = try await TunnelMethodChannel.invokeCore(
       method: "sealCatalogBackup",
       payload: ["catalog": try store.backupCatalog().document, "password": password]
     )["text"] as! String

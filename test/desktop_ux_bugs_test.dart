@@ -9,7 +9,6 @@ import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
 import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/tunnel_channel.dart';
-import 'package:elarni/update_check.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -41,11 +40,7 @@ class _UxTestControl extends FakeTunnelControl {
     String? profileId, {
     bool enable = false,
   }) async {
-    await super.assignRoutingProfile(
-      subscriptionId,
-      profileId,
-      enable: enable,
-    );
+    await super.assignRoutingProfile(subscriptionId, profileId, enable: enable);
     final nextAssignments = Map<String, String>.from(
       routingSnapshot.assignments,
     );
@@ -389,10 +384,7 @@ void main() {
         await tester.pumpAndSettle();
         final decoded = jsonDecode(saved!) as Map<String, dynamic>;
         final sources = (decoded['ManagedSources'] as List).cast<Map>();
-        expect(
-          sources.map((s) => s['id']).toList(),
-          ['source-b', 'source-a'],
-        );
+        expect(sources.map((s) => s['id']).toList(), ['source-b', 'source-a']);
       },
     );
 
@@ -445,10 +437,8 @@ void main() {
           return null;
         });
         addTearDown(
-          () => messenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            null,
-          ),
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
         );
 
         final control = _UxTestControl()
@@ -466,7 +456,9 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Edit JSON'));
         await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(FilledButton, 'Validate and save'));
+        await tester.tap(
+          find.widgetWithText(FilledButton, 'Validate and save'),
+        );
         await tester.pumpAndSettle();
         expect(
           find.descendant(
@@ -575,7 +567,9 @@ void main() {
           ),
           findsOneWidget,
         );
-        await tester.tap(find.widgetWithText(FilledButton, 'Validate and save'));
+        await tester.tap(
+          find.widgetWithText(FilledButton, 'Validate and save'),
+        );
         await tester.pumpAndSettle();
         expect(
           find.descendant(
@@ -600,7 +594,9 @@ void main() {
     late List<String> stored;
 
     setUp(() {
-      stored = [jsonEncode({'updateFeedURL': feedURL})];
+      stored = [
+        jsonEncode({'updateFeedURL': feedURL}),
+      ];
       messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
         call,
       ) async {
@@ -614,23 +610,30 @@ void main() {
 
     tearDown(() {
       messenger.setMockMethodCallHandler(DesktopIntegration.channel, null);
-      updateFeedFetch = fetchUpdateFeed;
     });
 
     testWidgets(
       'dismissed download-only update still shows Download in Settings and clears dismissal',
       (tester) async {
-        updateFeedFetch = (_) async =>
-            '{"version":"0.4.0","url":"https://mirror.example/elarni/"}';
+        // The core reads the feed (checkUpdate).
         final control = FakeTunnelControl()
-          ..systemInfoValue = {'appVersion': '0.3.6'};
+          ..systemInfoValue = {'appVersion': '0.3.6'}
+          ..checkUpdateValue = const {
+            'version': '0.4.0',
+            'url': 'https://mirror.example/elarni/',
+            'newer': true,
+            'newerThanHeld': false,
+          };
         await mountApp(tester, control);
 
         // Dismiss on Home.
         const notice = 'Elarni 0.4.0 is available';
         expect(find.text(notice), findsOneWidget);
         final banner = find
-            .ancestor(of: find.text(notice), matching: find.byType(DecoratedBox))
+            .ancestor(
+              of: find.text(notice),
+              matching: find.byType(DecoratedBox),
+            )
             .first;
         await tester.tap(
           find.descendant(of: banner, matching: find.text('Not now')),
@@ -643,7 +646,10 @@ void main() {
         await openSettings(tester);
         await reveal(tester, find.byKey(const Key('settings-update-action')));
         final tile = find.byKey(const Key('settings-update-action'));
-        expect(find.descendant(of: tile, matching: find.text(notice)), findsOneWidget);
+        expect(
+          find.descendant(of: tile, matching: find.text(notice)),
+          findsOneWidget,
+        );
         final download = find.descendant(
           of: tile,
           matching: find.widgetWithText(FilledButton, 'Download'),
@@ -664,25 +670,25 @@ void main() {
         stored = [
           jsonEncode({'updateFeedURL': feedURL, 'dismissedUpdate': '0.7.0'}),
         ];
-        updateFeedFetch = (_) async => jsonEncode({
-          'tag_name': 'v0.7.0',
-          'html_url': 'https://mirror.example/elarni/0.7.0',
-          'assets': [
-            {
-              'name': 'Elarni-0.7.0-x64.msi',
-              'browser_download_url':
-                  'https://mirror.example/elarni/Elarni-0.7.0-x64.msi',
-            },
-            {
-              'name': 'SHA256SUMS',
-              'browser_download_url':
-                  'https://mirror.example/elarni/SHA256SUMS',
-            },
-          ],
-        });
         final quits = <bool>[];
         final control = FakeTunnelControl()
           ..systemInfoValue = {'appVersion': '0.6.1'}
+          ..checkUpdateValue = const {
+            'version': '0.7.0',
+            'url': 'https://mirror.example/elarni/0.7.0',
+            'newer': true,
+            'newerThanHeld': false,
+            'assets': [
+              {
+                'name': 'Elarni-0.7.0-x64.msi',
+                'url': 'https://mirror.example/elarni/Elarni-0.7.0-x64.msi',
+              },
+              {
+                'name': 'SHA256SUMS',
+                'url': 'https://mirror.example/elarni/SHA256SUMS',
+              },
+            ],
+          }
           ..updateStatusValue = {'kind': 'msi', 'silent': true}
           ..downloadUpdateValue = {
             'version': '0.7.0',
@@ -761,8 +767,6 @@ void main() {
       stored = [
         jsonEncode({'updateFeedURL': feedURL, 'dismissedUpdate': '0.7.0'}),
       ];
-      updateFeedFetch = (_) async =>
-          '{"version":"0.7.0","url":"https://mirror.example/elarni/"}';
       final desktop = DesktopIntegration();
       addTearDown(desktop.dispose);
       await desktop.load();
@@ -953,7 +957,9 @@ void main() {
         // Set active mode with 0 apps (invalid to save).
         await tester.tap(find.byKey(const Key('per-app-routing-mode')));
         await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(MenuItemButton, 'Bypass selected'));
+        await tester.tap(
+          find.widgetWithText(MenuItemButton, 'Bypass selected'),
+        );
         await tester.pumpAndSettle();
 
         // Enter Add apps sub-view -> navigate away -> returned to main view with error.
@@ -1051,7 +1057,16 @@ void main() {
         await tester.pumpAndSettle();
         expect(control.settings.blockWithoutVPN, isFalse);
 
-        // Enforce tunnel routes can now be enabled without error.
+        // Network routes apply only in System-wide VPN (#338): back there, Kill
+        // switch stays off and Enforce tunnel routes can be enabled without error.
+        await tester.tap(find.text('Local proxy only'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.widgetWithText(MenuItemButton, 'System-wide VPN'),
+        );
+        await tester.pumpAndSettle();
+        expect(control.settings.xrayTunEnabled, isTrue);
+        expect(control.settings.blockWithoutVPN, isFalse);
         await openNetworkRoutes(tester);
         await reveal(tester, find.text('Enforce tunnel routes'));
         await tester.tap(find.text('Enforce tunnel routes'));
@@ -1133,10 +1148,8 @@ void main() {
           return null;
         });
         addTearDown(
-          () => messenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            null,
-          ),
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
         );
 
         const generatedUser = '0123456789abcdef0123456789abcdef';
@@ -1238,7 +1251,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(AlertDialog), findsOneWidget);
         expect(
-          tester.widget<TextField>(find.byType(TextField).last).controller!.text,
+          tester
+              .widget<TextField>(find.byType(TextField).last)
+              .controller!
+              .text,
           'HomeWifi',
         );
         expect(

@@ -4186,7 +4186,7 @@ final class ElarniTests: XCTestCase {
       ]],
       "routes": [], "assignments": [:],
     ]
-    _ = try store.beginBackupRestore(payload)
+    _ = try await store.beginBackupRestore(payload)
     try store.finishBackupRestore()
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
     let nodeID = try XCTUnwrap((groups.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String)
@@ -5691,7 +5691,7 @@ final class ElarniTests: XCTestCase {
     let fixture = try CatalogFixture()
     defer { fixture.remove() }
     let store = try fixture.store()
-    let sid = try store.registerProfiles("vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=example.com#Legacy")
+    let sid = try await store.registerProfiles("vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=example.com#Legacy")
     _ = try await store.refresh(id: sid)
     let file = fixture.directory.appendingPathComponent("subscriptions-v1.json")
     var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
