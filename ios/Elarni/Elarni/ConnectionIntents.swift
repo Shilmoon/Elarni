@@ -6,8 +6,11 @@ enum ConnectionIntents {
   static func set(_ connected: Bool) async throws {
     let model = IOSAppModel.shared
     await model.start()
-    // A VPN that runs or starts already stays as it is.
-    if connected && model.vpn.active { return }
+    if connected {
+      if model.vpn.status == .reasserting { try? await model.vpn.refreshProvider() }
+      // A VPN that runs or starts already stays as it is, unless a failed provider is reasserting.
+      if model.vpn.active && !(model.vpn.status == .reasserting && model.vpn.failed) { return }
+    }
     model.errorMessage = nil
     if connected { await model.connect() } else { await model.disconnect() }
     if let message = model.errorMessage { throw ConnectionIntentError(message: message) }
