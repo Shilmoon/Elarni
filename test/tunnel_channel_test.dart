@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/routing_explain.dart';
@@ -650,6 +652,70 @@ void main() {
     await expectLater(
       control.routingDescribe('domain:ru'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
+  });
+
+  test('canonicalJsonEncode and SubscriptionSnapshot.signature ignore map key order', () {
+    final first = <String, Object?>{
+      'selectedNodeId': 'n1',
+      'subscriptions': [
+        <Object?, Object?>{
+          'status': 'ready',
+          'name': 'Provider',
+          'id': 'sub-1',
+          'metadata': <Object?, Object?>{'upload': 10, 'download': 20},
+          'nodes': [
+            <Object?, Object?>{
+              'selected': true,
+              'id': 'n1',
+              'name': 'Frankfurt',
+              'protocol': 'VLESS',
+              'transport': 'tcp',
+              'security': 'tls',
+            },
+          ],
+        },
+      ],
+    };
+    final reordered = <String, Object?>{
+      'subscriptions': [
+        <Object?, Object?>{
+          'nodes': [
+            <Object?, Object?>{
+              'transport': 'tcp',
+              'security': 'tls',
+              'protocol': 'VLESS',
+              'name': 'Frankfurt',
+              'id': 'n1',
+              'selected': true,
+            },
+          ],
+          'metadata': <Object?, Object?>{'download': 20, 'upload': 10},
+          'id': 'sub-1',
+          'name': 'Provider',
+          'status': 'ready',
+        },
+      ],
+      'selectedNodeId': 'n1',
+    };
+    final changed = <String, Object?>{
+      ...reordered,
+      'selectedNodeId': 'n2',
+    };
+
+    expect(canonicalJsonEncode(first), canonicalJsonEncode(reordered));
+    expect(canonicalJsonEncode(first), isNot(canonicalJsonEncode(changed)));
+
+    final a = SubscriptionSnapshot.fromMap(first);
+    final b = SubscriptionSnapshot.fromMap(reordered);
+    final c = SubscriptionSnapshot.fromMap(changed);
+    expect(a.signature, isNotNull);
+    expect(a.signature, b.signature);
+    expect(a.signature, isNot(c.signature));
+
+    expect(
+      () => canonicalJsonEncode(<Object?, Object?>{1: 'non-string-key'}),
+      throwsA(isA<JsonUnsupportedObjectError>()),
     );
   });
 }

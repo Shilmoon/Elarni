@@ -1027,6 +1027,15 @@ extension _HomeController on _ElarniHomeState {
       (_state == TunnelState.connected || _state == TunnelState.disconnected) &&
       (_liveness == null || _liveness == 'ok');
 
+  /// A visible macOS window that is calmly disconnected falls back to polling
+  /// every 5 s; `setStateListener` still delivers status changes immediately.
+  bool get _disconnectedCalm =>
+      !widget.desktopCore &&
+      _windowShown &&
+      _stateAvailable &&
+      !_busy &&
+      _state == TunnelState.disconnected;
+
   void _configureMonitoring() {
     _monitorTimer?.cancel();
     _monitorTimer = null;

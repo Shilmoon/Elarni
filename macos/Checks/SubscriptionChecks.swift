@@ -2070,13 +2070,12 @@ struct SubscriptionChecks {
       }
       return baseCopy(query, result)
     }
-    let upgraded = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: countingAccess)
+    let routingURL = directory.appendingPathComponent("routing")
+    let upgraded = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: routingURL), secretAccess: countingAccess)
     try expect(nodeKeychainReads > 0, "expected init backfill to read legacy node configs once")
     // Reopening a second time must NOT re-read node configs (backfill persisted to disk).
     nodeKeychainReads = 0
-    let reopened = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: countingAccess)
+    let reopened = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: routingURL), secretAccess: countingAccess)
     try expect(nodeKeychainReads == 0, "second init re-read node configs (\(nodeKeychainReads))")
     let upgradedGroup = (upgraded.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == freedomSub }
     let reopenedGroup = (reopened.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == freedomSub }
@@ -2121,8 +2120,7 @@ struct SubscriptionChecks {
       }
       return transientBaseCopy(query, result)
     }
-    let lockedStore = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: transientAccess)
+    let lockedStore = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: routingURL), secretAccess: transientAccess)
     // Keychain becomes readable after launch; snapshot() retries backfill and persists it.
     failNodeReads = false
     nodeKeychainReads = 0
@@ -2134,8 +2132,7 @@ struct SubscriptionChecks {
     nodeKeychainReads = 0
     _ = lockedStore.snapshot()
     try expect(nodeKeychainReads == 0, "snapshot() re-read Keychain after retried backfill completed (\(nodeKeychainReads))")
-    let afterRetryReopen = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: transientAccess)
+    let afterRetryReopen = try SubscriptionStore(directory: directory, routing: RoutingStore(directory: routingURL), secretAccess: transientAccess)
     try expect(nodeKeychainReads == 0, "reopening after retried backfill re-read Keychain (\(nodeKeychainReads))")
     let persistedGroup = (afterRetryReopen.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == singleRoutedSub }
     try expect((persistedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,

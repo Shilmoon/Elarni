@@ -1652,6 +1652,29 @@ final class TunnelSettings {
   );
 }
 
+/// Encodes [value] as JSON with every map's keys sorted lexicographically so
+/// equivalent payloads compare equal regardless of platform map iteration order.
+String canonicalJsonEncode(Object? value) {
+  Object? canonical(Object? item) {
+    if (item is Map) {
+      final entries = <MapEntry<String, Object?>>[];
+      for (final entry in item.entries) {
+        final key = entry.key;
+        if (key is! String) throw JsonUnsupportedObjectError(item);
+        entries.add(MapEntry(key, canonical(entry.value)));
+      }
+      entries.sort((a, b) => a.key.compareTo(b.key));
+      return {for (final entry in entries) entry.key: entry.value};
+    }
+    if (item is List) {
+      return [for (final element in item) canonical(element)];
+    }
+    return item;
+  }
+
+  return jsonEncode(canonical(value));
+}
+
 final class SubscriptionSnapshot {
   const SubscriptionSnapshot({
     required this.subscriptions,
@@ -1664,7 +1687,7 @@ final class SubscriptionSnapshot {
         value['subscriptions'] as List<Object?>? ?? const <Object?>[];
     String? signature;
     try {
-      signature = jsonEncode(value);
+      signature = canonicalJsonEncode(value);
     } on Object {
       signature = null;
     }

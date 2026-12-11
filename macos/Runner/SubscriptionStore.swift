@@ -2155,9 +2155,16 @@ final class SubscriptionStore {
 
   private func subscriptionMap(_ record: SubscriptionRecord, context: String, locations: [String: [String: Any]]) -> [String: Any] {
     let scope = try? revisionScope(subscriptionID: record.id, context: context)
-    let current = now()
-    let next = record.isLocal == true ? nil : ((try? scheduleReply("next", record, at: current))?["at"] as? Double)
-      .map { Date(timeInterval: $0, since: current).timeIntervalSince1970 }
+    // Unscheduled or never-fetched records have no fixed deadline yet; leave nextRefreshAt null
+    // in snapshots rather than emitting a live moving `now`, and anchor scheduled queries at the
+    // reference epoch so repeated snapshots never drift with the wall clock.
+    let hasSchedule = record.refreshSchedule != nil ||
+      (record.lastSuccessfulFetch != nil &&
+       !["approval_required", "refresh_failed", "device_required", "device_limit"].contains(record.status))
+    let anchor = Date(timeIntervalSinceReferenceDate: 0)
+    let next = (record.isLocal == true || !hasSchedule) ? nil :
+      ((try? scheduleReply("next", record, at: anchor))?["at"] as? Double)
+        .map { Date(timeInterval: $0, since: anchor).timeIntervalSince1970 }
     return [
       "id": record.id,
       "name": record.manualName ?? record.providerName,
