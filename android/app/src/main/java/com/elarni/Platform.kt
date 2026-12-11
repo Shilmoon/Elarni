@@ -28,6 +28,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -114,7 +115,7 @@ class ElarniApplication : Application() {
             repository.scope.launch {
                 if (change.moved) repository.engine.resolverNetworkChanged()
                 if (change.activePathChanged) Native.cancelOperations("Fetch")
-                if (change.moved) LibXray.socketPathChanged()
+                if (change.moved) { LibXray.socketPathChanged(); repository.noteSocketPathNotified() }
                 repository.networkChanged()
             }
         }
@@ -128,6 +129,7 @@ class ElarniApplication : Application() {
                 repository.engine.resolverNetworkChanged()
                 Native.cancelOperations("Fetch")
                 LibXray.socketPathChanged()
+                repository.noteSocketPathNotified()
                 repository.networkChanged()
                 WiFiRule.defaultChanged(this@ElarniApplication)
             }
@@ -289,8 +291,15 @@ class ElarniVpnService : VpnService() {
         // The monitor looks again either way: a widget's speed is watched only with the screen on, and a pause for sleep ends.
         // Wake before [screenChanged] too so the lock-free traffic loop does not wait behind the repository lock.
         override fun onReceive(context: Context, intent: Intent) {
+            val nowMs = SystemClock.elapsedRealtime()
             app.repository.wake()
-            app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF); app.repository.wake() }
+            when (intent.action) {
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    val idle = context.getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
+                    app.repository.scope.launch { app.repository.deviceIdleChanged(idle, nowMs); app.repository.wake() }
+                }
+                else -> app.repository.scope.launch { app.repository.screenChanged(intent.action == Intent.ACTION_SCREEN_OFF, nowMs); app.repository.wake() }
+            }
         }
     }
     private val packageEvents = java.util.concurrent.atomic.AtomicLong()
@@ -309,7 +318,10 @@ class ElarniVpnService : VpnService() {
         connectivity.registerNetworkCallback(NetworkRequest.Builder()
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .addTransportType(NetworkCapabilities.TRANSPORT_VPN).build(), tunnelCallback)
-        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screen, filter, Context.RECEIVER_NOT_EXPORTED) else registerReceiver(screen, filter)
         val installs = IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addAction(Intent.ACTION_PACKAGE_REMOVED); addDataScheme("package") }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(packages, installs, Context.RECEIVER_NOT_EXPORTED) else registerReceiver(packages, installs)

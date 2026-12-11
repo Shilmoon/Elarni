@@ -509,4 +509,76 @@ class NetworkMoveTest {
         assertFalse(watch.selected(null))
         assertTrue(watch.selected(2))
     }
+
+    @Test fun sleepClockIgnoresShortSleepAndFiresOnceOnLongSleep() {
+        val clock = SleepClock()
+        assertFalse("Wake without prior sleep", clock.noteWake(10_000L))
+        clock.noteSleep(0L)
+        assertFalse("Short sleep under 10m does not fire", clock.noteWake(SleepClock.LONG_SLEEP_MS - 1L))
+        assertFalse("Repeated wake without sleep does not fire", clock.noteWake(SleepClock.LONG_SLEEP_MS + 10_000L))
+        val long = SleepClock()
+        long.noteSleep(1_000L)
+        assertTrue("Long sleep >= 10m fires", long.noteWake(1_000L + SleepClock.LONG_SLEEP_MS))
+        assertFalse("Resets after firing", long.noteWake(1_000L + SleepClock.LONG_SLEEP_MS + 1_000L))
+        long.noteSleep(700_000L)
+        assertFalse("Following short sleep starts from zero", long.noteWake(800_000L))
+    }
+
+    @Test fun sleepClockAccumulatesAcrossBriefWakesAndResetsAfterLongAwake() {
+        val clock = SleepClock()
+        clock.noteSleep(0L); assertFalse(clock.noteWake(240_000L))
+        clock.noteSleep(245_000L); assertFalse("5s brief wake keeps accumulated", clock.noteWake(485_000L))
+        clock.noteSleep(490_000L); assertTrue("Cumulative 10m fires", clock.noteWake(610_000L))
+        clock.noteSleep(615_000L); assertFalse("Reset after firing", clock.noteWake(700_000L))
+        val awake = SleepClock()
+        awake.noteSleep(0L); assertFalse(awake.noteWake(400_000L))
+        awake.noteSleep(400_000L + SleepClock.BRIEF_WAKE_MS)
+        assertFalse("Awake >= 60s clears prior 400s sleep", awake.noteWake(400_000L + SleepClock.BRIEF_WAKE_MS + 300_000L))
+    }
+
+    @Test fun sleepClockResetClearsAccumulatedSleepAndRebasesActiveSleep() {
+        val clock = SleepClock()
+        clock.noteSleep(0L); assertFalse(clock.noteWake(400_000L))
+        clock.noteReset()
+        clock.noteSleep(410_000L); assertFalse("noteReset clears prior sleep", clock.noteWake(700_000L))
+        val midSleep = SleepClock()
+        midSleep.noteSleep(0L); midSleep.noteDozeEnter(100_000L)
+        midSleep.noteReset(500_000L)
+        assertFalse("Network change during Doze prevents immediate Doze-exit fire", midSleep.noteDozeExit(650_000L))
+        assertTrue("Staying asleep 10m after rebase still fires on wake", midSleep.noteWake(500_000L + SleepClock.LONG_SLEEP_MS))
+    }
+
+    @Test fun sleepClockDozeExitFiresOnceAndNeverRepeatsWithoutNewSleepOrDoze() {
+        val clock = SleepClock()
+        assertFalse("Doze exit without sleep or Doze", clock.noteDozeExit(1_000L))
+        clock.noteSleep(0L); clock.noteDozeEnter(30_000L)
+        assertTrue("Doze exit fires once", clock.noteDozeExit(90_000L))
+        assertFalse("Immediate duplicate Doze exit does not fire", clock.noteDozeExit(91_000L))
+        assertFalse("Immediate screen-on after Doze exit does not double-fire", clock.noteWake(92_000L))
+        // When screen stays off after Doze exit, sleep rebases from exit and fires after another 10m.
+        val rebases = SleepClock()
+        rebases.noteSleep(0L); rebases.noteDozeEnter(30_000L)
+        assertTrue("Doze exit notifies while screen stays off", rebases.noteDozeExit(90_000L))
+        assertFalse("Duplicate exit shortly after stays quiet", rebases.noteDozeExit(95_000L))
+        assertTrue("Screen-on 10m after Doze exit fires again", rebases.noteWake(90_000L + SleepClock.LONG_SLEEP_MS))
+        // Startup while already in Doze seeds inDoze so exit under 10m still notifies once.
+        val startedIdle = SleepClock()
+        startedIdle.seed(nowMs = 10_000L, asleep = true, idle = true)
+        assertTrue("Doze exit 2m after starting idle fires", startedIdle.noteDozeExit(130_000L))
+        assertFalse("Immediate screen-on after seeded Doze exit stays quiet", startedIdle.noteWake(131_000L))
+        // Event timestamp captured at screen-off (before 5s mutex wait) still measures the full 602s sleep.
+        val delayed = SleepClock()
+        delayed.noteSleep(1_000L) // captured in onReceive even if processed at 6_000L
+        assertTrue("602s sleep crosses 10m threshold", delayed.noteWake(603_000L))
+        // Screen-on arriving before Doze-exit broadcast still fires once and suppresses the trailing broadcast.
+        val reverse = SleepClock()
+        reverse.noteSleep(0L); reverse.noteDozeEnter(30_000L)
+        assertTrue("Screen-on while in Doze fires immediately", reverse.noteWake(90_000L))
+        assertFalse("Trailing Doze-exit broadcast does not double-fire", reverse.noteDozeExit(90_500L))
+        // Spurious Doze exit during short sleep (< 10m) without Doze does not fire or clear sleep.
+        val spurious = SleepClock()
+        spurious.noteSleep(0L)
+        assertFalse(spurious.noteDozeExit(120_000L))
+        assertTrue("Uninterrupted sleep still fires at 10m", spurious.noteWake(SleepClock.LONG_SLEEP_MS))
+    }
 }

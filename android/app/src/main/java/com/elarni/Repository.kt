@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +26,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import libXray.LibXray
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
@@ -502,6 +505,7 @@ class Repository(private val app: ElarniApplication) {
     private fun state(value: String) {
         if (value != mutable.value.connection) {
             livenessCheck.reset()
+            resetSleepClock(running = value == "connected")
             if (value == "connected") transfer.started(Automation.clock(), runningServer()) else transfer.stopped()
         }
         // A new start counts from zero again; keep clearing the sampler and changing the connection atomic with [sampleTraffic].
@@ -560,6 +564,19 @@ class Repository(private val app: ElarniApplication) {
     /** The network callbacks' state ([ElarniApplication]); its path generation advances, outside this lock, as the callback
      *  accepts a change of the core's sockets' path. */
     val watch = NetworkWatch()
+    private val sleepClock = SleepClock()
+    private fun resetSleepClock(running: Boolean = false) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val power = if (running) app.getSystemService(PowerManager::class.java) else null
+        val asleep = power?.isInteractive == false
+        val idle = power?.isDeviceIdleMode == true
+        synchronized(sleepClock) { sleepClock.seed(nowMs, asleep = asleep, idle = idle) }
+    }
+    /** Resets accumulated sleep after a real network change already called [LibXray.socketPathChanged]. */
+    fun noteSocketPathNotified() {
+        val nowMs = SystemClock.elapsedRealtime()
+        synchronized(sleepClock) { sleepClock.noteReset(nowMs) }
+    }
     /** Processes a change of the path the core's sockets take that the network callback reported ([NetworkWatch.generation]):
      *  liveness failures, stalls and a transfer check still running on the old path, and recovery's health failures and
      *  retry, say nothing about the new one, which is checked afresh ([PathChecks]). Under the lock, at each tick, network
@@ -842,6 +859,7 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }) { check(generation) }
+        resetSleepClock(running = true)
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
     }
     /** [requireListedApp]: as for [start], which a change that restarts the tunnel asks for; a refresh does not, nor a delete
@@ -1628,9 +1646,18 @@ class Repository(private val app: ElarniApplication) {
             report(error)
         }
     }
-    suspend fun screenChanged(sleeping: Boolean) {
-        ready.await(); mutex.withLock {
-            if (!catalog.settings.optBoolean("disconnectOnSleep")) return
+    suspend fun screenChanged(sleeping: Boolean, atMs: Long = SystemClock.elapsedRealtime()) {
+        ready.await()
+        var notifyPath = false
+        mutex.withLock {
+            if (!catalog.settings.optBoolean("disconnectOnSleep")) {
+                if (engine.running) {
+                    notifyPath = synchronized(sleepClock) {
+                        if (sleeping) { sleepClock.noteSleep(atMs); false } else sleepClock.noteWake(atMs)
+                    }
+                }
+                return@withLock
+            }
             automation.sleeping = sleeping
             if (sleeping) {
                 val hadWake = wakeResuming
@@ -1644,6 +1671,18 @@ class Repository(private val app: ElarniApplication) {
                 automation.rearm(Automation.clock()); automation.schedule(Automation.clock())
             }
         }
+        if (notifyPath) LibXray.socketPathChanged()
+    }
+    suspend fun deviceIdleChanged(idle: Boolean, atMs: Long = SystemClock.elapsedRealtime()) {
+        ready.await()
+        var notifyPath = false
+        mutex.withLock {
+            if (catalog.settings.optBoolean("disconnectOnSleep") || !engine.running) return@withLock
+            notifyPath = synchronized(sleepClock) {
+                if (idle) { sleepClock.noteDozeEnter(atMs); false } else sleepClock.noteDozeExit(atMs)
+            }
+        }
+        if (notifyPath) LibXray.socketPathChanged()
     }
     suspend fun boot() {
         ready.await()
