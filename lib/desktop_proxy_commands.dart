@@ -156,6 +156,9 @@ extension _ProxyCommands on DesktopProxy {
     if (method == 'connect' && !automatic && _disconnecting != null)
       await _disconnecting!.catchError((Object _) => <String, Object?>{});
     if (_disconnecting != null && !readOnly) throw desktopError('busy');
+    // A probe belongs to the generation it was asked in: a sleep while it
+    // waits for the catalog or the operation slot cancels it.
+    final requestGeneration = _generation;
     final stopGeneration = _linkStopGeneration;
     await _initialize();
     if (_disposed || !readOnly && stopGeneration != _linkStopGeneration)
@@ -284,6 +287,7 @@ extension _ProxyCommands on DesktopProxy {
         final pingTimeout = args['timeout'];
         if (pingTimeout is! int || pingTimeout < 1 || pingTimeout > 60)
           throw desktopError('invalid_request');
+        _checkGeneration(requestGeneration);
         final exclusive = args['protocol'] == 'icmp';
         if (exclusive) {
           if (_interruptingProbes > 0 ||
@@ -293,7 +297,7 @@ extension _ProxyCommands on DesktopProxy {
             throw desktopError('busy');
           final done = _operation = Completer<void>();
           try {
-            return await _pingICMP(args, _generation);
+            return await _pingICMP(args, requestGeneration);
           } finally {
             _operation = null;
             done.complete();
@@ -311,19 +315,22 @@ extension _ProxyCommands on DesktopProxy {
           try {
             await _operation!.future.timeout(remaining);
           } on TimeoutException {
-            throw desktopError(_disposed ? 'cancelled' : 'ping_failed');
+            throw desktopError(
+              _stale(requestGeneration) ? 'cancelled' : 'ping_failed',
+            );
           }
           if (_disposed) throw desktopError('cancelled');
           if (_interruptingProbes > 0 ||
               _disconnecting != null ||
               {'connecting', 'disconnecting'}.contains(_state))
             throw desktopError('busy');
+          _checkGeneration(requestGeneration);
         }
         if (probeClock.elapsed >= budget) throw desktopError('ping_failed');
         final done = _manualProbesDone ??= Completer<void>();
         _manualProbes++;
         try {
-          return await _ping(args, _generation, manualProbe: _manualProbeGeneration, probeClock: probeClock);
+          return await _ping(args, requestGeneration, manualProbe: _manualProbeGeneration, probeClock: probeClock);
         } finally {
           if (--_manualProbes == 0) {
             _manualProbesDone = null;

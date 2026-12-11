@@ -834,6 +834,72 @@ void main() {
     await p3;
   });
 
+  test('sleep cancels a manual probe queued behind the operation slot; one after wake runs', () async {
+    final held = Completer<void>(), release = Completer<void>(), retried = Completer<void>();
+    var transfers = 0, manualStarts = 0;
+    final fixture = await connectedProxy(
+      livenessTargets: const [],
+      transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
+      transferDelay: const Duration(milliseconds: 50),
+      onCore: (request, proc) async {
+        final payload = catalogMap(request['payload'] ?? {});
+        if (payload['transfer'] == true) {
+          // The first transfer check holds the operation slot until sleep.
+          if (transfers++ == 0) {
+            held.complete();
+            await Future.any([release.future, proc.exitCode]);
+            return {'success': false, 'error': 'cancelled'};
+          }
+          if (!retried.isCompleted) retried.complete();
+          return {'success': true, 'data': {'delay': 5, 'verdict': 'ok'}};
+        }
+        if (payload['url'] == 'https://manual.test/') manualStarts++;
+        return {'success': true, 'data': {'delay': 5}};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    await held.future.timeout(const Duration(seconds: 3));
+    const args = {'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 7, 'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default'};
+    final queued = expectLater(proxy.request('pingNode', args), throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled')));
+    // The probe is now waiting for the transfer check's slot.
+    await proxy.request('state');
+    await proxy.handleSleep(true);
+    release.complete();
+    await queued;
+    expect(manualStarts, 0);
+
+    await proxy.handleSleep(false);
+    // The check sleep cancelled runs again; once it has its slot, it cannot
+    // preempt the fresh probe below.
+    await retried.future.timeout(const Duration(seconds: 5));
+    expect(await proxy.request('pingNode', args), containsPair('status', 'success'));
+    expect(manualStarts, 1);
+  });
+
+  test('a sleep and wake while a manual probe waits for the catalog cancel it', () async {
+    var manualStarts = 0;
+    final fixture = await connectedProxy(
+      livenessTargets: const [],
+      transferTargets: const [],
+      onCore: (request, _) async {
+        if (catalogMap(request['payload'] ?? {})['url'] == 'https://manual.test/') manualStarts++;
+        return {'success': true, 'data': {'delay': 5}};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    const args = {'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 7, 'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default'};
+    // Sleep and wake arrive while the request awaits the loaded catalog.
+    final asked = expectLater(proxy.request('pingNode', args), throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled')));
+    await proxy.handleSleep(true);
+    await proxy.handleSleep(false);
+    await asked;
+    expect(manualStarts, 0);
+    expect(await proxy.request('pingNode', args), containsPair('status', 'success'));
+    expect(manualStarts, 1);
+  });
+
   test('adaptive automation timer sleeps up to 30 s when idle or calm connected and wakes on transitions', () async {
     final livenessDone = Completer<void>();
     final fixture = await connectedProxy(
