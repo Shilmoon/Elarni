@@ -2026,6 +2026,79 @@ struct NativeControlChecks {
       throw Failure(message: "scheduled refresh disconnected healthy kill-switch tunnel on protectedRestartForbidden")
     }
 
+    // 10b. Scheduled refresh removing the selected server with NO eligible replacement (Telegram-only feed)
+    // must refuse teardown under kill switch both when connected and while On Demand waits, rolling back cleanly.
+    pubManager.isOnDemandEnabled = true
+    pubManager.onDemandRules = [NEOnDemandRuleConnect()]
+    let stopsBeforeNoReplacement = pubManager.fixtureSession.stops
+    pubValues["subscription.\(pubSubID).source"] = Data("tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000".utf8)
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh with no replacement disconnected active kill-switch tunnel")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    guard pubManager.fixtureSession.stops == stopsBeforeNoReplacement,
+          pubManager.fixtureSession.fixtureStatus == .connected,
+          pubManager.isOnDemandEnabled,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh with no replacement dropped active macOS kill switch")
+    }
+    pubManager.fixtureSession.fixtureStatus = .disconnected
+    let stopsBeforeWaitingNoReplacement = pubManager.fixtureSession.stops
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh with no replacement disarmed waiting On Demand kill switch")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    guard pubManager.fixtureSession.stops == stopsBeforeWaitingNoReplacement,
+          pubManager.isOnDemandEnabled,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh with no replacement dropped waiting On Demand macOS kill switch")
+    }
+
+    // 10c. Disconnected intent with armed untrusted-Wi-Fi On Demand rules under kill switch:
+    // scheduled refresh removal and startup reconciliation must preserve armed rules and saved plan.
+    defaults.set(try JSONSerialization.data(withJSONObject: [
+      "xrayTunEnabled": true, "includeAllNetworks": true,
+      "connectOnUntrustedWiFi": true, "trustedWiFiNetworks": ["Home"],
+    ]), forKey: "ElarniTunnelSettingsV1")
+    let wifiCommands = TunnelCommandCoordinator(defaults: defaults)
+    try wifiCommands.persist(.disconnected)
+    wifiCommands.armUntrustedWiFi()
+    pubManager.isOnDemandEnabled = true
+    pubManager.onDemandRules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: ["Home"])
+    let stopsBeforeWifi = pubManager.fixtureSession.stops
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh disarmed untrusted-Wi-Fi kill-switch profile with disconnected intent")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    guard pubManager.fixtureSession.stops == stopsBeforeWifi, pubManager.isOnDemandEnabled,
+          (pubManager.onDemandRules ?? []).map(\.action) == [.ignore, .connect, .ignore],
+          (pubManager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data == xraySelectedPlan,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh with disconnected intent dropped untrusted-Wi-Fi macOS kill switch")
+    }
+    let pubCatalogURL = pubDir.appendingPathComponent("subscriptions-v1.json")
+    var pubCatalogJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: pubCatalogURL)) as! [String: Any]
+    pubCatalogJSON["runtimeReconciliationRequired"] = true
+    try JSONSerialization.data(withJSONObject: pubCatalogJSON).write(to: pubCatalogURL, options: [.atomic])
+    let reconciledStore = try SubscriptionStore(directory: pubDir,
+      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets)
+    let reconcileMessenger = ControlMessenger()
+    let reconcileController = TunnelMethodChannel(messenger: reconcileMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { reconciledStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(reconcileController) {} }
+    _ = try await reconcileMessenger.call("state")
+    guard pubManager.fixtureSession.stops == stopsBeforeWifi, pubManager.isOnDemandEnabled,
+          (pubManager.onDemandRules ?? []).map(\.action) == [.ignore, .connect, .ignore],
+          (pubManager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data == xraySelectedPlan,
+          reconciledStore.selectedNodeID() == pubSelected, reconciledStore.runtimeReconciliationRequired else {
+      throw Failure(message: "startup reconciliation with disconnected intent disarmed untrusted-Wi-Fi macOS kill switch")
+    }
+    try reconciledStore.finishRuntimeReconciliation()
+    try wifiCommands.persist(.connected)
+    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+
     // 11. Live switchProvider returning restore_failed in performRoutingMutation keeps
     // runtimeReconciliationRequired pending because onMutated() runs before sending the request.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
