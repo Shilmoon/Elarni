@@ -1514,7 +1514,6 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
     var reset by remember { mutableStateOf(false) }
     var assign by remember { mutableStateOf(false) }
     val assigned = catalog.sources.filter { catalog.assignments.string(it.string("id")) == id }
-    val assignable = catalog.sources.filter { catalog.assignments.string(it.string("id")) != id }
     val provider = route.string("providerSubscriptionId")
     val profileOn = route.optBoolean("enabled", true)
     val detailModifier = Modifier.alpha(if (profileOn) 1f else 0.55f)
@@ -1533,7 +1532,8 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
         SettingsGroup(tr(R.string.assignments), modifier = detailModifier) {
             Box {
                 SettingsTile(tr(R.string.assign_to_subscription), when { catalog.sources.isEmpty() -> tr(R.string.no_subscriptions); assigned.isEmpty() -> tr(R.string.not_assigned); else -> tr(R.string.assigned_to, assigned.joinToString { it.string("name") }) },
-                    enabled = !busy && assignable.isNotEmpty()) { assign = true }
+                    // The menu assigns and unassigns (#348), so it stays open while every subscription uses this profile.
+                    enabled = !busy && catalog.sources.isNotEmpty()) { assign = true }
                 AppMenu(assign, { assign = false }) {
                     catalog.sources.forEach { source ->
                         val sourceId = source.string("id")
