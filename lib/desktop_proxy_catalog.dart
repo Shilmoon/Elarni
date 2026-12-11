@@ -457,6 +457,7 @@ extension _ProxyCatalog on DesktopProxy {
     bool refreshAssets = true,
     // A subscription refresh, which may take a server per-app routing names.
     bool subscriptionRefresh = false,
+    bool automatic = false,
     Future<void> Function(DesktopCatalog)? verifyRuntime,
     // Failover: the server to start instead of one that failed to start or
     // verify, or null to roll back.
@@ -485,6 +486,23 @@ extension _ProxyCatalog on DesktopProxy {
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
       _validateSettings(candidate.settings);
+      // Never tear down an active Kill Switch (TUN, kept guard, or System proxy
+      // fail-closed block) during an automatic refresh with no replacement.
+      final killSwitchActive =
+          before.settings.blockWithoutVPN &&
+          ((wasConnected &&
+                  (before.settings.xrayTunEnabled ||
+                      before.settings.systemProxy)) ||
+              _guardKept ||
+              (previousState == 'failed' &&
+                  before.settings.systemProxy &&
+                  _listenerFailure == null));
+      if (automatic &&
+          subscriptionRefresh &&
+          candidate.selected == null &&
+          before.selected != null &&
+          killSwitchActive)
+        throw desktopError('protected_restart_forbidden');
       final beforeSemantics = await _semantics(before);
       final selectedMissingGeo = wasConnected || forceRestart
           ? _ProxyRuntime._missingGeofiles(candidate)
@@ -930,6 +948,7 @@ extension _ProxyCatalog on DesktopProxy {
       .toList();
 
   CatalogMap _domainRequest(String operation, CatalogMap payload) {
+    if (_domainSync case final fn?) return fn(operation, payload);
     try {
       _domain ??= ElarniDomainFfi.openLibrary(domainPath);
     } on Object {

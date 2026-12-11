@@ -9,6 +9,11 @@ extension _ProxyProbes on DesktopProxy {
 
   Future<CatalogMap> _pingICMP(CatalogMap args, int generation) async {
     final catalog = _catalog!;
+    // Never stop the tunnel or lift a kept Kill Switch guard for an ICMP probe.
+    if (catalog.settings.blockWithoutVPN &&
+        ((_state == 'connected' && catalog.settings.xrayTunEnabled) ||
+            _guardKept))
+      throw desktopError('disconnect_to_test');
     if (_state != 'connected' || !catalog.settings.xrayTunEnabled)
       return _ping(args, generation);
     _state = 'disconnecting';
