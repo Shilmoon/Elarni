@@ -1134,8 +1134,24 @@ extension _HomeController on _ElarniHomeState {
       }
     }
     final draft = _perAppDraft;
-    if (_routingTab != 1) return true;
-    if (draft == null || !draft.dirty) return true;
+    if (_routingTab != 1 || draft == null) return true;
+    if (draft.hasUnsavedTextEdit) {
+      if (forQuit) {
+        await widget.quitGate?.beginConfirming();
+        if (!mounted) return true;
+      }
+      try {
+        final discard = await _confirmRouting(
+          l10n.discardRoutingChanges,
+          l10n.discardRoutingChangesMessage(l10n.perAppRouting),
+          l10n.discard,
+        );
+        if (!discard) return false;
+      } finally {
+        if (forQuit) widget.quitGate?.confirming = false;
+      }
+    }
+    if (!draft.dirty) return true;
     return await draft.save?.call() ?? true;
   }
 
@@ -1155,6 +1171,10 @@ extension _HomeController on _ElarniHomeState {
       _routingTab = _routingEditing?.back;
       _routingEditing = null;
     }
+    if (_page == DesktopPage.routing && _routingTab == 1) {
+      _perAppDraft?.resetView();
+      _perAppSubView = false;
+    }
     _page = page;
     _detailsPanel = null;
     // Why a route change was refused is said on the tab it was made on.
@@ -1169,9 +1189,14 @@ extension _HomeController on _ElarniHomeState {
     }
     _set(() {
       if (_routingTab == 3) _routingEditing = null;
+      if (_routingTab == 1) {
+        _perAppDraft?.resetView();
+        _perAppSubView = false;
+      }
       _routingTab = index;
       _routesNotice = null;
     });
+    if (_routingScroll.hasClients) _routingScroll.jumpTo(0);
   }
 
   /// [settings] with the network route checkboxes as flipped and not saved yet.

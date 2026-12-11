@@ -11,6 +11,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
+- Desktop: fixed disabled `IconButton` styling inside `ListTile` (such as Connection recovery reorder arrows), dimmed empty/inactive Routing steps and DNS panel (while keeping Step 3 Edit available for turned-off profiles), added a live mode summary banner on Per-app routing while dimming/hiding inactive Off-mode app targets and disabling Save/Cancel until dirty, reset Routing scroll position and stale Per-app sub-view/preset/search state when navigating, disabled inactive filter/settings controls on empty Home, empty Subscriptions, Settings > Advanced (Fragmentation options), General (Updates auto-update and Connection recovery without a server), Network routes outside System-wide VPN, and Backup restore while connected, showed the "Logging is off" notice over buffered log lines, and added empty-state copy for the route table and routing list search.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
 ## 0.7.0 - 2026-12-08

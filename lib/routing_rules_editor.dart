@@ -1326,7 +1326,16 @@ class _ListPickerState extends State<_ListPicker> {
                   : _request.error != null
                   ? Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.checkUnreadable, key: const Key('routing-list-error'), style: subtle))
                   : read
-                  ? ListView(children: sections)
+                  ? sections.isEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Text(
+                              l10n.noMatchingLists,
+                              key: const Key('routing-list-empty'),
+                              style: subtle,
+                            ),
+                          )
+                        : ListView(children: sections)
                   : Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.listsNotRead)),
             ),
           ],

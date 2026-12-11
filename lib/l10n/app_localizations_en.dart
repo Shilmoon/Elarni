@@ -4684,4 +4684,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get clearCheck => 'Clear';
+
+  @override
+  String get noMatchingLists => 'No matching lists.';
+
+  @override
+  String get recoverySelectServerFirst => 'Select a server first.';
+
+  @override
+  String get autoUpdateNeedsFeed =>
+      'Set an update feed address above to turn on automatic updates.';
 }

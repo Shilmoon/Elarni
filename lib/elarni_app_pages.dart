@@ -2820,9 +2820,11 @@ extension _HomePages on _ElarniHomeState {
         _detailsPanel = null;
       }),
     );
+    final noServers = group.nodes.isEmpty;
     final searchField = TextFormField(
       key: PageStorageKey('subscription-search:${group.id}'),
       initialValue: search,
+      enabled: !noServers,
       textAlignVertical: TextAlignVertical.center,
       decoration: _searchDecoration(),
       onChanged: (value) => _set(
@@ -2839,8 +2841,10 @@ extension _HomePages on _ElarniHomeState {
                 ? scheme.primary.withValues(alpha: .14)
                 : null,
           ),
-          onPressed: () =>
-              _set(() => _subscriptionFavorites = !_subscriptionFavorites),
+          onPressed: noServers
+              ? null
+              : () =>
+                    _set(() => _subscriptionFavorites = !_subscriptionFavorites),
           icon: Icon(
             _subscriptionFavorites
                 ? CupertinoIcons.star_fill
@@ -2850,7 +2854,8 @@ extension _HomePages on _ElarniHomeState {
           label: Text(l10n.filterFavorites),
         ),
       ),
-      if (widget.desktop.available) _serverSortMenu(labelled: true),
+      if (widget.desktop.available)
+        _serverSortMenu(labelled: true, enabled: !noServers),
       _pingAllButton(subscriptionId: group.id),
     ];
     final selection = Wrap(
@@ -2964,15 +2969,18 @@ extension _HomePages on _ElarniHomeState {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Padding(
-              // The latency heads the column left of the star and the menu, on
-              // the edge of its text rather than of its button.
-              padding: EdgeInsets.fromLTRB(24, 10, selecting ? 30 : 90, 10),
-              child: Row(
-                children: [
-                  Expanded(child: Text(l10n.serverColumn, style: columnStyle)),
-                  Text(l10n.latencyColumn, style: columnStyle),
-                ],
+            Opacity(
+              opacity: noServers ? 0.45 : 1,
+              child: Padding(
+                // The latency heads the column left of the star and the menu, on
+                // the edge of its text rather than of its button.
+                padding: EdgeInsets.fromLTRB(24, 10, selecting ? 30 : 90, 10),
+                child: Row(
+                  children: [
+                    Expanded(child: Text(l10n.serverColumn, style: columnStyle)),
+                    Text(l10n.latencyColumn, style: columnStyle),
+                  ],
+                ),
               ),
             ),
             Divider(height: 1, color: scheme.outlineVariant),
@@ -3064,7 +3072,7 @@ extension _HomePages on _ElarniHomeState {
                         child: Text(profile.name),
                       ),
                   ],
-                  onChanged: _busy
+                  onChanged: _busy || _routing.profiles.isEmpty
                       ? null
                       : (value) => _runRouting(
                           () => widget.tunnelControl.assignRoutingProfile(
@@ -3149,35 +3157,36 @@ extension _HomePages on _ElarniHomeState {
   }
 
   // Home has room for an icon; the Subscriptions page names the order.
-  Widget _serverSortMenu({bool labelled = false}) => PopupMenuButton<String>(
-    key: Key(labelled ? 'subscription-sort' : 'server-sort'),
-    tooltip: l10n.sortServers,
-    enabled: !widget.desktop.saving,
-    icon: labelled
-        ? null
-        : const Icon(CupertinoIcons.arrow_up_arrow_down, size: 20),
-    // The menu button takes the click; the outline only draws it.
-    child: !labelled
-        ? null
-        : ExcludeFocus(
-            child: AbsorbPointer(
-              child: OutlinedButton(
-                onPressed: widget.desktop.saving ? null : () {},
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(switch (widget.desktop.sort) {
-                      'alphabet' => l10n.alphabetical,
-                      'latency' => l10n.lowestLatency,
-                      _ => l10n.providerOrder,
-                    }),
-                    const SizedBox(width: 8),
-                    const Icon(CupertinoIcons.chevron_down, size: 14),
-                  ],
+  Widget _serverSortMenu({bool labelled = false, bool enabled = true}) =>
+      PopupMenuButton<String>(
+        key: Key(labelled ? 'subscription-sort' : 'server-sort'),
+        tooltip: l10n.sortServers,
+        enabled: enabled && !widget.desktop.saving,
+        icon: labelled
+            ? null
+            : const Icon(CupertinoIcons.arrow_up_arrow_down, size: 20),
+        // The menu button takes the click; the outline only draws it.
+        child: !labelled
+            ? null
+            : ExcludeFocus(
+                child: AbsorbPointer(
+                  child: OutlinedButton(
+                    onPressed: !enabled || widget.desktop.saving ? null : () {},
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(switch (widget.desktop.sort) {
+                          'alphabet' => l10n.alphabetical,
+                          'latency' => l10n.lowestLatency,
+                          _ => l10n.providerOrder,
+                        }),
+                        const SizedBox(width: 8),
+                        const Icon(CupertinoIcons.chevron_down, size: 14),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
     onSelected: (value) {
       // The menu was built from the preferences of the moment it opened.
       if (!widget.desktop.available || widget.desktop.saving) return;
@@ -3208,9 +3217,10 @@ extension _HomePages on _ElarniHomeState {
     ],
   );
 
-  Widget _serverLocationMenu() => PopupMenuButton<String>(
+  Widget _serverLocationMenu({bool enabled = true}) => PopupMenuButton<String>(
     key: const Key('server-location'),
     tooltip: l10n.serverLocation,
+    enabled: enabled,
     icon: const Icon(CupertinoIcons.globe, size: 20),
     onSelected: (value) =>
         _set(() => _locationFilter = value == 'all' ? null : value),
@@ -3242,95 +3252,100 @@ extension _HomePages on _ElarniHomeState {
     ],
   );
 
-  Widget _serverHeader() => Padding(
-    padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                l10n.servers,
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-            ),
-            if (widget.desktop.available) _serverSortMenu(),
-            _serverLocationMenu(),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            SegmentSwitch<String>(
-              keyPrefix: 'server-filter',
-              segments: [
-                (value: 'all', label: l10n.filterAll),
-                (value: 'favorites', label: l10n.filterFavorites),
-                (value: 'country', label: l10n.filterByCountry),
-              ],
-              selected: _nodeFilter,
-              reselect: true,
-              onSelected: (value) {
-                _set(() => _nodeFilter = value);
-                // These lists show servers that the groups of All may hide,
-                // and opening a group is what tests a server.
-                if (value == 'favorites' || value == 'country')
-                  _pingOpened(_shownServers());
-              },
-            ),
-            if (_locationFilter case final location?)
-              InputChip(
-                key: const Key('server-location-chip'),
-                avatar: LocationFlag(
-                  location: ServerLocation.fromCode(location),
+  Widget _serverHeader() {
+    final empty = _subscriptions.subscriptions.isEmpty;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.servers,
+                  style: Theme.of(context).textTheme.titleLarge,
                 ),
-                label: Text(
-                  ServerLocation.fromCode(location)?.name ??
-                      l10n.otherLocations,
-                ),
-                onDeleted: () => _set(() => _locationFilter = null),
               ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                key: const Key('node-search'),
-                controller: _nodeSearch,
-                textAlignVertical: TextAlignVertical.center,
-                decoration: _searchDecoration(),
-                onChanged: (value) =>
-                    _set(() => _search = value.trim().toLowerCase()),
-              ),
-            ),
-            const SizedBox(width: 10),
-            _pingAllButton(),
-          ],
-        ),
-        if (_lastSuccessfulNode case final last?)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Tooltip(
-              message: ServerLocation.displayNameOf(last),
-              child: TextButton.icon(
-                key: const Key('use-last-successful'),
-                onPressed: _profileEditsDisabled
-                    ? null
-                    : () => _selectNode(last.id),
-                icon: const Icon(CupertinoIcons.clock, size: 18),
-                label: Text(l10n.useLastSuccessfulServer),
-              ),
-            ),
+              if (widget.desktop.available) _serverSortMenu(enabled: !empty),
+              _serverLocationMenu(enabled: !empty),
+            ],
           ),
-      ],
-    ),
-  );
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SegmentSwitch<String>(
+                keyPrefix: 'server-filter',
+                segments: [
+                  (value: 'all', label: l10n.filterAll),
+                  (value: 'favorites', label: l10n.filterFavorites),
+                  (value: 'country', label: l10n.filterByCountry),
+                ],
+                selected: _nodeFilter,
+                disabled: empty ? const {'all', 'favorites', 'country'} : const {},
+                reselect: true,
+                onSelected: (value) {
+                  _set(() => _nodeFilter = value);
+                  // These lists show servers that the groups of All may hide,
+                  // and opening a group is what tests a server.
+                  if (value == 'favorites' || value == 'country')
+                    _pingOpened(_shownServers());
+                },
+              ),
+              if (_locationFilter case final location?)
+                InputChip(
+                  key: const Key('server-location-chip'),
+                  avatar: LocationFlag(
+                    location: ServerLocation.fromCode(location),
+                  ),
+                  label: Text(
+                    ServerLocation.fromCode(location)?.name ??
+                        l10n.otherLocations,
+                  ),
+                  onDeleted: () => _set(() => _locationFilter = null),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const Key('node-search'),
+                  controller: _nodeSearch,
+                  enabled: !empty,
+                  textAlignVertical: TextAlignVertical.center,
+                  decoration: _searchDecoration(),
+                  onChanged: (value) =>
+                      _set(() => _search = value.trim().toLowerCase()),
+                ),
+              ),
+              const SizedBox(width: 10),
+              _pingAllButton(),
+            ],
+          ),
+          if (_lastSuccessfulNode case final last?)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Tooltip(
+                message: ServerLocation.displayNameOf(last),
+                child: TextButton.icon(
+                  key: const Key('use-last-successful'),
+                  onPressed: _profileEditsDisabled
+                      ? null
+                      : () => _selectNode(last.id),
+                  icon: const Icon(CupertinoIcons.clock, size: 18),
+                  label: Text(l10n.useLastSuccessfulServer),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   Widget _homeContent(String memory, String activity) {
     final scheme = Theme.of(context).colorScheme;

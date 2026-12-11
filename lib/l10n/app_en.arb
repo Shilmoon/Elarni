@@ -2894,5 +2894,8 @@
   "checkOutsideVpn": "this address does not go into the VPN.",
   "checkStopsNoRule": "no rule takes it.",
   "checkOnlyListedApps": "Only the apps in the list reach the rules; other apps go directly.",
-  "clearCheck": "Clear"
+  "clearCheck": "Clear",
+  "noMatchingLists": "No matching lists.",
+  "recoverySelectServerFirst": "Select a server first.",
+  "autoUpdateNeedsFeed": "Set an update feed address above to turn on automatic updates."
 }
