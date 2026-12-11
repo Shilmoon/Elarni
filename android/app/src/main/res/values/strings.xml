@@ -518,21 +518,30 @@
     <string name="the_system_on_this_phone_keeps">The system on this phone keeps Elarni from reading the installed apps. Allow it in Elarni\'s app settings, then come back here.</string>
     <string name="open_app_settings">Open app settings</string>
     <string name="no_apps_match_your_search">No apps match your search.</string>
-    <string name="show_more">Show more</string>
-    <string name="installed_apps">Installed apps</string>
     <string name="each_app_can_connect_directly_follow">Choose for each app: direct, your routing rules, blocked, a server or a local proxy.</string>
     <string name="apps_in_a_work_profile_or_private_space">Apps in a work profile or Private Space are outside this VPN: Android gives each profile its own.</string>
     <string name="follow_routing_rules">Follow routing rules</string>
     <string name="other_apps">Other apps</string>
-    <string name="traffic">Traffic</string>
+    <string name="all_other_apps">All other apps</string>
     <string name="local_proxy_2">Local proxy…</string>
     <string name="app_not_installed">Not installed on this device, so this rule matches nothing.</string>
     <string name="shares_one_rule_with">Shares one rule with %1$s: Android runs them as one app.</string>
     <string name="traffic_as_set_for">Traffic: %1$s, as set for %2$s.</string>
-    <string name="selected_apps">Selected apps · %1$s</string>
+    <string name="selected_apps">Listed apps · %1$s</string>
+    <string name="add_apps_title">Add apps</string>
+    <string name="add_apps_action">Add apps</string>
+    <string name="no_apps_listed_yet">No apps listed yet.</string>
+    <string name="remove_from_list">Remove from list</string>
+    <string name="per_app_mode_bypass">Bypass</string>
+    <string name="per_app_mode_only_listed">Only listed</string>
+    <string name="per_app_summary_bypass">Listed apps connect directly, outside the VPN.</string>
+    <string name="per_app_summary_bypass_other">All other apps follow your routing rules.</string>
+    <string name="per_app_summary_only">Only listed apps use the VPN and follow your routing rules.</string>
+    <string name="per_app_summary_only_other">All other apps connect directly.</string>
+    <string name="per_app_summary_off">Off. Every app follows your routing rules.</string>
+    <string name="per_app_summary_off_kept">Your list is kept for when you turn this on.</string>
     <string name="loading_app_list">Loading app list…</string>
     <string name="search_installed_apps">Search installed apps</string>
-    <string name="mode">Mode</string>
     <string name="bypass_listed_apps">Bypass listed apps</string>
     <string name="only_listed_apps">Only listed apps</string>
     <string name="server">Server · %1$s</string>
@@ -541,11 +550,8 @@
     <string name="local_proxy">Local proxy · %1$s</string>
     <string name="couldn_t_load_installed_apps_reopen">Couldn’t load installed apps. Reopen this screen to try again.</string>
     <string name="these_apps_connect_directly_but_they">These apps connect directly but can still see that a VPN is on.</string>
-    <string name="added">Added</string>
     <string name="installed">Installed</string>
-    <string name="not_installed">Not installed</string>
     <string name="russian_apps">Russian apps</string>
-    <string name="presets">Presets</string>
     <string name="password">Password</string>
     <string name="username">Username</string>
     <string name="enter_valid_numbers_and_cidr_routes">Enter valid numbers and CIDR routes before saving.</string>
@@ -608,7 +614,6 @@
     <string name="follow_system">Follow system</string>
     <string name="light">Light</string>
     <string name="dark">Dark</string>
-    <string name="close_2">%1$s · Close</string>
     <string name="not_set">Not set</string>
     <string name="that_is_elarni_s_own_proxy">That is Elarni\'s own proxy port. Use the other app\'s port.</string>
     <string name="use_only_the_address_and_port">Use only the address and port, without a login or path.</string>
@@ -784,10 +789,6 @@
     <plurals name="add_apps">
         <item quantity="one">Add %d app</item>
         <item quantity="other">Add %d apps</item>
-    </plurals>
-    <plurals name="showing_apps">
-        <item quantity="one">Showing %1$d of %2$d apps</item>
-        <item quantity="other">Showing %1$d of %2$d apps</item>
     </plurals>
     <plurals name="per_app_target_missing_named">
         <item quantity="one">%1$d app in Per-app routing (%2$s) uses a server that no longer exists. Choose another target for it in Per-app routing.</item>

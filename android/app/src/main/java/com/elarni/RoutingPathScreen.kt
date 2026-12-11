@@ -426,13 +426,14 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 }
             }
         }
+        val noProfiles = catalog.routes.isEmpty()
         item(key = "network") {
-            PathStep(1, tr(R.string.network_routes), "routing-step-network", stop = step == 1, dim = step != null && step != 1,
+            PathStep(1, tr(R.string.network_routes), "routing-step-network", stop = step == 1, dim = if (step != null) step != 1 else noProfiles,
                 onClick = { navigate("settingsEditor", "Apps & routes") }) { NetworkRoutes(settings) }
         }
         item(key = "apps") {
             // The app the check names is marked in it.
-            PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = step != null && step != 2 && found.app == null,
+            PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = if (step != null) step != 2 && found.app == null else noProfiles,
                 onClick = { navigate("perApp", "") }) {
                 when {
                     !apps.tun -> Subtle(tr(R.string.per_app_turn_on_system_vpn_first))
@@ -449,7 +450,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             }
         }
         item(key = "rules") {
-            PathStep(3, tr(R.string.routing_step_rules), "routing-step-rules", stop = step == 3, dim = step != null && step != 3,
+            PathStep(3, tr(R.string.routing_step_rules), "routing-step-rules", stop = step == 3, dim = if (step != null) step != 3 else noProfiles,
                 subtitle = state.subscriptionName?.takeIf { !state.viewing }?.let { tr(R.string.routing_for_subscription, it) },
                 // A profile that is off opens too: it is edited before it is turned on.
                 onClick = shown?.takeIf { !busy }?.let { { navigate("route", it.string("id")) } }) {
@@ -457,14 +458,14 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             }
         }
         item(key = "other") {
-            PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = step != null && step != 4, trailing = {
+            PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = if (step != null) step != 4 else noProfiles, trailing = {
                 if (serverRouting && fallback == PathAction.Proxy) PathTag(tr(R.string.routing_server_rules), MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface)
                 else Outcome(fallback)
             })
         }
         item(key = "dns") {
             val fromProfile = settings.optBoolean("useDNSFromJSON", true)
-            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns",
+            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns", dim = noProfiles,
                 onClick = active?.takeIf { !busy && fromProfile }?.let { { navigate("routeDNS", it.string("id")) } }) { Dns(fromProfile, overview, active != null && ready == null) }
         }
     }

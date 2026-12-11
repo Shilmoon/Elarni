@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- Android's Per-app routing page now uses a three-segment mode switch with a live summary card and a single grouped list of apps, moving search, presets, and Recent connections into an Add apps bottom sheet and Package & profile tools into a top-bar menu; the Routing tab also dims the steps beneath "No routing profiles" while keeping Network routes and Apps clickable.
+
 ### Fixed
 
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
