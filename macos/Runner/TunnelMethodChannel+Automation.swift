@@ -775,28 +775,32 @@ extension TunnelMethodChannel {
     return (delay.doubleValue, delays, sanitizedProbeDiagnostics(response["diagnostics"]) ?? [:])
   }
 
+  /// One transfer request on the probe path; one that got no probe slot (all of them busy) did not run either.
+  nonisolated static func automaticNativeTransfer(_ payload: [String: Any]) async throws -> [String: Any] {
+    guard probeSlotGate.acquire() else { return ["verdict": "inconclusive"] }
+    defer { probeSlotGate.release() }
+    var request = payload
+    request.removeValue(forKey: "operationId")
+    try Task.checkCancellation()
+    return try await invokeCore(method: "ping", payload: request)
+  }
+
   /// One transfer check over `AutomationConfiguration.transferTargets` on the probe path `payload` names
   /// (the tunnel's packet path or a probe core): "ok", "stalled" or "inconclusive".
-  nonisolated private static func automaticTransfer(_ payload: [String: Any]) async throws -> String {
+  @MainActor
+  func automaticTransfer(_ nodeID: String, payload: [String: Any], keys: Set<String>? = nil,
+                         context: AutomationContext? = nil) async throws -> String {
     var verdicts: [String] = []
     for url in AutomationConfiguration.transferTargets where !verdicts.contains("ok") {
+      try await spaceProbe(nodeID, keys: keys, context: context)
       var request = payload
-      request.removeValue(forKey: "operationId")
       request["url"] = url
       request["method"] = "GET"
       request["timeout"] = 8
       request["transfer"] = true
       if let idle = AutomationConfiguration.transferIdleMs { request["transferIdleMs"] = idle }
-      // A check that got no probe slot (all of them busy) did not run either.
-      guard probeSlotGate.acquire() else {
-        verdicts.append("inconclusive")
-        try Task.checkCancellation()
-        continue
-      }
       do {
-        defer { probeSlotGate.release() }
-        try Task.checkCancellation()
-        let response = try await invokeCore(method: "ping", payload: request)
+        let response = try await automationTransferProbe(request)
         verdicts.append(response["verdict"] as? String ?? "inconclusive")
       } catch let failure as RunnerProbeFailure {
         if ["pending", "failed"].contains(failure.details["cleanupState"] as? String ?? "") {
@@ -809,6 +813,40 @@ extension TunnelMethodChannel {
       try Task.checkCancellation()
     }
     return AutomationConfiguration.transferVerdict(verdicts)
+  }
+
+  /// Resolves hashed pacing lanes with zero extra Keychain reads for persisted profiles,
+  /// falling back to the outbound for legacy profiles saved before `probeKeys` existed.
+  @MainActor
+  func pacingKeys(for nodeID: String, outbound: [String: Any]? = nil, in store: SubscriptionStore) -> Set<String> {
+    if let persisted = store.persistedPacingKeys(nodeID: nodeID) { return persisted }
+    if let outbound { return probeKeys(outbound: outbound) }
+    return (try? store.outbound(nodeID: nodeID)).map { probeKeys(outbound: $0) } ?? store.pacingKeys(nodeID: nodeID)
+  }
+
+  /// Spaces starts sharing any server or SNI lane by at least 500 ms across all probe paths.
+  @MainActor
+  func spaceProbe(_ nodeID: String, keys: Set<String>? = nil, outbound: [String: Any]? = nil,
+                  context: AutomationContext? = nil, deadline: Double? = nil, budget: Double = 0) async throws {
+    let store = try subscriptionStore()
+    let keys = keys ?? pacingKeys(for: nodeID, outbound: outbound, in: store)
+    while true {
+      let now = automationNow(), start = max(now, probeStarts.earliestStart(keys))
+      if let deadline, start + budget > deadline { throw AutomationFailure.deadline }
+      if start <= now {
+        try Task.checkCancellation()
+        if let context { try requireAutomationContext(context) }
+        probeStarts.started(keys, at: now); return
+      }
+      try await automationSleep(max(0, start - now))
+      try Task.checkCancellation()
+      if let context { try requireAutomationContext(context) }
+      let after = automationNow()
+      if after <= now {
+        if let deadline, after + budget > deadline { throw AutomationFailure.deadline }
+        probeStarts.started(keys, at: max(after, start)); return
+      }
+    }
   }
 
   @MainActor
@@ -878,9 +916,11 @@ extension TunnelMethodChannel {
       do {
         try requireAutomationContext(context)
         try requireProbePolicy(subscriptionID: subscriptionStore().subscriptionID(nodeID: context.nodeID))
+        try await spaceProbe(context.nodeID, context: context)
+        try requireProbePolicy(subscriptionID: subscriptionStore().subscriptionID(nodeID: context.nodeID))
         let response: Result<NativeProbeResult, Error>
         do {
-          response = .success(try await Self.automaticNativeProbe([
+          response = .success(try await automationProbe([
             "packetPath": true, "url": target.url, "method": "GET", "mode": "default",
             "expectedStatus": target.expectedStatus, "expectedBody": target.expectedBody,
           ]))
@@ -1128,18 +1168,6 @@ extension TunnelMethodChannel {
   @MainActor
   func selectAutomatically(current: AutomationContext, healthy: Bool) async throws {
     let store = try subscriptionStore()
-    let starts = ProbeStartSpacing()
-    func spaceProbe(_ node: String, keys: Set<String>? = nil, deadline: Double, budget: Double) async throws {
-      let keys = keys ?? store.persistedPacingKeys(nodeID: node)
-        ?? (try? store.outbound(nodeID: node)).map { probeKeys(outbound: $0) }
-        ?? store.pacingKeys(nodeID: node)
-      let start = max(automationNow(), starts.earliestStart(keys))
-      guard start + budget <= deadline else { throw AutomationFailure.deadline }
-      if start > automationNow() { try await automationSleep(max(0, start - automationNow())) }
-      try requireAutomationContext(current)
-      guard automationNow() + budget <= deadline else { throw AutomationFailure.deadline }
-      starts.started(keys, at: automationNow())
-    }
     if !healthy {
       // Try the explicitly permitted candidate through the managed provider.
       // No physical-path probe or route exclusion is introduced during outage.
@@ -1162,7 +1190,7 @@ extension TunnelMethodChannel {
         try requireAutomationContext(current)
         guard automationNow() + 10 <= deadline else { throw AutomationFailure.deadline }
         do {
-          try await spaceProbe(node, deadline: deadline, budget: 10)
+          try await spaceProbe(node, context: current, deadline: deadline, budget: 10)
           try await replaceAutomatically(automationContext(nodeID: node), previousHealthy: false, checkTransfer: true)
           automation.switched(now: automationNow())
           verifiedHealth = (node, automationNow(), automation.epoch)
@@ -1249,7 +1277,7 @@ extension TunnelMethodChannel {
       let port = try socksPort(config)
       do {
         try requireAutomationContext(candidate)
-        try await spaceProbe(node, keys: prepared.keys, deadline: deadline, budget: budget)
+        try await spaceProbe(node, keys: prepared.keys, context: current, deadline: deadline, budget: budget)
         try requireAutomationContext(candidate)
         let target = automationConfiguration.targets[0]
         let result = try await automationProbe([
@@ -1295,9 +1323,11 @@ extension TunnelMethodChannel {
     var skipped = false
     while chosen != current.nodeID, !AutomationConfiguration.transferTargets.isEmpty {
       if skipped && automationNow() >= deadline { return }
-      guard let config = (try? probeConfig(chosen))?.config else { break }
-      let port = try socksPort(config)
-      let verdict = try await Self.automaticTransfer(["configJSON": config, "proxy": "socks5://127.0.0.1:\(port)"])
+      guard let prepared = try? probeConfig(chosen) else { break }
+      let port = try socksPort(prepared.config)
+      let verdict = try await automaticTransfer(chosen,
+        payload: ["configJSON": prepared.config, "proxy": "socks5://127.0.0.1:\(port)"],
+        keys: prepared.keys, context: current)
       try requireAutomationContext(current)
       guard verdict == "stalled" else { break }
       automation.observe(node: chosen, passed: false, russianEntry: russianEntry(chosen))
@@ -1361,7 +1391,7 @@ extension TunnelMethodChannel {
       try requireAutomationContext(candidate)
       // A candidate whose transfers stall is skipped with the 60 s cooldown, as one that failed its check.
       if checkTransfer, !AutomationConfiguration.transferTargets.isEmpty {
-        let verdict = try await Self.automaticTransfer(["packetPath": true])
+        let verdict = try await automaticTransfer(candidate.nodeID, payload: ["packetPath": true], context: candidate)
         try requireAutomationContext(candidate)
         if verdict == "stalled" {
           automation.observe(node: candidate.nodeID, passed: false, russianEntry: russianEntry(candidate.nodeID))

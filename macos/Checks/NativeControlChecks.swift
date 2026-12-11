@@ -1448,6 +1448,7 @@ struct NativeControlChecks {
     await record("fixedAutomationSelectionCheck") { try await fixedAutomationSelectionCheck(store: store, defaults: defaults, plan: candidate, pinned: second, other: first) }
     await record("refusedAutomaticSwitchCheck") { try await refusedAutomaticSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("failedSampleCheck") { try await failedSampleCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("probeSpacingCheck") { try await probeSpacingCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("restoringSwitchCheck") { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("restoringSwitchEdgeCasesCheck") { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("extensionVersionCheck") { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
@@ -1521,6 +1522,85 @@ struct NativeControlChecks {
     }
     guard samples == 2 else { throw Failure(message: "a server was sampled again after a failed sample: \(samples) samples of 2 servers") }
     print("PASS a failed sample ends that server's measurement in a recovery round")
+  }
+
+  // Shared ProbeStartSpacing spaces activeHealth targets and carries into selectAutomatically and manual probes.
+  static func probeSpacingCheck(store: SubscriptionStore, defaults: UserDefaults, nodes: [String]) async throws {
+    guard let current = store.selectedNodeID(), let other = nodes.first(where: { $0 != current }) else {
+      throw Failure(message: "probe spacing fixture")
+    }
+    let settings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(settings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data()), messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
+      "policy": "lowestLatency", "subscriptionID": try store.subscriptionID(nodeID: current), "nodeIDs": [current, other],
+      "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""],
+                  ["id": "two", "url": "https://two.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+    try await controller.commands.perform {}
+    await Task.yield()
+    var clock = 10.0, starts: [Double] = []
+    controller.automationNow = { clock }
+    controller.automationSleep = { seconds in
+      try Task.checkCancellation()
+      if seconds > 1 { try await Task.sleep(for: .seconds(seconds)); return }
+      clock += seconds
+    }
+    controller.automation.pathChanged("fixture", available: true, now: clock)
+    let ctx = try controller.automationContext(nodeID: current)
+    manager.fixtureSession.providerState = "connected"
+    manager.fixtureSession.configurationDigest = Data(SHA256.hash(data: ctx.plan)).base64EncodedString()
+    controller.automationProbe = { _ in
+      starts.append(clock)
+      throw RunnerProbeFailure(details: ["code": "timeout", "stage": "target_request"])
+    }
+    do { _ = try await controller.activeHealth(ctx) } catch AutomationFailure.endpointFailure {}
+    guard starts.count == 2, starts[1] - starts[0] >= 0.5 - 1e-6 else {
+      throw Failure(message: "activeHealth targets were not spaced by 0.5 s: \(starts)")
+    }
+    do { try await controller.selectAutomatically(current: try controller.automationContext(nodeID: current), healthy: true) }
+    catch AutomationFailure.exhaustedCandidates {}
+    guard starts.count >= 3, starts[2] - starts[1] >= 0.5 - 1e-6 else {
+      throw Failure(message: "selectAutomatically did not inherit activeHealth probeStarts spacing: \(starts)")
+    }
+    let beforeManual = clock
+    try await controller.spaceProbe(current)
+    guard clock - starts[2] >= 0.5 - 1e-6, clock > beforeManual else {
+      throw Failure(message: "shared probeStarts did not space follow-up probe: before=\(beforeManual) after=\(clock)")
+    }
+    // Fast health success followed by two transfer attempts on the same candidate must space all three starts.
+    let previous = try controller.automationContext(nodeID: current)
+    let candidate = try controller.automationContext(nodeID: other)
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": previous.plan]
+    manager.fixtureSession.configurationDigest = Data(SHA256.hash(data: candidate.plan)).base64EncodedString()
+    var transferStarts: [Double] = []
+    clock = 20.0
+    controller.automationProbe = { _ in
+      transferStarts.append(clock)
+      return (12.0, [], [:])
+    }
+    controller.automationTransferProbe = { _ in
+      transferStarts.append(clock)
+      return ["verdict": transferStarts.count == 2 ? "stalled" : "ok"]
+    }
+    defer { try? store.commitSelection(nodeID: current) }
+    try await controller.commands.perform(automatic: true) {
+      try await controller.replaceAutomatically(candidate, previousHealthy: false, checkTransfer: true)
+    }
+    guard transferStarts.count == 3,
+          transferStarts[1] - transferStarts[0] >= 0.5 - 1e-6,
+          transferStarts[2] - transferStarts[1] >= 0.5 - 1e-6 else {
+      throw Failure(message: "automaticTransfer did not space after activeHealth and across targets: \(transferStarts)")
+    }
+    print("PASS shared ProbeStartSpacing spaces activeHealth targets, selectAutomatically, automaticTransfer, and manual probes")
   }
 
   // A failed switch puts the previous server back under the mark that an interrupted switch leaves
@@ -2762,9 +2842,16 @@ struct NativeControlChecks {
       try await messenger.call("pingNode", arguments: ["nodeId": node, "protocol": pingProtocol,
         "method": "GET", "mode": "default", "timeout": 5, "url": ""])
     }
+    var pingClock = 100.0
+    controller.automationNow = { pingClock }
+    controller.automationSleep = { pingClock += $0 }
     let reply = try await ping("tcp")
     guard reply["status"] as? String == "success", reply["latencyMs"] is Int else {
       throw Failure(message: "TCP ping without a test URL")
+    }
+    _ = try await ping("tcp")
+    guard pingClock >= 100.5 - 1e-6 else {
+      throw Failure(message: "manual pingNode did not space consecutive probes via shared probeStarts: \(pingClock)")
     }
     do { _ = try await ping("proxy"); throw Failure(message: "proxy ping accepted an empty test URL") }
     catch let failure as Failure where failure.message == "pingNode: operation_failed" {}

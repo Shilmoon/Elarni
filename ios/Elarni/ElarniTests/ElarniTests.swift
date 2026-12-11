@@ -5599,6 +5599,90 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(try Data(contentsOf: catalogURL), corruptBytes)
     XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
   }
+
+  func testIOSProbeModeSpacingLegacyKeysAndDeadline() async throws {
+    // 1. prepareProbe forwards "mode" so libXray budgets doubleModeGap (500 ms) on op.ctx.
+    let prepare = IOSAppModel.prepareProbePayload(["timeout": 5, "mode": "double"], operationID: "op-1")
+    XCTAssertEqual(prepare["mode"] as? String, "double")
+    XCTAssertEqual(prepare["timeout"] as? Int, 5)
+
+    // 2. activeHealth records and respects probeStarts spacing across targets.
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    let group = try await importLocal(model, [
+      "vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=example.com#Pacing%201",
+      "vless://22222222-2222-2222-2222-222222222222@192.0.2.2:443?security=tls&sni=example.org#Pacing%202",
+    ].joined(separator: "\n"))
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var strict = model.settings
+    strict.includeAllNetworks = true; strict.excludedRoutes = []; strict.includedRoutes = ["0.0.0.0/0", "::/0"]
+    try await model.saveSettings(strict)
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil; model.vpn.loadPreferences = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      for source in model.subscriptions where source.id == group.id { try? await model.delete(source) }
+    }
+    let tunnel = try await fixtureTunnel(model, on: node)
+    var prefs = model.preferences
+    prefs.automation = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: group.id,
+      nodeIDs: group.nodes.map(\.id), targets: [
+        AutomationConfiguration.Target(id: "t1", url: "https://one.invalid/204", expectedStatus: 204, expectedBody: ""),
+        AutomationConfiguration.Target(id: "t2", url: "https://two.invalid/204", expectedStatus: 204, expectedBody: ""),
+      ])
+    try model.savePreferences(prefs)
+    var clock = 10.0, stateQueries = 0, probeTimes: [Double] = []
+    model.probeNow = { clock }
+    model.probeSleep = { clock += $0 }
+    tunnel.session.onStateQuery = {
+      stateQueries += 1
+      // A slow provider state reply before target 1's native ping must not consume its spacing window.
+      if stateQueries == 2 { clock += 0.6 }
+    }
+    model.probeReplyOverride = { _ in
+      probeTimes.append(clock)
+      throw IOSProbeFailure(code: "timeout", stage: "target_request", cleanupPending: false, receivedHTTP: false)
+    }
+    do { try await model.activeHealth(node); XCTFail("expected endpointFailure") }
+    catch AutomationFailure.endpointFailure {}
+    XCTAssertEqual(probeTimes.count, 2)
+    XCTAssertGreaterThanOrEqual(probeTimes[0], 10.6 - 1e-6)
+    XCTAssertGreaterThanOrEqual(probeTimes[1] - probeTimes[0], 0.5 - 1e-6)
+    XCTAssertGreaterThanOrEqual(model.probeStarts.earliestStart(model.pacingKeys(for: node)), probeTimes[1] + 0.5 - 1e-6)
+
+    // 3. Post-sleep deadline recheck aborts without stamping probeStarts when overslept past deadline.
+    let keys = model.pacingKeys(for: node)
+    let earliestBefore = model.probeStarts.earliestStart(keys)
+    model.probeSleep = { _ in clock += 20.0 } // oversleep past deadline
+    do {
+      try await model.spaceProbe(node, deadline: clock + 11.0, budget: 10.0)
+      XCTFail("expected deadline failure after oversleeping")
+    } catch AutomationFailure.deadline {}
+    XCTAssertEqual(model.probeStarts.earliestStart(keys), earliestBefore, accuracy: 1e-6)
+
+    // 4. Legacy profile without persisted probeKeys resolves full address + SNI pacing keys.
+    let fixture = try CatalogFixture()
+    defer { fixture.remove() }
+    let store = try fixture.store()
+    let sid = try store.registerProfiles("vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=example.com#Legacy")
+    _ = try await store.refresh(id: sid)
+    let file = fixture.directory.appendingPathComponent("subscriptions-v1.json")
+    var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    var subs = try XCTUnwrap(json["subscriptions"] as? [[String: Any]])
+    var nodes = try XCTUnwrap(subs[0]["nodes"] as? [[String: Any]])
+    nodes[0].removeValue(forKey: "probeKeys"); nodes[0]["probeKey"] = "example.com"
+    subs[0]["nodes"] = nodes; json["subscriptions"] = subs
+    try JSONSerialization.data(withJSONObject: json).write(to: file)
+    let legacyStore = try fixture.store()
+    let rawNode = try XCTUnwrap(((legacyStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first)
+    let legacyNode = ServerNode(raw: rawNode, subscriptionID: sid)
+    XCTAssertEqual(legacyNode.probeKeys, [probeFingerprint("example.com")])
+    XCTAssertEqual(model.pacingKeys(for: legacyNode, in: legacyStore), [probeFingerprint("example.com"), probeFingerprint("192.0.2.1")])
+  }
 }
 
 // A geosite.dat holding one category of domain rules.
@@ -5761,6 +5845,7 @@ private final class FixtureSession: NETunnelProviderSession {
   var adopted: Data?
   // The digest of the plan the fixture runs, as the extension reports it; empty leaves it out.
   var running = ""
+  var onStateQuery: (() -> Void)?
   override var status: NEVPNStatus { fixtureStatus }
   override var connectedDate: Date? { nil }
   override func startTunnel(options: [String: Any]? = nil) throws {
@@ -5774,9 +5859,9 @@ private final class FixtureSession: NETunnelProviderSession {
   }
   override func stopVPNTunnel() { stops += 1; fixtureStatus = .disconnected }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
-    if failStateQuery && messageData == Data("state".utf8) {
-      responseHandler?(nil)
-      return
+    if messageData == Data("state".utf8) {
+      onStateQuery?()
+      if failStateQuery { responseHandler?(nil); return }
     }
     var response: [String: Any] = [
       "state": providerState,

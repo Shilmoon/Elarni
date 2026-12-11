@@ -106,6 +106,8 @@ extension TunnelMethodChannel {
         // Use ordinary application packets to verify the selected active path.
         let response: [String: Any]
         do {
+          try await spaceProbe(nodeID, outbound: outbound)
+          try requireContext()
           let native: Result<[String: Any], Error>
           do {
             var payload: [String: Any] = [
@@ -194,6 +196,7 @@ extension TunnelMethodChannel {
         "expectedBody": expectedBody,
       ]
       if trace { payload["trace"] = true }
+      try await spaceProbe(nodeID, outbound: outbound)
       let nativeResult = try await Self.invokeManualProbe(payload: payload,
         probeConfiguration: Self.probeConfigurationSummary(outbound: outbound, config: config))
       guard let value = nativeResult["delay"] as? NSNumber else {
@@ -210,6 +213,7 @@ extension TunnelMethodChannel {
         throw RunnerTunnelError.disconnectToTest
       }
       let endpoint = try Self.outboundEndpoint(outbound, requireTCP: true)
+      try await spaceProbe(nodeID, outbound: outbound)
       delay = try await Self.measureTCP(
         host: endpoint.host,
         port: endpoint.port,
@@ -219,6 +223,7 @@ extension TunnelMethodChannel {
     default:
       guard !trace else { throw RunnerTunnelError.pingFailure }
       let endpoint = try Self.outboundEndpoint(outbound)
+      try await spaceProbe(nodeID, outbound: outbound)
       delay = try await measureICMP(
         host: endpoint.host,
         timeout: timeout,

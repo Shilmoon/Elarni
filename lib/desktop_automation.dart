@@ -609,6 +609,18 @@ final class DesktopAutomation {
   static int probeSeconds(int timeout, int samples) =>
       timeout * (max(samples, 0) + 1);
 
+  /// How long a core probe may take in all: [probeSeconds], plus the 500 ms
+  /// inter-dial gap when [mode] is `double` without [samples].
+  static Duration probeLimit(
+    int timeout,
+    int samples, {
+    String mode = 'default',
+  }) =>
+      Duration(seconds: probeSeconds(timeout, samples)) +
+      (samples <= 0 && mode == 'double'
+          ? const Duration(milliseconds: 500)
+          : Duration.zero);
+
   /// Whether a round's sampled probe of [timeout] started at [now] can end
   /// by [deadline].
   static bool sampledProbeFits(double now, double deadline, int timeout) =>

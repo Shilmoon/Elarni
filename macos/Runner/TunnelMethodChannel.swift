@@ -32,6 +32,8 @@ final class TunnelMethodChannel {
   static weak var shared: TunnelMethodChannel?
   var automation = AutomationPolicy()
   var automationConfiguration = AutomationConfiguration()
+  /// Shared pacing ledger across active health checks, recovery/optimization rounds, and manual probes.
+  let probeStarts = ProbeStartSpacing()
   /// Test hook for standalone CLI checks without a bundled elarni-core executable.
   var validatePlanOverride: ((Data) async throws -> Void)?
   /// Test hook overriding the link confirmation sheet when running without NSApp.
@@ -135,6 +137,8 @@ final class TunnelMethodChannel {
   private var explicitStopGeneration: UInt64 = 0
   /// Latency measurement of a server through a probe core of its own.
   var automationProbe: ([String: Any]) async throws -> NativeProbeResult = { try await TunnelMethodChannel.automaticNativeProbe($0) }
+  /// Single transfer check request; overridden in tests that run without `libXray`.
+  var automationTransferProbe: ([String: Any]) async throws -> [String: Any] = { try await TunnelMethodChannel.automaticNativeTransfer($0) }
   /// Shared with the extension: the log level it reads and the lines it kept when it stopped.
   var logsDirectory: () -> URL? = {
     FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")?
