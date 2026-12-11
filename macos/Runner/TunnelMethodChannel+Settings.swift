@@ -141,15 +141,50 @@ extension TunnelMethodChannel {
     var chained: Set<String> = []
     for (rule, node) in servers {
       guard let config = try? catalog.outbound(nodeID: node) else { continue }
-      // A profile's first outbound is the server, as the compiler takes it.
-      let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
-      let sockopt = (outbound?["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any]
-      // Any value but null, as the compiler judges it.
-      if let dialer = sockopt?["dialerProxy"], !(dialer is NSNull) { chained.insert(rule) }
+      if Self.outboundDialsThrough(config) { chained.insert(rule) }
     }
     guard chained.isEmpty else { throw RunnerTunnelError.perAppTargetChained(named(chained)) }
     map["perAppTargets"] = targets
     return map
+  }
+
+  /// Whether `config`'s first outbound dials through another server, matching
+  /// `native/elarni-domain/src/compiler.rs`. Empty `""` and `null` are unchained;
+  /// non-null non-string values return `false` so the compiler rejects them as `unsupported_profile`.
+  static func outboundDialsThrough(_ config: [String: Any]) -> Bool {
+    let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
+    guard let stream = outbound?["streamSettings"] as? [String: Any] else { return false }
+    func dialer(_ sockopt: Any?) -> Any? { (sockopt as? [String: Any])?["dialerProxy"] }
+    func invalid(_ value: Any?) -> Bool {
+      guard let value else { return false }
+      return !(value is NSNull) && !(value is String)
+    }
+    func chained(_ value: Any?) -> Bool { (value as? String)?.isEmpty == false }
+    let sockopt = stream["sockopt"] as? [String: Any]
+    let mainDialer = dialer(sockopt)
+    let echDialer = dialer((stream["tlsSettings"] as? [String: Any])?["echSockopt"])
+    let download = downloadSettings(stream)
+    let downloadDialer = dialer(download?["sockopt"])
+    let downloadEchDialer = dialer((download?["tlsSettings"] as? [String: Any])?["echSockopt"])
+    if invalid(mainDialer) || invalid(echDialer) || invalid(downloadDialer) || invalid(downloadEchDialer) {
+      return false
+    }
+    if chained(mainDialer) || chained(echDialer) { return true }
+    let penetrate = (sockopt?["penetrate"] as? NSNumber)
+      .map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } == true
+    return (!penetrate && chained(downloadDialer)) || chained(downloadEchDialer)
+  }
+
+  private static func downloadSettings(_ stream: [String: Any]) -> [String: Any]? {
+    let rawMethod = stream["method"].flatMap { $0 is NSNull ? nil : $0 }
+    let rawNetwork = rawMethod ?? stream["network"]
+    let network = (rawNetwork as? String)?.lowercased() ?? "raw"
+    guard network == "xhttp" || network == "splithttp" else { return nil }
+    let key = stream["xhttpSettings"] is [String: Any] ? "xhttpSettings" : "splithttpSettings"
+    guard let transport = stream[key] as? [String: Any] else { return nil }
+    let rawExtra = transport["extra"].flatMap { $0 is NSNull ? nil : $0 }
+    let container = rawExtra != nil ? (rawExtra as? [String: Any]) : transport
+    return container?["downloadSettings"] as? [String: Any]
   }
   @MainActor
   private func applyOnDemand(_ enabled: Bool, updatePlan: Bool = true) async throws {

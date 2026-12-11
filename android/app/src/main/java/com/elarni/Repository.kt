@@ -132,6 +132,11 @@ class Repository(private val app: ElarniApplication) {
     companion object {
         /** The codes a saved catalog that cannot be read fails with. */
         val unreadable = setOf("storage_corrupt", "storage_locked")
+        /** Per-app target errors that keep the running tunnel untouched during a refresh or failed restart ([keptAfter]). */
+        val perAppTargetErrors = setOf("per_app_target_missing", "per_app_target_chained")
+        /** Whether a restart that failed with [code] keeps the running core ([running]) untouched while lockdown matches ([lockdownChange] == null). */
+        fun keepsRunningAfter(code: String, running: Boolean, lockdownChange: Boolean?): Boolean =
+            code in perAppTargetErrors && running && lockdownChange == null
         /** Whether a [running] VPN tunnel is built again for Android's Block connections without VPN ([lockdown]), which
          *  blocks every app a VPN leaves out and requires local discovery routes inside the tunnel: true when lockdown came
          *  on over a tunnel that [splitsApps] or omitted local discovery (![keepDiscovery]), false when lockdown went off
@@ -164,7 +169,36 @@ class Repository(private val app: ElarniApplication) {
         }
         /** The codes [report] passes on that say something is back to normal: once the app has shown one, it is no longer the
          *  state's error ([clearError]); its recent issue stays. */
-        val notices = setOf("per_app_lockdown_off")
+        val notices = setOf("per_app_lockdown_off", "per_app_target_server_chained")
+        internal fun keepsTunnelOnRefresh(wasRunning: Boolean, refresh: Boolean, hasSelection: Boolean, compileBlocked: () -> Boolean): Boolean =
+            wasRunning && refresh && hasSelection && compileBlocked()
+        internal fun importSubscription(
+            candidate: Catalog,
+            text: String,
+            normalize: (String) -> JSONObject = { Native.call("normalizeClientInput", obj("text" to it)) },
+            decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
+            publishExisting: (String) -> JSONObject,
+            refreshNew: (String) -> JSONObject?,
+        ): Pair<JSONObject?, JSONObject?> {
+            var published: JSONObject? = null
+            val warning = candidate.importText(text, normalize = normalize, decodeRouting = decodeRouting) { subId, existing ->
+                if (existing) { published = publishExisting(subId); null } else refreshNew(subId)
+            }
+            return published to warning
+        }
+        internal fun annotateRefresh(result: JSONObject, before: Catalog, after: Catalog, uid: (String) -> Int? = { null }): JSONObject = result.apply {
+            if (after.replacedSelection(before.selected)) put("selectedServerReplaced", true)
+            val beforeSettings = before.data.mapObject("settings"); val afterSettings = after.data.mapObject("settings")
+            val dangling = Catalog.danglingTargets(beforeSettings, before.targetServers, uid)
+            val chained = Catalog.chainedTargets(beforeSettings, before.nodes, uid)
+            Catalog.danglingTargets(afterSettings, after.targetServers, uid).filter { it !in dangling }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsLeft", JSONArray(it)) }
+            Catalog.chainedTargets(afterSettings, after.nodes, uid).filter { it !in chained }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsChained", JSONArray(it)) }
+        }
+        internal fun runScheduledRefreshes(sources: List<JSONObject>, isDue: (JSONObject) -> Boolean, refresh: (String) -> JSONObject?, onNotice: (AppFailure) -> Unit) {
+            val chained = LinkedHashSet<String>()
+            try { for (source in sources) if (isDue(source)) refresh(source.getString("id"))?.let { chained.addAll(it.strings("perAppTargetsChained")) } }
+            finally { if (chained.isNotEmpty()) onNotice(AppFailure("per_app_target_server_chained", apps = chained.toList())) }
+        }
         /** Whether a completed lockdown tunnel rebuild should report a per-app lockdown notice: only when the
          *  tunnel's per-app split state actually changed (not when only local-discovery routing toggled). */
         fun shouldReportLockdownNotice(
@@ -831,7 +865,7 @@ class Repository(private val app: ElarniApplication) {
         // took the selected server. The next Connect fails, and its message names the app. Another change that would
         // restart the tunnel without that server fails instead.
         fun runtime(catalog: Catalog) = try { Catalog.canonical(catalog.compile(catalog.selected, app)) }
-            catch (error: AppFailure) { if (error.code != "per_app_target_missing") throw error; null }
+            catch (error: AppFailure) { if (error.code !in perAppTargetErrors) throw error; null }
         val next by lazy { runtime(candidate) }
         // The targets a delete or hide moved count only as the compiled tunnel above holds them.
         fun runtimeSettings(catalog: Catalog) = Catalog.canonical(Settings.runtime(catalog.settings).apply { if (targetsMoved) remove("perAppTargets") })
@@ -849,8 +883,8 @@ class Repository(private val app: ElarniApplication) {
         // And reads the geofiles of the server it was started with, wherever the selection has followed it since.
         fun heldAssets(catalog: Catalog) = (engine.coreNodes?.values?.firstOrNull()?.takeIf { catalog.nodeOrNull(it) != null } ?: catalog.selected)
             .takeIf(String::isNotEmpty)?.let { catalog.routeFor(it)?.string("assetRevision") }
-        val runtimeChanged = wasRunning && !(refresh && candidate.selected.isNotEmpty() && next == null) &&
-            (before.selected != candidate.selected || candidate.selected.isEmpty() || next.let { it != null && runtime(before) != it } ||
+        val runtimeChanged = wasRunning && !keepsTunnelOnRefresh(wasRunning, refresh, candidate.selected.isNotEmpty()) { next == null } &&
+            (before.selected != candidate.selected || candidate.selected.isEmpty() || next != runtime(before) ||
             runtimeSettings(before) != runtimeSettings(candidate) || coreInputs(before) != coreInputs(candidate) || coreLeft() ||
             coreRules(before) != coreRules(candidate) || heldAssets(before) != heldAssets(candidate))
         // A failed start keeps its interface only for recovery to retry; without a server or recovery it just drops traffic.
@@ -920,14 +954,11 @@ class Repository(private val app: ElarniApplication) {
         }
     }
     /** The result of a refresh that applied, which says when it replaced the selected server [before], one now gone, and
-     *  names the apps whose server it took ("perAppTargetsLeft"); one whose server was gone before is not named again. */
-    private fun replacing(before: String, refresh: () -> JSONObject): JSONObject {
-        // By UID, as the tunnel compiles them: an app whose shared rule another app gives is not named.
-        val dangling = catalog.danglingTargets(app)
-        return refresh().also { result ->
-            if (catalog.replacedSelection(before)) result.put("selectedServerReplaced", true)
-            catalog.danglingTargets(app).filter { it !in dangling }.takeIf { it.isNotEmpty() }?.let { result.put("perAppTargetsLeft", JSONArray(it)) }
-        }
+     *  names the apps whose server it took ("perAppTargetsLeft") or chained ("perAppTargetsChained"); one whose server was
+     *  already gone or chained before is not named again. */
+    private fun replacing(refresh: () -> JSONObject): JSONObject {
+        val before = catalog
+        return annotateRefresh(refresh(), before, catalog) { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
     }
     private fun canonicalRouting(value: Catalog) = Catalog.canonical(obj("settings" to Settings.runtime(value.settings), "routes" to JSONArray(value.routes.map { obj("id" to it.string("id"), "enabled" to it.optBoolean("enabled", true), "model" to it.mapObject("routeModel"), "assets" to it.string("assetRevision")) }), "assignments" to value.assignments))
     /** [unless] is asked once the command has the lock: a command that waited for it does not start after its Cancel.
@@ -1102,7 +1133,13 @@ class Repository(private val app: ElarniApplication) {
         var targetsMoved = false
         when (command) {
             "import" -> {
-                warning = candidate.importText(args.getString("text"))
+                val (published, importWarning) = importSubscription(
+                    candidate, args.getString("text"),
+                    publishExisting = { subId -> publishRefresh(subId, candidate, generation, manual = true, explicitImport = true) { candidate.refresh(subId, explicitImport = true) } },
+                    refreshNew = { subId -> candidate.refresh(subId, explicitImport = true) },
+                )
+                published?.let { return it }
+                warning = importWarning
                 // The import of a stored subscription that needs a review waits for it as its refresh would (D-2); approving it
                 // finishes the user's import (D-6).
                 if (warning != null) { awaitApproval(warning.getString("subscriptionId"), warning, generation); check(generation); return challenge(candidate, warning, explicitImport = true) }
@@ -1204,8 +1241,10 @@ class Repository(private val app: ElarniApplication) {
                     candidate.data.put("inboundCredentials", Catalog.generatedLogin())
                 val saved = candidate.settings
                 candidate.data.put("settings", Settings.normalize(saved.copy().merge(args.getJSONObject("settings")), candidate.data.optJSONObject("inboundCredentials")))
-                // A server target chosen now names a shown server. One a refresh took meanwhile blocks no other save.
+                // A server target chosen now names a shown, unchained server. One a refresh took or chained meanwhile blocks no other save.
                 Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_missing", apps = it) }
+                Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes) { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
+                    .takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_chained", apps = it) }
                 candidate.ensureControlKey()
             }
             // Apps that hold the old key stop working until they get this one.
@@ -1274,7 +1313,7 @@ class Repository(private val app: ElarniApplication) {
      *  is recorded on the applied catalog, so the retry delays apply (D-3); [manual] starts the short retries again. */
     private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, refresh: () -> JSONObject?): JSONObject {
         val warning = try {
-            refresh() ?: run { check(generation); return replacing(catalog.selected) { apply(candidate, generation, refresh = true) } }
+            refresh() ?: run { check(generation); return replacing { apply(candidate, generation, refresh = true) } }
         } catch (error: Exception) {
             if (error is ResourceReview) throw error
             // The candidate may hold half the update; record the failure on the applied catalog.
@@ -1539,8 +1578,8 @@ class Repository(private val app: ElarniApplication) {
     /** Whether the old core still carries traffic as before after a restart failed with [error]: a per-app target's server
      *  gone fails the start before the old core stops. A tunnel that no longer fits Block connections without VPN
      *  ([lockdownSwitch]) does not: lockdown blocks the apps it leaves out. */
-    private fun keptAfter(error: Exception) = code(error) == "per_app_target_missing" && engine.running &&
-        engine.service?.let { lockdownSwitch(engine.running && it.tunnelOpen, it.splitsApps, it.splitDropped, it.readLockdown(), it.keepDiscovery) } == null
+    private fun keptAfter(error: Exception) = keepsRunningAfter(code(error), engine.running,
+        engine.service?.let { lockdownSwitch(engine.running && it.tunnelOpen, it.splitsApps, it.splitDropped, it.readLockdown(), it.keepDiscovery) })
     /** The lockdown reading and the catalog [revision] a tunnel rebuild for lockdown failed with ([lockdownSwitched]). */
     private var lockdownFailure: String? = null
     /** Follows Android's Block connections without VPN switched while connected, at the tick (Android tells a connected
@@ -1889,14 +1928,12 @@ class Repository(private val app: ElarniApplication) {
             if (storageFailure != null) return
             // A subscription's review holds back only its own subscription, which waits for it on the shared schedule (D-2);
             // a route's review holds back the pass, as it did.
-            if (approval?.command.isNullOrEmpty()) for (source in catalog.sources) {
-                check(generation)
-                // The shared schedule: a subscription without a link has none.
-                if (!catalog.refreshDue(source, time)) continue
-                // A failed refresh, applying it included, records its own retry delay; one that meets a review records its wait.
-                try { dispatch("refresh", obj("id" to source.getString("id")), generation, manual = false) }
-                catch (_: Exception) { check(generation) }
-            }
+            if (approval?.command.isNullOrEmpty()) runScheduledRefreshes(
+                catalog.sources,
+                isDue = { source -> check(generation); catalog.refreshDue(source, time) },
+                refresh = { id -> try { dispatch("refresh", obj("id" to id), generation, manual = false) } catch (_: Exception) { check(generation); null } },
+                onNotice = ::report,
+            )
             if (approval == null) for (id in catalog.routes.map { it.getString("id") }) {
                 check(generation)
                 // An earlier refresh may have replaced the catalog; read and record on the current one.

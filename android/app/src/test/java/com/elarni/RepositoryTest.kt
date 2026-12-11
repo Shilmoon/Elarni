@@ -221,6 +221,8 @@ class RepositoryTest {
         // The apps a failure names go with its event and its issue, as they were when it failed; the next event names its own.
         val named = Repository.reported(start, "per_app_target_missing", null, null, JSONObject().put("code", "per_app_target_missing"), apps = listOf("com.a", "com.b"))
         assertEquals(listOf("com.a", "com.b"), named.eventApps)
+        val chained = Repository.reported(start, "per_app_target_chained", null, null, JSONObject().put("code", "per_app_target_chained"), apps = listOf("com.c"))
+        assertEquals(listOf("com.c"), chained.eventApps)
         assertEquals(emptyList<String>(), Repository.reported(named, "invalid_settings", null, null).eventApps)
         // An error that was no refusal stays, as does its event's code.
         val connect = Repository.succeeded(Repository.reported(start, "connection_failed", source = null, refused = null))
@@ -399,5 +401,61 @@ class RepositoryTest {
         assertNull(Repository.nameProblem("x".repeat(1024)))
         assertEquals("too_long", Repository.nameProblem("x".repeat(1025)))
         assertNull(Repository.nameProblem("  Frankfurt #1  "))
+    }
+
+    @Test fun keepsRunningAfterPerAppTargetMissingOrChainedUnlessLockdownChanged() {
+        for (code in listOf("per_app_target_missing", "per_app_target_chained")) {
+            assertTrue(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = null))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = false, lockdownChange = null))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = true))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = false))
+        }
+        assertFalse(Repository.keepsRunningAfter("connection_failed", running = true, lockdownChange = null))
+        assertTrue("per_app_target_chained" in Repository.perAppTargetErrors)
+    }
+
+    @Test fun reimportingExistingSubscriptionAndScheduledRefreshSurfaceChainedTargetsOnce() {
+        fun cat(chained: Boolean) = Catalog(obj(
+            "selectedNodeId" to "sel",
+            "settings" to obj("perAppMode" to "bypass", "perAppProcesses" to org.json.JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:t")),
+            "subscriptions" to org.json.JSONArray(listOf(obj("id" to "sub", "url" to "https://example.com/sub", "nodes" to org.json.JSONArray(listOf(
+                obj("id" to "sel", "format" to "xrayProfile", "config" to obj("outbounds" to org.json.JSONArray(listOf(obj("protocol" to "vless"))))),
+                obj("id" to "t", "format" to "xrayProfile", "config" to obj("outbounds" to org.json.JSONArray(listOf(obj("protocol" to "vless").apply { if (chained) put("streamSettings", obj("sockopt" to obj("dialerProxy" to "hop"))) })))),
+            ))))),
+        ))
+        val before = cat(false); val after = cat(true)
+        // Deleting the active subscription clears selection and must NOT evaluate compileBlocked (next).
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = false, hasSelection = false) { error("must short-circuit") })
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = false) { error("must short-circuit") })
+        // Exercise Repository.importSubscription in both connected and disconnected states.
+        for (connected in listOf(true, false)) {
+            var restarted = false; var publishedExisting = false
+            val (published, warning) = Repository.importSubscription(
+                before.copy(), "https://example.com/sub",
+                normalize = { obj("kind" to "subscription", "text" to it) },
+                decodeRouting = { null },
+                publishExisting = { subId ->
+                    assertEquals("sub", subId); publishedExisting = true
+                    if (connected && !Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = true) { true }) restarted = true
+                    Repository.annotateRefresh(obj("saved" to true), before, after)
+                },
+                refreshNew = { error("existing URL must route through publishExisting") },
+            )
+            assertTrue(publishedExisting); assertFalse(restarted); assertNull(warning)
+            assertEquals(listOf("com.a"), published!!.strings("perAppTargetsChained"))
+        }
+        assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).has("perAppTargetsChained"))
+        var state = AppState(catalog = before.data); var current = before
+        Repository.runScheduledRefreshes(before.sources, isDue = { false }, refresh = { error("not due") }) { error("unexpected") }
+        assertEquals(0L, state.event)
+        fun runDue() = Repository.runScheduledRefreshes(before.sources, isDue = { true }, refresh = { val p = current; current = after; Repository.annotateRefresh(obj("saved" to true), p, current) }) { n ->
+            state = Repository.reported(state, n.code, null, null, apps = n.apps)
+        }
+        runDue()
+        assertEquals(1L, state.event); assertEquals("per_app_target_server_chained", state.error); assertEquals(listOf("com.a"), state.eventApps)
+        assertTrue("per_app_target_server_chained" in Repository.notices)
+        assertEquals("per_app_target_server_chained", Repository.eventMessage(state, opened = state.event))
+        assertNull(Repository.eventMessage(state.copy(error = null), opened = state.event))
+        runDue(); assertEquals(1L, state.event)
     }
 }

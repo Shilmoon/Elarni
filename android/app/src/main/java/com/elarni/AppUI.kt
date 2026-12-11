@@ -1933,7 +1933,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     "invalid_update_feed" -> R.string.use_an_https_address_for_the
     "invalid_trusted_wifi" -> R.string.use_up_to_64_wi_fi
     "per_app_target_missing" -> R.string.an_app_in_per_app_routing
-    "per_app_target_chained" -> R.string.an_app_in_per_app_routing_is
+    "per_app_target_chained", "per_app_target_server_chained" -> R.string.an_app_in_per_app_routing_is
     "per_app_none_installed" -> R.string.none_of_the_apps_chosen_for_the_vpn
     "per_app_lockdown_on" -> R.string.android_s_block_connections_without_vpn
     "per_app_lockdown_off" -> R.string.block_connections_without_vpn_is_off
@@ -1985,6 +1985,8 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
 fun errorMessage(code: String, unreadable: Boolean = false, apps: List<String> = emptyList()): String = when {
     // The code itself names no app: it goes into the issue list and the diagnostics export.
     code == "per_app_target_missing" && apps.isNotEmpty() -> appsText(R.plurals.per_app_target_missing_named, apps)
+    code == "per_app_target_chained" && apps.isNotEmpty() -> appsText(R.plurals.per_app_target_chained_named, apps)
+    code == "per_app_target_server_chained" && apps.isNotEmpty() -> appsText(R.plurals.per_app_target_server_chained, apps)
     // RoutingAssets appends the missing codes to this code.
     code.startsWith("missing_geodata:") -> tr(R.string.proxy_rules_and_servers_need_codes, code.substringAfter(':').replace(",", ", "))
     else -> errorMessageRes(code, unreadable)?.let(::tr) ?: tr(R.string.the_operation_could_not_finish_check, code)

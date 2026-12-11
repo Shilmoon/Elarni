@@ -804,6 +804,14 @@
         <item quantity="one">%1$d app in Per-app routing (%2$s) lost its server, which left the subscription. Choose another target for it in Per-app routing.</item>
         <item quantity="other">%1$d apps in Per-app routing (%2$s) lost their servers, which left the subscription. Choose another target for each of them in Per-app routing.</item>
     </plurals>
+    <plurals name="per_app_target_chained_named">
+        <item quantity="one">%1$d app in Per-app routing (%2$s) is routed through a server that connects through another server, so it cannot be an app\'s target. Choose another server for it in Per-app routing.</item>
+        <item quantity="other">%1$d apps in Per-app routing (%2$s) are routed through servers that connect through another server, so they cannot be an app\'s target. Choose another server for each of them in Per-app routing.</item>
+    </plurals>
+    <plurals name="per_app_target_server_chained">
+        <item quantity="one">%1$d app in Per-app routing (%2$s) is routed through a server that now connects through another server, so it cannot be an app\'s target. Choose another server for it in Per-app routing.</item>
+        <item quantity="other">%1$d apps in Per-app routing (%2$s) are routed through servers that now connect through another server, so they cannot be an app\'s target. Choose another server for each of them in Per-app routing.</item>
+    </plurals>
     <plurals name="backup_restored_per_app_targets">
         <item quantity="one">%1$d app (%2$s) was routed through a server that is missing or hidden in the backup. It follows the routing rules now.</item>
         <item quantity="other">%1$d apps (%2$s) were routed through servers that are missing or hidden in the backup. They follow the routing rules now.</item>

@@ -671,10 +671,13 @@ extension _ProxyCommands on DesktopProxy {
     // whether it ended the connection intent.
     String? published;
     var intentEnded = false;
+    var refreshedSubscription = method == 'refreshSubscription';
     final publication = _mutate((candidate) async {
       CatalogMap? warning;
       String addSource(CatalogMap input) {
+        final existing = {for (final s in candidate.sources) s['id']};
         final id = candidate.addSource(input['text']! as String);
+        if (existing.contains(id)) refreshedSubscription = true;
         final source = candidate.source(id);
         final name = candidate.display(input['name']);
         candidate.putSource({
@@ -745,8 +748,10 @@ extension _ProxyCommands on DesktopProxy {
               final unchecked = {
                 for (final node in nodes)
                   if (!visible.contains(node['id']) ||
-                      semantics[node['id']]?.compiled ==
-                          'per_app_target_missing')
+                      const {
+                        'per_app_target_missing',
+                        'per_app_target_chained',
+                      }.contains(semantics[node['id']]?.compiled))
                     node['id']! as String,
               };
               refused = unchecked.isEmpty
@@ -859,7 +864,11 @@ extension _ProxyCommands on DesktopProxy {
               // server is gone; it is checked here.
               final unchecked = {
                 for (final id in added)
-                  if (semantics[id]?.compiled == 'per_app_target_missing') id,
+                  if (const {
+                    'per_app_target_missing',
+                    'per_app_target_chained',
+                  }.contains(semantics[id]?.compiled))
+                    id,
               };
               if (unchecked.isNotEmpty) {
                 final refused = await DesktopProxy._refusedOff(
@@ -1193,7 +1202,7 @@ extension _ProxyCommands on DesktopProxy {
         },
         _ => candidate.routingSnapshot(),
       };
-    }, subscriptionRefresh: method == 'refreshSubscription', automatic: automatic);
+    }, isSubscriptionRefresh: () => refreshedSubscription, automatic: automatic);
     final CatalogMap result;
     try {
       result = await publication;

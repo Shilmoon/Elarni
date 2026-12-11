@@ -4184,6 +4184,50 @@ struct NativeControlChecks {
     _ = try await messenger.call("disconnect")
     if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
     guard session.starts == 0 else { throw Failure(message: "a chained per-app server started the tunnel") }
+    let baseChained = try store.outbound(nodeID: chained)
+    func withStream(_ stream: [String: Any]) throws -> [String: Any] {
+      var copy = baseChained
+      var outbounds = copy["outbounds"] as? [[String: Any]] ?? []
+      outbounds[0]["streamSettings"] = stream
+      copy["outbounds"] = outbounds
+      return copy
+    }
+    // Empty dialerProxy ("") and downloadSettings.sockopt under penetrate: true are unchained.
+    for (label, stream) in [
+      ("empty", ["sockopt": ["dialerProxy": ""]] as [String: Any]),
+      ("penetrate-download-sockopt", [
+        "network": "xhttp", "sockopt": ["penetrate": true],
+        "xhttpSettings": ["extra": ["downloadSettings": ["sockopt": ["dialerProxy": "hop"]]]],
+      ]),
+    ] {
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
+      guard !TunnelMethodChannel.outboundDialsThrough(try withStream(stream)) else {
+        throw Failure(message: "\(label) was flagged as chained")
+      }
+    }
+    // echSockopt and downloadSettings.tlsSettings.echSockopt (even with penetrate: true) are chained.
+    for stream in [
+      ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]] as [String: Any],
+      ["network": "xhttp", "sockopt": ["penetrate": true],
+       "xhttpSettings": ["extra": ["downloadSettings": ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]]]]],
+    ] {
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
+    }
+    // Non-string dialerProxy is left to the compiler as unsupported_profile, not per_app_target_chained.
+    let nonString = try withStream(["sockopt": ["dialerProxy": 1]])
+    keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: nonString)
+    _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
+    let compileReply = try RoutingDomainDecoder.requestStatus("compileProfile", payload: [
+      "profile": try store.outbound(nodeID: selected), "socksPort": 1080,
+      "runtime": ["perAppMode": "bypass", "perAppProcesses": [apps[0]],
+                  "perAppTargets": [["process": apps[0], "target": "server", "server": nonString]]],
+    ])
+    guard compileReply.status == ELARNI_STATUS_COMPILE_ERROR else {
+      throw Failure(message: "non-string dialerProxy compiled with status \(compileReply.status), expected compile error")
+    }
+    keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: baseChained)
     // With a deleted server among the targets, that one is named.
     _ = try await messenger.call("deleteSubscription", arguments: ["id": gone])
     if let wrong = await refusal("connect", code: "per_app_target_missing", rules: [apps[1]]) { throw Failure(message: wrong) }

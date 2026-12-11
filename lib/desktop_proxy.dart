@@ -745,16 +745,27 @@ final class DesktopProxy {
             ? (context: null, error: null)
             : contexts['$routeID $preference'] ??= () {
                 try {
-                  return (
-                    context: _compileContext(
-                      catalog,
-                      routing,
-                      _preferring(settings, preference),
-                    ),
-                    error: null,
+                  final context = _compileContext(
+                    catalog,
+                    routing,
+                    _preferring(settings, preference),
                   );
+                  final chained = DesktopCatalog.chainedPerAppTargets(
+                    catalogList(
+                      catalogMap(context['runtime'])['perAppTargets'],
+                    ),
+                  );
+                  if (chained.isNotEmpty) {
+                    throw desktopError(
+                      'per_app_target_chained',
+                      missing: chained,
+                    );
+                  }
+                  return (context: context, error: null);
                 } on PlatformException catch (error) {
-                  if (error.code != 'per_app_target_missing') rethrow;
+                  if (error.code != 'per_app_target_missing' &&
+                      error.code != 'per_app_target_chained')
+                    rethrow;
                   if (checking) {
                     return (
                       context: _compileContext(

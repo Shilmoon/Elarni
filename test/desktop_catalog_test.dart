@@ -698,124 +698,51 @@ void main() {
     });
 
     test(
-      'chainedPerAppTargets matches compiler non-null dialerProxy and detects echSockopt and downloadSettings chaining',
+      'chainedPerAppTargets matches compiler 4-path spec including downloadSettings echSockopt',
       () {
+        CatalogMap serverTarget(String process, CatalogMap stream) => {
+          'process': process,
+          'target': 'server',
+          'server': {
+            'outbounds': [
+              {'streamSettings': stream},
+            ],
+          },
+        };
         final targets = <CatalogMap>[
-          {
-            'process': 'null.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'sockopt': {'dialerProxy': null},
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'empty.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'sockopt': {'dialerProxy': ''},
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'nonstring.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'sockopt': {'dialerProxy': 1},
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'direct-chain.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'sockopt': {'dialerProxy': 'relay'},
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'ech-chain.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'tlsSettings': {
-                      'echSockopt': {'dialerProxy': 'relay'},
-                    },
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'xhttp-chain.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'network': 'xhttp',
-                    'xhttpSettings': {
-                      'extra': {
-                        'downloadSettings': {
-                          'sockopt': {'dialerProxy': 'relay'},
-                        },
-                      },
-                    },
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'xhttp-penetrate.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'network': 'xhttp',
-                    'sockopt': {'penetrate': true},
-                    'xhttpSettings': {
-                      'extra': {
-                        'downloadSettings': {
-                          'sockopt': {'dialerProxy': 'relay'},
-                        },
-                      },
-                    },
-                  },
-                },
-              ],
-            },
-          },
+          serverTarget('null.exe', {'sockopt': {'dialerProxy': null}}),
+          serverTarget('empty.exe', {'sockopt': {'dialerProxy': ''}}),
+          serverTarget('nonstring.exe', {'sockopt': {'dialerProxy': 1}}),
+          serverTarget('mixed-invalid.exe', {
+            'sockopt': {'dialerProxy': 'relay'},
+            'tlsSettings': {'echSockopt': {'dialerProxy': 1}},
+          }),
+          serverTarget('direct-chain.exe', {'sockopt': {'dialerProxy': 'relay'}}),
+          serverTarget('ech-chain.exe', {'tlsSettings': {'echSockopt': {'dialerProxy': 'relay'}}}),
+          serverTarget('xhttp-chain.exe', {
+            'network': 'xhttp',
+            'xhttpSettings': {'extra': {'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}}},
+          }),
+          serverTarget('xhttp-penetrate.exe', {
+            'network': 'xhttp',
+            'sockopt': {'penetrate': true},
+            'xhttpSettings': {'extra': {'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}}},
+          }),
+          serverTarget('xhttp-penetrate-ech.exe', {
+            'network': 'xhttp',
+            'sockopt': {'penetrate': true},
+            'xhttpSettings': {'extra': {'downloadSettings': {'tlsSettings': {'echSockopt': {'dialerProxy': 'relay'}}}}},
+          }),
+          serverTarget('xhttp-nonmap-extra.exe', {
+            'network': 'xhttp',
+            'xhttpSettings': {'extra': 'ignored', 'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}},
+          }),
         ];
         expect(DesktopCatalog.chainedPerAppTargets(targets), [
-          'empty.exe',
-          'nonstring.exe',
           'direct-chain.exe',
           'ech-chain.exe',
           'xhttp-chain.exe',
+          'xhttp-penetrate-ech.exe',
         ]);
       },
     );
@@ -1054,6 +981,14 @@ void main() {
       catalog(['de-1'], off).perAppTargetsGoneSince(catalog(['nl-4'], off)),
       isEmpty,
     );
+    // Retargeting an app from chained server A to chained server B is newly chained.
+    DesktopCatalog chainedCat(String id) => DesktopCatalog({
+      ...DesktopCatalog.empty(),
+      'settings': settings.copyWith(perAppProcesses: ['telegram.exe'], perAppTargets: {'telegram.exe': 'node:$id'}).toMap(),
+      'subscriptions': [{'id': 'sub', 'nodes': [for (final n in ['a', 'b']) {'id': n, 'name': n, 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'vless', 'streamSettings': {'sockopt': {'dialerProxy': 'hop'}}}, {'tag': 'hop', 'protocol': 'freedom'}]}}]}],
+    }, (m, p) async => throw StateError(m), (o, p) => throw StateError(o));
+    expect(chainedCat('a').perAppTargetsChainedSince(chainedCat('a')), isEmpty);
+    expect(chainedCat('b').perAppTargetsChainedSince(chainedCat('a')), ['telegram.exe']);
   });
 
   // A per-app server whose name does not resolve is closed in the tunnel;

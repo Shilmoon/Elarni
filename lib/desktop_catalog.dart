@@ -552,39 +552,71 @@ final class DesktopCatalog {
   ];
 
   static bool _dialsThrough(Object? server) {
-    final outbounds = server is Map ? server['outbounds'] : null;
-    final outbound = outbounds == null
-        ? server
-        : outbounds is List && outbounds.isNotEmpty
-        ? outbounds.first
-        : null;
+    final outbound = server is Map && server.containsKey('outbounds')
+        ? (server['outbounds'] is List &&
+                  (server['outbounds'] as List).isNotEmpty
+              ? (server['outbounds'] as List).first
+              : null)
+        : server;
     final stream = outbound is Map ? outbound['streamSettings'] : null;
     if (stream is! Map) return false;
-    // Match native/elarni-domain/src/compiler.rs: any non-null dialerProxy
-    // value on sockopt, echSockopt, or xhttp/splithttp downloadSettings is
-    // refused by the compiler with PerAppTargetChained.
-    bool hasDialer(Object? sockopt) =>
-        sockopt is Map && sockopt['dialerProxy'] != null;
+    // Match native/elarni-domain/src/compiler.rs: empty "" and null are
+    // unchained; non-null non-string values are left to the compiler as
+    // unsupported_profile (InvalidOutbound).
+    Object? dialer(Object? sockopt) =>
+        sockopt is Map ? sockopt['dialerProxy'] : null;
+    bool invalid(Object? value) => value != null && value is! String;
+    bool chained(Object? value) => value is String && value.isNotEmpty;
     final sockopt = stream['sockopt'];
-    if (hasDialer(sockopt)) return true;
+    final mainDialer = dialer(sockopt);
     final tls = stream['tlsSettings'];
-    if (tls is Map && hasDialer(tls['echSockopt'])) return true;
-    if (sockopt is Map && sockopt['penetrate'] == true) return false;
-    final rawNetwork = (stream['method'] ?? stream['network']) as Object?;
-    final network = rawNetwork is String ? rawNetwork.toLowerCase() : 'raw';
-    if (network != 'xhttp' && network != 'splithttp') return false;
-    final transport = stream['xhttpSettings'] is Map
-        ? stream['xhttpSettings']! as Map
-        : stream['splithttpSettings'] is Map
-        ? stream['splithttpSettings']! as Map
-        : null;
-    if (transport == null) return false;
-    final container = transport['extra'] is Map
-        ? transport['extra']! as Map
-        : transport;
-    final download = container['downloadSettings'];
-    return download is Map && hasDialer(download['sockopt']);
+    final echDialer = dialer(tls is Map ? tls['echSockopt'] : null);
+    final download = _downloadSettings(stream);
+    final downloadDialer = dialer(download?['sockopt']);
+    final downloadTls = download?['tlsSettings'];
+    final downloadEchDialer = dialer(
+      downloadTls is Map ? downloadTls['echSockopt'] : null,
+    );
+    if (invalid(mainDialer) ||
+        invalid(echDialer) ||
+        invalid(downloadDialer) ||
+        invalid(downloadEchDialer)) {
+      return false;
+    }
+    if (chained(mainDialer) || chained(echDialer)) return true;
+    final penetrate = sockopt is Map && sockopt['penetrate'] == true;
+    return (!penetrate && chained(downloadDialer)) ||
+        chained(downloadEchDialer);
   }
+
+  static Map<Object?, Object?>? _downloadSettings(
+    Map<Object?, Object?> stream,
+  ) {
+    final rawNetwork = stream['method'] ?? stream['network'];
+    final network = rawNetwork is String ? rawNetwork.toLowerCase() : 'raw';
+    if (network != 'xhttp' && network != 'splithttp') return null;
+    final key = stream['xhttpSettings'] is Map
+        ? 'xhttpSettings'
+        : 'splithttpSettings';
+    final transport = stream[key];
+    if (transport is! Map) return null;
+    final container = transport['extra'] != null
+        ? transport['extra']
+        : transport;
+    if (container is! Map) return null;
+    final download = container['downloadSettings'];
+    return download is Map ? download : null;
+  }
+
+  /// The per-app rules whose server dials through another one, in the
+  /// settings' order. Off sends no target, so none is chained then.
+  List<String> chainedPerAppTargetRules(TunnelSettings settings) => [
+    if (settings.perAppMode != 'off')
+      for (final MapEntry(key: process, :value)
+          in settings.perAppTargets.entries)
+        if (value.startsWith('node:') && _dialsThrough(_perAppServer(value)))
+          process,
+  ];
 
   /// The per-app rules whose server [before] had and this catalog lacks.
   List<String> perAppTargetsGoneSince(DesktopCatalog before) {
@@ -592,6 +624,19 @@ final class DesktopCatalog {
     return [
       for (final rule in missingPerAppTargets(settings))
         if (!missing.contains(rule)) rule,
+    ];
+  }
+
+  /// The per-app rules whose effective chained server assignment is new or
+  /// changed since [before].
+  List<String> perAppTargetsChainedSince(DesktopCatalog before) {
+    final chained = {
+      for (final rule in before.chainedPerAppTargetRules(before.settings))
+        rule: before.settings.perAppTargets[rule],
+    };
+    return [
+      for (final rule in chainedPerAppTargetRules(settings))
+        if (chained[rule] != settings.perAppTargets[rule]) rule,
     ];
   }
 

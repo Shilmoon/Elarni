@@ -2534,6 +2534,30 @@ abstract class AppLocalizations {
   /// **'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.'**
   String get perAppTargetGone;
 
+  /// No description provided for @perAppTargetChainedKept.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server for that app in Per-app routing.'**
+  String get perAppTargetChainedKept;
+
+  /// No description provided for @perAppTargetChainedKeptNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server in Per-app routing.'**
+  String perAppTargetChainedKeptNamed(String apps);
+
+  /// No description provided for @perAppTargetChained.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. Choose another server for that app in Per-app routing.'**
+  String get perAppTargetChained;
+
+  /// No description provided for @perAppTargetChainedNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server now connects through another server, so it cannot be an app\'s target. Choose another server in Per-app routing.'**
+  String perAppTargetChainedNamed(String apps);
+
   /// No description provided for @perAppTargetUnresolved.
   ///
   /// In en, this message translates to:
