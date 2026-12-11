@@ -234,3 +234,17 @@ func TestDarwinBatchMatchesSingleRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinBatchPreservesLargeLiteralComment(t *testing.T) {
+	// Foundation sends literal ampersands. HTML escaping them would exceed maxMessage.
+	item := `{"method":"importClientProfiles","payload":{"text":"#` + strings.Repeat("&", 3<<20) + `\nsocks://127.0.0.1:1080#One"}}`
+	single := dispatch(`{"apiVersion":1,` + item[1:]).text
+	batch := dispatch(`{"apiVersion":1,"method":"batch","payload":{"requests":[` + item + `]}}`).text
+	var got struct {
+		Data struct{ Replies []json.RawMessage }
+	}
+	if !strings.Contains(single, `"profiles"`) || json.Unmarshal([]byte(batch), &got) != nil ||
+		len(got.Data.Replies) != 1 || string(got.Data.Replies[0]) != single {
+		t.Fatal("batch and single imports must both accept the same large comment")
+	}
+}

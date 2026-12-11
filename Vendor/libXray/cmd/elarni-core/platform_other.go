@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,12 +72,16 @@ func batchRequest(payload json.RawMessage) (any, error) {
 	}
 	replies := make([]json.RawMessage, len(request.Requests))
 	size := 0
+	// Keep literal feed text within the single-request limit when rebuilding the envelope.
+	var raw bytes.Buffer
+	encoder := json.NewEncoder(&raw)
+	encoder.SetEscapeHTML(false)
 	for index, item := range request.Requests {
-		raw, err := json.Marshal(map[string]any{"apiVersion": 1, "method": item.Method, "payload": item.Payload})
-		if err != nil {
+		raw.Reset()
+		if err := encoder.Encode(map[string]any{"apiVersion": 1, "method": item.Method, "payload": item.Payload}); err != nil {
 			return nil, errors.New("invalid_request")
 		}
-		reply := dispatch(string(raw))
+		reply := dispatch(raw.String())
 		// The whole reply must fit one message; the app splits a batch long before this.
 		if size += len(reply.text) + 1; size > maxMessage-64 {
 			return nil, errors.New("response_too_large")

@@ -319,6 +319,8 @@ final class SubscriptionStore {
     guard source.count <= Self.maxFeedBytes else { throw SubscriptionError.feedTooLarge }
     guard let index else { return try registerSource(source, local: true) }
     let group = catalog.subscriptions[index]
+    // A refresh awaiting publication still owns this source reference.
+    guard refreshGenerations[group.id] == nil else { throw SubscriptionError.invalidState }
     let ref = "subscription.\(group.id).source.\(UUID().uuidString.lowercased())"
     try storeSecret(source, ref: ref)
     catalog.subscriptions[index].sourceRef = ref

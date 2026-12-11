@@ -2505,6 +2505,32 @@ struct SubscriptionChecks {
     store.invokeCore = core
     print("PASS a join that waited for the core does not overwrite the join that finished meanwhile")
 
+    let publication = CoreGate(minimum: 1)
+    let publish = store.publishRefresh!
+    store.publishRefresh = { candidate in
+      await publication.pass(1)
+      try await publish(candidate)
+    }
+    defer { publication.release() }
+    let pendingRefresh = Task { try await store.refresh(id: restored) }
+    for _ in 0..<1000 where !publication.waiting { try await Task.sleep(for: .milliseconds(5)) }
+    try expect(publication.waiting, "the refresh did not reach publication")
+    var refusedJoin = false
+    do { _ = try await store.registerProfiles(links(20130..<20132)) }
+    catch SubscriptionError.invalidState { refusedJoin = true }
+    publication.release()
+    _ = try await pendingRefresh.value
+    store.publishRefresh = publish
+    let reopened = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    reopened.publishRefresh = { [unowned reopened] candidate in
+      _ = try reopened.beginPublication(candidate)
+      try reopened.finishPublication(candidate)
+    }
+    _ = try await reopened.refresh(id: restored)
+    try expect(refusedJoin, "a join replaced the source of a refresh awaiting publication")
+    print("PASS a pending refresh keeps its readable source through a concurrent join and reopen")
+
     let restoreGate = CoreGate(minimum: 100)
     store.invokeCore = { requests in
       await restoreGate.pass(requests.count)
@@ -2542,7 +2568,7 @@ struct SubscriptionChecks {
     try expect(state() == before, "a refused import changed the catalog")
     print("PASS Clash and WireGuard refusals keep their own words through the helper")
     report.forEach { print("  \($0)") }
-    return 7
+    return 8
   }
 
   static func rejects(_ body: () throws -> Void) throws {
