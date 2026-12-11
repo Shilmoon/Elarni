@@ -141,23 +141,40 @@ fun segmentShape(index: Int, count: Int): Shape {
         } } })
 }
 // Like Android's text preferences: the value is the summary and the dialog edits it.
-@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", dialogTitle: String = title, confirm: String = tr(R.string.ok), change: (String) -> Unit) {
+@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", dialogTitle: String = title, confirm: String = tr(R.string.ok), sanitize: ((String) -> String)? = null, validate: ((String) -> String?)? = null, change: (String) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+    var error by rememberSaveable { mutableStateOf<String?>(null) }
     // The cursor starts after the value, as in Android's EditTextPreference.
-    SettingsTile(title, summary.ifEmpty { tr(R.string.not_set) }, icon, enabled) { draft = TextFieldValue(value, TextRange(value.length)); open = true }
+    SettingsTile(title, summary.ifEmpty { tr(R.string.not_set) }, icon, enabled) { draft = TextFieldValue(value, TextRange(value.length)); error = null; open = true }
     if (open) {
         val focus = remember { FocusRequester() }
         AlertDialog(onDismissRequest = { open = false }, title = { Text(dialogTitle) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus),
+                OutlinedTextField(draft, { typed ->
+                    val next = if (sanitize != null) {
+                        val cleaned = sanitize(typed.text)
+                        if (cleaned == typed.text) typed
+                        else TextFieldValue(cleaned, TextRange(typed.selection.start.coerceIn(0, cleaned.length), typed.selection.end.coerceIn(0, cleaned.length)))
+                    } else typed
+                    draft = next
+                    if (validate != null) {
+                        val problem = validate(next.text)
+                        error = if (next.text.trim().isEmpty()) error?.let { problem } else problem
+                    }
+                }, Modifier.fillMaxWidth().focusRequester(focus),
                     label = if (label.isEmpty()) null else {{ Text(label) }}, singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
+                    isError = error != null, supportingText = error?.let { { Text(it) } },
                     keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text, autoCorrectEnabled = false))
                 if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 // The dialog composes in its own window, so focus is requested from inside it.
                 LaunchedEffect(Unit) { focus.requestFocus() }
             } },
-            confirmButton = { TextButton({ change(draft.text); open = false }) { Text(confirm) } },
+            confirmButton = { TextButton({
+                val problem = validate?.invoke(draft.text)
+                if (problem != null) error = problem
+                else { change(draft.text); open = false }
+            }) { Text(confirm) } },
             dismissButton = { TextButton({ open = false }) { Text(tr(R.string.cancel)) } })
     }
 }
@@ -561,6 +578,28 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
         PerAppList.TooMany -> tr(R.string.up_to_256_apps_can_be_listed)
     }
     LaunchedEffect(sheetRequest) { if (sheetRequest == "connections") { addTab = "connections"; showAddSheet = true; clearSheetRequest() } }
+    // True when the profile was loaded into the draft.
+    fun loadProfile(text: String): Boolean {
+        try {
+            // Checked against these settings' ports, as Save will check it.
+            val value = Settings.perAppProfile(text, saved)
+            // The load's own check passes Elarni, listed alone too (settings drop it); the draft refuses it as the package list does.
+            val listed = value.strings("processes").distinct()
+            error = listError(listed)
+            // Loaded, the package field follows the draft again: text typed before would replace the loaded list.
+            if (error == null) { mode = value.getString("mode"); packages = listed; targets = targetMap(value.optJSONObject("targets")); typed = ""; typedEdited = "" }
+        } catch (failure: Exception) {
+            error = tr(if ((failure as? AppFailure)?.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
+        }
+        return error == null
+    }
+    LaunchedEffect(activity.interaction.perAppImport) {
+        activity.interaction.perAppImport?.let { imported ->
+            activity.interaction.perAppImport = null
+            profile = imported
+            if (loadProfile(imported) && sheetRequest == "tools") clearSheetRequest()
+        }
+    }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     val scope = rememberCoroutineScope()
     // Save never turns System VPN on: with it off, an active mode is refused here, and the line above the controls says why.
@@ -838,20 +877,11 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                     if (error == null) { packages = list; typed = ""; typedEdited = ""; closeTools() }
                 }) { Text(tr(R.string.use_package_list)) }
                 TextField(tr(R.string.android_per_app_profile_json), profile, 4) { profile = it }
-                TextButton({
-                    try {
-                        // Checked against these settings' ports, as Save will check it.
-                        val value = Settings.perAppProfile(profile, saved)
-                        // The load's own check passes Elarni, listed alone too (settings drop it); the draft refuses it as the package list does.
-                        val listed = value.strings("processes").distinct()
-                        error = listError(listed)
-                        // Loaded, the package field follows the draft again: text typed before would replace the loaded list.
-                        if (error == null) { mode = value.getString("mode"); packages = listed; targets = targetMap(value.optJSONObject("targets")); typed = ""; typedEdited = ""; closeTools() }
-                    } catch (failure: Exception) {
-                        error = tr(if ((failure as? AppFailure)?.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
-                    }
-                }) { Text(tr(R.string.load_into_draft)) }
-                TextButton({ activity.save(Settings.perAppExport(mode, packages, JSONObject(targets.filterKeys { it in packages })), "elarni-android-apps.json") }) { Text(tr(R.string.export_draft_profile)) }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton({ if (loadProfile(profile)) closeTools() }, enabled = !busy) { Text(tr(R.string.load_into_draft)) }
+                    TextButton({ activity.pick("perApp") }, enabled = !busy, modifier = Modifier.testTag("per-app-load-file")) { Text(tr(R.string.load_from_file)) }
+                }
+                TextButton({ activity.save(Settings.perAppExport(mode, packages, JSONObject(targets.filterKeys { it in packages })), "elarni-android-apps.json") }, enabled = !busy) { Text(tr(R.string.export_draft_profile)) }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         }

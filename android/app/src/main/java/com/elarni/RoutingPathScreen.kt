@@ -64,7 +64,8 @@ private const val FADED = 0.38f
 /** Which profile the tab shows: the one picked to look at ([viewed]), else the one the chosen server's subscription runs. */
 class RoutingShown(catalog: Catalog, viewed: String) {
     private val source = catalog.selected.takeIf(String::isNotEmpty)?.let { runCatching { catalog.sourceFor(it) }.getOrNull() }
-    /** The chosen server's subscription; null when no server is chosen. */
+    /** The chosen server's subscription ID and name; null when no server is chosen. */
+    val subscriptionId: String? = source?.string("id")
     val subscriptionName: String? = source?.string("name")
     val assignedId: String? = source?.let { catalog.assignments.string(it.string("id")) }?.takeIf(String::isNotEmpty)
     val assigned: JSONObject? = catalog.routes.firstOrNull { it.string("id") == assignedId }
@@ -255,7 +256,8 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
  *  done to it. Without a shown profile, New profile in the menu's place. */
 @Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, expanded: Boolean, activity: MainActivity,
     navigate: (String, String) -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
-    val shown = remember(catalog, viewed) { RoutingShown(catalog, viewed) }.shown
+    val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
+    val shown = state.shown
     if (shown == null) {
         if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
             RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
@@ -266,7 +268,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     }
     val id = shown.string("id")
     var open by remember { mutableStateOf(false) }
-    IconButton({ activity.run("refreshGeofiles", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
+    IconButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
     Box {
         IconButton({ open = true }, Modifier.testTag("routing-actions")) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
         AppMenu(open, { open = false }) {
@@ -275,6 +277,13 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             Item(tr(R.string.edit_routing_and_dns)) { navigate("route", id) }
             Item(tr(R.string.edit_json)) { navigate("routeJSON", id) }
             Item(tr(R.string.profile_details)) { navigate("routeDetail", id) }
+            val subscriptionId = state.subscriptionId
+            val subscriptionName = state.subscriptionName
+            if (subscriptionId != null && subscriptionName != null && state.assignedId == id) {
+                Item(tr(R.string.routing_stop_using_for, subscriptionName)) {
+                    activity.run("assignRouting", obj("id" to subscriptionId, "routeId" to "")) { view("") }
+                }
+            }
             HorizontalDivider()
             Item(tr(R.string.share_routing_profile)) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
             Item(tr(R.string.export_json)) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
@@ -482,7 +491,13 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         }
     }
     if (picking) ModalBottomSheet(onDismissRequest = { picking = false }, modifier = Modifier.testTag("routing-picker-sheet")) {
-        ProfileSheet(catalog, state, counts, { id -> picking = false; view(if (id == state.assignedId) "" else id) }) { picking = false; navigate("route", "") }
+        val unassign = state.subscriptionId?.takeIf { state.assignedId != null }?.let { sourceId ->
+            {
+                picking = false
+                activity.run("assignRouting", obj("id" to sourceId, "routeId" to "")) { view("") }
+            }
+        }
+        ProfileSheet(catalog, state, counts, busy, { id -> picking = false; view(if (id == state.assignedId) "" else id) }, unassign) { picking = false; navigate("route", "") }
     }
 }
 
@@ -622,13 +637,22 @@ private fun problemOf(route: JSONObject) = when {
 }
 
 /** Every profile, each subscription's under its name and then the others, with headers only when there are two lists or more. */
-@Composable private fun ProfileSheet(catalog: Catalog, state: RoutingShown, counts: Map<String, Int>, pick: (String) -> Unit, create: () -> Unit) {
+@Composable private fun ProfileSheet(catalog: Catalog, state: RoutingShown, counts: Map<String, Int>, busy: Boolean, pick: (String) -> Unit, unassign: (() -> Unit)?, create: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val subscriptions = catalog.sources.associate { it.string("id") to it.string("name") }
     val owned = catalog.routes.groupBy { route -> route.string("providerSubscriptionId").takeIf { it in subscriptions } }
     val groups = subscriptions.mapNotNull { (id, name) -> owned[id]?.let { name to it } } + listOfNotNull(owned[null]?.let { tr(R.string.other_profiles) to it })
     Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(tr(R.string.routing_profile), Modifier.padding(start = 4.dp, bottom = 8.dp).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+        if (unassign != null && state.subscriptionName != null) {
+            val shape = RoundedCornerShape(24.dp)
+            Column(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(shape).background(scheme.surfaceContainerHigh)
+                .clickable(enabled = !busy, role = Role.Button, onClick = unassign).testTag("routing-picker-none").heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.Center) {
+                Text(tr(R.string.no_custom_routing), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(tr(R.string.routing_for_subscription, state.subscriptionName), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
         groups.forEachIndexed { index, (title, routes) ->
             if (groups.size > 1) Text(title, Modifier.padding(start = 4.dp, top = if (index == 0) 4.dp else 14.dp, bottom = 6.dp).semantics { heading() },
                 style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
@@ -669,7 +693,7 @@ private fun problemOf(route: JSONObject) = when {
     FlowRow(Modifier.padding(horizontal = 16.dp).fillMaxWidth().testTag("routing-profile-problem").background(background, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         Text(text, color = foreground, fontWeight = FontWeight.SemiBold)
-        if (!route.isNull("geofileError")) TextButton({ activity.run("refreshGeofiles", obj("id" to id)) }, enabled = !busy) { Text(tr(R.string.refresh_routing_data), color = foreground) }
+        TextButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy) { Text(tr(R.string.refresh_routing_data), color = foreground) }
         TextButton({ navigate("routeDetail", id) }) { Text(tr(R.string.profile_details), color = foreground) }
     }
 }

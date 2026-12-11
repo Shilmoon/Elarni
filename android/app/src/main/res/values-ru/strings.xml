@@ -54,6 +54,8 @@
     <string name="some_settings_are_invalid_check_port">Некоторые настройки недопустимы. Проверьте номера портов, диапазоны, адреса DNS и обязательные данные для входа.</string>
     <string name="the_connection_could_not_start_check">Не удалось начать подключение. Проверьте сервер, сеть, порты прокси и файлы маршрутизации и повторите.</string>
     <string name="this_profile_could_not_be_imported">Не удалось импортировать профиль. Проверьте ссылку или конфигурацию целиком и попробуйте снова.</string>
+    <string name="check_the_entered_value_and_try_again">Проверьте введённое значение и повторите попытку.</string>
+    <string name="check_the_entered_host_or_address">Укажите корректные имена хостов или адреса (до 8 запасных хостов) и повторите попытку.</string>
     <string name="this_server_has_no_encryption">У этого сервера нет шифрования: ни TLS, ни REALITY, ни шифрования VLESS. Elarni принимает такой сервер только в частной сети.</string>
     <string name="elarni_cannot_read_its_saved_data">Elarni не может прочитать сохранённые данные на этом устройстве. Сбросьте Elarni, затем восстановите резервную копию или снова добавьте подписки.</string>
     <string name="elarni_could_not_open_or_save_its">Elarni не удалось открыть или сохранить зашифрованные данные. Имеющиеся данные сохранены. Перезапустите Elarni. Если это не помогает, начать заново можно только очистив хранилище Elarni в настройках Android › Приложения: серверы и настройки будут удалены.</string>
@@ -213,6 +215,9 @@
     <string name="name">Название</string>
     <string name="rename_subscription">Переименовать подписку</string>
     <string name="rename_server">Переименовать сервер</string>
+    <string name="enter_a_name">Введите название.</string>
+    <string name="name_too_long">Название должно быть не длиннее 1024 символов.</string>
+    <string name="name_contains_invalid_characters">Название не может содержать управляющие символы.</string>
     <string name="close">Закрыть</string>
     <string name="show_again">Показать снова</string>
     <string name="hidden_servers_2">Скрытые серверы</string>
@@ -504,6 +509,7 @@
     <string name="local_proxy_2_2">Локальный прокси</string>
     <string name="export_draft_profile">Экспорт черновика профиля</string>
     <string name="load_into_draft">Загрузить в черновик</string>
+    <string name="load_from_file">Загрузить из файла</string>
     <string name="use_a_valid_android_per_app">Используйте корректный профиль приложений Android. Профили других платформ несовместимы.</string>
     <string name="android_per_app_profile_json">JSON профиля приложений Android</string>
     <string name="use_package_list">Использовать список пакетов</string>
@@ -1004,6 +1010,7 @@
     <string name="routing_viewing_off">Вы смотрите «%1$s». Для «%2$s» выбран «%3$s», но он выключен.</string>
     <string name="routing_viewing_none">Вы смотрите «%1$s». У «%2$s» сейчас нет своей маршрутизации.</string>
     <string name="routing_use_for">Использовать для «%1$s»</string>
+    <string name="routing_stop_using_for">Не использовать для «%1$s»</string>
     <string name="routing_turn_on_and_use_for">Включить и использовать для «%1$s»</string>
     <string name="routing_back_to_current">Вернуться к текущему</string>
     <string name="routing_view_profile_hint">Выберите профиль, чтобы увидеть его правила</string>
@@ -1144,6 +1151,7 @@
     <string name="list_files_title">Файлы списков</string>
     <string name="reduce_routing_data_help">Применяется при обновлении данных маршрутизации. Сохраняет полные подходящие записи и оригиналы; при сбое используются полные файлы.</string>
     <string name="downloaded_lists">Скачиваемые списки доменов</string>
+    <string name="downloaded_lists_order">Порядок скачиваемых списков</string>
     <string name="downloaded_lists_none">Нет. Список по ссылке добавляет свои сайты в группу.</string>
     <string name="sites_go_to">Сайты идут в</string>
     <string name="add_list">Добавить список</string>

@@ -3,7 +3,9 @@ package com.elarni
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -275,5 +277,127 @@ class RepositoryTest {
         assertEquals(20L, kept.getLong("download"))
         assertEquals(100L, kept.getLong("total"))
         assertEquals(0L, kept.getLong("expire"))
+    }
+
+    @Test fun takeApprovalClearsExpiredStaleAndMismatchedApprovalsAndPublishesClearedState() {
+        val candidate = Catalog(JSONObject())
+        val warning = obj("token" to "tok-1", "routeId" to "r1")
+        val resource = Repository.Approval("tok-1", base = 5L, expires = 100.0, candidate = candidate, warning = warning, command = "refreshRouting", args = obj("id" to "r1"))
+        val source = Repository.Approval("tok-2", base = 5L, expires = 100.0, candidate = candidate, warning = obj("token" to "tok-2", "subscriptionId" to "s1"))
+
+        fun expectExpired(current: Repository.Approval?, isResource: Boolean, token: String, revision: Long, time: Double, expectClear: Boolean) {
+            var cleared = false
+            var retired = false
+            val error = assertThrows(AppFailure::class.java) {
+                Repository.takeApproval(current, isResource, token, revision, time, clear = { cleared = true }, onExpired = { retired = true })
+            }
+            assertEquals("approval_expired", error.code)
+            assertEquals("Approval cleared", expectClear, cleared)
+            assertEquals("Assets retired on expiry", expectClear, retired)
+        }
+
+        // Absent approval
+        expectExpired(null, isResource = true, token = "tok-1", revision = 5L, time = 50.0, expectClear = false)
+        // Expired resource approval
+        expectExpired(resource, isResource = true, token = "tok-1", revision = 5L, time = 101.0, expectClear = true)
+        // Stale revision on resource approval
+        expectExpired(resource, isResource = true, token = "tok-1", revision = 6L, time = 50.0, expectClear = true)
+        // Token mismatch on resource approval
+        expectExpired(resource, isResource = true, token = "wrong", revision = 5L, time = 50.0, expectClear = true)
+        // Wrong mode (subscription token passed to approveResource)
+        expectExpired(source, isResource = true, token = "tok-2", revision = 5L, time = 50.0, expectClear = true)
+        // Expired subscription approval
+        expectExpired(source, isResource = false, token = "tok-2", revision = 5L, time = 101.0, expectClear = true)
+        // Token mismatch on subscription approval
+        expectExpired(source, isResource = false, token = "wrong", revision = 5L, time = 50.0, expectClear = true)
+        // Wrong mode (resource token passed to approveSource)
+        expectExpired(resource, isResource = false, token = "tok-1", revision = 5L, time = 50.0, expectClear = true)
+
+        // Subscription approvals survive revision increments (D-2) and still clear before running the fetch.
+        var cleared = false
+        var retired = false
+        val takenSource = Repository.takeApproval(source, isResource = false, token = "tok-2", revision = 99L, time = 50.0, clear = { cleared = true }, onExpired = { retired = true })
+        assertEquals("tok-2", takenSource.token)
+        assertTrue(cleared)
+        assertFalse(retired)
+
+        // Valid resource approval clears before running the fetch (so a subsequent fetch failure leaves approval = null).
+        cleared = false; retired = false
+        val takenResource = Repository.takeApproval(resource, isResource = true, token = "tok-1", revision = 5L, time = 100.0, clear = { cleared = true }, onExpired = { retired = true })
+        assertEquals("tok-1", takenResource.token)
+        assertTrue(cleared)
+        assertFalse(retired)
+
+        // publish() detects approval clearing so state.approval updates to null even on exception.
+        val openSig = Repository.publishSignature(false, 1L, warning, "disabled", false, "disconnected", null, null)
+        val clearedSig = Repository.publishSignature(false, 1L, null, "disabled", false, "disconnected", null, null)
+        assertNotEquals(openSig, clearedSig)
+    }
+
+    @Test fun routingRefreshRefreshesBothManagedListsAndGeofilesAndResumesAcrossApprovals() {
+        val catalog = Catalog(JSONObject())
+        val events = mutableListOf<String>()
+
+        // Both managed lists and geofiles refresh when managed sources are present.
+        assertNull(Repository.runRoutingRefresh(
+            hasManaged = true,
+            args = obj("id" to "r1"),
+            refreshManaged = { events += "managed" },
+            refreshGeofiles = { events += "geofiles" },
+        ))
+        assertEquals(listOf("managed", "geofiles"), events)
+
+        // Without managed sources, only geofiles refresh.
+        events.clear()
+        assertNull(Repository.runRoutingRefresh(
+            hasManaged = false,
+            args = obj("id" to "r1"),
+            refreshManaged = { events += "managed" },
+            refreshGeofiles = { events += "geofiles" },
+        ))
+        assertEquals(listOf("geofiles"), events)
+
+        // Multi-hop approval: managed list requires approval, then geoip requires approval, then geosite requires approval.
+        events.clear()
+        var managedApprovalsLeft = 1
+        var geoApprovalsLeft = 2
+        var args = obj("id" to "r1")
+        var hops = 0
+        while (true) {
+            val pause = Repository.runRoutingRefresh(
+                hasManaged = true,
+                args = args,
+                refreshManaged = {
+                    events += "managed"
+                    if (managedApprovalsLeft-- > 0) throw ResourceReview(catalog, "r1", "https://lists.example/a.txt", obj("destinations" to org.json.JSONArray()))
+                },
+                refreshGeofiles = {
+                    events += "geofiles"
+                    if (geoApprovalsLeft-- > 0) throw ResourceReview(catalog, "r1", "https://geo.example/$geoApprovalsLeft.dat", obj("destinations" to org.json.JSONArray()))
+                },
+            ) ?: break
+            hops++
+            if (hops == 1) {
+                assertFalse("Managed approval pause must retry managed on resume", pause.resumeArgs.optBoolean("managedDone"))
+            } else {
+                assertTrue("Geofile approval pause must skip already-completed managed refresh on resume", pause.resumeArgs.optBoolean("managedDone"))
+            }
+            args = pause.resumeArgs
+        }
+        assertEquals(3, hops)
+        // Managed runs twice (initial challenge + approved completion), then is skipped while geoip and geosite approvals finish.
+        assertEquals(listOf("managed", "managed", "geofiles", "geofiles", "geofiles"), events)
+    }
+
+    @Test fun nameValidationSanitizesNewlinesAndRejectsBlankControlAndOversizedValues() {
+        assertEquals("Line one Line two Line three Line four", Repository.singleLineName("Line one\nLine two\r\nLine three\rLine four"))
+        assertEquals("empty", Repository.nameProblem(""))
+        assertEquals("empty", Repository.nameProblem("   "))
+        assertEquals("control", Repository.nameProblem("Bad\tName"))
+        assertEquals("control", Repository.nameProblem("Bad\nName"))
+        assertEquals("control", Repository.nameProblem("Bad\u0000Name"))
+        assertNull(Repository.nameProblem("x".repeat(1024)))
+        assertEquals("too_long", Repository.nameProblem("x".repeat(1025)))
+        assertNull(Repository.nameProblem("  Frankfurt #1  "))
     }
 }

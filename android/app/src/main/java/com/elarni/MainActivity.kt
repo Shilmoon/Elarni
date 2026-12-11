@@ -41,6 +41,7 @@ class InteractionModel : ViewModel() {
     var linkConnect by mutableStateOf(false)
     var linkStop by mutableStateOf(false)
     var restore by mutableStateOf<String?>(null)
+    var perAppImport by mutableStateOf<String?>(null)
     var fileAction = "import"
     var export: ByteArray? = null
     /** What to say once [export] is saved, instead of "File saved." */
@@ -52,6 +53,7 @@ class InteractionModel : ViewModel() {
     var importDestination by mutableStateOf<String?>(null)
     var importing = false
     var importSources = emptyList<String>()
+    var importRoutes = emptyList<String>()
     var reviewingEditor = false
     /** Set while the open editor has unsaved edits: saves them for the move the user asked for. */
     var leaveSave: ((String) -> Unit)? = null
@@ -238,7 +240,8 @@ class MainActivity : ComponentActivity() {
         if (command == "import") {
             val current = Catalog(repository.state.value.catalog)
             interaction.importing = true
-            interaction.importSources = current.sources.map { it.string("id") + ":" + it.optDouble("lastSuccessfulFetch", 0.0) } + current.nodes.map { it.string("configurationRevision", it.string("id")) }
+            interaction.importSources = sourcesSnapshot(current)
+            interaction.importRoutes = routingSnapshot(current)
         }
         val work: suspend (ended: () -> Boolean) -> Unit = { ended ->
             try {
@@ -247,8 +250,12 @@ class MainActivity : ComponentActivity() {
                     if (command == "reject") { interaction.reviewingEditor = false; interaction.leaveAfterSave = null; interaction.importing = false }
                     if (interaction.importing && result.optBoolean("saved")) {
                         val current = Catalog(repository.state.value.catalog)
-                        val sources = current.sources.map { it.string("id") + ":" + it.optDouble("lastSuccessfulFetch", 0.0) } + current.nodes.map { it.string("configurationRevision", it.string("id")) }
-                        interaction.importDestination = if (sources == interaction.importSources) "routing" else "home"
+                        interaction.importDestination = postImportTab(
+                            interaction.importSources,
+                            sourcesSnapshot(current),
+                            interaction.importRoutes,
+                            routingSnapshot(current),
+                        )
                         interaction.importing = false
                     }
                     if (interaction.reviewingEditor && result.optBoolean("saved")) {
@@ -263,9 +270,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
             catch (_: Exception) {
-                // A failed approval retains its warning and editable draft.
+                // Keep continuation flags only while an approval warning remains active.
                 withContext(Dispatchers.Main) {
-                    if (command !in listOf("approveSource", "approveResource")) { interaction.reviewingEditor = false; interaction.leaveAfterSave = null; interaction.importing = false }
+                    if (command !in listOf("approveSource", "approveResource") || repository.state.value.approval == null) {
+                        interaction.reviewingEditor = false; interaction.leaveAfterSave = null; interaction.importing = false
+                    }
                     failed()
                 }
             }
@@ -338,6 +347,7 @@ class MainActivity : ComponentActivity() {
                 withContext(Dispatchers.Main) {
                     when (importDestination(action, confirm)) {
                         ImportDestination.RESTORE -> interaction.restore = text
+                        ImportDestination.PER_APP -> interaction.perAppImport = text
                         ImportDestination.CONFIRM -> interaction.linkImport = text
                         ImportDestination.DIRECT -> interaction.incoming = text
                     }
@@ -406,12 +416,37 @@ class MainActivity : ComponentActivity() {
     // Android removes the app's data and ends its process; nothing here runs after it.
     fun resetApp() { getSystemService(ActivityManager::class.java).clearApplicationUserData() }
 
-    internal enum class ImportDestination { DIRECT, CONFIRM, RESTORE }
+    internal enum class ImportDestination { DIRECT, CONFIRM, RESTORE, PER_APP }
     companion object {
         internal fun importDestination(action: String, confirm: Boolean): ImportDestination = when {
             action == "restore" -> ImportDestination.RESTORE
+            action == "perApp" -> ImportDestination.PER_APP
             confirm -> ImportDestination.CONFIRM
             else -> ImportDestination.DIRECT
         }
+
+        internal fun sourcesSnapshot(catalog: Catalog): List<String> =
+            catalog.sources.map { it.string("id") + ":" + it.optDouble("lastSuccessfulFetch", 0.0) } +
+                catalog.nodes.map { it.string("configurationRevision", it.string("id")) }
+
+        internal fun routingSnapshot(catalog: Catalog): List<String> =
+            catalog.routes.map { route ->
+                listOf(
+                    route.string("id"),
+                    route.string("name"),
+                    route.optBoolean("enabled", true).toString(),
+                    route.optBoolean("edited").toString(),
+                    Catalog.canonical(route.mapObject("profile")),
+                    route.optDouble("nextManagedRefreshAt", 0.0).toString(),
+                ).joinToString(":")
+            } + listOf("assignments:" + Catalog.canonical(catalog.assignments))
+
+        /** Jumps to Routing only when an import changed routing profiles/assignments without changing subscriptions or servers. */
+        internal fun postImportTab(
+            beforeSources: List<String>,
+            afterSources: List<String>,
+            beforeRouting: List<String>,
+            afterRouting: List<String>,
+        ): String = if (afterSources == beforeSources && afterRouting != beforeRouting) "routing" else "home"
     }
 }

@@ -54,6 +54,8 @@
     <string name="some_settings_are_invalid_check_port">Some settings are invalid. Check port numbers, ranges, DNS addresses, and required login details.</string>
     <string name="the_connection_could_not_start_check">The connection could not start. Check the server, network, proxy ports, and routing assets, then retry.</string>
     <string name="this_profile_could_not_be_imported">This profile could not be imported. Check the complete link or configuration and try again.</string>
+    <string name="check_the_entered_value_and_try_again">Check the entered value and try again.</string>
+    <string name="check_the_entered_host_or_address">Enter valid hostnames or addresses (up to 8 fallback hosts) and try again.</string>
     <string name="this_server_has_no_encryption">This server has no encryption: no TLS, REALITY or VLESS encryption. Elarni accepts such a server only on a private network.</string>
     <string name="elarni_cannot_read_its_saved_data">Elarni cannot read its saved data on this device. Reset Elarni, then restore a backup or add your subscriptions again.</string>
     <string name="elarni_could_not_open_or_save_its">Elarni could not open or save its encrypted data. Existing data has been preserved. Restart Elarni. If this does not go away, the only way to start over is to clear Elarni\'s storage in Android Settings › Apps, which removes its servers and settings.</string>
@@ -213,6 +215,9 @@
     <string name="name">Name</string>
     <string name="rename_subscription">Rename subscription</string>
     <string name="rename_server">Rename server</string>
+    <string name="enter_a_name">Enter a name.</string>
+    <string name="name_too_long">Name must be 1,024 characters or fewer.</string>
+    <string name="name_contains_invalid_characters">Name cannot contain control characters.</string>
     <string name="close">Close</string>
     <string name="show_again">Show again</string>
     <string name="hidden_servers_2">Hidden servers</string>
@@ -504,6 +509,7 @@
     <string name="local_proxy_2_2">Local proxy</string>
     <string name="export_draft_profile">Export draft profile</string>
     <string name="load_into_draft">Load into draft</string>
+    <string name="load_from_file">Load from file</string>
     <string name="use_a_valid_android_per_app">Use a valid Android per-app profile. Other platforms are not compatible.</string>
     <string name="android_per_app_profile_json">Android per-app profile JSON</string>
     <string name="use_package_list">Use package list</string>
@@ -960,6 +966,7 @@
     <string name="routing_viewing_off">You are looking at “%1$s”. %2$s has “%3$s”, which is turned off.</string>
     <string name="routing_viewing_none">You are looking at “%1$s”. %2$s has no routing profile now.</string>
     <string name="routing_use_for">Use for %1$s</string>
+    <string name="routing_stop_using_for">Stop using for %1$s</string>
     <string name="routing_turn_on_and_use_for">Turn on and use for %1$s</string>
     <string name="routing_back_to_current">Back to current</string>
     <string name="routing_view_profile_hint">Choose a profile to see its rules</string>
@@ -1086,6 +1093,7 @@
     <string name="list_files_title">List files</string>
     <string name="reduce_routing_data_help">Applied when routing data refreshes. Keeps complete matching records and preserves originals; falls back to full files on failure.</string>
     <string name="downloaded_lists">Downloaded domain lists</string>
+    <string name="downloaded_lists_order">Downloaded domain lists order</string>
     <string name="downloaded_lists_none">None. A list from a URL adds its sites to a group.</string>
     <string name="sites_go_to">Sites go to</string>
     <string name="add_list">Add a list</string>
