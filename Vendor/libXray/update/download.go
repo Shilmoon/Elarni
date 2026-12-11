@@ -29,8 +29,9 @@ var (
 	errUnsigned = errors.New("update_unsigned")
 	// Local directory creation or staging writes can fail transiently (e.g. disk full)
 	// and must stay retryable rather than permanently refusing a valid signed release.
-	errStorage      = errors.New("assets_unavailable")
-	writeUpdateFile = os.WriteFile
+	errStorage       = errors.New("assets_unavailable")
+	writeUpdateFile  = os.WriteFile
+	removeUpdatePath = os.RemoveAll
 )
 
 // Download leaves the release's package for this install in request.Directory, beside the
@@ -115,22 +116,29 @@ func download(ctx context.Context, request Request, current string, fetch Fetch)
 	return found, nil
 }
 
-func clearDirectory(directory string) {
-	clearDirectoryExcept(directory, "")
+func clearDirectory(directory string) error {
+	return clearDirectoryExcept(directory, "")
 }
 
-func clearDirectoryExcept(directory, keep string) {
+func clearDirectoryExcept(directory, keep string) error {
 	entries, err := os.ReadDir(directory)
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
+	var firstErr error
 	for _, entry := range entries {
 		if keep != "" && entry.Name() == keep {
 			continue
 		}
-		os.RemoveAll(filepath.Join(directory, entry.Name()))
+		if err := removeUpdatePath(filepath.Join(directory, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
 }
 
 // Discard removes a download, when the release in directory can no longer be installed.
-func Discard(directory string) { clearDirectory(directory) }
+func Discard(directory string) error { return clearDirectory(directory) }

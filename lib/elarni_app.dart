@@ -245,11 +245,12 @@ class _ElarniAppState extends State<ElarniApp> {
   @override
   void initState() {
     super.initState();
-    // Windows and Linux replace themselves through the core; macOS links the
-    // page, and so does a recording build, which a release would end.
+    // Every desktop platform reads the update feed through the core; Windows
+    // and Linux also replace themselves, except recording builds.
     desktop
       ..onQuit = widget.onQuit
       ..beforeQuit = widget.quitGate?.allows
+      ..feedControl = control
       ..updateControl = widget.desktopCore && !recordingBuild ? control : null
       ..addListener(_desktopChanged);
     unawaited(desktop.load());

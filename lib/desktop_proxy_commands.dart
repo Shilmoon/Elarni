@@ -57,8 +57,22 @@ extension _ProxyCommands on DesktopProxy {
       if (url is! String || !isHttpsURL(url)) throw desktopError('invalid_url');
       return _platformRequest('openURL', {'url': url});
     }
+    if (method == 'checkUpdate') {
+      final url = arguments?['url'], held = arguments?['held'];
+      if (url is! String || !isHttpsURL(url)) throw desktopError('invalid_url');
+      if (held != null && held is! String)
+        throw desktopError('invalid_request');
+      // Through the tunnel while it is up, as the other downloads go.
+      final proxy = _tunnelFetchProxy();
+      return _native('checkUpdate', {
+        'url': url,
+        if (held is String && held.isNotEmpty) 'held': held,
+        if (proxy != null) 'proxy': proxy,
+      }, timeout: const Duration(seconds: 35));
+    }
     // Updates replace the app, not the catalog. The core checks each file.
     if (method == 'updateStatus') return _native('updateStatus', {});
+    if (method == 'discardUpdate') return _native('discardUpdate', {});
     if (method == 'fetchProxy') {
       final proxy = _tunnelFetchProxy();
       return <String, Object?>{if (proxy != null) 'proxy': proxy};

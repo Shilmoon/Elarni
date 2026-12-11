@@ -86,6 +86,40 @@ void main() {
   );
 
   // Windows and Linux write the choice into the login entry; macOS ignores it.
+  test('checkUpdate and discardUpdate forward update commands', () async {
+    reply = {
+      'version': '0.8.0',
+      'url': 'https://mirror.example/elarni/',
+      'newer': true,
+      'newerThanHeld': true,
+    };
+    expect(
+      await control.checkUpdate('https://mirror.example/feed.json'),
+      reply,
+    );
+    await control.checkUpdate('https://mirror.example/feed.json', held: '');
+    await control.checkUpdate(
+      'https://mirror.example/feed.json',
+      held: '0.7.0',
+    );
+    reply = const <String, Object?>{};
+    await control.discardUpdate();
+    expect(
+      [for (final call in calls) call.method],
+      ['checkUpdate', 'checkUpdate', 'checkUpdate', 'discardUpdate'],
+    );
+    expect(
+      [for (final call in calls) call.arguments],
+      [
+        {'url': 'https://mirror.example/feed.json'},
+        {'url': 'https://mirror.example/feed.json'},
+        {'url': 'https://mirror.example/feed.json', 'held': '0.7.0'},
+        <String, Object?>{},
+      ],
+    );
+  });
+
+  // Windows and Linux write the choice into the login entry; macOS ignores it.
   test('launch at login asks for a hidden start only when chosen', () async {
     reply = {'launchAtLoginStatus': 'enabled', 'launchHidden': true};
     expect(

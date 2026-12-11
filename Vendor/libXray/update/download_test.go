@@ -326,3 +326,42 @@ func TestDownloadStorageFailureIsRetryable(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscardReturnsDirectoryReadAndRemovalErrors(t *testing.T) {
+	// Absent directory succeeds cleanly.
+	if err := Discard(filepath.Join(t.TempDir(), "absent")); err != nil {
+		t.Fatalf("absent directory: %v", err)
+	}
+
+	// Non-directory path returns the directory-read error.
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Discard(notADir); err == nil {
+		t.Fatalf("expected error reading non-directory %q", notADir)
+	}
+
+	// Removal failure returns an error while still clearing other entries.
+	dir := t.TempDir()
+	for _, name := range []string{SumsName, SignatureName, "package.deb"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	savedRemove := removeUpdatePath
+	t.Cleanup(func() { removeUpdatePath = savedRemove })
+	removeErr := errors.New("simulated remove failure")
+	removeUpdatePath = func(path string) error {
+		if filepath.Base(path) == "package.deb" {
+			return removeErr
+		}
+		return savedRemove(path)
+	}
+	if err := Discard(dir); !errors.Is(err, removeErr) {
+		t.Fatalf("Discard removal failure: got %v, want %v", err, removeErr)
+	}
+	if left := entries(t, dir); len(left) != 1 || left[0] != "package.deb" {
+		t.Fatalf("expected only undeletable file left, got %v", left)
+	}
+}
