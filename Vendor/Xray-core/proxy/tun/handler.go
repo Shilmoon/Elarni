@@ -198,7 +198,8 @@ type tcpWritePipe struct {
 	mu        sync.Mutex
 	cond      *sync.Cond
 	queue     buf.MultiBuffer
-	queued    int64 // retained buffer capacity currently in queue
+	queued    int64       // retained buffer capacity currently in queue
+	writing   atomic.Bool // a batch taken from queue is being written; set under mu
 	waitRead  bool
 	waitWrite bool
 	closed    bool
@@ -277,9 +278,12 @@ func (p *tcpWritePipe) run() {
 		if p.waitWrite {
 			p.cond.Broadcast()
 		}
+		p.writing.Store(true)
 		p.mu.Unlock()
 
-		if err := p.writer.WriteMultiBuffer(batch); err != nil {
+		err := p.writer.WriteMultiBuffer(batch)
+		p.writing.Store(false)
+		if err != nil {
 			p.mu.Lock()
 			if p.err == nil {
 				p.err = err
@@ -372,6 +376,18 @@ func (p *tcpWritePipe) close(cancel <-chan struct{}, reset func()) (aborted bool
 	return aborted, err
 }
 
+// pending reports whether the pipe holds or is writing data that has not reached the writer yet.
+func (p *tcpWritePipe) pending() bool {
+	select {
+	case <-p.done:
+		return false
+	default:
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.queue) > 0 || p.writing.Load()
+}
+
 func (p *tcpWritePipe) abort(reset func()) {
 	p.mu.Lock()
 	p.aborted = true
@@ -436,6 +452,14 @@ func (w *TCPWriter) Close() error {
 		return nil
 	}
 	return w.CloseWrite()
+}
+
+// Draining reports whether Close would wait for queued downlink to reach the app (Elarni): the async pipe
+// holds some or is writing it, which an app with a closed receive window holds until it reads or the
+// dispatch is canceled. A Mux carrier ends such a session off the reader its other sessions share.
+func (w *TCPWriter) Draining() bool {
+	p := w.pipe.Load()
+	return p != nil && p.pending()
 }
 
 // Cancel aborts a pending async drain when the outbound is canceled (for example, by an

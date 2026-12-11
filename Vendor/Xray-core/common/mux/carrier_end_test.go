@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/bitmask"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -204,6 +205,100 @@ func TestXUDPDetachSerializesUnderSessionManagerLock(t *testing.T) {
 				if got != Active {
 					t.Fatalf("old teardown overwrote replacement XUDP status to %d, want Active", got)
 				}
+			}
+		})
+	}
+}
+
+// drainingOutput is a session's output whose end waits for what it queued to reach an app that does not read
+// (as proxy/tun's async TCPWriter on Windows).
+type drainingOutput struct {
+	entered chan string
+	release chan struct{}
+}
+
+func (w *drainingOutput) WriteMultiBuffer(mb buf.MultiBuffer) error { buf.ReleaseMulti(mb); return nil }
+func (w *drainingOutput) Draining() bool                            { return true }
+func (w *drainingOutput) Close() error                              { w.entered <- "close"; <-w.release; return nil }
+func (w *drainingOutput) Interrupt()                                { w.entered <- "interrupt"; <-w.release }
+
+// A session the server ends while its output drains ends off the carrier's reader, so the END of the next
+// session in the same buffer is read at once; the drained one still ends its output (closed, or interrupted
+// for the server's error option) before its done wakes the dispatch waiter, and leaves the manager last.
+func TestServerEndOfADrainingSessionDoesNotHoldTheReader(t *testing.T) {
+	for _, tc := range []struct {
+		option bitmask.Byte
+		want   string
+	}{
+		{0, "close"},
+		{OptionError, "interrupt"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
+			defer upReader.Interrupt()
+			downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
+			defer downWriter.Close()
+			worker, err := NewClientWorker(transport.Link{Reader: downReader, Writer: upWriter}, ClientStrategy{MaxConcurrency: 8, MaxConnection: 16})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer worker.Close()
+			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 443)}})
+			out1 := &drainingOutput{entered: make(chan string, 1), release: make(chan struct{})}
+			out2 := &endRecorder{ended: make(chan string, 1)}
+			for _, w := range []buf.Writer{out1, out2} {
+				in, _ := pipe.New(pipe.WithoutSizeLimit())
+				if !worker.Dispatch(ctx, &transport.Link{Reader: in, Writer: w}) {
+					t.Fatal("session not dispatched")
+				}
+			}
+			s1, ok := worker.sessionManager.Get(1)
+			if !ok {
+				t.Fatal("first session not found")
+			}
+
+			frame := buf.New()
+			for _, meta := range []FrameMetadata{
+				{SessionID: 1, SessionStatus: SessionStatusEnd, Option: tc.option},
+				{SessionID: 2, SessionStatus: SessionStatusEnd},
+			} {
+				if err := meta.WriteTo(frame); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := downWriter.WriteMultiBuffer(buf.MultiBuffer{frame}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case how := <-out1.entered:
+				if how != tc.want {
+					t.Fatalf("the draining session's output got %s; want %s", how, tc.want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the draining session's output was not ended")
+			}
+			if how := endedBy(t, out2); how != "close" {
+				t.Fatalf("the second session's output got %s; want close", how)
+			}
+			if s1.done.Done() {
+				t.Fatal("done woke the dispatch waiter before the output ended")
+			}
+			if _, ok := worker.sessionManager.Get(1); !ok {
+				t.Fatal("the draining session left the manager before its output ended")
+			}
+
+			close(out1.release)
+			select {
+			case <-s1.done.Wait():
+			case <-time.After(5 * time.Second):
+				t.Fatal("done did not wake after the output ended")
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for worker.sessionManager.Size() != 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("the drained session stayed in the manager")
+				}
+				time.Sleep(time.Millisecond)
 			}
 		})
 	}

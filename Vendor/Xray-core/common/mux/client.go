@@ -496,11 +496,8 @@ func (m *ClientWorker) handleStatusEnd(meta *FrameMetadata, reader *buf.Buffered
 	if s, found := m.sessionManager.Get(meta.SessionID); found {
 		// Elarni: the server ends a session with its error option when its copy of the reply failed: the
 		// reply was cut, so its output is interrupted (the app gets a reset), not closed as a reply that ended.
-		if meta.Option.Has(OptionError) {
-			s.Interrupt(false)
-		} else {
-			s.Close(false)
-		}
+		// An output that still drains ends off this reader, which the carrier's other sessions share.
+		s.endOffReader(meta.Option.Has(OptionError))
 	}
 	if meta.Option.Has(OptionData) {
 		return buf.Copy(NewStreamReader(reader), buf.Discard)

@@ -381,6 +381,62 @@ func TestTCPWriterAsyncInterruptUnblocksProducerAndResets(t *testing.T) {
 	w.finish()
 }
 
+// Draining holds only while the async pipe holds or writes data the app has not taken, so a Mux carrier
+// ends every other session on its reader as before.
+func TestTCPWriterDrainingOnlyWhileAsyncDataIsPending(t *testing.T) {
+	block, entered := make(chan struct{}), make(chan struct{}, 1)
+	dst := &recordingWriter{}
+	w := &TCPWriter{Writer: dst, Async: true}
+	defer w.finish()
+	write := func() {
+		t.Helper()
+		b := buf.New()
+		_, _ = b.Write(make([]byte, 8192))
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range tcpAsyncThreshold / 8192 {
+		write()
+		if w.Draining() {
+			t.Fatal("a synchronous write reported draining")
+		}
+	}
+	dst.mu.Lock()
+	dst.block, dst.entered = block, entered
+	dst.mu.Unlock()
+	write()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the async pipe did not write")
+	}
+	if !w.Draining() {
+		t.Fatal("a write the app holds is not draining")
+	}
+	write()
+	dst.mu.Lock()
+	dst.block, dst.entered = nil, nil
+	dst.mu.Unlock()
+	close(block)
+	deadline := time.Now().Add(2 * time.Second)
+	for w.Draining() {
+		if time.Now().After(deadline) {
+			t.Fatal("still draining after the app took everything")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w.Draining() {
+		t.Fatal("draining after Close")
+	}
+	if got := dst.written.Len(); got != tcpAsyncThreshold+2*8192 {
+		t.Fatalf("written = %d, want %d", got, tcpAsyncThreshold+2*8192)
+	}
+}
+
 func TestTCPWriterFinishCleansUpUnclosedAsyncPipe(t *testing.T) {
 	dst := &recordingWriter{}
 	w := &TCPWriter{Writer: dst, Async: true}

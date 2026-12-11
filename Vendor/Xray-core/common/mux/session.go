@@ -247,7 +247,27 @@ func (s *Session) Interrupt(locked bool) {
 	s.end(locked, true)
 }
 
+// drainingWriter is an output whose Close or Interrupt waits for what it queued to reach the app (Elarni:
+// proxy/tun's async TCPWriter on Windows, behind an app whose receive window is closed);
+// dispatcher.SizeStatWriter passes it on.
+type drainingWriter interface {
+	Draining() bool
+}
+
+// endOffReader ends s for a frame that the carrier's reader read (Elarni). A stream whose output still
+// drains ends that output on a goroutine of its own, so that the reader shared by the carrier's sessions
+// goes on to its next frame; the output still ends before s.done wakes the dispatch waiter, and s leaves
+// the manager after both. Other sessions end as in end.
+func (s *Session) endOffReader(interrupted bool) {
+	s.endWith(false, interrupted, true)
+}
+
 func (s *Session) end(locked, interrupted bool) error {
+	s.endWith(locked, interrupted, false)
+	return nil
+}
+
+func (s *Session) endWith(locked, interrupted, offReader bool) {
 	if !locked {
 		s.parent.Lock()
 	}
@@ -255,7 +275,7 @@ func (s *Session) end(locked, interrupted bool) error {
 		if !locked {
 			s.parent.Unlock()
 		}
-		return nil
+		return
 	}
 	s.closed = true
 	if s.XUDP != nil {
@@ -265,7 +285,7 @@ func (s *Session) end(locked, interrupted bool) error {
 		if !locked {
 			s.parent.Unlock()
 		}
-		return nil
+		return
 	}
 	if !locked {
 		// Release the manager lock before closing s.output (which may drain an async TUN
@@ -273,13 +293,26 @@ func (s *Session) end(locked, interrupted bool) error {
 		// and before removing the session from the manager.
 		s.parent.Unlock()
 	}
+	if offReader {
+		if d, ok := s.output.(drainingWriter); ok && d.Draining() {
+			common.Interrupt(s.input)
+			go func() {
+				s.endOutput(interrupted)
+				s.parent.Remove(false, s.ID)
+			}()
+			return
+		}
+	}
 	s.finishStreamEnd(interrupted)
 	s.parent.Remove(locked, s.ID)
-	return nil
 }
 
 func (s *Session) finishStreamEnd(interrupted bool) {
 	common.Interrupt(s.input)
+	s.endOutput(interrupted)
+}
+
+func (s *Session) endOutput(interrupted bool) {
 	if interrupted {
 		common.Interrupt(s.output)
 	} else {
