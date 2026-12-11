@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,7 +41,10 @@ func procyield(cycles uint32)
 // current version is heavily stripped to do nothing more,
 // then create a network interface, whose packets are read and written through a Wintun session
 type WindowsTun struct {
-	sync.RWMutex
+	readMu  sync.Mutex
+	_       [56]byte // separate reader and writer cache lines
+	writeMu sync.RWMutex
+	closing atomic.Bool
 
 	options  *Config
 	adapter  *wintun.Adapter
@@ -63,8 +67,17 @@ type WindowsTun struct {
 	packetsRead, packetsWritten, bytesRead, bytesWritten atomic.Int64
 }
 
-// WindowsTun implements Tun
-var _ Tun = (*WindowsTun)(nil)
+// WindowsTun implements Tun, windowSizer, and partsWriter
+var (
+	_ Tun         = (*WindowsTun)(nil)
+	_ windowSizer = (*WindowsTun)(nil)
+	_ partsWriter = (*WindowsTun)(nil)
+)
+
+const (
+	wintunRingCapacity = 0x800000 // 8 MiB ring
+	wintunTCPWindow    = 2 << 20  // 2 MiB per-connection TCP window for Wintun
+)
 
 // ErrAdapter wraps every NewTun failure: Wintun could not open or create the adapter (a device
 // installation policy or antivirus refusing it), or start its session. An embedder tells it from
@@ -117,8 +130,8 @@ func startAdapter(options *Config) (*wintun.Adapter, wintun.Session, error) {
 	if err != nil {
 		return nil, wintun.Session{}, err
 	}
-	// start the interface with ring buffer capacity of 8 MiB
-	session, err := adapter.StartSession(0x800000)
+	// start the interface with ring buffer capacity of 16 MiB
+	session, err := adapter.StartSession(wintunRingCapacity)
 	if err != nil && reused {
 		// Elarni: a parked adapter that was disabled (by the user, or with its tunnel's loss) cannot
 		// start a session; closing removes it, so a new one replaces it.
@@ -126,7 +139,7 @@ func startAdapter(options *Config) (*wintun.Adapter, wintun.Session, error) {
 		if adapter, err = open(options.Name, options.Desc); err != nil {
 			return nil, wintun.Session{}, err
 		}
-		session, err = adapter.StartSession(0x800000)
+		session, err = adapter.StartSession(wintunRingCapacity)
 	}
 	if err != nil {
 		_ = adapter.Close()
@@ -632,8 +645,11 @@ startOver:
 }
 
 func (t *WindowsTun) Close() error {
-	t.Lock()
-	defer t.Unlock()
+	t.closing.Store(true)
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	if t.closed {
 		return nil
 	}
@@ -829,37 +845,84 @@ func (t *WindowsTun) Index() (int, error) {
 	return int(row.InterfaceIndex), nil
 }
 
+// Window implements windowSizer: Wintun's ring holds far more than a 256 KiB TCP window.
+func (t *WindowsTun) Window() int32 {
+	return wintunTCPWindow
+}
+
+func (t *WindowsTun) allocateSendPacket(size int) ([]byte, error) {
+	const maxOverflowRetries = 32
+	for attempt := 0; ; attempt++ {
+		t.writeMu.RLock()
+		if t.closed || t.closing.Load() {
+			t.writeMu.RUnlock()
+			return nil, windows.ERROR_HANDLE_EOF
+		}
+		packet, err := t.session.AllocateSendPacket(size)
+		if err == nil {
+			return packet, nil
+		}
+		t.writeMu.RUnlock()
+		if !go_errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) || attempt >= maxOverflowRetries {
+			if t.diagnosticStop != nil {
+				flightrecorder.Record(flightrecorder.Event{Name: "tun_write_error", Code: probe.Code(err), Connection: t.diagnosticID})
+			}
+			return nil, err
+		}
+		if attempt < 8 {
+			procyield(30)
+		} else {
+			runtime.Gosched()
+		}
+	}
+}
+
 // WritePacket implements Tun: the two parts are copied into the ring of Wintun
 func (t *WindowsTun) WritePacket(header, payload []byte) error {
-	t.RLock()
-	defer t.RUnlock()
-	if t.closed {
-		return windows.ERROR_HANDLE_EOF
-	}
-
-	packet, err := t.session.AllocateSendPacket(len(header) + len(payload))
+	size := len(header) + len(payload)
+	packet, err := t.allocateSendPacket(size)
 	if err != nil {
-		if t.diagnosticStop != nil {
-			flightrecorder.Record(flightrecorder.Event{Name: "tun_write_error", Code: probe.Code(err), Connection: t.diagnosticID})
-		}
 		return err
 	}
 	copy(packet[copy(packet, header):], payload)
 	t.session.SendPacket(packet)
+	t.writeMu.RUnlock()
 	if t.diagnosticStop != nil {
 		t.packetsWritten.Add(1)
-		t.bytesWritten.Add(int64(len(packet)))
+		t.bytesWritten.Add(int64(size))
 	}
+	return nil
+}
 
+// WritePacketParts implements partsWriter: header and payload slices are copied directly into the Wintun ring.
+func (t *WindowsTun) WritePacketParts(header []byte, parts [][]byte) error {
+	size := len(header)
+	for _, p := range parts {
+		size += len(p)
+	}
+	packet, err := t.allocateSendPacket(size)
+	if err != nil {
+		return err
+	}
+	off := copy(packet, header)
+	for _, p := range parts {
+		off += copy(packet[off:], p)
+	}
+	t.session.SendPacket(packet)
+	t.writeMu.RUnlock()
+	if t.diagnosticStop != nil {
+		t.packetsWritten.Add(1)
+		t.bytesWritten.Add(int64(size))
+	}
 	return nil
 }
 
 // ReadPacket implements Tun: it waits until Wintun has a packet and copies it out of the ring
 func (t *WindowsTun) ReadPacket(b []byte) ([]byte, error) {
 	for {
-		t.RLock()
-		if t.closed {
-			t.RUnlock()
+		t.readMu.Lock()
+		if t.closed || t.closing.Load() {
+			t.readMu.Unlock()
 			// Elarni: the stack reads on after an error that does not say the tun is closed
 			return nil, fmt.Errorf("%w: %w", os.ErrClosed, windows.ERROR_HANDLE_EOF)
 		}
@@ -867,7 +930,7 @@ func (t *WindowsTun) ReadPacket(b []byte) ([]byte, error) {
 		if err == nil {
 			n := copy(b, packet)
 			t.session.ReleaseReceivePacket(packet)
-			t.RUnlock()
+			t.readMu.Unlock()
 			if t.diagnosticStop != nil {
 				t.packetsRead.Add(1)
 				t.bytesRead.Add(int64(n))
@@ -875,7 +938,7 @@ func (t *WindowsTun) ReadPacket(b []byte) ([]byte, error) {
 			clampGuestMSS(b[:n])
 			return b[:n], nil
 		}
-		t.RUnlock()
+		t.readMu.Unlock()
 		if !go_errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
 			if t.diagnosticStop != nil {
 				flightrecorder.Record(flightrecorder.Event{Name: "tun_read_error", Code: probe.Code(err), Connection: t.diagnosticID})
@@ -885,6 +948,9 @@ func (t *WindowsTun) ReadPacket(b []byte) ([]byte, error) {
 				err = fmt.Errorf("%w: %w", os.ErrClosed, err)
 			}
 			return nil, err
+		}
+		if t.closing.Load() {
+			return nil, fmt.Errorf("%w: %w", os.ErrClosed, windows.ERROR_HANDLE_EOF)
 		}
 		procyield(1)
 		_, _ = windows.WaitForSingleObject(t.readWait, windows.INFINITE)

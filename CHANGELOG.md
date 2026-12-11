@@ -7,6 +7,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Changed
 
 - Android's Per-app routing page now uses a three-segment mode switch with a live summary card and a single grouped list of apps, moving search, presets, and Recent connections into an Add apps bottom sheet and Package & profile tools into a top-bar menu; the Routing tab also dims the steps beneath "No routing profiles" while keeping Network routes and Apps clickable.
+- Windows VPN mode now processes uploads and downloads in parallel and batches large transfers. When one app is slow to receive the last bytes of a download, other downloads sharing the connection can still finish.
 
 ### Fixed
 

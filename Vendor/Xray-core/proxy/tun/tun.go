@@ -27,3 +27,14 @@ type segmenter interface {
 	// of it at most in one. Its checksum is that of the pseudo-header only, not inverted
 	WriteSegment(header []byte, payload [][]byte, mss int) error
 }
+
+// windowSizer is a tun whose queue holds more than the default TCP window.
+type windowSizer interface {
+	Window() int32
+}
+
+// partsWriter is a tun that writes a packet whose payload spans several slices
+// directly without assembling them into a single buffer first.
+type partsWriter interface {
+	WritePacketParts(header []byte, parts [][]byte) error
+}

@@ -66,6 +66,8 @@ type stack struct {
 	mtu int
 	// segmenter is the tun if it takes segments that are larger than its MTU
 	segmenter segmenter
+	// parts is the tun if it writes a multi-slice packet directly
+	parts partsWriter
 	// window is the window of every connection
 	window int32
 	// verify is set if the checksums of what comes are looked at
@@ -124,11 +126,19 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 		// Elarni
 		onReadFailure: options.OnReadFailure,
 	}
+	if t, ok := options.Tun.(partsWriter); ok {
+		s.parts = t
+	}
 	if t, ok := options.Tun.(segmenter); ok && t.Segments() {
 		s.segmenter = t
 		s.window = tcpLargeWindow
 	}
-	if options.Remote {
+	if t, ok := options.Tun.(windowSizer); ok {
+		if w := t.Window(); w > s.window {
+			s.window = min(w, math.MaxUint16<<tcpWindowShift)
+		}
+	}
+	if options.Remote && s.window < tcpLargeWindow {
 		s.window = tcpLargeWindow
 	}
 	for i := range s.identification {
