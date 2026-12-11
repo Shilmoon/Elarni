@@ -27,6 +27,7 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
   macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
   macos/Runner/CatalogImportPanels.swift \
+  macos/Runner/CatalogStorage.swift \
   macos/Runner/ProfileTitle.swift macos/Runner/ProbeProcess.swift \
   macos/Runner/DiagnosticLog.swift \
   macos/ElarniPacketTunnel/ProviderDebugFaults.swift \

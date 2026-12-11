@@ -23,6 +23,10 @@ final class TunnelMethodChannel {
   let observesSystem: Bool
   let loadPreferences: () async throws -> [NETunnelProviderManager]
   private let makeSubscriptions: @MainActor () throws -> SubscriptionStore
+  /// Where the catalog is kept, for a reset of what in it cannot be read again.
+  private let storageFolders: @MainActor () throws -> CatalogStorage
+  /// Why the catalog's last open failed, until one succeeds (storageStatus).
+  private(set) var storageFailure: StorageFailure?
   private var deepLinkObserver: NSObjectProtocol?
   /// The channel the app's window created, which the Shortcuts actions drive (ConnectionIntents.swift).
   static weak var shared: TunnelMethodChannel?
@@ -146,6 +150,7 @@ final class TunnelMethodChannel {
   init(messenger: FlutterBinaryMessenger, defaults: UserDefaults = .standard,
        observesSystem: Bool = true,
        makeSubscriptions: @escaping @MainActor () throws -> SubscriptionStore = { try SubscriptionStore() },
+       storageFolders: @escaping @MainActor () throws -> CatalogStorage = { try CatalogStorage.standard() },
        loadPreferences: @escaping () async throws -> [NETunnelProviderManager] = {
          try await NETunnelProviderManager.loadAllFromPreferences()
        }) {
@@ -156,6 +161,7 @@ final class TunnelMethodChannel {
     self.observesSystem = observesSystem
     self.loadPreferences = loadPreferences
     self.makeSubscriptions = makeSubscriptions
+    self.storageFolders = storageFolders
     channel = FlutterMethodChannel(name: "com.elarni/tunnel", binaryMessenger: messenger)
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(Self.flutterError("unavailable")) }
@@ -185,6 +191,11 @@ final class TunnelMethodChannel {
         break
       }
       Task { @MainActor in
+        // Why the catalog's last open failed: asking opens nothing, not even through the schedulers below.
+        if call.method == "storageStatus" {
+          return result(["code": self.storageFailure.map { $0.code as Any } ?? NSNull(),
+                         "resettable": self.storageFailure?.resettable == true])
+        }
         let checksRevision = Self.automationMutationMethods.contains(call.method)
         let revision = checksRevision ? self.automationRevision() : nil
         let readOnly = Self.readOnlyMethods.contains(call.method)
@@ -222,8 +233,10 @@ final class TunnelMethodChannel {
             }
             return result(try await self.checkUpdateFetcher(url, arguments["held"] as? String))
           }
-          // Stop must remain available even if the catalog cannot be opened.
-          let stopping = ["disconnect", "repairTunnel"].contains(call.method)
+          // Refused before it takes Stop's intent, which would stop a running tunnel.
+          if call.method == "resetStorage", !self.storageResettable() { throw RunnerTunnelError.busy }
+          // Stop, and the reset of a catalog that does not open, must remain available.
+          let stopping = ["disconnect", "repairTunnel", "resetStorage"].contains(call.method)
           let explicitStop = stopping || call.method == "restoreCatalogBackup"
           let allowsTeardown = Self.explicitTeardownMethods.contains(call.method)
           if explicitStop { self.explicitStopGeneration += 1 }
@@ -341,12 +354,14 @@ final class TunnelMethodChannel {
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
-          let intent: TunnelCommandCoordinator.Intent? = ["disconnect", "restoreCatalogBackup", "repairTunnel"].contains(call.method)
-            ? .disconnected : (call.method == "connect" ? .connected : nil)
+          let intent: TunnelCommandCoordinator.Intent? = ["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"]
+            .contains(call.method) ? .disconnected : (call.method == "connect" ? .connected : nil)
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
           try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly) {
-            if !["disconnect", "restoreCatalogBackup", "repairTunnel"].contains(call.method) { try await self.reconcileDisconnectedIntent() }
+            if !["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(call.method) {
+              try await self.reconcileDisconnectedIntent()
+            }
             switch call.method {
             case "configureAutomation":
               result(try await self.configureAutomation(Self.arguments(call)))
@@ -576,6 +591,8 @@ final class TunnelMethodChannel {
               self.scheduleMaintenance()
               await self.reclaimRoutingFiles()
               result(store.snapshot())
+            case "resetStorage":
+              result(try await self.resetStorage())
             case "repairTunnel":
               try await self.repairTunnel()
               result(["state": "disconnected"])
@@ -888,6 +905,8 @@ final class TunnelMethodChannel {
           result(Self.flutterError("fetch_failed"))
         } catch RunnerTunnelError.invalidSettings {
           result(Self.flutterError("invalid_settings"))
+        } catch let failure as StorageFailure {
+          result(Self.flutterError(failure.code))
         } catch {
           let failure = error as NSError
           result(Self.flutterError(failure.domain == NEVPNErrorDomain ? "vpn_configuration_failed" : "operation_failed"))
@@ -1380,13 +1399,52 @@ final class TunnelMethodChannel {
     return [:]
   }
 
+  /// Whether the catalog fails to open now as `storage_corrupt`, the only failure a reset sets aside.
+  @MainActor
+  func storageResettable() -> Bool {
+    (try? subscriptionStore()) == nil && storageFailure?.resettable == true
+  }
+
+  /// The desktop core's resetStorage: sets aside what cannot be read again (CatalogStorage.reset) and
+  /// starts empty. As a restore, it stops the tunnel for the catalog change, removes the saved plan and
+  /// turns recovery off, whose servers are gone; Keychain items and settings stay.
+  @MainActor
+  private func resetStorage() async throws -> [String: Any] {
+    guard storageResettable() else { throw RunnerTunnelError.busy }
+    let storage: CatalogStorage
+    do { storage = try storageFolders() } catch { throw StorageFailure(error) }
+    try await stopForCatalogChange()
+    try await removeSavedPlan()
+    try Task.checkCancellation()
+    try commands.requireReadableIntent()
+    let name = try storage.reset { _ = try self.subscriptionStore() }
+    let disabled = AutomationConfiguration()
+    let disabledData = try JSONEncoder().encode(disabled)
+    invalidateAutomation(configuration: true)
+    automationConfiguration = disabled
+    automationDefaults.set(disabledData, forKey: Self.automationKey)
+    automationUnreadable = false
+    automationPaused = false
+    automationStatus = "disabled"
+    saveEpisode()
+    await reclaimRoutingFiles()
+    return ["setAside": name != nil, "name": name.map { $0 as Any } ?? NSNull(), "state": "disconnected"]
+  }
+
   @MainActor
   func subscriptionStore() throws -> SubscriptionStore {
     if let subscriptions {
       guard !subscriptions.publicationRecoveryRequired else { throw SubscriptionError.invalidState }
       return subscriptions
     }
-    let store = try makeSubscriptions()
+    let store: SubscriptionStore
+    do { store = try makeSubscriptions() }
+    catch {
+      let failure = StorageFailure(error)
+      storageFailure = failure
+      throw failure
+    }
+    storageFailure = nil
     store.recovery = { [weak self] in
       guard let self else { return (false, []) }
       return (self.automationConfiguration.enabled, self.automationConfiguration.nodeIDs)

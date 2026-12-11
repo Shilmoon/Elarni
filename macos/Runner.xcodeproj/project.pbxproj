@@ -50,6 +50,7 @@
 		A10000000000000000000029 /* RoutingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000028 /* RoutingStore.swift */; };
 		A10000000000000000000031 /* SubscriptionFeedFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000030 /* SubscriptionFeedFetcher.swift */; };
 		A10000000000000000000033 /* CatalogImportPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000032 /* CatalogImportPanels.swift */; };
+		A10000000000000000000037 /* CatalogStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000036 /* CatalogStorage.swift */; };
 		E51100000000000000000002 /* ProbeProcess.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51100000000000000000001 /* ProbeProcess.swift */; };
 		E51100000000000000000004 /* TunnelCommandCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51100000000000000000003 /* TunnelCommandCoordinator.swift */; };
 		A10000000000000000000004 /* SubscriptionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000003 /* SubscriptionStore.swift */; };
@@ -145,6 +146,7 @@
 		A10000000000000000000028 /* RoutingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutingStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000030 /* SubscriptionFeedFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionFeedFetcher.swift; sourceTree = "<group>"; };
 		A10000000000000000000032 /* CatalogImportPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogImportPanels.swift; sourceTree = "<group>"; };
+		A10000000000000000000036 /* CatalogStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogStorage.swift; sourceTree = "<group>"; };
 		E51100000000000000000001 /* ProbeProcess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeProcess.swift; sourceTree = "<group>"; };
 		E51100000000000000000003 /* TunnelCommandCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelCommandCoordinator.swift; sourceTree = "<group>"; };
 		A10000000000000000000003 /* SubscriptionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionStore.swift; sourceTree = "<group>"; };
@@ -269,6 +271,7 @@
 				A10000000000000000000028 /* RoutingStore.swift */,
 				A10000000000000000000030 /* SubscriptionFeedFetcher.swift */,
 				A10000000000000000000032 /* CatalogImportPanels.swift */,
+				A10000000000000000000036 /* CatalogStorage.swift */,
 				E51100000000000000000001 /* ProbeProcess.swift */,
 				E51100000000000000000003 /* TunnelCommandCoordinator.swift */,
 				A10000000000000000000012 /* ProviderDebugFaults.swift */,
@@ -546,6 +549,7 @@
 				A10000000000000000000029 /* RoutingStore.swift in Sources */,
 				A10000000000000000000031 /* SubscriptionFeedFetcher.swift in Sources */,
 				A10000000000000000000033 /* CatalogImportPanels.swift in Sources */,
+				A10000000000000000000037 /* CatalogStorage.swift in Sources */,
 				E51100000000000000000002 /* ProbeProcess.swift in Sources */,
 				E51100000000000000000004 /* TunnelCommandCoordinator.swift in Sources */,
 				A10000000000000000000013 /* ProviderDebugFaults.swift in Sources */,

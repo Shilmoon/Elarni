@@ -245,15 +245,15 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<List<BackupExclusion>> exportCatalogBackup(String password);
   Future<SubscriptionSnapshot> restoreCatalogBackup(String password);
 
-  /// Desktop core only (Windows and Linux): why the saved catalog could not
-  /// be loaded, `{'code': String?, 'resettable': bool}`; the code is null
-  /// once it loads. Asking starts no load.
+  /// Windows, Linux and macOS: why the saved catalog could not be loaded,
+  /// `{'code': String?, 'resettable': bool}`; the code is null once it
+  /// loads. Asking starts no load.
   Future<Map<String, Object?>> storageStatus();
 
-  /// Desktop core only: sets a catalog that cannot be read again aside in
-  /// its folder and starts with an empty one, `{'setAside': bool, 'name':
-  /// String?, 'state': String}`. Refused (`busy`) unless [storageStatus]
-  /// says it is resettable.
+  /// Windows, Linux and macOS: sets a catalog that cannot be read again
+  /// aside in its folder and starts with an empty one, `{'setAside': bool,
+  /// 'name': String?, 'state': String}`. Refused (`busy`) unless
+  /// [storageStatus] says it is resettable.
   Future<Map<String, Object?>> resetStorage();
   Future<void> repairTunnel();
   Future<SubscriptionSnapshot> deleteSubscription(String id);

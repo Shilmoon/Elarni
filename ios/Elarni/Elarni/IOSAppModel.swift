@@ -30,6 +30,8 @@ final class IOSAppModel {
   @ObservationIgnored private var nodesCache: (revision: Int, nodes: [ServerNode]) = (-1, [])
   private(set) var busyCount = 0
   private(set) var loaded = false
+  private(set) var storageFailure: StorageFailure?
+  var storageResettable: Bool { !loaded && storageFailure?.resettable == true }
   private(set) var lastCheck: Date?
   private(set) var recoveryStatus = String(localized: "Off")
   private(set) var whitelistMode = false
@@ -54,7 +56,9 @@ final class IOSAppModel {
   var saveStatus: SaveStatus?
   @ObservationIgnored private(set) var store: SubscriptionStore?
   @ObservationIgnored private var startup: Task<Void, Never>?
+  @ObservationIgnored private let storageDirectory: URL?
   @ObservationIgnored private(set) var directory: URL?
+  @ObservationIgnored private var pathMonitorStarted = false
   @ObservationIgnored private var commands: TunnelCommandCoordinator
   @ObservationIgnored private let defaults: UserDefaults
   @ObservationIgnored private var maintenance: Task<Void, Never>?
@@ -234,14 +238,15 @@ final class IOSAppModel {
   var selected: ServerNode? { nodes.first { $0.id == selectedID } }
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
-  init() {
+  init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil) {
+    self.storageDirectory = storageDirectory
 #if DEBUG
     let args = ProcessInfo.processInfo.arguments
     if let index = args.firstIndex(of: "--ui-testing"), args.indices.contains(index + 1), UUID(uuidString: args[index + 1]) != nil {
       isolation = args[index + 1]
     }
 #endif
-    let defaults = isolation.flatMap { UserDefaults(suiteName: "elarni.ios.tests.\($0)") } ?? .standard
+    let defaults = userDefaults ?? isolation.flatMap { UserDefaults(suiteName: "elarni.ios.tests.\($0)") } ?? .standard
     self.defaults = defaults
     commands = TunnelCommandCoordinator(defaults: defaults)
     bridgeRestarts = CoreRestartBudget(defaults: defaults, now: Date().timeIntervalSince1970)
@@ -250,6 +255,25 @@ final class IOSAppModel {
     vpn.onPersistedPlan = { [weak self] plan in
       self?.rolledBackPlanDigests.remove(Self.planDigest(plan))
     }
+  }
+
+  static func defaultSecretAccess() -> SubscriptionSecretAccess {
+    var access = SubscriptionSecretAccess()
+#if targetEnvironment(simulator)
+    // Simulator has no provisioned shared Keychain. Use its app-only Keychain;
+    // device and extension builds always require the actual signed access group.
+    func localQuery(_ value: CFDictionary) -> CFDictionary {
+      let result = (value as NSDictionary).mutableCopy() as! NSMutableDictionary
+      result.removeObject(forKey: kSecAttrAccessGroup)
+      return result as CFDictionary
+    }
+    access.accessGroup = { "simulator.com.elarni.ios.shared" }
+    access.add = { SecItemAdd(localQuery($0), $1) }
+    access.copy = { SecItemCopyMatching(localQuery($0), $1) }
+    access.update = { SecItemUpdate(localQuery($0), $1) }
+    access.delete = { SecItemDelete(localQuery($0)) }
+#endif
+    return access
   }
 
   func start() async {
@@ -261,16 +285,35 @@ final class IOSAppModel {
     startup = nil
   }
 
-  private func initialize() async {
-    do {
-      let root: URL
+  private func storageRoot() throws -> URL {
+    if let storageDirectory { return storageDirectory }
 #if targetEnvironment(simulator)
-      root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        .appendingPathComponent(isolation.map { "UITests-\($0)" } ?? "Elarni", isDirectory: true)
+    return try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      .appendingPathComponent(isolation.map { "UITests-\($0)" } ?? "Elarni", isDirectory: true)
 #else
-      guard let shared = IOSPlatform.containerURL else { throw IOSPlatformError.signingRequired }
-      root = shared
+    guard let shared = IOSPlatform.containerURL else { throw IOSPlatformError.signingRequired }
+    return shared
 #endif
+  }
+
+  private func loadValidatedSettings() throws -> IOSTunnelSettings? {
+    let saved = try read(IOSTunnelSettings.self, name: "ios-settings.json")
+    let candidate = saved ?? IOSTunnelSettings()
+    // A saved list without an effective route still opens; Save and connect refuse it.
+    do { try candidate.validate(requireEffectiveRoutes: false) }
+    catch {
+      if saved != nil, error is IOSAppError || error is TunnelPlanError || error is DecodingError {
+        throw StorageFailure(code: StorageFailure.corrupt)
+      }
+      throw error
+    }
+    return saved
+  }
+
+  private func initialize() async {
+    var storageOpened = false
+    do {
+      let root = try storageRoot()
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       directory = root
       for name in ["Logs", "Diagnostics"] {
@@ -282,9 +325,8 @@ final class IOSAppModel {
       // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
       if preferences.probeMode == "activeProxy" { preferences.probeMode = "proxy" }
       recovery = AutomationPolicy(savedEpisode: try read(AutomationPolicy.Episode.self, name: "ios-recovery.json"))
-      let savedSettings = try read(IOSTunnelSettings.self, name: "ios-settings.json")
+      let savedSettings = try loadValidatedSettings()
       settings = savedSettings ?? IOSTunnelSettings()
-      try settings.validate(requireEffectiveRoutes: false)
       // The old 256 TCP / 128 UDP defaults refuse new flows, DNS queries first, under daily load.
       // Raise them once; a value the user picks afterwards is kept.
       if !defaults.bool(forKey: "ElarniSessionLimitsMigrated") {
@@ -295,23 +337,10 @@ final class IOSAppModel {
         defaults.set(true, forKey: "ElarniSessionLimitsMigrated")
       }
       let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
-      var access = SubscriptionSecretAccess()
-#if targetEnvironment(simulator)
-      // Simulator has no provisioned shared Keychain. Use its app-only Keychain;
-      // device and extension builds always require the actual signed access group.
-      func localQuery(_ value: CFDictionary) -> CFDictionary {
-        let result = (value as NSDictionary).mutableCopy() as! NSMutableDictionary
-        result.removeObject(forKey: kSecAttrAccessGroup)
-        return result as CFDictionary
-      }
-      access.accessGroup = { "simulator.com.elarni.ios.shared" }
-      access.add = { SecItemAdd(localQuery($0), $1) }
-      access.copy = { SecItemCopyMatching(localQuery($0), $1) }
-      access.update = { SecItemUpdate(localQuery($0), $1) }
-      access.delete = { SecItemDelete(localQuery($0)) }
-#endif
-      let catalog = try SubscriptionStore(directory: root, routing: routing, secretAccess: access)
+      let catalog = try SubscriptionStore(directory: root, routing: routing, secretAccess: Self.defaultSecretAccess())
       store = catalog
+      storageOpened = true
+      storageFailure = nil
       // As on macOS: other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
       // Also recover devices restored from backup without ThisDeviceOnly Keychain items, while leaving temporary
       // Keychain lock errors untouched.
@@ -361,16 +390,112 @@ final class IOSAppModel {
       reload()
       reconcileRecovery()
       loaded = true
-      for (index, monitor) in pathMonitors.enumerated() {
-        monitor.pathUpdateHandler = { [weak self] path in
-          let snapshot = PhysicalPathSnapshot(path: path)
-          Task { @MainActor in
-            self?.applyPhysicalPath(snapshot, monitorIndex: index)
+      if !pathMonitorStarted {
+        pathMonitorStarted = true
+        for (index, monitor) in pathMonitors.enumerated() {
+          monitor.pathUpdateHandler = { [weak self] path in
+            let snapshot = PhysicalPathSnapshot(path: path)
+            Task { @MainActor in
+              self?.applyPhysicalPath(snapshot, monitorIndex: index)
+            }
+          }
+          monitor.start(queue: DispatchQueue(label: "elarni.ios.path.\(index)"))
+        }
+      }
+    } catch {
+      if !storageOpened {
+        let failure = StorageFailure.classify(error)
+        storageFailure = failure
+        show(failure)
+      } else { show(error) }
+    }
+  }
+
+  private func currentStorageFailure() -> StorageFailure? {
+    do {
+      let root = try storageRoot()
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      directory = root
+      _ = try read(IOSPreferences.self, name: "ios-preferences.json")
+      _ = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
+      _ = try loadValidatedSettings()
+      let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
+      _ = try SubscriptionStore(directory: root, routing: routing, secretAccess: Self.defaultSecretAccess())
+      return nil
+    } catch {
+      return StorageFailure.classify(error)
+    }
+  }
+
+  func resetStorage() async {
+    guard storageResettable else { return }
+    if let failure = currentStorageFailure() {
+      storageFailure = failure
+      guard failure.resettable else { show(failure); return }
+    } else {
+      errorMessage = nil
+      await start()
+      return
+    }
+    probeTask?.cancel()
+    for change in tunnelChanges.values { change.cancel() }
+    var didReset = false
+    let reset = await perform(intent: .disconnected) {
+      guard self.storageResettable else { return }
+      if let failure = self.currentStorageFailure() {
+        self.storageFailure = failure
+        guard failure.resettable else { throw failure }
+      } else {
+        self.errorMessage = nil
+        await self.initialize()
+        return
+      }
+      do {
+        let root: URL
+        do { root = try self.storageRoot() } catch { throw StorageFailure.classify(error) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        self.directory = root
+        if self.vpn.manager == nil || self.vpn.duplicateManagers { try await self.vpn.load() }
+        try await self.vpn.disconnect()
+        try await self.vpn.clearSavedPlan()
+        try Task.checkCancellation()
+        try self.commands.requireReadableIntent()
+        let storage = CatalogStorage(directory: root, routingDirectory: root.appendingPathComponent("Routing", isDirectory: true))
+        let checks: [(String, () throws -> Void)] = [
+          ("ios-preferences.json", { _ = try self.read(IOSPreferences.self, name: "ios-preferences.json") }),
+          ("ios-recovery.json", { _ = try self.read(AutomationPolicy.Episode.self, name: "ios-recovery.json") }),
+          ("ios-settings.json", { _ = try self.loadValidatedSettings() }),
+        ]
+        for (name, check) in checks {
+          do { try check() }
+          catch {
+            let failure = StorageFailure.classify(error)
+            guard failure.resettable else { throw failure }
+            _ = try storage.setAside(root.appendingPathComponent(name))
           }
         }
-        monitor.start(queue: DispatchQueue(label: "elarni.ios.path.\(index)"))
+        _ = try storage.reset {
+          let routing = try RoutingStore(directory: storage.routingDirectory)
+          _ = try SubscriptionStore(directory: storage.directory, routing: routing, secretAccess: Self.defaultSecretAccess())
+        }
+        if var prefs = try self.read(IOSPreferences.self, name: "ios-preferences.json"), prefs.automation != AutomationConfiguration() {
+          prefs.automation = AutomationConfiguration()
+          try self.write(prefs, name: "ios-preferences.json")
+        }
+        self.recovery.stop()
+        self.recoveryStatus = String(localized: "Off")
+        try self.saveEpisode()
+        self.errorMessage = nil
+        didReset = true
+        await self.initialize()
+      } catch let failure as StorageFailure {
+        self.storageFailure = failure
+        throw failure
       }
-    } catch { show(error) }
+    }
+    if reset && didReset && loaded {
+      notice = String(localized: "Elarni was reset. Restore a backup or add a subscription.")
+    }
   }
 
   func setForeground(_ active: Bool) {
@@ -2569,6 +2694,8 @@ final class IOSAppModel {
   /// Codes from ConnectionSupportSnapshot's allowlist; messages never leave the device.
   private static func issueCode(_ error: Error) -> String {
     switch error {
+    case let failure as StorageFailure: failure.code
+    case TunnelCommandCoordinator.Failure.unreadableIntent: "connection_intent_unreadable"
     case let failure as IOSProbeFailure: failure.receivedHTTP || failure.code == "target_dns_failed" ? "check_target_failed" : "check_failed"
     case IOSAppError.providerUnavailable: "provider_unavailable"
     case IOSAppError.cleanupFailed: "disconnect_unconfirmed"
@@ -2581,6 +2708,11 @@ final class IOSAppModel {
   }
 
   private func describe(_ error: Error) -> String {
+    if let failure = error as? StorageFailure {
+      return failure.resettable
+        ? String(localized: "Elarni’s saved data on this device can no longer be read. Reset Elarni in Settings › Backup and repair, then restore a backup or add your subscriptions again.")
+        : String(localized: "Elarni could not read its saved data on this device. Reopen the app or check available storage, then try again.")
+    }
     if let error = error as? SubscriptionError {
       switch error {
       case .keychainFailure: return String(localized: "Secure storage is unavailable. Use a correctly signed build and reopen the app.")

@@ -47,11 +47,11 @@ extension _HomeController on _ElarniHomeState {
       _listenerSaid = null;
   }
 
-  /// Whether [error] says the desktop core's catalog could not be read or
-  /// saved; then the core is asked why, which words the message.
+  /// Whether [error] says the saved catalog could not be read or saved; then
+  /// the backend (the desktop core, or macOS's own) is asked why, which words
+  /// the message.
   bool _storageFailed(Object error) {
-    if (!widget.desktopCore ||
-        error is! PlatformException ||
+    if (error is! PlatformException ||
         supportIssueCode(error.code) != 'storage_unavailable')
       return false;
     _checkStorage(error.code);
@@ -60,17 +60,15 @@ extension _HomeController on _ElarniHomeState {
 
   // Each failed load asks once, not once per page it failed for.
   void _checkStorage([String? failed]) {
-    if (!widget.desktopCore) return;
     _storageCheck ??= _refreshStorage(
       failed: failed,
     ).whenComplete(() => _storageCheck = null);
   }
 
-  /// Asks the desktop core why its catalog did not load, shows that failure's
+  /// Asks the backend why its catalog did not load, shows that failure's
   /// text, with Reset where it applies, and returns its code; null once the
   /// catalog loads. [failed] is the code a command just failed with.
   Future<String?> _refreshStorage({String? failed}) async {
-    if (!widget.desktopCore) return null;
     var status = const <String, Object?>{};
     try {
       status = await widget.tunnelControl.storageStatus();
@@ -92,7 +90,7 @@ extension _HomeController on _ElarniHomeState {
     return code;
   }
 
-  // The core keeps the unreadable file beside the new, empty catalog.
+  // The backend keeps the unreadable file beside the new, empty catalog.
   Future<void> _resetStorage() async {
     if (_busy) return;
     final confirmed = await _showEditorDialog<bool>(
