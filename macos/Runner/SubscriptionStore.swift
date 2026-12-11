@@ -2196,6 +2196,7 @@ final class SubscriptionStore {
     var record = found
     let old = record.nodes[position]
     guard record.metadata?.hideURL != true else { throw NodeConfigRefusal.sharingDisabled }
+    guard record.isLocal == true || record.metadata?.hideURL != nil else { throw NodeConfigRefusal.refreshRequired }
     guard old.format == "xrayProfile", content.utf8.count <= Self.maxFeedBytes else { throw NodeConfigRefusal.unsupportedProfile }
     let parsed: [ParsedNode]
     do { parsed = try parseImport(Data(content.utf8)).nodes }
