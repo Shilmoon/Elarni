@@ -62,6 +62,9 @@ type WindowsTun struct {
 	closed   bool
 	started  bool // a failed start gets a fresh adapter next time (Elarni)
 
+	beforeStartDone   bool // beforeStart hook ran for this adapter start (Elarni)
+	beforeStartFailed bool // beforeStart hook rejected start before routes/DNS ran (Elarni)
+
 	diagnosticID                                         uint64
 	diagnosticStop                                       chan struct{}
 	packetsRead, packetsWritten, bytesRead, bytesWritten atomic.Int64
@@ -83,6 +86,26 @@ const (
 // installation policy or antivirus refusing it), or start its session. An embedder tells it from
 // the core's other start failures by it (Elarni).
 var ErrAdapter = go_errors.New("wintun adapter failed")
+
+var beforeStartHook struct {
+	sync.Mutex
+	fn func(luid uint64) error
+}
+
+// SetBeforeStart registers a hook called once by WindowsTun.Start with the adapter LUID
+// before any routes, IP addresses, DNS settings, or DNS cache flushes take effect (Elarni).
+func SetBeforeStart(fn func(luid uint64) error) {
+	beforeStartHook.Lock()
+	beforeStartHook.fn = fn
+	beforeStartHook.Unlock()
+}
+
+// BeforeStart returns the currently registered pre-start hook, if any (Elarni).
+func BeforeStart() func(luid uint64) error {
+	beforeStartHook.Lock()
+	defer beforeStartHook.Unlock()
+	return beforeStartHook.fn
+}
 
 // NewTun creates a Wintun interface with the given name. Should a Wintun
 // interface with the same name exist, it tried to be reused.
@@ -408,6 +431,17 @@ func (t *WindowsTun) Start() (err error) {
 		return true
 	}
 
+	if !t.beforeStartDone {
+		if fn := BeforeStart(); fn != nil {
+			if err = fn(uint64(t.luid)); err != nil {
+				t.beforeStartFailed = true
+				return err
+			}
+		}
+		t.beforeStartFailed = false
+		t.beforeStartDone = true
+	}
+
 	var retryTimes int
 	var firstErr error
 startOver:
@@ -703,7 +737,7 @@ func (t *WindowsTun) Close() error {
 		<-t.skipDone
 	}
 	internet.SkipDNSServers(nil)
-	if len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0 {
+	if !t.beforeStartFailed && (len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0) {
 		_ = windowsDNSFlusher.flushSync()
 	}
 	if t.adapter != nil && (!t.started || flushed != nil || t.park() != nil) {
