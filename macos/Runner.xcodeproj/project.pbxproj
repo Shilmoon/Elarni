@@ -120,7 +120,7 @@
 		333000ED22D3DE5D00554162 /* Warnings.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Warnings.xcconfig; sourceTree = "<group>"; };
 		335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GeneratedPluginRegistrant.swift; sourceTree = "<group>"; };
 		33CC10ED2044A3C60003C045 /* Elarni.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Elarni.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		D10913010000000000000002 /* DiagnosticLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/DiagnosticLog.swift; sourceTree = "<group>"; };
+		D10913010000000000000002 /* DiagnosticLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticLog.swift; sourceTree = "<group>"; };
 		33CC10F02044A3C60003C045 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		33CC10F22044A3C60003C045 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = Runner/Assets.xcassets; sourceTree = "<group>"; };
 		33CC10F52044A3C60003C045 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.xib; name = Base; path = Base.lproj/MainMenu.xib; sourceTree = "<group>"; };
@@ -612,7 +612,6 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = D6T4QS5TP8;
 				FRAMEWORK_SEARCH_PATHS = ("$(inherited)", "$(BUILT_PRODUCTS_DIR)", );
-				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/../.build/libxray-macos-arm64$(ELARNI_DIAGNOSTICS_SUFFIX)";
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@loader_path/../Frameworks", "@executable_path/../Frameworks", );
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
@@ -690,7 +689,12 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/../.build/rust-macos/current/libelarni_domain.a",
+				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				SWIFT_OBJC_BRIDGING_HEADER = Runner/ElarniRunnerBridge.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Profile;
@@ -820,7 +824,6 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				DEVELOPMENT_TEAM = D6T4QS5TP8;
-				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/../.build/libxray-macos-arm64$(ELARNI_DIAGNOSTICS_SUFFIX)";
 				INFOPLIST_FILE = Runner/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -829,12 +832,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"$(PROJECT_DIR)/../.build/libxray-macos-arm64$(ELARNI_DIAGNOSTICS_SUFFIX)/libXray.a",
 					"$(PROJECT_DIR)/../.build/rust-macos/current/libelarni_domain.a",
-					"$(PROJECT_DIR)/../.build/rust-macos/current/libelarni_shadowquic.a",
-					"-lresolv",
-					"-framework",
-					SystemConfiguration,
 				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_OBJC_BRIDGING_HEADER = Runner/ElarniRunnerBridge.h;
@@ -856,7 +854,6 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				DEVELOPMENT_TEAM = D6T4QS5TP8;
-				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/../.build/libxray-macos-arm64$(ELARNI_DIAGNOSTICS_SUFFIX)";
 				INFOPLIST_FILE = Runner/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -865,12 +862,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"$(PROJECT_DIR)/../.build/libxray-macos-arm64$(ELARNI_DIAGNOSTICS_SUFFIX)/libXray.a",
 					"$(PROJECT_DIR)/../.build/rust-macos/current/libelarni_domain.a",
-					"$(PROJECT_DIR)/../.build/rust-macos/current/libelarni_shadowquic.a",
-					"-lresolv",
-					"-framework",
-					SystemConfiguration,
 				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_OBJC_BRIDGING_HEADER = Runner/ElarniRunnerBridge.h;

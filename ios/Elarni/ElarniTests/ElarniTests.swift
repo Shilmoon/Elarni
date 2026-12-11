@@ -16,7 +16,7 @@ final class ElarniTests: XCTestCase {
     let fixture = try CatalogFixture()
     defer { fixture.remove() }
     let store = try fixture.store()
-    let source = try store.registerProfiles("socks://127.0.0.1:1080#Fixture")
+    let source = try await store.registerProfiles("socks://127.0.0.1:1080#Fixture")
     let result = try await store.refresh(id: source)
     XCTAssertNil(result.warning)
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
@@ -31,11 +31,14 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual((saved.first?["nodes"] as? [[String: Any]])?.first?["favorite"] as? Bool, true)
   }
 
-  func testMalformedImportDoesNotCreateGroup() throws {
+  func testMalformedImportDoesNotCreateGroup() async throws {
     let fixture = try CatalogFixture()
     defer { fixture.remove() }
     let store = try fixture.store()
-    XCTAssertThrowsError(try store.registerProfiles("not a configuration"))
+    do {
+      _ = try await store.registerProfiles("not a configuration")
+      XCTFail("A malformed import must be refused")
+    } catch {}
     XCTAssertEqual((store.snapshot()["subscriptions"] as? [[String: Any]])?.count, 0)
   }
 
@@ -43,7 +46,7 @@ final class ElarniTests: XCTestCase {
     let fixture = try CatalogFixture()
     defer { fixture.remove() }
     let store = try fixture.store()
-    let source = try store.registerProfiles("tuic://00000000-0000-4000-8000-000000000001:p%40ss%3A%E2%9C%93@[::1]:443?sni=tuic.example&udp_relay_mode=quic#TUIC%20fixture")
+    let source = try await store.registerProfiles("tuic://00000000-0000-4000-8000-000000000001:p%40ss%3A%E2%9C%93@[::1]:443?sni=tuic.example&udp_relay_mode=quic#TUIC%20fixture")
     let refreshed = try await store.refresh(id: source)
     XCTAssertNil(refreshed.warning)
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
@@ -267,7 +270,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(decoded, text)
     let fixture = try CatalogFixture(); defer { fixture.remove() }
     let store = try fixture.store()
-    let id = try store.registerProfiles(decoded)
+    let id = try await store.registerProfiles(decoded)
     _ = try await store.refresh(id: id)
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
     XCTAssertEqual((groups.first?["nodes"] as? [[String: Any]])?.first?["name"] as? String, "QR Fixture")
@@ -303,7 +306,7 @@ final class ElarniTests: XCTestCase {
   func testEncryptedBackupRestoresSelectionRoutingAndCredentials() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }
     let store = try fixture.store()
-    let source = try store.registerProfiles("socks://test-user:test-password@127.0.0.1:1080#Backup")
+    let source = try await store.registerProfiles("socks://test-user:test-password@127.0.0.1:1080#Backup")
     _ = try await store.refresh(id: source)
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
     let node = try XCTUnwrap((groups.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String)
@@ -323,7 +326,7 @@ final class ElarniTests: XCTestCase {
       XCTFail("A wrong password must not open the catalog")
     } catch { XCTAssertEqual(store.selectedNodeID(), node) }
     let opened = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": password])
-    _ = try store.beginBackupRestore(XCTUnwrap(opened["catalog"] as? [String: Any]))
+    _ = try await store.beginBackupRestore(XCTUnwrap(opened["catalog"] as? [String: Any]))
     try store.finishBackupRestore()
     let restored = try fixture.store()
     let restoredNode = try XCTUnwrap(restored.selectedNodeID())

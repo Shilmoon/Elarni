@@ -108,6 +108,8 @@ final class SubscriptionStore {
   static let noShareLinkSuffix = " has no share link. Share it from its own page."
 
   private var catalog: SubscriptionCatalog
+  // A join or restore must not replace edits saved while the helper was running.
+  private var catalogRevision: UInt64 = 0
   private let catalogURL: URL
   private var refreshTasks: [String: [(id: UUID, task: Task<SubscriptionOperationResult, Error>)]] = [:]
   private var refreshGenerations: [String: UUID] = [:]
@@ -126,6 +128,13 @@ final class SubscriptionStore {
   /// Recovery's state: whether it is on and its list, in order. A refresh that removes the selected server
   /// hands over in that order (D-5).
   var recovery: () -> (enabled: Bool, nodeIDs: [String]) = { (false, []) }
+#if !os(iOS)
+  /// Answers an operation's per-server core requests in one `elarni-core` launch off the main actor; checks wrap it
+  /// to hold or count the work.
+  var invokeCore: @Sendable ([SubscriptionFeedFetcher.CoreRequest]) async throws -> [[String: Any]?] = { requests in
+    try await SubscriptionFeedFetcher.invokeEnvelopes(requests)
+  }
+#endif
   var publishRefresh: ((RefreshCandidate) async throws -> Void)?
   var compilePreview: (([String: Any], [String: Any]?, String?) throws -> [String: Any])?
   var previewContext: () -> String = { "" }
@@ -258,7 +267,11 @@ final class SubscriptionStore {
       name: input.name.flatMap(usableDisplayText))
   }
 
-  func registerProfiles(_ content: String) throws -> String {
+  private func joinIndex() -> Int? {
+    catalog.subscriptions.firstIndex(where: { $0.isLocal == true && $0.metadata?.hideURL != true })
+  }
+
+  func registerProfiles(_ content: String) async throws -> String {
     let input = try normalizeClientInput(content)
     let text = input.text
     // The core tells a subscription from a proxy link, as on every platform: an http(s) URL is an HTTP
@@ -268,13 +281,14 @@ final class SubscriptionStore {
     }
     let data = Data(text.utf8)
     guard data.count <= Self.maxFeedBytes else { throw SubscriptionError.feedTooLarge }
-    let imported = try parseImport(data)
+    let imported = try await importProfiles(data)
     // Local imports join one group and skip servers it already has or repeats. Its
     // source becomes the current server list, which the caller's refresh publishes.
     // Hidden sharing applies to a whole group, so hidden imports keep their own.
     guard !imported.hideURL else { return try registerSource(data, local: true) }
     guard transaction == nil, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
-    let index = catalog.subscriptions.firstIndex(where: { $0.isLocal == true && $0.metadata?.hideURL != true })
+    let index = joinIndex()
+    let revision = catalogRevision
     var known = Set<String>()
     var nodes: [[String: Any]] = try (index.map { catalog.subscriptions[$0].nodes } ?? []).map { node in
       let stored = try readSecret(ref: node.outboundRef)
@@ -292,7 +306,14 @@ final class SubscriptionStore {
     if index == nil && nodes.count == imported.nodes.count { return try registerSource(data, local: true) }
     // The refresh reads every server back as a restore does; one it would refuse must not cost the group its
     // current source, which the join replaces.
-    _ = try nodes.map(parseBackupNode)
+    for result in try await parseBackupNodes(nodes) { _ = try result.get() }
+    guard transaction == nil, !runtimeReconciliationRequired, catalogRevision == revision else {
+      throw SubscriptionError.invalidState
+    }
+    return try joinSource(nodes, imported: imported, into: index)
+  }
+
+  private func joinSource(_ nodes: [[String: Any]], imported: ParsedImport, into index: Int?) throws -> String {
     let source = try JSONSerialization.data(withJSONObject: ["elarniLocalNodes": nodes,
       "elarniDirectives": imported.directives,
       // What this import left out, which the group's page counts as a subscription's does.
@@ -300,6 +321,8 @@ final class SubscriptionStore {
     guard source.count <= Self.maxFeedBytes else { throw SubscriptionError.feedTooLarge }
     guard let index else { return try registerSource(source, local: true) }
     let group = catalog.subscriptions[index]
+    // A refresh awaiting publication still owns this source reference.
+    guard refreshGenerations[group.id] == nil else { throw SubscriptionError.invalidState }
     let ref = "subscription.\(group.id).source.\(UUID().uuidString.lowercased())"
     try storeSecret(source, ref: ref)
     catalog.subscriptions[index].sourceRef = ref
@@ -433,19 +456,22 @@ final class SubscriptionStore {
         options: (catalog.subscriptions[initialIndex].fetchOptions ?? [:]).filter { $0.key != "refreshHours" }
       )
       }
-      let index = try requireRefresh(id, generation)
+      let fetchedIndex = try requireRefresh(id, generation)
       let imported: ImportedFeed
-      if catalog.subscriptions[index].isLocal == true,
+      if catalog.subscriptions[fetchedIndex].isLocal == true,
          let container = try? JSONSerialization.jsonObject(with: fetched.data) as? [String: Any],
          let nodes = container["elarniLocalNodes"] as? [[String: Any]] {
         // shortcut: a joined local import forgets the provider DNS notice; carry it in the container if local groups need it.
-        imported = ImportedFeed(nodes: try nodes.map(parseBackupNode), directives: container["elarniDirectives"] as? [String] ?? [],
+        imported = ImportedFeed(nodes: try await parseBackupNodes(nodes).map { try $0.get() },
+          directives: container["elarniDirectives"] as? [String] ?? [],
           importSkippedCount: container["elarniSkippedCount"] as? Int ?? 0,
           importSkippedKinds: (container["elarniSkippedKinds"] as? String ?? "").components(separatedBy: ", ").filter { !$0.isEmpty })
       } else {
         // The core reads what the provider said from the headers (a local source has none) and the body.
-        imported = try readImport(fetched.data, sourceURL: migrationSource, headers: fetched.headers)
+        imported = try await readImport(fetched.data, sourceURL: migrationSource, headers: fetched.headers)
       }
+      // The core's work suspended the refresh; it goes on only while it is still the current one.
+      let index = try requireRefresh(id, generation)
       let old = catalog.subscriptions[index]
       var metadata: ProviderMetadata
       if let provider = imported.provider {
@@ -1343,10 +1369,19 @@ final class SubscriptionStore {
 
   func telegramURL(nodeID: String) throws -> URL {
     guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }),
-          node.format == "telegram",
-          let payload = try JSONSerialization.jsonObject(with: readSecret(ref: node.outboundRef)) as? [String: String],
+          node.format == "telegram" else { throw SubscriptionError.invalidFeed }
+    let value = try telegramLink(node)
+    return try checkedTelegramURL(value, parseImport(Data(value.utf8)).nodes)
+  }
+
+  private func telegramLink(_ node: SubscriptionNode) throws -> String {
+    guard let payload = try JSONSerialization.jsonObject(with: readSecret(ref: node.outboundRef)) as? [String: String],
           let value = payload["url"] else { throw SubscriptionError.invalidFeed }
-    let checked = try parseImport(Data(value.utf8)).nodes
+    return value
+  }
+
+  /// A stored Telegram link the core still reads as one Telegram proxy.
+  private func checkedTelegramURL(_ value: String, _ checked: [ParsedNode]) throws -> URL {
     guard checked.count == 1, checked[0].format == "telegram", let url = URL(string: value) else { throw SubscriptionError.invalidURL }
     return url
   }
@@ -1382,14 +1417,105 @@ final class SubscriptionStore {
     return try outbound(nodeID: nodeID)
   }
 
-  /// Share links for servers of a local group, which has no subscription link, in group order.
-  func shareLinks(subscriptionID: String, nodeIDs: [String]) throws -> String {
+  /// A selected server on its way to a share link: its Telegram link or Xray JSON for the core to check or
+  /// convert, a refusal, or what failed reading it.
+  private enum ShareItem {
+    case telegram(String)
+    case convert(json: String, refusalMessage: String)
+    case refuse(String)
+    case failure(Error)
+  }
+
+  /// Reads the selected servers of a local group in group order; the core then answers them all at once.
+  private func shareItems(subscriptionID: String, nodeIDs: [String]) throws -> [ShareItem] {
     guard let record = catalog.subscriptions.first(where: { $0.id == subscriptionID }), record.isLocal == true else { throw SubscriptionError.notFound }
     guard record.metadata?.hideURL != true else { throw SubscriptionError.incompatibleProfile(Self.sharingDisabledMessage) }
-    let links = try record.nodes.filter { nodeIDs.contains($0.id) }.map(shareLink)
-    guard !links.isEmpty else { throw SubscriptionError.notFound }
+    let selected = record.nodes.filter { nodeIDs.contains($0.id) }
+    guard !selected.isEmpty else { throw SubscriptionError.notFound }
+    return selected.map { node in
+      do {
+        if node.format == "telegram" { return .telegram(try telegramLink(node)) }
+        let message = node.displayName + Self.noShareLinkSuffix
+        var config = try outbound(nodeID: node.id)
+        if node.format == "xrayProfile" {
+          guard let outbounds = config["outbounds"] as? [[String: Any]], outbounds.count == 1 else { return .refuse(message) }
+          config = outbounds[0]
+        }
+        // The link takes its name from the outbound tag.
+        config["tag"] = node.displayName
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: ["outbounds": [config]]), as: UTF8.self)
+        return .convert(json: json, refusalMessage: message)
+      } catch { return .failure(error) }
+    }
+  }
+
+  private func shareRequests(_ items: [ShareItem]) throws -> [SubscriptionFeedFetcher.CoreRequest] {
+    try items.compactMap { item in
+      switch item {
+      case .telegram(let value): return try importRequest(Data(value.utf8))
+      case .convert(let json, _):
+        return SubscriptionFeedFetcher.CoreRequest(method: "convertXrayJsonToShareLinks", payload: ["xrayJson": json])
+      case .refuse, .failure: return nil
+      }
+    }
+  }
+
+  /// The links in group order. As when each server was read in turn, a server that could not be read or a Telegram
+  /// link the core no longer accepts fails the share first; then the first server without a link refuses it.
+  private func shareText(_ items: [ShareItem], replies: [[String: Any]?]) throws -> String {
+    var replies = replies.makeIterator()
+    var answers: [(item: ShareItem, reply: [String: Any]?)] = []
+    for item in items {
+      switch item {
+      case .telegram, .convert: answers.append((item, replies.next() ?? nil))
+      case .refuse, .failure: answers.append((item, nil))
+      }
+    }
+    var telegram: [Int: String] = [:]
+    for (index, answer) in answers.enumerated() {
+      switch answer.item {
+      case .failure(let error): throw error
+      case .telegram(let value):
+        telegram[index] = try checkedTelegramURL(value, summary(importedFeed(answer.reply)).nodes).absoluteString
+      case .convert, .refuse: continue
+      }
+    }
+    var links: [String] = []
+    links.reserveCapacity(answers.count)
+    for (index, answer) in answers.enumerated() {
+      switch answer.item {
+      case .telegram: links.append(telegram[index]!)
+      case .refuse(let message): throw SubscriptionError.incompatibleProfile(message)
+      case .convert(_, let refusalMessage):
+        // An outbound whose link would lose settings comes back as the JSON it was given.
+        guard let reply = answer.reply, reply["success"] as? Bool == true,
+              let converted = (reply["data"] as? [String: Any])?["links"] as? String,
+              !converted.hasPrefix("{") else { throw SubscriptionError.incompatibleProfile(refusalMessage) }
+        links.append(converted)
+      case .failure: continue
+      }
+    }
     return links.joined(separator: "\n")
   }
+
+#if os(iOS)
+  /// Share links for servers of a local group, which has no subscription link, in group order.
+  func shareLinks(subscriptionID: String, nodeIDs: [String]) throws -> String {
+    let items = try shareItems(subscriptionID: subscriptionID, nodeIDs: nodeIDs)
+    let replies = try shareRequests(items).map { $0.envelopeNow() }
+    return try shareText(items, replies: replies)
+  }
+#else
+  /// Share links for servers of a local group, which has no subscription link, in group order. The servers are read
+  /// on the main actor; the core checks and converts them all in one launch off it.
+  func shareLinks(subscriptionID: String, nodeIDs: [String]) async throws -> String {
+    let items = try shareItems(subscriptionID: subscriptionID, nodeIDs: nodeIDs)
+    let requests = try shareRequests(items)
+    var replies: [[String: Any]?] = []
+    if !requests.isEmpty { replies = try await coreReplies(requests) }
+    return try shareText(items, replies: replies)
+  }
+#endif
 
   /// Servers of a group that have a share link: a profile with several outbounds has none,
   /// nor do protocols libXray share/generate_share.go writes no link for, such as WireGuard.
@@ -1401,23 +1527,6 @@ final class SubscriptionStore {
       guard outbounds.count == 1 else { return false }
       return ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic"].contains(outbounds[0]["protocol"] as? String ?? "")
     }.map(\.id) ?? [])
-  }
-
-  private func shareLink(_ node: SubscriptionNode) throws -> String {
-    if node.format == "telegram" { return try telegramURL(nodeID: node.id).absoluteString }
-    let none = SubscriptionError.incompatibleProfile(node.displayName + Self.noShareLinkSuffix)
-    var config = try outbound(nodeID: node.id)
-    if node.format == "xrayProfile" {
-      guard let outbounds = config["outbounds"] as? [[String: Any]], outbounds.count == 1 else { throw none }
-      config = outbounds[0]
-    }
-    // The link takes its name from the outbound tag.
-    config["tag"] = node.displayName
-    let json = String(decoding: try JSONSerialization.data(withJSONObject: ["outbounds": [config]]), as: UTF8.self)
-    // An outbound whose link would lose settings comes back as the JSON it was given.
-    guard let links = (try? SubscriptionFeedFetcher.invoke("convertXrayJsonToShareLinks", ["xrayJson": json]))?["links"] as? String,
-          !links.hasPrefix("{") else { throw none }
-    return links
   }
 
   /// The backup `document`, without the subscriptions a backup may not hold, which `excluded` names with the reason: their
@@ -1478,35 +1587,65 @@ final class SubscriptionStore {
     return value
   }
 
-  private func parseBackupNode(_ node: [String: Any]) throws -> ParsedNode {
-    guard let config = node["config"] as? [String: Any], let format = node["format"] as? String,
-          let name = node["name"] as? String else { throw SubscriptionError.invalidFeed }
-    let content = format == "telegram" ? Data((config["url"] as? String ?? "").utf8) :
-      try JSONSerialization.data(withJSONObject: config)
-    let parsed = try parseImport(content).nodes
-    guard parsed.count == 1 else { throw SubscriptionError.invalidFeed }
-    var result = ParsedNode(name: try storedName(name), protocolName: parsed[0].protocolName,
-      transport: parsed[0].transport, security: parsed[0].security, outbound: parsed[0].outbound,
-      format: parsed[0].format, groups: parsed[0].groups, serverRouting: parsed[0].serverRouting)
-    let choices = node["groupOverrides"] as? [String: String] ?? [:]
-    guard choices.allSatisfy({ name, choice in result.groups?.contains(where: { $0.name == name && $0.options.contains(choice) }) == true }) else {
-      throw SubscriptionError.invalidFeed
+  /// Backup-shaped servers read back as a restore reads them, each result at its server's place. The core reads them
+  /// all together, so a group of hundreds starts one helper on the Mac.
+  private func parseBackupNodes(_ nodes: [[String: Any]]) async throws -> [Result<ParsedNode, Error>] {
+    var requests: [SubscriptionFeedFetcher.CoreRequest] = []
+    let prepared: [Result<(name: String, choices: [String: String]), Error>] = nodes.map { node in
+      Result {
+        guard let config = node["config"] as? [String: Any], let format = node["format"] as? String,
+              let name = node["name"] as? String else { throw SubscriptionError.invalidFeed }
+        let content = format == "telegram" ? Data((config["url"] as? String ?? "").utf8) :
+          try JSONSerialization.data(withJSONObject: config)
+        requests.append(try importRequest(content))
+        return (name, node["groupOverrides"] as? [String: String] ?? [:])
+      }
     }
-    if !choices.isEmpty { result = try applyingGroups(result, selections: choices) }
-    return result
+    var replies: [[String: Any]?] = []
+    if !requests.isEmpty { replies = try await coreReplies(requests) }
+    var next = replies.makeIterator()
+    return prepared.map { item in
+      Result {
+        let (name, choices) = try item.get()
+        let parsed = try summary(importedFeed(next.next() ?? nil)).nodes
+        guard parsed.count == 1 else { throw SubscriptionError.invalidFeed }
+        var result = ParsedNode(name: try storedName(name), protocolName: parsed[0].protocolName,
+          transport: parsed[0].transport, security: parsed[0].security, outbound: parsed[0].outbound,
+          format: parsed[0].format, groups: parsed[0].groups, serverRouting: parsed[0].serverRouting)
+        guard choices.allSatisfy({ name, choice in result.groups?.contains(where: { $0.name == name && $0.options.contains(choice) }) == true }) else {
+          throw SubscriptionError.invalidFeed
+        }
+        if !choices.isEmpty { result = try applyingGroups(result, selections: choices) }
+        return result
+      }
+    }
   }
 
   // The existing durable journal covers both catalog files. All restored IDs
   // and secret references are fresh, so trust decisions cannot carry across.
   /// [perAppServerIDs] are the servers per-app targets name; one the backup holds under another ID is
   /// found again by its configuration.
-  func beginBackupRestore(_ payload: [String: Any], perAppServerIDs: Set<String> = []) throws -> [String: Any] {
+  func beginBackupRestore(_ payload: [String: Any], perAppServerIDs: Set<String> = []) async throws -> [String: Any] {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
+    let revision = catalogRevision
+#if os(iOS)
     let validated = try SubscriptionFeedFetcher.invoke("validateCatalogBackup", ["catalog": payload])
+#else
+    let validated = try await SubscriptionFeedFetcher.invokeAsync("validateCatalogBackup", ["catalog": payload])
+#endif
     guard let backup = validated["catalog"] as? [String: Any],
           let sources = backup["subscriptions"] as? [[String: Any]],
           let routes = backup["routes"] as? [[String: Any]],
           let assignments = backup["assignments"] as? [String: String] else { throw SubscriptionError.invalidFeed }
+    // The core reads every server, shown and hidden, before anything changes; the restore then takes the results in
+    // the order it reads the servers, so the first refusal is the one a server-by-server restore would meet.
+    let parsed = try await parseBackupNodes(sources.flatMap {
+      ($0["nodes"] as? [[String: Any]] ?? []) + ($0["hiddenNodes"] as? [[String: Any]] ?? [])
+    })
+    try Task.checkCancellation()
+    guard catalogRevision == revision, transaction == nil, !publicationRecoveryRequired,
+          !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
+    var nextParsed = parsed.makeIterator()
     cancelRefreshes()
     let previous = catalog
     var sourceIDs: [String: String] = [:], nodeIDs: [String: String] = [:]
@@ -1514,8 +1653,9 @@ final class SubscriptionStore {
     var outbounds: [String: Data] = [:]
     func restoreNodes(_ rawNodes: [[String: Any]], subscriptionID id: String) throws -> [SubscriptionNode] {
       try rawNodes.map { raw in
+        let result = nextParsed.next()
         guard let oldNodeID = raw["id"] as? String else { throw SubscriptionError.invalidFeed }
-        let node = try parseBackupNode(raw)
+        guard let node = try result?.get() else { throw SubscriptionError.invalidFeed }
         let nodeID = UUID().uuidString.lowercased()
         nodeIDs[oldNodeID] = nodeID
         outbounds[nodeID] = node.outbound
@@ -1794,28 +1934,36 @@ final class SubscriptionStore {
 
   func normalizeClientInput(_ text: String) throws -> (text: String, name: String?, shareLink: String?, kind: String?) {
     guard text.utf8.count <= Self.maxFeedBytes else { throw SubscriptionError.feedTooLarge }
-    let data = try JSONSerialization.data(withJSONObject: ["apiVersion": 1,
-      "method": "normalizeClientInput", "payload": ["text": text]])
-    guard let request = String(data: data, encoding: .utf8), let pointer = strdup(request) else {
-      throw SubscriptionError.invalidFeed
-    }
-    defer { free(pointer) }
-    guard let response = CGoInvoke(pointer) else { throw SubscriptionError.invalidFeed }
-    defer { CGoFree(response) }
-    guard let bytes = String(cString: response).data(using: .utf8),
-          let envelope = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-          envelope["success"] as? Bool == true,
-          let value = envelope["data"] as? [String: Any], let content = value["text"] as? String else {
+#if os(iOS)
+    // iOS links the core, which reads the input itself.
+    let value = try? SubscriptionFeedFetcher.invoke("normalizeClientInput", ["text": text])
+#else
+    // The Mac app does not link the core; the shared Rust reader gives the core's answers without a launch.
+    let value = try? RoutingDomainDecoder.request("normalizeClientInput", payload: ["text": text])
+#endif
+    guard let value, let content = value["text"] as? String else {
       throw SubscriptionError.invalidFeed
     }
     return (content, value["name"] as? String, value["shareLink"] as? String, value["kind"] as? String)
   }
 
+  typealias ParsedImport = (nodes: [ParsedNode], directives: [String], hideURL: Bool, newSourceURL: String?,
+    systemResolverDNS: Bool, fallbackURL: String?, skippedCount: Int, skippedKinds: String, notices: [String])
+
   /// A feed's servers. `sourceURL` names the feed a refresh fetched; the core then returns a public feed's message
   /// lines ("📊 10GB left", "Device limit reached") as `notices` instead of servers. An import without it, such as a
   /// link pasted by hand, has none. Servers the compiler refuses are left out and counted with the importer's own.
-  func parseImport(_ data: Data, sourceURL: String? = nil) throws -> (nodes: [ParsedNode], directives: [String], hideURL: Bool, newSourceURL: String?, systemResolverDNS: Bool, fallbackURL: String?, skippedCount: Int, skippedKinds: String, notices: [String]) {
-    let imported = try readImport(data, sourceURL: sourceURL)
+  func parseImport(_ data: Data, sourceURL: String? = nil) throws -> ParsedImport {
+    try summary(importedFeed(importRequest(data, sourceURL: sourceURL).envelopeNow()))
+  }
+
+  /// parseImport for an operation that may wait: the Mac app awaits its helper off the main actor.
+  private func importProfiles(_ data: Data) async throws -> ParsedImport {
+    let feed = try await readImport(data)
+    return try summary(feed)
+  }
+
+  private func summary(_ imported: ImportedFeed) throws -> ParsedImport {
     // With nothing left the import fails, for the reason the members were refused.
     if imported.nodes.isEmpty, let refusal = imported.refusal { throw refusal }
     var kinds: [String] = []
@@ -1826,34 +1974,56 @@ final class SubscriptionStore {
       imported.fallbackURL, imported.importSkippedCount + imported.refused.count, kinds.joined(separator: ", "), imported.notices)
   }
 
-  /// What the core read from a feed. `headers`, the response's, ask it for what the provider said (`provider`);
+  /// Each request's envelope in order, nil where the core gave none. iOS answers in process on the main actor, as it
+  /// always has, so nothing runs between an operation's reading the catalog and changing it. The Mac app awaits one
+  /// helper launch off the main actor; the operation then checks that what it read still stands.
+  private func coreReplies(_ requests: [SubscriptionFeedFetcher.CoreRequest]) async throws -> [[String: Any]?] {
+#if os(iOS)
+    return requests.map { $0.envelopeNow() }
+#else
+    var replies: [[String: Any]?]
+    do { replies = try await invokeCore(requests) }
+    catch is CancellationError { throw CancellationError() }
+    // As when each request started its own helper, a core that cannot answer fails every request the same way.
+    catch { replies = [] }
+    try Task.checkCancellation()
+    if replies.count != requests.count { replies = Array(repeating: nil, count: requests.count) }
+    return replies
+#endif
+  }
+
+  /// The core request that reads a feed. `headers`, the response's, ask it for what the provider said (`provider`);
   /// a refresh sends them, an import by hand does not.
-  private func readImport(_ data: Data, sourceURL: String? = nil, headers: [String: String]? = nil) throws -> ImportedFeed {
+  private func importRequest(_ data: Data, sourceURL: String? = nil, headers: [String: String]? = nil) throws
+    -> SubscriptionFeedFetcher.CoreRequest {
     guard let text = String(data: data, encoding: .utf8) else {
       throw SubscriptionError.invalidFeed
     }
     var payload: [String: Any] = ["text": text, "sourceURL": sourceURL ?? ""]
     if let headers { payload["headers"] = headers }
-    let request: [String: Any] = ["apiVersion": 1, "method": "importClientProfiles", "payload": payload]
-    let requestData = try JSONSerialization.data(withJSONObject: request)
-    guard let requestText = String(data: requestData, encoding: .utf8),
-          let pointer = strdup(requestText) else { throw SubscriptionError.invalidFeed }
-    defer { free(pointer) }
-    guard let responsePointer = CGoInvoke(pointer) else { throw SubscriptionError.invalidFeed }
-    defer { CGoFree(responsePointer) }
-    let response = String(cString: responsePointer)
-    guard let responseData = response.data(using: .utf8),
-          let envelope = try JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
-      throw SubscriptionError.invalidFeed
-    }
+    return SubscriptionFeedFetcher.CoreRequest(method: "importClientProfiles", payload: payload)
+  }
+
+  /// What the core read from a feed.
+  private func readImport(_ data: Data, sourceURL: String? = nil, headers: [String: String]? = nil) async throws -> ImportedFeed {
+    let request = try importRequest(data, sourceURL: sourceURL, headers: headers)
+    let replies = try await coreReplies([request])
+    return try importedFeed(replies[0])
+  }
+
+  /// The core's reply to importClientProfiles; nil when it gave none.
+  private func importedFeed(_ envelope: [String: Any]?) throws -> ImportedFeed {
+    guard let envelope else { throw SubscriptionError.invalidFeed }
     guard envelope["success"] as? Bool == true else {
       // Core errors may include provider-controlled keys or credentials. Only
-      // fixed descriptions cross the UI boundary.
+      // fixed descriptions cross the UI boundary. The Mac helper names the kind of refusal in `category`;
+      // the core iOS links gives its own text.
       let detail = envelope["error"] as? String ?? ""
+      let category = envelope["category"] as? String
       if detail == "unencrypted_server" { throw SubscriptionError.unencryptedServer }
       let message: String
-      if detail.contains("Clash") { message = "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS." }
-      else if detail.contains("WireGuard") || detail.contains("Amnezia") { message = "The WireGuard or AmneziaWG configuration has invalid keys, endpoints, or unsupported interface options." }
+      if category == "clash" || detail.contains("Clash") { message = "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS." }
+      else if category == "wireguard" || detail.contains("WireGuard") || detail.contains("Amnezia") { message = "The WireGuard or AmneziaWG configuration has invalid keys, endpoints, or unsupported interface options." }
       else { message = "The client profile is invalid or uses settings unsupported by the bundled core. The entire import was rejected." }
       throw SubscriptionError.incompatibleProfile(message)
     }
@@ -2271,6 +2441,7 @@ final class SubscriptionStore {
   private func saveCatalog() throws {
     let data = try JSONEncoder().encode(catalog)
     try data.write(to: catalogURL, options: [.atomic])
+    catalogRevision &+= 1
   }
 
   private func storeSecret(_ data: Data, ref: String) throws {

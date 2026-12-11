@@ -10,12 +10,10 @@ python3 scripts/native-build go
 mkdir -p .build/checks
 swiftc -swift-version 5 -parse-as-library \
   -import-objc-header macos/Runner/ElarniRunnerBridge.h \
-  -I .build/libxray-macos-arm64 \
   macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
   macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
-  macos/Runner/CatalogImportPanels.swift \
+  macos/Runner/CatalogImportPanels.swift macos/Runner/ProbeProcess.swift \
   macos/Runner/ProfileTitle.swift macos/Checks/SubscriptionChecks.swift \
-  .build/libxray-macos-arm64/libXray.a .build/rust-macos/current/libelarni_domain.a \
-  .build/rust-macos/current/libelarni_shadowquic.a \
-  -framework SystemConfiguration -lresolv -o .build/checks/subscriptions
-python3 macos/Checks/SubscriptionFixture.py .build/checks/subscriptions "$@"
+  .build/rust-macos/current/libelarni_domain.a \
+  -o .build/checks/subscriptions
+python3 macos/Checks/SubscriptionFixture.py .build/checks/subscriptions --core .build/libxray-macos-arm64/elarni-core "$@"

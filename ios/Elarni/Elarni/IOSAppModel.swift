@@ -501,7 +501,7 @@ final class IOSAppModel {
         .compactMap { $0["id"] as? String }.first { !known.contains($0) } ?? routingViewedID
       selectedTab = 3
     } else {
-      let id = try store.registerProfiles(content)
+      let id = try await store.registerProfiles(content)
       // The user's import selects its first tunnel server when none is selected (D-6).
       try await refresh(id, explicitImport: true)
       if store.selectedNodeID() == nil,
@@ -1287,7 +1287,7 @@ final class IOSAppModel {
     guard let payload = result["catalog"] as? [String: Any] else { throw IOSAppError.nativeFailure }
     let store = try catalog()
     do {
-      _ = try store.beginBackupRestore(payload)
+      _ = try await store.beginBackupRestore(payload)
       try await vpn.clearSavedPlan()
       var next = preferences; next.automation = AutomationConfiguration(); try savePreferences(next)
       try commands.persist(.disconnected); recovery.stop(); try saveEpisode()
