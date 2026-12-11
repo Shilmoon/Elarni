@@ -351,11 +351,12 @@ extension _HomeController on _ElarniHomeState {
   }
 
   // Only Windows and Linux have a local-proxy mode; with the VPN on, the
-  // listeners always need a login.
+  // listeners always need a login, and System proxy mode forces auth off.
   bool get _openLocalProxy =>
       widget.desktopCore &&
       _settingsLoaded &&
       !_settings.xrayTunEnabled &&
+      !_settings.systemProxy &&
       !_settings.inboundAuthEnabled;
 
   // Only while it blocks: the connection failed and the guard, or on macOS

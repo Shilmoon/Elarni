@@ -290,6 +290,7 @@ final class DesktopIntegration extends ChangeNotifier {
     String? updateAttempted,
     String? pausedPerAppMode,
     bool? trayHintShown,
+    String? dismissedUpdate,
   }) async {
     while (saving && !_closed) await _saved?.future;
     if (_closed || !available) return false;
@@ -299,6 +300,7 @@ final class DesktopIntegration extends ChangeNotifier {
         updateAttempted: updateAttempted,
         pausedPerAppMode: pausedPerAppMode,
         trayHintShown: trayHintShown,
+        dismissedUpdate: dismissedUpdate,
       );
       return true;
     } on Object {
@@ -354,6 +356,9 @@ final class DesktopIntegration extends ChangeNotifier {
           await channel.invokeMethod<bool>('requestNotifications') != true) {
         throw PlatformException(code: 'notifications_denied');
       }
+      final nextDismissed =
+          dismissedUpdate ??
+          (updateFeedURL != null ? '' : this.dismissedUpdate);
       final next = {
         'version': 1,
         'theme': (theme ?? this.theme).name,
@@ -370,7 +375,7 @@ final class DesktopIntegration extends ChangeNotifier {
             loginWarningDismissed ?? this.loginWarningDismissed,
         'trayHintShown': trayHintShown ?? this.trayHintShown,
         'updateFeedURL': updateFeedURL ?? this.updateFeedURL,
-        'dismissedUpdate': dismissedUpdate ?? this.dismissedUpdate,
+        'dismissedUpdate': nextDismissed,
         'pingProtocol': pingProtocol ?? this.pingProtocol,
         'pingMethod': pingMethod ?? this.pingMethod,
         'pingMode': pingMode ?? this.pingMode,
@@ -401,7 +406,7 @@ final class DesktopIntegration extends ChangeNotifier {
       this.loginWarningDismissed =
           loginWarningDismissed ?? this.loginWarningDismissed;
       this.trayHintShown = trayHintShown ?? this.trayHintShown;
-      this.dismissedUpdate = dismissedUpdate ?? this.dismissedUpdate;
+      this.dismissedUpdate = nextDismissed;
       this.pingProtocol = pingProtocol ?? this.pingProtocol;
       this.pingMethod = pingMethod ?? this.pingMethod;
       this.pingMode = pingMode ?? this.pingMode;
@@ -431,7 +436,7 @@ final class DesktopIntegration extends ChangeNotifier {
       } else if (enabled) {
         _startDownload();
         unawaited(checkForUpdate());
-      } else if (dismissedUpdate != null) {
+      } else if (dismissedUpdate != null && dismissedUpdate.isNotEmpty) {
         // Not now on a downloaded release the feed already has a newer one of.
         _releaseHeldUpdate();
         _startDownload();
@@ -681,10 +686,17 @@ final class DesktopIntegration extends ChangeNotifier {
     return downloaded;
   }
 
+  /// Clears a previous "Not now" dismissal, waiting for any save in progress.
+  Future<void> clearDismissedUpdate() async {
+    if (dismissedUpdate.isNotEmpty) await _store(dismissedUpdate: '');
+  }
+
   /// Installs the release, downloading it first when the automatic download
   /// is off. [reconnect]: the VPN is on now and connects again after the update.
-  Future<void> installUpdate({required bool reconnect}) =>
-      _install(reconnect: reconnect, user: true);
+  Future<void> installUpdate({required bool reconnect}) async {
+    await clearDismissedUpdate();
+    await _install(reconnect: reconnect, user: true);
+  }
 
   Future<void> _install({
     required bool reconnect,
@@ -790,6 +802,7 @@ final class DesktopIntegration extends ChangeNotifier {
   /// Starts the installed build; [reconnect]: the VPN is on now.
   Future<void> restartForUpdate({required bool reconnect}) async {
     if (_closed || updateStage != UpdateStage.installed) return;
+    await clearDismissedUpdate();
     if (!await _quitAllowed() ||
         _closed ||
         updateStage != UpdateStage.installed)

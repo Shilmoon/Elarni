@@ -732,6 +732,10 @@ class PerAppRoutingDraft {
   /// changes" does and tells whether it was saved. Leaving the page calls it.
   Future<bool> Function()? save;
 
+  /// Set by the editor while it is on screen: returns from a sub-view to the
+  /// main selected-apps view without clearing the validation error.
+  VoidCallback? returnToSelected;
+
   TunnelSettings applyTo(TunnelSettings saved) {
     final mode = settings.perAppMode == _saved.perAppMode
         ? saved.perAppMode
@@ -924,6 +928,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     search.addListener(() => draft.search = search.text);
     input.addListener(() => draft.input = input.text);
     draft.save = _save;
+    draft.returnToSelected = _returnToSelected;
     _detailsChanged();
     _loadApps();
     if (view == _AppView.connections) _watchConnections();
@@ -963,6 +968,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   @override
   void dispose() {
     if (draft.save == _save) draft.save = null;
+    if (draft.returnToSelected == _returnToSelected) {
+      draft.returnToSelected = null;
+    }
     _connectionsTimer?.cancel();
     _checkRetry?.cancel();
     _appsRetry?.cancel();
@@ -1538,6 +1546,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       }
     }
     return false;
+  }
+
+  void _returnToSelected() {
+    if (view == _AppView.selected) return;
+    setState(() => view = _AppView.selected);
+    _connectionsTimer?.cancel();
+    _connectionsTimer = null;
   }
 
   void _show(_AppView next) {
@@ -2220,7 +2235,10 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       name: _appName,
       edited: true,
     );
-    if (error != null) throw FormatException(error);
+    if (error != null) {
+      _returnToSelected();
+      throw FormatException(error);
+    }
     await widget.onSave(draft.applyTo(widget.settings));
   });
 

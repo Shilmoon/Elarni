@@ -927,6 +927,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String routingStopUsingFor(String subscription) {
+    return 'Stop using for $subscription';
+  }
+
+  @override
   String routingViewingOff(String viewed, String subscription, String active) {
     return 'You are looking at “$viewed”. $subscription has “$active”, which is turned off.';
   }
@@ -3675,8 +3680,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'Set credentials for SOCKS5 and HTTP connections.';
 
   @override
+  String get copyUsername => 'Copy username';
+
+  @override
+  String get copyPassword => 'Copy password';
+
+  @override
   String get proxyCredentialsStored =>
-      'Stored securely for your account. Existing credentials are never displayed.';
+      'Stored securely for your account. Saving replaces the existing login.';
 
   @override
   String get useValidRanges =>
@@ -4441,6 +4452,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String changeOrder(String order) {
     return 'Order: $order';
   }
+
+  @override
+  String get changeManagedOrder => 'Downloaded lists order changed';
 
   @override
   String changeFallback(String choice) {

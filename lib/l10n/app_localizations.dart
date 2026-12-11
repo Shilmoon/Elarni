@@ -1610,6 +1610,12 @@ abstract class AppLocalizations {
   /// **'Use for {subscription}'**
   String routingUseFor(String subscription);
 
+  /// No description provided for @routingStopUsingFor.
+  ///
+  /// In en, this message translates to:
+  /// **'Stop using for {subscription}'**
+  String routingStopUsingFor(String subscription);
+
   /// No description provided for @routingViewingOff.
   ///
   /// In en, this message translates to:
@@ -6050,10 +6056,22 @@ abstract class AppLocalizations {
   /// **'Set credentials for SOCKS5 and HTTP connections.'**
   String get setProxyCredentials;
 
+  /// No description provided for @copyUsername.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy username'**
+  String get copyUsername;
+
+  /// No description provided for @copyPassword.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy password'**
+  String get copyPassword;
+
   /// No description provided for @proxyCredentialsStored.
   ///
   /// In en, this message translates to:
-  /// **'Stored securely for your account. Existing credentials are never displayed.'**
+  /// **'Stored securely for your account. Saving replaces the existing login.'**
   String get proxyCredentialsStored;
 
   /// No description provided for @useValidRanges.
@@ -7237,6 +7255,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Order: {order}'**
   String changeOrder(String order);
+
+  /// No description provided for @changeManagedOrder.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloaded lists order changed'**
+  String get changeManagedOrder;
 
   /// No description provided for @changeFallback.
   ///
