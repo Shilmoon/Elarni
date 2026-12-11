@@ -252,6 +252,16 @@ struct RoutingView: View {
   /// list; a check on the one shown, In use on the one the subscription runs.
   private var picker: some View {
     Menu {
+      if let subscription {
+        Toggle(isOn: Binding(get: { shown == nil }, set: { _ in unassign(subscription) })) {
+          Text("No custom routing")
+          if assignedID == nil { Text("In use") }
+        }
+        .toggleStyle(.automatic)
+        .disabled(model.busy)
+        .accessibilityIdentifier("routing.profile.none")
+        Divider()
+      }
       let groups = pickerGroups
       ForEach(groups.indices, id: \.self) { index in
         if groups.count > 1 {
@@ -347,10 +357,21 @@ struct RoutingView: View {
     return [profile.enabled ? String(localized: "In use") : String(localized: "routing.profile.off", defaultValue: "Off")]
   }
 
+  private func unassign(_ source: ServerSubscription) {
+    guard model.assignments[source.id] != nil else {
+      model.routingViewedID = nil
+      return
+    }
+    model.launch {
+      try await model.editRouting { _ = try $0.assign(subscriptionID: source.id, profileID: nil) }
+      model.routingViewedID = nil
+    }
+  }
+
   /// Why a profile's lists may be out of date.
   private func problem(_ profile: RoutingProfile) -> String? {
-    if profile.raw["geofileError"] is String { return String(localized: "Download needs attention") }
-    if (profile.raw["managedStatus"] as? [[String: Any]] ?? []).contains(where: { $0["error"] is String }) { return String(localized: "Managed lists need attention") }
+    if profile.geofileError != nil { return String(localized: "Download needs attention") }
+    if profile.managedError != nil { return String(localized: "Managed lists need attention") }
     return nil
   }
 
@@ -358,8 +379,8 @@ struct RoutingView: View {
     VStack(alignment: .leading, spacing: 6) {
       Text(problem).font(.subheadline.weight(.semibold))
       HStack(spacing: 16) {
-        if profile.raw["geofileError"] is String {
-          Button("Refresh routing data") { model.launch { try await model.refreshAssets(profile) } }.disabled(model.busy)
+        if profile.geofileError != nil || profile.managedError != nil {
+          Button("Refresh routing data") { model.launch { try await model.refreshRoutingData(profile) } }.disabled(model.busy)
         }
         Button("Profile details") { details = profile.id }
       }
@@ -617,7 +638,7 @@ struct RoutingView: View {
   @ToolbarContentBuilder private var toolbar: some ToolbarContent {
     ToolbarItem(placement: .topBarTrailing) {
       Button("Refresh routing data", systemImage: "arrow.clockwise") {
-        if let shown { model.launch { try await model.refreshAssets(shown) } }
+        if let shown { model.launch { try await model.refreshRoutingData(shown) } }
       }
       .disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
     }
@@ -636,6 +657,11 @@ struct RoutingView: View {
         }
         Button("New profile", systemImage: "plus") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }
         if let shown {
+          if let subscription, shown.id == assignedID {
+            Divider()
+            Button(String(localized: "Stop using for \(subscription.name)"), systemImage: "xmark.circle") { unassign(subscription) }
+              .accessibilityIdentifier("routing.unassign")
+          }
           if shown.owner != nil {
             Divider()
             Button("Reset to subscription version", systemImage: "arrow.uturn.backward") { resetting = true }

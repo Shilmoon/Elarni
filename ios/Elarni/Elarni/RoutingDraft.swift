@@ -179,6 +179,14 @@ struct RoutingDraft {
     return true
   }
 
+  /// Moves a downloaded list from `from` to `to`, keeping the other lists in order.
+  mutating func moveSource(from: Int, to: Int) {
+    var items = sources
+    guard items.indices.contains(from), items.indices.contains(to), from != to else { return }
+    items.insert(items.remove(at: from), at: to)
+    sources = items
+  }
+
   // MARK: Save
 
   /// The profile as Save writes it, before its checks.
@@ -326,8 +334,13 @@ enum RoutingChanges {
     func id(_ source: [String: Any]) -> String { "\(source["id"] ?? "")" }
     // The downloaded lists of `profile` with `key`'s as `before` had it, or without it when `before` had none.
     func putBack(_ profile: inout [String: Any], _ key: String) {
-      var items = sources(profile).filter { id($0) != key }
-      if let at = sources(before).firstIndex(where: { id($0) == key }) { items.insert(sources(before)[at], at: min(at, items.count)) }
+      var items = sources(profile)
+      let old = sources(before).firstIndex(where: { id($0) == key })
+      if let current = items.firstIndex(where: { id($0) == key }) {
+        if let old { items[current] = sources(before)[old] } else { items.remove(at: current) }
+      } else if let old {
+        items.insert(sources(before)[old], at: min(old, items.count))
+      }
       profile["ManagedSources"] = items
     }
     let oldSources = Dictionary(sources(before).map { (id($0), $0) }, uniquingKeysWith: { first, _ in first })
@@ -349,6 +362,28 @@ enum RoutingChanges {
     for source in sources(before) where !newIDs.contains(id(source)) {
       let key = id(source)
       lines.append(("−", String(localized: "\(host(source["url"] as? String ?? "")), from \(destination(source["destination"]))"), undo { putBack(&$0, key) }))
+    }
+    func uniqueIDs(_ items: [[String: Any]]) -> [String] {
+      var seen = Set<String>()
+      return items.map(id).filter { seen.insert($0).inserted }
+    }
+    let commonBefore = uniqueIDs(sources(before)).filter { newIDs.contains($0) }
+    let commonAfter = uniqueIDs(sources(after)).filter { oldSources[$0] != nil }
+    if commonBefore != commonAfter {
+      let orderLabel = sources(after).filter { oldSources[id($0)] != nil }.map { source in
+        let text = host(source["url"] as? String ?? "")
+        return text.isEmpty ? String(localized: "downloaded list") : text
+      }.joined(separator: " → ")
+      lines.append(("~", String(localized: "Downloaded lists order: \(orderLabel)"), undo { profile in
+        let current = sources(profile)
+        let byID = Dictionary(current.map { (id($0), $0) }, uniquingKeysWith: { first, _ in first })
+        let ordered = commonBefore.compactMap { byID[$0] }
+        let originalIDs = Set(commonBefore)
+        var nextOriginal = ordered.makeIterator()
+        profile["ManagedSources"] = current.compactMap { item in
+          originalIDs.contains(id(item)) ? nextOriginal.next() : item
+        }
+      }))
     }
     // Sets `keys` of a copy of `after` as `before` has them.
     func reset(_ keys: [String]) -> () -> [String: Any] {

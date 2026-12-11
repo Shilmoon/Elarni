@@ -210,4 +210,67 @@ final class RoutingDraftTests: XCTestCase {
     draft.explicitDNS = false
     XCTAssertNil(draft.composed()["DomesticDNSDomains"])
   }
+
+  func testReorderingManagedSourcesDescribesAndUndoesOrderIndependently() throws {
+    var initial = base
+    initial["ManagedSources"] = [
+      ["id": "a", "url": "https://first.example/list.txt", "destination": "block", "matchMode": "subdomains"],
+      ["id": "b", "url": "https://second.example/list.txt", "destination": "direct", "matchMode": "exact"],
+      ["id": "c", "url": "https://third.example/list.txt", "destination": "proxy", "matchMode": "subdomains"],
+    ]
+    let before = RoutingDraft(object: initial).composed()
+    var draft = RoutingDraft(object: initial)
+
+    // Out-of-bounds or no-op moves leave order intact.
+    draft.moveSource(from: 0, to: -1)
+    draft.moveSource(from: 2, to: 3)
+    draft.moveSource(from: 1, to: 1)
+    XCTAssertEqual(draft.sources.compactMap { $0["id"] as? String }, ["a", "b", "c"])
+    XCTAssertTrue(RoutingChanges.describe(before, draft.composed(), name: { $0 }).isEmpty)
+
+    // Move "c" to the top and also edit "a" + add a new source "d".
+    draft.moveSource(from: 2, to: 0)
+    XCTAssertEqual(draft.sources.compactMap { $0["id"] as? String }, ["c", "a", "b"])
+    draft.sources[1]["matchMode"] = "exact"
+    draft.addSource(url: "https://fourth.example/list.txt", destination: "block")
+    let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
+    XCTAssertEqual(changes.map { "\($0.sign) \($0.text)" }, [
+      "~ first.example changed",
+      "+ fourth.example, in Block",
+      "~ Downloaded lists order: third.example → first.example → second.example",
+    ])
+
+    // Undoing each change individually leaves all other changes intact.
+    for change in changes {
+      var undone = RoutingDraft(object: [:])
+      undone.load(change.revert())
+      let remaining = RoutingChanges.describe(before, undone.composed(), name: { $0 }).map { "\($0.sign) \($0.text)" }
+      XCTAssertEqual(remaining, changes.filter { $0.id != change.id }.map { "\($0.sign) \($0.text)" }, "undoing \(change.text) affected other changes")
+    }
+
+    // Undoing just the reorder restores [a, b, c] order while keeping a's edit and d.
+    var orderUndone = RoutingDraft(object: [:])
+    orderUndone.load(changes[2].revert())
+    XCTAssertEqual(orderUndone.sources.prefix(3).compactMap { $0["id"] as? String }, ["a", "b", "c"])
+    XCTAssertEqual(orderUndone.sources[0]["matchMode"] as? String, "exact")
+    XCTAssertEqual(orderUndone.sources.count, 4)
+  }
+
+  func testDuplicatedProfileDraftKeepsCopyName() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("routing-dup-draft-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let routing = try RoutingStore(directory: directory)
+    try routing.importProvider(#"{"Name":"Provider rules","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+      subscriptionID: "fixture")
+    let id = try XCTUnwrap((routing.snapshot()["assignments"] as? [String: String])?["fixture"])
+    let duplicated = try routing.duplicate(id: id)
+    let copyID = try XCTUnwrap(duplicated["duplicatedId"] as? String)
+    let rawCopy = try XCTUnwrap((duplicated["profiles"] as? [[String: Any]])?.first { $0["id"] as? String == copyID })
+    let profile = RoutingProfile(raw: rawCopy)
+    XCTAssertEqual(profile.name, "Provider rules Copy")
+    let draft = RoutingDraft(profile)
+    XCTAssertEqual(draft.string("Name"), "Provider rules Copy")
+    let saved = try draft.validated()
+    XCTAssertEqual(saved["Name"] as? String, "Provider rules Copy")
+  }
 }

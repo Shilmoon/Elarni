@@ -105,16 +105,29 @@ struct RoutingJSONEditor: View {
   @Environment(\.dismiss) private var dismiss
   let profile: RoutingProfile
   @State private var text: String
+  @State private var discarding = false
   init(profile: RoutingProfile) { self.profile = profile; _text = State(initialValue: profile.json) }
+  private var dirty: Bool { text != profile.json }
   var body: some View {
     NavigationStack {
-      TextEditor(text: $text).font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityLabel("Routing JSON")
+      // The ASCII keyboard also turns off smart quotes and dashes, which would break the JSON.
+      TextEditor(text: $text).font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable).accessibilityLabel("Routing JSON")
         .scrollContentBackground(.hidden).padding(8).background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12)).padding().background(AppPalette.inset)
         .navigationTitle("Routing JSON").navigationBarTitleDisplayMode(.inline)
         .toolbar {
-          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-          ToolbarItem(placement: .confirmationAction) { Button("Save") { model.launch { try await model.editRouting { _ = try $0.update(id: profile.id, content: text) }; dismiss() } }.appConfirmButton().disabled(model.busy) }
-        }.interactiveDismissDisabled(model.busy).appErrors()
+          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { if dirty { discarding = true } else { dismiss() } } }
+          ToolbarItem(placement: .confirmationAction) {
+            Button("Save") { model.launch { try await model.editRouting { _ = try $0.update(id: profile.id, content: text) }; dismiss() } }
+              .appConfirmButton().disabled(!dirty || model.busy)
+          }
+        }
+        .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
+          Button("Discard", role: .destructive) { dismiss() }
+          Button("Cancel", role: .cancel) {}
+        } message: {
+          Text("Changes to \(profile.name) are not saved yet.")
+        }
+        .interactiveDismissDisabled(dirty || model.busy).appErrors()
     }
   }
 }

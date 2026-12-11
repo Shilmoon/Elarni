@@ -406,6 +406,10 @@ final class RoutingStore {
     var copy = source
     copy.id = UUID().uuidString.lowercased()
     copy.name = "\(source.name) Copy"
+    if var profile = try JSONSerialization.jsonObject(with: copy.workingProfile) as? [String: Any] {
+      profile["Name"] = copy.name
+      copy.workingProfile = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
+    }
     copy.providerSubscriptionID = nil
     copy.providerProfile = nil
     copy.providerRouteModel = nil

@@ -481,6 +481,7 @@ struct ServerRow: View {
 struct ServerDetailView: View {
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.openURL) private var openURL
   let nodeID: String
   @State private var share: SharedText?
   @State private var config: LoadedConfig?
@@ -501,7 +502,9 @@ struct ServerDetailView: View {
       if let node = model.nodes.first(where: { $0.id == nodeID }) {
         Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transport); LabeledContent("Security", value: Self.securityLabel(node.security)) }
         Section {
-          Picker("IP type", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }
+          if node.format != "telegram" {
+            Picker("IP type", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }
+          }
           Toggle("Favorite", isOn: Binding(get: { node.favorite }, set: { _ in model.launch { try model.setFavorite(node) } }))
           if let date = node.lastSuccess { LabeledContent(node.successCurrent ? String(localized: "Last successful test") : String(localized: "Success with older settings")) { Text(date, style: .relative) } }
         }
@@ -528,9 +531,15 @@ struct ServerDetailView: View {
           }
         }
         Section {
-          AppActionRow("Use server", systemImage: "checkmark.circle") { model.launch { try await model.select(node); dismiss() } }
-          AppActionRow("Test server", systemImage: "waveform.path.ecg") { model.testServers([node]) }
-          if node.format != "telegram" { AppActionRow("Check exit", systemImage: "globe") { model.checkExit(node) } }
+          if node.format == "telegram" {
+            AppActionRow("Open in Telegram", systemImage: "paperplane") {
+              do { openURL(try model.telegramURL(node)) } catch { model.show(error) }
+            }
+          } else {
+            AppActionRow("Use server", systemImage: "checkmark.circle") { model.launch { try await model.select(node); dismiss() } }
+            AppActionRow("Test server", systemImage: "waveform.path.ecg") { model.testServers([node]) }
+            AppActionRow("Check exit", systemImage: "globe") { model.checkExit(node) }
+          }
           AppActionRow("Share", systemImage: "square.and.arrow.up") { do { share = SharedText(title: node.name, text: try model.share(id: node.id, subscription: false)) } catch { model.show(error) } }
           // Refused where sharing is: a provider that hides its servers, or one not refreshed since it could say so.
           if node.format == "xrayProfile" {
@@ -575,8 +584,10 @@ struct ServerConfigView: View {
   let nodeID: String
   let original: String
   @State private var text: String
+  @State private var discarding = false
   init(nodeID: String, original: String) { self.nodeID = nodeID; self.original = original; _text = State(initialValue: original) }
   private var node: ServerNode? { model.nodes.first { $0.id == nodeID } }
+  private var dirty: Bool { text != original }
   // A local group has no refresh to replace the edit.
   private var footer: String {
     let rule = String(localized: "The configuration must be one Xray server.")
@@ -594,12 +605,19 @@ struct ServerConfigView: View {
       }.padding().background(AppPalette.inset)
         .navigationTitle("Configuration").navigationBarTitleDisplayMode(.inline)
         .toolbar {
-          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { if dirty { discarding = true } else { dismiss() } } }
           ToolbarItem(placement: .confirmationAction) {
             Button("Save") { if let node { model.launch { try await model.replaceNodeConfig(node, text: text); dismiss() } } }
-              .appConfirmButton().disabled(text == original || model.busy || node == nil).accessibilityIdentifier("server-config-save")
+              .appConfirmButton().disabled(!dirty || model.busy || node == nil).accessibilityIdentifier("server-config-save")
           }
-        }.interactiveDismissDisabled(model.busy).appErrors()
+        }
+        .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
+          Button("Discard", role: .destructive) { dismiss() }
+          Button("Cancel", role: .cancel) {}
+        } message: {
+          Text("Changes to \(node?.name ?? String(localized: "Configuration")) are not saved yet.")
+        }
+        .interactiveDismissDisabled(dirty || model.busy).appErrors()
     }
   }
 }

@@ -99,6 +99,8 @@ struct RoutingProfile: Identifiable {
   var geofiles: [[String: Any]] { raw["geofiles"] as? [[String: Any]] ?? [] }
   /// RoutingStore publishes sizes as Int, which `as? Int64` never matches.
   static func bytes(_ file: [String: Any]) -> Int64? { (file["bytes"] as? NSNumber)?.int64Value }
+  var geofileError: String? { raw["geofileError"] as? String }
+  var managedError: String? { (raw["managedStatus"] as? [[String: Any]] ?? []).compactMap { $0["error"] as? String }.first }
   var managedSources: [[String: Any]] { ((try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any])?["ManagedSources"] as? [[String: Any]] ?? [] }
   func managedStatus(_ id: String?) -> [String: Any] { (raw["managedStatus"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id } ?? [:] }
   var reductionText: String {
@@ -341,21 +343,26 @@ struct IOSTunnelSettings: Codable, Equatable {
   var includedRoutes = ["0.0.0.0/0", "::/0"]
   var excludedRoutes: [String] = []
 
+  static func validRange(_ text: String, low: Int, high: Int) -> Bool {
+    let parts = text.split(separator: "-", omittingEmptySubsequences: false)
+    guard (1...2).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
+          let a = Int(parts[0]), let b = Int(parts[parts.count - 1]) else { return false }
+    return a >= low && a <= b && b <= high
+  }
+
+  static func validFragmentPackets(_ text: String) -> Bool {
+    text == "tlshello" || validRange(text, low: 1, high: 65535)
+  }
+
   func validate() throws {
-    func range(_ text: String, low: Int, high: Int) -> Bool {
-      let parts = text.split(separator: "-", omittingEmptySubsequences: false)
-      guard (1...2).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
-            let a = Int(parts[0]), let b = Int(parts[parts.count - 1]) else { return false }
-      return a >= low && a <= b && b <= high
-    }
     guard version == 1, (1...65535).contains(socksPort), (1...65535).contains(httpPort),
           !httpInboundEnabled || socksPort != httpPort, !allowLAN || inboundAuthEnabled,
           !inboundAuthEnabled || inboundCredentialRef != nil,
           ["inherit", "automatic", "ipv4", "ipv6"].contains(profilePreferredIP),
           ["inherit", "routing", "default"].contains(profileDNSMode),
           tlsFingerprint == nil || TunnelRuntimeSettings.tlsFingerprints.contains(tlsFingerprint!),
-          fragmentPackets == "tlshello" || range(fragmentPackets, low: 1, high: 65535),
-          range(fragmentLength, low: 1, high: 65535), range(fragmentInterval, low: 0, high: 1000),
+          Self.validFragmentPackets(fragmentPackets),
+          Self.validRange(fragmentLength, low: 1, high: 65535), Self.validRange(fragmentInterval, low: 0, high: 1000),
           includedRoutes.allSatisfy(Self.validCIDR), excludedRoutes.allSatisfy(Self.validCIDR),
           (trustedWiFiNetworks ?? []).count <= 64,
           (trustedWiFiNetworks ?? []).allSatisfy({ (1...32).contains($0.utf8.count) &&
