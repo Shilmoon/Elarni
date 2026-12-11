@@ -2401,3 +2401,69 @@ func TestNoSessionsForMulticastOrBroadcast(t *testing.T) {
 		}
 	}
 }
+
+// Elarni: ICMP echo requests with multicast, broadcast, or unspecified source or destination
+// addresses must not produce replies, both through stack.input and when handleICMP is called directly.
+func TestICMPEchoDropsNonUnicastAddresses(t *testing.T) {
+	addr := netip.MustParseAddr
+	echoPacket := func(src, dst netip.Addr) (byte, []byte, []byte) {
+		proto, req := byte(protoICMPv4), byte(8)
+		if src.Is6() {
+			proto, req = protoICMPv6, 128
+		}
+		payload := []byte{req, 0, 0, 0, 1, 2, 3, 4, 'p', 'i', 'n', 'g'}
+		var ip [ipv6HeaderSize]byte
+		n := putIPHeader(ip[:], proto, src, dst)
+		setIPLength(ip[:n], n+len(payload))
+		return proto, payload, summed(append(ip[:n:n], payload...))
+	}
+
+	type pair struct{ src, dst netip.Addr }
+	cases := []struct {
+		name       string
+		src, dst   netip.Addr
+		replyType  byte
+		nonUnicast []pair
+	}{
+		{"ipv4", addr("10.0.0.1"), addr("10.0.0.2"), 0, []pair{
+			{addr("10.0.0.1"), addr("224.0.0.1")}, {addr("10.0.0.1"), addr("255.255.255.255")}, {addr("10.0.0.1"), addr("0.0.0.0")},
+			{addr("0.0.0.0"), addr("10.0.0.2")}, {addr("255.255.255.255"), addr("10.0.0.2")}, {addr("224.0.0.1"), addr("10.0.0.2")},
+		}},
+		{"ipv6", addr("fd00::1"), addr("fd00::2"), 129, []pair{
+			{addr("fd00::1"), addr("ff02::1")}, {addr("fd00::1"), addr("::")},
+			{addr("::"), addr("fd00::2")}, {addr("ff02::1"), addr("fd00::2")},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, l := newPeer(t, netip.AddrPortFrom(tc.src, 0).String(), netip.AddrPortFrom(tc.dst, 0).String())
+			s := newUnstartedStack(t, l, echo)
+			t.Cleanup(func() { s.Close(); l.Close() })
+			for _, bad := range tc.nonUnicast {
+				proto, payload, raw := echoPacket(bad.src, bad.dst)
+				s.Input(raw)
+				if len(p.sent) != 0 {
+					t.Fatalf("Input(%s -> %s): unexpected echo reply", bad.src, bad.dst)
+				}
+				s.handleICMP(packet{proto: proto, src: bad.src, dst: bad.dst, payload: payload})
+				if len(p.sent) != 0 {
+					t.Fatalf("handleICMP(%s -> %s): unexpected echo reply", bad.src, bad.dst)
+				}
+			}
+			// Confirm normal unicast ICMP echo still replies via both Input and direct handleICMP.
+			proto, payload, raw := echoPacket(tc.src, tc.dst)
+			s.Input(raw)
+			s.handleICMP(packet{proto: proto, src: tc.src, dst: tc.dst, payload: bytes.Clone(payload)})
+			for _, via := range []string{"Input", "handleICMP"} {
+				reply, ok := parsePacket(p.packet(), 0)
+				if !ok || reply.proto != proto || reply.src != tc.dst || reply.dst != tc.src ||
+					reply.payload[0] != tc.replyType || string(reply.payload[4:]) != "\x01\x02\x03\x04ping" {
+					t.Fatalf("%s: wrong unicast echo reply: %+v", via, reply)
+				}
+			}
+			if len(p.sent) != 0 {
+				t.Fatalf("unexpected extra echo replies: %d", len(p.sent))
+			}
+		})
+	}
+}

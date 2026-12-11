@@ -328,8 +328,9 @@ func (s *stack) Input(b []byte) {
 // input takes a packet that is b and rest bytes after it, in the bufs that follow the one that b is in
 func (s *stack) input(b []byte, rest int) {
 	p, ok := parsePacket(b, rest)
-	if !ok || p.src.Is4In6() || p.dst.Is4In6() || p.src.IsLoopback() || p.dst.IsLoopback() || p.dst.IsUnspecified() || p.src.IsMulticast() ||
-		p.dst.IsMulticast() || p.dst == limitedBroadcast {
+	if !ok || p.src.Is4In6() || p.dst.Is4In6() || p.src.IsLoopback() || p.dst.IsLoopback() ||
+		p.src.IsUnspecified() || p.dst.IsUnspecified() || p.src.IsMulticast() || p.dst.IsMulticast() ||
+		p.src == limitedBroadcast || p.dst == limitedBroadcast {
 		// nothing comes from many at once, and an address that stands for this machine itself is not one
 		// that the other side of a tun can ask for. Nor is an IPv6 address that stands for an IPv4 one, which
 		// would be dialed as that: ::ffff:0.0.0.0 is this machine as well. Elarni: nor is a packet to many at
@@ -702,6 +703,10 @@ func (s *stack) handleICMP(p packet) {
 	}
 	if m[0] != request || m[1] != 0 || s.handle == nil && !slices.Contains(s.addresses, p.dst) {
 		// a stack that takes no connections is one host, not all of them
+		return
+	}
+	if p.dst.IsMulticast() || p.dst.IsUnspecified() || p.dst == limitedBroadcast ||
+		p.src.IsMulticast() || p.src.IsUnspecified() || p.src == limitedBroadcast {
 		return
 	}
 	var b [ipv6HeaderSize]byte
