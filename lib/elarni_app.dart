@@ -1295,6 +1295,28 @@ class _ElarniHomeState extends State<ElarniHome> {
                   ),
           ),
         if (_systemError != null) errorNotice(_systemError!),
+        // macOS: the host keeps both, as a Cmd-drag out of the menu bar
+        // removes the icon.
+        if (widget.desktop.appPresence case final presence?) ...[
+          ElarniSwitchTile(
+            title: ElarniHelpLabel(
+              l10n.showMenuBarIcon,
+              help: l10n.showMenuBarIconHelp,
+            ),
+            value: presence.menuBarIcon,
+            onChanged: (value) =>
+                widget.desktop.setAppPresence(menuBarIcon: value),
+          ),
+          ElarniSwitchTile(
+            title: ElarniHelpLabel(
+              l10n.hideDockWhenClosed,
+              help: l10n.hideDockWhenClosedHelp,
+            ),
+            value: presence.hideDockWhenClosed,
+            onChanged: (value) =>
+                widget.desktop.setAppPresence(hideDockWhenClosed: value),
+          ),
+        ],
         toggle(
           l10n.disconnectOnSleep,
           _settings.disconnectOnSleep,

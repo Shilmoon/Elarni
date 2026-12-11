@@ -2304,6 +2304,21 @@ class AppLocalizationsEn extends AppLocalizations {
   String get startHiddenInTray => 'Start hidden in the tray';
 
   @override
+  String get showMenuBarIcon => 'Show icon in the menu bar';
+
+  @override
+  String get showMenuBarIconHelp =>
+      'You can also remove the icon by dragging it out of the menu bar while holding Command (⌘). Turn this on to bring it back.';
+
+  @override
+  String get hideDockWhenClosed =>
+      'Hide from the Dock when the window is closed';
+
+  @override
+  String get hideDockWhenClosedHelp =>
+      'Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.';
+
+  @override
   String get windowsWifiLocationHelp =>
       'Windows keeps the Wi-Fi name from Elarni. Turn on Location services and Let desktop apps access your location in Settings › Privacy & security › Location. Until then every Wi-Fi network counts as untrusted.';
 

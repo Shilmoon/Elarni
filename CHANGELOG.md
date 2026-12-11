@@ -12,6 +12,9 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows: flush the DNS resolver cache in the background when the TUN starts so connecting and reconnecting report ready without waiting ~0.6–1.2 s on Windows' DNS Client service, while keeping the disconnect flush synchronous so FakeDNS answers do not linger.
 - macOS and iOS: saved subscriptions, routing profiles, or settings that can no longer be read now say why and offer Reset (on Home / in the message and in Settings › Backup and repair), which keeps the unreadable file under a new name and starts empty, as on Windows and Linux.
 - Routing page (desktop and Android): while the app list is in use, the Apps step shows the mode and the number of apps, lists the apps by where their traffic goes, and a line after it says which apps go on to the rules.
+### Added
+
+- macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
 
 ### Fixed
 
