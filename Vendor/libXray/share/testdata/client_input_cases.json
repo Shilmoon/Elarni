@@ -513,6 +513,16 @@
     "want": null
   },
   {
+    "name": "crypt1 with uppercase URL and N fields",
+    "input": "incy://crypt1/K9MWROlY0BcoEy76Cb8LwqTBM8X81Fqb5GQvYFMuJGAOkqDxGkZ7IqTiSn3oN2W0iKMR4fs-jdf7sZiN4nkYMNnzmPn28nOPKV57Q3U",
+    "want": {
+      "text": "https://example.test/plan",
+      "name": "Example",
+      "shareLink": "incy://crypt1/K9MWROlY0BcoEy76Cb8LwqTBM8X81Fqb5GQvYFMuJGAOkqDxGkZ7IqTiSn3oN2W0iKMR4fs-jdf7sZiN4nkYMNnzmPn28nOPKV57Q3U",
+      "kind": "subscription"
+    }
+  },
+  {
     "name": "crypt1 tampered",
     "input": "incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUAAAAAAAA",
     "want": null

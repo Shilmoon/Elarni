@@ -2505,6 +2505,26 @@ struct SubscriptionChecks {
     store.invokeCore = core
     print("PASS a join that waited for the core does not overwrite the join that finished meanwhile")
 
+    let restoreGate = CoreGate(minimum: 100)
+    store.invokeCore = { requests in
+      await restoreGate.pass(requests.count)
+      return try await core(requests)
+    }
+    defer { restoreGate.release(); store.invokeCore = core }
+    let pendingRestore = Task { try await store.beginBackupRestore(backup) }
+    for _ in 0..<1000 where !restoreGate.waiting { try await Task.sleep(for: .milliseconds(5)) }
+    try expect(restoreGate.waiting, "the restore did not reach its core check")
+    _ = try store.renameNode(id: nodes(restored)[0]["id"] as! String, name: "Newer")
+    let edited = state()
+    restoreGate.release()
+    do {
+      _ = try await pendingRestore.value
+      throw Failure(message: "a waiting restore overwrote a newer edit")
+    } catch SubscriptionError.invalidState {}
+    try expect(state() == edited && !store.publicationInProgress, "a refused restore lost the edit")
+    store.invokeCore = core
+    print("PASS an edit made during backup validation survives the restore")
+
     // The helper keeps a Clash or WireGuard refusal's kind, which the window words apart.
     let refusals = [
       ("proxies:\n  - {name: a, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\nmode: weird\n",
@@ -2522,7 +2542,7 @@ struct SubscriptionChecks {
     try expect(state() == before, "a refused import changed the catalog")
     print("PASS Clash and WireGuard refusals keep their own words through the helper")
     report.forEach { print("  \($0)") }
-    return 6
+    return 7
   }
 
   static func rejects(_ body: () throws -> Void) throws {

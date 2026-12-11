@@ -108,6 +108,8 @@ final class SubscriptionStore {
   static let noShareLinkSuffix = " has no share link. Share it from its own page."
 
   private var catalog: SubscriptionCatalog
+  // A join or restore must not replace edits saved while the helper was running.
+  private var catalogRevision: UInt64 = 0
   private let catalogURL: URL
   private var refreshTasks: [String: [(id: UUID, task: Task<SubscriptionOperationResult, Error>)]] = [:]
   private var refreshGenerations: [String: UUID] = [:]
@@ -263,23 +265,6 @@ final class SubscriptionStore {
       name: input.name.flatMap(usableDisplayText))
   }
 
-  /// What a join read from the local group it adds to. On the Mac the core checks the servers off the main actor;
-  /// a join whose group changed meanwhile (another join, a hand edit, a group choice, a removal) would overwrite that
-  /// change, so it is refused instead.
-  private struct JoinBasis: Equatable {
-    var id: String
-    var sourceRef: String
-    var nodes: [[String?]]
-    var overrides: [[String: String]]
-  }
-
-  private func joinBasis(_ index: Int?) -> JoinBasis? {
-    guard let index else { return nil }
-    let group = catalog.subscriptions[index]
-    return JoinBasis(id: group.id, sourceRef: group.sourceRef,
-      nodes: group.nodes.map { [$0.id, $0.name, $0.format, $0.outboundRef] }, overrides: group.nodes.map { $0.groupOverrides ?? [:] })
-  }
-
   private func joinIndex() -> Int? {
     catalog.subscriptions.firstIndex(where: { $0.isLocal == true && $0.metadata?.hideURL != true })
   }
@@ -301,7 +286,7 @@ final class SubscriptionStore {
     guard !imported.hideURL else { return try registerSource(data, local: true) }
     guard transaction == nil, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     let index = joinIndex()
-    let basis = joinBasis(index)
+    let revision = catalogRevision
     var known = Set<String>()
     var nodes: [[String: Any]] = try (index.map { catalog.subscriptions[$0].nodes } ?? []).map { node in
       let stored = try readSecret(ref: node.outboundRef)
@@ -320,7 +305,7 @@ final class SubscriptionStore {
     // The refresh reads every server back as a restore does; one it would refuse must not cost the group its
     // current source, which the join replaces.
     for result in try await parseBackupNodes(nodes) { _ = try result.get() }
-    guard transaction == nil, !runtimeReconciliationRequired, joinBasis(joinIndex()) == basis else {
+    guard transaction == nil, !runtimeReconciliationRequired, catalogRevision == revision else {
       throw SubscriptionError.invalidState
     }
     return try joinSource(nodes, imported: imported, into: index)
@@ -1638,6 +1623,7 @@ final class SubscriptionStore {
   /// found again by its configuration.
   func beginBackupRestore(_ payload: [String: Any], perAppServerIDs: Set<String> = []) async throws -> [String: Any] {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
+    let revision = catalogRevision
 #if os(iOS)
     let validated = try SubscriptionFeedFetcher.invoke("validateCatalogBackup", ["catalog": payload])
 #else
@@ -1652,8 +1638,9 @@ final class SubscriptionStore {
     let parsed = try await parseBackupNodes(sources.flatMap {
       ($0["nodes"] as? [[String: Any]] ?? []) + ($0["hiddenNodes"] as? [[String: Any]] ?? [])
     })
-    // Nothing may have started a publication or a restore while the core worked.
-    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
+    try Task.checkCancellation()
+    guard catalogRevision == revision, transaction == nil, !publicationRecoveryRequired,
+          !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     var nextParsed = parsed.makeIterator()
     cancelRefreshes()
     let previous = catalog
@@ -2443,6 +2430,7 @@ final class SubscriptionStore {
   private func saveCatalog() throws {
     let data = try JSONEncoder().encode(catalog)
     try data.write(to: catalogURL, options: [.atomic])
+    catalogRevision &+= 1
   }
 
   private func storeSecret(_ data: Data, ref: String) throws {

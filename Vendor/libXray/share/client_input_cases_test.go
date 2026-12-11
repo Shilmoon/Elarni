@@ -98,6 +98,7 @@ func clientInputSpecs() []clientInputSpec {
 		{name: "crypt1 with user information", crypt1URL: "https://user:pass@sub.example.com/feed"},
 		{name: "crypt1 with a control character", crypt1URL: "https://sub.example.com/feed\n"},
 		{name: "crypt1 of an escaped ASCII host", crypt1URL: "https://%65xample.test/feed"},
+		{name: "crypt1 with uppercase URL and N fields", input: "incy://crypt1/K9MWROlY0BcoEy76Cb8LwqTBM8X81Fqb5GQvYFMuJGAOkqDxGkZ7IqTiSn3oN2W0iKMR4fs-jdf7sZiN4nkYMNnzmPn28nOPKV57Q3U"},
 		{name: "crypt1 tampered", input: pinnedCrypt1[:len(pinnedCrypt1)-8] + "AAAAAAAA"},
 	}
 }

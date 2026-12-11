@@ -295,11 +295,21 @@ fn decrypt_crypt1_link(link: &[u8]) -> Option<DecryptedCrypt1> {
     let nonce = Nonce::from_slice(&wire[..CRYPT1_IV_LEN]);
     let plaintext = cipher.decrypt(nonce, &wire[CRYPT1_IV_LEN..]).ok()?;
 
+    // Go's encoding/json matches the two crypt1 field names case-insensitively.
     #[derive(Deserialize)]
     struct Payload {
-        #[serde(default)]
+        #[serde(
+            default,
+            alias = "URL",
+            alias = "URl",
+            alias = "UrL",
+            alias = "Url",
+            alias = "uRL",
+            alias = "uRl",
+            alias = "urL"
+        )]
         url: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "N")]
         n: Option<String>,
     }
     let parsed: Payload = serde_json::from_slice(&plaintext).ok()?;
