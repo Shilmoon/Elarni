@@ -2720,6 +2720,71 @@ for line in sys.stdin:
     }
   });
 
+  test('headless deleteNode, deleteNodes and deleteSubscription rewrite per-app targets to routing', () async {
+    await prepare();
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => feed.close(force: true));
+    feed.listen((request) async {
+      request.response.write('socks://127.0.0.1:1085#Other');
+      await request.response.close();
+    });
+    final added = await backend.control.addSubscription('http://127.0.0.1:${feed.port}/feed');
+    final subBId = added.snapshot.subscriptions.firstWhere((g) => !g.isLocal).id;
+    final subB = (await backend.control.refreshSubscription(
+      subBId,
+      challenge: added.warning!.challenge,
+    )).snapshot.subscriptions.firstWhere((g) => g.id == subBId);
+    final subA = (await backend.control.importClientProfiles(
+      content: 'socks://127.0.0.1:1081#S1\nsocks://127.0.0.1:1082#S2\nsocks://127.0.0.1:1083#S3',
+    )).snapshot.subscriptions.firstWhere((g) => g.isLocal);
+    final n = subA.nodes.map((node) => node.id).toList();
+    final otherId = subB.nodes.single.id;
+    await backend.control.selectNode(n[0]);
+    await backend.control.updateTunnelSettings(
+      (await backend.control.tunnelSettings()).copyWith(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['a.exe', 'b.exe', 'c.exe', 'd.exe', 'e.exe'],
+        perAppTargets: {'a.exe': 'node:${n[1]}', 'b.exe': 'node:${n[2]}', 'c.exe': 'node:${n[3]}', 'd.exe': 'node:${n[0]}', 'e.exe': 'node:$otherId'},
+      ),
+    );
+    await backend.control.deleteNode(n[1]);
+    expect((await backend.control.tunnelSettings()).perAppTargets['a.exe'], 'routing');
+    await expectLater(backend.control.deleteNodes([n[2], n[0]]), throwsA(isA<PlatformException>()));
+    expect((await backend.control.tunnelSettings()).perAppTargets['b.exe'], 'node:${n[2]}');
+    await backend.control.deleteNodes([n[2], n[3]]);
+    expect((await backend.control.tunnelSettings()).perAppTargets, {
+      'a.exe': 'routing', 'b.exe': 'routing', 'c.exe': 'routing', 'd.exe': 'node:${n[0]}', 'e.exe': 'node:$otherId',
+    });
+    await backend.control.deleteSubscription(subB.id);
+    expect((await backend.control.tunnelSettings()).perAppTargets['e.exe'], 'routing');
+  });
+
+  test('settings reject per-app proxy on own SOCKS or enabled HTTP port with per_app_proxy_own_port', () async {
+    await prepare();
+    final base = (await backend.control.tunnelSettings()).copyWith(
+      xrayTunEnabled: true, httpInboundEnabled: false, perAppMode: 'bypass', perAppProcesses: ['z.exe', 'a.exe'],
+    );
+    await expectLater(
+      backend.control.updateTunnelSettings(base.copyWith(perAppTargets: {
+        'z.exe': 'proxy:socks5://127.0.0.1:${base.socksPort}',
+        'a.exe': 'proxy:http://127.0.0.1:${base.socksPort}',
+      })),
+      throwsA(isA<PlatformException>()
+          .having((e) => e.code, 'code', 'per_app_proxy_own_port')
+          .having((e) => e.details, 'details', ['z.exe', 'a.exe'])),
+    );
+    final saved = await backend.control.updateTunnelSettings(
+      base.copyWith(perAppTargets: {'a.exe': 'proxy:http://127.0.0.1:${base.httpPort}'}),
+    );
+    await expectLater(
+      backend.control.updateTunnelSettings(saved.copyWith(httpInboundEnabled: true)),
+      throwsA(isA<PlatformException>()
+          .having((e) => e.code, 'code', 'per_app_proxy_own_port')
+          .having((e) => e.details, 'details', ['a.exe'])),
+    );
+  });
+
   // A crashed Windows helper leaves its kill switch, which lets the next
   // helper through: clearing it before the reconnect let traffic out until the
   // new tunnel was up.

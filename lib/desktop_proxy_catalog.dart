@@ -970,7 +970,6 @@ extension _ProxyCatalog on DesktopProxy {
           'automatic',
         }.contains(settings.profilePreferredIP) ||
         !{'inherit', 'default', 'routing'}.contains(settings.profileDNSMode) ||
-        !settings.validPerApp ||
         !settings.validTrustedWiFi)
       throw desktopError('invalid_settings');
     final included = _canonicalRoutes(settings.includedRoutes);
@@ -987,6 +986,25 @@ extension _ProxyCatalog on DesktopProxy {
         ...const ['0.0.0.0/8', '::/128'],
     ];
     if (!hasEffectiveUserRoutes(baseIncluded, effectiveExcluded)) {
+      throw desktopError('invalid_settings');
+    }
+    if (settings.perAppError case final error?) {
+      if (error.cause == 'ownPort') {
+        final seen = <String>{};
+        final rules = [
+          for (final rule in settings.perAppProcesses)
+            if (seen.add(rule))
+              if (settings.perAppTargets[rule] case final target?
+                  when target.startsWith('proxy:') &&
+                      TunnelSettings.perAppProxyError(
+                            target.substring(6),
+                            settings,
+                          ) ==
+                          'ownPort')
+                rule,
+        ];
+        throw desktopError('per_app_proxy_own_port', missing: rules);
+      }
       throw desktopError('invalid_settings');
     }
   }

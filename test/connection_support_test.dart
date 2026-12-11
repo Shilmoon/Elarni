@@ -329,4 +329,23 @@ void main() {
     expect(russian.description, isNot(issue.description));
     expect(russian.remedy, contains('отключитесь'));
   });
+
+  test('per_app_proxy_own_port formats conflicting apps and falls back when unnamed', () {
+    final named = ConnectionIssue.from(
+      desktopError('per_app_proxy_own_port', missing: ['C:/Apps/Telegram/telegram.exe', 'children:steam.exe']),
+    );
+    expect(named.code, 'per_app_proxy_own_port');
+    expect(named.description, "telegram.exe, steam.exe: the proxy address is Elarni's own proxy port. Use the other app's port.");
+    expect(supportIssueCode('per_app_proxy_own_port'), 'per_app_proxy_own_port');
+    expect(supportIssueCodes, contains('per_app_proxy_own_port'));
+    expect(
+      ConnectionIssue.from(PlatformException(code: 'per_app_proxy_own_port')).description,
+      "That is Elarni's own proxy port. Use the other app's port.",
+    );
+    appLocale = const Locale('ru');
+    expect(
+      ConnectionIssue.from(PlatformException(code: 'per_app_proxy_own_port', details: ['/Applications/Telegram.app/'])).description,
+      startsWith('Telegram: адрес прокси'),
+    );
+  });
 }

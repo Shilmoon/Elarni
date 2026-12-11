@@ -121,6 +121,8 @@ final class SubscriptionStore {
   var publicationInProgress: Bool { transaction != nil }
   private(set) var publicationRecoveryRequired = false
   var runtimeReconciliationRequired: Bool { catalog.runtimeReconciliationRequired == true }
+  /// Restores original per-app server targets when a deletion transaction rolls back or recovers on launch.
+  var restorePerAppTargets: (([String: String]) throws -> Void)?
   var now: () -> Date = Date.init
   /// The schedule's draw for a successful refresh, in 0...1 (D-9e).
   var jitter: () -> Double = { Double.random(in: 0...1) }
@@ -145,8 +147,10 @@ final class SubscriptionStore {
   let routing: RoutingStore
 
   init(directory suppliedDirectory: URL? = nil, routing suppliedRouting: RoutingStore? = nil,
-       secretAccess: SubscriptionSecretAccess = SubscriptionSecretAccess()) throws {
+       secretAccess: SubscriptionSecretAccess = SubscriptionSecretAccess(),
+       restorePerAppTargets: (([String: String]) throws -> Void)? = nil) throws {
     self.secretAccess = secretAccess
+    self.restorePerAppTargets = restorePerAppTargets
     routing = try suppliedRouting ?? RoutingStore(
       directory: suppliedDirectory?.appendingPathComponent("routing", isDirectory: true)
     )
@@ -778,6 +782,7 @@ final class SubscriptionStore {
       if marker.catalogReplacement != true {
         try writeApprovalChain(marker.approvedChain, subscriptionID: marker.subscriptionID)
       }
+      if let targets = marker.perAppTargets, !targets.isEmpty { try restorePerAppTargets?(targets) }
       if let index = restored.subscriptions.firstIndex(where: { $0.id == marker.subscriptionID }) {
         restored.subscriptions[index].retiredSecretRefs = (restored.subscriptions[index].retiredSecretRefs ?? []) + marker.candidateSecretRefs
       }
@@ -858,7 +863,8 @@ final class SubscriptionStore {
     return snapshot()
   }
 
-  func delete(id: String, synchronize: () async throws -> Void = {}) async throws
+  func delete(id: String, perAppTargets: [String: String] = [:],
+              synchronize: () async throws -> Void = {}) async throws
     -> (snapshot: [String: Any], removedSelection: Bool) {
     guard transaction == nil else { throw SubscriptionError.invalidState }
     refreshTasks[id]?.forEach { $0.task.cancel() }
@@ -870,10 +876,12 @@ final class SubscriptionStore {
     let removedSelection = record.nodes.contains(where: { $0.id == catalog.selectedNodeID })
     let marker = RefreshTransaction(schemaVersion: 1,
       subscriptions: try JSONEncoder().encode(catalog), routing: try routing.checkpoint(),
-      subscriptionID: id, approvedChain: try readApprovalChain(subscriptionID: id), candidateSecretRefs: [])
+      subscriptionID: id, approvedChain: try readApprovalChain(subscriptionID: id), candidateSecretRefs: [],
+      perAppTargets: perAppTargets.isEmpty ? nil : perAppTargets)
     try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
     transaction = marker
     challengeVault.invalidate(subscriptionID: id)
+    var synced = false
     do {
       try deleteApprovalChain(subscriptionID: id)
       try routing.removeSubscription(id: id)
@@ -881,11 +889,12 @@ final class SubscriptionStore {
       if removedSelection { catalog.selectedNodeID = nil }
       try saveCatalog()
       try await synchronize()
+      synced = true
       try Task.checkCancellation()
       try FileManager.default.removeItem(at: transactionURL)
       transaction = nil
     } catch {
-      try rollbackPublication()
+      try rollbackPublication(recoveringAfterInterruption: synced)
       throw error
     }
     deleteSecret(record.sourceRef)
@@ -1024,8 +1033,28 @@ final class SubscriptionStore {
   func deleteNode(id: String) throws -> [String: Any] { try deleteNodes(ids: [id]) }
 
   /// All or none, in one save: the selected server and a subscription's last one stay.
-  func deleteNodes(ids: [String]) throws -> [String: Any] {
-    guard transaction == nil, !ids.isEmpty, !ids.contains(where: { $0 == catalog.selectedNodeID }) else { throw SubscriptionError.invalidState }
+  func deleteNodes(ids: [String]) throws -> [String: Any] { try deleteNodes(ids: ids, inTransaction: false) }
+
+  /// Durable transactional node deletion: journals prior catalog and rewritten per-app targets before mutating.
+  func deleteNodes(ids: [String], perAppTargets: [String: String] = [:],
+                   synchronize: () async throws -> Void) async throws -> [String: Any] {
+    guard transaction == nil else { throw SubscriptionError.invalidState }
+    let marker = RefreshTransaction(schemaVersion: 1, subscriptions: try JSONEncoder().encode(catalog),
+      routing: Data(), subscriptionID: "", approvedChain: [], candidateSecretRefs: [],
+      catalogReplacement: true, selection: true, perAppTargets: perAppTargets.isEmpty ? nil : perAppTargets)
+    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    transaction = marker
+    var synced = false
+    do {
+      let result = try deleteNodes(ids: ids, inTransaction: true)
+      try await synchronize(); synced = true; try Task.checkCancellation()
+      try FileManager.default.removeItem(at: transactionURL); transaction = nil
+      return result
+    } catch { try rollbackPublication(recoveringAfterInterruption: synced); throw error }
+  }
+
+  private func deleteNodes(ids: [String], inTransaction: Bool) throws -> [String: Any] {
+    guard (inTransaction || transaction == nil), !ids.isEmpty, !ids.contains(where: { $0 == catalog.selectedNodeID }) else { throw SubscriptionError.invalidState }
     let previous = catalog
     do {
       for id in ids {
@@ -1353,6 +1382,11 @@ final class SubscriptionStore {
           let subscription = catalog.subscriptions.first(where: { $0.id == subscriptionID })
     else { return false }
     return subscription.nodes.contains(where: { $0.id == selected })
+  }
+
+  func nodeIDs(subscriptionID: String) -> Set<String> {
+    guard let record = catalog.subscriptions.first(where: { $0.id == subscriptionID }) else { return [] }
+    return Set(record.allNodes.map(\.id))
   }
 
   func selectedOutboundRef() -> String? {
@@ -2726,6 +2760,7 @@ private struct RefreshTransaction: Codable {
   let candidateSecretRefs: [String]
   var catalogReplacement: Bool?
   var selection: Bool?
+  var perAppTargets: [String: String]?
 }
 
 private struct SubscriptionCatalog: Codable {

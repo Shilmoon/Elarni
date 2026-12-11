@@ -5305,6 +5305,29 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('port editor and HTTP inbound toggle display per_app_proxy_own_port with app name', (tester) async {
+    final control = FakeTunnelControl()
+      ..onUpdate = (_) => Future.error(
+        PlatformException(code: 'per_app_proxy_own_port', details: ['C:/Apps/Telegram/telegram.exe']),
+      );
+    await pumpApp(tester, control);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await tester.pumpAndSettle();
+    const expected = "Setting could not be applied. telegram.exe: the proxy address is Elarni's own proxy port. Use the other app's port.";
+    await reveal(tester, find.text('HTTP inbound'));
+    await tester.tap(find.text('HTTP inbound'));
+    await tester.pumpAndSettle();
+    expect(find.text(expected), findsOneWidget);
+    await reveal(tester, find.text('SOCKS5 and HTTP ports'));
+    await tester.tap(find.text('SOCKS5 and HTTP ports'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.widgetWithText(FilledButton, 'Save')));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: find.byType(AlertDialog), matching: find.text(expected)), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
 }
 
 // A desktop core whose catalog does not load: every read fails with [code]

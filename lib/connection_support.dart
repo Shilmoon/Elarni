@@ -48,6 +48,12 @@ final class ConnectionIssue {
             l10n.issuePerAppTargetChainedNamed(apps),
             l10n.issuePerAppTargetChainedRemedy,
           );
+        case 'per_app_proxy_own_port':
+          return ConnectionIssue(
+            error.code,
+            l10n.perAppTargetOwnPort(apps),
+            '',
+          );
       }
     }
     return forCode(error.code);
@@ -159,6 +165,7 @@ final class ConnectionIssue {
         l10n.issuePerAppTargetChained,
         l10n.issuePerAppTargetChainedRemedy,
       ),
+      'per_app_proxy_own_port' => (l10n.proxyIsOwnPort, ''),
       'assets_missing' => (
         l10n.issueAssetsMissing,
         l10n.issueAssetsMissingRemedy,

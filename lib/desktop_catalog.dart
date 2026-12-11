@@ -35,7 +35,11 @@ PlatformException desktopError(
   // gone or connects through another server, which the window names.
   details:
       listener?.port ??
-      (const {'per_app_target_missing', 'per_app_target_chained'}.contains(code)
+      (const {
+        'per_app_target_missing',
+        'per_app_target_chained',
+        'per_app_proxy_own_port',
+      }.contains(code)
           ? missing
           : null),
   message: switch (code) {
@@ -71,6 +75,8 @@ PlatformException desktopError(
       'An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.',
     'per_app_target_chained' =>
       "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.",
+    'per_app_proxy_own_port' =>
+      "An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app's target first.",
     'invalid_configuration' => 'The connection configuration is invalid.',
     'approval_required' =>
       'This source needs approval before it can be contacted.',
@@ -1222,6 +1228,33 @@ final class DesktopCatalog {
     );
   }
 
+  /// Rewrites per-app server targets naming any of [nodeIds] to follow the
+  /// routing rules instead, so deleted or hidden servers never leave broken
+  /// targets.
+  void routePerAppTargetsInstead(Iterable<String> nodeIds) {
+    final ids = nodeIds.toSet();
+    if (ids.isEmpty) return;
+    final settings = catalogMap(data['settings'] ?? {});
+    if (settings['perAppTargets'] case final Map targets) {
+      var changed = false;
+      final updated = <String, Object?>{};
+      for (final MapEntry(:key, :value) in targets.entries) {
+        if (value is String &&
+            value.startsWith('node:') &&
+            ids.contains(value.substring(5))) {
+          updated[key as String] = 'routing';
+          changed = true;
+        } else {
+          updated[key as String] = value;
+        }
+      }
+      if (changed) {
+        settings['perAppTargets'] = updated;
+        data['settings'] = settings;
+      }
+    }
+  }
+
   /// The selected server and a subscription's last one stay. A provider's
   /// server is hidden instead, so that its next refresh keeps it out.
   void deleteNode(String id) {
@@ -1242,6 +1275,7 @@ final class DesktopCatalog {
             nodes.firstWhere((node) => node['id'] == id),
           ],
       });
+      routePerAppTargetsInstead([id]);
       reconcileSelection();
       return;
     }
