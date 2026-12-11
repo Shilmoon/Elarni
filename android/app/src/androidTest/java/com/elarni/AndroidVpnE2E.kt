@@ -859,6 +859,79 @@ class AndroidVpnE2E {
                     service.readLockdown = { false }
                     ui.waitUntil(10_000) { repo.state.value.connection == "connected" && service.splitsApps }
                 } }
+                // A per-app target that resolves on connect and first fails DNS during a lockdown rebuild keeps its
+                // one-shot unresolved-target notice alongside the lockdown notice so both display (unresolved once).
+                val originalLookup = repo.engine.lookupHost
+                val failTargetLookup = java.util.concurrent.atomic.AtomicBoolean(false)
+                repo.engine.lookupHost = { network, host ->
+                    if (host != "target.elarni.test") originalLookup(network, host)
+                    else if (failTargetLookup.get()) throw UnknownHostException(host)
+                    else listOf(InetAddress.getByName("127.0.0.1"))
+                }
+                call("import", obj("text" to "socks://target.elarni.test:${upstream.port}#Unresolved%20target"))
+                val targetId = snapshot().nodes.single { it.string("name") == "Unresolved target" }.getString("id")
+                try {
+                    call("settings", obj("settings" to obj("perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a", "com.elarni.traffic.b")),
+                        "perAppTargets" to obj("com.elarni.traffic.a" to "node:$targetId"))))
+                    ui.waitUntil(10_000) { repo.state.value.connection == "connected" && service.splitsApps }
+                    assertFalse("Target resolves before lockdown", repo.engine.perAppTargetUnresolved)
+                    assertFalse("No unresolved notice pending before lockdown", repo.state.value.perAppTargetUnresolvedPending)
+                    val events = repo.state.value.event; val unresolvedEvents = repo.state.value.perAppTargetUnresolvedEvent
+                    failTargetLookup.set(true); service.readLockdown = { true }
+                    runCatching { ui.waitUntil(10_000) { repo.state.value.error == "per_app_lockdown_on" && !service.splitsApps } }
+                    assertEquals("connected", repo.state.value.connection)
+                    assertEquals("per_app_lockdown_on", repo.state.value.error)
+                    assertTrue("Target failed DNS during lockdown rebuild", repo.engine.perAppTargetUnresolved)
+                    assertEquals("Lockdown notice came once", events + 1, repo.state.value.event)
+                    assertEquals("Unresolved-target notice came once", unresolvedEvents + 1, repo.state.value.perAppTargetUnresolvedEvent)
+                    val lockdownText = errorMessage("per_app_lockdown_on"); val unresolvedText = errorMessage("per_app_target_unresolved")
+                    var sawLockdown = false; var sawUnresolved = false
+                    runCatching { ui.waitUntil(30_000) {
+                        if (ui.onAllNodesWithText(lockdownText).fetchSemanticsNodes().isNotEmpty()) sawLockdown = true
+                        if (ui.onAllNodesWithText(unresolvedText).fetchSemanticsNodes().isNotEmpty()) sawUnresolved = true
+                        sawLockdown && sawUnresolved
+                    } }
+                    assertTrue("Home shows the lockdown notice", sawLockdown)
+                    assertTrue("Home shows the unresolved-target notice", sawUnresolved)
+                    // Close the activity while the unresolved-target snackbar is visible, then reopen a fresh
+                    // activity while the tunnel stays connected: the notice must already be cleared and stay absent.
+                    val appContext = ui.activity.applicationContext; val appRepo = repo; val oldActivity = ui.activity
+                    ui.runOnUiThread { oldActivity.finish() }
+                    val destroyDeadline = android.os.SystemClock.uptimeMillis() + 5_000L
+                    while (!oldActivity.isDestroyed && android.os.SystemClock.uptimeMillis() < destroyDeadline) Thread.sleep(50)
+                    assertTrue("Old activity destroyed", oldActivity.isDestroyed)
+                    assertFalse("Disposing the activity clears the displayed unresolved-target notice", appRepo.state.value.perAppTargetUnresolvedPending)
+                    assertEquals("connected", appRepo.state.value.connection)
+                    appContext.startActivity(android.content.Intent(launchIntent).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    val reopenDeadline = android.os.SystemClock.uptimeMillis() + 10_000L
+                    while (android.os.SystemClock.uptimeMillis() < reopenDeadline &&
+                        !runCatching { ui.activityRule.scenario.state == Lifecycle.State.RESUMED && ui.activity !== oldActivity }.getOrDefault(false)) Thread.sleep(50)
+                    assertTrue("Reopened fresh MainActivity", runCatching { ui.activityRule.scenario.state == Lifecycle.State.RESUMED && ui.activity !== oldActivity }.getOrDefault(false))
+                    assertEquals("Fresh activity starts with lastUnresolvedNoticeEvent == 0", 0L, ui.activity.interaction.lastUnresolvedNoticeEvent)
+                    val absenceDeadline = android.os.SystemClock.uptimeMillis() + 2_500L
+                    var sawAgain = false
+                    while (android.os.SystemClock.uptimeMillis() < absenceDeadline) {
+                        if (runCatching { ui.onAllNodesWithText(unresolvedText).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)) { sawAgain = true; break }
+                        Thread.sleep(100)
+                    }
+                    assertFalse("Reopening the activity must not display the unresolved-target notice twice", sawAgain)
+                    assertFalse("Unresolved-target notice stays consumed after reopen", repo.state.value.perAppTargetUnresolvedPending)
+                    assertEquals("Lockdown on stays the state's error", "per_app_lockdown_on", repo.state.value.error)
+                    assertTrue("Recent issues keep both notices",
+                        repo.state.value.issues.take(2).map { it.string("code") }.containsAll(listOf("per_app_lockdown_on", "per_app_target_unresolved")))
+                    repeat(3) { runBlocking { repo.tick() } }
+                    assertEquals("No second lockdown notice", events + 1, repo.state.value.event)
+                    assertEquals("No second unresolved-target notice", unresolvedEvents + 1, repo.state.value.perAppTargetUnresolvedEvent)
+                    assertFalse("Unresolved-target notice stays consumed", repo.state.value.perAppTargetUnresolvedPending)
+                    failTargetLookup.set(false); service.readLockdown = { false }
+                    ui.waitUntil(10_000) { repo.state.value.connection == "connected" && service.splitsApps }
+                    assertFalse("Target resolves again once DNS recovers", repo.engine.perAppTargetUnresolved)
+                    assertEquals("No new unresolved-target notice on recovery", unresolvedEvents + 1, repo.state.value.perAppTargetUnresolvedEvent)
+                } finally {
+                    repo.engine.lookupHost = originalLookup
+                    call("settings", obj("settings" to obj("perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")), "perAppTargets" to JSONObject())))
+                    call("deleteNode", obj("id" to targetId))
+                }
                 // Lockdown's notice speaks of the tunnel, yet it stayed the state's error after Disconnect.
                 service.readLockdown = { true }
                 runCatching { ui.waitUntil(10_000) { repo.state.value.error == "per_app_lockdown_on" } }

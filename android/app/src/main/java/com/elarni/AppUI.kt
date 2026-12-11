@@ -85,6 +85,7 @@ import java.util.Date
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 @Composable fun RouteIcon(kind: String, description: String? = null, color: Color = MaterialTheme.colorScheme.onSurface, iconSize: Dp = 24.dp) {
@@ -404,6 +405,24 @@ private val LocalReselect = compositionLocalOf { 0 }
                 }
             // A rotation cut the notice's message short: it does not come back, so it must not stay as the error either.
             } else if (error in Repository.notices) activity.repository.clearError(error)
+        }
+    }
+    LaunchedEffect(state.perAppTargetUnresolvedEvent, state.perAppTargetUnresolvedPending) {
+        if (!state.perAppTargetUnresolvedPending) return@LaunchedEffect
+        val noticeEvent = state.perAppTargetUnresolvedEvent
+        val message = Repository.perAppTargetUnresolvedMessage(state, activity.interaction.lastUnresolvedNoticeEvent)
+        if (message != null) {
+            // Wait for any active snackbar (such as a lockdown notice) so a rotation before this notice appears
+            // does not mark it already shown.
+            snapshotFlow { snackbar.currentSnackbarData }.first { it == null }
+            activity.interaction.lastUnresolvedNoticeEvent = noticeEvent
+            try {
+                snackbar.showSnackbar(errorMessage(message), withDismissAction = true)
+            } finally {
+                activity.repository.clearPerAppTargetUnresolved(noticeEvent)
+            }
+        } else {
+            activity.repository.clearPerAppTargetUnresolved(noticeEvent)
         }
     }
     BackHandler(detail.isNotEmpty() || page != "home") { if (detail.isNotEmpty()) leave("back") else primary("home") }
@@ -1959,6 +1978,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     "invalid_trusted_wifi" -> R.string.use_up_to_64_wi_fi
     "per_app_target_missing" -> R.string.an_app_in_per_app_routing
     "per_app_target_chained", "per_app_target_server_chained" -> R.string.an_app_in_per_app_routing_is
+    "per_app_target_unresolved" -> R.string.per_app_target_unresolved
     "per_app_none_installed" -> R.string.none_of_the_apps_chosen_for_the_vpn
     "per_app_lockdown_on" -> R.string.android_s_block_connections_without_vpn
     "per_app_lockdown_off" -> R.string.block_connections_without_vpn_is_off

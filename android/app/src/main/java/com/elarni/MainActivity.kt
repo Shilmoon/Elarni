@@ -65,6 +65,7 @@ class InteractionModel : ViewModel() {
     /** "saving" from a flipped switch until its save ends, then "saved" for a moment; the top bar shows it. */
     var saveStatus by mutableStateOf("")
     var lastErrorEvent = -1L
+    var lastUnresolvedNoticeEvent = 0L
     /** The state's event when this screen first showed it; an event from before shows only while its error stands
      *  ([Repository.eventMessage]). */
     var openedEvent: Long? = null

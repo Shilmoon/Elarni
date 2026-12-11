@@ -123,6 +123,8 @@ final class TunnelMethodChannel {
   var rolledBackPlanDigests: Set<String> = []
   // The provider instance whose version the app last compared with its own.
   private var versionCheckedInstance: String?
+  // The provider session (instance, generation, plan digest) for which a per-app unresolved-target notice was emitted.
+  var perAppUnresolvedNotified: (instanceID: String, generation: UInt64, configurationDigest: String)?
   var automationNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
   var automationSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
   var automationJitter: () -> Double = { Double.random(in: -1...1) }
@@ -788,7 +790,7 @@ final class TunnelMethodChannel {
                 state = self.stateName(selected.connection.status)
                 if state == "connected" { self.bridgeRestartFailed = false }
                 if ["connected", "reasserting"].contains(state) { metrics = try? await self.runtimeMetrics() }
-                else { self.coreFailover = nil }
+                else { self.coreFailover = nil; self.perAppUnresolvedNotified = nil }
                 // The provider keeps its routes when its core stops by itself, and the system then
                 // says reasserting, as during a server switch; the provider tells the two apart.
                 if state == "reasserting", let metrics, CoreRestartBudget.coreFailed(metrics) {
@@ -805,7 +807,7 @@ final class TunnelMethodChannel {
               }
               // A successful preferences read with no Elarni profile is a
               // known disconnected state. Actual query errors still propagate.
-              catch RunnerTunnelError.notPrepared { state = "disconnected" }
+              catch RunnerTunnelError.notPrepared { state = "disconnected"; self.perAppUnresolvedNotified = nil }
               let liveness = state == "connected" ? metrics?["liveness"] as? String : nil
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
@@ -1171,10 +1173,18 @@ final class TunnelMethodChannel {
   func runtimeMetrics() async throws -> [String: Any] {
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
-    catch RunnerTunnelError.notPrepared { return [:] }
+    catch RunnerTunnelError.notPrepared {
+      coreFailover = nil
+      perAppUnresolvedNotified = nil
+      return [:]
+    }
     guard let session = selected.connection as? NETunnelProviderSession,
-          [.connected, .reasserting].contains(selected.connection.status),
-          let response = try await sendProviderMessage(Data("state".utf8), session: session),
+          [.connected, .reasserting].contains(selected.connection.status) else {
+      coreFailover = nil
+      perAppUnresolvedNotified = nil
+      return [:]
+    }
+    guard let response = try await sendProviderMessage(Data("state".utf8), session: session),
           let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
       coreFailover = nil
       return [:]
@@ -1187,6 +1197,20 @@ final class TunnelMethodChannel {
       if let own = Self.bundleVersion, running != own {
         channel.invokeMethod("subscriptionsChanged", arguments: ["error": String(localized:
           "The VPN extension that is running (\(running)) is not this app's (\(own)). Delete other copies of Elarni, then disconnect and connect again.")])
+      }
+    }
+    if object["state"] as? String == "connected" {
+      if object["perAppTargetUnresolved"] as? Bool == true,
+         let instance = object["instanceID"] as? String,
+         let generation = object["generation"] as? UInt64 {
+        let key = (instanceID: instance, generation: generation,
+                   configurationDigest: object["configurationDigest"] as? String ?? "")
+        if perAppUnresolvedNotified.map({ $0 != key }) ?? true {
+          perAppUnresolvedNotified = key
+          channel.invokeMethod("subscriptionsChanged", arguments: ["error": "per_app_target_unresolved"])
+        }
+      } else {
+        perAppUnresolvedNotified = nil
       }
     }
     if object["state"] as? String == "connected", commands.intent == .connected,

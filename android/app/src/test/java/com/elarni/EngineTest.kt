@@ -1,7 +1,10 @@
 package com.elarni
 
 import com.elarni.Engine.Companion.Transport
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -126,5 +129,51 @@ class EngineTest {
         } finally {
             pools.shutdownNow()
         }
+    }
+
+    @Test fun perAppOnlyEndpointMatchesDesktopSemantics() {
+        fun path(index: Int) = "/outbounds/$index/settings/vnext/0/address"
+        fun outbound(tag: String, protocol: String) = JSONObject().put("tag", tag).put("protocol", protocol)
+        fun rule(ruleTag: String?, outboundTag: String) = JSONObject().put("outboundTag", outboundTag).apply {
+            if (ruleTag != null) put("ruleTag", ruleTag)
+        }
+        for (prefix in listOf("elarni-", "elarni1-")) {
+            val own = if (prefix == "elarni-") "provider-app" else "elarni-app-0"
+            val compiled = JSONObject()
+                .put("outbounds", JSONArray()
+                    .put(outbound("proxy", "vless"))
+                    .put(outbound(own, "vless"))
+                    .put(outbound("${prefix}direct", "freedom"))
+                    .put(outbound("${prefix}app-0", "vless"))
+                    .put(outbound("${prefix}app-1", "socks"))
+                    .put(outbound("elarni-failover-1", "vless")))
+                .put("routing", JSONObject().put("rules", JSONArray()
+                    .put(rule("elarni-per-app-listed-0", "${prefix}app-0"))
+                    .put(rule("elarni-per-app-listed-1", "${prefix}direct"))
+                    .put(rule("provider-rule", own))
+                    .put(rule(null, "proxy"))))
+            assertTrue(prefix, Engine.perAppOnlyEndpoint(compiled, listOf(path(3))))
+            assertTrue(prefix, Engine.perAppOnlyEndpoint(compiled, listOf(path(0), path(3))))
+            assertFalse(prefix, Engine.perAppOnlyEndpoint(compiled, listOf(path(0), path(1), path(2), path(4), path(5))))
+            assertFalse(prefix, Engine.perAppOnlyEndpoint(compiled, emptyList()))
+            assertFalse(prefix, Engine.perAppOnlyEndpoint(compiled, listOf("/outbounds/99/address", "/inbounds/3/address", "host")))
+        }
+        val hashed = JSONObject()
+            .put("outbounds", JSONArray()
+                .put(outbound("proxy", "vless"))
+                .put(outbound("elarni-app-9f86d081884c7d65", "vless"))
+                .put(outbound("elarni2-app-9f86d081884c7d65-1", "vless"))
+                .put(outbound("elarni-app-gateway", "vless"))
+                .put(outbound("elarni-app-4e07408562bedb8b", "vless")))
+            .put("routing", JSONObject().put("rules", JSONArray()
+                .put(rule("elarni-per-app-listed-0", "elarni-app-9f86d081884c7d65"))
+                .put(rule("elarni-per-app-listed-1", "elarni2-app-9f86d081884c7d65-1"))
+                .put(rule("elarni-per-app-listed-2", "elarni-app-gateway"))
+                .put(rule("provider-rule", "elarni-app-4e07408562bedb8b"))))
+        assertTrue(Engine.perAppOnlyEndpoint(hashed, listOf(path(1))))
+        assertTrue(Engine.perAppOnlyEndpoint(hashed, listOf(path(2))))
+        assertFalse(Engine.perAppOnlyEndpoint(hashed, listOf(path(3))))
+        assertFalse(Engine.perAppOnlyEndpoint(hashed, listOf(path(4))))
+        assertFalse(Engine.perAppOnlyEndpoint(hashed, listOf(path(0))))
     }
 }

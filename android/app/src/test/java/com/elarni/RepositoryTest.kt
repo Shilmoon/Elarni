@@ -458,4 +458,41 @@ class RepositoryTest {
         assertNull(Repository.eventMessage(state.copy(error = null), opened = state.event))
         runDue(); assertEquals(1L, state.event)
     }
+    @Test fun perAppTargetUnresolvedIsAOneShotNoticeWithLocalizedResource() {
+        assertTrue("Localized string resource must exist", R.string.per_app_target_unresolved != 0)
+        val start = AppState(catalog = JSONObject(), connection = "connected")
+        val reported = Repository.reportedPerAppTargetUnresolved(start, JSONObject().put("code", "per_app_target_unresolved"))
+        assertTrue(reported.perAppTargetUnresolvedPending && reported.perAppTargetUnresolvedEvent == 1L)
+        assertEquals("per_app_target_unresolved", reported.issues.first().getString("code"))
+        assertTrue("A succeeding command keeps the pending notice", Repository.succeeded(reported).perAppTargetUnresolvedPending)
+        assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(reported, lastShown = 0L))
+        assertNull("Rotation after display started does not re-show it", Repository.perAppTargetUnresolvedMessage(reported, lastShown = reported.perAppTargetUnresolvedEvent))
+        val consumed = Repository.clearedPerAppTargetUnresolved(reported, reported.perAppTargetUnresolvedEvent)
+        assertFalse(consumed.perAppTargetUnresolvedPending)
+        assertNull("Cleared once shown so reopening Elarni does not show it again", Repository.perAppTargetUnresolvedMessage(consumed, lastShown = 0L))
+        val newer = Repository.reportedPerAppTargetUnresolved(reported, JSONObject().put("code", "per_app_target_unresolved"))
+        assertTrue("Stale consume must not clear a newer notice", Repository.clearedPerAppTargetUnresolved(newer, reported.perAppTargetUnresolvedEvent).perAppTargetUnresolvedPending)
+        assertFalse("Unconditional clear drops the pending notice", Repository.clearedPerAppTargetUnresolved(newer).perAppTargetUnresolvedPending)
+        assertTrue(Repository.keepsUnresolvedNotice("connected") && Repository.keepsUnresolvedNotice("connecting"))
+        for (ended in listOf("disconnecting", "disconnected", "paused", "failed")) assertFalse(ended, Repository.keepsUnresolvedNotice(ended))
+    }
+    @Test fun perAppTargetUnresolvedSurvivesLockdownRebuildEventAndNeitherOverwritesTheOther() {
+        val start = AppState(catalog = JSONObject(), connection = "connected")
+        for (lockdownCode in listOf("per_app_lockdown_on", "per_app_lockdown_off", "per_app_none_installed")) {
+            val afterStart = Repository.reportedPerAppTargetUnresolved(start, JSONObject().put("code", "per_app_target_unresolved"))
+            val afterLockdown = Repository.reported(afterStart, lockdownCode, null, null, JSONObject().put("code", lockdownCode))
+            assertEquals(lockdownCode, Repository.eventMessage(afterLockdown, opened = start.event))
+            assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(afterLockdown, lastShown = 0L))
+            assertEquals(listOf(lockdownCode, "per_app_target_unresolved"), afterLockdown.issues.take(2).map { it.getString("code") })
+            val afterUnresolvedShown = Repository.clearedPerAppTargetUnresolved(afterLockdown, afterLockdown.perAppTargetUnresolvedEvent)
+            assertEquals(lockdownCode, afterUnresolvedShown.error)
+            assertNull(Repository.perAppTargetUnresolvedMessage(afterUnresolvedShown, lastShown = 0L))
+            assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(afterLockdown.copy(error = null), lastShown = 0L))
+            if (lockdownCode == "per_app_lockdown_on") {
+                val repeated = Repository.reportedPerAppTargetUnresolved(afterUnresolvedShown, JSONObject().put("code", "per_app_target_unresolved"))
+                assertEquals("per_app_lockdown_on", repeated.error)
+                assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(repeated, lastShown = afterLockdown.perAppTargetUnresolvedEvent))
+            }
+        }
+    }
 }
