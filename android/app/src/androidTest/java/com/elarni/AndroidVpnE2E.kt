@@ -861,7 +861,10 @@ class AndroidVpnE2E {
                 } }
                 // A per-app target that resolves on connect and first fails DNS during a lockdown rebuild keeps its
                 // one-shot unresolved-target notice alongside the lockdown notice so both display (unresolved once).
-                val originalLookup = repo.engine.lookupHost
+                // The section finishes the activity that [repo] reads; its cleanup must not depend on that activity, or a failed
+                // check there turns into an NPE that hides it.
+                val repository = repo
+                val originalLookup = repository.engine.lookupHost
                 val failTargetLookup = java.util.concurrent.atomic.AtomicBoolean(false)
                 repo.engine.lookupHost = { network, host ->
                     if (host != "target.elarni.test") originalLookup(network, host)
@@ -900,6 +903,9 @@ class AndroidVpnE2E {
                     val destroyDeadline = android.os.SystemClock.uptimeMillis() + 5_000L
                     while (!oldActivity.isDestroyed && android.os.SystemClock.uptimeMillis() < destroyDeadline) Thread.sleep(50)
                     assertTrue("Old activity destroyed", oldActivity.isDestroyed)
+                    // This rule runs effects on its test dispatcher, not the main thread: the disposed notice's effect ends,
+                    // and clears the notice, once the test waits for Compose to be idle.
+                    ui.waitForIdle()
                     assertFalse("Disposing the activity clears the displayed unresolved-target notice", appRepo.state.value.perAppTargetUnresolvedPending)
                     assertEquals("connected", appRepo.state.value.connection)
                     appContext.startActivity(android.content.Intent(launchIntent).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -928,9 +934,9 @@ class AndroidVpnE2E {
                     assertFalse("Target resolves again once DNS recovers", repo.engine.perAppTargetUnresolved)
                     assertEquals("No new unresolved-target notice on recovery", unresolvedEvents + 1, repo.state.value.perAppTargetUnresolvedEvent)
                 } finally {
-                    repo.engine.lookupHost = originalLookup
-                    call("settings", obj("settings" to obj("perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")), "perAppTargets" to JSONObject())))
-                    call("deleteNode", obj("id" to targetId))
+                    repository.engine.lookupHost = originalLookup
+                    runBlocking { repository.execute("settings", obj("settings" to obj("perAppProcesses" to JSONArray(listOf("com.elarni.traffic.a")), "perAppTargets" to JSONObject()))) }
+                    runBlocking { repository.execute("deleteNode", obj("id" to targetId)) }
                 }
                 // Lockdown's notice speaks of the tunnel, yet it stayed the state's error after Disconnect.
                 service.readLockdown = { true }

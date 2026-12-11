@@ -25,19 +25,29 @@ struct NativeControlChecks {
 
   private nonisolated static let checkLock = NSLock()
   private nonisolated(unsafe) static var activeCheck = "startup"
+  private nonisolated(unsafe) static var activeSince = DispatchTime.now()
   nonisolated static var currentCheck: String {
     get { checkLock.withLock { activeCheck } }
-    set { checkLock.withLock { activeCheck = newValue } }
+    set { checkLock.withLock { activeCheck = newValue; activeSince = .now() } }
   }
+  // Each check gets its own time, so a hung check fails however many checks ran before it on however slow a runner.
+  // One time for the whole run failed on GitHub's macOS runners once the checks took 6 s on a fast Mac.
+  nonisolated static let checkTimeout = 20.0
 
   static func main() async {
     if CommandLine.arguments.count > 1 {
       let core = URL(fileURLWithPath: CommandLine.arguments[1])
       ProbeProcess.setExecutableResolver { core }
     }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
-      fputs("FAIL [\(currentCheck)] native control checks timed out\n", stderr)
-      exit(1)
+    Thread.detachNewThread {
+      while true {
+        Thread.sleep(forTimeInterval: 0.5)
+        let (check, since) = checkLock.withLock { (activeCheck, activeSince) }
+        if DispatchTime.now() > since + checkTimeout {
+          fputs("FAIL [\(check)] native control check timed out after \(Int(checkTimeout)) s\n", stderr)
+          exit(1)
+        }
+      }
     }
     do { try await run() }
     catch let failure as Failure { fputs("FAIL [\(currentCheck)] \(failure.message)\n", stderr); exit(1) }
