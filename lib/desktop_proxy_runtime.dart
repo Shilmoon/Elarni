@@ -70,22 +70,37 @@ extension _ProxyRuntime on DesktopProxy {
     }
   }
 
-  // Another process can empty the geofile cache under the catalog. Prepare the
-  // selected route's files again once, as Refresh routing data would.
+  // Another process can empty the geofile cache under the catalog, and a
+  // backup restore or failed initial download leaves a route with URLs but no
+  // prepared revision yet. Prepare the selected route's files before starting,
+  // and retry once if the cache lost a recorded revision.
   Future<CatalogMap> _connectPreparingLostAssets() async {
-    // Only a Connect with a list to download waits for it: without one,
-    // Connect keeps its turn in the hand-off from a refresh that held the
-    // controller.
+    // Only a Connect with a list or geofiles to download waits for them:
+    // without either, Connect keeps its turn in the hand-off from a refresh
+    // that held the controller.
     final listsMissing =
         _catalog != null &&
         _missingLists(_catalog!) != null &&
         await _downloadMissingLists();
+    if (_catalog != null && _missingGeofiles(_catalog!) != null) {
+      try {
+        await _prepareMissingGeofiles();
+      } on PlatformException catch (error) {
+        if (const {'assets_missing', 'missing_geodata'}.contains(error.code)) {
+          _listenerFailure = null;
+          _state = 'failed';
+          await _syncSystemProxy();
+        }
+        rethrow;
+      }
+    }
     try {
       return await _connect(listsMissing: listsMissing);
     } on PlatformException catch (error) {
       if (error.code != 'assets_missing') rethrow;
     }
     final lost = DesktopProxy._runtimeAssets(_catalog!)['assetRevision'];
+    if (lost == null) throw desktopError('assets_missing');
     final stops = _linkStopGeneration;
     while (_operation != null) await _operation!.future;
     try {
@@ -106,12 +121,8 @@ extension _ProxyRuntime on DesktopProxy {
     return _connect(listsMissing: listsMissing);
   }
 
-  // The selected server's routing profile, when it is on, and its managed
-  // lists that were never downloaded. Their rules are not in the
-  // configuration until they are.
-  static ({String route, List<String> sources})? _missingLists(
-    DesktopCatalog catalog,
-  ) {
+  // The selected server's enabled routing profile, or null.
+  static CatalogMap? _selectedEnabledRoute(DesktopCatalog catalog) {
     final nodeId = catalog.selected;
     if (nodeId == null) return null;
     final source = catalog.sources
@@ -123,7 +134,67 @@ extension _ProxyRuntime on DesktopProxy {
     final id = source == null ? null : catalog.assignments[source['id']];
     if (id == null) return null;
     final route = catalog.route(id as String);
-    if (route['enabled'] != true) return null;
+    return route['enabled'] == true ? route : null;
+  }
+
+  // The selected enabled routing profile's ID when it configures geofile URLs
+  // without a prepared revision yet (for example after restoring a backup).
+  static String? _missingGeofiles(DesktopCatalog catalog) {
+    final route = _selectedEnabledRoute(catalog);
+    if (route == null || route['assetRevision'] != null) return null;
+    final profile = catalogMap(route['profile']);
+    final hasGeo = ['Geoipurl', 'Geositeurl'].any(
+      (key) => profile[key] is String && (profile[key]! as String).isNotEmpty,
+    );
+    return hasGeo ? route['id']! as String : null;
+  }
+
+  // Connect prepares the selected route's geofiles when it configures geofile
+  // URLs without a prepared revision, so Xray never starts with geodata rules
+  // and no assets (which would surface as a generic connection_failed).
+  Future<void> _prepareMissingGeofiles() async {
+    if (_catalog == null ||
+        !{'disconnected', 'prepared', 'failed'}.contains(_state))
+      return;
+    final stops = _linkStopGeneration;
+    while (_operation != null) await _operation!.future;
+    if (_disposed || stops != _linkStopGeneration) {
+      throw desktopError('cancelled');
+    }
+    if (_catalog == null || _missingGeofiles(_catalog!) == null) return;
+    PlatformException? failure;
+    await _mutate((candidate) async {
+      final routeId = _missingGeofiles(candidate);
+      if (routeId == null) return {};
+      try {
+        await _refreshGeofiles(candidate, routeId);
+      } on PlatformException catch (error) {
+        if (error.code == 'cancelled') rethrow;
+        candidate.geofilesFailed(routeId, error);
+        failure = error;
+      }
+      return {};
+    }, refreshAssets: false);
+    if (_disposed || stops != _linkStopGeneration) {
+      throw desktopError('cancelled');
+    }
+    if (failure != null) {
+      if (failure!.code == 'missing_geodata') throw failure!;
+      // The routing profile records the download error; Connect reports missing
+      // geofiles rather than starting Xray without them.
+      throw desktopError('assets_missing');
+    }
+  }
+
+  // The selected server's routing profile, when it is on, and its managed
+  // lists that were never downloaded. Their rules are not in the
+  // configuration until they are.
+  static ({String route, List<String> sources})? _missingLists(
+    DesktopCatalog catalog,
+  ) {
+    final route = _selectedEnabledRoute(catalog);
+    if (route == null) return null;
+    final id = route['id']! as String;
     final lists = catalogMap(route['lists'] ?? {});
     final missing = [
       for (final item in catalogList(
@@ -312,6 +383,7 @@ extension _ProxyRuntime on DesktopProxy {
   }) async {
     _listenerFailure = null;
     if (catalog.selected == null) throw desktopError('invalid_profile');
+    if (_missingGeofiles(catalog) != null) throw desktopError('assets_missing');
     _state = 'connecting';
     _coreStatus = null;
     _coreRuns(catalog, null);

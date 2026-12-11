@@ -247,6 +247,7 @@ struct NativeControlChecks {
     currentCheck = "freshInstallLoginChecks"
     try await freshInstallLoginChecks()
     await record("otherSubscriptionAssetsCheck") { try await otherSubscriptionAssetsCheck(defaults: defaults) }
+    await record("connectAfterBackupRestorePreparesAssetsCheck") { try await connectAfterBackupRestorePreparesAssetsCheck(defaults: defaults) }
     await record("crossSubscriptionRecoveryCheck") { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
     await record("coreFailoverCheck") { try await coreFailoverCheck(defaults: defaults) }
     await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
@@ -4763,6 +4764,100 @@ struct NativeControlChecks {
       throw Failure(message: "a server of another subscription was saved without its routing geofiles")
     }
     print("PASS selecting a server of another subscription prepares its routing geofiles")
+  }
+
+  // Connecting right after restoring a backup prepares pending routing geofiles before saving the plan,
+  // including when a background maintenance refresh is already downloading the same profile.
+  static func connectAfterBackupRestorePreparesAssetsCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-restore-connect-assets-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
+    func field(_ number: UInt8, _ bytes: Data) -> Data { Data([number << 3 | 2, UInt8(bytes.count)]) + bytes }
+    func site(_ code: String, _ domain: String) -> Data {
+      field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
+    }
+    let seedHex = String(repeating: "0", count: 64)
+    let seedDir = directory.appendingPathComponent("device/routing/Assets/\(seedHex)", isDirectory: true)
+    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    var prepareCalls = 0
+    var gate: CheckedContinuation<Void, Error>?
+    var waitForGate = false
+    store.routing.prepareRoutingAssets = { request in
+      prepareCalls += 1
+      if waitForGate {
+        try await withCheckedThrowingContinuation { gate = $0 }
+      }
+      var seeded = request
+      seeded["previous"] = seedHex
+      seeded["refresh"] = false
+      return try await RoutingResourceFetcher.prepareRoutingAssets(seeded)
+    }
+    try store.routing.importProvider(
+      #"{"Name":"Backup asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+      subscriptionID: selected.subscription
+    )
+    let password = "restore-connect-assets-check"
+    let sealed = try TunnelMethodChannel.invokeLibXray(
+      method: "sealCatalogBackup",
+      payload: ["catalog": try store.backupCatalog().document, "password": password]
+    )["text"] as! String
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let manager = SwitchManager(plan: Data(#"{"outboundFormat":"xrayProfile"}"#.utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    manager.fixtureSession.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+
+    // 1. Direct Connect after restoreCatalogBackup (without selectNode) prepares pending geofiles.
+    _ = try await messenger.call("restoreCatalogBackup", arguments: [
+      "password": password, "headless": true, "content": sealed,
+    ])
+    // Restore removed old assets; re-seed the synthetic source dir so prepareRoutingAssets works offline.
+    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    _ = try await messenger.call("connect")
+    var saved = (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as! Data
+    var plan = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+    guard plan["routingRevision"] is String, plan["assetRevision"] is String, prepareCalls == 1 else {
+      throw Failure(message: "connect after restoreCatalogBackup saved plan without assetRevision: \(plan)")
+    }
+    _ = try await messenger.call("disconnect")
+
+    // 2. Connect while background refreshGeofiles is already downloading joins the same job without deadlock.
+    _ = try await messenger.call("restoreCatalogBackup", arguments: [
+      "password": password, "headless": true, "content": sealed,
+    ])
+    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    let restoredRouteID = ((store.routing.snapshot()["profiles"] as! [[String: Any]]).first!["id"] as! String)
+    gate = nil
+    waitForGate = true
+    let bgRefresh = Task { @MainActor in try await store.routing.refreshGeofiles(id: restoredRouteID) }
+    let deadline = Date().addingTimeInterval(2)
+    while gate == nil && Date() < deadline { await Task.yield() }
+    guard let resumed = gate else { bgRefresh.cancel(); throw Failure(message: "background refresh did not start") }
+    let connectTask = Task { @MainActor in try await messenger.call("connect") }
+    let joinDeadline = Date().addingTimeInterval(2)
+    while TunnelCommandCoordinator(defaults: defaults).intent != .connected && Date() < joinDeadline {
+      await Task.yield()
+    }
+    for _ in 0..<5 { await Task.yield() }
+    resumed.resume(returning: ())
+    _ = try await connectTask.value
+    _ = try await bgRefresh.value
+    saved = (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as! Data
+    plan = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+    guard plan["routingRevision"] is String, plan["assetRevision"] is String, prepareCalls == 2 else {
+      throw Failure(message: "connect joining in-flight refresh did not reuse its assetRevision: calls=\(prepareCalls) plan=\(plan)")
+    }
+    _ = try await messenger.call("disconnect")
+    print("PASS connecting after backup restore prepares pending geofiles and joins an in-flight refresh")
   }
 
   // Connect on untrusted Wi-Fi arms On Demand before any Connect; a connection it starts becomes the
