@@ -37,6 +37,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -111,6 +112,7 @@ import kotlinx.coroutines.withContext
                 "pull" -> { line(12f, 4f, 12f, 19f); line(6f, 13f, 12f, 19f); line(18f, 13f, 12f, 19f) }
                 "search" -> { drawCircle(color, 6.5f, Offset(10f, 10f), style = stroke); line(15f, 15f, 21f, 21f) }
                 "import" -> { line(12f, 2f, 12f, 14f); line(7f, 9f, 12f, 14f); line(12f, 14f, 17f, 9f); line(4f, 13f, 4f, 21f); line(4f, 21f, 20f, 21f); line(20f, 21f, 20f, 13f) }
+                "export" -> { line(12f, 14f, 12f, 2f); line(7f, 7f, 12f, 2f); line(12f, 2f, 17f, 7f); line(4f, 13f, 4f, 21f); line(4f, 21f, 20f, 21f); line(20f, 21f, 20f, 13f) }
                 "ping" -> { line(2f, 12f, 7f, 12f); line(7f, 12f, 10f, 4f); line(10f, 4f, 14f, 20f); line(14f, 20f, 17f, 12f); line(17f, 12f, 22f, 12f) }
                 "forward" -> { line(9f, 5f, 16f, 12f); line(16f, 12f, 9f, 19f) }
                 "info" -> { drawCircle(color, 9f, Offset(12f, 12f), style = stroke); drawCircle(color, 1f, Offset(12f, 7f)); line(12f, 11f, 12f, 17f) }
@@ -1076,8 +1078,10 @@ internal fun protocolParts(node: JSONObject): List<String> {
             Text(tr(R.string.no_subscriptions), style = MaterialTheme.typography.titleLarge)
             Text(tr(R.string.import_a_provider_link_or_local), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         } }
-        // The update's progress and Cancel, as on Home.
-        if (refreshing) item(key = "updating") { FreshnessLine(null, 0, 0.0, true, hint = false, enabled = false, modifier = Modifier.fillMaxWidth().animateItem(), cancel = { activity.repository.cancelUpdate() }) {} }
+        // Keep a stable header key above keyed items so toggling refreshing does not shift the scroll anchor.
+        item(key = "header") {
+            if (refreshing) FreshnessLine(null, 0, 0.0, true, hint = false, enabled = false, modifier = Modifier.fillMaxWidth(), cancel = { activity.repository.cancelUpdate() }) {}
+        }
         itemsIndexed(sources, key = { _, source -> source.string("id") }) { index, source ->
             var menu by remember { mutableStateOf(false) }
             Box {
@@ -1430,23 +1434,26 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     var reset by remember { mutableStateOf(false) }
     var assign by remember { mutableStateOf(false) }
     val assigned = catalog.sources.filter { catalog.assignments.string(it.string("id")) == id }
+    val assignable = catalog.sources.filter { catalog.assignments.string(it.string("id")) != id }
     val provider = route.string("providerSubscriptionId")
+    val profileOn = route.optBoolean("enabled", true)
+    val detailModifier = Modifier.alpha(if (profileOn) 1f else 0.55f)
     SettingsColumn {
         SettingsGroup {
-            SettingsSwitch(tr(R.string.profile_on), route.optBoolean("enabled", true), enabled = !busy) { activity.run("enableRouting", obj("id" to id, "value" to it)) }
+            SettingsSwitch(tr(R.string.profile_on), profileOn, enabled = !busy) { activity.run("enableRouting", obj("id" to id, "value" to it)) }
             if (provider.isNotEmpty()) SettingsTile(tr(R.string.provider), (catalog.sources.firstOrNull { it.string("id") == provider }?.string("name") ?: tr(R.string.unavailable)) + if (route.optBoolean("edited")) " · " + tr(R.string.local_override) else "")
         }
-        SettingsGroup {
+        SettingsGroup(modifier = detailModifier) {
             SettingsTile(tr(R.string.edit_routing_and_dns), icon = "settings", enabled = !busy) { navigate("route", id) }
             SettingsTile(tr(R.string.edit_json), icon = "code", enabled = !busy) { navigate("routeJSON", id) }
             ActionTile(tr(R.string.share_routing_profile), "share", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
             ActionTile(tr(R.string.duplicate), "copy", enabled = !busy) { activity.run("duplicateRouting", obj("id" to id)) }
-            ActionTile(tr(R.string.export_json), "share", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
+            ActionTile(tr(R.string.export_json), "export", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
         }
-        SettingsGroup(tr(R.string.assignments)) {
+        SettingsGroup(tr(R.string.assignments), modifier = detailModifier) {
             Box {
                 SettingsTile(tr(R.string.assign_to_subscription), when { catalog.sources.isEmpty() -> tr(R.string.no_subscriptions); assigned.isEmpty() -> tr(R.string.not_assigned); else -> tr(R.string.assigned_to, assigned.joinToString { it.string("name") }) },
-                    enabled = !busy && catalog.sources.isNotEmpty()) { assign = true }
+                    enabled = !busy && assignable.isNotEmpty()) { assign = true }
                 AppMenu(assign, { assign = false }) {
                     catalog.sources.forEach { source ->
                         DropdownMenuItem({ Text(source.string("name")) }, {
@@ -1457,7 +1464,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                 }
             }
         }
-        SettingsGroup(tr(R.string.routing_data), route.strings("skippedGeodata").takeIf { it.isNotEmpty() }?.let { tr(R.string.direct_block_and_domestic_dns_rules, it.joinToString(", ")) }.orEmpty()) {
+        SettingsGroup(tr(R.string.routing_data), route.strings("skippedGeodata").takeIf { it.isNotEmpty() }?.let { tr(R.string.direct_block_and_domestic_dns_rules, it.joinToString(", ")) }.orEmpty(), modifier = detailModifier) {
             val geoStatus = route.string("geofileStatus")
             SettingsTile(tr(R.string.status), geofileStatusRes(geoStatus)?.let(::tr) ?: geoStatus)
             if (!route.isNull("geofileError")) SettingsTile(errorMessage(route.string("geofileError")), titleColor = MaterialTheme.colorScheme.error)
@@ -1468,7 +1475,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             ActionTile(tr(R.string.refresh_all_routing_data), "refresh", enabled = !busy) { activity.run("refreshGeofiles", obj("id" to id)) }
         }
         val sources = route.mapObject("profile").objects("ManagedSources")
-        if (sources.isNotEmpty()) SettingsGroup(tr(R.string.managed_domain_lists)) {
+        if (sources.isNotEmpty()) SettingsGroup(tr(R.string.managed_domain_lists), modifier = detailModifier) {
             if (!route.isNull("managedError")) SettingsTile(errorMessage(route.string("managedError")), titleColor = MaterialTheme.colorScheme.error)
             sources.forEach { source ->
                 val host = android.net.Uri.parse(source.string("url")).host ?: tr(R.string.domain_list)
@@ -1532,7 +1539,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
             ResetConnectionTile(state, activity, tr(R.string.stops_automatic_recovery_and_clears_the))
             SettingsTile(tr(R.string.troubleshooting)) { navigate("diagnostics", "") }
             SettingsTile(tr(R.string.logs), tr(R.string.the_core_s_own_messages_with)) { navigate("logs", "") }
-            ActionTile(tr(R.string.export_diagnostics), "share", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+            ActionTile(tr(R.string.export_diagnostics), "export", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
         }
     }
 }
@@ -1701,9 +1708,10 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                     SettingsTile(tr(R.string.reset_elarni), enabled = !state.busy, titleColor = MaterialTheme.colorScheme.error, onClick = reset)
                 }
             }
+            val selectedId = remember(state.catalog) { Catalog(state.catalog).selected }
             SettingsGroup {
-                ActionTile(tr(R.string.retry_selected_server), "refresh", enabled = !state.busy) { activity.connect() }
-                ActionTile(tr(R.string.check_selected_server), "ping") { navigate("ping", Catalog(state.catalog).selected) }
+                ActionTile(tr(R.string.retry_selected_server), "refresh", enabled = !state.busy && selectedId.isNotEmpty()) { activity.connect() }
+                ActionTile(tr(R.string.check_selected_server), "ping", enabled = !state.busy && selectedId.isNotEmpty()) { navigate("ping", selectedId) }
                 ResetConnectionTile(state, activity)
                 ActionTile(tr(R.string.open_android_vpn_settings), "open") { activity.vpnSettings() }
             }
@@ -1714,7 +1722,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                 issues.forEach { (message, time) -> SettingsTile(message, date(time)) }
             }
             SettingsGroup {
-                ActionTile(tr(R.string.export_diagnostics), "share") { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+                ActionTile(tr(R.string.export_diagnostics), "export", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
                 SettingsTile(tr(R.string.logs)) { navigate("logs", "") }
             }
             if (BuildConfig.ELARNI_RECORDING) SettingsGroup(tr(R.string.connection_recording), tr(R.string.turn_on_record_connection_diagnostics_in)) {
@@ -1739,7 +1747,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                 }
                 SettingsGroup {
                     SettingsTile(tr(R.string.troubleshooting)) { navigate("diagnostics", "") }
-                    ActionTile(tr(R.string.export_diagnostics), "share") { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+                    ActionTile(tr(R.string.export_diagnostics), "export", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
                     SettingsTile(tr(R.string.licenses_and_notices)) { navigate("notices", "") }
                 }
             } else {
@@ -1761,13 +1769,14 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
     val level = catalog.settings.string("logLevel", "warning")
     var lines by remember { mutableStateOf(listOf<JSONObject>()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    // Only while the app shows: a Logs screen left open in the background read the core every second.
-    LaunchedEffect(lifecycle) {
+    // Only while the app shows and logging is on: stop polling when level is Off (after reading buffered lines once).
+    LaunchedEffect(lifecycle, level) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 val after = lines.lastOrNull()?.optLong("seq") ?: 0
                 withContext(Dispatchers.IO) { runCatching { Native.call("readLogs", obj("after" to after)) }.getOrNull() }
                     ?.let { read -> lines = (lines + read.objects("entries")).takeLast(1000) }
+                if (level == "none") break
                 delay(1000)
             }
         }
@@ -1775,17 +1784,19 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
     fun text() = (listOf(tr(R.string.elarni_log_level, level)) + lines.map { "${java.time.Instant.ofEpochMilli(it.optLong("time"))} ${it.string("level").uppercase()} ${it.string("text")}" })
         .joinToString("\n")
     val clock = remember { DateFormat.getTimeInstance(DateFormat.MEDIUM) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        ChoiceField(tr(R.string.level), level, Settings.logLevels, listOf(tr(R.string.off), tr(R.string.error), tr(R.string.warning), tr(R.string.info), tr(R.string.debug)), enabled = !busy) {
-            activity.run("settings", obj("settings" to obj("logLevel" to it)))
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SettingsGroup(footer = tr(R.string.keys_addresses_host_names_and_user)) {
+            SettingsChoice(tr(R.string.level), level, Settings.logLevels, listOf(tr(R.string.off), tr(R.string.error), tr(R.string.warning), tr(R.string.info), tr(R.string.debug)), enabled = !busy) {
+                activity.run("settings", obj("settings" to obj("logLevel" to it)))
+            }
         }
-        Text(tr(R.string.keys_addresses_host_names_and_user), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton({ activity.copy(text()) }, enabled = lines.isNotEmpty()) { Text(tr(R.string.copy)) }
             TextButton({ activity.shareFile("elarni-log.txt", "text/plain", tr(R.string.share_log)) { text().toByteArray(Charsets.UTF_8) } }, enabled = lines.isNotEmpty()) { Text(tr(R.string.share)) }
         }
-        if (lines.isEmpty()) Text(if (level == "none") tr(R.string.logging_is_off_choose_a_level) else tr(R.string.no_log_lines_yet_the_core), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        SelectionContainer(Modifier.weight(1f)) {
+        if (level == "none") Text(tr(R.string.logging_is_off_choose_a_level), Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else if (lines.isEmpty()) Text(tr(R.string.no_log_lines_yet_the_core), Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        SelectionContainer(Modifier.weight(1f).padding(horizontal = 8.dp)) {
             LazyColumn(contentPadding = PaddingValues(bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(lines.asReversed(), key = { it.optLong("seq") }) { line ->
                     Text("${clock.format(Date(line.optLong("time")))} ${line.string("level").uppercase()} ${line.string("text")}",

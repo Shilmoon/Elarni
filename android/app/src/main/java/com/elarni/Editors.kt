@@ -22,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -90,8 +91,8 @@ import org.json.JSONObject
 @Composable fun SectionHeading(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
-@Composable fun SettingsGroup(title: String = "", footer: String = "", content: @Composable ColumnScope.() -> Unit) {
-    Column {
+@Composable fun SettingsGroup(title: String = "", footer: String = "", modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier) {
         if (title.isNotEmpty()) SectionHeading(title, Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp))
         // The group's clip rounds only the outer corners of its first and last tiles.
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)), verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
@@ -313,14 +314,22 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     }
     @Composable fun field(field: SettingField) {
         val value = (if (edited(field.key)) values[field.key] else current[field.key]) ?: field.initial.toString()
+        val tunOn = (if (edited("xrayTunEnabled")) values["xrayTunEnabled"] else current["xrayTunEnabled"]) == "true"
+        val headMethod = (if (edited("probeMethod")) values["probeMethod"] else current["probeMethod"]) == "HEAD"
         when {
-            // Shown inverted: dropping the login needs a warning; requiring one without a saved login generates it.
-            field.key == "inboundAuthEnabled" -> SettingsSwitch(field.title, value != "true", field.detail, enabled = !busy) { allow ->
+            // Shown inverted: dropping the login needs a warning; with System VPN on, the proxy always requires a login.
+            field.key == "inboundAuthEnabled" -> SettingsSwitch(field.title, !tunOn && value != "true",
+                if (tunOn) tr(R.string.system_vpn_always_needs_login) else field.detail, enabled = !busy && !tunOn) { allow ->
                 if (allow) askOpenProxy = true else { values[field.key] = "true"; flipped() }
             }
-            field.initial is Boolean -> SettingsSwitch(field.title, value == "true", field.detail,
-                enabled = !busy && (field.key != "allowLAN" || values["inboundAuthEnabled"] == "true")) {
-                values[field.key] = it.toString(); flipped()
+            field.initial is Boolean -> {
+                val authOn = (if (edited("inboundAuthEnabled")) values["inboundAuthEnabled"] else current["inboundAuthEnabled"]) == "true"
+                SettingsSwitch(field.title, value == "true", field.detail,
+                    enabled = !busy && (field.key != "allowLAN" || authOn || tunOn)) {
+                    values[field.key] = it.toString()
+                    if (field.key == "allowLAN" && it && !authOn) values["inboundAuthEnabled"] = "true"
+                    flipped()
+                }
             }
             field.choices.isNotEmpty() -> {
                 val labels = when (field.key) {
@@ -341,21 +350,26 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                 SettingsChoice(field.title, value, field.choices, labels, below = detail) {
                     values[field.key] = it
                     if (field.key == "profilePreferredIP" && it != "inherit") values["preferredIP"] = it
+                    if (field.key == "probeMethod" && it == "HEAD") values["probeExpectedBody"] = ""
                 }
             }
-            else -> SettingsText(field.title, value, when {
-                field.key == "subscriptionAutoUpdateHours" -> if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value)
-                field.key == "updateFeedURL" -> value.ifEmpty { tr(R.string.off) }
-                else -> settingUnitSummary(field.key, value, { tr(R.string.seconds_value, it) }, { tr(R.string.mb_value, it) }, tr(R.string.automatic)) ?: value
-            }, field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1,
-                label = when (field.key) {
-                    "subscriptionAutoUpdateHours" -> tr(R.string.hours)
-                    "updateFeedURL" -> tr(R.string.address)
-                    "probeTimeout" -> tr(R.string.seconds_1_15)
-                    "idleTimeoutSeconds" -> tr(R.string.seconds)
-                    "memoryLimitMB" -> tr(R.string.mb_0_automatic)
-                    else -> ""
-                }) { values[field.key] = it }
+            else -> {
+                val bodyDisabled = field.key == "probeExpectedBody" && headMethod
+                SettingsText(field.title, value, when {
+                    bodyDisabled -> tr(R.string.head_no_response_body)
+                    field.key == "subscriptionAutoUpdateHours" -> if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value)
+                    field.key == "updateFeedURL" -> value.ifEmpty { tr(R.string.off) }
+                    else -> settingUnitSummary(field.key, value, { tr(R.string.seconds_value, it) }, { tr(R.string.mb_value, it) }, tr(R.string.automatic)) ?: value
+                }, field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1, enabled = !busy && !bodyDisabled,
+                    label = when (field.key) {
+                        "subscriptionAutoUpdateHours" -> tr(R.string.hours)
+                        "updateFeedURL" -> tr(R.string.address)
+                        "probeTimeout" -> tr(R.string.seconds_1_15)
+                        "idleTimeoutSeconds" -> tr(R.string.seconds)
+                        "memoryLimitMB" -> tr(R.string.mb_0_automatic)
+                        else -> ""
+                    }) { values[field.key] = it }
+            }
         }
     }
     // App-wide addressing; each server's own choice lives in its details.
@@ -370,11 +384,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             SettingsTile(tr(R.string.connection_recovery), if (catalog.data.mapObject("automation").optBoolean("enabled")) tr(R.string.on) else tr(R.string.off)) { navigate("automation", "") }
             SettingsTile(tr(R.string.run_in_the_background), if (batteryExempt) tr(R.string.allowed) else tr(R.string.android_may_stop_the_vpn_while),
                 trailing = if (batteryExempt) null else {{ TextButton({ activity.allowBackground() }) { Text(tr(R.string.allow)) } }})
-            fields.filter { it.key in immediate && it.key != "allowExternalControl" && it.key != "autoUpdate" }.forEach {
-                toggle(it)
-                if (it.key == "expiryReminders" && saved.optBoolean("expiryReminders") && !remindersShown) SettingsTile(tr(R.string.allow_notifications), tr(R.string.reminders_need_elarni_s_notifications),
-                    trailing = { TextButton({ activity.allowNotifications() }) { Text(tr(R.string.allow)) } })
-            }
+            fields.filter { it.key in immediate && it.key !in setOf("expiryReminders", "allowExternalControl", "autoUpdate") }.forEach { toggle(it) }
             if (saved.optBoolean("connectOnUntrustedWiFi")) {
                 SettingsTile(tr(R.string.trusted_wi_fi_networks), saved.strings("trustedWiFiNetworks").joinToString(", ")
                     .ifEmpty { tr(R.string.none_every_wi_fi_network_connects) }) { navigate("trustedWiFi", "") }
@@ -384,7 +394,13 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
         }
         if (listed.isNotEmpty()) SettingsGroup(if (section == "General") tr(R.string.subscriptions) else "") {
             listed.forEach { field(it) }
+            if (section == "General") fields.filter { it.key == "expiryReminders" }.forEach {
+                toggle(it)
+                if (saved.optBoolean("expiryReminders") && !remindersShown) SettingsTile(tr(R.string.allow_notifications), tr(R.string.reminders_need_elarni_s_notifications),
+                    trailing = { TextButton({ activity.allowNotifications() }) { Text(tr(R.string.allow)) } })
+            }
             if (section == "Connection") {
+                val tunOn = (if (edited("xrayTunEnabled")) values["xrayTunEnabled"] else current["xrayTunEnabled"]) == "true"
                 val login = catalog.data.optJSONObject("inboundCredentials")
                 var shown by rememberSaveable { mutableStateOf(false) }
                 if (shown) SecureWindow(activity)
@@ -395,29 +411,41 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     } } }) { navigate("credentials", "") }
                 // Android owns the block; only a running VPN can read whether it is on.
                 val lockdown = activity.repository.engine.service?.readLockdown?.invoke()
-                SettingsTile(tr(R.string.kill_switch), listOfNotNull(lockdown?.let { if (it) tr(R.string.on) else tr(R.string.off) },
+                SettingsTile(tr(R.string.kill_switch), if (!tunOn) tr(R.string.network_routes_in_mode, tr(R.string.system_vpn)) else listOfNotNull(lockdown?.let { if (it) tr(R.string.on) else tr(R.string.off) },
                     tr(R.string.android_manages_this_turn_on_always)).joinToString(" · "),
-                    trailing = { TextButton({ activity.vpnSettings() }) { Text(tr(R.string.open)) } })
+                    enabled = tunOn,
+                    trailing = { TextButton({ activity.vpnSettings() }, enabled = tunOn) { Text(tr(R.string.open)) } })
             }
             if (section == "Server tests") ActionTile(tr(R.string.open_server_list), "list", onClick = openServers)
         }
         if (section == "General") SettingsGroup(tr(R.string.updates), tr(R.string.elarni_reads_this_address_once_a)) {
             fields.filter { it.key == "updateFeedURL" }.forEach { field(it) }
+            val feedConfigured = (if (edited("updateFeedURL")) values["updateFeedURL"] else current["updateFeedURL"]).orEmpty().isNotBlank()
             // A recording build never replaces itself.
-            if (!BuildConfig.ELARNI_RECORDING) fields.filter { it.key == "autoUpdate" }.forEach { toggle(it) }
+            if (!BuildConfig.ELARNI_RECORDING) fields.filter { it.key == "autoUpdate" }.forEach { item ->
+                SettingsSwitch(item.title, feedConfigured && saved.optBoolean(item.key),
+                    if (feedConfigured) item.detail else tr(R.string.auto_update_needs_feed), enabled = !busy && feedConfigured) {
+                    activity.runShown("settings", obj("settings" to obj(item.key to it)))
+                }
+            }
         }
         if (section == "Connection") SettingsGroup(tr(R.string.server_addressing)) {
             fields.filter { it.key in addressing }.forEach { field(it) }
         }
         if (section == "Apps & routes") {
-            SettingsGroup {
-                SettingsTile(tr(R.string.per_app_routing), when (saved.string("perAppMode")) { "bypass" -> tr(R.string.bypass_listed_apps); "proxyOnly" -> tr(R.string.only_listed_apps); else -> tr(R.string.off) }) { navigate("perApp", "") }
-                SettingsTile(tr(R.string.advanced_network_routes), tr(R.string.included_and_excluded_ip_ranges), trailing = { RouteIcon(if (routesOpen) "collapse" else "expand", color = MaterialTheme.colorScheme.onSurfaceVariant) }) { routesOpen = !routesOpen }
+            val tunOn = saved.optBoolean("xrayTunEnabled", true)
+            val routesDim = Modifier.alpha(if (tunOn) 1f else 0.55f)
+            SettingsGroup(footer = if (tunOn) "" else tr(R.string.used_only_with_system_vpn)) {
+                SettingsTile(tr(R.string.per_app_routing), when (saved.string("perAppMode")) { "bypass" -> tr(R.string.bypass_listed_apps); "proxyOnly" -> tr(R.string.only_listed_apps); else -> tr(R.string.off) }, modifier = routesDim) { navigate("perApp", "") }
+                SettingsTile(tr(R.string.advanced_network_routes), tr(R.string.included_and_excluded_ip_ranges), modifier = routesDim, trailing = { RouteIcon(if (routesOpen) "collapse" else "expand", color = MaterialTheme.colorScheme.onSurfaceVariant) }) { routesOpen = !routesOpen }
             }
-            if (routesOpen) SettingsGroup(footer = tr(R.string.excluded_routes_bypass_this_vpn_always)) {
+            if (routesOpen) SettingsGroup(footer = tr(R.string.excluded_routes_bypass_this_vpn_always), modifier = routesDim) {
                 fields.forEach { field(it) }
+                val captureAll = (if (edited("includeAllNetworks")) values["includeAllNetworks"] else current["includeAllNetworks"]) == "true"
                 listOf("includedRoutes" to tr(R.string.included_cidrs), "excludedRoutes" to tr(R.string.excluded_cidrs)).forEach { (key, title) ->
-                    SettingsText(title, values[key] ?: "", lines(values[key] ?: "").joinToString(", ").ifEmpty { tr(R.string.none) }, tr(R.string.one_per_line), lines = 3) { values[key] = it }
+                    val overridden = key == "includedRoutes" && captureAll
+                    SettingsText(title, values[key] ?: "", if (overridden) tr(R.string.included_routes_overridden) else lines(values[key] ?: "").joinToString(", ").ifEmpty { tr(R.string.none) },
+                        tr(R.string.one_per_line), lines = 3, enabled = !busy && !overridden) { values[key] = it }
                 }
             }
         }
@@ -862,7 +890,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                 RouteIcon("apps", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = if (subtitleError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                 if (targetFromText != null) Text(targetFromText, Modifier.testTag("per-app-target-from-$packageName"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -1264,10 +1292,13 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
     SaveOnLeave(activity, dirty) { move -> save(move) }
     // The switch saves itself after its pause; the bar is for the rest of the page.
     val typed = dirty && "${!enabled}:${planState()}" != opened
+    val canEnable = catalog.selected in available
     Column(Modifier.fillMaxSize()) {
     SettingsColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
         SettingsGroup {
-            SettingsSwitch(tr(R.string.restore_connection_automatically), enabled, tr(R.string.stop_always_cancels_it)) { enabled = it; flipped() }
+            SettingsSwitch(tr(R.string.restore_connection_automatically), enabled,
+                if (!enabled && !canEnable) tr(R.string.recovery_select_server_first) else tr(R.string.stop_always_cancels_it),
+                enabled = !busy && (enabled || canEnable)) { enabled = it; flipped() }
         }
         if (enabled) {
             val selectedName = catalog.nodeOrNull(catalog.selected)?.string("name") ?: tr(R.string.no_server_selected)
@@ -1338,10 +1369,10 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
                 SettingsChoice(tr(R.string.how_the_connection_is_checked), if (automatic) "auto" else "custom",
                     listOf("auto", "custom"), listOf(tr(R.string.automatic), tr(R.string.my_own_address))) { automatic = it == "auto" }
             }
-            if (!automatic) {
-                TextField(tr(R.string.target_url), customUrl) { customUrl = it }
-                TextField(tr(R.string.expected_http_status), customStatus) { customStatus = it }
-                TextField(tr(R.string.expected_response_body), customBody, 2) { customBody = it }
+            if (!automatic) SettingsGroup {
+                SettingsText(tr(R.string.target_url), customUrl, customUrl) { customUrl = it }
+                SettingsText(tr(R.string.expected_http_status), customStatus, customStatus, number = true) { customStatus = it }
+                SettingsText(tr(R.string.expected_response_body), customBody, customBody, lines = 2) { customBody = it }
             }
         }
     }
@@ -1357,28 +1388,37 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
     var mode by rememberSaveable { mutableStateOf(saved.string("probeVariant", "default")) }
     val clock by rememberClock()
     var expected by rememberSaveable { mutableStateOf(saved.optInt("probeExpectedStatus", 204).toString()) }; var body by rememberDraft(activity, "ping-body-$id") { saved.string("probeExpectedBody") }
-    FormColumn {
-        ChoiceField(tr(R.string.test_method), protocol, listOf("proxy", "tcp", "icmp"), listOf(tr(R.string.proxy), tr(R.string.direct_tcp_2), tr(R.string.direct_icmp_2))) { protocol = it }
-        TextField(tr(R.string.timeout_1_15_s), timeout) { timeout = it }
-        if (protocol == "proxy") {
-            TextField(tr(R.string.test_url), url) { url = it }
-            ChoiceField(tr(R.string.http_method), method, listOf("HEAD", "GET")) { method = it }
-            ChoiceField(tr(R.string.test_mode), mode, listOf("default", "double", "keepalive"), listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive")) { mode = it }
-            TextField(tr(R.string.expected_http_status), expected) { expected = it }
-            TextField(tr(R.string.expected_response_body), body, 2) { body = it }
+    SettingsColumn {
+        SettingsGroup {
+            SettingsChoice(tr(R.string.test_method), protocol, listOf("proxy", "tcp", "icmp"), listOf(tr(R.string.proxy), tr(R.string.direct_tcp_2), tr(R.string.direct_icmp_2)), enabled = !state.busy) { protocol = it }
+            SettingsText(tr(R.string.timeout_1_15_s), timeout, settingUnitSummary("probeTimeout", timeout, { tr(R.string.seconds_value, it) }) ?: timeout, number = true, enabled = !state.busy, label = tr(R.string.seconds_1_15)) { timeout = it }
+            if (protocol == "proxy") {
+                SettingsText(tr(R.string.test_url), url, url, enabled = !state.busy) { url = it }
+                SettingsChoice(tr(R.string.http_method), method, listOf("HEAD", "GET"), enabled = !state.busy) {
+                    method = it
+                    if (it == "HEAD") body = ""
+                }
+                SettingsChoice(tr(R.string.test_mode), mode, listOf("default", "double", "keepalive"), listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive"), enabled = !state.busy) { mode = it }
+                SettingsText(tr(R.string.expected_http_status), expected, expected, number = true, enabled = !state.busy) { expected = it }
+                val headMethod = method == "HEAD"
+                SettingsText(tr(R.string.expected_response_body), body, if (headMethod) tr(R.string.head_no_response_body) else body, lines = 2, enabled = !state.busy && !headMethod) { body = it }
+            }
         }
         Button({
             // The core requires both expectations (an empty body expects an empty response) and admits 1–15 s.
             activity.run("ping", obj("id" to id, "sourceId" to sourceId, "protocol" to protocol, "timeout" to (timeout.toIntOrNull()?.coerceIn(1, 15) ?: 0), "url" to url,
-                "method" to method, "mode" to mode, "expectedStatus" to (expected.toIntOrNull() ?: 0), "expectedBody" to body))
-        }, enabled = !state.busy, colors = accentButtonColors()) { Text(tr(R.string.run_test)) }
+                "method" to method, "mode" to mode, "expectedStatus" to (expected.toIntOrNull() ?: 0), "expectedBody" to if (method == "HEAD") "" else body))
+        }, Modifier.fillMaxWidth().padding(top = 4.dp), enabled = !state.busy, colors = accentButtonColors()) { Text(tr(R.string.run_test)) }
         val scopedIds = remember(catalog, sourceId) { catalog.sources.firstOrNull { it.string("id") == sourceId }?.objects("nodes")?.map { it.string("id") }?.toSet() ?: emptySet() }
-        state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }.forEach { (nodeID, result) ->
-            val node = catalog.nodeOrNull(nodeID)
-            // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
-            val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
-            Text("${node?.string("name") ?: tr(R.string.server_word)}: $outcome")
-            Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val results = state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }
+        if (results.isNotEmpty()) SettingsGroup {
+            results.forEach { (nodeID, result) ->
+                val node = catalog.nodeOrNull(nodeID)
+                // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
+                val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
+                SettingsTile("${node?.string("name") ?: tr(R.string.server_word)}: $outcome",
+                    "${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}")
+            }
         }
     }
 }
