@@ -160,7 +160,7 @@ final class IOSAppModel {
       recovery = AutomationPolicy(savedEpisode: try read(AutomationPolicy.Episode.self, name: "ios-recovery.json"))
       let savedSettings = try read(IOSTunnelSettings.self, name: "ios-settings.json")
       settings = savedSettings ?? IOSTunnelSettings()
-      try settings.validate()
+      try settings.validate(requireEffectiveRoutes: false)
       // The old 256 TCP / 128 UDP defaults refuse new flows, DNS queries first, under daily load.
       // Raise them once; a value the user picks afterwards is kept.
       if !defaults.bool(forKey: "ElarniSessionLimitsMigrated") {
@@ -1046,7 +1046,7 @@ final class IOSAppModel {
     _ = try compile(try store.outbound(nodeID: nodeID), routes: try store.routing.previewRoutes(subscriptionID: source), preference: preference, port: settings.socksPort)
     let format = OutboundFormat(rawValue: try store.outboundFormat(secretRef: ref))
     let plan = TunnelPlan(schemaVersion: 1, secretRef: ref, socksPort: UInt16(settings.socksPort), mtu: 1500,
-      dnsServers: TunnelSettingsFactory.dnsServers(includedRoutes: settings.includedRoutes), controlledRoutes: [], staticHosts: [:],
+      dnsServers: TunnelSettingsFactory.dnsServers(includedRoutes: settings.includedRoutes, excludedRoutes: settings.effectiveExcludedRoutes), controlledRoutes: [], staticHosts: [:],
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: routes?.name, routingDigest: routes?.digest, assetRevision: routes?.assetRevision,
       backend: .nativeTun2Proxy, settings: try settings.runtime(nodePreference: preference),

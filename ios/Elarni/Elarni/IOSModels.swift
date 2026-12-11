@@ -354,7 +354,13 @@ struct IOSTunnelSettings: Codable, Equatable {
     text == "tlshello" || validRange(text, low: 1, high: 65535)
   }
 
-  func validate() throws {
+  var effectiveExcludedRoutes: [String] {
+    excludedRoutes
+      + (includeAllNetworks ? [] : TunnelSettingsFactory.discoveryRoutes)
+      + (hideVPNIcon == true ? TunnelSettingsFactory.hideVPNIconRoutes : [])
+  }
+
+  func validate(requireEffectiveRoutes: Bool = true) throws {
     guard version == 1, (1...65535).contains(socksPort), (1...65535).contains(httpPort),
           !httpInboundEnabled || socksPort != httpPort, !allowLAN || inboundAuthEnabled,
           !inboundAuthEnabled || inboundCredentialRef != nil,
@@ -364,6 +370,8 @@ struct IOSTunnelSettings: Codable, Equatable {
           Self.validFragmentPackets(fragmentPackets),
           Self.validRange(fragmentLength, low: 1, high: 65535), Self.validRange(fragmentInterval, low: 0, high: 1000),
           includedRoutes.allSatisfy(Self.validCIDR), excludedRoutes.allSatisfy(Self.validCIDR),
+          !requireEffectiveRoutes || TunnelSettingsFactory.hasEffectiveUserRoutes(
+            included: includedRoutes, excluded: effectiveExcludedRoutes),
           (trustedWiFiNetworks ?? []).count <= 64,
           (trustedWiFiNetworks ?? []).allSatisfy({ (1...32).contains($0.utf8.count) &&
             $0.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) }),

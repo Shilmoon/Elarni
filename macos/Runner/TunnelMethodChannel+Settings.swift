@@ -116,6 +116,7 @@ extension TunnelMethodChannel {
   /// that error names every rule routed through such a server. A catalog that cannot be read fails as it is.
   func connectionPlanSettings(_ settings: AppTunnelSettings,
                               store: @autoclosure () throws -> SubscriptionStore) throws -> [String: Any] {
+    try settings.validate()
     var map = settings.connectionPlanMap
     guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return map }
     var targets = settings.perAppTargets.filter { !$0.value.hasPrefix("node:") }
@@ -260,7 +261,18 @@ struct AppTunnelSettings: Codable, Equatable {
     if base == nil, (40...50).contains(memoryLimitMB) { memoryLimitMB = 0 }
     includedRoutes = included
     excludedRoutes = excluded
-    try validate()
+    try validate(requireEffectiveRoutes: base != nil)
+  }
+
+  private var effectiveExcludedRoutes: [String] {
+    excludedRoutes
+      + (includeAllNetworks ? [] : ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"])
+      + (hideVPNIcon ? ["0.0.0.0/8", "::/128"] : [])
+  }
+
+  var routesIPv6: Bool {
+    let ipv6 = includedRoutes.filter { $0.contains(":") }
+    return !ipv6.isEmpty && Self.hasEffectiveUserRoutes(included: ipv6, excluded: effectiveExcludedRoutes)
   }
 
   func validateRoutePolicy() throws {
@@ -277,7 +289,7 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
-  func validate() throws {
+  func validate(requireEffectiveRoutes: Bool = true) throws {
     func range(_ value: String, _ min: Int, _ max: Int) -> Bool {
       let parts = value.split(separator: "-", omittingEmptySubsequences: false)
       guard value.utf8.count <= 11, (1...2).contains(parts.count),
@@ -317,6 +329,10 @@ struct AppTunnelSettings: Codable, Equatable {
           Set(excludedRoutes).count == excludedRoutes.count,
           includedRoutes.allSatisfy(Self.validCIDR),
           excludedRoutes.allSatisfy(Self.validCIDR),
+          !requireEffectiveRoutes || Self.hasEffectiveUserRoutes(
+            included: includedRoutes.isEmpty ? ["0.0.0.0/0", "::/0"] : includedRoutes,
+            excluded: effectiveExcludedRoutes
+          ),
           perAppTargets.allSatisfy({ process, target in
             (perAppProcesses ?? []).contains(process) && (["direct", "routing", "block"].contains(target) ||
               target.hasPrefix("node:") && (6...133).contains(target.count) ||
@@ -502,6 +518,57 @@ struct AppTunnelSettings: Codable, Equatable {
       else if remaining < 8 { bytes[index] &= UInt8((0xff << (8 - remaining)) & 0xff) }
     }
     return Data(bytes)
+  }
+
+  private struct ParsedCIDR {
+    let bytes: [UInt8]
+    let bits: Int
+    init?(_ value: String) {
+      let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+      guard parts.count == 2, let bits = Int(parts[1]) else { return nil }
+      let raw = parts[0].contains(":")
+        ? IPv6Address(String(parts[0])).flatMap { AppTunnelSettings.masked($0.rawValue, prefix: bits) }
+        : IPv4Address(String(parts[0])).flatMap { AppTunnelSettings.masked($0.rawValue, prefix: bits) }
+      guard let raw else { return nil }
+      self.bytes = [UInt8](raw)
+      self.bits = bits
+    }
+    private init(bytes: [UInt8], bits: Int) { self.bytes = bytes; self.bits = bits }
+    func overlaps(_ other: ParsedCIDR) -> Bool {
+      guard bytes.count == other.bytes.count else { return false }
+      return (0..<min(bits, other.bits)).allSatisfy {
+        ((bytes[$0 / 8] ^ other.bytes[$0 / 8]) & (0x80 >> UInt8($0 % 8))) == 0
+      }
+    }
+    func covers(_ other: ParsedCIDR) -> Bool { bytes.count == other.bytes.count && bits <= other.bits && overlaps(other) }
+    func subtracting(_ removed: ParsedCIDR) -> [ParsedCIDR] {
+      guard overlaps(removed) else { return [self] }
+      if removed.covers(self) { return [] }
+      return (bits..<removed.bits).map { bit in
+        var sibling = [UInt8](repeating: 0, count: bytes.count)
+        for i in 0..<bit where (removed.bytes[i / 8] & (0x80 >> UInt8(i % 8))) != 0 {
+          sibling[i / 8] |= 0x80 >> UInt8(i % 8)
+        }
+        let flip: UInt8 = 0x80 >> UInt8(bit % 8)
+        if (removed.bytes[bit / 8] & flip) == 0 { sibling[bit / 8] |= flip }
+        return ParsedCIDR(bytes: sibling, bits: bit + 1)
+      }
+    }
+  }
+
+  private static func hasEffectiveUserRoutes(included: [String], excluded: [String]) -> Bool {
+    let parsedIncluded = included.compactMap(ParsedCIDR.init)
+    let parsedExcluded = excluded.compactMap(ParsedCIDR.init)
+    guard parsedIncluded.count == included.count, !parsedIncluded.isEmpty,
+          parsedExcluded.count == excluded.count else { return false }
+    func hasRemainder(_ prefix: ParsedCIDR, from start: Int) -> Bool {
+      for i in start..<parsedExcluded.count where prefix.overlaps(parsedExcluded[i]) {
+        let removed = parsedExcluded[i]
+        return !removed.covers(prefix) && prefix.subtracting(removed).contains { hasRemainder($0, from: i + 1) }
+      }
+      return true
+    }
+    return parsedIncluded.contains { hasRemainder($0, from: 0) }
   }
 }
 final class TunnelSettingsStore {

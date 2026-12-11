@@ -434,6 +434,54 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(try old.runtime().hideVPNIcon)
   }
 
+  func testValidateRejectsCompletelyExcludedIncludedRoutes() throws {
+    for (included, excluded) in [
+      (["10.0.0.0/8"], ["10.0.0.0/8"]),
+      (["10.0.0.0/8"], ["10.0.0.0/9", "10.128.0.0/9"]),
+      (["0.0.0.0/0", "::/0"], ["0.0.0.0/0", "::/0"]),
+    ] {
+      var covered = IOSTunnelSettings()
+      covered.includedRoutes = included
+      covered.excludedRoutes = excluded
+      XCTAssertThrowsError(try covered.validate()) { error in
+        XCTAssertEqual(error as? IOSAppError, .invalidSettings)
+      }
+    }
+    var partial = IOSTunnelSettings()
+    partial.includedRoutes = ["10.0.0.0/8"]
+    partial.excludedRoutes = ["10.0.0.0/9"]
+    XCTAssertNoThrow(try partial.validate())
+  }
+
+  func testLegacyCoveredRoutesLoadIntactAllowEditingAndRefuseStart() async throws {
+    let file = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      .appendingPathComponent("Elarni/ios-settings.json")
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let saved = try? Data(contentsOf: file)
+    defer { if let saved { try? saved.write(to: file) } else { try? FileManager.default.removeItem(at: file) } }
+    var legacy = IOSTunnelSettings()
+    legacy.includeAllNetworks = true; legacy.muxEnabled = true
+    legacy.includedRoutes = ["10.0.0.0/8"]; legacy.excludedRoutes = ["10.0.0.0/8"]
+    try JSONEncoder().encode(legacy).write(to: file)
+    let model = IOSAppModel(); await model.start()
+    XCTAssertTrue(model.loaded); XCTAssertNil(model.errorMessage)
+    XCTAssertTrue(model.settings.includeAllNetworks && model.settings.muxEnabled)
+    XCTAssertEqual(model.settings.includedRoutes, ["10.0.0.0/8"])
+    XCTAssertEqual(model.settings.excludedRoutes, ["10.0.0.0/8"])
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Legacy")
+    let node = try XCTUnwrap(group.nodes.first)
+    do { _ = try await model.makePlan(nodeID: node.id); XCTFail("makePlan accepted legacy covered routes") }
+    catch IOSAppError.invalidSettings {}
+    var stillInvalid = model.settings; stillInvalid.muxEnabled = false
+    do { try await model.saveSettings(stillInvalid); XCTFail("saveSettings accepted legacy covered routes") }
+    catch IOSAppError.invalidSettings {}
+    var fixed = model.settings; fixed.excludedRoutes = ["10.0.0.0/9"]
+    try await model.saveSettings(fixed)
+    XCTAssertTrue(model.settings.includeAllNetworks && model.settings.muxEnabled)
+    XCTAssertEqual(model.settings.excludedRoutes, ["10.0.0.0/9"])
+    _ = try await model.makePlan(nodeID: node.id)
+  }
+
   func testChangedIPPreferenceRequiresProviderRestart() throws {
     func plan(_ settings: TunnelRuntimeSettings, secret: String) throws -> Data {
       try JSONEncoder().encode(TunnelPlan(schemaVersion: 1, secretRef: secret, socksPort: 10890, mtu: 1500,

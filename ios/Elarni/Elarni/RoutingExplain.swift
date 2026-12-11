@@ -284,7 +284,8 @@ struct RoutingNetworkRoutes: Hashable, Sendable {
   /// Effective tunnel routes matching TunnelSettingsFactory: discovery exclusions (unless
   /// includeAllNetworks keeps everything inside), hide-icon exclusions, and FakeDNS/DNS pools.
   var payload: [String: Any] {
-    let routesIPv6 = TunnelSettingsFactory.routesIPv6(includedRoutes: included)
+    let rawExcluded = excluded + (includeAll ? [] : Self.discoveryRoutes) + (hideVPNIcon ? Self.hideVPNIconRoutes : [])
+    let routesIPv6 = TunnelSettingsFactory.routesIPv6(includedRoutes: included, excludedRoutes: rawExcluded)
     let effectiveIncluded = includeAll
       ? ["0.0.0.0/0", "::/0"]
       : included + Self.requiredV4 + (routesIPv6 ? Self.requiredV6 : [])

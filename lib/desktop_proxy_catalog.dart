@@ -916,8 +916,22 @@ extension _ProxyCatalog on DesktopProxy {
         !settings.validPerApp ||
         !settings.validTrustedWiFi)
       throw desktopError('invalid_settings');
-    _canonicalRoutes(settings.includedRoutes);
-    _canonicalRoutes(settings.excludedRoutes);
+    final included = _canonicalRoutes(settings.includedRoutes);
+    final excluded = _canonicalRoutes(settings.excludedRoutes);
+    final baseIncluded =
+        settings.includeAllNetworks || settings.blockWithoutVPN
+        ? const ['0.0.0.0/0', '::/0']
+        : included;
+    final effectiveExcluded = [
+      ...excluded,
+      if (settings.xrayTunEnabled && !settings.blockWithoutVPN)
+        ...const ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'],
+      if (settings.xrayTunEnabled && settings.hideVPNIcon && !_linux)
+        ...const ['0.0.0.0/8', '::/128'],
+    ];
+    if (!hasEffectiveUserRoutes(baseIncluded, effectiveExcluded)) {
+      throw desktopError('invalid_settings');
+    }
   }
 
   List<String> _canonicalRoutes(List<String> routes) => routes
