@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 
-class ResourceReview(val catalog: Catalog, val routeID: String, val url: String, val warning: JSONObject) : Exception()
+class ResourceReview(val catalog: Catalog, val routeID: String, val url: String, val warning: JSONObject, val kind: String = "") : Exception()
 
 /** A backup to seal, and the subscriptions it left out: each a name and a reason, sharing_disabled or sharing_refresh_required. */
 data class Backup(val document: JSONObject, val excluded: List<JSONObject>)
@@ -497,25 +497,32 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             else value.remove("originalAssetRevision")
             value.remove("assetRevision")
         }
+        val oldSources = previous?.mapObject("profile")?.objects("ManagedSources").orEmpty()
+        val newSources = profile.objects("ManagedSources")
+        if (previous != null) reconcileManagedApproval(value, oldSources, newSources)
         value.put("geofileStatus", if (listOf("Geoipurl", "Geositeurl").any { profile.string(it).isNotEmpty() }) "pending" else "ready")
-        value.put("nextManagedRefreshAt", if (profile.objects("ManagedSources").isEmpty()) JSONObject.NULL else now())
+        if (previous == null || previous.isNull("nextManagedRefreshAt") || managedApprovalRequired(value).isEmpty())
+            value.put("nextManagedRefreshAt", if (newSources.isEmpty()) JSONObject.NULL else now())
         putRoute(value)
         return id
     }
     // A full refresh updates each list on its own: a failed one keeps its last download,
     // and the route records the first error and retries on the subscription schedule.
-    fun refreshManaged(id: String, sourceId: String = "") {
-        val route = route(id); val profile = route.getJSONObject("profile")
-        val sources = profile.objects("ManagedSources").filter { sourceId.isEmpty() || it.string("id") == sourceId }
+    fun refreshManaged(id: String, sourceId: String = "", onlyMissing: Boolean = false, time: Double = now(),
+        fetch: (String, String) -> String = { r, u -> String(Base64.decode(resource(r, u, "domains").getString("body"), Base64.DEFAULT), Charsets.UTF_8) },
+        parse: (String, String) -> JSONArray = { t, m -> Native.domain("parseManagedDomains", obj("text" to t, "matchMode" to m)).getJSONArray("domains") },
+        merge: (JSONObject, JSONObject) -> JSONObject = { p, l -> Native.domain("mergeManagedRouting", obj("profile" to p, "lists" to l)).getJSONObject("routeModel") }) {
+        val route = route(id); val profile = route.getJSONObject("profile"); val all = profile.objects("ManagedSources"); val previous = route.mapObject("lists")
+        val waiting = managedApprovalRequired(route).filterTo(mutableSetOf()) { url -> all.any { it.string("url") == url } }
+        val sources = if (sourceId.isNotEmpty()) all.filter { it.string("id") == sourceId }
+            else if (onlyMissing) all.filter { !previous.has(it.string("id")) && it.string("url") !in waiting } else all
         if (sourceId.isNotEmpty() && sources.isEmpty()) throw AppFailure("not_found")
-        val previous = route.mapObject("lists")
-        val lists = if (sourceId.isEmpty()) JSONObject() else previous.copy()
+        val lists = if (sourceId.isEmpty() && !onlyMissing) JSONObject() else previous.copy()
         var error: String? = null
         sources.forEach { source ->
             try {
-                val feed = resource(id, source.getString("url"), "domains")
-                val text = String(Base64.decode(feed.getString("body"), Base64.DEFAULT), Charsets.UTF_8)
-                lists.put(source.getString("id"), Native.domain("parseManagedDomains", obj("text" to text, "matchMode" to source.getString("matchMode"))).getJSONArray("domains"))
+                val url = source.getString("url")
+                lists.put(source.getString("id"), parse(fetch(id, url), source.getString("matchMode"))); waiting.remove(url)
             } catch (failure: AppFailure) {
                 if (sourceId.isNotEmpty() || failure.code in listOf("cancelled", "fetch_cancelled")) throw failure
                 error = error ?: failure.code
@@ -523,13 +530,18 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             }
         }
         // Merged lists over the routing limits are unusable, so the route keeps its previous ones.
-        val model = try { Native.domain("mergeManagedRouting", obj("profile" to profile, "lists" to lists)).getJSONObject("routeModel") }
+        val model = try { merge(profile, lists) }
             catch (failure: AppFailure) { if (sourceId.isNotEmpty()) throw failure; error = failure.code; null }
         if (model != null) route.put("lists", lists).put("routeModel", model)
-        if (sourceId.isNotEmpty()) { route.put("managedError", JSONObject.NULL); return }
+        route.put("managedApprovalRequired", JSONArray(waiting.sorted()))
+        if (sourceId.isNotEmpty()) { if (waiting.isEmpty()) route.put("managedError", JSONObject.NULL); return }
+        if (onlyMissing && error == null && waiting.isNotEmpty()) { route.put("managedError", "approval_required"); return }
         val failures = if (error == null) 0 else route.optInt("managedFailures") + 1
-        route.put("managedError", error ?: JSONObject.NULL).put("managedFailures", failures)
-            .put("nextManagedRefreshAt", now() + if (error == null) 86400 else retryDelay(failures))
+        val computed = time + if (error == null) 86400 else retryDelay(failures)
+        val existing = route.optDouble("nextManagedRefreshAt", Double.NaN)
+        val keepExisting = waiting.isNotEmpty() && !existing.isNaN() && existing <= time + 86400 && (onlyMissing || existing > computed)
+        val next = if (keepExisting) existing else computed
+        route.put("managedError", error ?: JSONObject.NULL).put("managedFailures", failures).put("nextManagedRefreshAt", next)
     }
     /** With a stored copy's [validators] (etag, lastModified) the reply may be notModified, with no body.
      *  A geofile goes to [destination] as it arrives, and the reply has its size instead of a body. */
@@ -538,7 +550,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             "approvedChain" to (route(routeID).mapObject("approvedResources").optJSONArray(url) ?: JSONArray()),
             "etag" to validators.string("etag"), "lastModified" to validators.string("lastModified"))
             .put("proxy", Engine.fetchProxy ?: JSONObject.NULL).put("destination", destination?.absolutePath))
-        feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it) }
+        feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it, kind) }
         return feed
     }
     fun compile(id: String, context: Context? = null, vpn: Boolean = settings.getBoolean("xrayTunEnabled"), inboundAuth: JSONObject? = null): JSONObject =
@@ -984,6 +996,32 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         // Managed lists and geodata retry a failed refresh after 60, 300, then 1800 s; subscriptions follow the shared schedule.
         fun retryDelay(failures: Int) = listOf(60, 300, 1800)[(failures - 1).coerceIn(0, 2)]
+        fun managedApprovalRequired(route: JSONObject): Set<String> = route.strings("managedApprovalRequired").filter(String::isNotEmpty).toSet()
+        fun missingManagedSourcesOnStart(route: JSONObject): List<String> = route.mapObject("profile").objects("ManagedSources")
+            .filter { !route.mapObject("lists").has(it.string("id")) && it.string("url") !in managedApprovalRequired(route) }.map { it.string("id") }
+        fun needsManagedFetchOnStart(route: JSONObject): Boolean = missingManagedSourcesOnStart(route).isNotEmpty()
+        /** Records that a managed list on [route] needs user approval, preserving at least a two-hour retry backoff. */
+        fun markManagedApprovalRequired(route: JSONObject, url: String, time: Double = now()) {
+            val waiting = managedApprovalRequired(route).toMutableSet().apply { if (url.isNotEmpty()) add(url) }
+            route.put("managedApprovalRequired", JSONArray(waiting.sorted())).put("managedError", "approval_required")
+            val retryAt = time + 7200
+            if (route.isNull("nextManagedRefreshAt") || route.optDouble("nextManagedRefreshAt") < retryAt) {
+                route.put("nextManagedRefreshAt", retryAt)
+            }
+        }
+        fun clearManagedApprovalRequired(route: JSONObject, url: String) {
+            val waiting = managedApprovalRequired(route).toMutableSet().apply { remove(url) }
+            route.put("managedApprovalRequired", JSONArray(waiting.sorted()))
+            if (waiting.isEmpty() && route.string("managedError") == "approval_required") route.put("managedError", JSONObject.NULL)
+        }
+        /** Clears a route's managed-list error state when its managed sources are removed or edited. */
+        fun reconcileManagedApproval(route: JSONObject, oldSources: List<JSONObject>, newSources: List<JSONObject>) {
+            val kept = managedApprovalRequired(route).filter { url -> newSources.any { it.string("url") == url } }.sorted()
+            route.put("managedApprovalRequired", JSONArray(kept))
+            if (newSources.isEmpty() || canonical(JSONArray(oldSources)) != canonical(JSONArray(newSources))) {
+                if (kept.isEmpty()) route.put("managedError", JSONObject.NULL).put("managedFailures", 0) else route.put("managedError", "approval_required")
+            }
+        }
         /** Whether a refresh stored for [at] is due at [time]. [longest] is the furthest ahead its schedule writes a time; one further
          *  away than that, and an hour for a clock corrected by minutes, was written under a clock since set back and would take years. */
         fun refreshDue(at: Double, time: Double, longest: Double) = at <= time || at > time + longest + 3600

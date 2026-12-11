@@ -2070,6 +2070,7 @@ final class DesktopCatalog {
           oldLists.containsKey(item['id']))
         retained[item['id']! as String] = oldLists[item['id']];
     }
+    final retainedApproval = previous == null ? <String>[] : ((managedApprovalRequired(previous)..retainWhere(_managedUrls(managed).contains)).toList()..sort());
     final hasGeo = ['Geoipurl', 'Geositeurl'].any(
       (key) => profile[key] is String && (profile[key] as String).isNotEmpty,
     );
@@ -2078,6 +2079,7 @@ final class DesktopCatalog {
       'lists': retained,
     })['routeModel'];
     activate();
+    final managedChanged = jsonEncode(managed) != jsonEncode(oldSources);
     putRoute({
       if (previous != null) ...previous,
       'id': id,
@@ -2091,6 +2093,7 @@ final class DesktopCatalog {
       'profile': profile,
       'original': provider != null ? profile : previous?['original'] ?? profile,
       'lists': retained,
+      'managedApprovalRequired': retainedApproval,
       'routeModel': routeModel,
       'geofileStatus':
           previous?['geofileStatus'] ?? (hasGeo ? 'pending' : 'ready'),
@@ -2100,12 +2103,21 @@ final class DesktopCatalog {
           (profile['UseChunkFiles'] == 'true' ? 'pending' : 'disabled'),
       'nextManagedRefreshAt': managed.isEmpty
           ? null
-          : jsonEncode(managed) == jsonEncode(oldSources)
+          : !managedChanged || retainedApproval.isNotEmpty
           ? (previous?['nextManagedRefreshAt'] ?? now)
           : now,
+      if (previous != null && (managed.isEmpty || managedChanged)) ...{
+        'managedError': retainedApproval.isEmpty ? null : 'approval_required',
+        if (retainedApproval.isEmpty) 'managedFailures': 0,
+      },
     });
     return id;
   }
+
+  static Set<String> _managedUrls(List<CatalogMap> sources) =>
+      {for (final s in sources) if (s['url'] case final String u when u.isNotEmpty) u};
+  static Set<String> managedApprovalRequired(CatalogMap route) =>
+      {if (route['managedApprovalRequired'] case final List items) for (final item in items) if (item is String && item.isNotEmpty) item};
 
   // Each list refreshes on its own: a failed one keeps its last download, and
   // the route records the first error and retries on the shared schedule.
@@ -2129,9 +2141,11 @@ final class DesktopCatalog {
         if (previous.containsKey(source['id']))
           source['id']! as String: previous[source['id']],
     };
+    final approvalRequired = managedApprovalRequired(item)..retainWhere(_managedUrls(sources).contains);
     String? error;
     for (final source in sources) {
       if (sourceId != null && source['id'] != sourceId) continue;
+      final url = source['url'] as String?;
       try {
         final feed = await (fetch ?? native)('fetchSubscription', {
           'url': source['url'],
@@ -2142,8 +2156,10 @@ final class DesktopCatalog {
           'text': feed['body'],
           'matchMode': source['matchMode'],
         })['domains'];
+        approvalRequired.remove(url);
       } on PlatformException catch (failure) {
         if (failure.code == 'cancelled') rethrow;
+        if (failure.code == 'approval_required' && url != null) approvalRequired.add(url);
         error ??= failure.code;
       }
     }
@@ -2161,15 +2177,24 @@ final class DesktopCatalog {
     final failures = error == null
         ? 0
         : (item['managedFailures'] as int? ?? 0) + 1;
+    final computedNext = now + (error == null ? 86400 : retryDelay(failures));
+    final previousNext = item['nextManagedRefreshAt'] as num?;
+    final keepExisting =
+        approvalRequired.isNotEmpty &&
+        previousNext != null &&
+        previousNext <= now + 86400 &&
+        (sourceId != null || previousNext > computedNext);
+    final nextRefresh = keepExisting ? previousNext : computedNext;
+    final sortedApproval = approvalRequired.toList()..sort();
     putRoute({
       ...item,
+      'managedApprovalRequired': sortedApproval,
       if (routeModel != null) ...{'lists': lists, 'routeModel': routeModel},
       if (sourceId == null || error != null) ...{
-        'nextManagedRefreshAt':
-            now + (error == null ? 86400 : retryDelay(failures)),
+        'nextManagedRefreshAt': nextRefresh,
         'managedError': error,
         'managedFailures': failures,
-      },
+      } else if (item['managedError'] == 'approval_required' && sortedApproval.isEmpty) ...{'managedError': null},
     });
     return error;
   }

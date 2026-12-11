@@ -200,11 +200,14 @@ extension _ProxyRuntime on DesktopProxy {
     if (route == null) return null;
     final id = route['id']! as String;
     final lists = catalogMap(route['lists'] ?? {});
+    final approvalRequired = DesktopCatalog.managedApprovalRequired(route);
     final missing = [
       for (final item in catalogList(
         catalogMap(route['profile'])['ManagedSources'],
       ))
-        if (!lists.containsKey(item['id'])) item['id']! as String,
+        if (!lists.containsKey(item['id']) &&
+            !approvalRequired.contains(item['url']))
+          item['id']! as String,
     ];
     return missing.isEmpty ? null : (route: id, sources: missing);
   }
@@ -252,7 +255,10 @@ extension _ProxyRuntime on DesktopProxy {
               fetch: fetch,
             );
         }
-        if (_missingLists(candidate) != null)
+        if (_missingLists(candidate) != null &&
+            DesktopCatalog.managedApprovalRequired(
+              candidate.route(missing.route),
+            ).isEmpty)
           candidate.putRoute({
             ...candidate.route(missing.route),
             'nextManagedRefreshAt': candidate.now,

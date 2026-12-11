@@ -467,4 +467,58 @@ class CatalogTest {
         existingCatalog.importText("https://example.com/new", normalize = { obj("kind" to "subscription", "text" to it) }, decodeRouting = { null }) { id, existing -> calls += id to existing; null }
         assertEquals(listOf("sub-1" to true, calls[1].first to false), calls)
     }
+
+    @Test fun managedListAwaitingApprovalIsSkippedOnStartAndClearedOnSourceChange() {
+        fun source(url: String, id: String = "m1") = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
+        val route = obj(
+            "id" to "r1",
+            "profile" to obj("ManagedSources" to JSONArray(listOf(source("https://a.example/list")))),
+            "lists" to JSONObject(),
+            "nextManagedRefreshAt" to 100.0,
+        )
+        assertTrue("Missing managed list fetches on start", Catalog.needsManagedFetchOnStart(route))
+        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0)
+        assertEquals("approval_required", route.string("managedError"))
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        assertFalse("Approval-required route is skipped on start", Catalog.needsManagedFetchOnStart(route))
+
+        // Unchanged managed sources keep approval_required; editing the URL clears it so start fetches again.
+        Catalog.reconcileManagedApproval(route, listOf(source("https://a.example/list")), listOf(source("https://a.example/list")))
+        assertEquals("approval_required", route.string("managedError"))
+        Catalog.reconcileManagedApproval(route, listOf(source("https://a.example/list")), listOf(source("https://b.example/list")))
+        assertTrue(route.isNull("managedError"))
+        assertEquals(0, route.optInt("managedFailures"))
+        assertTrue(Catalog.needsManagedFetchOnStart(route))
+
+        // Manual refresh / approval clearing approval wait and populating lists leaves nothing to fetch on start.
+        Catalog.markManagedApprovalRequired(route, "https://b.example/list", time = 1000.0)
+        Catalog.clearManagedApprovalRequired(route, "https://b.example/list")
+        route.getJSONObject("lists").put("m1", JSONArray(listOf("full:a.example")))
+        assertFalse(Catalog.needsManagedFetchOnStart(route))
+    }
+
+    @Test fun rejectingOneManagedListStillLetsConnectFetchSiblingAndPreservesBackoff() {
+        fun source(id: String, url: String) = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
+        val route = obj("id" to "r1", "profile" to obj("ManagedSources" to JSONArray(listOf(source("a", "https://a.example/list"), source("b", "https://b.example/list")))), "lists" to JSONObject(), "nextManagedRefreshAt" to 100.0)
+        val catalog = Catalog(obj("profiles" to JSONArray(listOf(route))))
+        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0)
+        assertEquals(listOf("b"), Catalog.missingManagedSourcesOnStart(route))
+        val fetched = mutableListOf<String>()
+        catalog.refreshManaged("r1", onlyMissing = true, time = 1010.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        assertEquals(listOf("https://b.example/list"), fetched)
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        // A sibling failure just before the approval retry deadline must not postpone it.
+        fetched.clear()
+        catalog.refreshManaged("r1", onlyMissing = true, time = 8190.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        assertEquals(listOf("https://b.example/list"), fetched)
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        fetched.clear()
+        catalog.refreshManaged("r1", onlyMissing = true, time = 8195.0, fetch = { _, u -> fetched += u; "b.example" }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        assertEquals(listOf("https://b.example/list"), fetched)
+        assertEquals(listOf("full:b.example"), route.mapObject("lists").strings("b"))
+        assertFalse(route.mapObject("lists").has("a"))
+        assertEquals("approval_required", route.string("managedError"))
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        assertFalse(Catalog.needsManagedFetchOnStart(route))
+    }
 }

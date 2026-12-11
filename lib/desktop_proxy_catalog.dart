@@ -378,6 +378,13 @@ extension _ProxyCatalog on DesktopProxy {
       ? _listenerProxy(_catalog!)
       : null;
 
+  static List<String> _geofileURLMismatches(CatalogMap route) {
+    final profile = catalogMap(route['profile']);
+    final recorded = {for (final e in catalogList(route['geofiles'])) if (e['name'] is String && e['source'] is String) e['name']! as String: e['source']! as String};
+    if (recorded.isEmpty) return const [];
+    return [for (final e in const {'geoip': 'Geoipurl', 'geosite': 'Geositeurl'}.entries) if (profile[e.value] case final String url when url.isNotEmpty && recorded[e.key] != url) e.key];
+  }
+
   Future<void> _refreshGeofiles(
     DesktopCatalog candidate,
     String id, {
@@ -406,14 +413,30 @@ extension _ProxyCatalog on DesktopProxy {
       });
       return;
     }
+    final changedFiles = _geofileURLMismatches(route);
+    final target = file != null && file.isNotEmpty ? file : null;
+    final bool requestRefresh;
+    final String requestFile;
+    if (refresh) {
+      requestRefresh = true;
+      requestFile = target != null && changedFiles.any((name) => name != target)
+          ? ''
+          : (target ?? '');
+    } else if (changedFiles.isNotEmpty) {
+      requestRefresh = true;
+      requestFile = changedFiles.length == 1 ? changedFiles.single : '';
+    } else {
+      requestRefresh = false;
+      requestFile = '';
+    }
     final proxy = _tunnelFetchProxy();
     final assets = await _native('prepareRoutingAssets', {
       'files': files,
       'previous': route['assetRevision'] ?? '',
       ..._assetSelectors(candidate, route),
       'reduce': profile['UseChunkFiles'] == 'true',
-      'refresh': refresh,
-      'file': file ?? '',
+      'refresh': requestRefresh,
+      'file': requestFile,
       if (proxy != null) 'proxy': proxy,
     });
     candidate.putRoute({
@@ -532,10 +555,15 @@ extension _ProxyCatalog on DesktopProxy {
             jsonEncode(_assetSelectors(candidate, route)) !=
                 jsonEncode(old == null ? {} : _assetSelectors(before, old));
         final needsSelectedAssets = route['id'] == selectedMissingGeo;
+        final pendingURLMismatch =
+            old != null &&
+            jsonEncode(profile) != jsonEncode(oldProfile) &&
+            _geofileURLMismatches(route).isNotEmpty;
         if (old != null &&
             !changedURLs &&
             !assetInputsChanged &&
-            !needsSelectedAssets)
+            !needsSelectedAssets &&
+            !pendingURLMismatch)
           continue;
         try {
           await _refreshGeofiles(
