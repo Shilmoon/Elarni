@@ -948,6 +948,9 @@
         }
       }
     },
+    "0-1" : {
+      "shouldTranslate" : false
+    },
     "1.1.1.1" : {
       "shouldTranslate" : false
     },
@@ -960,6 +963,9 @@
           }
         }
       }
+    },
+    "100-200" : {
+      "shouldTranslate" : false
     },
     "A geofile is over 64 MB, which the core cannot load whole. Turn on Reduce routing-data size for this profile or use a smaller geofile." : {
       "localizations" : {
@@ -1305,6 +1311,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Добавить набор"
+          }
+        }
+      }
+    },
+    "Address" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес"
           }
         }
       }
@@ -2123,6 +2139,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выберите основной и разрешённые серверы из одной подписки. Для автовыбора нужны как минимум два сервера и цели проверки с разными именами хостов."
+          }
+        }
+      }
+    },
+    "Clear" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Очистить"
           }
         }
       }
@@ -3380,6 +3406,16 @@
         }
       }
     },
+    "Enter the backup password above to restore." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Введите пароль резервной копии выше, чтобы восстановить."
+          }
+        }
+      }
+    },
     "Error" : {
       "localizations" : {
         "ru" : {
@@ -4152,6 +4188,16 @@
     "IPv4" : {
       "shouldTranslate" : false
     },
+    "IPv4 or IPv6" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IPv4 или IPv6"
+          }
+        }
+      }
+    },
     "IPv4 or IPv6 address" : {
       "localizations" : {
         "ru" : {
@@ -4164,6 +4210,16 @@
     },
     "IPv6" : {
       "shouldTranslate" : false
+    },
+    "Idle timeout" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Тайм-аут простоя"
+          }
+        }
+      }
     },
     "Idle timeout: 30–3,600 seconds. Connection limits: 1–4,096." : {
       "localizations" : {
@@ -5247,6 +5303,16 @@
         }
       }
     },
+    "No matching servers." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет подходящих серверов."
+          }
+        }
+      }
+    },
     "No more downloaded lists fit in this profile." : {
       "localizations" : {
         "ru" : {
@@ -5313,6 +5379,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер не выбран"
+          }
+        }
+      }
+    },
+    "No servers in this subscription." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В этой подписке нет серверов."
+          }
+        }
+      }
+    },
+    "No shareable servers in this group." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В этой группе нет серверов, которыми можно поделиться."
           }
         }
       }
@@ -5453,6 +5539,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Недоверенная. VPN здесь подключается."
+          }
+        }
+      }
+    },
+    "Not used" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не используется"
           }
         }
       }
@@ -5647,6 +5743,16 @@
         }
       }
     },
+    "Optional" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Необязательно"
+          }
+        }
+      }
+    },
     "Orange" : {
       "localizations" : {
         "ru" : {
@@ -5723,6 +5829,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Устарело"
+          }
+        }
+      }
+    },
+    "Packets" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Пакеты"
           }
         }
       }
@@ -6778,6 +6894,16 @@
         }
       }
     },
+    "Routing profile unavailable" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Профиль маршрутизации недоступен"
+          }
+        }
+      }
+    },
     "Routing profiles" : {
       "localizations" : {
         "ru" : {
@@ -6998,6 +7124,16 @@
         }
       }
     },
+    "Select a server on Home before turning on connection recovery." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите сервер на главном экране перед включением восстановления соединения."
+          }
+        }
+      }
+    },
     "Select servers" : {
       "localizations" : {
         "ru" : {
@@ -7075,6 +7211,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проверка серверов"
+          }
+        }
+      }
+    },
+    "Server unavailable" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер недоступен"
           }
         }
       }
@@ -7449,6 +7595,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Напоминания об окончании подписок"
+          }
+        }
+      }
+    },
+    "Subscription unavailable" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подписка недоступна"
           }
         }
       }
@@ -8213,6 +8369,16 @@
         }
       }
     },
+    "This routing profile is no longer in your list." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этого профиля маршрутизации больше нет в списке."
+          }
+        }
+      }
+    },
     "This routing profile is too large for iPhone: its rules and lists exceed 2 MB. Remove some rules or managed lists." : {
       "localizations" : {
         "ru" : {
@@ -8243,12 +8409,32 @@
         }
       }
     },
+    "This server is no longer in your list." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этого сервера больше нет в списке."
+          }
+        }
+      }
+    },
     "This subscription exceeds the supported size. Ask the provider for a smaller feed." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подписка превышает поддерживаемый размер. Попросите у провайдера список поменьше."
+          }
+        }
+      }
+    },
+    "This subscription is no longer in your list." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этой подписки больше нет в списке."
           }
         }
       }
@@ -9084,6 +9270,9 @@
         }
       }
     },
+    "example.com" : {
+      "shouldTranslate" : false
+    },
     "for %@" : {
       "localizations" : {
         "ru" : {
@@ -9511,6 +9700,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "этой группы"
+          }
+        }
+      }
+    },
+    "tlshello or range" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tlshello или диапазон"
           }
         }
       }

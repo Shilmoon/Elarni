@@ -142,10 +142,12 @@ struct SubscriptionDetailView: View {
         Section {
           if !source.local {
             AppActionRow("Refresh", systemImage: "arrow.clockwise") { model.launch { try await model.refresh(source.id) } }
+            let formats = [("source", String(localized: "Original")), ("raw", String(localized: "Share links")), ("json", "Xray JSON"), ("clash", "Clash")]
+              .filter { $0.0 == "source" || $0.0 == source.format || source.actions.contains($0.0) }
             Picker("Download format", selection: Binding(get: { source.format }, set: { value in model.launch { try await model.refresh(source.id, format: value) } })) {
               // As on Android: only formats the provider offers, and the one in use.
-              ForEach([("source", String(localized: "Original")), ("raw", String(localized: "Share links")), ("json", "Xray JSON"), ("clash", "Clash")].filter { $0.0 == "source" || $0.0 == source.format || source.actions.contains($0.0) }, id: \.0) { Text($0.1).tag($0.0) }
-            }
+              ForEach(formats, id: \.0) { Text($0.1).tag($0.0) }
+            }.disabled(formats.count <= 1)
             NavigationLink("Download options") { SubscriptionFetchView(source: source) }
           }
           Toggle("Pin", isOn: Binding(get: { model.preferences.pinned.contains(source.id) }, set: { value in
@@ -179,6 +181,10 @@ struct SubscriptionDetailView: View {
             AppActionRow("Test servers", systemImage: "waveform.path.ecg") { model.testServers(visible) }.disabled(model.busy || model.vpn.active || visible.isEmpty)
             if source.nodes.count > 1 { AppActionRow("Select servers", systemImage: "checkmark.circle") { selecting = true; chosen = [] }.disabled(model.busy) }
           } else { AppActionRow("Cancel tests", systemImage: "xmark.circle", role: .cancel) { model.cancelTests() } }
+          if visible.isEmpty {
+            Text(source.nodes.isEmpty ? "No servers in this subscription." : "No matching servers.")
+              .foregroundStyle(AppPalette.secondary)
+          }
           ForEach(visible) { node in
             if selecting {
               Button {
@@ -199,6 +205,8 @@ struct SubscriptionDetailView: View {
             LabeledContent("Hidden servers · \(source.hiddenNodes.count)") { Button("Show again") { showingHidden = true }.appActionTint().disabled(model.busy) }
           }
         } header: { Text("Servers") } footer: { if model.vpn.active { Text("Disconnect to test these servers.") } }
+      } else {
+        AppEmptyState(title: "Subscription unavailable", systemImage: "rectangle.stack", message: "This subscription is no longer in your list.")
       }
     }
     .navigationTitle(source?.name ?? String(localized: "Subscription")).navigationBarTitleDisplayMode(.inline)
@@ -310,7 +318,11 @@ struct ShareServersView: View {
     NavigationStack {
       AppList {
         Section {
-          ForEach(source.nodes.filter { linkable.contains($0.id) }) { node in
+          let shareable = source.nodes.filter { linkable.contains($0.id) }
+          if shareable.isEmpty {
+            Text("No shareable servers in this group.").foregroundStyle(AppPalette.secondary)
+          }
+          ForEach(shareable) { node in
             Button {
               if chosen.remove(node.id) == nil { chosen.insert(node.id) }
             } label: {
@@ -480,7 +492,7 @@ struct RoutingAssignment: View {
     })) {
       Text(local ? String(localized: "App default") : String(localized: "Provider defaults")).tag("")
       ForEach(model.routingProfiles) { Text($0.name).tag($0.id) }
-    }.disabled(model.busy)
+    }.disabled(model.busy || model.routingProfiles.isEmpty)
   }
 }
 

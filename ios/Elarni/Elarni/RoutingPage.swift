@@ -40,6 +40,8 @@ struct RoutingView: View {
   private var shown: RoutingProfile? { model.routingProfiles.first { $0.id == model.routingViewedID } ?? assigned }
   private var viewing: Bool { subscription != nil && shown != nil && shown?.id != assignedID }
   private var active: RoutingProfile? { shown?.enabled == true ? shown : nil }
+  private var noProfiles: Bool { model.routingProfiles.isEmpty }
+  private var profileInactive: Bool { active == nil }
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
   /// Full Xray configurations with their own routing graph delegate Proxy outcomes to the server config.
   private var serverRouting: Bool { model.selected?.serverRouting == true }
@@ -68,6 +70,7 @@ struct RoutingView: View {
         dnsCard
         Text("iPhone routes by domain and IP. Rules for desktop apps do not apply here.")
           .font(.footnote).foregroundStyle(AppPalette.secondary).padding(.horizontal, 4)
+          .opacity(stopStep == nil && noProfiles ? routingDimmed : 1)
       }
       .padding(.horizontal, 16).padding(.vertical, 8)
       .animation(.easeInOut(duration: 0.15), value: stopStep)
@@ -264,7 +267,7 @@ struct RoutingView: View {
         if let shown {
           VStack(alignment: .leading, spacing: 2) {
             Text(shown.name).font(.headline).foregroundStyle(AppPalette.text).lineLimit(1)
-            Text(problem(shown) ?? line(shown)).font(.caption).foregroundStyle(AppPalette.secondary).lineLimit(1)
+            Text(line(shown)).font(.caption).foregroundStyle(AppPalette.secondary).lineLimit(1)
           }
           .opacity(shown.enabled ? 1 : 0.55)
           Spacer(minLength: 4)
@@ -411,7 +414,8 @@ struct RoutingView: View {
   // MARK: The steps
 
   private var networkStep: some View {
-    RoutingStep(number: 1, title: String(localized: "Network routes"), stop: stopStep == 1, dim: stopStep != nil && stopStep != 1,
+    RoutingStep(number: 1, title: String(localized: "Network routes"), stop: stopStep == 1,
+                dim: (stopStep != nil && stopStep != 1) || (stopStep == nil && noProfiles),
                 identifier: "routing.step.network", open: { routes = true }) {
       EmptyView()
     } content: {
@@ -430,7 +434,8 @@ struct RoutingView: View {
 
   private var rulesStep: some View {
     let subtitle = subscription == nil || viewing ? nil : String(localized: "For \(subscription!.name)")
-    return RoutingStep(number: 2, title: String(localized: "Rules"), subtitle: subtitle, stop: stopStep == 2, dim: stopStep != nil && stopStep != 2,
+    return RoutingStep(number: 2, title: String(localized: "Rules"), subtitle: subtitle, stop: stopStep == 2,
+                       dim: (stopStep != nil && stopStep != 2) || (stopStep == nil && profileInactive),
                        identifier: "routing.step.rules", open: rulesOpen) {
       EmptyView()
     } content: {
@@ -513,7 +518,8 @@ struct RoutingView: View {
   }
 
   private var otherStep: some View {
-    RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3, dim: stopStep != nil && stopStep != 3,
+    RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3,
+                dim: (stopStep != nil && stopStep != 3) || (stopStep == nil && profileInactive),
                 identifier: "routing.step.other") {
       outcomeTag(fallback)
     } content: {
@@ -544,6 +550,7 @@ struct RoutingView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
     .padding(.leading, 36)
+    .opacity(profileInactive ? routingDimmed : 1)
     .accessibilityElement(children: .contain).accessibilityIdentifier("routing.dns")
   }
 

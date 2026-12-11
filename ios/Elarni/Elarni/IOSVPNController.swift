@@ -23,6 +23,8 @@ final class IOSVPNController {
   @ObservationIgnored private var observer: NSObjectProtocol?
   /// Whether Connect on untrusted Wi-Fi may install its rules now; the app model decides.
   @ObservationIgnored var untrustedWiFiArmed: () -> Bool = { false }
+  /// Called when VPN status changes so the app model can flush or clear pending live updates.
+  @ObservationIgnored var onStatusChange: (() -> Void)?
   /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
   @ObservationIgnored var loadPreferences: (() async throws -> [NETunnelProviderManager])?
   private static func isActive(_ status: NEVPNStatus) -> Bool {
@@ -133,6 +135,7 @@ final class IOSVPNController {
     if widgetState != ConnectionWidgetStatus.state([wasStatus]) {
       WidgetCenter.shared.reloadTimelines(ofKind: ConnectionWidgetStatus.kind)
     }
+    if status != wasStatus { onStatusChange?() }
   }
 
   func persist(_ data: Data, settings: IOSTunnelSettings, allowOnDemand: Bool) async throws {

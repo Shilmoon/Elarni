@@ -44,7 +44,7 @@ struct RoutingDetailView: View {
             }.padding(.vertical, 4)
           }
           AppActionRow("Refresh routing data", systemImage: "arrow.clockwise") { model.launch { try await model.refreshAssets(profile) } }.disabled(model.busy)
-        }
+        }.opacity(profile.enabled ? 1 : 0.55)
         // Reading the lists parses the profile's JSON, so the body reads them once.
         let managedSources = profile.managedSources
         if !managedSources.isEmpty {
@@ -78,11 +78,14 @@ struct RoutingDetailView: View {
               }
             }.disabled(model.busy)
           } header: { Text("Managed domain lists") } footer: { Text("Refreshed daily while the app is open. Edit them under Advanced in Edit routing and DNS.") }
+            .opacity(profile.enabled ? 1 : 0.55)
         }
         Section {
           if profile.owner != nil { AppActionRow("Reset to subscription version", systemImage: "arrow.uturn.backward") { resetting = true } }
           AppActionRow("Delete routing profile", systemImage: "trash", role: .destructive) { deleting = true }
         }.disabled(model.busy)
+      } else {
+        AppEmptyState(title: "Routing profile unavailable", systemImage: "arrow.triangle.branch", message: "This routing profile is no longer in your list.")
       }
     }.navigationTitle(profile?.name ?? String(localized: "Routing")).navigationBarTitleDisplayMode(.inline)
     .navigationDestination(isPresented: $editing) { if let profile { RoutingEditor(profile: profile, backTitle: profile.name) } }

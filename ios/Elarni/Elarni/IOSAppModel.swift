@@ -125,6 +125,7 @@ final class IOSAppModel {
     commands = TunnelCommandCoordinator(defaults: defaults)
     bridgeRestarts = CoreRestartBudget(defaults: defaults, now: Date().timeIntervalSince1970)
     vpn.untrustedWiFiArmed = { [weak self] in self?.untrustedWiFiArmed ?? false }
+    vpn.onStatusChange = { [weak self] in self?.handleVPNStatusChangeForLogs() }
   }
 
   func start() async {
@@ -295,6 +296,7 @@ final class IOSAppModel {
   private func tick() async {
     guard loaded else { return }
     try? await vpn.refreshProvider()
+    syncPendingLogLevelIfConnected()
     noteTransferCheck()
     adoptUntrustedWiFiConnection()
     noteUnexpectedDisconnect()
@@ -1259,16 +1261,59 @@ final class IOSAppModel {
     try? target.setResourceValues(values)
   }
 
+  @ObservationIgnored private var logLevelRevision: UInt64 = 0
+  @ObservationIgnored private var syncedLogLevelRevision: UInt64 = 0
+  @ObservationIgnored private var logLevelSyncTask: Task<Void, Never>?
+
   func setLogLevel(_ level: String) throws {
     guard Self.logLevels.contains(level), let directory = logsDirectory else { throw IOSAppError.invalidSettings }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     Self.excludeFromBackup(directory)
     try Data(level.utf8).write(to: directory.appendingPathComponent("level"), options: .atomic)
+    if vpn.active {
+      logLevelRevision &+= 1
+      syncPendingLogLevelIfConnected()
+    }
+  }
+
+  private func handleVPNStatusChangeForLogs() {
+    if !vpn.active {
+      syncedLogLevelRevision = logLevelRevision
+      logLevelSyncTask?.cancel()
+      logLevelSyncTask = nil
+      return
+    }
+    syncPendingLogLevelIfConnected()
+  }
+
+  private func syncPendingLogLevelIfConnected() {
+    guard syncedLogLevelRevision < logLevelRevision, vpn.connected else { return }
+    logLevelSyncTask?.cancel()
+    logLevelSyncTask = Task { @MainActor [weak self] in
+      await self?.flushPendingLogLevel()
+    }
+  }
+
+  private func flushPendingLogLevel() async {
+    while syncedLogLevelRevision < logLevelRevision, vpn.connected, !Task.isCancelled {
+      let target = logLevelRevision
+      do {
+        _ = try await vpn.logs(after: 0)
+        syncedLogLevelRevision = max(syncedLogLevelRevision, target)
+      } catch {
+        return
+      }
+    }
   }
 
   /// The running extension's lines, or nil when it did not answer; while it does not run, the ones it kept.
   func readLogs(after: Int64) async -> [String: Any]? {
-    if vpn.connected { return try? await vpn.logs(after: after) }
+    if vpn.connected {
+      let target = logLevelRevision
+      guard let reply = try? await vpn.logs(after: after) else { return nil }
+      syncedLogLevelRevision = max(syncedLogLevelRevision, target)
+      return reply
+    }
     guard let url = logsDirectory?.appendingPathComponent("last.json"), let data = try? Data(contentsOf: url),
           var kept = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ["entries": [Any](), "last": 0] }
     kept["entries"] = (kept["entries"] as? [[String: Any]] ?? []).filter { (($0["seq"] as? NSNumber)?.int64Value ?? 0) > after }

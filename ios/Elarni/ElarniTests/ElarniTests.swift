@@ -4158,6 +4158,65 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(SubscriptionDetailView.actionTitle("billing"), "Billing")
   }
 
+  func testRoutesDefaultDraftDoesNotAutosaveEnforcementOffBeforeSave() throws {
+    var saved = IOSTunnelSettings()
+    saved.includedRoutes = ["10.0.0.0/8"]
+    saved.enforceRoutes = true
+    try saved.validate()
+
+    var draft = saved
+    draft.includedRoutes = ["0.0.0.0/0", "::/0"]
+
+    // Typing a /0 route must not flip switches in the switch-only autosave path.
+    let switchOnly = ConnectionEditor.mergedSettings(kind: .routes, saved: saved, draft: draft, base: saved, typed: false)
+    XCTAssertEqual(switchOnly, saved)
+    XCTAssertTrue(switchOnly.enforceRoutes)
+    XCTAssertEqual(switchOnly.includedRoutes, ["10.0.0.0/8"])
+
+    // Saving commits /0 with enforceRoutes cleared so validation succeeds.
+    let committed = ConnectionEditor.mergedSettings(kind: .routes, saved: saved, draft: draft, base: saved, typed: true)
+    XCTAssertEqual(committed.includedRoutes, ["0.0.0.0/0", "::/0"])
+    XCTAssertFalse(committed.enforceRoutes)
+    XCTAssertNoThrow(try committed.validate())
+  }
+
+  @MainActor
+  func testLogsOffPushesLevelOnConnectingToConnectedWithoutPolling() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let logs = try XCTUnwrap(model.logsDirectory)
+    try? FileManager.default.removeItem(at: logs)
+    defer { try? FileManager.default.removeItem(at: logs) }
+
+    try model.setLogLevel("debug")
+    let tunnel = FixtureTunnel(plan: Data("{}".utf8))
+    tunnel.session.fixtureStatus = .connecting
+    model.vpn.manager = tunnel
+    defer { model.vpn.manager = nil }
+    try await model.vpn.refreshProvider()
+    XCTAssertFalse(model.vpn.connected)
+
+    // Selecting Off while connecting writes Off to disk and does not message the provider yet.
+    try model.setLogLevel("none")
+    XCTAssertEqual(tunnel.session.logReads, [])
+    XCTAssertFalse(LogsView.shouldPoll(level: "none"))
+
+    // Transitioning .connecting -> .connected delivers Off automatically via the VPN status observer
+    // even when LogsView has already been dismissed, without continued polling.
+    tunnel.session.fixtureStatus = .connected
+    NotificationCenter.default.post(name: .NEVPNStatusDidChange, object: tunnel.connection)
+    for _ in 0..<50 where tunnel.session.logReads.isEmpty {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertTrue(model.vpn.connected)
+    XCTAssertEqual(tunnel.session.logReads, [0])
+
+    // Subsequent status notifications do not re-poll once delivered.
+    NotificationCenter.default.post(name: .NEVPNStatusDidChange, object: tunnel.connection)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(tunnel.session.logReads, [0])
+  }
+
   func testNetworkPathInterfaceNamesAndLocalizedSort() {
     XCTAssertEqual(IOSAppModel.interfaceTypeName(.wifi), "Wi-Fi")
     XCTAssertEqual(IOSAppModel.interfaceTypeName(.cellular), "Cellular")
