@@ -1140,6 +1140,30 @@ internal fun metadataWithAccountUsage(metadata: JSONObject, account: JSONObject?
     }
 }
 
+internal data class DeviceIDCacheKey(
+    val id: String, val installationID: String, val url: String, val format: String,
+    val formatLink: String, val lastSuccessfulFetch: String, val deviceSalt: String, val httpHost: String,
+)
+
+internal fun deviceIDCacheKey(id: String, installationID: String, source: JSONObject): DeviceIDCacheKey {
+    val format = source.string("format", "source")
+    val lastFetch = if (source.isNull("lastSuccessfulFetch")) "" else source.opt("lastSuccessfulFetch")?.toString() ?: ""
+    return DeviceIDCacheKey(id, installationID, source.string("url"), format,
+        source.mapObject("links").string(format), lastFetch, source.string("deviceSalt"), source.mapObject("fetchOptions").string("httpHost"))
+}
+
+// Caches only non-null results so a transient failure retries on the next recomposition instead of sticking.
+internal class DeviceIDCache {
+    private var lastKey: DeviceIDCacheKey? = null
+    private var cached: String? = null
+    fun resolve(key: DeviceIDCacheKey, load: () -> String): String? {
+        if (key == lastKey && cached != null) return cached
+        val value = runCatching(load).getOrNull()
+        lastKey = key; cached = value
+        return value
+    }
+}
+
 // Time left, data left and the remaining fraction, as the provider reports them.
 private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val total = metadata.optLong("total", -1)
@@ -1224,8 +1248,9 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
         if (remote) {
-            val deviceID = remember(id, catalog.data.string("installationID"), source.string("url"), source.string("format"), source.string("deviceSalt"), source.mapObject("fetchOptions").string("httpHost")) {
-                runCatching { catalog.deviceID(id) }.getOrNull()
+            val deviceIDCache = remember { DeviceIDCache() }
+            val deviceID = deviceIDCache.resolve(deviceIDCacheKey(id, catalog.data.string("installationID"), source)) {
+                catalog.deviceID(id)
             }
             SettingsGroup(footer = tr(R.string.elarni_sends_each_provider_a_different)) {
                 SettingsTile(tr(R.string.device_id), deviceID?.let { "${it.take(8)}…${it.takeLast(4)}" } ?: tr(R.string.unavailable),

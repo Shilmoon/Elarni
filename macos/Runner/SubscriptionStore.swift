@@ -1109,6 +1109,11 @@ final class SubscriptionStore {
     return SubscriptionAccountPage(info: info, subscriptionID: subscriptionID, sourceRef: record.sourceRef, url: url)
   }
 
+  func accountPage(subscriptionID: String, info: [String: Any]) throws -> SubscriptionAccountPage {
+    guard let record = catalog.subscriptions.first(where: { $0.id == subscriptionID }), record.isLocal != true else { throw SubscriptionError.notFound }
+    return SubscriptionAccountPage(info: info, subscriptionID: subscriptionID, sourceRef: record.sourceRef, url: try accountPageURL(record))
+  }
+
   /// The URL a refresh of `record`'s own link fetches, which its account page is asked at.
   private func accountPageURL(_ record: SubscriptionRecord) throws -> URL {
     guard let sourceText = String(data: try readSecret(ref: record.sourceRef), encoding: .utf8) else { throw SubscriptionError.invalidURL }
