@@ -860,6 +860,60 @@ class AppLocalizationsEn extends AppLocalizations {
   String get perAppAllFollowRules => 'All apps follow the rules below.';
 
   @override
+  String get routingByRules => 'By the rules';
+
+  @override
+  String get allOtherApps => 'All other apps';
+
+  @override
+  String routingForkOnly(int count, String apps) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Only $apps go on.',
+      one: 'Only $apps goes on.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingForkOnlyCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Only $count apps from the list go on.',
+      one: 'Only 1 app from the list goes on.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get routingForkOthersStop => 'Other apps do not reach the rules.';
+
+  @override
+  String get routingForkNone =>
+      'No app goes on: every selected app has its own target.';
+
+  @override
+  String routingForkExcept(String apps) {
+    return 'All apps go on, except $apps.';
+  }
+
+  @override
+  String routingForkExceptCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'All apps go on, except $count selected.',
+      one: 'All apps go on, except 1 selected.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get routingForkAll => 'All apps go on.';
+
+  @override
   String get routingNoServer => 'Choose a server to see the rules it uses.';
 
   @override

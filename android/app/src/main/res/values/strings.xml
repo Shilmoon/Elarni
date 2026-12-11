@@ -899,6 +899,24 @@
     <string name="routing_step_apps">Apps</string>
     <string name="routing_step_rules">Rules</string>
     <string name="routing_step_other">Everything else</string>
+    <string name="routing_by_rules">By the rules</string>
+    <string name="all_other_apps">All other apps</string>
+    <plurals name="routing_fork_only">
+        <item quantity="one">Only %1$s goes on.</item>
+        <item quantity="other">Only %1$s go on.</item>
+    </plurals>
+    <string name="routing_fork_only_rest">Other apps do not reach the rules.</string>
+    <plurals name="routing_fork_only_count">
+        <item quantity="one">Only %1$d app from the list goes on.</item>
+        <item quantity="other">Only %1$d apps from the list go on.</item>
+    </plurals>
+    <string name="routing_fork_none">No app goes on: every selected app has its own target.</string>
+    <string name="routing_fork_except">All apps go on, except %1$s.</string>
+    <plurals name="routing_fork_except_count">
+        <item quantity="one">All apps go on, except %1$d selected.</item>
+        <item quantity="other">All apps go on, except %1$d selected.</item>
+    </plurals>
+    <string name="routing_fork_all">All apps go on.</string>
     <string name="network_routes">Network routes</string>
     <string name="network_routes_all">All addresses go into the VPN.</string>
     <string name="network_routes_all_addresses">All addresses</string>

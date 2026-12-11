@@ -947,6 +947,30 @@
     <string name="routing_step_apps">Приложения</string>
     <string name="routing_step_rules">Правила</string>
     <string name="routing_step_other">Всё остальное</string>
+    <string name="routing_by_rules">По правилам</string>
+    <string name="all_other_apps">Все остальные приложения</string>
+    <plurals name="routing_fork_only">
+        <item quantity="one">Дальше идёт только %1$s.</item>
+        <item quantity="few">Дальше идут только %1$s.</item>
+        <item quantity="many">Дальше идут только %1$s.</item>
+        <item quantity="other">Дальше идут только %1$s.</item>
+    </plurals>
+    <string name="routing_fork_only_rest">Остальные приложения до правил не доходят.</string>
+    <plurals name="routing_fork_only_count">
+        <item quantity="one">Дальше идёт только %1$d приложение из списка.</item>
+        <item quantity="few">Дальше идут только %1$d приложения из списка.</item>
+        <item quantity="many">Дальше идут только %1$d приложений из списка.</item>
+        <item quantity="other">Дальше идут только %1$d приложений из списка.</item>
+    </plurals>
+    <string name="routing_fork_none">Дальше не идёт ни одно приложение: у каждого выбранного своя цель.</string>
+    <string name="routing_fork_except">Дальше идут все приложения, кроме %1$s.</string>
+    <plurals name="routing_fork_except_count">
+        <item quantity="one">Дальше идут все приложения, кроме %1$d выбранного.</item>
+        <item quantity="few">Дальше идут все приложения, кроме %1$d выбранных.</item>
+        <item quantity="many">Дальше идут все приложения, кроме %1$d выбранных.</item>
+        <item quantity="other">Дальше идут все приложения, кроме %1$d выбранных.</item>
+    </plurals>
+    <string name="routing_fork_all">Дальше идут все приложения.</string>
     <string name="network_routes">Сетевые маршруты</string>
     <string name="network_routes_all">Все адреса идут в VPN.</string>
     <string name="network_routes_all_addresses">Все адреса</string>

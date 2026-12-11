@@ -127,6 +127,7 @@ void main() {
     Map<String, List<String>> usedBy = const {},
     Map<String, String> subscriptions = const {},
     void Function(RoutingProfile, ProfileAction)? onProfileAction,
+    String serverName = 'DE-1',
   }) async {
     final explainFake = fake ?? StandaloneFakeRoutingExplain(
       handler: _withSiteFixtureFallback(explainHandler), gate: explainGate,
@@ -155,7 +156,7 @@ void main() {
               profiles: profiles ?? [_profile()],
               assignedId: assignedId,
               subscriptionName: subscriptionName,
-              servers: const [('de', 'DE-1', 'My provider', 'vless')],
+              servers: [('de', serverName, 'My provider', 'vless')],
               enabled: true,
               onEditNetworkRoutes: () {},
               onEditApps: () {},
@@ -1003,15 +1004,28 @@ void main() {
       ),
     );
     final apps = find.byKey(const Key('routing-step-apps'));
-    Finder chip(String text) => find.descendant(
-      of: apps,
+    Finder inAppLane(String target, String text) => find.descendant(
+      of: find.descendant(
+        of: apps,
+        matching: find.byKey(ValueKey('routing-apps-lane:$target')),
+      ),
       matching: find.text(text, findRichText: true),
     );
-    // The mode is a tag; each app a chip with where it goes.
-    expect(chip('Bypass selected'), findsOneWidget);
-    expect(chip('steam.exe · Direct'), findsOneWidget);
-    expect(chip('discord.exe · DE-1'), findsOneWidget);
-    expect(chip('Other apps · Follow routing rules'), findsOneWidget);
+    // The mode is a tag by the title; each app a chip in the row of where it
+    // goes.
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-apps-mode')),
+        matching: find.text('Bypass selected · 2'),
+      ),
+      findsOneWidget,
+    );
+    expect(inAppLane('direct', 'Direct'), findsOneWidget);
+    expect(inAppLane('direct', 'steam.exe'), findsOneWidget);
+    expect(inAppLane('node:de', 'DE-1'), findsOneWidget);
+    expect(inAppLane('node:de', 'discord.exe'), findsOneWidget);
+    expect(inAppLane('routing', 'By the rules'), findsOneWidget);
+    expect(inAppLane('routing', 'All other apps'), findsOneWidget);
 
     await pump(tester, settings: _vpn);
     expect(find.text('All apps follow the rules below.'), findsOneWidget);
@@ -1026,6 +1040,264 @@ void main() {
       find.textContaining('Used only in the System-wide VPN'),
       findsOneWidget,
     );
+  });
+
+  test('the apps step groups the listed apps by where they go', () {
+    List<String> lanes(
+      String mode,
+      List<String> apps, [
+      Map<String, String> targets = const {},
+    ]) => [
+      for (final lane in appLanes(
+        mode,
+        apps,
+        (app) => targets[app] ?? (mode == 'bypass' ? 'direct' : 'routing'),
+      ))
+        '${lane.target}: ${lane.apps.join(', ')}${lane.others ? ' +others' : ''}',
+    ];
+    // The list's own default first, the others by their first app, and the
+    // apps outside the list last, with what the list sends that way.
+    expect(
+      lanes('proxyOnly', ['a', 'b', 'c', 'd', 'e'], {
+        'b': 'node:de',
+        'c': 'direct',
+        'd': 'block',
+        'e': 'node:de',
+      }),
+      ['routing: a', 'node:de: b, e', 'block: d', 'direct: c +others'],
+    );
+    expect(
+      lanes('bypass', ['a', 'b', 'c'], {
+        'b': 'routing',
+        'c': 'proxy:socks5://127.0.0.1:1080',
+      }),
+      ['direct: a', 'proxy:socks5://127.0.0.1:1080: c', 'routing: b +others'],
+    );
+    // An empty default row is left out; the last row always stays.
+    expect(lanes('proxyOnly', ['a'], {'a': 'node:de'}), [
+      'node:de: a',
+      'direct:  +others',
+    ]);
+    expect(lanes('bypass', ['a'], {'a': 'block'}), [
+      'block: a',
+      'routing:  +others',
+    ]);
+  });
+
+  test('the fork after the apps step says which apps go on', () {
+    String fork(
+      String mode, {
+      List<String> followers = const [],
+      List<String> leavers = const [],
+    }) {
+      final (:lead, :rest) = appForkText(
+        mode,
+        followers: followers,
+        leavers: leavers,
+      );
+      return rest == null ? lead : '$lead | $rest';
+    }
+
+    expect(
+      fork('proxyOnly', followers: ['A', 'B', 'C'], leavers: ['D']),
+      'Only A, B, C go on. | Other apps do not reach the rules.',
+    );
+    // One app: the verb agrees with it.
+    expect(
+      fork('proxyOnly', followers: ['A']),
+      'Only A goes on. | Other apps do not reach the rules.',
+    );
+    expect(
+      fork('proxyOnly', followers: ['A', 'B', 'C', 'D']),
+      'Only 4 apps from the list go on. | Other apps do not reach the rules.',
+    );
+    expect(
+      fork('proxyOnly', leavers: ['A']),
+      'No app goes on: every selected app has its own target.',
+    );
+    expect(
+      fork('bypass', followers: ['D'], leavers: ['A', 'B', 'C']),
+      'All apps go on, except A, B, C.',
+    );
+    expect(
+      fork('bypass', leavers: ['A', 'B', 'C', 'D']),
+      'All apps go on, except 4 selected.',
+    );
+    expect(fork('bypass', followers: ['A']), 'All apps go on.');
+  });
+
+  testWidgets('only the listed apps that follow the rules go on to them', (
+    tester,
+  ) async {
+    await pump(
+      tester,
+      settings: _vpn.copyWith(
+        perAppMode: 'proxyOnly',
+        perAppProcesses: ['A', 'B', 'C'],
+        perAppTargets: {'B': 'node:de', 'C': 'direct'},
+      ),
+    );
+    Finder appLane(String target) =>
+        find.byKey(ValueKey('routing-apps-lane:$target'));
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-apps-mode')),
+        matching: find.text('Only selected · 3'),
+      ),
+      findsOneWidget,
+    );
+    final top = [
+      for (final target in ['routing', 'node:de', 'direct'])
+        tester.getTopLeft(appLane(target)).dy,
+    ];
+    expect(top, orderedEquals([...top]..sort()));
+    expect(
+      find.descendant(
+        of: appLane('routing'),
+        matching: find.byKey(const ValueKey('routing-overview-app:A')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: appLane('direct'),
+        matching: find.byKey(const Key('routing-overview-other-apps')),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: appLane('direct'), matching: find.text('All other apps')),
+      findsOneWidget,
+    );
+    // The fork sits on the path between the Apps and Rules steps.
+    final fork = find.byKey(const Key('routing-apps-fork'));
+    expect(
+      find.descendant(of: fork, matching: find.textContaining('Only A goes on.')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: fork,
+        matching: find.textContaining('Other apps do not reach the rules.'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      tester.getTopLeft(fork).dy,
+      greaterThanOrEqualTo(
+        tester.getBottomLeft(find.byKey(const Key('routing-step-apps'))).dy,
+      ),
+    );
+    expect(
+      tester.getBottomLeft(fork).dy,
+      lessThanOrEqualTo(
+        tester.getTopLeft(find.byKey(const Key('routing-step-rules'))).dy,
+      ),
+    );
+  });
+
+  testWidgets('a long row of apps folds after six', (tester) async {
+    final apps = [for (var i = 1; i <= 8; i++) 'app$i.exe'];
+    await pump(
+      tester,
+      settings: _vpn.copyWith(perAppMode: 'proxyOnly', perAppProcesses: apps),
+    );
+    final routing = find.byKey(const ValueKey('routing-apps-lane:routing'));
+    for (final (index, app) in apps.indexed) {
+      expect(
+        find.descendant(
+          of: routing,
+          matching: find.byKey(ValueKey('routing-overview-app:$app')),
+        ),
+        index < 6 ? findsOneWidget : findsNothing,
+        reason: app,
+      );
+    }
+    final more = find.descendant(
+      of: routing,
+      matching: find.byKey(const ValueKey('routing-apps-more:routing')),
+    );
+    expect(
+      find.descendant(of: more, matching: find.text('2 more apps')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<Tooltip>(find.descendant(of: more, matching: find.byType(Tooltip)))
+          .message,
+      'app7.exe\napp8.exe',
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-apps-fork')),
+        matching: find.textContaining('Only 8 apps from the list go on.'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a server with a long name is cut short in its row', (
+    tester,
+  ) async {
+    final name = List.filled(12, 'Frankfurt').join(' ');
+    await pump(
+      tester,
+      size: const Size(700, 1400),
+      serverName: name,
+      settings: _vpn.copyWith(
+        perAppMode: 'proxyOnly',
+        perAppProcesses: ['A', 'B'],
+        perAppTargets: {'B': 'node:de'},
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    final row = find.byKey(const ValueKey('routing-apps-lane:node:de'));
+    // The whole name is in the tag's tooltip.
+    expect(
+      tester
+          .widget<Tooltip>(
+            find.descendant(of: row, matching: find.byType(Tooltip)).first,
+          )
+          .message,
+      name,
+    );
+    // The name takes no more than its column: the row's app starts at most
+    // 220 px in, and stays inside the card.
+    final app = find.byKey(const ValueKey('routing-overview-app:B'));
+    expect(
+      tester.getTopLeft(app).dx - tester.getTopLeft(row).dx,
+      lessThanOrEqualTo(220),
+    );
+    expect(tester.getTopRight(app).dx, lessThan(tester.getTopRight(row).dx));
+    // The tag itself is cut, not pushed out of its column.
+    expect(
+      tester.getSize(find.descendant(of: row, matching: find.byType(Tooltip)).first).width,
+      lessThanOrEqualTo(220),
+    );
+  });
+
+  testWidgets('without an Apps list in use the path does not fork', (
+    tester,
+  ) async {
+    for (final settings in [
+      _vpn.copyWith(perAppMode: 'off', perAppProcesses: ['A']),
+      const TunnelSettings(perAppMode: 'proxyOnly', perAppProcesses: ['A']),
+      _vpn.copyWith(perAppMode: 'proxyOnly'),
+    ]) {
+      await pump(tester, settings: settings);
+      expect(find.byKey(const Key('routing-apps-mode')), findsNothing);
+      expect(find.byKey(const Key('routing-apps-fork')), findsNothing);
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget.key is ValueKey<String> &&
+              (widget.key! as ValueKey<String>).value.startsWith(
+                'routing-apps-lane:',
+              ),
+        ),
+        findsNothing,
+      );
+    }
   });
 
   testWidgets('the network routes step names what stays outside', (
