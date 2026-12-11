@@ -472,8 +472,11 @@ func (m *ClientWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 		return nil
 	}
 
-	s, found := m.sessionManager.Get(meta.SessionID)
-	if !found {
+	s, ending := m.sessionManager.lookup(meta.SessionID)
+	if ending {
+		return buf.Copy(NewStreamReader(reader), buf.Discard)
+	}
+	if s == nil {
 		// Notify remote peer to close this session.
 		closingWriter := NewResponseWriter(meta.SessionID, m.link.Writer, protocol.TransferTypeStream)
 		closingWriter.Close()

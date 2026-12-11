@@ -145,6 +145,12 @@ func (m *SessionManager) Remove(locked bool, id uint16) {
 }
 
 func (m *SessionManager) Get(id uint16) (*Session, bool) {
+	s, _ := m.lookup(id)
+	return s, s != nil
+}
+
+// An ending session still counts toward retirement but must not accept more data.
+func (m *SessionManager) lookup(id uint16) (s *Session, ending bool) {
 	m.RLock()
 	defer m.RUnlock()
 
@@ -152,8 +158,8 @@ func (m *SessionManager) Get(id uint16) (*Session, bool) {
 		return nil, false
 	}
 
-	s, found := m.sessions[id]
-	return s, found
+	s = m.sessions[id]
+	return s, s != nil && s.closed
 }
 
 func (m *SessionManager) CloseIfNoSessionAndIdle(checkSize int, checkCount int) bool {

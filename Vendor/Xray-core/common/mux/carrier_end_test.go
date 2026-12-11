@@ -213,14 +213,19 @@ func TestXUDPDetachSerializesUnderSessionManagerLock(t *testing.T) {
 // drainingOutput is a session's output whose end waits for what it queued to reach an app that does not read
 // (as proxy/tun's async TCPWriter on Windows).
 type drainingOutput struct {
+	written int
 	entered chan string
 	release chan struct{}
 }
 
-func (w *drainingOutput) WriteMultiBuffer(mb buf.MultiBuffer) error { buf.ReleaseMulti(mb); return nil }
-func (w *drainingOutput) Draining() bool                            { return true }
-func (w *drainingOutput) Close() error                              { w.entered <- "close"; <-w.release; return nil }
-func (w *drainingOutput) Interrupt()                                { w.entered <- "interrupt"; <-w.release }
+func (w *drainingOutput) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	w.written += int(mb.Len())
+	buf.ReleaseMulti(mb)
+	return nil
+}
+func (w *drainingOutput) Draining() bool { return true }
+func (w *drainingOutput) Close() error   { w.entered <- "close"; <-w.release; return nil }
+func (w *drainingOutput) Interrupt()     { w.entered <- "interrupt"; <-w.release }
 
 // A session the server ends while its output drains ends off the carrier's reader, so the END of the next
 // session in the same buffer is read at once; the drained one still ends its output (closed, or interrupted
@@ -260,10 +265,17 @@ func TestServerEndOfADrainingSessionDoesNotHoldTheReader(t *testing.T) {
 			frame := buf.New()
 			for _, meta := range []FrameMetadata{
 				{SessionID: 1, SessionStatus: SessionStatusEnd, Option: tc.option},
+				{SessionID: 1, SessionStatus: SessionStatusKeep, Option: OptionData},
 				{SessionID: 2, SessionStatus: SessionStatusEnd},
 			} {
 				if err := meta.WriteTo(frame); err != nil {
 					t.Fatal(err)
+				}
+				if meta.Option.Has(OptionData) {
+					// One byte arriving after END while output termination is blocked.
+					if _, err := frame.Write([]byte{0, 1, 'x'}); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if err := downWriter.WriteMultiBuffer(buf.MultiBuffer{frame}); err != nil {
@@ -279,6 +291,9 @@ func TestServerEndOfADrainingSessionDoesNotHoldTheReader(t *testing.T) {
 			}
 			if how := endedBy(t, out2); how != "close" {
 				t.Fatalf("the second session's output got %s; want close", how)
+			}
+			if out1.written != 0 {
+				t.Errorf("delivered %d bytes after END", out1.written)
 			}
 			if s1.done.Done() {
 				t.Fatal("done woke the dispatch waiter before the output ended")
