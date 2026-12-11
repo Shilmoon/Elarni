@@ -243,8 +243,10 @@ final class IOSAppModel {
   var selected: ServerNode? { nodes.first { $0.id == selectedID } }
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
-  init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil) {
+  /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
+  init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true) {
     self.storageDirectory = storageDirectory
+    pathMonitorStarted = !watchesNetworkPath
 #if DEBUG
     let args = ProcessInfo.processInfo.arguments
     if let index = args.firstIndex(of: "--ui-testing"), args.indices.contains(index + 1), UUID(uuidString: args[index + 1]) != nil {

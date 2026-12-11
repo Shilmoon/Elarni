@@ -2291,7 +2291,8 @@ final class ElarniTests: XCTestCase {
   // #9: Physical path signature ignores .other (utun) and .loopback, treats .vpnInactive as available,
   // and does not trigger recovery.pathChanged or commands.invalidateAutomatic() when own VPN appears.
   func testPhysicalPathFilteringIgnoresOwnVPNAndTreatsVPNInactiveAsAvailable() async throws {
-    let model = IOSAppModel()
+    // The simulator's own path updates would race the snapshots fed here.
+    let model = IOSAppModel(watchesNetworkPath: false)
     await model.start()
 
     let wifi = IOSAppModel.PhysicalInterface(index: 12, type: .wifi, name: "en0")

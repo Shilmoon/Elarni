@@ -123,7 +123,12 @@ func clearDirectory(directory string) error {
 func clearDirectoryExcept(directory, keep string) error {
 	entries, err := os.ReadDir(directory)
 	if err != nil {
+		// Windows reports a file read as a directory as a missing path: only a
+		// path that is really absent has nothing to clear.
 		if errors.Is(err, os.ErrNotExist) {
+			if info, statErr := os.Lstat(directory); statErr == nil && !info.IsDir() {
+				return &os.PathError{Op: "readdir", Path: directory, Err: errors.New("not a directory")}
+			}
 			return nil
 		}
 		return err
