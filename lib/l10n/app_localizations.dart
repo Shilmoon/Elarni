@@ -3716,6 +3716,30 @@ abstract class AppLocalizations {
   /// **'Start hidden in the tray'**
   String get startHiddenInTray;
 
+  /// No description provided for @showMenuBarIcon.
+  ///
+  /// In en, this message translates to:
+  /// **'Show icon in the menu bar'**
+  String get showMenuBarIcon;
+
+  /// No description provided for @showMenuBarIconHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'You can also remove the icon by dragging it out of the menu bar while holding Command (⌘). Turn this on to bring it back.'**
+  String get showMenuBarIconHelp;
+
+  /// No description provided for @hideDockWhenClosed.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide from the Dock when the window is closed'**
+  String get hideDockWhenClosed;
+
+  /// No description provided for @hideDockWhenClosedHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.'**
+  String get hideDockWhenClosedHelp;
+
   /// No description provided for @windowsWifiLocationHelp.
   ///
   /// In en, this message translates to:

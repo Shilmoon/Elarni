@@ -58,6 +58,11 @@ final class DesktopIntegration extends ChangeNotifier {
 
   /// The first close that hid the window to the tray said Elarni keeps running.
   bool trayHintShown = false;
+
+  /// macOS: whether the menu bar shows Elarni's icon, and whether closing the
+  /// window also takes Elarni out of the Dock. The host keeps both, as a
+  /// Cmd-drag out of the menu bar removes the icon; null where it has neither.
+  ({bool menuBarIcon, bool hideDockWhenClosed})? appPresence;
   // An empty feed keeps the update check off; Not now stores the version it hid.
   String updateFeedURL = '', dismissedUpdate = '';
   // The latency test, as Settings > Server tests last left it.
@@ -164,7 +169,16 @@ final class DesktopIntegration extends ChangeNotifier {
 
   Future<void> load() async {
     channel.setMethodCallHandler((call) async {
-      if (_closed || call.method != 'action') return;
+      if (_closed) return;
+      // The host changed the choices: a Cmd-drag removed the menu bar icon.
+      if (call.method == 'appPresence') {
+        if (_presence(call.arguments) case final presence?) {
+          appPresence = presence;
+          notifyListeners();
+        }
+        return;
+      }
+      if (call.method != 'action') return;
       // A close hid the window to the tray (Windows, Linux).
       if (call.arguments == 'closedToTray') return _hintTray();
       if (const [
@@ -264,11 +278,55 @@ final class DesktopIntegration extends ChangeNotifier {
       hostAvailable = true;
       if (!_closed) error = l10n.appPreferencesNotLoaded;
     }
+    try {
+      final presence = _presence(
+        await channel.invokeMethod<Object?>('getAppPresence'),
+      );
+      if (!_closed) appPresence = presence;
+    } on Object {
+      // Windows and Linux keep their tray icon and taskbar entry as they are.
+    }
     if (!_closed) notifyListeners();
     if (_connectPending) await _store(reconnectAfterUpdate: false);
     _loaded = true;
     _deliverConnect();
     unawaited(checkForUpdate());
+  }
+
+  static ({bool menuBarIcon, bool hideDockWhenClosed})? _presence(
+    Object? value,
+  ) => switch (value) {
+    {
+      'menuBarIcon': final bool menuBarIcon,
+      'hideDockWhenClosed': final bool hideDockWhenClosed,
+    } =>
+      (menuBarIcon: menuBarIcon, hideDockWhenClosed: hideDockWhenClosed),
+    _ => null,
+  };
+
+  /// Asks the host to change [appPresence] and keeps its answer. Never throws:
+  /// a refusal keeps the choices and publishes the error beside them.
+  Future<void> setAppPresence({
+    bool? menuBarIcon,
+    bool? hideDockWhenClosed,
+  }) async {
+    if (_closed || appPresence == null) return;
+    try {
+      final answer = _presence(
+        await channel.invokeMethod<Object?>('setAppPresence', {
+          'menuBarIcon': ?menuBarIcon,
+          'hideDockWhenClosed': ?hideDockWhenClosed,
+        }),
+      );
+      if (_closed) return;
+      if (answer == null) throw const FormatException();
+      appPresence = answer;
+      error = null;
+    } on Object {
+      if (_closed) return;
+      error = l10n.appPreferencesNotSaved;
+    }
+    notifyListeners();
   }
 
   /// Remembers the closed Home groups; waits for a save in progress and never

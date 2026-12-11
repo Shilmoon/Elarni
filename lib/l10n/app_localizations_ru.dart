@@ -2258,6 +2258,20 @@ class AppLocalizationsRu extends AppLocalizations {
   String get startHiddenInTray => 'Запускать свёрнутым в трей';
 
   @override
+  String get showMenuBarIcon => 'Значок в строке меню';
+
+  @override
+  String get showMenuBarIconHelp =>
+      'Значок можно убрать и перетаскиванием из строки меню с зажатой клавишей Command (⌘). Включите, чтобы вернуть его.';
+
+  @override
+  String get hideDockWhenClosed => 'Убирать из Dock при закрытии окна';
+
+  @override
+  String get hideDockWhenClosedHelp =>
+      'Elarni продолжает работать в строке меню и возвращается в Dock, когда окно открывается. Если значок в строке меню тоже выключен, откройте Elarni снова из папки «Программы» или через Spotlight.';
+
+  @override
   String get windowsWifiLocationHelp =>
       'Windows скрывает от Elarni имя сети Wi-Fi. Включите «Службы определения местоположения» и «Разрешить классическим приложениям доступ к расположению» в «Параметры › Конфиденциальность и защита › Расположение». До тех пор любая сеть Wi-Fi считается недоверенной.';
 
