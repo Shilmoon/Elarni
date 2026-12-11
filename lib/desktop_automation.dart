@@ -27,6 +27,7 @@ final class DesktopAutomation {
   String status = 'disabled', path = '';
   double? episodeStarted, retryAt, healthAt, lastSwitch, lastOptimization;
   double? _unattendedRearmAt;
+  double? get unattendedRearmAt => _unattendedRearmAt;
   bool _pathKnown = false;
   int _sleepTicks = 0;
   final Map<String, double> cooldown = {};

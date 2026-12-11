@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/system_proxy.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -662,6 +663,422 @@ void main() {
       expect(committed['connectionIntent'], isFalse);
     },
   );
+
+  Future<
+    ({
+      DesktopProxy proxy,
+      CatalogMap Function() stored,
+      _FakeSessionProcess? Function() runtime,
+      String? Function() runningNode,
+    })
+  >
+  connectedProxy({
+    required Future<Map<String, Object?>> Function(Map<String, Object?>, _FakeSessionProcess) onCore,
+    List<CatalogMap>? livenessTargets,
+    Duration? livenessInterval,
+    List<CatalogMap>? transferTargets,
+    Duration? transferDelay,
+    Duration? transferRecheck,
+    int? automationProbeSeconds,
+    int? automationRetrySeconds,
+    SystemProxySession? systemProxy,
+    Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
+    List<Map<String, Object?>> endpoints = const [],
+    List<Map<String, Object?>> Function(String? nodeId)? endpointsFor,
+    bool xrayTunEnabled = false,
+    Map<String, Object?>? dns,
+    Duration replyTimeout = const Duration(seconds: 2),
+  }) async {
+    final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final socksPort = probe.port;
+    await probe.close();
+    final httpProbe = systemProxy != null ? await ServerSocket.bind(InternetAddress.loopbackIPv4, 0) : null;
+    final httpPort = httpProbe?.port;
+    await httpProbe?.close();
+    ServerSocket? socksServer, httpServer;
+    _FakeSessionProcess? runtimeProcess;
+    String? activeNode;
+    final catalog = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, (_, _) => {});
+    catalog.putSource({
+      'id': 'source', 'name': 'Provider', 'format': 'source', 'status': 'ready',
+      'nodes': [
+        for (final id in ['node-a', 'node-b'])
+          {'id': id, 'name': id, 'format': 'xrayProfile', 'configurationRevision': 'rev-$id', 'config': {'protocol': 'vless', 'id': id}},
+      ],
+    });
+    catalog.data['selectedNodeId'] = 'node-a';
+    catalog.data['settings'] = catalog.settings
+        .copyWith(xrayTunEnabled: xrayTunEnabled, socksPort: socksPort, httpPort: httpPort ?? catalog.settings.httpPort, httpInboundEnabled: httpPort != null, systemProxyEnabled: httpPort != null)
+        .toMap();
+    var committed = copyCatalog(catalog.data), revision = 1;
+    final proxy = DesktopProxy(
+      corePath: 'unused-core', domainPath: 'unused-domain',
+      replyTimeout: replyTimeout, helperExitGrace: const Duration(milliseconds: 100),
+      coreFailover: false, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
+      transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
+      automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
+      systemProxy: systemProxy, tcpDial: tcpDial,
+      catalogIO: (method, payload) async {
+        if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
+        if (method == 'saveCatalog') {
+          committed = copyCatalog(catalogMap(catalogMap(payload['catalog'])['committed']));
+          return {'revision': '${++revision}'};
+        }
+        return {'revision': '$revision'};
+      },
+      platformIO: (_, _) async => {},
+      domainIO: (op, payload) async => switch (op) {
+        'compileTunnel' || 'compileProfile' => {
+          'configUtf8': jsonEncode({
+            'elarniTestNode': payload['nodeId'],
+            if (dns != null) 'dns': dns,
+            'inbounds': [{'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort}],
+            'outbounds': [{'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}}],
+          }),
+        },
+        'profileEndpoints' => {
+          'endpoints': endpointsFor != null
+              ? endpointsFor((payload['config'] as Map?)?['elarniTestNode'] as String?)
+              : endpoints,
+        },
+        'digests' => {for (final id in (payload['nodeIds'] as List).cast<String>()) id: '$id-off'},
+        'prepareConfig' => {'config': payload['config']},
+        _ => {},
+      },
+      startProcess: (_) async {
+        late final _FakeSessionProcess proc;
+        return proc = _FakeSessionProcess((request) async {
+          final method = request['method'] as String;
+          if (method == 'runXrayFromJson' || method == 'runVPN') {
+            runtimeProcess = proc;
+            activeNode = (jsonDecode(catalogMap(request['payload'])['configJSON']! as String) as Map)['elarniTestNode'] as String?;
+            socksServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, socksPort);
+            if (httpPort != null) httpServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, httpPort);
+            unawaited(proc.exitCode.then((_) async {
+              if (runtimeProcess == proc) { await socksServer?.close(); await httpServer?.close(); socksServer = httpServer = null; }
+            }));
+            return {'success': true, 'data': {}};
+          }
+          if (const {'stopVPN', 'staleVPNGuard', 'otherVPNNames', 'otherVPNs'}.contains(method)) {
+            return {'success': true, 'data': {'stale': false, 'names': const [], 'vpns': const []}};
+          }
+          if (method == 'validateConfig') return {'success': true, 'data': {'valid': true}};
+          return onCore(request, proc);
+        }, keepOpen: (r) => const {'runXrayFromJson', 'runVPN', 'stopVPN'}.contains(r['method']));
+      },
+    );
+    addTearDown(() async { await proxy.dispose(); await socksServer?.close(); await httpServer?.close(); });
+    return (proxy: proxy, stored: () => committed, runtime: () => runtimeProcess, runningNode: () => activeNode);
+  }
+
+  test('manual pingNode probes do not block liveness and are preempted by transfer and failover', () async {
+    final manualEntered = [Completer<void>(), Completer<void>()];
+    final transferSeen = Completer<void>(), failoverManual = Completer<void>();
+    var manualCount = 0, livenessDuringManual = false, failHealthA = false;
+    late final ({DesktopProxy proxy, CatalogMap Function() stored, _FakeSessionProcess? Function() runtime, String? Function() runningNode}) fixture;
+    fixture = await connectedProxy(
+      livenessTargets: [{'id': 'live', 'url': 'https://liveness.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      livenessInterval: const Duration(seconds: 5),
+      transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
+      transferDelay: const Duration(seconds: 60), transferRecheck: const Duration(seconds: 1),
+      automationProbeSeconds: 1, automationRetrySeconds: 1,
+      onCore: (request, proc) async {
+        final payload = catalogMap(request['payload'] ?? {});
+        final url = payload['url'] as String?;
+        if (url == 'https://manual.test/') {
+          final idx = manualCount++;
+          if (idx < manualEntered.length) manualEntered[idx].complete();
+          else if (!failoverManual.isCompleted) failoverManual.complete();
+          await proc.exitCode;
+          return {'success': false, 'error': 'cancelled'};
+        }
+        if (url == 'https://liveness.test/') {
+          if (manualCount >= 2 && !transferSeen.isCompleted) livenessDuringManual = true;
+          return {'success': false, 'error': 'ping_failed'};
+        }
+        if (payload['transfer'] == true) {
+          if (!transferSeen.isCompleted) transferSeen.complete();
+          return {'success': true, 'data': {'delay': 5, 'verdict': 'ok'}};
+        }
+        if (url == 'https://health.test/' && failHealthA && fixture.runningNode() == 'node-a') {
+          return {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'code': 'timeout'}}};
+        }
+        return {'success': true, 'data': {'delay': 10}};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    final cancelled = throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'));
+    Future<void> manualPing() => expectLater(
+      proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 10, 'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default'}),
+      cancelled,
+    );
+    final p1 = manualPing(), p2 = manualPing();
+    await Future.wait(manualEntered.map((c) => c.future));
+    await transferSeen.future.timeout(const Duration(seconds: 6));
+    expect(livenessDuringManual, isTrue);
+    await Future.wait([p1, p2]);
+
+    failHealthA = true;
+    await proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback',
+      'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    final p3 = manualPing();
+    await failoverManual.future.timeout(const Duration(seconds: 3));
+    for (var i = 0; i < 300 && fixture.stored()['selectedNodeId'] != 'node-b'; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(fixture.stored()['selectedNodeId'], 'node-b');
+    await p3;
+  });
+
+  test('sleep cancels a manual probe queued behind the operation slot; one after wake runs', () async {
+    final held = Completer<void>(), release = Completer<void>(), retried = Completer<void>();
+    var transfers = 0, manualStarts = 0;
+    final fixture = await connectedProxy(
+      livenessTargets: const [],
+      transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
+      transferDelay: const Duration(milliseconds: 50),
+      onCore: (request, proc) async {
+        final payload = catalogMap(request['payload'] ?? {});
+        if (payload['transfer'] == true) {
+          // The first transfer check holds the operation slot until sleep.
+          if (transfers++ == 0) {
+            held.complete();
+            await Future.any([release.future, proc.exitCode]);
+            return {'success': false, 'error': 'cancelled'};
+          }
+          if (!retried.isCompleted) retried.complete();
+          return {'success': true, 'data': {'delay': 5, 'verdict': 'ok'}};
+        }
+        if (payload['url'] == 'https://manual.test/') manualStarts++;
+        return {'success': true, 'data': {'delay': 5}};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    await held.future.timeout(const Duration(seconds: 3));
+    const args = {'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 7, 'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default'};
+    final queued = expectLater(proxy.request('pingNode', args), throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled')));
+    // The probe is now waiting for the transfer check's slot.
+    await proxy.request('state');
+    await proxy.handleSleep(true);
+    release.complete();
+    await queued;
+    expect(manualStarts, 0);
+
+    await proxy.handleSleep(false);
+    // The check sleep cancelled runs again; once it has its slot, it cannot
+    // preempt the fresh probe below.
+    await retried.future.timeout(const Duration(seconds: 5));
+    expect(await proxy.request('pingNode', args), containsPair('status', 'success'));
+    expect(manualStarts, 1);
+  });
+
+  test('a sleep and wake while a manual probe waits for the catalog cancel it', () async {
+    var manualStarts = 0;
+    final fixture = await connectedProxy(
+      livenessTargets: const [],
+      transferTargets: const [],
+      onCore: (request, _) async {
+        if (catalogMap(request['payload'] ?? {})['url'] == 'https://manual.test/') manualStarts++;
+        return {'success': true, 'data': {'delay': 5}};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    const args = {'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 7, 'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default'};
+    // Sleep and wake arrive while the request awaits the loaded catalog.
+    final asked = expectLater(proxy.request('pingNode', args), throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled')));
+    await proxy.handleSleep(true);
+    await proxy.handleSleep(false);
+    await asked;
+    expect(manualStarts, 0);
+    expect(await proxy.request('pingNode', args), containsPair('status', 'success'));
+    expect(manualStarts, 1);
+  });
+
+  test('adaptive automation timer sleeps up to 30 s when idle or calm connected and wakes on transitions', () async {
+    final livenessDone = Completer<void>();
+    final fixture = await connectedProxy(
+      livenessTargets: [{'id': 'live', 'url': 'https://liveness.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      livenessInterval: const Duration(minutes: 1), transferTargets: const [],
+      onCore: (request, _) async {
+        if (catalogMap(request['payload'] ?? {})['url'] == 'https://liveness.test/' && !livenessDone.isCompleted) {
+          livenessDone.complete();
+        }
+        return {'success': true, 'data': {'delay': 12}};
+      },
+    );
+    final proxy = fixture.proxy;
+    var statePushes = 0;
+    proxy.control.setStateListener(() => statePushes++);
+
+    expect(await proxy.request('state'), {'state': 'prepared'});
+    expect(proxy.nextAutomationDelay, const Duration(seconds: 30));
+    final idleTicks = proxy.automationTicks;
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    expect(proxy.automationTicks, idleTicks);
+
+    final pushesBeforeConnect = statePushes;
+    await proxy.request('connect');
+    expect(statePushes, greaterThan(pushesBeforeConnect));
+    expect(proxy.nextAutomationDelay, const Duration(seconds: 1));
+
+    await livenessDone.future.timeout(const Duration(seconds: 4));
+    for (var i = 0; i < 50 && proxy.nextAutomationDelay != const Duration(seconds: 30); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(proxy.nextAutomationDelay, const Duration(seconds: 30));
+    final calmTicks = proxy.automationTicks;
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    expect(proxy.automationTicks, calmTicks);
+
+    final pushesBeforeDrop = statePushes;
+    fixture.runtime()!.kill();
+    for (var i = 0; i < 50 && (await proxy.request('state'))['state'] != 'failed'; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(statePushes, greaterThan(pushesBeforeDrop));
+    expect(proxy.nextAutomationDelay, const Duration(seconds: 1));
+
+    await proxy.request('disconnect');
+    expect(proxy.nextAutomationDelay, const Duration(seconds: 30));
+  });
+
+  test('adaptive timer honors system proxy 30 s readback and retry deadlines', () async {
+    final temp = await Directory.systemTemp.createTemp('elarni-proxy-deadline-');
+    addTearDown(() => temp.delete(recursive: true));
+    final os = _FakeSystemProxy(), watch = Stopwatch()..start(), livenessDone = Completer<void>();
+    var offset = Duration.zero;
+    final fixture = await connectedProxy(
+      systemProxy: SystemProxySession(os, File('${temp.path}/proxy.json'), clock: () => offset + watch.elapsed),
+      livenessInterval: const Duration(minutes: 1), transferTargets: const [],
+      livenessTargets: [{'id': 'live', 'url': 'https://liveness.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      onCore: (r, _) async { if (catalogMap(r['payload'] ?? {})['url'] == 'https://liveness.test/' && !livenessDone.isCompleted) livenessDone.complete(); return {'success': true, 'data': {'delay': 10}}; },
+    );
+    await fixture.proxy.request('connect');
+    final port = os.current['port']! as int;
+    Future<void> waitPort() async { for (var i = 0; i < 150 && os.current['port'] != port; i++) await Future<void>.delayed(const Duration(milliseconds: 25)); expect(os.current['port'], port); }
+    offset = const Duration(milliseconds: 27500); os.current = {'other': true};
+    await livenessDone.future.timeout(const Duration(seconds: 3));
+    await waitPort();
+    await fixture.proxy.request('disconnect');
+    os.failPoint = true; await fixture.proxy.request('connect'); expect(os.current['port'], isNull);
+    os.failPoint = false; offset += const Duration(milliseconds: 27500);
+    await waitPort();
+  });
+
+  test('probe preemption cancels direct TCP dials without killing update downloads', () async {
+    final tcpEntered = Completer<void>(), proxyEntered = Completer<void>(), downloadEntered = Completer<void>();
+    final tcpBlocked = Completer<void>(), releaseDownload = Completer<void>(), transferSeen = Completer<void>();
+    var tcpCancelled = false, downloadKilled = false;
+    final fixture = await connectedProxy(
+      livenessTargets: const [], transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}], transferDelay: const Duration(seconds: 1),
+      endpoints: [{'physical': true, 'host': '127.0.0.1', 'port': 443, 'supportsTcpProbe': true, 'addressPath': '/outbounds/0/settings/servers/0/address'}],
+      tcpDial: (_, _) async { tcpEntered.complete(); return (connected: tcpBlocked.future, cancel: () { tcpCancelled = true; if (!tcpBlocked.isCompleted) tcpBlocked.completeError(const SocketException('cancelled')); }); },
+      onCore: (request, proc) async {
+        final payload = catalogMap(request['payload'] ?? {});
+        if (request['method'] == 'downloadUpdate') { downloadEntered.complete(); unawaited(proc.exitCode.then((_) { if (!releaseDownload.isCompleted) downloadKilled = true; })); await releaseDownload.future; return {'success': true, 'data': {'path': '/tmp/update'}}; }
+        if (payload['url'] == 'https://manual.test/') { proxyEntered.complete(); await proc.exitCode; return {'success': false, 'error': 'cancelled'}; }
+        if (payload['transfer'] == true && !transferSeen.isCompleted) transferSeen.complete();
+        return {'success': true, 'data': {'delay': 5, 'verdict': 'ok'}};
+      },
+    );
+    await fixture.proxy.request('connect');
+    final cancelled = throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'));
+    final download = fixture.proxy.request('downloadUpdate', {'assets': [{'url': 'https://example.test/app.zip'}]});
+    final tcpProbe = expectLater(fixture.proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': 'tcp', 'timeout': 15}), cancelled);
+    final proxyProbe = expectLater(fixture.proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 15, 'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default'}), cancelled);
+    await Future.wait([downloadEntered.future, tcpEntered.future, proxyEntered.future]);
+    await transferSeen.future.timeout(const Duration(seconds: 4));
+    await Future.wait([tcpProbe, proxyProbe]);
+    expect((tcpCancelled, downloadKilled), (true, false));
+    releaseDownload.complete();
+    expect(await download, {'path': '/tmp/update'});
+    expect(downloadKilled, isFalse);
+  });
+
+  test('expired manual pingNode batch does not start after an exclusive operation releases', () async {
+    final opHeld = Completer<void>(), releaseOp = Completer<void>();
+    var manualStarted = 0;
+    final fixture = await connectedProxy(
+      livenessTargets: const [], transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}], transferDelay: const Duration(milliseconds: 50),
+      onCore: (request, _) async {
+        final payload = catalogMap(request['payload'] ?? {});
+        if (payload['transfer'] == true) { if (!opHeld.isCompleted) opHeld.complete(); await releaseOp.future; return {'success': true, 'data': {'delay': 5, 'verdict': 'ok'}}; }
+        if (payload['url'] == 'https://manual.test/') manualStarted++;
+        return {'success': true, 'data': {'delay': 5}};
+      },
+    );
+    await fixture.proxy.request('connect');
+    await opHeld.future.timeout(const Duration(seconds: 3));
+    final failed = throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'ping_failed'));
+    final batch = [for (var i = 0; i < 3; i++) expectLater(fixture.proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 1, 'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default'}), failed)];
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    releaseOp.complete(); await Future.wait(batch); await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(manualStarted, 0);
+  });
+
+  test('transfer check preempts manual probe preparation DNS workers before lookup releases', () async {
+    for (final stalledMethod in ['lookupHost', 'profileHostMappings']) {
+      final workerEntered = Completer<void>(), releaseWorker = Completer<void>(), transferSeen = Completer<void>();
+      var workerKilled = false;
+      final fixture = await connectedProxy(
+        xrayTunEnabled: true,
+        replyTimeout: const Duration(seconds: 15),
+        dns: stalledMethod == 'profileHostMappings' ? {'hosts': {'other.test': '1.2.3.4'}} : null,
+        livenessTargets: const [],
+        transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
+        transferDelay: const Duration(milliseconds: 300),
+        endpointsFor: (nodeId) => nodeId == 'node-b'
+            ? [{'physical': true, 'host': 'probe.example.test', 'port': 443, 'addressPath': '/outbounds/0/settings/servers/0/address'}]
+            : const [],
+        onCore: (request, proc) async {
+          final method = request['method'] as String;
+          final payload = catalogMap(request['payload'] ?? {});
+          if (method == stalledMethod) {
+            if (!workerEntered.isCompleted) workerEntered.complete();
+            unawaited(proc.exitCode.then((_) {
+              if (!releaseWorker.isCompleted) workerKilled = true;
+            }));
+            await Future.any([releaseWorker.future, proc.exitCode]);
+            return {'success': true, 'data': stalledMethod == 'lookupHost' ? {'addresses': ['203.0.113.10']} : {}};
+          }
+          if (payload['transfer'] == true && !transferSeen.isCompleted) transferSeen.complete();
+          return {'success': true, 'data': {'delay': 5, 'verdict': 'ok'}};
+        },
+      );
+      await fixture.proxy.request('connect');
+      final cancelled = throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'));
+      final probe = expectLater(
+        fixture.proxy.request('pingNode', {
+          'nodeId': 'node-b', 'protocol': 'proxy', 'timeout': 15,
+          'url': 'https://manual.test/', 'method': 'GET', 'mode': 'default',
+        }),
+        cancelled,
+      );
+      await workerEntered.future.timeout(const Duration(seconds: 3));
+      await transferSeen.future.timeout(const Duration(seconds: 3));
+      expect(releaseWorker.isCompleted, isFalse);
+      await probe;
+      expect(workerKilled, isTrue);
+      releaseWorker.complete();
+      await fixture.proxy.dispose();
+    }
+  });
+}
+
+final class _FakeSystemProxy implements SystemProxy {
+  ProxySettings current = {'user': 'pac'};
+  bool failPoint = false;
+  @override Future<ProxySettings> read() async => {...current};
+  @override Future<void> point(int port, List<String> direct) async { if (failPoint) throw StateError('fail'); current = {'port': port}; }
+  @override Future<void> write(ProxySettings settings) async => current = {...settings};
+  @override bool pointsAt(ProxySettings settings, int port) => settings['port'] == port;
+  @override bool matchesPoint(ProxySettings settings, int port, List<String> direct) => settings['port'] == port;
 }
 
 class _FakeSessionProcess implements Process {

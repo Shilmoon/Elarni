@@ -37,6 +37,9 @@ class OtherVPNWatch {
   bool _busy = false;
   int _connection = 0;
 
+  /// When the next check is due (seconds on the caller's clock), or null when due at once.
+  double? get nextCheck => _next;
+
   /// The notice that is due at [now] (seconds on the caller's clock), or null.
   /// Called while the connection is up in VPN mode.
   Future<String?> check(double now, {required bool killSwitch}) async {

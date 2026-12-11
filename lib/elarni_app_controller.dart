@@ -1020,11 +1020,12 @@ extension _HomeController on _ElarniHomeState {
       _stateAvailable && _state == TunnelState.connected && _windowShown;
 
   bool get _hiddenCalm =>
-      !widget.desktopCore &&
       !_windowShown &&
       _stateAvailable &&
       !_busy &&
-      (_state == TunnelState.connected || _state == TunnelState.disconnected) &&
+      (_state == TunnelState.connected ||
+          _state == TunnelState.disconnected ||
+          widget.desktopCore && _state == TunnelState.prepared) &&
       (_liveness == null || _liveness == 'ok');
 
   /// A visible macOS window that is calmly disconnected falls back to polling

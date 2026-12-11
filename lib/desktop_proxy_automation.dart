@@ -100,6 +100,7 @@ extension _ProxyAutomation on DesktopProxy {
       _listener?.call('scheduled_refresh_failed');
     } finally {
       _automationBusy = false;
+      _scheduleAutomation();
     }
   }
 
@@ -271,6 +272,7 @@ extension _ProxyAutomation on DesktopProxy {
       }
     }
     unawaited(_followCore());
+    _scheduleAutomation();
   }
 
   // The selection follows the core: the server it moved new connections to
@@ -327,6 +329,7 @@ extension _ProxyAutomation on DesktopProxy {
       _livenessFailures = 0;
       _transferStalls = 0;
       _stallRestart = null;
+      _checkLivenessChanged();
       _listener?.call(null);
     } on Object {
       // The next status, or the next tick, tries again.
@@ -334,6 +337,7 @@ extension _ProxyAutomation on DesktopProxy {
       _operation = null;
       done.complete();
       _followingCore = false;
+      _scheduleAutomation();
     }
   }
 
@@ -496,6 +500,7 @@ extension _ProxyAutomation on DesktopProxy {
           _trafficServer = _serverRevision(catalog);
           _livenessAt = _now;
           _livenessUplink = (_latestMetrics['uplinkBytes'] as num?)?.toInt();
+          _checkLivenessChanged();
         }
         return;
       } on PlatformException catch (error) {
@@ -649,7 +654,11 @@ extension _ProxyAutomation on DesktopProxy {
         _state != 'connected' ||
         _operation != null ||
         _disconnecting != null ||
-        _catalog == null)
+        _catalog == null ||
+        _transferNow &&
+            !_coreSelecting &&
+            _transferTargets.isNotEmpty &&
+            _transferAt != null)
       return;
     int? counter(String key) => (_latestMetrics[key] as num?)?.toInt();
     if (_livenessAt != null) {
@@ -692,6 +701,7 @@ extension _ProxyAutomation on DesktopProxy {
       }
     } finally {
       _livenessBusy = false;
+      _scheduleAutomation();
     }
     // A restart during the check reset liveness for the new core. A result
     // measured on a path the core has since left says nothing about this one:
@@ -707,6 +717,8 @@ extension _ProxyAutomation on DesktopProxy {
     _livenessAt = _now;
     _livenessUplink = counter('uplinkBytes');
     if (result == 'noTraffic') _transferNow = true;
+    _checkLivenessChanged();
+    _scheduleAutomation();
   }
 
   // One transfer check of a server: 'ok' when a target passed, 'stalled' when
@@ -782,10 +794,18 @@ extension _ProxyAutomation on DesktopProxy {
     // competes with its download, and the user's edits wait for it.
     _automationBusy = true;
     final done = _operation = Completer<void>();
-    final generation = _generation, catalog = _catalog!, runtime = _connectedAt;
+    final catalog = _catalog!, runtime = _connectedAt;
     final path = _pathEpoch;
+    late final int generation;
     String verdict;
     try {
+      generation = await _interruptManualProbes();
+      _checkGeneration(generation);
+      if (_state != 'connected' || _connectedAt != runtime) return;
+      if (path != _pathEpoch) {
+        _transferNow = true;
+        return;
+      }
       verdict = await _transferCheck(catalog, catalog.selected!, generation);
     } on Object {
       return;
@@ -794,6 +814,7 @@ extension _ProxyAutomation on DesktopProxy {
       done.complete();
       _automationBusy = false;
       _transferBusy = false;
+      _scheduleAutomation();
     }
     // A restart during the check starts the schedule over for the new core;
     // a path change, with a check on the new path.
@@ -803,6 +824,7 @@ extension _ProxyAutomation on DesktopProxy {
       return;
     if (path != _pathEpoch) {
       _transferNow = true;
+      _scheduleAutomation();
       return;
     }
     // An inconclusive check neither counts as a stall nor ends a run of them.
@@ -823,11 +845,13 @@ extension _ProxyAutomation on DesktopProxy {
         _automation.healthAt != null &&
         _automation.healthAt! > _now)
       _automation.healthAt = _now;
+    _checkLivenessChanged();
+    _scheduleAutomation();
   }
 
   Future<void> _automationTick() async {
     // A change of server the core made while the controller was busy.
-    await _followCore();
+    if (_coreFollowPending) await _followCore();
     if (_disposed ||
         _disconnecting != null ||
         _automationBusy ||
@@ -939,6 +963,9 @@ extension _ProxyAutomation on DesktopProxy {
       final stalled = _transferStalls >= 2 && _state == 'connected';
       final done = _operation = Completer<void>();
       try {
+        final generation = await _interruptManualProbes();
+        _checkGeneration(generation);
+        _checkAutomation(epoch, failover: false);
         await _automaticHealth(_catalog!);
         healthy = true;
         _automation.healthy(_now);
@@ -1007,6 +1034,9 @@ extension _ProxyAutomation on DesktopProxy {
           if (_operation != null) return;
           final done = _operation = Completer<void>();
           try {
+            final generation = await _interruptManualProbes();
+            _checkGeneration(generation);
+            _checkAutomation(epoch);
             final result = await _ping(
               {
                 ...catalogList(_automationConfig['targets']).first,
@@ -1017,7 +1047,7 @@ extension _ProxyAutomation on DesktopProxy {
                 'samples': DesktopAutomation.roundSamples,
                 'timeout': _automationProbeSeconds,
               },
-              _generation,
+              generation,
               automatic: true,
               deadline: deadline,
             );
@@ -1077,7 +1107,10 @@ extension _ProxyAutomation on DesktopProxy {
           final done = _operation = Completer<void>();
           String verdict;
           try {
-            verdict = await _transferCheck(_catalog!, chosen, _generation);
+            final generation = await _interruptManualProbes();
+            _checkGeneration(generation);
+            _checkAutomation(epoch);
+            verdict = await _transferCheck(_catalog!, chosen, generation);
           } finally {
             _operation = null;
             done.complete();
@@ -1160,6 +1193,7 @@ extension _ProxyAutomation on DesktopProxy {
       _automation.status = 'waitingForPath';
     } finally {
       _automationBusy = false;
+      _scheduleAutomation();
     }
   }
 }

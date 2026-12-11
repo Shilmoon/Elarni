@@ -4,8 +4,9 @@ extension _ProxyCatalog on DesktopProxy {
   // A probe core's config: one server, and no failover.
   Future<String> _prepareConfig(
     DesktopCatalog catalog,
-    CatalogMap node,
-  ) async => (await _prepare(catalog, node)).config;
+    CatalogMap node, {
+    int? manualProbe,
+  }) async => (await _prepare(catalog, node, manualProbe: manualProbe)).config;
 
   // The servers the selected one's core may move to by itself; none where
   // the core is not asked to.
@@ -130,6 +131,7 @@ extension _ProxyCatalog on DesktopProxy {
     CatalogMap node, {
     bool reload = false,
     List<String> backups = const [],
+    int? manualProbe,
   }) async {
     if (catalog.settings.xrayTunEnabled &&
         !catalog.settings.inboundAuthEnabled) {
@@ -195,6 +197,7 @@ extension _ProxyCatalog on DesktopProxy {
         nodeId: node['id'] as String?,
       ),
       optional: (endpoint) => backup(endpoint) != null,
+      manualProbe: manualProbe,
     );
     // A backup's endpoint is optional, and reached as that server's own
     // settings say: the address family the user chose for the server in
@@ -223,12 +226,15 @@ extension _ProxyCatalog on DesktopProxy {
               ),
               mapping: mappings[path],
               optional: optional,
+              manualProbe: manualProbe,
             )).first.address;
       } on Object catch (error) {
         // A declined clear of a crashed helper's kill switch is its own error.
         if (!optional &&
             error is PlatformException &&
             error.code == 'vpn_guard_stale')
+          rethrow;
+        if (manualProbe != null && _manualProbeGeneration != manualProbe)
           rethrow;
         unavailable.add(path);
       }
@@ -470,17 +476,17 @@ extension _ProxyCatalog on DesktopProxy {
     // it touches the running core.
     int? automationEpoch,
   }) async {
-    _checkGeneration(await _interruptManualProbes());
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>();
-    final generation = _generation,
-        before = _catalog!,
-        candidate = _catalog!.copy();
+    var generation = _generation;
+    final before = _catalog!, candidate = _catalog!.copy();
     final previousState = _state;
     final wasConnected = previousState == 'connected';
     var checkpoint = false, runtimeChanged = false;
     try {
+      generation = await _interruptManualProbes();
+      _checkGeneration(generation);
       final result = await edit(candidate);
       final subscriptionRefresh = isSubscriptionRefresh?.call() ?? false;
       _checkGeneration(generation);
@@ -823,6 +829,7 @@ extension _ProxyCatalog on DesktopProxy {
         await _retireAssets();
       _operation = null;
       done.complete();
+      _scheduleAutomation();
     }
   }
 

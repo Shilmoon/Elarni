@@ -21,6 +21,7 @@ extension _ProxyCommands on DesktopProxy {
     }().whenComplete(() {
       if (_manualDisconnecting == task) _manualDisconnecting = null;
       if (_disconnecting == task) _disconnecting = null;
+      _scheduleAutomation();
     });
     return _manualDisconnecting = _disconnecting = task;
   }
@@ -90,6 +91,7 @@ extension _ProxyCommands on DesktopProxy {
           !_updateReserved &&
           _pendingConnects == 0 &&
           _operation == null &&
+          _manualProbes == 0 &&
           _disconnecting == null &&
           !_automation.intent &&
           (_state == 'disconnected' || _state == 'prepared');
@@ -168,6 +170,9 @@ extension _ProxyCommands on DesktopProxy {
     if (method == 'connect' && !automatic && _disconnecting != null)
       await _disconnecting!.catchError((Object _) => <String, Object?>{});
     if (_disconnecting != null && !readOnly) throw desktopError('busy');
+    // A probe belongs to the generation it was asked in: a sleep while it
+    // waits for the catalog or the operation slot cancels it.
+    final requestGeneration = _generation;
     final stopGeneration = _linkStopGeneration;
     await _initialize();
     if (_disposed || !readOnly && stopGeneration != _linkStopGeneration)
@@ -200,6 +205,7 @@ extension _ProxyCommands on DesktopProxy {
           _automation.intent = true;
           _automation.rearm(_now);
           await _persistAutomation();
+          _scheduleAutomation();
         }
         if (_updateReserved) throw desktopError('busy');
         try {
@@ -234,6 +240,7 @@ extension _ProxyCommands on DesktopProxy {
             : 'disabled';
         _candidateFailures.clear();
         await _persistAutomation();
+        _scheduleAutomation();
         return _automationStatus();
       case 'automationStatus':
         return _automationStatus();
@@ -294,20 +301,53 @@ extension _ProxyCommands on DesktopProxy {
         final pingTimeout = args['timeout'];
         if (pingTimeout is! int || pingTimeout < 1 || pingTimeout > 60)
           throw desktopError('invalid_request');
+        _checkGeneration(requestGeneration);
         final exclusive = args['protocol'] == 'icmp';
-        if (_interruptingProbes ||
-            (_operation != null && (exclusive || _manualProbes == 0)) ||
+        if (exclusive) {
+          if (_interruptingProbes > 0 ||
+              _operation != null ||
+              _manualProbes > 0 ||
+              {'connecting', 'disconnecting'}.contains(_state))
+            throw desktopError('busy');
+          final done = _operation = Completer<void>();
+          try {
+            return await _pingICMP(args, requestGeneration);
+          } finally {
+            _operation = null;
+            done.complete();
+            _scheduleAutomation();
+          }
+        }
+        if (_interruptingProbes > 0 ||
             {'connecting', 'disconnecting'}.contains(_state))
           throw desktopError('busy');
-        final done = _operation ??= Completer<void>();
-        if (!exclusive) _manualProbes++;
+        final probeClock = Stopwatch()..start();
+        final budget = Duration(seconds: DesktopAutomation.probeSeconds(pingTimeout, args['samples'] is int ? args['samples']! as int : 0));
+        while (_operation != null) {
+          final remaining = budget - probeClock.elapsed;
+          if (remaining <= Duration.zero) throw desktopError('ping_failed');
+          try {
+            await _operation!.future.timeout(remaining);
+          } on TimeoutException {
+            throw desktopError(
+              _stale(requestGeneration) ? 'cancelled' : 'ping_failed',
+            );
+          }
+          if (_disposed) throw desktopError('cancelled');
+          if (_interruptingProbes > 0 ||
+              _disconnecting != null ||
+              {'connecting', 'disconnecting'}.contains(_state))
+            throw desktopError('busy');
+          _checkGeneration(requestGeneration);
+        }
+        if (probeClock.elapsed >= budget) throw desktopError('ping_failed');
+        final done = _manualProbesDone ??= Completer<void>();
+        _manualProbes++;
         try {
-          return await (exclusive
-              ? _pingICMP(args, _generation)
-              : _ping(args, _generation));
+          return await _ping(args, requestGeneration, manualProbe: _manualProbeGeneration, probeClock: probeClock);
         } finally {
-          if (exclusive || --_manualProbes == 0) {
-            _operation = null;
+          if (--_manualProbes == 0) {
+            _manualProbesDone = null;
             done.complete();
           }
         }
@@ -1230,7 +1270,10 @@ extension _ProxyCommands on DesktopProxy {
     if (refreshError != null) throw refreshError!;
     // The publication ended the connection intent (D-5): this stops the
     // recovery episode too.
-    if (intentEnded) _automation.manualStop();
+    if (intentEnded) {
+      _automation.manualStop();
+      _scheduleAutomation();
+    }
     // The refresh removed the selected server and selected another; manual
     // and scheduled refreshes both say so, once.
     if (_catalog!.replacedSelection(selectedBeforeRefresh))
