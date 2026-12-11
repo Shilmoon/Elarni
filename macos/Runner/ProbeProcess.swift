@@ -8,6 +8,10 @@ enum ProbeProcess {
   private static let maxMessageBytes = 16 * 1024 * 1024
   private static let executableLock = NSLock()
   private static var executableOverride: (() -> URL?)?
+  private static var launches = 0
+
+  /// Helper processes started so far; checks count them to show an operation starts one, not one per server.
+  static var launchCount: Int { executableLock.withLock { launches } }
 
   /// Test harnesses inject `.build/libxray-macos-arm64/elarni-core`; production builds always
   /// resolve the signed helper from `Bundle.main` without reading untrusted environment variables.
@@ -235,6 +239,7 @@ enum ProbeProcess {
     process.standardOutput = stdout
     process.standardError = FileHandle.nullDevice
     try lifetime.start()
+    executableLock.withLock { launches += 1 }
     // An unresponsive core must not retain listeners beyond this operation.
     let deadline = DispatchWorkItem { lifetime.cancel() }
     DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(timeoutMilliseconds), execute: deadline)

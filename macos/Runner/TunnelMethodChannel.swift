@@ -254,7 +254,7 @@ final class TunnelMethodChannel {
               return
             }
             var id = ""
-            try await self.commands.perform { id = try store.registerProfiles(content) }
+            try await self.commands.perform { id = try await store.registerProfiles(content) }
             // What the user imports, a subscription or a local server, selects its first server when none is selected (D-6).
             result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             return
@@ -525,7 +525,7 @@ final class TunnelMethodChannel {
                 $0.hasPrefix("node:") ? String($0.dropFirst(5)) : nil
               })
               do {
-                _ = try store.beginBackupRestore(payload, perAppServerIDs: perAppServerIDs)
+                _ = try await store.beginBackupRestore(payload, perAppServerIDs: perAppServerIDs)
                 try await self.removeSavedPlan()
                 try Task.checkCancellation()
                 try store.finishBackupRestore()
@@ -925,7 +925,7 @@ final class TunnelMethodChannel {
           try await commands.perform { _ = try await self.importRoutingContent(input.text) }
         } else {
           var id = ""
-          try await commands.perform { id = try store.registerProfiles(value) }
+          try await commands.perform { id = try await store.registerProfiles(value) }
           _ = try await store.refresh(id: id, explicitImport: true)
           notice = refreshNotices.removeValue(forKey: id) ?? notice
         }

@@ -728,6 +728,7 @@ struct SubscriptionChecks {
     }
 
     passed += try safetyChecks()
+    passed += try await batchChecks(directory: directory.appendingPathComponent("batch"))
     passed += try await deletionChecks(directory: directory.appendingPathComponent("deletion"), profile: vless)
     passed += try await revisionChecks(directory: directory.appendingPathComponent("revision"), profile: vless)
     passed += try reclamationChecks(directory: directory.appendingPathComponent("reclamation"))
@@ -747,7 +748,7 @@ struct SubscriptionChecks {
       _ = try tuicStore.beginPublication(candidate)
       try tuicStore.finishPublication(candidate)
     }
-    let tuicID = try tuicStore.registerProfiles("tuic://00000000-0000-4000-8000-000000000001:p%40ss%3A%E2%9C%93@[::1]:443?sni=fixture.example#TUIC%20%E2%9C%93")
+    let tuicID = try await tuicStore.registerProfiles("tuic://00000000-0000-4000-8000-000000000001:p%40ss%3A%E2%9C%93@[::1]:443?sni=fixture.example#TUIC%20%E2%9C%93")
     _ = try await tuicStore.refresh(id: tuicID)
     let tuicNode = ((tuicStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]
     let tuicNodeID = tuicNode["id"] as! String
@@ -789,7 +790,7 @@ struct SubscriptionChecks {
         try expect(!RoutingDomainDecoder.isRoutingInput(input), "non-routing input was misclassified")
       }
     }
-    let localID = try localStore.registerProfiles(vless + "\n" + telegram + "\nincy://settings/fixture")
+    let localID = try await localStore.registerProfiles(vless + "\n" + telegram + "\nincy://settings/fixture")
     _ = try await localStore.refresh(id: localID)
     try check("local profiles use durable publication and Telegram remains a handoff") {
       let group = (localStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
@@ -815,7 +816,7 @@ struct SubscriptionChecks {
         routing: RoutingStore(directory: localDirectory.appendingPathComponent("routing")), secretAccess: localSecrets.access())
       try expect(reopened.selectedNodeID() == vpnID && reopened.dueSubscriptions().isEmpty, "local profiles did not survive relaunch")
     }
-    let hiddenID = try localStore.registerProfiles("#hide-url: yes\n" + vless)
+    let hiddenID = try await localStore.registerProfiles("#hide-url: yes\n" + vless)
     _ = try await localStore.refresh(id: hiddenID)
     try check("provider hidden URL also prevents server export") {
       let group = (localStore.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == hiddenID }!
@@ -824,9 +825,9 @@ struct SubscriptionChecks {
       try rejects { _ = try localStore.sharingText(id: hiddenID, subscription: true) }
     }
     let clash = "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\n  - {name: two, type: socks5, server: 127.0.0.1, port: 1081}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [one, two, DIRECT]}\nrules:\n  - MATCH,PROXY\n"
-    let clashID = try localStore.registerProfiles(clash)
+    let clashID = try await localStore.registerProfiles(clash)
     _ = try await localStore.refresh(id: clashID)
-    let repeatedID = try localStore.registerProfiles(vless)
+    let repeatedID = try await localStore.registerProfiles(vless)
     _ = try await localStore.refresh(id: repeatedID)
     try check("local imports join one group and skip servers it already has") {
       try expect(clashID == localID && repeatedID == localID, "a local import made another group")
@@ -844,13 +845,13 @@ struct SubscriptionChecks {
       _ = try repeatStore.beginPublication(candidate)
       try repeatStore.finishPublication(candidate)
     }
-    let repeatID = try repeatStore.registerProfiles("socks://127.0.0.1:1080#One\nsocks://127.0.0.1:1080#Copy\nsocks://127.0.0.1:1081#Two")
+    let repeatID = try await repeatStore.registerProfiles("socks://127.0.0.1:1080#One\nsocks://127.0.0.1:1080#Copy\nsocks://127.0.0.1:1081#Two")
     _ = try await repeatStore.refresh(id: repeatID)
     try check("a first local import skips the servers it repeats") {
       let group = (repeatStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
       try expect((group["nodes"] as! [[String: Any]]).map { $0["name"] as! String } == ["One", "Two"], "a repeated server was kept")
     }
-    _ = try repeatStore.registerProfiles("socks://127.0.0.1:1082#Three\nunrecognized broken node\n")
+    _ = try await repeatStore.registerProfiles("socks://127.0.0.1:1082#Three\nunrecognized broken node\n")
     _ = try await repeatStore.refresh(id: repeatID)
     try check("a local import that joins its group counts the lines it left out") {
       let group = (repeatStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
@@ -869,13 +870,13 @@ struct SubscriptionChecks {
     let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Family"
     let familyLink = "socks://127.0.0.1:1090#" + family.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
     func joinerNodes() -> [[String: Any]] { (joinerStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]] }
-    let joinerID = try joinerStore.registerProfiles(familyLink)
+    let joinerID = try await joinerStore.registerProfiles(familyLink)
     _ = try await joinerStore.refresh(id: joinerID, explicitImport: true)
     let firstSelected = joinerStore.selectedNodeID() == joinerNodes().first?["id"] as? String
-    let joinedID = try joinerStore.registerProfiles(familyLink + "\nsocks://127.0.0.1:1091#Second")
+    let joinedID = try await joinerStore.registerProfiles(familyLink + "\nsocks://127.0.0.1:1091#Second")
     _ = try await joinerStore.refresh(id: joinedID, explicitImport: true)
     let joinedNames = joinerNodes().map { $0["name"] as! String }
-    _ = try joinerStore.beginBackupRestore(joinerStore.backupCatalog().document)
+    _ = try await joinerStore.beginBackupRestore(joinerStore.backupCatalog().document)
     try joinerStore.finishBackupRestore()
     try check("a server name with a joiner survives a second local import and a backup's restore") {
       try expect(firstSelected, "a first local import did not select its server")
@@ -891,7 +892,7 @@ struct SubscriptionChecks {
     legacyNodes[0]["name"] = flags
     legacySources[0]["nodes"] = legacyNodes
     legacyBackup["subscriptions"] = legacySources
-    _ = try joinerStore.beginBackupRestore(legacyBackup)
+    _ = try await joinerStore.beginBackupRestore(legacyBackup)
     try joinerStore.finishBackupRestore()
     try check("a backup with a multi-scalar emoji name up to 256 Characters restores cleanly") {
       try expect(joinerNodes().first?["name"] as? String == flags, "multi-scalar backup name was rejected or altered")
@@ -915,7 +916,7 @@ struct SubscriptionChecks {
       try wireStore.finishPublication(candidate)
     }
     let wireKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
-    let wireID = try wireStore.registerProfiles("socks://127.0.0.1:1080#One\nwireguard://\(wireKey)@127.0.0.1:51820?publickey=\(wireKey.replacingOccurrences(of: "=", with: "%3D"))&address=10.0.0.2%2F32#WG")
+    let wireID = try await wireStore.registerProfiles("socks://127.0.0.1:1080#One\nwireguard://\(wireKey)@127.0.0.1:51820?publickey=\(wireKey.replacingOccurrences(of: "=", with: "%3D"))&address=10.0.0.2%2F32#WG")
     _ = try await wireStore.refresh(id: wireID)
     try check("the share sheet offers no server the share code has no link for") {
       let nodes = (wireStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
@@ -996,7 +997,7 @@ struct SubscriptionChecks {
       try infoStore.finishPublication(candidate)
     }
     let infoURL = url.appendingPathComponent("feed").appending(queryItems: [URLQueryItem(name: "format", value: "info")]).absoluteString
-    let infoID = try infoStore.registerProfiles(infoURL + "#QR%20subscription")
+    let infoID = try await infoStore.registerProfiles(infoURL + "#QR%20subscription")
     try expect((infoStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["name"] as? String == "QR subscription",
       "link label was not used before fetching the provider title")
     let infoFirst = try await infoStore.refresh(id: infoID)
@@ -1080,7 +1081,7 @@ struct SubscriptionChecks {
         "learning raw-only links broke refreshes in the active json format")
     }
     let legacyURL = url.appendingPathComponent("feed").absoluteString + "#Legacy%20QR"
-    let legacyID = try infoStore.registerProfiles(legacyURL)
+    let legacyID = try await infoStore.registerProfiles(legacyURL)
     // Older builds stored the whole scanned URL before rejecting it at fetch time.
     infoSecrets.values["true:subscription.\(legacyID).source"] = Data(legacyURL.utf8)
     var legacyResult = try await infoStore.refresh(id: legacyID)
@@ -1249,7 +1250,7 @@ struct SubscriptionChecks {
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
     _ = try await store.refresh(id: id)
     let nodes = ((store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
     _ = try await store.setNodeIPPreference(nodeID: nodes[0], preference: "ipv4")
@@ -2001,13 +2002,13 @@ struct SubscriptionChecks {
     print("PASS an answer without a title keeps the provider's last title")
     // A panel's https root named in its fragment is a subscription (probe N10-09); the core decides, as on every
     // platform. It is only registered here, not fetched.
-    let root = try store.registerProfiles("https://127.0.0.1:\(fixture.port ?? 443)/#Root%20feed")
+    let root = try await store.registerProfiles("https://127.0.0.1:\(fixture.port ?? 443)/#Root%20feed")
     let rootGroup = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == root }
     try expect(root != id && rootGroup?["isLocal"] as? Bool == false && rootGroup?["name"] as? String == "Root feed",
       "a named root URL was not added as a subscription with its name")
     print("PASS a root subscription URL named in its fragment is added under that name")
     // http://host:port/#Name is the HTTP proxy link a browser's URL writes (146.1): it stays a proxy.
-    let proxy = try store.registerProfiles(fixture.absoluteString + "/#Office")
+    let proxy = try await store.registerProfiles(fixture.absoluteString + "/#Office")
     _ = try await store.refresh(id: proxy)
     let proxyGroup = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == proxy }
     try expect(proxy != root && proxyGroup?["isLocal"] as? Bool == true &&
@@ -2016,7 +2017,7 @@ struct SubscriptionChecks {
     try expect((proxyGroup?["nodes"] as? [[String: Any]])?.first?["serverRouting"] as? Bool == false,
       "snapshot reported serverRouting for a plain proxy link")
     let providerRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"direct"}]}}"#
-    let routed = try store.registerProfiles(providerRouted)
+    let routed = try await store.registerProfiles(providerRouted)
     _ = try await store.refresh(id: routed)
     let routedGroup = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == routed }
     try expect((routedGroup?["nodes"] as? [[String: Any]])?.last?["serverRouting"] as? Bool == true,
@@ -2024,7 +2025,7 @@ struct SubscriptionChecks {
     // Upgraded legacy catalog: a single-freedom profile saved without serverRouting is
     // backfilled once on SubscriptionStore.init, with zero Keychain reads during snapshot().
     let freedomOnly = #"{"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#
-    let freedomSub = try store.registerProfiles(freedomOnly)
+    let freedomSub = try await store.registerProfiles(freedomOnly)
     _ = try await store.refresh(id: freedomSub)
     let catalogFile = directory.appendingPathComponent("subscriptions-v1.json")
     var legacyJson = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogFile)) as! [String: Any]
@@ -2072,7 +2073,7 @@ struct SubscriptionChecks {
     // backfill retries when Keychain becomes readable instead of staying stuck on the heuristic (false).
     store = try openStore()
     let singleRouted = #"{"outbounds":[{"tag":"proxy","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}}],"routing":{"rules":[{"type":"field","domain":["geosite:private"],"outboundTag":"proxy"}]}}"#
-    let singleRoutedSub = try store.registerProfiles(singleRouted)
+    let singleRoutedSub = try await store.registerProfiles(singleRouted)
     _ = try await store.refresh(id: singleRoutedSub)
     var transientJson = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogFile)) as! [String: Any]
     var transientSubs = transientJson["subscriptions"] as! [[String: Any]]
@@ -2149,7 +2150,8 @@ struct SubscriptionChecks {
     let url = fixture.appendingPathComponent("feed").absoluteString
     let id = try store.register(urlText: url + "#First")
     try expect(store.register(urlText: url + "#Second") == id, "labelled duplicate created another subscription")
-    try expect(store.registerProfiles("incy://import/" + Data(url.utf8).base64EncodedString()) == id,
+    let wrapped = try await store.registerProfiles("incy://import/" + Data(url.utf8).base64EncodedString())
+    try expect(wrapped == id,
       "wrapped duplicate created another subscription")
     var result = try await store.refresh(id: id)
     for _ in 0..<8 {
@@ -2351,6 +2353,178 @@ struct SubscriptionChecks {
     return 11
   }
 
+  /// Holds the first core batch of at least `minimum` requests until released, so a check can act while an
+  /// operation waits for the core.
+  final class CoreGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minimum: Int
+    private var held = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(minimum: Int) { self.minimum = minimum }
+    func pass(_ count: Int) async {
+      let hold: Bool = lock.withLock {
+        guard !held, count >= minimum else { return false }
+        held = true
+        return true
+      }
+      guard hold else { return }
+      await withCheckedContinuation { continuation in lock.withLock { self.continuation = continuation } }
+    }
+    var waiting: Bool { lock.withLock { continuation != nil } }
+    func release() {
+      let continuation: CheckedContinuation<Void, Never>? = lock.withLock {
+        defer { self.continuation = nil }
+        return self.continuation
+      }
+      continuation?.resume()
+    }
+  }
+
+  /// Joining, refreshing, restoring and sharing 120 servers each start one elarni-core launch per step, not one per
+  /// server; the main actor serves other work while the core works; a failure publishes nothing.
+  static func batchChecks(directory: URL) async throws -> Int {
+    let secrets = MemorySecrets()
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    let core = store.invokeCore
+    func links(_ ports: Range<Int>) -> String {
+      ports.map { "socks://127.0.0.1:\($0)#Batch%20\($0)" }.joined(separator: "\n")
+    }
+    func expected(_ ports: Range<Int>) -> [String] { ports.map { "Batch \($0)" } }
+    func nodes(_ id: String) -> [[String: Any]] {
+      (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == id }?["nodes"] as? [[String: Any]] ?? []
+    }
+    func names(_ id: String) -> [String] { nodes(id).map { $0["name"] as! String } }
+    func state() -> (NSDictionary, [String: Data]) { (store.snapshot() as NSDictionary, secrets.values) }
+    // The launches an operation starts and its time; the main actor counts its turns meanwhile.
+    var report: [String] = []
+    @MainActor final class Turns { var finished = false, count = 0 }
+    func measured<T>(_ name: String, _ body: () async throws -> T) async throws -> (value: T, launches: Int, turns: Int) {
+      let turns = Turns()
+      let ticker = Task { @MainActor in
+        while !turns.finished { turns.count += 1; try? await Task.sleep(for: .milliseconds(1)) }
+      }
+      let launches = ProbeProcess.launchCount, started = Date()
+      defer { turns.finished = true }
+      let value = try await body()
+      let count = ProbeProcess.launchCount - launches
+      turns.finished = true
+      await ticker.value
+      report.append("\(name): \(count) launches, \(Int(Date().timeIntervalSince(started) * 1000)) ms, \(turns.count) main-actor turns")
+      return (value, count, turns.count)
+    }
+
+    let first = try await measured("import 60") { try await store.registerProfiles(links(20000..<20060)) }
+    _ = try await store.refresh(id: first.value)
+    let id = first.value
+    let join = try await measured("join 60 into 60") { try await store.registerProfiles(links(20060..<20120)) }
+    let refresh = try await measured("refresh 120") { try await store.refresh(id: id) }
+    try expect(join.value == id && names(id) == expected(20000..<20120), "120 servers did not join one group in order")
+    // One launch reads the import, one checks the whole joined group; a refresh reads the group in one.
+    try expect(first.launches == 1 && join.launches == 2 && refresh.launches == 1,
+      "a 120-server join or refresh started a helper per server: \(join.launches), \(refresh.launches)")
+    try expect(join.turns > 0 && refresh.turns > 0, "the main actor waited for the core during a join or refresh")
+    print("PASS joining and refreshing 120 servers start one helper per step, and the main actor runs meanwhile")
+
+    let ids = nodes(id).map { $0["id"] as! String }
+    let share = try await measured("share 120") { try await store.shareLinks(subscriptionID: id, nodeIDs: ids) }
+    let shared = share.value.components(separatedBy: "\n")
+    try expect(shared.count == 120 && shared.allSatisfy { $0.hasPrefix("socks://") } &&
+      shared.map { $0.components(separatedBy: "#").last ?? "" } == (20000..<20120).map { "Batch%20\($0)" },
+      "sharing 120 servers lost their links or their order: \(shared.count) \(shared.prefix(2))")
+    try expect(share.launches == 1 && share.turns > 0, "sharing 120 servers started \(share.launches) helpers")
+    print("PASS sharing 120 servers starts one helper and keeps group order")
+
+    let backup = try store.backupCatalog().document
+    let restore = try await measured("restore 120") { try await store.beginBackupRestore(backup) }
+    try store.finishBackupRestore()
+    let restored = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["id"] as! String
+    try expect(names(restored) == expected(20000..<20120), "the restore lost or reordered servers")
+    // One launch validates the backup, one reads all its servers.
+    try expect(restore.launches == 2 && restore.turns > 0, "restoring 120 servers started \(restore.launches) helpers")
+    print("PASS restoring 120 servers starts one helper for all of them")
+
+    // The last server of a backup is refused after the core read it: the refusal stands and nothing is restored.
+    var refused = try store.backupCatalog().document
+    var sources = refused["subscriptions"] as! [[String: Any]]
+    var backupNodes = sources[0]["nodes"] as! [[String: Any]]
+    backupNodes[backupNodes.count - 1]["name"] = "Bad\u{7}name"
+    sources[0]["nodes"] = backupNodes
+    refused["subscriptions"] = sources
+    var before = state()
+    let launchesBefore = ProbeProcess.launchCount
+    do {
+      _ = try await store.beginBackupRestore(refused)
+      throw Failure(message: "a backup whose last server has a control character in its name was restored")
+    } catch SubscriptionError.invalidDisplayName {}
+    try expect(ProbeProcess.launchCount - launchesBefore == 2, "the refused restore did not read its servers in one batch")
+    try expect(state() == before && !store.publicationInProgress, "a refused restore partially published")
+
+    // A helper that cannot answer fails a join, a restore and a refresh before anything changes.
+    store.invokeCore = { requests in
+      if requests.count > 1 { throw SubscriptionError.fetchFailed }
+      return try await core(requests)
+    }
+    try await rejectsAsync { _ = try await store.registerProfiles(links(20200..<20202)) }
+    try expect(state() == before, "a join whose check failed partially published")
+    try await rejectsAsync { _ = try await store.beginBackupRestore(backup) }
+    try expect(state() == before && !store.publicationInProgress, "a restore whose check failed partially published")
+    let refreshNodes = nodes(restored).map { $0["id"] as! String }
+    store.invokeCore = { _ in throw SubscriptionError.fetchFailed }
+    try await rejectsAsync { _ = try await store.refresh(id: restored) }
+    try expect(nodes(restored).map { $0["id"] as! String } == refreshNodes && secrets.values == before.1,
+      "a refresh whose core failed changed the servers")
+    store.invokeCore = core
+    print("PASS a refused server or a failed helper restores, joins or refreshes nothing")
+
+    // A join that waits for the core does not overwrite a join that finished meanwhile: it is refused.
+    let gate = CoreGate(minimum: 100)
+    store.invokeCore = { requests in
+      await gate.pass(requests.count)
+      return try await core(requests)
+    }
+    defer { gate.release(); store.invokeCore = core }
+    let waiting = Task { try await store.registerProfiles(links(20120..<20125)) }
+    for _ in 0..<1000 where !gate.waiting { try await Task.sleep(for: .milliseconds(5)) }
+    try expect(gate.waiting, "the join did not reach its core check")
+    let meanwhile = try await store.registerProfiles(links(20125..<20130))
+    let joinedSource = state()
+    gate.release()
+    do {
+      _ = try await waiting.value
+      throw Failure(message: "a join that waited for the core overwrote the join that finished meanwhile")
+    } catch SubscriptionError.invalidState {}
+    try expect(state() == joinedSource, "a refused join changed the catalog")
+    _ = try await store.refresh(id: restored)
+    try expect(meanwhile == restored && names(restored) == expected(20000..<20120) + expected(20125..<20130),
+      "the join that finished first lost its servers: \(names(restored).suffix(10))")
+    store.invokeCore = core
+    print("PASS a join that waited for the core does not overwrite the join that finished meanwhile")
+
+    // The helper keeps a Clash or WireGuard refusal's kind, which the window words apart.
+    let refusals = [
+      ("proxies:\n  - {name: a, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\nmode: weird\n",
+       "This Clash profile contains invalid or unsupported options."),
+      ("[Interface]\nPrivateKey = invalid\n[Peer]\n", "The WireGuard or AmneziaWG configuration has invalid keys"),
+      ("not a configuration", "The client profile is invalid or uses settings unsupported by the bundled core."),
+    ]
+    before = state()
+    for (input, message) in refusals {
+      do {
+        _ = try await store.registerProfiles(input)
+        throw Failure(message: "an invalid profile was imported")
+      } catch SubscriptionError.incompatibleProfile(let text) where text.hasPrefix(message) {}
+    }
+    try expect(state() == before, "a refused import changed the catalog")
+    print("PASS Clash and WireGuard refusals keep their own words through the helper")
+    report.forEach { print("  \($0)") }
+    return 6
+  }
+
   static func rejects(_ body: () throws -> Void) throws {
     do { try body() } catch { return }
     throw Failure(message: "invalid operation was accepted")
@@ -2370,7 +2544,7 @@ struct SubscriptionChecks {
       try store.finishPublication(candidate)
     }
     // A hidden import keeps its own group, which gives this check two local sources.
-    let first = try store.registerProfiles(profile), second = try store.registerProfiles("#hide-url: yes\n" + profile)
+    let first = try await store.registerProfiles(profile), second = try await store.registerProfiles("#hide-url: yes\n" + profile)
     _ = try await store.refresh(id: first)
     _ = try await store.refresh(id: second)
     let route = #"{"Name":"Provider route","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#
@@ -2411,7 +2585,7 @@ struct SubscriptionChecks {
     var compiled = 0
     store.previewContext = { "settings/1" }
     store.compilePreview = { config, _, _ in compiled += 1; return config }
-    let first = try store.registerProfiles(profile), second = try store.registerProfiles("#hide-url: yes\n" + profile)
+    let first = try await store.registerProfiles(profile), second = try await store.registerProfiles("#hide-url: yes\n" + profile)
     _ = try await store.refresh(id: first)
     _ = try await store.refresh(id: second)
     func nodes() -> [(source: String, id: String, revision: String)] {
@@ -2583,9 +2757,9 @@ struct SubscriptionChecks {
       return store
     }
     let store = try open()
-    let localID = try store.registerProfiles(vless + "\n" + telegram)
+    let localID = try await store.registerProfiles(vless + "\n" + telegram)
     _ = try await store.refresh(id: localID)
-    let clashID = try store.registerProfiles(clash)
+    let clashID = try await store.registerProfiles(clash)
     _ = try await store.refresh(id: clashID)
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
     // The Clash import joins the local group.
@@ -2614,13 +2788,13 @@ struct SubscriptionChecks {
     let previous = store.snapshot() as NSDictionary
     let routes = store.routing.snapshot() as NSDictionary
     let oldSecrets = secrets.values
-    _ = try store.beginBackupRestore(backup)
+    _ = try await store.beginBackupRestore(backup)
     try expect(store.publicationInProgress && store.selectedNodeID() != clashNode, "restore did not stage fresh identities")
     try store.rollbackPublication()
     try expect((store.snapshot() as NSDictionary).isEqual(previous) &&
       (store.routing.snapshot() as NSDictionary).isEqual(routes) && secrets.values == oldSecrets,
       "backup rollback changed existing catalog, routes or secrets")
-    _ = try store.beginBackupRestore(backup)
+    _ = try await store.beginBackupRestore(backup)
     let recovered = try open()
     try expect(!recovered.publicationInProgress && (recovered.snapshot() as NSDictionary).isEqual(previous) &&
       (recovered.routing.snapshot() as NSDictionary).isEqual(routes) && secrets.values == oldSecrets,
@@ -2628,9 +2802,9 @@ struct SubscriptionChecks {
     print("PASS backup rollback and relaunch preserve catalog routing selection and secrets")
 
     try expect(recovered.runtimeReconciliationRequired, "interrupted restore forgot saved-plan reconciliation")
-    try rejects { _ = try recovered.beginBackupRestore(backup) }
+    try await rejectsAsync { _ = try await recovered.beginBackupRestore(backup) }
     try recovered.finishRuntimeReconciliation()
-    _ = try recovered.beginBackupRestore(backup)
+    _ = try await recovered.beginBackupRestore(backup)
     try recovered.finishBackupRestore()
     let restored = recovered.snapshot()["subscriptions"] as! [[String: Any]]
     try expect(restored.count == 2 && !secrets.values.keys.contains(where: { oldSecrets[$0] != nil }), "restore kept obsolete secrets")
@@ -2660,9 +2834,9 @@ struct SubscriptionChecks {
     var malformed = backup
     malformed["selectedNodeId"] = "missing"
     let before = recovered.snapshot() as NSDictionary
-    try rejects { _ = try recovered.beginBackupRestore(malformed) }
+    try await rejectsAsync { _ = try await recovered.beginBackupRestore(malformed) }
     try expect((recovered.snapshot() as NSDictionary).isEqual(before), "invalid backup partially published")
-    let hidden = try recovered.registerProfiles("#hide-url: yes\n" + vless)
+    let hidden = try await recovered.registerProfiles("#hide-url: yes\n" + vless)
     _ = try await recovered.refresh(id: hidden)
     // The restored remote still waits for its approval, so it was never refreshed here.
     let names = Dictionary(uniqueKeysWithValues: (recovered.snapshot()["subscriptions"] as! [[String: Any]]).map { ($0["id"] as! String, $0["name"] as! String) })
@@ -2676,7 +2850,7 @@ struct SubscriptionChecks {
       (limited.document["routes"] as! [[String: Any]]).allSatisfy { $0["providerSubscriptionId"] as? String != restoredRemote },
       "a left-out subscription's routing reached the backup")
     let unchanged = recovered.snapshot() as NSDictionary
-    _ = try recovered.beginBackupRestore(limited.document)
+    _ = try await recovered.beginBackupRestore(limited.document)
     try recovered.rollbackPublication()
     try expect((recovered.snapshot() as NSDictionary).isEqual(unchanged), "a backup that left subscriptions out did not restore")
     // With nothing else to save, the refusal stands.
@@ -2687,7 +2861,7 @@ struct SubscriptionChecks {
       _ = try lone.beginPublication(candidate)
       try lone.finishPublication(candidate)
     }
-    _ = try await lone.refresh(id: try lone.registerProfiles("#hide-url: yes\n" + vless))
+    _ = try await lone.refresh(id: try await lone.registerProfiles("#hide-url: yes\n" + vless))
     try rejects { _ = try lone.backupCatalog() }
     print("PASS unknown and hidden provider subscriptions are left out of backups and invalid restore is refused")
     return 3
@@ -2884,7 +3058,7 @@ struct SubscriptionChecks {
       (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
     }
     var store = try open()
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second\nsocks://127.0.0.1:1082#Third")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second\nsocks://127.0.0.1:1082#Third")
     _ = try await store.refresh(id: id)
     let ids = nodes(store).map { $0["id"] as! String }
     try store.commitSelection(nodeID: ids[0])
@@ -2957,7 +3131,7 @@ struct SubscriptionChecks {
     try expect(names(store) == ["First", "Mine"], "a refresh added a hidden server back")
     try expect((group(store)["hiddenNodes"] as! [[String: Any]]).map { $0["id"] as! String } == [ids[2]], "the hidden server was not listed")
     try expect(secrets.values.keys.contains { $0.hasSuffix(ref) }, "a hidden server's secret was reclaimed")
-    _ = try store.beginBackupRestore(try store.backupCatalog().document)
+    _ = try await store.beginBackupRestore(try store.backupCatalog().document)
     try store.finishBackupRestore()
     guard let mine = (group(store)["nodes"] as! [[String: Any]]).first(where: { $0["name"] as? String == "Mine" }) else {
       throw Failure(message: "a restore lost a renamed server")
@@ -3136,7 +3310,7 @@ struct SubscriptionChecks {
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
     _ = try await store.refresh(id: id)
     let group = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]
     let nodes = group["nodes"] as! [[String: Any]]

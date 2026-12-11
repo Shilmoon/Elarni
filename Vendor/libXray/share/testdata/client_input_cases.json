@@ -1,0 +1,520 @@
+[
+  {
+    "name": "fragment name",
+    "input": "https://example.test/a#Plan",
+    "want": {
+      "text": "https://example.test/a",
+      "name": "Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "fragment with a space",
+    "input": "https://example.test/feed#My Plan",
+    "want": {
+      "text": "https://example.test/feed",
+      "name": "My Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "escaped ASCII byte in host",
+    "input": "https://%65xample.test/feed#Plan",
+    "want": {
+      "text": "https://%65xample.test/feed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "escaped slash in path",
+    "input": "https://test.invalid/f%2Fb#test",
+    "want": {
+      "text": "https://test.invalid/f%2Fb",
+      "name": "test",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "tab in fragment",
+    "input": "https://example.test/feed#A\tB",
+    "want": {
+      "text": "https://example.test/feed",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "newline in fragment",
+    "input": "https://example.test/feed#A\nB",
+    "want": {
+      "text": "https://example.test/feed",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "DEL in fragment",
+    "input": "https://example.test/feed#AB",
+    "want": {
+      "text": "https://example.test/feed",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "escaped newline in fragment",
+    "input": "https://example.test/feed#A%0AB",
+    "want": {
+      "text": "https://example.test/feed",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "control byte before fragment",
+    "input": "https://example.test/fe\u0001ed#Plan",
+    "want": {
+      "text": "https://example.test/fe\u0001ed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "brackets in path",
+    "input": "https://example.test/a[b]#A",
+    "want": {
+      "text": "https://example.test/a[b]",
+      "name": "A",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "IPv6 literal with port",
+    "input": "https://[::1]:8080/feed#T",
+    "want": {
+      "text": "https://[::1]:8080/feed",
+      "name": "T",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "Cyrillic path",
+    "input": "https://example.test/путь#Тариф",
+    "want": {
+      "text": "https://example.test/%D0%BF%D1%83%D1%82%D1%8C",
+      "name": "Тариф",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "query and Cyrillic name",
+    "input": "https://example.test/feed?e=1#Тариф",
+    "want": {
+      "text": "https://example.test/feed?e=1",
+      "name": "Тариф",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "escaped non-ASCII host",
+    "input": "https://h%C3%A9.test/feed#Plan",
+    "want": {
+      "text": "https://h%C3%A9.test/feed",
+      "name": "Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "escaped percent in host",
+    "input": "https://a%25b.test/feed#Plan",
+    "want": {
+      "text": "https://a%25b.test/feed",
+      "name": "Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "space in host",
+    "input": "https://exa mple.test/feed#Plan",
+    "want": {
+      "text": "https://exa mple.test/feed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "closing bracket in host",
+    "input": "https://a]b.test/feed#Plan",
+    "want": {
+      "text": "https://a]b.test/feed",
+      "name": "Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "IPv4 literal in brackets",
+    "input": "https://[192.0.2.1]/feed#Plan",
+    "want": {
+      "text": "https://[192.0.2.1]/feed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "IPv4-mapped IPv6 literal",
+    "input": "https://[::ffff:192.0.2.1]/feed#Plan",
+    "want": {
+      "text": "https://[::ffff:192.0.2.1]/feed",
+      "name": "Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "IPv4 tail with a leading zero",
+    "input": "https://[::ffff:192.0.02.1]/feed#Plan",
+    "want": {
+      "text": "https://[::ffff:192.0.02.1]/feed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "IPv6 zone",
+    "input": "https://[fe80::1%25en0]:443/feed#Plan",
+    "want": {
+      "text": "https://[fe80::1%25en0]:443/feed",
+      "name": "Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "empty IPv6 zone",
+    "input": "https://[fe80::1%25]/feed#Plan",
+    "want": {
+      "text": "https://[fe80::1%25]/feed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "bracket after host start",
+    "input": "https://a[::1]/feed#Plan",
+    "want": {
+      "text": "https://a[::1]/feed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "two colons in host",
+    "input": "https://a.test:1:2/feed#Plan",
+    "want": {
+      "text": "https://a.test:1:2/feed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "empty port",
+    "input": "https://sub.example.com:/feed#Plan",
+    "want": {
+      "text": "https://sub.example.com:/feed",
+      "name": "Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "invalid UTF-8 escape in fragment",
+    "input": "https://example.test/feed#A%FFB",
+    "want": {
+      "text": "https://example.test/feed",
+      "name": "A�B",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "truncated UTF-8 escape in fragment",
+    "input": "https://example.test/feed#%E2%82",
+    "want": {
+      "text": "https://example.test/feed",
+      "name": "��",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "invalid UTF-8 path through a wrapper",
+    "input": "incy://add/https%3A%2F%2Fexample.test%2F%FF%23Plan",
+    "want": {
+      "text": "https://example.test/%FF",
+      "name": "Plan",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "user information",
+    "input": "https://user@example.test/feed#Plan",
+    "want": {
+      "text": "https://user@example.test/feed#Plan",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "Telegram proxy",
+    "input": "https://t.me/proxy?server=192.0.2.1&port=443&secret=fixture#Telegram",
+    "want": {
+      "text": "https://t.me/proxy?server=192.0.2.1&port=443&secret=fixture#Telegram",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "HTTP proxy at a root path",
+    "input": "http://203.0.113.5:8080/#Office",
+    "want": {
+      "text": "http://203.0.113.5:8080/#Office",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "panel root named over https",
+    "input": "https://sub.example.com/#VPN%20Name",
+    "want": {
+      "text": "https://sub.example.com/",
+      "name": "VPN Name",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "panel root without a name",
+    "input": "https://sub.example.com/",
+    "want": {
+      "text": "https://sub.example.com/",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "empty query kept",
+    "input": "https://sub.example.com/feed?#EmptyQ",
+    "want": {
+      "text": "https://sub.example.com/feed?",
+      "name": "EmptyQ",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "upper-case scheme",
+    "input": "HTTPS://sub.example.com/feed#Upper",
+    "want": {
+      "text": "https://sub.example.com/feed",
+      "name": "Upper",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "space in path",
+    "input": "https://sub.example.com/a b#Spaced",
+    "want": {
+      "text": "https://sub.example.com/a%20b",
+      "name": "Spaced",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "space in path without a name",
+    "input": "https://sub.example.com/a b",
+    "want": {
+      "text": "https://sub.example.com/a b",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "fragment of 129 characters",
+    "input": "https://sub.example.com/feed#nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+    "want": {
+      "text": "https://sub.example.com/feed",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "labelled feed",
+    "input": "https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c#VPN%20%D0%A2%D0%B5%D1%81%D1%82",
+    "want": {
+      "text": "https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c",
+      "name": "VPN Тест",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "labelled feed in base64",
+    "input": "aHR0cHM6Ly9zdWIuZXhhbXBsZS5jb206MjA5Ni9zdWIvZW5jb2RlZCUyRnRva2VuP2tleT1hJTJCYiUyM2MjVlBOJTIwJUQwJUEyJUQwJUI1JUQxJTgxJUQxJTgy",
+    "want": {
+      "text": "https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c",
+      "name": "VPN Тест",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "labelled feed in unpadded URL base64",
+    "input": "aHR0cHM6Ly9zdWIuZXhhbXBsZS5jb206MjA5Ni9zdWIvZW5jb2RlZCUyRnRva2VuP2tleT1hJTJCYiUyM2MjVlBOJTIwJUQwJUEyJUQwJUI1JUQxJTgxJUQxJTgy",
+    "want": {
+      "text": "https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c",
+      "name": "VPN Тест",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "labelled feed with BOM and CRLF",
+    "input": "﻿  https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c#VPN%20%D0%A2%D0%B5%D1%81%D1%82\r\n",
+    "want": {
+      "text": "https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c",
+      "name": "VPN Тест",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "incy add wrapper",
+    "input": "incy://add/https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c#VPN%20%D0%A2%D0%B5%D1%81%D1%82",
+    "want": {
+      "text": "https://sub.example.com:2096/sub/encoded%2Ftoken?key=a%2Bb%23c",
+      "name": "VPN Тест",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "happ add of an escaped URL",
+    "input": "happ://add/https%3A%2F%2Fsub.example.com%2Ffeed%2Ftoken%3Fkey%3Da%252Bb",
+    "want": {
+      "text": "https://sub.example.com/feed/token?key=a%2Bb",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "incy import data query",
+    "input": "incy://import/?data=vless%3A%2F%2F00000000-0000-4000-8000-000000000001%40192.0.2.1%3A443%3Fencryption%3Dnone%23Fixture",
+    "want": {
+      "text": "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?encryption=none#Fixture",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "data query with another key",
+    "input": "incy://import/?data=a&extra=b",
+    "want": null
+  },
+  {
+    "name": "data query with a semicolon",
+    "input": "incy://import/?data=a;b=c",
+    "want": null
+  },
+  {
+    "name": "data query over the parameter limit",
+    "input": "incy://import/?data=a&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&",
+    "want": null
+  },
+  {
+    "name": "bad escape in a wrapper",
+    "input": "incy://add/%ZZ",
+    "want": null
+  },
+  {
+    "name": "JSON in a wrapper",
+    "input": "incy://import/{\"outbounds\":[\n]}",
+    "want": {
+      "text": "{\"outbounds\":[\n]}",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "mixed feed after a directive",
+    "input": "incy://crypt1/unsupported-provider-directive\nvless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#Fixture",
+    "want": {
+      "text": "incy://crypt1/unsupported-provider-directive\nvless://00000000-0000-4000-8000-000000000001@192.0.2.1:443#Fixture",
+      "kind": "link"
+    }
+  },
+  {
+    "name": "five wrappers",
+    "input": "incy://add/incy://add/incy://add/incy://add/incy://add/https://sub.example.com/feed",
+    "want": null
+  },
+  {
+    "name": "pinned crypt1 vector",
+    "input": "incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUwOm4c-Sg",
+    "want": {
+      "text": "https://sub.example.com/test-vector",
+      "shareLink": "incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUwOm4c-Sg",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "pinned crypt1 vector with a slash",
+    "input": "incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUwOm4c-Sg/",
+    "want": {
+      "text": "https://sub.example.com/test-vector",
+      "shareLink": "incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUwOm4c-Sg/",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "crypt1 with a name",
+    "input": "incy://crypt1/vAoCpaNvNzGU7aTGAmt4kUunRzN1PZvcR2LFwxYcWRsMgtlz_LbNPuxDtB2n-3LZZxnw6StmW-TIPC8XdN63aAx4CWNRB55DDVR6WCfirg",
+    "want": {
+      "text": "https://sub.example.com/",
+      "name": "Root",
+      "shareLink": "incy://crypt1/vAoCpaNvNzGU7aTGAmt4kUunRzN1PZvcR2LFwxYcWRsMgtlz_LbNPuxDtB2n-3LZZxnw6StmW-TIPC8XdN63aAx4CWNRB55DDVR6WCfirg",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "crypt1 of a host without a path",
+    "input": "incy://crypt1/QFwIDxgJUVPrjY-iKOspxpzA-Jzxmgv7fNSSTO7DQbCEFrN6doUAl61ip4o_fxnsHjsJedhBEUNuIxxjsuwD_xdPtA",
+    "want": {
+      "text": "https://sub.example.com",
+      "shareLink": "incy://crypt1/QFwIDxgJUVPrjY-iKOspxpzA-Jzxmgv7fNSSTO7DQbCEFrN6doUAl61ip4o_fxnsHjsJedhBEUNuIxxjsuwD_xdPtA",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "crypt1 with a fragment name",
+    "input": "incy://crypt1/fsVN1OdaflDLBb9qzln4RvUgC5j9ZjNc4z2qWe0WtTBwPXdp-1i3rnvZJHn0haqAury0hFZYfB5M_Drl9pXVa5yTS9nMmUqzbQ6yZpQuNWQzPxeL",
+    "want": {
+      "text": "https://sub.example.com/feed",
+      "name": "Frag Name",
+      "shareLink": "incy://crypt1/fsVN1OdaflDLBb9qzln4RvUgC5j9ZjNc4z2qWe0WtTBwPXdp-1i3rnvZJHn0haqAury0hFZYfB5M_Drl9pXVa5yTS9nMmUqzbQ6yZpQuNWQzPxeL",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "crypt1 name over a fragment",
+    "input": "incy://crypt1/-ooksE47G9AgzSR7PCMBEJBSlXk3TAIRGZTGmiyxBsD0p4-hDtbwdwXAqp__vqlrPnrE4YVcwWST_PSrnrwLXmFQNQ_2ZxLJXvRX8g1o-fFIs9hp4l4G2GBeLJ7pQ5aPvg",
+    "want": {
+      "text": "https://sub.example.com/feed",
+      "name": "Crypt Name",
+      "shareLink": "incy://crypt1/-ooksE47G9AgzSR7PCMBEJBSlXk3TAIRGZTGmiyxBsD0p4-hDtbwdwXAqp__vqlrPnrE4YVcwWST_PSrnrwLXmFQNQ_2ZxLJXvRX8g1o-fFIs9hp4l4G2GBeLJ7pQ5aPvg",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "crypt1 name with a control character",
+    "input": "incy://crypt1/84_0n2PlE4J8fB7zWDCuMfSVK6OUNknf_9Gn4212D3Uq2jEsznDuX7cwg-uRcFR-gBFX-nscRF8qyfczg8fEp4KCngl_O9mCjk7e1RVo8UQnegBeENi5u6ZUd0Y",
+    "want": {
+      "text": "https://sub.example.com/feed",
+      "name": "Fragment",
+      "shareLink": "incy://crypt1/84_0n2PlE4J8fB7zWDCuMfSVK6OUNknf_9Gn4212D3Uq2jEsznDuX7cwg-uRcFR-gBFX-nscRF8qyfczg8fEp4KCngl_O9mCjk7e1RVo8UQnegBeENi5u6ZUd0Y",
+      "kind": "subscription"
+    }
+  },
+  {
+    "name": "crypt1 of another scheme",
+    "input": "incy://crypt1/jxOna_0vWpvfxCMRWvsjG4Aorh-9veWNeMc4gUla9lSdru_nqre99W38-8BrH2jSxBPCFKPpgViYd_IOoRmFZXQ",
+    "want": null
+  },
+  {
+    "name": "crypt1 with user information",
+    "input": "incy://crypt1/3C0le2kq3HB6d7hPyVajF2bTggY1Y2YBcnZ6dNgzmB6o8kEiyRSvh89DQTMOs9dkvgWix-NOw5kIrfzPER2iib4wsNQg2CfsQOWts2LDiia4jQ",
+    "want": null
+  },
+  {
+    "name": "crypt1 with a control character",
+    "input": "incy://crypt1/JFXK0WHLoH0Ou8t1A6g2ZJPIzNHoEjShj12BYL5ZSyA-HvU8vmCMAQUWSW8YhCNJtOgh2fAYxHqD3t32vTFYk86NR4julbwR8QU",
+    "want": null
+  },
+  {
+    "name": "crypt1 of an escaped ASCII host",
+    "input": "incy://crypt1/H5FzJxgnN6-dh1fVwQEUBEy4W758ZJmPfmtPr_IwShN-dojBu-FRwTECGzYOPO9gl-ojfqHpkf6Nk3zVU_dLZGzPnixwwsg",
+    "want": null
+  },
+  {
+    "name": "crypt1 tampered",
+    "input": "incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUAAAAAAAA",
+    "want": null
+  }
+]

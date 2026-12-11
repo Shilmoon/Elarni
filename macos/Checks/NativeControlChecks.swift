@@ -529,7 +529,7 @@ struct NativeControlChecks {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
-    let subID = try store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
     _ = try await store.refresh(id: subID)
     let nodeID = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
     guard !nodeID.isEmpty else { throw Failure(message: "missing node in ICMP check fixture") }
@@ -621,7 +621,7 @@ struct NativeControlChecks {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
-    let subID = try store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
     _ = try await store.refresh(id: subID)
     let nodeID = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
     let secretRef = try store.outboundRef(nodeID: nodeID)
@@ -653,7 +653,7 @@ struct NativeControlChecks {
 
     // Verify makePlan(settings:) passes overrideSettings into coreFailover (both recoverySettingsHold
     // and profilePreferredIP) so pre-stop checks build the exact failover plan that apply(settings:) uses.
-    let sub2 = try store.registerProfiles("socks://127.0.0.1:1080#Primary%20F\nsocks://127.0.0.1:1081#Backup%20F")
+    let sub2 = try await store.registerProfiles("socks://127.0.0.1:1080#Primary%20F\nsocks://127.0.0.1:1081#Backup%20F")
     _ = try await store.refresh(id: sub2)
     let sub2Nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
       .first { $0["id"] as? String == sub2 }?["nodes"] as? [[String: Any]]) ?? []
@@ -875,7 +875,7 @@ struct NativeControlChecks {
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
     _ = try await store.refresh(id: id)
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
     let nodes = groups[0]["nodes"] as! [[String: Any]]
@@ -1891,7 +1891,7 @@ struct NativeControlChecks {
     pubStore.publishRefresh = { candidate in
       _ = try pubStore.beginPublication(candidate); try pubStore.finishPublication(candidate)
     }
-    let pubSubID = try pubStore.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Backup")
+    let pubSubID = try await pubStore.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Backup")
     _ = try await pubStore.refresh(id: pubSubID)
     let pubNodes = (pubStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
     let pubSelected = pubNodes[0]["id"] as! String
@@ -2162,7 +2162,7 @@ struct NativeControlChecks {
     pubStore.publishRefresh = { candidate in
       _ = try pubStore.beginPublication(candidate); try pubStore.finishPublication(candidate)
     }
-    let providerSubID = try pubStore.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1089#ProviderOnly")
+    let providerSubID = try await pubStore.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1089#ProviderOnly")
     guard providerSubID != pubSubID else { throw Failure(message: "provider routing fixture did not create a distinct subscription") }
     _ = try await pubStore.refresh(id: providerSubID)
     // Re-bind publishRefresh to raceController cleanly (raceController already owns pubStore).
@@ -2285,7 +2285,7 @@ struct NativeControlChecks {
       }
     }
     guard listener >= 0, listening else { throw Failure(message: "ping fixture listener") }
-    let id = try store.registerProfiles("socks://127.0.0.1:\(UInt16(bigEndian: address.sin_port))#Ping")
+    let id = try await store.registerProfiles("socks://127.0.0.1:\(UInt16(bigEndian: address.sin_port))#Ping")
     _ = try await store.refresh(id: id)
     let subscriptions = store.snapshot()["subscriptions"] as! [[String: Any]]
     guard let nodes = subscriptions.first(where: { $0["id"] as? String == id })?["nodes"] as? [[String: Any]],
@@ -2354,7 +2354,7 @@ struct NativeControlChecks {
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
     func importNode(_ link: String) async throws -> (subscription: String, node: String) {
-      let id = try store.registerProfiles(link)
+      let id = try await store.registerProfiles(link)
       _ = try await store.refresh(id: id)
       let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
       let nodes = groups.first(where: { $0["id"] as? String == id })!["nodes"] as! [[String: Any]]
@@ -2438,7 +2438,7 @@ struct NativeControlChecks {
     // HTTP proxies now export as http:// links; libXray writes no link for WireGuard.
     let wireKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
     let wireLink = "wireguard://\(wireKey)@127.0.0.1:51820?publickey=\(wireKey.replacingOccurrences(of: "=", with: "%3D"))&address=10.0.0.2%2F32#WG"
-    _ = try await store.refresh(id: try store.registerProfiles("http://127.0.0.1:8080#Web\n\(wireLink)"))
+    _ = try await store.refresh(id: try await store.registerProfiles("http://127.0.0.1:8080#Web\n\(wireLink)"))
     let groups = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
     let nodes = groups.first { $0["id"] as? String == local.subscription }?["nodes"] as? [[String: Any]] ?? []
     guard let web = nodes.first(where: { $0["name"] as? String == "Web" })?["id"] as? String,
@@ -2461,9 +2461,9 @@ struct NativeControlChecks {
     guard let httpText, httpText.hasPrefix("http://"), httpText.hasSuffix("#Web") else {
       throw Failure(message: "shareLinks did not return an http:// link for an HTTP proxy: \(httpText ?? "none")")
     }
-    // Bulk sharing runs conversion off the main actor so another callback can complete while pending.
-    let originalConverter = store.convertShareLink
-    defer { store.convertShareLink = originalConverter }
+    // Bulk sharing converts in one helper launch off the main actor, so another callback completes while it waits.
+    let originalCore = store.invokeCore
+    defer { store.invokeCore = originalCore }
     final class ShareGate: @unchecked Sendable {
       let lock = NSLock()
       var entered = false
@@ -2488,10 +2488,11 @@ struct NativeControlChecks {
     }
     let gate = ShareGate()
     defer { gate.release() }
-    store.convertShareLink = { json in
+    store.invokeCore = { requests in
       await gate.waitIfFirst()
-      return try await originalConverter(json)
+      return try await originalCore(requests)
     }
+    let launches = ProbeProcess.launchCount
     let bulkShare = Task {
       try await messenger.call("shareLinks",
         arguments: ["subscriptionId": local.subscription, "nodeIds": [web, local.node]])["text"] as? String
@@ -2512,6 +2513,9 @@ struct NativeControlChecks {
     let bulkLines = (try await bulkShare.value)?.components(separatedBy: "\n") ?? []
     guard bulkLines.count == 2, bulkLines[0].hasPrefix("socks://"), bulkLines[1].hasPrefix("http://") else {
       throw Failure(message: "bulk shareLinks did not preserve group order off-actor: \(bulkLines)")
+    }
+    guard ProbeProcess.launchCount - launches == 1 else {
+      throw Failure(message: "bulk shareLinks started \(ProbeProcess.launchCount - launches) helpers, not one")
     }
     let refusals: [(arguments: [String: Any], code: String, details: String?)] = [
       (["subscriptionId": local.subscription, "nodeIds": [local.node, wg]], "no_share_link", "WG"),
@@ -2746,7 +2750,7 @@ struct NativeControlChecks {
     // A third allowed server. A tunnel that refuses its plan when that server is deleted does not undo the
     // deletion, which is saved by then: the call succeeds, and the plan is offered again (a recovery
     // round does that) until the tunnel has it.
-    let group = try store.registerProfiles("socks://127.0.0.1:1082#Extra")
+    let group = try await store.registerProfiles("socks://127.0.0.1:1082#Extra")
     _ = try await store.refresh(id: group)
     let listed = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == group }!["nodes"] as! [[String: Any]]
     let extra = listed.compactMap { $0["id"] as? String }.first { $0 != selected.node }!
@@ -2911,7 +2915,7 @@ struct NativeControlChecks {
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
-    let group = try store.registerProfiles((0..<17).map { "socks://127.0.0.1:\(1100 + $0)#More\($0)" }.joined(separator: "\n"))
+    let group = try await store.registerProfiles((0..<17).map { "socks://127.0.0.1:\(1100 + $0)#More\($0)" }.joined(separator: "\n"))
     _ = try await store.refresh(id: group)
     let listed = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == group }!["nodes"] as! [[String: Any]]
     let others = listed.compactMap { $0["id"] as? String }.filter { $0 != selected.node }
@@ -3190,7 +3194,7 @@ struct NativeControlChecks {
     }
     let apps = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/", "/Applications/D.app/"]
     // A link import joins the shown server's group: a server of this Mac that the backup does not have.
-    let spareGroup = try store.registerProfiles("socks://127.0.0.1:1082#Spare")
+    let spareGroup = try await store.registerProfiles("socks://127.0.0.1:1082#Spare")
     _ = try await store.refresh(id: spareGroup)
     let spareNodes = (store.snapshot()["subscriptions"] as! [[String: Any]])
       .first { $0["id"] as? String == spareGroup }?["nodes"] as? [[String: Any]] ?? []
@@ -3234,7 +3238,7 @@ struct NativeControlChecks {
     let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
     // Another catalog with the same server under another ID, and a second server in its group.
     let (elsewhere, copy, _) = try await twoSubscriptions(directory.appendingPathComponent("elsewhere"))
-    let shownGroup = try elsewhere.registerProfiles("socks://127.0.0.1:1085#Shown")
+    let shownGroup = try await elsewhere.registerProfiles("socks://127.0.0.1:1085#Shown")
     _ = try await elsewhere.refresh(id: shownGroup)
     guard shownGroup == copy.subscription else { throw Failure(message: "the shown server did not join the copy's group") }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
@@ -3306,7 +3310,7 @@ struct NativeControlChecks {
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
     let nodes = groups[0]["nodes"] as! [[String: Any]]
@@ -3393,7 +3397,7 @@ struct NativeControlChecks {
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed\nsocks://127.0.0.1:1082#Fallback")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: id)
     let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
     guard nodes.count == 3 else { throw Failure(message: "per-app selection refresh fixture import") }
@@ -3488,7 +3492,7 @@ struct NativeControlChecks {
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1082#Fallback")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: id)
     let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
     guard nodes.count == 2 else { throw Failure(message: "probe policy handover fixture import") }
@@ -3544,7 +3548,7 @@ struct NativeControlChecks {
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, _, other) = try await twoSubscriptions(directory)
     // Two more servers in a third subscription, deleted below.
-    let gone = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone A\nsocks://127.0.0.1:1083#Gone B")
+    let gone = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone A\nsocks://127.0.0.1:1083#Gone B")
     _ = try await store.refresh(id: gone)
     let goneNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? [])
       .first { $0["id"] as? String == gone }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -3656,10 +3660,10 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-checks")
-    let local = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Chained")
+    let local = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Chained")
     _ = try await store.refresh(id: local)
     // A hidden import keeps a subscription of its own, deleted below.
-    let gone = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone")
+    let gone = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone")
     _ = try await store.refresh(id: gone)
     func nodes(_ id: String) -> [String] {
       ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
@@ -3739,7 +3743,7 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-refresh-checks")
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
     func nodes() -> [String] {
       ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
@@ -3824,7 +3828,7 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-fallback-checks")
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
     let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
       as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -3893,10 +3897,10 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.retired-secret-deletion-checks")
-    let local = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    let local = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: local)
     // A hidden import keeps a subscription of its own.
-    let other = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Fallback")
+    let other = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: other)
     func nodes(_ id: String) -> [String] {
       ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
@@ -4240,7 +4244,7 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.per-app-store-error-checks")
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Other\n" +
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Other\n" +
       "tg://proxy?server=127.0.0.1&port=1443&secret=000102030405060708090a0b0c0d0e0f")
     _ = try await store.refresh(id: id)
     let ids = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]

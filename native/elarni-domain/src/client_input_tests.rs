@@ -2,9 +2,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
-use crate::client_input::{
-    ClientInput, ClientInputKind, encrypt_crypt1_for_test, normalize_client_input,
-};
+use crate::client_input::{ClientInput, ClientInputKind, normalize_client_input};
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR, ElarniBuffer,
     elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
@@ -30,16 +28,27 @@ fn call_ffi(request: Value) -> (u32, Value) {
     (status, body)
 }
 
-#[test]
-fn incy_crypt1_published_vector_and_roots() {
-    // Matches Vendor/libXray/share/client_compatibility_test.go:TestIncyInputsPreserveProfilesAndValidateCrypt1.
-    let deterministic = encrypt_crypt1_for_test(
-        "https://sub.example.com/test-vector",
-        "",
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
-    );
-    assert_eq!(deterministic, PINNED_CRYPT1_VECTOR);
+/// Vendor/libXray/share/testdata/client_input_cases.json: Go's NormalizeClientInput wrote each
+/// answer (client_input_cases_test.go), crypt1 links included, and the Mac GUI must give the same.
+const GO_CASES: &str =
+    include_str!("../../../Vendor/libXray/share/testdata/client_input_cases.json");
 
+#[test]
+fn matches_go_on_shared_cases() {
+    let cases: Vec<Value> = serde_json::from_str(GO_CASES).expect("client input cases");
+    assert!(cases.len() >= 60, "client input cases went missing");
+    for case in cases {
+        let name = case["name"].as_str().expect("case name");
+        let input = case["input"].as_str().expect("case input");
+        let got = normalize_client_input(input).ok().map(|value| json!(value));
+        let want = (!case["want"].is_null()).then(|| case["want"].clone());
+        assert_eq!(got, want, "{name}: {input:?}");
+    }
+}
+
+#[test]
+fn incy_crypt1_published_vector() {
+    // The pinned cross-platform vector of incy-link-encoder v1.3.0 checks the fixed key.
     let got = normalize_client_input(PINNED_CRYPT1_VECTOR).expect("decrypt pinned crypt1 vector");
     assert_eq!(
         got,
@@ -51,38 +60,7 @@ fn incy_crypt1_published_vector_and_roots() {
         }
     );
 
-    // Trailing slash on crypt1 payload is stripped by DecryptLink.
-    let with_slash = format!("{PINNED_CRYPT1_VECTOR}/");
-    let got_slash =
-        normalize_client_input(&with_slash).expect("decrypt crypt1 with trailing slash");
-    assert_eq!(got_slash.text, "https://sub.example.com/test-vector");
-    assert_eq!(got_slash.share_link.as_deref(), Some(with_slash.as_str()));
-    assert_eq!(got_slash.kind, ClientInputKind::Subscription);
-
-    // crypt1 carries only subscription URLs: a panel's root is one with a name or without.
-    for (idx, (target, name)) in [
-        ("https://sub.example.com/", ""),
-        ("https://sub.example.com/", "Root"),
-        ("http://192.0.2.1:2096/", ""),
-        ("https://sub.example.com", ""),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let link = encrypt_crypt1_for_test(target, name, [idx as u8; 12]);
-        let want = ClientInput {
-            text: target.to_owned(),
-            name: (!name.is_empty()).then(|| name.to_owned()),
-            share_link: Some(link.clone()),
-            kind: ClientInputKind::Subscription,
-        };
-        assert_eq!(
-            normalize_client_input(&link).expect("valid crypt1 root"),
-            want
-        );
-    }
-
-    // Tampered tag, malformed payload, excess nesting depth, and unsafe inner URLs fail.
+    // Tampered tag, malformed payload, excess nesting depth, and oversized links fail.
     let profile =
         "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?encryption=none#Fixture";
     let tampered = format!(
@@ -90,20 +68,12 @@ fn incy_crypt1_published_vector_and_roots() {
         &PINNED_CRYPT1_VECTOR[..PINNED_CRYPT1_VECTOR.len() - 8]
     );
     let too_deep = format!("{}{profile}", "incy://add/".repeat(6));
-    let non_http = encrypt_crypt1_for_test("vless://127.0.0.1:443", "", [9; 12]);
-    let with_userinfo =
-        encrypt_crypt1_for_test("https://user:pass@sub.example.com/feed", "", [10; 12]);
-    let with_control = encrypt_crypt1_for_test("https://sub.example.com/feed\n", "", [11; 12]);
     let oversized_crypt1 = format!("incy://crypt1/{}", "A".repeat(32 * 1024));
-
     for bad in [
         tampered.as_str(),
         "incy://crypt1/invalid",
         "incy://crypt1/",
         too_deep.as_str(),
-        non_http.as_str(),
-        with_userinfo.as_str(),
-        with_control.as_str(),
         oversized_crypt1.as_str(),
     ] {
         assert!(
@@ -306,26 +276,6 @@ fn subscription_import_separates_fragment_name_and_distinguishes_http_proxies() 
     // Oversized input rejected.
     let huge = "a".repeat(4 * 1024 * 1024 + 1);
     assert!(normalize_client_input(&huge).is_err());
-
-    // Crypt1 with embedded fragment name falls back to fragment when crypt1 name is empty.
-    let crypt1_frag =
-        encrypt_crypt1_for_test("https://sub.example.com/feed#Frag%20Name", "", [42; 12]);
-    let got_cf = normalize_client_input(&crypt1_frag).expect("crypt1 with fragment");
-    assert_eq!(got_cf.text, "https://sub.example.com/feed");
-    assert_eq!(got_cf.name.as_deref(), Some("Frag Name"));
-    assert_eq!(got_cf.share_link.as_deref(), Some(crypt1_frag.as_str()));
-    assert_eq!(got_cf.kind, ClientInputKind::Subscription);
-
-    // Crypt1 with its own name keeps crypt1 name over fragment while still stripping fragment.
-    let crypt1_named = encrypt_crypt1_for_test(
-        "https://sub.example.com/feed#Ignored",
-        "Crypt Name",
-        [43; 12],
-    );
-    let got_cn = normalize_client_input(&crypt1_named).expect("crypt1 named with fragment");
-    assert_eq!(got_cn.text, "https://sub.example.com/feed");
-    assert_eq!(got_cn.name.as_deref(), Some("Crypt Name"));
-    assert_eq!(got_cn.kind, ClientInputKind::Subscription);
 
     // Edge cases matching Go net/url.Parse: IPv6 host, uppercase scheme, BOM inside base64,
     // spaces in path escaped when fragment stripped, trailing '?' preserved, 4-deep vs 5-deep unwrap.

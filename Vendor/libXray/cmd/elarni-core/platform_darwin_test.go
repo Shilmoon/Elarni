@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -157,5 +158,79 @@ func TestDarwinFetchResourceAndRetireAssets(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, dropRev)); !os.IsNotExist(err) {
 		t.Fatalf("retired asset revision still exists: %v", err)
+	}
+}
+
+// One batch launch gives each import and share request the reply it gets on its own, in order, and keeps the
+// fixed refusal codes, Clash and WireGuard categories included.
+func TestDarwinBatchMatchesSingleRequests(t *testing.T) {
+	socks := `{"outbounds":[{"protocol":"socks","tag":"Batch","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}`
+	type item struct {
+		Method  string `json:"method"`
+		Payload any    `json:"payload"`
+	}
+	items := []item{
+		{"importClientProfiles", map[string]string{"text": "socks://127.0.0.1:1080#One", "sourceURL": ""}},
+		{"importClientProfiles", map[string]string{"text": "proxies:\n  - {name: a, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\nmode: weird\n"}},
+		{"importClientProfiles", map[string]string{"text": "[Interface]\nPrivateKey = invalid\n[Peer]\n"}},
+		{"importClientProfiles", map[string]string{"text": "vless://00000000-0000-4000-8000-000000000001@8.8.8.8:443?encryption=none&type=tcp&security=none#Plain\n"}},
+		{"importClientProfiles", map[string]string{"text": "not a configuration"}},
+		{"convertXrayJsonToShareLinks", map[string]string{"xrayJson": socks}},
+		{"convertXrayJsonToShareLinks", map[string]string{"xrayJson": "{"}},
+	}
+	raw, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "batch", "payload": map[string]any{"requests": items}})
+	var batch struct {
+		Success bool
+		Data    struct{ Replies []json.RawMessage }
+	}
+	if reply := dispatch(string(raw)); json.Unmarshal([]byte(reply.text), &batch) != nil || !batch.Success ||
+		len(batch.Data.Replies) != len(items) {
+		t.Fatalf("batch reply: %s", reply.text)
+	}
+	for index, request := range items {
+		single, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": request.Method, "payload": request.Payload})
+		want := dispatch(string(single)).text
+		var got, expected any
+		if json.Unmarshal(batch.Data.Replies[index], &got) != nil || json.Unmarshal([]byte(want), &expected) != nil ||
+			!reflect.DeepEqual(got, expected) {
+			t.Fatalf("request %d: batch %s, alone %s", index, batch.Data.Replies[index], want)
+		}
+	}
+	for index, want := range map[int]string{
+		1: `{"success":false,"error":"unsupported_profile","category":"clash"}`,
+		2: `{"success":false,"error":"unsupported_profile","category":"wireguard"}`,
+		3: `{"success":false,"error":"unencrypted_server"}`,
+		4: `{"success":false,"error":"unsupported_profile"}`,
+		6: `{"success":false,"error":"sharing_failed"}`,
+	} {
+		if string(batch.Data.Replies[index]) != want {
+			t.Fatalf("request %d: %s, want %s", index, batch.Data.Replies[index], want)
+		}
+	}
+	if !strings.Contains(string(batch.Data.Replies[0]), `"profiles"`) ||
+		!strings.Contains(string(batch.Data.Replies[5]), `socks://`) {
+		t.Fatalf("batch lost a reply's data: %s", raw)
+	}
+
+	tooMany := make([]item, maxBatchRequests+1)
+	for index := range tooMany {
+		tooMany[index] = items[0]
+	}
+	for _, requests := range [][]item{
+		nil,
+		{{"ping", map[string]any{}}},
+		{{"batch", map[string]any{"requests": items}}},
+		{items[0], {"runXrayFromJson", map[string]any{}}},
+		tooMany,
+	} {
+		raw, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "batch", "payload": map[string]any{"requests": requests}})
+		var refused struct {
+			Success bool
+			Error   string
+		}
+		if reply := dispatch(string(raw)); json.Unmarshal([]byte(reply.text), &refused) != nil || refused.Success ||
+			refused.Error != "invalid_request" || reply.run || reply.hold {
+			t.Fatalf("batch of %d requests accepted: %s", len(requests), reply.text)
+		}
 	}
 }

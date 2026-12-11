@@ -6,7 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
-- macOS: unlinked `libXray.a` and `libelarni_shadowquic.a` from the `Elarni` GUI process (while keeping them in `ElarniPacketTunnel.appex`), porting `normalizeClientInput` to Rust `elarni-domain`, moving `freePort` to POSIX socket binding, and routing remaining one-shot native calls through the bundled `elarni-core` helper to eliminate Go runtime startup memory, idle threads, and ~48 MB of GUI binary size.
+- macOS: unlinked `libXray.a` and `libelarni_shadowquic.a` from the `Elarni` GUI process (while keeping them in `ElarniPacketTunnel.appex`), porting `normalizeClientInput` to Rust `elarni-domain`, moving `freePort` to POSIX socket binding, and routing remaining one-shot native calls through the bundled `elarni-core` helper to eliminate Go runtime startup memory, idle threads, and ~48 MB of GUI binary size. Importing, joining, refreshing, restoring and sharing a local group's servers start one helper per step instead of one per server, off the main thread (120 servers: 1–2 launches instead of 120); Clash and WireGuard import errors keep their own explanation; and the Rust input reader matches the core on escaped hosts, IPv6 literals and labels with control characters. iOS keeps reading input with its linked core.
 
 ### Fixed
 

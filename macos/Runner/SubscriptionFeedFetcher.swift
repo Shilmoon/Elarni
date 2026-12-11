@@ -122,7 +122,50 @@ enum SubscriptionFeedFetcher {
 #endif
   }
 
+  /// One core request of an operation's batch.
+  struct CoreRequest: @unchecked Sendable {
+    let method: String
+    let payload: [String: Any]
+
+    /// The envelope now, on the calling thread (on the Mac, one helper launch), or nil when the core gave none.
+    func envelopeNow() -> [String: Any]? { try? SubscriptionFeedFetcher.invokeEnvelope(method, payload) }
+  }
+
 #if !os(iOS)
+  /// Each request's envelope in order, as invokeEnvelope returns it, or nil where the core could not answer that
+  /// request. The Mac app starts one helper for the whole operation, off the main actor, instead of one per server.
+  static func invokeEnvelopes(_ requests: [CoreRequest]) async throws -> [[String: Any]?] {
+    var replies: [[String: Any]?] = []
+    replies.reserveCapacity(requests.count)
+    var chunk: [[String: Any]] = [], bytes = 0
+    for request in requests {
+      let item: [String: Any] = ["method": request.method, "payload": request.payload]
+      let size = try JSONSerialization.data(withJSONObject: item).count + 1
+      // Split only at the core's batch cap, or where the replies could outgrow one helper message.
+      if !chunk.isEmpty && (chunk.count == maxBatchRequests || bytes + size > maxBatchBytes) {
+        replies += try await invokeBatch(chunk)
+        chunk = []; bytes = 0
+      }
+      chunk.append(item); bytes += size
+    }
+    if !chunk.isEmpty { replies += try await invokeBatch(chunk) }
+    return replies
+  }
+
+  /// elarni-core's maxBatchRequests, and a request size whose replies stay far below one helper message (16 MiB):
+  /// a reply holds the configuration its request sent.
+  private static let maxBatchRequests = 8192
+  private static let maxBatchBytes = 4 * 1024 * 1024
+
+  private static func invokeBatch(_ items: [[String: Any]]) async throws -> [[String: Any]?] {
+    let envelope = try await invokeEnvelopeAsync("batch", ["requests": items], timeout: 60)
+    guard envelope["success"] as? Bool == true,
+          let replies = (envelope["data"] as? [String: Any])?["replies"] as? [Any], replies.count == items.count else {
+      throw SubscriptionError.fetchFailed
+    }
+    return replies.map { $0 as? [String: Any] }
+  }
+
   static func invokeEnvelopeAsync(_ method: String, _ payload: [String: Any], timeout: Int = 30) async throws -> [String: Any] {
     do {
       return try await ProbeProcess.invokeEnvelope(method: method, payload: payload, timeout: timeout)

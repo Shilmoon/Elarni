@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"time"
 
+	libxray "github.com/xtls/libxray"
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
@@ -46,11 +47,53 @@ func platformPathGeneration() (uint64, bool) { return 0, false }
 
 var proxyPathWatch func(moved func()) (stop func())
 
+// maxBatchRequests covers a restore's servers (at most 4,096) with their hidden copies.
+const maxBatchRequests = 8192
+
+// batchRequest answers the import and share-link requests of one Mac GUI operation in one launch: the GUI
+// no longer links the core, and a launch per server made joining or restoring 100 servers take seconds.
+// Each reply is the envelope its request gets on its own, so every refusal keeps its fixed code.
+func batchRequest(payload json.RawMessage) (any, error) {
+	var request struct {
+		Requests []struct {
+			Method  string          `json:"method"`
+			Payload json.RawMessage `json:"payload"`
+		} `json:"requests"`
+	}
+	if json.Unmarshal(payload, &request) != nil || len(request.Requests) == 0 || len(request.Requests) > maxBatchRequests {
+		return nil, errors.New("invalid_request")
+	}
+	for _, item := range request.Requests {
+		if item.Method != string(libxray.LibXrayMethodImportClientProfiles) &&
+			item.Method != string(libxray.LibXrayMethodConvertXrayJsonToShareLinks) {
+			return nil, errors.New("invalid_request")
+		}
+	}
+	replies := make([]json.RawMessage, len(request.Requests))
+	size := 0
+	for index, item := range request.Requests {
+		raw, err := json.Marshal(map[string]any{"apiVersion": 1, "method": item.Method, "payload": item.Payload})
+		if err != nil {
+			return nil, errors.New("invalid_request")
+		}
+		reply := dispatch(string(raw))
+		// The whole reply must fit one message; the app splits a batch long before this.
+		if size += len(reply.text) + 1; size > maxMessage-64 {
+			return nil, errors.New("response_too_large")
+		}
+		replies[index] = json.RawMessage(reply.text)
+	}
+	return map[string]any{"replies": replies}, nil
+}
+
 func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
 	if runtime.GOOS != "darwin" {
 		return nil, nil, false
 	}
 	switch method {
+	case "batch":
+		data, err := batchRequest(payload)
+		return data, err, true
 	case "fetchResource":
 		var request struct {
 			share.SubscriptionFetchRequest

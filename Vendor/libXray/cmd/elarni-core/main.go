@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	libxray "github.com/xtls/libxray"
@@ -111,6 +112,13 @@ func dispatch(raw string) (result response) {
 		if code == "unsupported_profile" && reply.Error == "unencrypted_server" {
 			code = reply.Error
 		}
+		// Clash and WireGuard refusals keep a fixed category the apps word apart, never the core's text.
+		if request.Method == libxray.LibXrayMethodImportClientProfiles && code == "unsupported_profile" {
+			if category := importFailureCategory(reply.Error); category != "" {
+				result.text = fmt.Sprintf(`{"success":false,"error":%q,"category":%q}`, code, category)
+				return
+			}
+		}
 		if request.Method == libxray.LibXrayMethodPing {
 			// Probe diagnostics contain typed codes and stages, never endpoints.
 			var parsed struct {
@@ -135,6 +143,18 @@ func dispatch(raw string) (result response) {
 		watchLocalProxyPath()
 	}
 	return
+}
+
+// importFailureCategory is the part of an import refusal the Apple app words on its own (SubscriptionStore
+// readImport), read from the core's text as the app reads it from the linked core on iOS.
+func importFailureCategory(detail string) string {
+	switch {
+	case strings.Contains(detail, "Clash"):
+		return "clash"
+	case strings.Contains(detail, "WireGuard"), strings.Contains(detail, "Amnezia"):
+		return "wireguard"
+	}
+	return ""
 }
 
 func nativeResponse(data any, err error) string {
