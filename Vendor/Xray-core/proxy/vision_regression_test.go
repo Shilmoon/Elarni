@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -200,7 +201,8 @@ func TestVisionReaderBatchesBufferedTLSWithoutBlocking(t *testing.T) {
 	}
 
 	// Once input is drained (in.Len() == 0) and steadyBytes >= visionRawInputThreshold,
-	// the next read grows rawInput safely before the underlying TLS read.
+	// only Windows grows rawInput before the underlying TLS read.
+	before := raw.Cap()
 	nextIn := bytes.NewReader(bytes.Repeat([]byte("b"), buf.Size))
 	vr.Reader = &buf.SingleReader{Reader: nextIn}
 	mb3, err := vr.ReadMultiBuffer()
@@ -208,8 +210,12 @@ func TestVisionReaderBatchesBufferedTLSWithoutBlocking(t *testing.T) {
 		t.Fatalf("third ReadMultiBuffer error: %v", err)
 	}
 	buf.ReleaseMulti(mb3)
-	if raw.Cap() < visionRawInputBulkCap {
-		t.Fatalf("rawInput cap = %d, want >= %d after bulk threshold with empty input", raw.Cap(), visionRawInputBulkCap)
+	if runtime.GOOS == "windows" {
+		if raw.Cap() < visionRawInputBulkCap {
+			t.Fatalf("rawInput cap = %d, want >= %d after bulk threshold with empty input", raw.Cap(), visionRawInputBulkCap)
+		}
+	} else if raw.Cap() != before {
+		t.Fatalf("rawInput grew on %s from %d to %d bytes", runtime.GOOS, before, raw.Cap())
 	}
 	if raw.Len() != 24 {
 		t.Fatalf("rawInput contents altered across Grow: len=%d", raw.Len())

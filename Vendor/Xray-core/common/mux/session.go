@@ -239,12 +239,13 @@ type Session struct {
 
 // Close closes all resources associated with this session.
 func (s *Session) Close(locked bool) error {
-	return s.end(locked, false)
+	s.end(locked, false, false)
+	return nil
 }
 
 // Interrupt ends a session whose carrier failed (Elarni): its output is interrupted, not closed.
 func (s *Session) Interrupt(locked bool) {
-	s.end(locked, true)
+	s.end(locked, true, false)
 }
 
 // drainingWriter is an output whose Close or Interrupt waits for what it queued to reach the app (Elarni:
@@ -259,15 +260,10 @@ type drainingWriter interface {
 // goes on to its next frame; the output still ends before s.done wakes the dispatch waiter, and s leaves
 // the manager after both. Other sessions end as in end.
 func (s *Session) endOffReader(interrupted bool) {
-	s.endWith(false, interrupted, true)
+	s.end(false, interrupted, true)
 }
 
-func (s *Session) end(locked, interrupted bool) error {
-	s.endWith(locked, interrupted, false)
-	return nil
-}
-
-func (s *Session) endWith(locked, interrupted, offReader bool) {
+func (s *Session) end(locked, interrupted, offReader bool) {
 	if !locked {
 		s.parent.Lock()
 	}

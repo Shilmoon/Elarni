@@ -198,8 +198,8 @@ type tcpWritePipe struct {
 	mu        sync.Mutex
 	cond      *sync.Cond
 	queue     buf.MultiBuffer
-	queued    int64       // retained buffer capacity currently in queue
-	writing   atomic.Bool // a batch taken from queue is being written; set under mu
+	queued    int64 // retained buffer capacity currently in queue
+	writing   bool  // a batch taken from queue is being written, guarded by mu
 	waitRead  bool
 	waitWrite bool
 	closed    bool
@@ -233,6 +233,7 @@ func (p *tcpWritePipe) run() {
 	defer close(p.done)
 	for {
 		p.mu.Lock()
+		p.writing = false
 		for len(p.queue) == 0 && !p.closed && !p.aborted {
 			p.waitRead = true
 			p.cond.Wait()
@@ -278,13 +279,12 @@ func (p *tcpWritePipe) run() {
 		if p.waitWrite {
 			p.cond.Broadcast()
 		}
-		p.writing.Store(true)
+		p.writing = true
 		p.mu.Unlock()
 
-		err := p.writer.WriteMultiBuffer(batch)
-		p.writing.Store(false)
-		if err != nil {
+		if err := p.writer.WriteMultiBuffer(batch); err != nil {
 			p.mu.Lock()
+			p.writing = false
 			if p.err == nil {
 				p.err = err
 			}
@@ -385,7 +385,7 @@ func (p *tcpWritePipe) pending() bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.queue) > 0 || p.writing.Load()
+	return len(p.queue) > 0 || p.writing
 }
 
 func (p *tcpWritePipe) abort(reset func()) {

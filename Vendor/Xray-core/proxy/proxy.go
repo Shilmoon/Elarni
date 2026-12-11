@@ -273,7 +273,7 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	steady := w.canBatchTLS && !*switchToDirectCopy && !*withinPaddingBuffers && !w.trafficState.needFilter()
 	// Grow rawInput only after bulk transfer starts and only while c.input is empty,
 	// because crypto/tls's input Reader aliases rawInput's backing slice until drained.
-	if steady && !w.rawInputGrown && w.steadyBytes >= visionRawInputThreshold &&
+	if runtime.GOOS == "windows" && steady && !w.rawInputGrown && w.steadyBytes >= visionRawInputThreshold &&
 		w.input != nil && w.input.Len() == 0 && w.rawInput != nil {
 		w.rawInputGrown = true
 		if raw := *w.rawInput; raw != nil && raw.Cap() < visionRawInputBulkCap {
