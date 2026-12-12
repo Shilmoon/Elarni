@@ -541,8 +541,9 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
         try await disconnect()
       }
       // With no tunnel up, the responder tells whether any datagram sent while blocked arrived. Its history
-      // is bounded, oldest out first: one that still lists the datagrams it answered before lost no later one.
-      for (kept, sent) in [(true, answered), (false, datagrams)] {
+      // is bounded, oldest out first: one that after those reads still lists the datagrams it answered before
+      // lost no later one.
+      for (kept, sent) in [(false, datagrams), (true, answered)] {
         for (host, nonce) in sent {
           let query = try await socket(net, host: host)
           defer { query.close() }
