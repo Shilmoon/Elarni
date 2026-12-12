@@ -8,6 +8,7 @@
 //! the core's own resolvers send. It is advisory: what cannot be told is `possible`, never left out.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -65,25 +66,40 @@ impl Sources {
     }
 }
 
-/// The strings of a field that holds one or a list of them; None for anything else.
+/// The strings of a field the core reads as a string list (infra/conf common.go StringList): a
+/// list of them, or one string split at its commas and not trimmed; None for anything else.
 fn strings(value: &Value) -> Option<Vec<&str>> {
     match value {
-        Value::String(text) => Some(vec![text.as_str()]),
+        Value::String(text) => Some(text.split(',').collect()),
         Value::Array(items) => items.iter().map(Value::as_str).collect(),
         _ => None,
     }
 }
 
-/// A rule's networks ("tcp,udp", or a list); None when one is not tcp or udp.
-fn networks(value: &Value) -> Option<BTreeSet<String>> {
-    strings(value)?
-        .iter()
-        .flat_map(|item| item.split(','))
-        .map(|network| {
-            let network = network.trim().to_ascii_lowercase();
-            matches!(network.as_str(), "tcp" | "udp").then_some(network)
-        })
-        .collect()
+/// Which of tcp and udp a rule's networks name, read as the core reads them (infra/conf
+/// common.go NetworkList: as a string list, each in lower case; any other name is no network
+/// a connection has); None when they cannot be read.
+fn networks(value: &Value) -> Option<BTreeSet<&'static str>> {
+    let names = strings(value)?;
+    let named = |network: &&str| names.iter().any(|name| name.eq_ignore_ascii_case(network));
+    Some(["tcp", "udp"].into_iter().filter(named).collect())
+}
+
+/// Whether a rule field makes no condition: null, or an empty list or map (the core makes a
+/// matcher only of a field with items, app/router config.go BuildCondition).
+fn absent(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether site [rule] is read as the core reads it: site_matches trims it, writes it in punycode
+/// and drops a dot after "domain:", which the core keeps (geodata rule_parser.go).
+fn exact_site(rule: &str) -> bool {
+    rule.trim() == rule && rule.is_ascii() && !rule.starts_with("domain:.")
 }
 
 /// A rule's port ranges (53, "53", "1-52,54-65535"); None when they cannot be read.
@@ -131,8 +147,9 @@ struct Query {
 
 /// What the core does to reach a resolver.
 enum Asks<'a> {
-    /// Its queries enter the router from the inbound tag (None: one no rule names).
-    Routed(Option<&'a str>, Query),
+    /// Its queries enter the router from the inbound tag (None: one no rule names), as surely as
+    /// the certainty.
+    Routed(Option<&'a str>, Query, Certainty),
     /// It dials from the device by itself: the system resolver or a "+local" scheme.
     Local,
     /// A form this does not read: possibly Direct.
@@ -156,6 +173,7 @@ fn resolver<'a>(address: &str, port: Option<u16>, inbound: Option<&'a str>) -> O
                 host,
                 port,
             },
+            Certainty::Certain,
         ),
         None => Asks::Unknown,
     };
@@ -181,14 +199,29 @@ fn resolver<'a>(address: &str, port: Option<u16>, inbound: Option<&'a str>) -> O
 struct Rule<'a>(BTreeMap<String, &'a Value>);
 
 impl<'a> Rule<'a> {
+    /// Its fields that make conditions or targets.
     fn new(rule: &'a Value) -> Self {
-        Self(
-            rule.as_object()
-                .into_iter()
-                .flatten()
-                .map(|(key, value)| (key.chars().flat_map(char::to_lowercase).collect(), value))
-                .collect(),
-        )
+        let mut fields: BTreeMap<String, &Value> = rule
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| (key.chars().flat_map(char::to_lowercase).collect(), value))
+            .collect();
+        // "domains" stands in for "domain" when it is not null (infra/conf router.go).
+        if fields.get("domains").is_some_and(|list| !list.is_null()) {
+            fields.remove("domain");
+        }
+        fields.retain(|_, value| !absent(value));
+        Self(fields)
+    }
+
+    /// Its conditions, alike for two rules that take the same.
+    fn conditions(&self) -> String {
+        let target = ["type", "outboundtag", "balancertag", "ruletag"];
+        let conditions: BTreeMap<_, _> = (self.0.iter())
+            .filter(|(key, _)| !target.contains(&key.as_str()))
+            .collect();
+        json!(conditions).to_string()
     }
 
     fn text(&self, key: &str) -> Option<&'a str> {
@@ -202,20 +235,46 @@ impl<'a> Rule<'a> {
         self.0.get("fallback").is_some_and(|value| **value == true)
     }
 
-    /// Whether it may take what enters from [inbound].
-    fn from(&self, inbound: Option<&str>) -> bool {
-        self.0.get("inboundtag").is_none_or(|tags| {
-            inbound.is_some_and(|inbound| strings(tags).is_some_and(|tags| tags.contains(&inbound)))
-        })
+    /// Whether its listeners let it take what enters from [inbound] (an empty tag is none a rule
+    /// names, app/router condition.go InboundTagMatcher); None when they cannot be read.
+    fn from(&self, inbound: Option<&str>) -> Option<bool> {
+        let Some(tags) = self.0.get("inboundtag") else {
+            return Some(true);
+        };
+        let tags = strings(tags)?;
+        Some(inbound.is_some_and(|inbound| !inbound.is_empty() && tags.contains(&inbound)))
     }
 
-    /// Whether it takes every connection of an inbound it is for.
-    fn whole(&self) -> bool {
-        self.0.iter().all(|(key, value)| match key.as_str() {
-            "type" | "outboundtag" | "balancertag" | "ruletag" | "fallback" | "inboundtag" => true,
-            "network" => networks(value).is_some_and(|set| set.len() == 2),
-            _ => false,
-        })
+    /// Whether it takes every connection of an inbound it is for; None when a field cannot be
+    /// read.
+    fn whole(&self) -> Option<bool> {
+        any(self.0.iter().map(|(key, value)| match key.as_str() {
+            "type" | "outboundtag" | "balancertag" | "ruletag" | "fallback" | "inboundtag" => {
+                Some(false)
+            }
+            "network" => networks(value).map(|set| set.len() < 2),
+            "port" => ports(value).map(|_| true),
+            "ip" | "domain" | "domains" | "protocol" | "process" => strings(value).map(|_| true),
+            "attrs" => value.is_object().then_some(true),
+            _ => None,
+        }))
+        .map(|partial| !partial)
+    }
+
+    /// Certain when it surely takes something: each of its network and site lists names a
+    /// network, a site or a list that was read; else possible.
+    fn sure(&self, entries: Lookup) -> Certainty {
+        let anywhere = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let read = |key: &str, item: &str| match key {
+            "ip" => network_rules_take(&[item.to_owned()], anywhere, entries).is_some(),
+            _ => exact_site(item) && site_matches(item, "", entries).is_some(),
+        };
+        let sure = (self.0.iter())
+            .filter(|(key, _)| matches!(key.as_str(), "ip" | "domain" | "domains"))
+            .all(|(key, value)| {
+                strings(value).is_some_and(|items| items.iter().any(|item| read(key, item)))
+            });
+        [Certainty::Possible, Certainty::Certain][usize::from(sure)]
     }
 
     /// Whether it takes [query] entering from [inbound]; None when that cannot be told.
@@ -226,10 +285,10 @@ impl<'a> Rule<'a> {
         as_is: bool,
         entries: Lookup,
     ) -> Option<bool> {
-        if !self.from(inbound) {
-            return Some(false);
+        let mut result = self.from(inbound);
+        if result == Some(false) {
+            return result;
         }
-        let mut result = Some(true);
         for (key, value) in &self.0 {
             let takes = match key.as_str() {
                 "type" | "outboundtag" | "balancertag" | "ruletag" | "fallback" | "inboundtag" => {
@@ -251,9 +310,11 @@ impl<'a> Rule<'a> {
                 },
                 "domain" | "domains" => match &query.host {
                     Target::Name(name) => strings(value).and_then(|rules| {
-                        any(rules
-                            .into_iter()
-                            .map(|rule| site_matches(rule, name, entries)))
+                        any(rules.into_iter().map(|rule| {
+                            exact_site(rule)
+                                .then(|| site_matches(rule, name, entries))
+                                .flatten()
+                        }))
                     }),
                     Target::Address(_) => Some(false),
                 },
@@ -285,40 +346,69 @@ enum Lead<'a> {
     Reenter(&'a str),
 }
 
-/// The outbounds that dial from the device: freedom, through nothing but such freedom. Found from
-/// those without a dialer up, so each is read once however the dialers chain, and a loop of
-/// dialers is not Direct.
-fn direct_outbounds<'a>(outbounds: &BTreeMap<&'a str, &'a Value>) -> BTreeSet<&'a str> {
-    let mut pending: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut dialled: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+/// The inbound tag a loopback outbound re-enters the router with: none is the empty tag
+/// (infra/conf loopback.go); None when it cannot be read.
+fn reentry(outbound: &Value) -> Option<&str> {
+    match &outbound["settings"]["inboundTag"] {
+        Value::Null => Some(""),
+        tag => tag.as_str(),
+    }
+}
+
+/// Where each freedom and loopback outbound leads: a loopback back into the router from its tag
+/// (Some), a freedom where its socket dialer (sockopt's dialerProxy) leads, or from the device
+/// (None) without one. And the freedoms that may also go Direct through another of their
+/// dialers, which serve TLS or a split transport whose settings this does not read.
+type Ends<'a> = (BTreeMap<&'a str, Option<&'a str>>, BTreeSet<&'a str>);
+
+/// The [Ends] of [outbounds]: each is settled once however the dialers chain; a loop of dialers
+/// leads nowhere.
+fn ends<'a>(outbounds: &BTreeMap<&'a str, &'a Value>) -> Ends<'a> {
+    // Each dialer's freedoms, and whether it is their socket dialer.
+    let mut dialled: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
     let mut ready = Vec::new();
     for (tag, outbound) in outbounds {
-        if outbound["protocol"] != "freedom" {
-            continue;
-        }
-        let dialers = outbound_dependencies(outbound);
-        if dialers.is_empty() {
-            ready.push(*tag);
-            continue;
-        }
-        pending.insert(*tag, dialers.len());
-        for dialer in dialers {
-            dialled.entry(dialer).or_default().push(*tag);
+        match outbound["protocol"].as_str() {
+            Some("loopback") => ready.extend(reentry(outbound).map(|next| (*tag, Some(next)))),
+            Some("freedom") => {
+                let socket = outbound
+                    .pointer("/streamSettings/sockopt/dialerProxy")
+                    .and_then(Value::as_str)
+                    .filter(|dialer| !dialer.is_empty());
+                for dialer in outbound_dependencies(outbound) {
+                    let through = (*tag, Some(dialer) == socket);
+                    dialled.entry(dialer).or_default().push(through);
+                }
+                if socket.is_none() {
+                    ready.push((*tag, None));
+                }
+            }
+            _ => {}
         }
     }
-    let mut direct = BTreeSet::new();
-    while let Some(tag) = ready.pop() {
-        direct.insert(tag);
-        for through in dialled.remove(tag).unwrap_or_default() {
-            if let Some(left) = pending.get_mut(through) {
-                *left -= 1;
-                if *left == 0 {
-                    ready.push(through);
-                }
+    let mut ends = BTreeMap::new();
+    while let Some((tag, end)) = ready.pop() {
+        if ends.contains_key(tag) {
+            continue;
+        }
+        ends.insert(tag, end);
+        for &(through, socket) in dialled.get(tag).into_iter().flatten() {
+            if socket {
+                ready.push((through, end));
             }
         }
     }
-    direct
+    // What reaches a settled one through another dialer at least once may go Direct.
+    let mut mixed = BTreeSet::new();
+    let mut ready: Vec<(&str, bool)> = ends.keys().map(|tag| (*tag, false)).collect();
+    while let Some((tag, is_mixed)) = ready.pop() {
+        for &(through, socket) in dialled.get(tag).into_iter().flatten() {
+            if (is_mixed || !socket) && mixed.insert(through) {
+                ready.push((through, true));
+            }
+        }
+    }
+    (ends, mixed)
 }
 
 /// The outbounds [rule] may pick: its outbound, or its balancer's members and fallback, which
@@ -327,6 +417,7 @@ fn picks<'a>(
     rule: &Rule<'a>,
     balancers: &'a Value,
     outbounds: &BTreeMap<&'a str, &'a Value>,
+    (first, watched): (Option<&'a str>, bool),
     members: &mut BTreeMap<&'a str, Vec<&'a str>>,
 ) -> Vec<&'a str> {
     if let Some(tag) = rule.text("outboundtag") {
@@ -352,7 +443,7 @@ fn picks<'a>(
             };
             let selectors = strings(&balancer["selector"]).unwrap_or_default();
             let fallback = balancer["fallbackTag"].as_str();
-            outbounds
+            let mut picks: Vec<&str> = outbounds
                 .keys()
                 .copied()
                 .filter(|tag| {
@@ -361,32 +452,42 @@ fn picks<'a>(
                             .iter()
                             .any(|selector| selector_matches(tag, selector))
                 })
-                .collect()
+                .collect();
+            // Without a fallback, a balancer that picks nothing leaves it to the first outbound
+            // (app/router balancing.go, app/dispatcher default.go): one that selects none, one
+            // that picks by observations, which there may not be (strategy_leastping.go,
+            // strategy_leastload.go), or any one under an observatory ([watched]), which may find
+            // every selected outbound dead (strategy_random.go, balancing.go).
+            let strategy = balancer["strategy"]["type"].as_str().unwrap_or("");
+            let observed = watched
+                || ["leastPing", "leastLoad"]
+                    .iter()
+                    .any(|observed| strategy.eq_ignore_ascii_case(observed));
+            if fallback.is_none_or(str::is_empty) && (picks.is_empty() || observed) {
+                picks.extend(first.filter(|first| !picks.contains(first)));
+            }
+            picks
         })
         .clone()
 }
 
-/// Where a rule that may pick [picks] sends what it takes, each with whether it surely goes there.
-fn leads<'a>(
-    picks: &[&'a str],
-    outbounds: &BTreeMap<&'a str, &'a Value>,
-    direct: &BTreeSet<&'a str>,
-) -> Vec<(Lead<'a>, Certainty)> {
+/// Where a rule that may pick [picks] sends what it takes, each with whether it surely goes there,
+/// by where the outbounds lead ([ends]).
+fn leads<'a>(picks: &[&'a str], (ends, mixed): &Ends<'a>) -> Vec<(Lead<'a>, Certainty)> {
     let sure = |all: bool| [Certainty::Possible, Certainty::Certain][usize::from(all)];
-    let all_direct = picks.iter().all(|tag| direct.contains(tag));
-    picks
-        .iter()
-        .filter_map(|&tag| {
-            if direct.contains(tag) {
-                Some((Lead::Direct(tag), sure(all_direct)))
-            } else if outbounds[tag]["protocol"] == "loopback" {
-                let next = outbounds[tag]["settings"]["inboundTag"].as_str()?;
-                Some((Lead::Reenter(next), sure(picks.len() == 1)))
-            } else {
-                None
-            }
-        })
-        .collect()
+    let all_direct = picks.iter().all(|tag| ends.get(tag) == Some(&None));
+    let mut leads = Vec::new();
+    for &tag in picks {
+        match ends.get(tag) {
+            Some(None) => leads.push((Lead::Direct(tag), sure(all_direct))),
+            Some(Some(next)) => leads.push((Lead::Reenter(next), sure(picks.len() == 1))),
+            None => {}
+        }
+        if mixed.contains(tag) {
+            leads.push((Lead::Direct(tag), Certainty::Possible));
+        }
+    }
+    leads
 }
 
 /// One routing of a config: its main one, or a failover rule set's.
@@ -395,8 +496,14 @@ struct View<'a> {
     rules: Vec<Rule<'a>>,
     /// Where each of `rules` sends what it takes, each with whether it surely goes there.
     leads: Vec<Vec<(Lead<'a>, Certainty)>>,
+    /// Whether each of `rules` surely takes something (Rule::sure).
+    sure: Vec<Certainty>,
     as_is: bool,
     dns: &'a Value,
+    /// A rule set's own settings of DNS outbounds, by tag (rule_sets.rs dnsOutbounds).
+    dns_outbounds: &'a Value,
+    /// What a walk of connections could find, all possible once it is cut short.
+    beyond: BTreeSet<Source>,
     /// Elarni's own Direct outbound, which route model and per-app rules name.
     own_direct: String,
     /// Where Elarni's proxy outbound re-enters a profile's own rules (compile_tunnel).
@@ -408,12 +515,12 @@ struct View<'a> {
 impl<'a> View<'a> {
     fn new(
         config: &'a Value,
-        routing: &'a Value,
-        dns: &'a Value,
+        scope: &'a Value,
         default: Option<&'a Value>,
         (prefix, profile): (&str, bool),
         entries: Lookup<'a>,
     ) -> Self {
+        let (routing, dns) = (&scope["routing"], &scope["dns"]);
         let outbounds: BTreeMap<&str, &Value> = config["outbounds"]
             .as_array()
             .into_iter()
@@ -424,36 +531,69 @@ impl<'a> View<'a> {
             .get(format!("{prefix}proxy").as_str())
             .filter(|outbound| profile && outbound["protocol"] == "loopback")
             .and_then(|outbound| outbound["settings"]["inboundTag"].as_str());
+        // The first rule that matches wins (app/router router.go): one with an earlier rule's
+        // conditions is never reached, unless that is a process rule, which may be skipped
+        // (own_proxy.go guard).
+        let mut taken = BTreeSet::new();
         let rules: Vec<Rule> = routing["rules"]
             .as_array()
             .into_iter()
             .flatten()
             .chain(default)
             .map(Rule::new)
+            .filter(|rule| {
+                let conditions = rule.conditions();
+                if taken.contains(&conditions) {
+                    return false;
+                }
+                if !rule.0.contains_key("process") {
+                    taken.insert(conditions);
+                }
+                true
+            })
             .collect();
         // Read once: a walk meets the same rule and the same dialers many times.
-        let direct = direct_outbounds(&outbounds);
+        let ends = ends(&outbounds);
+        let first = config["outbounds"][0]["tag"].as_str();
+        let watched = !config["observatory"].is_null() || !config["burstObservatory"].is_null();
         let mut members = BTreeMap::new();
         let leads = rules
             .iter()
             .map(|rule| {
-                let picks = picks(rule, &routing["balancers"], &outbounds, &mut members);
-                leads(&picks, &outbounds, &direct)
+                let (balancers, failing) = (&routing["balancers"], (first, watched));
+                let picks = picks(rule, balancers, &outbounds, failing, &mut members);
+                leads(&picks, &ends)
             })
             .collect();
-        Self {
+        let sure = rules.iter().map(|rule| rule.sure(entries)).collect();
+        let mut view = Self {
             rules,
             leads,
+            sure,
             as_is: routing["domainStrategy"]
                 .as_str()
                 .is_none_or(|strategy| strategy.eq_ignore_ascii_case("AsIs")),
             outbounds,
             dns,
+            dns_outbounds: &scope["dnsOutbounds"],
+            beyond: BTreeSet::from([[Source::Rules, Source::ProfileOwn][usize::from(profile)]]),
             own_direct: format!("{prefix}direct"),
             provider_entry,
             profile,
             entries,
+        };
+        for (rule, leads) in view.rules.iter().zip(&view.leads) {
+            for &(lead, _) in leads {
+                if let Lead::Direct(tag) = lead {
+                    let source = view.source(rule, tag).unwrap_or(Source::Rules);
+                    view.beyond.insert(source);
+                    if source == Source::ProfileOwn && rule.fallback() {
+                        view.beyond.insert(Source::DefaultRoute);
+                    }
+                }
+            }
         }
+        view
     }
 
     /// The part of the request [rule], sending to the Direct outbound [tag], comes from; None for
@@ -495,14 +635,22 @@ impl<'a> View<'a> {
             return;
         }
         if seen.len() >= MAX_WALK {
-            let source = [Source::Rules, Source::ProfileOwn][usize::from(self.profile)];
-            return found.add(source, Certainty::Possible);
+            for source in &self.beyond {
+                found.add(*source, Certainty::Possible);
+            }
+            return;
         }
         seen.insert((inbound, reach));
-        for (rule, leads) in self.rules.iter().zip(&self.leads) {
-            if !rule.from(Some(inbound)) {
+        // How surely what enters gets past the rules so far.
+        let mut past = reach;
+        for ((rule, leads), sure) in self.rules.iter().zip(&self.leads).zip(&self.sure) {
+            let from = rule.from(Some(inbound));
+            if from == Some(false) {
                 continue;
             }
+            // A rule whose listeners cannot be read may or may not be for this one.
+            let reach = [Certainty::Possible, past][usize::from(from.is_some())];
+            let reach = reach.min(*sure);
             for &(lead, certainty) in leads {
                 let certainty = reach.min(certainty);
                 match lead {
@@ -523,8 +671,11 @@ impl<'a> View<'a> {
                     Lead::Reenter(next) => self.connections(next, certainty, found, seen),
                 }
             }
-            if rule.whole() {
-                return;
+            // One that may take all of it leaves what follows possible.
+            match (from, rule.whole()) {
+                (Some(true), Some(true)) => return,
+                (_, Some(false)) => {}
+                _ => past = Certainty::Possible,
             }
         }
     }
@@ -590,7 +741,7 @@ impl<'a> View<'a> {
             let own = server["tag"].as_str().filter(|tag| !tag.is_empty());
             asked.extend(resolver(address, port(&server["port"]), own.or(tag)));
         }
-        for outbound in self.outbounds.values() {
+        for (tag, outbound) in &self.outbounds {
             let Some(entry) = outbound
                 .pointer("/streamSettings/sockopt/dialerProxy")
                 .and_then(Value::as_str)
@@ -600,9 +751,26 @@ impl<'a> View<'a> {
             else {
                 continue;
             };
-            let settings = &outbound["settings"];
+            // It sends a query for a name a resolver is for to that one when it is reached by
+            // address, on the network the query came by (app/dns dns.go ServerFor, proxy/dns
+            // dns.go scopedFor): possibly, as a query of that kind is.
+            for server in self.dns["servers"].as_array().into_iter().flatten() {
+                let scoped = !absent(&server["domains"]);
+                let address = server["address"].as_str().filter(|_| scoped).unwrap_or("");
+                if let Some(Asks::Routed(_, mut query, _)) =
+                    resolver(address, port(&server["port"]), None)
+                    && query.network == "udp"
+                    && matches!(query.host, Target::Address(_))
+                {
+                    query.network = "tcp";
+                    asked.push(Asks::Routed(Some(entry), query, Certainty::Possible));
+                }
+            }
+            // A rule set has its own settings for it (rule_sets.rs dnsOutbounds).
+            let own = self.dns_outbounds.get(*tag);
+            let settings = own.unwrap_or(&outbound["settings"]);
             let address = settings["address"].as_str().unwrap_or("");
-            let Some(Asks::Routed(_, udp)) =
+            let Some(Asks::Routed(_, udp, _)) =
                 resolver(address, port(&settings["port"]), Some(entry))
             else {
                 asked.push(Asks::Unknown);
@@ -615,10 +783,10 @@ impl<'a> View<'a> {
                     host: udp.host.clone(),
                     port: udp.port,
                 };
-                asked.push(Asks::Routed(Some(entry), tcp));
+                asked.push(Asks::Routed(Some(entry), tcp, Certainty::Certain));
             }
             if settings["network"].as_str().unwrap_or("") != "tcp" {
-                asked.push(Asks::Routed(Some(entry), udp));
+                asked.push(Asks::Routed(Some(entry), udp, Certainty::Certain));
             }
         }
         asked
@@ -636,18 +804,13 @@ fn views<'a>(
     let sets = config
         .pointer(&format!("/{}/sets", crate::rule_sets::RULE_SETS_KEY))
         .and_then(Value::as_array);
-    std::iter::once((&config["routing"], &config["dns"], Certainty::Certain))
+    std::iter::once((config, Certainty::Certain))
         .chain(
             sets.into_iter()
                 .flatten()
-                .map(|set| (&set["routing"], &set["dns"], Certainty::Possible)),
+                .map(|set| (set, Certainty::Possible)),
         )
-        .map(|(routing, dns, reach)| {
-            (
-                View::new(config, routing, dns, default, owner, entries),
-                reach,
-            )
-        })
+        .map(|(scope, reach)| (View::new(config, scope, default, owner, entries), reach))
         .collect()
 }
 
@@ -672,7 +835,8 @@ pub(crate) fn direct_sources(
         }
         for asks in view.asked() {
             match asks {
-                Asks::Routed(inbound, query) => {
+                Asks::Routed(inbound, query, surely) => {
+                    let reach = reach.min(surely);
                     view.query(inbound, &query, reach, &mut found, &mut BTreeSet::new())
                 }
                 Asks::Local => found.add(Source::Dns, reach),

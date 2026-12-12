@@ -214,7 +214,9 @@ pub unsafe extern "C" fn elarni_request(
     let Ok(mut bytes) = serde_json::to_vec(&response) else {
         return ELARNI_STATUS_PANIC;
     };
-    if bytes.len() > MAX_RESPONSE_BYTES {
+    // Refused without a response, whether this one or the one an operation stands in for is too
+    // large.
+    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE || bytes.len() > MAX_RESPONSE_BYTES {
         return ELARNI_STATUS_RESPONSE_TOO_LARGE;
     }
     output.data = bytes.as_mut_ptr();
@@ -627,32 +629,13 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
         }
         "compileProfile" => match compiled_profile(envelope.payload) {
-            Ok((result, candidates)) => {
-                let mut response = json!({
-                    "schemaVersion": 1, "configUtf8": String::from_utf8_lossy(&result.config),
-                    "endpoints": result.endpoints,
-                });
-                if let Some(failover) = result.failover {
-                    response["failover"] = json!(failover);
-                }
-                // Present whenever candidates were given, so the apps tell "all stand in"
-                // from a compile that does not read candidates.
-                if candidates {
-                    response["failoverLeftOut"] = json!(result.left_out);
-                }
-                (ELARNI_STATUS_OK, response)
-            }
+            Ok((result, candidates)) => (ELARNI_STATUS_OK, profile_response(&result, candidates)),
             Err(refused) => refused,
         },
         "compileOutbound" => match compiled_outbound(envelope.payload) {
-            Ok((config, endpoint_host)) => (
-                ELARNI_STATUS_OK,
-                json!({
-                    "schemaVersion": 1,
-                    "configUtf8": String::from_utf8_lossy(&config),
-                    "endpointHost": endpoint_host
-                }),
-            ),
+            Ok((config, endpoint_host)) => {
+                (ELARNI_STATUS_OK, outbound_response(&config, &endpoint_host))
+            }
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
@@ -661,6 +644,33 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             json!({"error": "unknown operation"}),
         ),
     }
+}
+
+/// What `compileProfile` answers for [result], compiled from a payload that names failover
+/// candidates when [candidates].
+fn profile_response(result: &crate::profile::CompiledProfile, candidates: bool) -> Value {
+    let mut response = json!({
+        "schemaVersion": 1, "configUtf8": String::from_utf8_lossy(&result.config),
+        "endpoints": result.endpoints,
+    });
+    if let Some(failover) = &result.failover {
+        response["failover"] = json!(failover);
+    }
+    // Present whenever candidates were given, so the apps tell "all stand in"
+    // from a compile that does not read candidates.
+    if candidates {
+        response["failoverLeftOut"] = json!(result.left_out);
+    }
+    response
+}
+
+/// What `compileOutbound` answers for [config], compiled for the server at [endpoint_host].
+fn outbound_response(config: &[u8], endpoint_host: &str) -> Value {
+    json!({
+        "schemaVersion": 1,
+        "configUtf8": String::from_utf8_lossy(config),
+        "endpointHost": endpoint_host
+    })
 }
 
 /// `compileProfile`'s payload compiled, with whether it names failover candidates; or the status
@@ -738,15 +748,25 @@ fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
     };
     let profile = payload.get("profile").is_some();
     let compiled = if profile {
-        compiled_profile(payload).map(|(result, _)| (result.config, result.prefix))
+        compiled_profile(payload).map(|(result, candidates)| {
+            let response = profile_response(&result, candidates);
+            (response, result.config, result.prefix)
+        })
     } else {
-        compiled_outbound(payload)
-            .map(|(config, _)| (config, crate::direct_sources::OUTBOUND_PREFIX.to_owned()))
+        compiled_outbound(payload).map(|(config, endpoint_host)| {
+            let response = outbound_response(&config, &endpoint_host);
+            let prefix = crate::direct_sources::OUTBOUND_PREFIX.to_owned();
+            (response, config, prefix)
+        })
     };
-    let (config, prefix) = match compiled {
+    let (response, config, prefix) = match compiled {
         Ok(compiled) => compiled,
         Err(refused) => return refused,
     };
+    // The compile operation's response is refused when it is too large (elarni_request).
+    if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > MAX_RESPONSE_BYTES) {
+        return (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
+    }
     let Ok(config) = serde_json::from_slice::<Value>(&config) else {
         return (
             ELARNI_STATUS_PANIC,
