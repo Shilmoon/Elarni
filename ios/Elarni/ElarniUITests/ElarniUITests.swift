@@ -277,6 +277,34 @@ final class ElarniUITests: XCTestCase {
     XCTAssertEqual(kept.count, 1)
   }
 
+  // With no routing profile yet, a subscription's routing choice offers New profile, whose Save adds one profile that
+  // the choice then lists, without assigning it.
+  @MainActor
+  func testEmptyRoutingChoiceOffersNewProfile() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    XCTAssertTrue(app.buttons["import"].waitForExistence(timeout: 10))
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    app.tabBars.buttons["Subscriptions"].tap()
+    let group = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Local profiles")).firstMatch
+    XCTAssertTrue(group.waitForExistence(timeout: 5))
+    group.tap()
+    let create = app.buttons["subscription.newRoutingProfile"]
+    reveal(create, in: app)
+    create.tap()
+    let save = app.buttons["Save"]
+    XCTAssertTrue(save.waitForExistence(timeout: 5))
+    save.tap()
+    XCTAssertTrue(create.waitForNonExistence(timeout: 10), "the saved profile did not replace New profile")
+    // The choice now offers it and still says the subscription uses none.
+    let choice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Routing profile'")).firstMatch
+    XCTAssertTrue(choice.isEnabled)
+    XCTAssertTrue(choice.label.contains("App default"), choice.label)
+  }
+
   // A lock sends the app to the background and an unlock brings back the same Home. The Simulator has no
   // tunnel, so this covers the app's side; the VPN across a lock needs a signed iPhone build.
   @MainActor

@@ -969,7 +969,10 @@ void main() {
     await pump(tester, profiles: const []);
     expect(find.text('No routing profiles'), findsOneWidget);
     expect(
-      find.text('Use Import to add a routing file, link, or QR code.'),
+      find.text(
+        'Create one with New profile, or use Import to add a routing file, '
+        'link, or QR code.',
+      ),
       findsOneWidget,
     );
     expect(find.byKey(const Key('routing-profile-picker')), findsNothing);

@@ -368,6 +368,7 @@ class RoutingOverview extends StatefulWidget {
     required this.onEditNetworkRoutes,
     required this.onEditApps,
     required this.onEditProfile,
+    this.onNewProfile,
     required this.onAssign,
     required this.explain,
     this.files,
@@ -403,6 +404,9 @@ class RoutingOverview extends StatefulWidget {
   final bool enabled;
   final VoidCallback onEditNetworkRoutes, onEditApps;
   final void Function(RoutingProfile profile, {int section}) onEditProfile;
+
+  /// New profile: an empty draft whose Save adds one more profile.
+  final VoidCallback? onNewProfile;
 
   /// Gives the chosen server's subscription a profile, turning it on when
   /// it is off.
@@ -704,12 +708,15 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           subtitle: subscriptionName == null || _viewing
               ? null
               : l10n.routingForSubscription(subscriptionName!),
-          // A turned-off profile can still be edited before it is turned on.
-          onEdit: shown != null && enabled
+          // A turned-off profile can still be edited before it is turned on;
+          // with none shown, the rules are a new profile's.
+          onEdit: !enabled
+              ? null
+              : shown != null
               ? () => widget.onEditProfile(shown)
-              : null,
+              : widget.onNewProfile,
           editKey: const Key('routing-edit-rules'),
-          showEdit: shown != null,
+          showEdit: shown != null || widget.onNewProfile != null,
           children: _rules(
             context,
             overview,
@@ -1317,7 +1324,18 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           ],
         ),
       ),
+      if (widget.onNewProfile case final create?) ...[
+        const SizedBox(width: 12),
+        _newProfileButton(create),
+      ],
     ],
+  );
+
+  Widget _newProfileButton(VoidCallback create) => OutlinedButton.icon(
+    key: const Key('routing-new-profile'),
+    onPressed: enabled ? create : null,
+    icon: const Icon(CupertinoIcons.add, size: 16),
+    label: Text(l10n.newRoutingProfile),
   );
 
   /// The picker and, for the profile shown, a switch that turns it on or
@@ -1337,6 +1355,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         ),
         _profileMenu(context, shown, act),
       ],
+      if (widget.onNewProfile case final create?)
+        IconButton(
+          key: const Key('routing-new-profile'),
+          tooltip: l10n.newRoutingProfile,
+          onPressed: enabled ? create : null,
+          icon: const Icon(CupertinoIcons.add, size: 19),
+        ),
     ];
     return LayoutBuilder(
       builder: (context, constraints) =>

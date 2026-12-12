@@ -212,6 +212,33 @@ class AndroidUIE2E {
         assertEquals(id, snapshot().assignments.getString(snapshot().sources.single().getString("id")))
     }
 
+    // With no routing profile yet, a subscription's routing choice and Settings > DNS offer New profile. Each saves one
+    // more profile and assigns none; Settings opens it on its DNS.
+    @Test fun emptyRoutingChoicesOfferNewProfile() {
+        call("import", obj("text" to "socks://127.0.0.1:1080#Fixture"))
+        val source = snapshot().sources.single()
+        ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
+        click(source.string("name"))
+        click("New profile")
+        ui.onNodeWithTag("routing-editor").assertExists()
+        saveRoutingEditor()
+        ui.waitUntil(5000) { snapshot().routes.size == 1 }
+        assertEquals("", snapshot().assignments.string(source.string("id")))
+        // Once there is one, the choice offers it instead.
+        ui.onNode(hasText("New profile") and hasClickAction()).assertDoesNotExist()
+
+        call("deleteRouting", obj("id" to snapshot().routes.single().string("id")))
+        call("settings", obj("settings" to obj("profileDNSMode" to "routing")))
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("DNS")
+        click("New profile")
+        ui.onNodeWithTag("routing-editor").assertExists()
+        ui.onNodeWithText("Add address").assertExists()
+        saveRoutingEditor()
+        ui.waitUntil(5000) { snapshot().routes.size == 1 }
+        assertEquals("", snapshot().assignments.string(source.string("id")))
+    }
+
     @Test fun rawRoutingSaveUsesVisibleTextAndRefreshesForm() {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
         clickNewProfile()

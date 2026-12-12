@@ -399,6 +399,15 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return routingSnapshot;
   }
 
+  /// What createRoutingProfile returns; by default the snapshot as it is.
+  Future<RoutingSnapshot> Function(String content)? onCreateRouting;
+
+  @override
+  Future<RoutingSnapshot> createRoutingProfile(String content) async {
+    routingActions.add('create');
+    return onCreateRouting?.call(content) ?? routingSnapshot;
+  }
+
   @override
   Future<RoutingSnapshot> duplicateRoutingProfile(String id) async {
     routingActions.add('duplicate:$id');

@@ -2044,10 +2044,19 @@ final class DesktopCatalog {
     if (byUser) putSource({...current, 'manualRouting': true});
   }
 
-  String? importRouting(String content, {String? provider, String? update}) {
+  /// [asNew] is New profile's save: one more local profile, under a free name
+  /// when another has its name, never replacing or assigning one.
+  String? importRouting(
+    String content, {
+    String? provider,
+    String? update,
+    bool asNew = false,
+  }) {
     final parsed = catalogMap(
       domain('decodeRouting', {'content': content})['import'],
     );
+    if (asNew && (parsed['action'] == 'off' || parsed['activate'] == true))
+      throw desktopError('invalid_profile');
     final target =
         provider ??
         sources
@@ -2064,7 +2073,16 @@ final class DesktopCatalog {
       return null;
     }
     final profile = catalogMap(parsed['profile']);
-    final previous = update != null
+    if (asNew) {
+      final base = display(profile['Name']) ?? 'Routing profile';
+      var name = base;
+      for (var suffix = 2; routes.any((item) => item['name'] == name); suffix++)
+        name = '$base $suffix';
+      profile['Name'] = name;
+    }
+    final previous = asNew
+        ? null
+        : update != null
         ? route(update)
         : provider == null
         ? routes
