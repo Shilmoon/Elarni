@@ -56,4 +56,11 @@ class ThemeAccentTest {
             "orange" to Color(0xFFFFB685), "blue" to Color(0xFFA8C7FF))
         for ((name, color) in expected) assertEquals("$name light inversePrimary", color, lightInversePrimary(name))
     }
+
+    @Test fun disabledTilesTakeTheTextColorAtTheDisabledOpacity() {
+        val text = Palette.text.light
+        val danger = Palette.danger.light
+        assertEquals(danger, tileInk(danger, enabled = true, text = text))
+        assertEquals(text.copy(alpha = Palette.DISABLED_OPACITY), tileInk(danger, enabled = false, text = text))
+    }
 }

@@ -103,18 +103,22 @@ import org.json.JSONObject
     iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp),
     leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
     val alpha = if (enabled) 1f else Palette.DISABLED_OPACITY
+    val text = MaterialTheme.colorScheme.onSurface
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .then(modifier).then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (leading != null) leading() else if (icon.isNotEmpty()) RouteIcon(icon, color = iconColor.copy(alpha = alpha))
+        if (leading != null) leading() else if (icon.isNotEmpty()) RouteIcon(icon, color = tileInk(iconColor, enabled, text))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor.copy(alpha = alpha))
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = tileInk(titleColor, enabled, text))
             if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
             below?.invoke()
         }
         trailing?.invoke()
     }
 }
+/** A tile's own color while it works; a disabled one, an accent or destructive tile too, takes the text color at the
+ * palette's disabled opacity, as on the desktop and iPhone. */
+internal fun tileInk(color: Color, enabled: Boolean, text: Color): Color = if (enabled) color else text.copy(alpha = Palette.DISABLED_OPACITY)
 @Composable fun ActionTile(title: String, icon: String, summary: String = "", enabled: Boolean = true, destructive: Boolean = false,
     modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
     val tint = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary

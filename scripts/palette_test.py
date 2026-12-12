@@ -22,7 +22,7 @@ SYSTEM = r'(?:red|orange|green|blue|gray|grey|yellow|pink|purple|teal|mint|indig
 LITERALS = {
     '.dart': re.compile(r'\bColor\(\s*0x|\bColor\.from(?:ARGB|RGBO)\b|\bColors\.(?!transparent\b)[a-z]'),
     '.swift': re.compile(r'Color\(\s*(?:red|white|hue|hex|displayP3|\.sRGB)\b|UIColor\(\s*(?:red|white|hue|displayP3)\b'
-                         rf'|\b(?:Color|UIColor)\.{SYSTEM}\b|(?:[(:,?=]|\breturn)\s*\.{SYSTEM}\b|\baccentColor\b(?!\s*\()'
+                         rf'|\b(?:Color|UIColor)\.{SYSTEM}\b|(?:[(:,?=]|\breturn)\s*\.{SYSTEM}\b|\.accentColor\b(?!\s*\()'
                          r'|\b0x[0-9a-fA-F]{6}\b'),
     '.kt': re.compile(r'\bColor\(\s*0x|\bColor\.(?!Transparent\b|Unspecified\b|TRANSPARENT\b)[A-Z][A-Za-z]*\b'),
 }
@@ -120,7 +120,8 @@ class PaletteTest(unittest.TestCase):
             '.dart': ['selectedColors.fill', 'Colors.transparent', 'ElarniPalette.danger.of(brightness)',
                       "// Colors.red in a comment", "Text('Color(0xff000000) is a string')"],
             '.swift': ['AppPalette.danger', 'Color.clear', '.foregroundStyle(.secondary)', '.tint(.primary)',
-                       '/* .red */ AppPalette.danger', 'Text("Use .red here")', '#"raw"#', '.accentColor(appTint(name))'],
+                       '/* .red */ AppPalette.danger', 'Text("Use .red here")', '#"raw"#', '.accentColor(appTint(name))',
+                       'let accentColor = appTint(model.preferences.accent)'],
             '.kt': ['Color.Transparent', 'Color.Unspecified', 'android.graphics.Color.TRANSPARENT', 'Palette.onAccent.current',
                     '"Color(0xFF000000)"', "'x'"],
         }
