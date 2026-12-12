@@ -272,7 +272,12 @@ impl<'a> Rule<'a> {
     }
 }
 
+/// How many (inbound, certainty) states one walk of the rules follows before it gives up with
+/// `possible`: a provider's profile may chain loopbacks through balancers without end.
+const MAX_WALK: usize = 64;
+
 /// Where a rule sends what it takes.
+#[derive(Clone, Copy)]
 enum Lead<'a> {
     /// To this Direct outbound.
     Direct(&'a str),
@@ -280,11 +285,116 @@ enum Lead<'a> {
     Reenter(&'a str),
 }
 
+/// The outbounds that dial from the device: freedom, through nothing but such freedom. Found from
+/// those without a dialer up, so each is read once however the dialers chain, and a loop of
+/// dialers is not Direct.
+fn direct_outbounds<'a>(outbounds: &BTreeMap<&'a str, &'a Value>) -> BTreeSet<&'a str> {
+    let mut pending: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut dialled: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut ready = Vec::new();
+    for (tag, outbound) in outbounds {
+        if outbound["protocol"] != "freedom" {
+            continue;
+        }
+        let dialers = outbound_dependencies(outbound);
+        if dialers.is_empty() {
+            ready.push(*tag);
+            continue;
+        }
+        pending.insert(*tag, dialers.len());
+        for dialer in dialers {
+            dialled.entry(dialer).or_default().push(*tag);
+        }
+    }
+    let mut direct = BTreeSet::new();
+    while let Some(tag) = ready.pop() {
+        direct.insert(tag);
+        for through in dialled.remove(tag).unwrap_or_default() {
+            if let Some(left) = pending.get_mut(through) {
+                *left -= 1;
+                if *left == 0 {
+                    ready.push(through);
+                }
+            }
+        }
+    }
+    direct
+}
+
+/// The outbounds [rule] may pick: its outbound, or its balancer's members and fallback, which
+/// [members] keeps for the next rule of that balancer.
+fn picks<'a>(
+    rule: &Rule<'a>,
+    balancers: &'a Value,
+    outbounds: &BTreeMap<&'a str, &'a Value>,
+    members: &mut BTreeMap<&'a str, Vec<&'a str>>,
+) -> Vec<&'a str> {
+    if let Some(tag) = rule.text("outboundtag") {
+        return outbounds
+            .get_key_value(tag)
+            .map(|(tag, _)| *tag)
+            .into_iter()
+            .collect();
+    }
+    let Some(tag) = rule.text("balancertag") else {
+        return Vec::new();
+    };
+    members
+        .entry(tag)
+        .or_insert_with(|| {
+            let Some(balancer) = balancers
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|balancer| balancer["tag"] == tag)
+            else {
+                return Vec::new();
+            };
+            let selectors = strings(&balancer["selector"]).unwrap_or_default();
+            let fallback = balancer["fallbackTag"].as_str();
+            outbounds
+                .keys()
+                .copied()
+                .filter(|tag| {
+                    fallback == Some(*tag)
+                        || selectors
+                            .iter()
+                            .any(|selector| selector_matches(tag, selector))
+                })
+                .collect()
+        })
+        .clone()
+}
+
+/// Where a rule that may pick [picks] sends what it takes, each with whether it surely goes there.
+fn leads<'a>(
+    picks: &[&'a str],
+    outbounds: &BTreeMap<&'a str, &'a Value>,
+    direct: &BTreeSet<&'a str>,
+) -> Vec<(Lead<'a>, Certainty)> {
+    let sure = |all: bool| [Certainty::Possible, Certainty::Certain][usize::from(all)];
+    let all_direct = picks.iter().all(|tag| direct.contains(tag));
+    picks
+        .iter()
+        .filter_map(|&tag| {
+            if direct.contains(tag) {
+                Some((Lead::Direct(tag), sure(all_direct)))
+            } else if outbounds[tag]["protocol"] == "loopback" {
+                let next = outbounds[tag]["settings"]["inboundTag"].as_str()?;
+                Some((Lead::Reenter(next), sure(picks.len() == 1)))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// One routing of a config: its main one, or a failover rule set's.
 struct View<'a> {
     outbounds: BTreeMap<&'a str, &'a Value>,
     rules: Vec<Rule<'a>>,
-    balancers: Vec<&'a Value>,
+    /// Where each of `rules` sends what it takes, each with whether it surely goes there.
+    leads: Vec<Vec<(Lead<'a>, Certainty)>>,
     as_is: bool,
     dns: &'a Value,
     /// Elarni's own Direct outbound, which route model and per-app rules name.
@@ -314,19 +424,26 @@ impl<'a> View<'a> {
             .get(format!("{prefix}proxy").as_str())
             .filter(|outbound| profile && outbound["protocol"] == "loopback")
             .and_then(|outbound| outbound["settings"]["inboundTag"].as_str());
+        let rules: Vec<Rule> = routing["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(default)
+            .map(Rule::new)
+            .collect();
+        // Read once: a walk meets the same rule and the same dialers many times.
+        let direct = direct_outbounds(&outbounds);
+        let mut members = BTreeMap::new();
+        let leads = rules
+            .iter()
+            .map(|rule| {
+                let picks = picks(rule, &routing["balancers"], &outbounds, &mut members);
+                leads(&picks, &outbounds, &direct)
+            })
+            .collect();
         Self {
-            rules: routing["rules"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(default)
-                .map(Rule::new)
-                .collect(),
-            balancers: routing["balancers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .collect(),
+            rules,
+            leads,
             as_is: routing["domainStrategy"]
                 .as_str()
                 .is_none_or(|strategy| strategy.eq_ignore_ascii_case("AsIs")),
@@ -337,69 +454,6 @@ impl<'a> View<'a> {
             profile,
             entries,
         }
-    }
-
-    /// Whether the outbound [tag] dials from the device: freedom, through nothing but freedom.
-    fn direct(&self, tag: &str, depth: usize) -> bool {
-        self.outbounds.get(tag).is_some_and(|outbound| {
-            depth < 16
-                && outbound["protocol"] == "freedom"
-                && outbound_dependencies(outbound)
-                    .into_iter()
-                    .all(|dialer| self.direct(dialer, depth + 1))
-        })
-    }
-
-    /// The outbounds [rule] may pick: its outbound, or its balancer's members and fallback.
-    fn picks(&self, rule: &Rule<'a>) -> Vec<&'a str> {
-        if let Some(tag) = rule.text("outboundtag") {
-            return self
-                .outbounds
-                .get_key_value(tag)
-                .map(|(tag, _)| *tag)
-                .into_iter()
-                .collect();
-        }
-        let Some(balancer) = rule.text("balancertag").and_then(|tag| {
-            self.balancers
-                .iter()
-                .find(|balancer| balancer["tag"] == tag)
-        }) else {
-            return Vec::new();
-        };
-        let selectors = strings(&balancer["selector"]).unwrap_or_default();
-        let fallback = balancer["fallbackTag"].as_str();
-        self.outbounds
-            .keys()
-            .copied()
-            .filter(|tag| {
-                fallback == Some(*tag)
-                    || selectors
-                        .iter()
-                        .any(|selector| selector_matches(tag, selector))
-            })
-            .collect()
-    }
-
-    /// Where [rule] sends what it takes, each with whether it surely goes there.
-    fn leads(&self, rule: &Rule<'a>) -> Vec<(Lead<'a>, Certainty)> {
-        let picks = self.picks(rule);
-        let sure = |all: bool| [Certainty::Possible, Certainty::Certain][usize::from(all)];
-        let all_direct = picks.iter().all(|tag| self.direct(tag, 0));
-        picks
-            .iter()
-            .filter_map(|&tag| {
-                let outbound = self.outbounds[tag];
-                if self.direct(tag, 0) {
-                    Some((Lead::Direct(tag), sure(all_direct)))
-                } else if outbound["protocol"] == "loopback" {
-                    let next = outbound["settings"]["inboundTag"].as_str()?;
-                    Some((Lead::Reenter(next), sure(picks.len() == 1)))
-                } else {
-                    None
-                }
-            })
-            .collect()
     }
 
     /// The part of the request [rule], sending to the Direct outbound [tag], comes from; None for
@@ -437,14 +491,19 @@ impl<'a> View<'a> {
         found: &mut Sources,
         seen: &mut BTreeSet<(&'a str, Certainty)>,
     ) {
-        if !seen.insert((inbound, reach)) {
+        if seen.contains(&(inbound, reach)) {
             return;
         }
-        for rule in &self.rules {
+        if seen.len() >= MAX_WALK {
+            let source = [Source::Rules, Source::ProfileOwn][usize::from(self.profile)];
+            return found.add(source, Certainty::Possible);
+        }
+        seen.insert((inbound, reach));
+        for (rule, leads) in self.rules.iter().zip(&self.leads) {
             if !rule.from(Some(inbound)) {
                 continue;
             }
-            for (lead, certainty) in self.leads(rule) {
+            for &(lead, certainty) in leads {
                 let certainty = reach.min(certainty);
                 match lead {
                     Lead::Direct(tag) => match self.source(rule, tag) {
@@ -477,20 +536,24 @@ impl<'a> View<'a> {
         query: &Query,
         reach: Certainty,
         found: &mut Sources,
-        depth: usize,
+        seen: &mut BTreeSet<(Option<&'a str>, Certainty)>,
     ) {
-        if depth > 16 {
+        // The same inbound reached as surely adds nothing new.
+        if seen.contains(&(inbound, reach)) {
+            return;
+        }
+        if seen.len() >= MAX_WALK {
             return found.add(Source::Dns, Certainty::Possible);
         }
+        seen.insert((inbound, reach));
         // Whether an earlier rule that may take the query sends it somewhere other than Direct:
         // what a later rule does is then unsure too.
         let mut diverted = false;
-        for rule in &self.rules {
+        for (rule, leads) in self.rules.iter().zip(&self.leads) {
             let takes = rule.takes(inbound, query, self.as_is, self.entries);
             if takes == Some(false) {
                 continue;
             }
-            let leads = self.leads(rule);
             let surely_direct = !leads.is_empty()
                 && leads.iter().all(|(lead, certainty)| {
                     matches!(lead, Lead::Direct(_)) && *certainty == Certainty::Certain
@@ -499,11 +562,11 @@ impl<'a> View<'a> {
                 Some(_) if !diverted => reach,
                 _ => Certainty::Possible,
             };
-            for (lead, certainty) in leads {
+            for &(lead, certainty) in leads {
                 match lead {
                     Lead::Direct(_) => found.add(Source::Dns, reach.min(certainty)),
                     Lead::Reenter(next) => {
-                        self.query(Some(next), query, reach.min(certainty), found, depth + 1)
+                        self.query(Some(next), query, reach.min(certainty), found, seen)
                     }
                 }
             }
@@ -609,7 +672,9 @@ pub(crate) fn direct_sources(
         }
         for asks in view.asked() {
             match asks {
-                Asks::Routed(inbound, query) => view.query(inbound, &query, reach, &mut found, 0),
+                Asks::Routed(inbound, query) => {
+                    view.query(inbound, &query, reach, &mut found, &mut BTreeSet::new())
+                }
                 Asks::Local => found.add(Source::Dns, reach),
                 Asks::Unknown => found.add(Source::Dns, Certainty::Possible),
             }
@@ -629,8 +694,8 @@ pub(crate) fn classified(
     let unread = |_: ListKind, _: &str| None::<std::sync::Arc<crate::geodata::GeoEntries>>;
     let mut classified = Vec::new();
     for (view, _) in views(config, None, (prefix, profile), &unread) {
-        for rule in &view.rules {
-            for (lead, _) in view.leads(rule) {
+        for (rule, leads) in view.rules.iter().zip(&view.leads) {
+            for &(lead, _) in leads {
                 if let Lead::Direct(tag) = lead {
                     let text = json!(rule.0);
                     classified.push((text, view.source(rule, tag)));

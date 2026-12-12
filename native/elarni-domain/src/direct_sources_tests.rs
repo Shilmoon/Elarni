@@ -449,3 +449,76 @@ fn every_direct_rule_the_compiler_writes_has_one_source() {
         assert!(seen.contains(&source), "{source:?} not exercised");
     }
 }
+
+/// The sources of a hand-written config, as a provider's profile could compile to.
+fn sources(config: &Value) -> Value {
+    let files = crate::routing_explain::GeoFiles::default();
+    let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
+    crate::direct_sources::direct_sources(config, "elarni-", true, &lists)
+}
+
+#[test]
+fn loopbacks_that_lead_back_to_themselves_end_the_walk() {
+    // Each of the balancer's loopbacks re-enters the rule that picks among them: followed
+    // without memory, a resolver's query would be walked 20^16 times.
+    let looped = |count: usize| {
+        let outbounds: Vec<Value> = (0..count)
+            .map(|index| {
+                json!({"tag": format!("loop-{index}"), "protocol": "loopback",
+                    "settings": {"inboundTag": format!("in-{index}")}})
+            })
+            .chain([freedom("direct")])
+            .collect();
+        json!({"inbounds": [{"tag": "in-0"}], "outbounds": outbounds,
+            "dns": {"servers": ["203.0.113.53"]},
+            "routing": {"balancers": [{"tag": "all", "selector": ["loop-"]}],
+                "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "all"}]}})
+    };
+    // Nothing on the way is Direct, and the whole of it is seen.
+    assert_eq!(sources(&looped(20)), json!([]));
+    // More than a walk follows: what it did not see may be Direct.
+    assert_eq!(
+        sources(&looped(200)),
+        json!([{"id": "dns", "certainty": "possible"},
+            {"id": "profileOwn", "certainty": "possible"}])
+    );
+}
+
+#[test]
+fn a_long_chain_of_dialers_is_read_once() {
+    // Each freedom dials through the next in four ways: asked again for each, the last of a
+    // chain of 40 would be read 4^16 times, and a chain longer than 16 would not be Direct.
+    let chain = |last: Value| {
+        let mut outbounds: Vec<Value> = (0..40)
+            .map(|index| {
+                let next = json!({"dialerProxy": format!("hop-{}", index + 1)});
+                let tls = json!({"echSockopt": next});
+                json!({"tag": format!("hop-{index}"), "protocol": "freedom",
+                    "streamSettings": {"network": "xhttp", "sockopt": next, "tlsSettings": tls,
+                        "xhttpSettings": {"downloadSettings": {"sockopt": next,
+                            "tlsSettings": tls}}}})
+            })
+            .collect();
+        outbounds.push(last);
+        json!({"inbounds": [{"tag": "in"}], "outbounds": outbounds,
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp",
+                "outboundTag": "hop-0"}]}})
+    };
+    assert_eq!(
+        crate::profile::outbound_dependencies(&chain(freedom("hop-40"))["outbounds"][0]).len(),
+        4
+    );
+    assert_eq!(
+        sources(&chain(freedom("hop-40"))),
+        json!([{"id": "profileOwn", "certainty": "certain"}])
+    );
+    // Through a server at the end of the chain none of it dials from the device.
+    assert_eq!(
+        sources(&chain(node("hop-40", "edge.example.com"))),
+        json!([])
+    );
+    // Nor does a chain whose end dials back into it.
+    let back = json!({"tag": "hop-40", "protocol": "freedom",
+        "streamSettings": {"sockopt": {"dialerProxy": "hop-0"}}});
+    assert_eq!(sources(&chain(back)), json!([]));
+}
