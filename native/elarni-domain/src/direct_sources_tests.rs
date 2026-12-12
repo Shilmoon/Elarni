@@ -738,3 +738,101 @@ fn a_compile_too_large_to_answer_is_refused_alike() {
     assert_eq!(call("compileProfile", &payload), refused);
     assert_eq!(call("directSources", &payload), refused);
 }
+
+/// A DNS outbound that sends on to 1.1.1.1, with [dialer] as its socket dialer.
+fn dns_out(tag: &str, dialer: Option<&str>) -> Value {
+    let mut outbound = json!({"tag": tag, "protocol": "dns", "settings": {"address": "1.1.1.1"}});
+    if let Some(dialer) = dialer {
+        outbound["streamSettings"] = json!({"sockopt": {"dialerProxy": dialer}});
+    }
+    outbound
+}
+
+fn loopback(tag: &str, inbound: &str) -> Value {
+    json!({"tag": tag, "protocol": "loopback", "settings": {"inboundTag": inbound}})
+}
+
+#[test]
+fn a_dns_outbound_sends_a_resolvers_names_on_by_its_own_dialer() {
+    let proxy = node("proxy", "edge.example.com");
+    let outbounds = json!([
+        proxy,
+        dns_out("dns-out", Some("hop")),
+        loopback("hop", "hop-in"),
+        freedom("direct")
+    ]);
+    let to = |network: &str| {
+        json!({"inboundTag": ["hop-in"], "network": network,
+        "ip": ["9.9.9.9"], "outboundTag": "direct"})
+    };
+    // To the resolver's address on the network the query came by, from the dialer's listener;
+    // over TCP alone to a tcp:// one. The key is read in any case, as Xray reads it.
+    let own = json!({"address": "9.9.9.9", "domains": ["domain:example.cn"]});
+    let cased = json!({"address": "9.9.9.9", "Domains": ["domain:example.cn"]});
+    let tcp = json!({"address": "tcp://9.9.9.9", "domains": ["domain:example.cn"]});
+    for (server, network, expected) in [
+        (&own, "udp", "dns:possible"),
+        (&own, "tcp", "dns:possible"),
+        (&cased, "udp", "dns:possible"),
+        (&tcp, "tcp", "dns:possible"),
+        (&tcp, "udp", ""),
+    ] {
+        let servers = json!(["1.1.1.1", server]);
+        sees(
+            &hand(outbounds.clone(), json!([to(network)]), servers),
+            expected,
+        );
+    }
+    // A resolver written as its address alone has no names of its own.
+    let config = hand(outbounds, json!([to("udp")]), json!(["1.1.1.1", "9.9.9.9"]));
+    sees(&config, "");
+}
+
+#[test]
+fn a_dns_outbound_that_dials_from_the_device_may_send_direct() {
+    let proxy = node("proxy", "edge.example.com");
+    let with = |dialer: Option<&str>, expected: &str| {
+        let outbounds = json!([proxy, dns_out("dns-out", dialer), freedom("direct")]);
+        sees(&hand(outbounds, json!([]), json!(["1.1.1.1"])), expected);
+    };
+    with(None, "dns:possible");
+    with(Some("direct"), "dns:possible");
+    with(Some("proxy"), "");
+}
+
+#[test]
+fn resolver_queries_are_followed_once_each_and_only_so_many() {
+    // 1,000 DNS outbounds, dialling through [hops] loopbacks with a listener each.
+    let outbounds = |hops: usize| {
+        let mut outbounds = vec![node("proxy", "edge.example.com")];
+        for index in 0..1000 {
+            let hop = format!("hop-{}", index % hops);
+            outbounds.push(dns_out(&format!("dns-{index}"), Some(&hop)));
+        }
+        outbounds.extend(
+            (0..hops).map(|index| loopback(&format!("hop-{index}"), &format!("in-{index}"))),
+        );
+        json!(outbounds)
+    };
+    let servers = |count: usize| -> Vec<Value> {
+        (0..count)
+            .map(|index| {
+                json!({"address": format!("10.1.{}.{}", index / 250, index % 250),
+                "domains": ["domain:example.cn"]})
+            })
+            .collect()
+    };
+    // 2,000 resolvers with names of their own, sent on from 20 listeners over UDP and TCP: 80,000
+    // different queries, and each resolver's own. Past 256 the rest may go anywhere.
+    let config = hand(outbounds(20), json!([]), json!(servers(2000)));
+    assert_eq!(
+        crate::direct_sources::asked(&config, "elarni-", true),
+        [257]
+    );
+    sees(&config, "dns:possible");
+    // The same query of many outbounds is one: 3 resolvers, each asked over UDP and sent on over
+    // both, and what the outbounds send on to 1.1.1.1 over both.
+    let config = hand(outbounds(1), json!([]), json!(servers(3)));
+    assert_eq!(crate::direct_sources::asked(&config, "elarni-", true), [11]);
+    sees(&config, "");
+}

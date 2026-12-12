@@ -139,6 +139,7 @@ fn any(results: impl Iterator<Item = Option<bool>>) -> Option<bool> {
 }
 
 /// One query a resolver of the core sends: its network, destination and port.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct Query {
     network: &'static str,
     host: Target,
@@ -152,8 +153,49 @@ enum Asks<'a> {
     Routed(Option<&'a str>, Query, Certainty),
     /// It dials from the device by itself: the system resolver or a "+local" scheme.
     Local,
-    /// A form this does not read: possibly Direct.
+    /// Possibly Direct: a form this does not read, a DNS outbound that dials from the device, or
+    /// one query more than are followed (MAX_ASKED).
     Unknown,
+}
+
+/// How many different queries of its resolvers one view follows before the rest count as possibly
+/// Direct: a provider's profile may bring resolvers and DNS outbounds without end.
+const MAX_ASKED: usize = 256;
+
+/// What the resolvers of a view send: each query once, as surely as its surest asker.
+#[derive(Default)]
+struct Asked<'a> {
+    routed: BTreeMap<(Option<&'a str>, Query), Certainty>,
+    local: bool,
+    unknown: bool,
+}
+
+impl<'a> Asked<'a> {
+    /// Keeps [asks]; false for a query there is no room for, which leaves the rest unknown.
+    fn add(&mut self, asks: Asks<'a>) -> bool {
+        match asks {
+            Asks::Local => self.local = true,
+            Asks::Unknown => self.unknown = true,
+            Asks::Routed(inbound, query, certainty) => {
+                let key = (inbound, query);
+                if self.routed.len() >= MAX_ASKED && !self.routed.contains_key(&key) {
+                    self.unknown = true;
+                    return false;
+                }
+                let kept = self.routed.entry(key).or_insert(certainty);
+                *kept = (*kept).max(certainty);
+            }
+        }
+        true
+    }
+
+    fn list(self) -> Vec<Asks<'a>> {
+        let routed = |((inbound, query), certainty)| Asks::Routed(inbound, query, certainty);
+        (self.routed.into_iter().map(routed))
+            .chain(self.local.then_some(Asks::Local))
+            .chain(self.unknown.then_some(Asks::Unknown))
+            .collect()
+    }
 }
 
 /// How the core reaches the resolver at [address] (app/dns nameserver.go NewServer); None for
@@ -193,6 +235,25 @@ fn resolver<'a>(address: &str, port: Option<u16>, inbound: Option<&'a str>) -> O
         "tcp" => routed("tcp", host, url.port().unwrap_or(53)),
         _ => Asks::Unknown,
     })
+}
+
+/// Where the resolver at [address] answers plain DNS that a DNS outbound sends on to it (app/dns
+/// nameserver.go plainEndpoint): an IP address on the network the query came by, or the IP host
+/// of a tcp:// URL over TCP; nowhere for any other.
+fn plain(address: &str, port: Option<u16>) -> Vec<Query> {
+    let Some(Asks::Routed(_, query, _)) = resolver(address, port, None) else {
+        return Vec::new();
+    };
+    let tcp = Query {
+        network: "tcp",
+        ..query.clone()
+    };
+    let scheme = address.trim().get(..6).unwrap_or("");
+    match (&query.host, query.network) {
+        (Target::Address(_), "udp") => vec![query, tcp],
+        (Target::Address(_), _) if scheme.eq_ignore_ascii_case("tcp://") => vec![tcp],
+        _ => Vec::new(),
+    }
 }
 
 /// A routing rule with its keys in lower case, as Xray reads them.
@@ -499,6 +560,8 @@ struct View<'a> {
     /// Whether each of `rules` surely takes something (Rule::sure).
     sure: Vec<Certainty>,
     as_is: bool,
+    /// Where the freedom and loopback outbounds lead.
+    ends: Ends<'a>,
     dns: &'a Value,
     /// A rule set's own settings of DNS outbounds, by tag (rule_sets.rs dnsOutbounds).
     dns_outbounds: &'a Value,
@@ -574,6 +637,7 @@ impl<'a> View<'a> {
                 .as_str()
                 .is_none_or(|strategy| strategy.eq_ignore_ascii_case("AsIs")),
             outbounds,
+            ends,
             dns,
             dns_outbounds: &scope["dnsOutbounds"],
             beyond: BTreeSet::from([[Source::Rules, Source::ProfileOwn][usize::from(profile)]]),
@@ -728,42 +792,60 @@ impl<'a> View<'a> {
         }
     }
 
-    /// What the core's resolvers send: each server's queries, and the queries the DNS outbound
-    /// forwards through a loopback into the router (compiler.rs dns_forward_settings).
+    /// What the core's resolvers send, each query once: every server's own, and what a DNS
+    /// outbound sends on by its dialer (compiler.rs dns_forward_settings, proxy/dns dns.go).
     fn asked(&self) -> Vec<Asks<'a>> {
         let tag = self.dns["tag"].as_str().filter(|tag| !tag.is_empty());
-        let mut asked = Vec::new();
+        let mut asked = Asked::default();
+        // Where a DNS outbound sends a query for a resolver's own names (app/dns dns.go ServerFor,
+        // proxy/dns dns.go scopedFor). Which resolver has names is not read: one written with
+        // fields may, under a key in any case.
+        let mut named = BTreeSet::new();
         for server in self.dns["servers"].as_array().into_iter().flatten() {
             let Some(address) = server.as_str().or_else(|| server["address"].as_str()) else {
-                asked.push(Asks::Unknown);
+                asked.add(Asks::Unknown);
                 continue;
             };
+            let port = port(&server["port"]);
             let own = server["tag"].as_str().filter(|tag| !tag.is_empty());
-            asked.extend(resolver(address, port(&server["port"]), own.or(tag)));
+            if let Some(asks) = resolver(address, port, own.or(tag))
+                && !asked.add(asks)
+            {
+                return asked.list();
+            }
+            if server.is_object() {
+                named.extend(plain(address, port));
+            }
         }
         for (tag, outbound) in &self.outbounds {
-            let Some(entry) = outbound
+            if outbound["protocol"] != "dns" {
+                continue;
+            }
+            // What it sends on leaves by its socket dialer, as a freedom's connections do (ends).
+            let dialer = outbound
                 .pointer("/streamSettings/sockopt/dialerProxy")
                 .and_then(Value::as_str)
-                .and_then(|dialer| self.outbounds.get(dialer))
-                .filter(|dialer| outbound["protocol"] == "dns" && dialer["protocol"] == "loopback")
-                .and_then(|dialer| dialer["settings"]["inboundTag"].as_str())
-            else {
+                .filter(|dialer| !dialer.is_empty());
+            let end = match dialer {
+                Some(dialer) => self.ends.0.get(dialer).copied(),
+                None => Some(None),
+            };
+            // From the device, or through a freedom that may dial from it: possibly, as it may
+            // answer every query itself.
+            if end == Some(None) || dialer.is_some_and(|dialer| self.ends.1.contains(dialer)) {
+                asked.add(Asks::Unknown);
+            }
+            let Some(Some(entry)) = end else {
                 continue;
             };
-            // It sends a query for a name a resolver is for to that one when it is reached by
-            // address, on the network the query came by (app/dns dns.go ServerFor, proxy/dns
-            // dns.go scopedFor): possibly, as a query of that kind is.
-            for server in self.dns["servers"].as_array().into_iter().flatten() {
-                let scoped = !absent(&server["domains"]);
-                let address = server["address"].as_str().filter(|_| scoped).unwrap_or("");
-                if let Some(Asks::Routed(_, mut query, _)) =
-                    resolver(address, port(&server["port"]), None)
-                    && query.network == "udp"
-                    && matches!(query.host, Target::Address(_))
-                {
-                    query.network = "tcp";
-                    asked.push(Asks::Routed(Some(entry), query, Certainty::Possible));
+            // A query for a resolver's own names: possibly, as a query of that kind is.
+            for query in &named {
+                if !asked.add(Asks::Routed(
+                    Some(entry),
+                    query.clone(),
+                    Certainty::Possible,
+                )) {
+                    return asked.list();
                 }
             }
             // A rule set has its own settings for it (rule_sets.rs dnsOutbounds).
@@ -773,23 +855,23 @@ impl<'a> View<'a> {
             let Some(Asks::Routed(_, udp, _)) =
                 resolver(address, port(&settings["port"]), Some(entry))
             else {
-                asked.push(Asks::Unknown);
+                asked.add(Asks::Unknown);
                 continue;
             };
             // Without a network each query keeps its own.
-            if settings["network"].as_str().unwrap_or("") != "udp" {
-                let tcp = Query {
-                    network: "tcp",
-                    host: udp.host.clone(),
-                    port: udp.port,
-                };
-                asked.push(Asks::Routed(Some(entry), tcp, Certainty::Certain));
-            }
-            if settings["network"].as_str().unwrap_or("") != "tcp" {
-                asked.push(Asks::Routed(Some(entry), udp, Certainty::Certain));
+            let network = settings["network"].as_str().unwrap_or("");
+            let tcp = Query {
+                network: "tcp",
+                ..udp.clone()
+            };
+            let sent = [(tcp, network != "udp"), (udp, network != "tcp")];
+            for (query, _) in sent.into_iter().filter(|(_, sent)| *sent) {
+                if !asked.add(Asks::Routed(Some(entry), query, Certainty::Certain)) {
+                    return asked.list();
+                }
             }
         }
-        asked
+        asked.list()
     }
 }
 
@@ -868,4 +950,15 @@ pub(crate) fn classified(
         }
     }
     classified
+}
+
+/// How many resolver queries each view of [config] follows.
+#[cfg(test)]
+pub(crate) fn asked(config: &Value, prefix: &str, profile: bool) -> Vec<usize> {
+    let unread = |_: ListKind, _: &str| None::<std::sync::Arc<crate::geodata::GeoEntries>>;
+    let default = config["outbounds"][0]["tag"].as_str().map(fallback_rule);
+    views(config, default.as_ref(), (prefix, profile), &unread)
+        .iter()
+        .map(|(view, _)| view.asked().len())
+        .collect()
 }
