@@ -63,6 +63,37 @@ Map<String, Object?> routingEntriesPayload(GeoFilePaths files, String rule, {int
 Map<String, Object?> routingDescribePayload(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
     {'rule': rule, 'files': files.toMap()};
 
+/// Where the selected server's traffic goes Direct (`directSources` in
+/// `native/elarni-domain/src/direct_sources.rs`), in the domain's order.
+enum DirectSourceId { rules, defaultRoute, dns, perApp, profileOwn }
+
+enum DirectCertainty { certain, possible }
+
+final class DirectSource extends _Value {
+  const DirectSource(this.id, this.certainty);
+  final DirectSourceId id;
+  final DirectCertainty certainty;
+  @override
+  List<Object?> get _props => [id, certainty];
+}
+
+/// The sources of a `directSources` reply (empty: nothing goes Direct), or
+/// null when it is not known: another schemaVersion, an unknown certainty or a
+/// reply that is not one. A source this version does not know is left out.
+List<DirectSource>? decodeDirectSources(Object? reply) {
+  try {
+    final map = _asMap(reply, 'directSources');
+    map.checkSchema('directSources');
+    return [
+      for (final item in map.objs('sources'))
+        if (DirectSourceId.values.asNameMap()[item['id']] case final id?)
+          DirectSource(id, item.en('certainty', DirectCertainty.values)),
+    ];
+  } on FormatException {
+    return null;
+  }
+}
+
 abstract class _Value {
   const _Value();
   List<Object?> get _props;

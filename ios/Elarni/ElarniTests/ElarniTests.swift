@@ -379,6 +379,88 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual((config["dns"] as? [String: Any])?["servers"] as? [String], ["192.0.2.53"])
   }
 
+  // compile's payload moved into compilePayload, which directSources shares: compile still sends the payload it built inline.
+  func testCompileKeepsItsPayloadInCompilePayload() throws {
+    let model = IOSAppModel()
+    let outbound: [String: Any] = ["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]]]
+    var runtime = model.settings.compilerRuntime; runtime["preferredIp"] = "ipv6"
+    let old: [String: Any] = ["outbound": outbound, "socksPort": 10890, "runtime": runtime, "packetBackend": "nativeTun2Proxy",
+      "routes": ["rules": [], "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"]]
+    let text = try XCTUnwrap(RoutingDomainDecoder.request("compileOutbound", payload: old)["configUtf8"] as? String)
+    func sorted(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) }
+    XCTAssertEqual(try sorted(model.compile(outbound, routes: nil, preference: "ipv6", port: 10890)),
+                   try sorted(JSONSerialization.jsonObject(with: Data(text.utf8))))
+    let request = try model.compilePayload(outbound, routes: nil, preference: "ipv6", port: 10890)
+    XCTAssertEqual(request.operation, "compileOutbound")
+    XCTAssertEqual(try sorted(request.payload), try sorted(old))
+  }
+
+  // Another schema or an unknown certainty is "not known"; an unknown source is left out and the order kept.
+  func testDirectSourcesDecodeStrictly() {
+    func decode(_ text: String) -> [DirectSource]? { try? RoutingExplain.decode(Data(text.utf8), as: DirectSourcesData.self).sources }
+    XCTAssertEqual(decode(#"{"schemaVersion":1,"sources":[{"id":"dns","certainty":"possible"},{"id":"later","certainty":"certain"},"# +
+                          #"{"id":"perApp","certainty":"certain"}]}"#),
+                   [DirectSource(id: .dns, certainty: .possible), DirectSource(id: .perApp, certainty: .certain)])
+    XCTAssertEqual(decode(#"{"schemaVersion":1,"sources":[]}"#), [])
+    XCTAssertNil(decode(#"{"schemaVersion":2,"sources":[]}"#))
+    XCTAssertNil(decode(#"{"schemaVersion":1,"sources":[{"id":"rules","certainty":"likely"}]}"#))
+  }
+
+  // directSources answers for the selected server's routing, never one only viewed; one answer is kept, "not known" is nil.
+  func testDirectSourcesFollowTheSelectedServersRouting() async throws {
+    let unopened = await IOSAppModel().directSources()
+    XCTAssertNil(unopened, "a model without a catalog or a selected server answered")
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    for source in model.subscriptions where source.local { try await model.delete(source) }
+    try await model.importInput("socks://127.0.0.1:1080#Direct%20A")
+    try await model.importInput("#hide-url: yes\nsocks://127.0.0.1:1081#Direct%20B")
+    func node(_ name: String) throws -> ServerNode { try XCTUnwrap(model.subscriptions.flatMap(\.nodes).first { $0.name == name }) }
+    let first = try node("Direct A"), second = try node("Direct B")
+    XCTAssertNotEqual(first.subscriptionID, second.subscriptionID)
+    func routing(_ name: String) async throws -> String {
+      try await model.editRouting { _ = try $0.importContent(#"{"Name":"\#(name)","DirectSites":["domain:example.com"],"# +
+        #""RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#, selectedSubscriptionID: nil) }
+      model.reload()
+      return try XCTUnwrap(model.routingProfiles.first { $0.name == name }?.id)
+    }
+    addTeardownBlock { @MainActor in
+      model.routingViewedID = nil
+      for profile in model.routingProfiles where profile.name.hasPrefix("Direct Sources") {
+        try? await model.editRouting { _ = try $0.delete(id: profile.id) }
+      }
+      for source in model.subscriptions where source.nodes.contains(where: { $0.name.hasPrefix("Direct ") }) { try? await model.delete(source) }
+    }
+    let assigned = try await routing("Direct Sources Assigned")
+    try await model.editRouting { _ = try $0.assign(subscriptionID: first.subscriptionID, profileID: assigned) }
+    try await model.select(first)
+    let before = model.directSourcesRequests
+    let ruled = await model.directSources()
+    XCTAssertEqual(ruled?.contains { $0.id == .rules }, true, "\(String(describing: ruled))")
+    let again = await model.directSources()
+    XCTAssertEqual(again, ruled)
+    XCTAssertEqual(model.directSourcesRequests, before + 1, "the same request reached the domain twice")
+    try await model.select(second)
+    let plain = await model.directSources()
+    XCTAssertNotNil(plain)
+    XCTAssertEqual(plain?.contains { $0.id == .rules }, false, "the other server reused the answer")
+    XCTAssertEqual(model.directSourcesRequests, before + 2)
+    // A profile only viewed, or not assigned to the selected server's subscription, changes nothing.
+    model.routingViewedID = try await routing("Direct Sources Viewed")
+    let viewed = await model.directSources()
+    XCTAssertEqual(viewed, plain)
+    XCTAssertEqual(model.directSourcesRequests, before + 2)
+    // A compile the domain refuses, and an inbound login that cannot be read: not known, and not kept.
+    var refused = model.settings; refused.fragmentPackets = "refused"
+    let refusedAnswer = await model.directSources(settings: refused)
+    let refusedAgain = await model.directSources(settings: refused)
+    XCTAssertNil(refusedAnswer); XCTAssertNil(refusedAgain)
+    XCTAssertEqual(model.directSourcesRequests, before + 4)
+    var unreadable = model.settings; unreadable.inboundAuthEnabled = true; unreadable.inboundCredentialRef = "missing.keychain.ref.\(UUID())"
+    let unreadableAnswer = await model.directSources(settings: unreadable)
+    XCTAssertNil(unreadableAnswer)
+  }
+
   // The fingerprint chosen in Settings reaches the extension's plan and the compiled server.
   func testTLSFingerprintSettingReachesThePlanAndTheCompiler() throws {
     var settings = IOSTunnelSettings()

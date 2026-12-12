@@ -752,4 +752,54 @@ void main() {
       throwsA(isA<JsonUnsupportedObjectError>()),
     );
   });
+
+  // directSources decodes strictly: the domain's order kept, an unknown source
+  // left out, and another schema or an unknown certainty is not known (null).
+  test('directSources answers decode strictly', () {
+    expect(
+      decodeDirectSources({
+        'schemaVersion': 1,
+        'sources': [
+          {'id': 'perApp', 'certainty': 'certain'},
+          {'id': 'later', 'certainty': 'certain'},
+          {'id': 'dns', 'certainty': 'possible'},
+        ],
+      }),
+      const [
+        DirectSource(DirectSourceId.perApp, DirectCertainty.certain),
+        DirectSource(DirectSourceId.dns, DirectCertainty.possible),
+      ],
+    );
+    expect(decodeDirectSources({'schemaVersion': 1, 'sources': []}), isEmpty);
+    expect(decodeDirectSources({'schemaVersion': 2, 'sources': []}), isNull);
+    expect(
+      decodeDirectSources({
+        'schemaVersion': 1,
+        'sources': [
+          {'id': 'rules', 'certainty': 'likely'},
+        ],
+      }),
+      isNull,
+    );
+    expect(decodeDirectSources(const <String, Object?>{}), isNull);
+  });
+
+  // Only the Mac asks its channel; Windows and Linux do not offer the answer.
+  test('directSources asks the channel on macOS only', () async {
+    reply = {
+      'schemaVersion': 1,
+      'sources': [
+        {'id': 'rules', 'certainty': 'certain'},
+      ],
+    };
+    expect(await NativeTunnelControl(macOS: true).directSources(), const [
+      DirectSource(DirectSourceId.rules, DirectCertainty.certain),
+    ]);
+    expect(calls.single.method, 'directSources');
+    reply = null;
+    expect(await NativeTunnelControl(macOS: true).directSources(), isNull);
+    calls.clear();
+    expect(await NativeTunnelControl(macOS: false).directSources(), isNull);
+    expect(calls, isEmpty);
+  });
 }
