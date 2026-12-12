@@ -42,6 +42,7 @@ class NativeTest {
         assertSame(catalog, review.catalog)
         assertEquals("r1", review.routeID)
         assertEquals("https://fixture.invalid/geosite.dat", review.url)
+        assertEquals("geofile", review.kind)
         assertEquals(warning.toString(), review.warning.toString())
         try {
             Native.resourceReview(obj("warning" to warning, "file" to "unknown"), catalog, "r1", sources)

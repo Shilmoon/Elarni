@@ -101,7 +101,7 @@ object Native {
     internal fun resourceReview(reply: JSONObject, catalog: Catalog, routeID: String, sources: Map<String, String>): ResourceReview? {
         val warning = reply.optJSONObject("warning") ?: return null
         val url = sources[reply.string("file")] ?: throw AppFailure("invalid_assets")
-        return ResourceReview(catalog, routeID, url, warning)
+        return ResourceReview(catalog, routeID, url, warning, "geofile")
     }
 
     fun call(method: String, payload: JSONObject = JSONObject()): JSONObject =
