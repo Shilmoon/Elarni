@@ -68,7 +68,7 @@ func dispatch(raw string) (result response) {
 	var code string
 	var failover *xray.FailoverSpec
 	switch request.Method {
-	case libxray.LibXrayMethodImportClientProfiles, libxray.LibXrayMethodNormalizeClientInput:
+	case libxray.LibXrayMethodImportClientProfiles, libxray.LibXrayMethodNormalizeClientInput, libxray.LibXrayMethodComposeServer:
 		code = "unsupported_profile"
 	case libxray.LibXrayMethodProfileHostMappings:
 		code = "invalid_profile"

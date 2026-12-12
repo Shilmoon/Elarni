@@ -619,6 +619,12 @@ extension _ProxyCommands on DesktopProxy {
         if (text is! String || text.isEmpty)
           throw desktopError('invalid_request');
         return _native('clientQR', {'text': text});
+      case 'composeServer':
+        return _native('composeServer', {
+          if (args['fields'] case final Map<Object?, Object?> fields)
+            'fields': fields,
+          if (args['text'] case final String text) 'text': text,
+        });
       case 'openTelegramProxy':
         final node = _catalog!.node(args['id']! as String);
         if (node['format'] != 'telegram') throw desktopError('invalid_profile');

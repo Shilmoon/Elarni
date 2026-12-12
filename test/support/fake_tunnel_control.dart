@@ -267,6 +267,29 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     };
   }
 
+  // What New server asked the core to compose, and its answer; by default
+  // a socks link of the typed host and port, or the advanced text as it is.
+  final composedServers = <Map<String, Object?>>[];
+  ({String? text, String? field}) Function(
+    Map<String, Object?>? fields,
+    String? text,
+  )?
+  onComposeServer;
+  @override
+  Future<({String? text, String? field})> composeServer({
+    Map<String, Object?>? fields,
+    String? text,
+  }) async {
+    composedServers.add({'fields': ?fields, 'text': ?text});
+    return onComposeServer?.call(fields, text) ??
+        (
+          text: fields == null
+              ? text
+              : 'socks://${fields['host']}:${fields['port']}#${fields['name']}',
+          field: null,
+        );
+  }
+
   // The texts given a QR code, and the reply: an error is thrown.
   final qrTexts = <String>[];
   Object? qrReply;

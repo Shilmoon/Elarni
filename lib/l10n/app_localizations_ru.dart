@@ -3949,7 +3949,7 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
-  String get serverName => 'Имя сервера';
+  String get serverName => 'Название';
 
   @override
   String get diagnosticsSection => 'Диагностика';
@@ -4906,4 +4906,91 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get newRoutingProfile => 'Новый профиль';
+
+  @override
+  String get newServer => 'Новый сервер';
+
+  @override
+  String get newServerHelp =>
+      'Введите данные своего сервера или сервера, который дал провайдер. Ничего не загружается.';
+
+  @override
+  String get serverFormFields => 'Поля';
+
+  @override
+  String get serverFormAdvanced => 'Дополнительно';
+
+  @override
+  String get serverProtocol => 'Протокол';
+
+  @override
+  String get serverHost => 'Адрес';
+
+  @override
+  String get serverPort => 'Порт';
+
+  @override
+  String get serverUsername => 'Имя пользователя';
+
+  @override
+  String get serverPassword => 'Пароль';
+
+  @override
+  String get serverUuid => 'UUID';
+
+  @override
+  String get serverFlow => 'Flow';
+
+  @override
+  String get serverTransport => 'Транспорт';
+
+  @override
+  String get serverPath => 'Путь';
+
+  @override
+  String get serverHostHeader => 'Заголовок Host';
+
+  @override
+  String get serverServiceName => 'Имя сервиса';
+
+  @override
+  String get serverSecurity => 'Безопасность';
+
+  @override
+  String get serverSni => 'Имя сервера (SNI)';
+
+  @override
+  String get serverFingerprint => 'Отпечаток';
+
+  @override
+  String get serverPublicKey => 'Открытый ключ';
+
+  @override
+  String get serverShortId => 'Short ID';
+
+  @override
+  String get serverCipher => 'Шифр';
+
+  @override
+  String get serverNone => 'Нет';
+
+  @override
+  String get serverConfigLabel => 'Ссылка на сервер или конфигурация Xray';
+
+  @override
+  String get serverFieldRequired => 'Обязательное поле';
+
+  @override
+  String get serverFieldInvalid => 'Проверьте значение';
+
+  @override
+  String get serverPortInvalid => 'Укажите порт от 1 до 65535';
+
+  @override
+  String get serverNotUsable =>
+      'С такими настройками Elarni не может использовать сервер.';
+
+  @override
+  String get serverConfigInvalid =>
+      'Введите одну ссылку на сервер или одну конфигурацию Xray с одним сервером. Ссылку на подписку добавьте через «Ввести адрес подписки».';
 }

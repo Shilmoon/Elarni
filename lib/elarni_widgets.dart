@@ -775,6 +775,7 @@ class ElarniImportButton extends StatelessWidget {
     menuChildren: [
       for (final source in [
         ('url', l10n.enterSubscriptionUrl, CupertinoIcons.link),
+        ('server', l10n.newServer, CupertinoIcons.add),
         ('file', l10n.importFromFile, CupertinoIcons.doc),
         (
           'clipboard',

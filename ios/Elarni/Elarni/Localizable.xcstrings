@@ -2033,6 +2033,16 @@
         }
       }
     },
+    "Check this value" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверьте значение"
+          }
+        }
+      }
+    },
     "Check your subscription in Elarni before it expires." : {
       "localizations" : {
         "ru" : {
@@ -2139,6 +2149,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выберите основной и разрешённые серверы из одной подписки. Для автовыбора нужны как минимум два сервера и цели проверки с разными именами хостов."
+          }
+        }
+      }
+    },
+    "Cipher" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Шифр"
           }
         }
       }
@@ -3422,6 +3442,16 @@
         }
       }
     },
+    "Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Введите одну ссылку на сервер или одну конфигурацию Xray с одним сервером. Ссылку на подписку добавьте через «Ввести адрес подписки»."
+          }
+        }
+      }
+    },
     "Enter subscription URL" : {
       "localizations" : {
         "ru" : {
@@ -3793,6 +3823,16 @@
         }
       }
     },
+    "Fields" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Поля"
+          }
+        }
+      }
+    },
     "File" : {
       "localizations" : {
         "ru" : {
@@ -3803,12 +3843,32 @@
         }
       }
     },
+    "Fingerprint" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отпечаток"
+          }
+        }
+      }
+    },
     "Fixed addresses" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Постоянные адреса"
+          }
+        }
+      }
+    },
+    "Flow" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flow"
           }
         }
       }
@@ -4157,6 +4217,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Главная"
+          }
+        }
+      }
+    },
+    "Host header" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Заголовок Host"
           }
         }
       }
@@ -4983,6 +5053,16 @@
         }
       }
     },
+    "Mode" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Режим"
+          }
+        }
+      }
+    },
     "Model" : {
       "localizations" : {
         "ru" : {
@@ -5245,6 +5325,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Новый профиль"
+          }
+        }
+      }
+    },
+    "New server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Новый сервер"
           }
         }
       }
@@ -5956,6 +6046,16 @@
         }
       }
     },
+    "Path" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Путь"
+          }
+        }
+      }
+    },
     "Physical memory" : {
       "localizations" : {
         "ru" : {
@@ -5982,6 +6082,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Наведите камеру на QR-код конфигурации."
+          }
+        }
+      }
+    },
+    "Port" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Порт"
           }
         }
       }
@@ -6232,6 +6342,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проксировать остальной трафик"
+          }
+        }
+      }
+    },
+    "Public key" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Открытый ключ"
           }
         }
       }
@@ -6736,6 +6856,16 @@
         }
       }
     },
+    "Required" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обязательное поле"
+          }
+        }
+      }
+    },
     "Reset" : {
       "localizations" : {
         "ru" : {
@@ -7236,6 +7366,26 @@
         }
       }
     },
+    "Server link or Xray configuration" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ссылка на сервер или конфигурация Xray"
+          }
+        }
+      }
+    },
+    "Server name (SNI)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имя сервера (SNI)"
+          }
+        }
+      }
+    },
     "Server not answering; moving to a backup" : {
       "localizations" : {
         "ru" : {
@@ -7303,6 +7453,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Серверы не добавлены"
+          }
+        }
+      }
+    },
+    "Service name" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имя сервиса"
           }
         }
       }
@@ -7437,6 +7597,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Общие учётные данные"
+          }
+        }
+      }
+    },
+    "Short ID" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Short ID"
           }
         }
       }
@@ -8367,6 +8537,16 @@
         }
       }
     },
+    "These settings do not make a server Elarni can use." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "С такими настройками Elarni не может использовать сервер."
+          }
+        }
+      }
+    },
     "They are removed from %@." : {
       "localizations" : {
         "ru" : {
@@ -8737,6 +8917,16 @@
         }
       }
     },
+    "Type the details of a server you run or your provider gave you. Nothing is downloaded." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Введите данные своего сервера или сервера, который дал провайдер. Ничего не загружается."
+          }
+        }
+      }
+    },
     "UDP" : {
       "shouldTranslate" : false
     },
@@ -8766,6 +8956,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сеансы UDP, отклонённые из-за лимита"
+          }
+        }
+      }
+    },
+    "UUID" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UUID"
           }
         }
       }
@@ -8866,6 +9066,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Пароль: от 12 до 1024 байт UTF-8. Утерянный пароль не восстановить."
+          }
+        }
+      }
+    },
+    "Use a port from 1 to 65535" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Укажите порт от 1 до 65535"
           }
         }
       }
@@ -8986,6 +9196,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "User agent"
+          }
+        }
+      }
+    },
+    "User name" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имя пользователя"
           }
         }
       }
