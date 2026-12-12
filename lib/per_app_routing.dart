@@ -3624,8 +3624,26 @@ class PerAppSaveBar extends StatelessWidget {
   final bool pinned;
   final EdgeInsetsGeometry padding;
 
+  // Pinned under a page's list, it runs across the pane while its text and
+  // buttons stay in the list's column.
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => !pinned
+      ? _bar(context, padding)
+      : LayoutBuilder(
+          builder: (context, constraints) => _bar(
+            context,
+            padding.add(
+              EdgeInsets.symmetric(
+                horizontal: math.max(
+                  0,
+                  (constraints.maxWidth - elarniPageMaxWidth) / 2,
+                ),
+              ),
+            ),
+          ),
+        );
+
+  Widget _bar(BuildContext context, EdgeInsetsGeometry padding) {
     final scheme = Theme.of(context).colorScheme;
     final warning = statusToneColors(context, StatusTone.warning).$1;
     // At most three lines, so the buttons stay on screen; the full text is

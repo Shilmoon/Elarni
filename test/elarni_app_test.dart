@@ -5054,6 +5054,71 @@ void main() {
     expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
   });
 
+  // An edit in the per-app list of a 1280×800 window, in [locale].
+  Future<void> editPerAppWide(WidgetTester tester, String locale) async {
+    tester.platformDispatcher.localesTestValue = [Locale(locale)];
+    addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+    addTearDown(() => appLocale = const Locale('en'));
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['app.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(MenuItemButton).last);
+    await tester.pumpAndSettle();
+  }
+
+  for (final locale in ['en', 'ru']) {
+    testWidgets('the leave question keeps its buttons in one row ($locale)', (
+      tester,
+    ) async {
+      await editPerAppWide(tester, locale);
+      await tester.tap(find.byKey(const Key('nav-home')));
+      await tester.pumpAndSettle();
+      final [stay, discard, save] = [
+        for (final key in ['stay', 'discard', 'save'])
+          tester.getRect(find.byKey(Key('per-app-leave-$key'))),
+      ];
+      expect(discard.center.dy, closeTo(stay.center.dy, 0.01));
+      expect(save.center.dy, closeTo(stay.center.dy, 0.01));
+      expect(stay.right, lessThan(discard.left));
+      expect(discard.right, lessThan(save.left));
+    });
+  }
+
+  testWidgets('the pinned per-app save bar runs across the pane', (
+    tester,
+  ) async {
+    await editPerAppWide(tester, 'en');
+    final bar = tester.getRect(find.byKey(const Key('per-app-save-bar')));
+    final pane = tester.getRect(
+      find
+          .ancestor(
+            of: find.byKey(const ValueKey('routing-list')),
+            matching: find.byType(Material),
+          )
+          .first,
+    );
+    expect(pane.right, 1280);
+    expect(bar.left, closeTo(pane.left, 0.01));
+    expect(bar.right, closeTo(pane.right, 0.01));
+    // Its text and buttons stay in the list's column.
+    final column = tester.getRect(find.byKey(const Key('per-app-routing-mode')));
+    expect(column.width, lessThan(pane.width - 100));
+    final summary = find.byKey(const Key('per-app-unsaved-summary'));
+    expect(tester.getRect(summary).left, closeTo(column.left, 0.01));
+    final saveButton = find.byKey(const Key('per-app-save'));
+    expect(tester.getRect(saveButton).right, closeTo(column.right, 0.01));
+  });
+
   testWidgets('a narrow window gives the per-app editor the page width', (
     tester,
   ) async {

@@ -169,7 +169,10 @@ ThemeData elarniTheme({
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
       titleTextStyle: titleLarge,
-      constraints: const BoxConstraints(minWidth: 280, maxWidth: 480),
+      constraints: const BoxConstraints(
+        minWidth: 280,
+        maxWidth: elarniDialogMaxWidth,
+      ),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
     menuTheme: MenuThemeData(
@@ -256,6 +259,12 @@ const elarniMonoStyle = TextStyle(
 
 /// Vertical gap between a field or selector label and its control.
 const double elarniFieldLabelGap = 4;
+
+/// The widest a desktop page's list grows, centred in a wider pane.
+const double elarniPageMaxWidth = 920;
+
+/// The widest a dialog grows for its text.
+const double elarniDialogMaxWidth = 480;
 
 /// Shared label text style above desktop fields and selectors: 13, onSurfaceVariant.
 TextStyle elarniFieldLabelStyle(BuildContext context) => TextStyle(

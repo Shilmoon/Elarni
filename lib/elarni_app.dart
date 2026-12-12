@@ -2243,18 +2243,18 @@ class _ElarniHomeState extends State<ElarniHome> {
       Widget? action,
       String? caption,
       ScrollController? controller,
-      // Pinned under the list, as wide as it, on screen at any scroll offset.
+      // Pinned under the list across the pane, on screen at any scroll offset.
       Widget? bottom,
     }) => Material(
       color: Theme.of(context).colorScheme.surfaceContainerLow,
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 920),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: elarniPageMaxWidth),
                 child: ListView(
                   key: ValueKey(key),
                   controller: controller,
@@ -2304,10 +2304,10 @@ class _ElarniHomeState extends State<ElarniHome> {
                   ],
                 ),
               ),
-              ?bottom,
-            ],
+            ),
           ),
-        ),
+          ?bottom,
+        ],
       ),
     );
     // The per-app view pins its save bar under the list; the other Routing
