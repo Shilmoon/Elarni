@@ -90,7 +90,7 @@ if (-not (Test-Path C:\actions-runner\.runner)) {
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
     # As the elarni administrator, so steps get its profile (rustup, caches) and can create symlinks.
     & C:\actions-runner\config.cmd --unattended --url https://github.com/Shilmoon/elarni --token $Token `
-        --name elarni-windows-vm --labels elarni-windows --runasservice --windowslogonaccount '.\elarni' --windowslogonpassword $Password
+        --name elarni-windows-vm --labels elarni-windows,elarni-windows-pr --runasservice --windowslogonaccount '.\elarni' --windowslogonpassword $Password
     if ($LASTEXITCODE) { throw "Runner registration exited $LASTEXITCODE" }
 }
 'Provisioned; the runner service is ' + (Get-Service 'actions.runner.*').Status

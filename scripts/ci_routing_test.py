@@ -3,6 +3,7 @@ their own scripts, read from the workflow files, under bash against a stand-in g
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -18,6 +19,8 @@ GITHUB_TOKEN = 'github-token-value'
 RUNNERS_TOKEN = 'runners-token-value'
 MAC = ['self-hosted', 'elarni-mac']
 WINDOWS = ['self-hosted', 'elarni-windows']
+# The shared pool of pull requests' Windows checks: the VM, and the native runner on the PC that also hosts WSL.
+POOL = ['self-hosted', 'elarni-windows-pr']
 HOSTED_APPLE = {'macos': 'macos-15', 'macos-release': 'macos-15', 'apple': 'macos-26'}
 CODE = ('lib/app.dart',)
 # The runner list in place of the runners, for a reply GitHub refused.
@@ -70,13 +73,18 @@ def runner(name, *labels, status='online', busy=False):
             'labels': [{'name': label} for label in ('self-hosted', *labels)]}
 
 
-def fleet(server='online', wsl='online', windows='online', mac='online', busy=()):
-    """The four self-hosted runners and their labels; "absent" leaves one unregistered."""
+def fleet(server='online', wsl='online', windows='online', mac='online', pc='online', busy=(), unpooled=()):
+    """The five self-hosted runners and their labels; "absent" leaves one unregistered, and the runners named in
+    unpooled lack the label of the pull requests' Windows pool."""
     runners = [runner('elarni-linux-server', 'Linux', 'elarni-linux', 'elarni-linux-docker', status=server),
                runner('elarni-linux-wsl', 'Linux', 'elarni-linux-native', 'elarni-linux', 'elarni-android-windows-host', status=wsl),
-               runner('elarni-windows-vm', 'Windows', 'elarni-windows', status=windows),
-               runner('elarni-mac', 'macOS', 'ARM64', 'elarni-mac', status=mac)]
-    return [dict(entry, busy=entry['name'] in busy) for entry in runners if entry['status'] != 'absent']
+               runner('elarni-windows-vm', 'Windows', 'elarni-windows', 'elarni-windows-pr', status=windows),
+               runner('elarni-mac', 'macOS', 'ARM64', 'elarni-mac', status=mac),
+               # As GitHub lists the runner of the PC's limited Windows account: no default labels.
+               runner('elarni-windows-pc', 'elarni-windows-pc', 'elarni-windows-pr', status=pc)]
+    return [dict(entry, busy=entry['name'] in busy,
+                 labels=[label for label in entry['labels'] if entry['name'] not in unpooled or label['name'] != 'elarni-windows-pr'])
+            for entry in runners if entry['status'] != 'absent']
 
 
 # gh as the steps call it: "api [--paginate] <path> [--jq <filter>]", replying in GitHub's shapes; --jq goes to jq -r.
@@ -171,17 +179,17 @@ class ChangedFilesRouting(WorkflowStep):
                                log=result.stdout + result.stderr)
 
     def test_an_idle_mac_takes_the_three_apple_parts(self):
-        self.assertEqual(self.changes().routes, {'windows': WINDOWS, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
+        self.assertEqual(self.changes().routes, {'windows': POOL, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
 
     def test_a_busy_mac_keeps_swift_ios_and_release_and_leaves_the_macos_checks_to_hosted_runners(self):
         outputs = self.changes(runners=fleet(busy={'elarni-mac'}))
-        self.assertEqual(outputs.routes, {'windows': WINDOWS, 'macos': 'macos-15', 'macos-release': MAC, 'apple': MAC})
+        self.assertEqual(outputs.routes, {'windows': POOL, 'macos': 'macos-15', 'macos-release': MAC, 'apple': MAC})
         self.assertIn('elarni-mac: busy', outputs.log)
 
     def test_an_offline_or_unregistered_mac_sends_every_apple_part_to_hosted_runners(self):
         for status in ('offline', 'absent'):
             with self.subTest(status):
-                self.assertEqual(self.changes(runners=fleet(mac=status)).routes, {'windows': WINDOWS, **HOSTED_APPLE})
+                self.assertEqual(self.changes(runners=fleet(mac=status)).routes, {'windows': POOL, **HOSTED_APPLE})
 
     def test_without_a_runner_list_every_job_keeps_its_fallback(self):
         refused, untokened = self.changes(event='push', runners=REFUSED), self.changes(event='push', token='')
@@ -238,10 +246,39 @@ class ChangedFilesRouting(WorkflowStep):
         busy = fleet(busy={'elarni-mac'})
         for files, expected in ((('ios/Elarni/Elarni/Info.plist',), {'macos': 'macos-15', 'apple': MAC}),
                                 (('macos/Runner/AppDelegate.swift',), {'macos': 'macos-15', 'macos-release': MAC, 'apple': MAC}),
-                                (('windows/runner/main.cpp',), {'windows': WINDOWS}),
+                                (('windows/runner/main.cpp',), {'windows': POOL}),
                                 (('android/app/build.gradle.kts',), {})):
             with self.subTest(files[0]):
                 self.assertEqual(self.changes(files=files, runners=busy).routes, expected)
+
+    def test_a_pull_request_shares_the_windows_pool_while_the_pc_is_online_and_wsl_idle(self):
+        # A busy worker stays in the pool: the job takes whichever frees first. The VM needs only the pool label.
+        for runners in (fleet(), fleet(busy={'elarni-windows-pc'}), fleet(busy={'elarni-windows-vm'}),
+                        fleet(busy={'elarni-windows-pc', 'elarni-windows-vm', 'elarni-mac'}), fleet(windows='offline')):
+            with self.subTest(runners=[(r['name'], r['status'], r['busy']) for r in runners]):
+                outputs = self.changes(runners=runners)
+                self.assertEqual(outputs.routes['windows'], POOL)
+                self.assertIn('elarni-windows-pr', outputs.log)
+
+    def test_otherwise_windows_keeps_the_vm(self):
+        for case, runners in (('busy WSL', fleet(busy={'elarni-linux-wsl'})), ('offline WSL', fleet(wsl='offline')),
+                              ('unregistered WSL', fleet(wsl='absent')), ('offline PC', fleet(pc='offline')),
+                              ('unregistered PC', fleet(pc='absent')), ('PC outside the pool', fleet(unpooled={'elarni-windows-pc'})),
+                              ('VM outside the pool', fleet(unpooled={'elarni-windows-vm'})), ('unregistered VM', fleet(windows='absent')),
+                              ('no runner list', REFUSED)):
+            with self.subTest(case):
+                self.assertEqual(self.changes(runners=runners).routes['windows'], WINDOWS)
+        self.assertEqual(self.changes(token='').routes['windows'], WINDOWS)
+        for event in ('push', 'workflow_dispatch'):
+            with self.subTest(event):
+                self.assertEqual(self.changes(event=event, runners=fleet(busy={'elarni-windows-vm'})).routes['windows'], WINDOWS)
+
+    def test_main_and_manual_emulators_leave_a_busy_windows_pc_to_the_server(self):
+        for event in ('push', 'workflow_dispatch'):
+            for runners, expected in ((fleet(busy={'elarni-windows-pc'}), 'false'), (fleet(), 'true'),
+                                      (fleet(pc='offline'), 'true'), (fleet(pc='absent'), 'true')):
+                with self.subTest(event=event, pc=[(r['status'], r['busy']) for r in runners if r['name'] == 'elarni-windows-pc']):
+                    self.assertEqual(self.changes(event=event, runners=runners).pc_emulators, expected)
 
     def test_server_cores_stay_on_hosted_runners(self):
         for runners in (fleet(), fleet(busy={'elarni-mac'})):
@@ -261,13 +298,14 @@ class RunnerHealth(WorkflowStep):
         return result.returncode, result.stdout + result.stderr, calls
 
     def test_every_runner_online_passes_even_while_busy(self):
-        code, log, _ = self.health(fleet(busy={'elarni-mac', 'elarni-linux-wsl'}))
+        code, log, _ = self.health(fleet(busy={'elarni-mac', 'elarni-linux-wsl', 'elarni-windows-pc'}))
         self.assertEqual(code, 0, log)
         self.assertNotIn('::error::', log)
 
     def test_an_offline_or_missing_runner_fails_naming_it(self):
         for runners, affected in ((fleet(mac='offline'), {'elarni-mac'}), (fleet(wsl='absent'), {'elarni-linux-wsl'}),
                                   (fleet(server='offline'), {'elarni-linux-server'}), (fleet(windows='absent'), {'elarni-windows-vm'}),
+                                  (fleet(pc='offline'), {'elarni-windows-pc'}), (fleet(pc='absent'), {'elarni-windows-pc'}),
                                   (fleet(mac='offline', wsl='offline'), {'elarni-mac', 'elarni-linux-wsl'})):
             with self.subTest(affected=sorted(affected)):
                 code, log, _ = self.health(runners)
@@ -281,6 +319,53 @@ class RunnerHealth(WorkflowStep):
         self.assertIn('RUNNER_HEALTH_TOKEN', log)
         code, log, _ = self.health(REFUSED)
         self.assertNotEqual(code, 0, log)
+
+
+def job_steps(workflow, job):
+    """The steps of a workflow job, each as {key: value} of its one-line keys (name, if, run and the like)."""
+    lines = (WORKFLOWS / workflow).read_text().splitlines()
+    body = block(lines, lines.index(f'  {job}:'), 2)
+    found = []
+    for line in block(body, body.index('    steps:'), 4):
+        if line.startswith('      - '):
+            found.append({})
+            line = ' ' * 8 + line[8:]
+        if indent(line) == 8 and ':' in line and not line.lstrip().startswith('#'):
+            key, value = line.strip().split(':', 1)
+            found[-1][key] = value.strip()
+    return found
+
+
+def holds(expression, **runner):
+    """A step's if: expression of runner.* and string comparisons under && and ||, for the runner context given."""
+    python = []
+    for token in re.findall(r"runner\.\w+|'[^']*'|==|!=|&&|\|\||[()]|\S+", expression):
+        if token.startswith('runner.'):
+            python.append(repr(runner[token.split('.', 1)[1]].lower()))  # GitHub compares strings ignoring case
+        elif token.startswith("'"):
+            python.append(repr(token[1:-1].lower()))
+        elif token in ('==', '!=', '(', ')', '&&', '||'):
+            python.append({'&&': 'and', '||': 'or'}.get(token, token))
+        else:
+            raise AssertionError(f'{token!r} in {expression!r}')
+    return eval(' '.join(python), {'__builtins__': {}})
+
+
+class DiskCleanup(unittest.TestCase):
+    """The checks job trims a self-hosted runner's caches by the policy of its machine."""
+
+    def cleanup(self, environment='self-hosted', **runner):
+        return [entry['run'] for entry in job_steps('checks.yml', 'checks') if 'free-runner-disk' in entry.get('run', '')
+                and holds(entry.get('if', "'1' == '1'"), environment=environment, **runner)]
+
+    def test_each_machine_keeps_its_own_reserve_and_temporary_folder(self):
+        self.assertEqual(self.cleanup(name='elarni-windows-vm', os='Windows'), ['python scripts/free-runner-disk --below 8'])
+        # The owner's PC: only the job's own temporary folder, and a larger reserve for the owner, WSL and the emulators.
+        self.assertEqual(self.cleanup(name='elarni-windows-pc', os='Windows'),
+                         ['python scripts/free-runner-disk --below 30 --temp "$RUNNER_TEMP"'])
+        self.assertEqual(self.cleanup(name='elarni-mac', os='macOS'), ['python3 scripts/free-runner-disk --below 15 --temp "$RUNNER_TEMP"'])
+        for os_name in ('Windows', 'macOS', 'Linux'):
+            self.assertEqual(self.cleanup(environment='github-hosted', name='GitHub Actions 1', os=os_name), [])
 
 
 if __name__ == '__main__':

@@ -21,14 +21,15 @@ A pull request that changes only one platform's own folder (`android/`, `ios/`, 
 `scripts/check-changed`. Any other code runs every job, and so does every commit on `main`.
 
 CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` from one list of the
-online runners, busy or idle (read with the `RUNNER_HEALTH_TOKEN` secret; without it, or when the list cannot
+runners, idle, busy or offline (read with the `RUNNER_HEALTH_TOKEN` secret; without it, or when the list cannot
 be read, each job takes its fallback runner):
 
 | Runner | Labels | Takes |
 |---|---|---|
 | Linux server | `elarni-linux`, `elarni-linux-docker` | Linux checks in the Docker container when the WSL runner is busy; always the Linux and Android release builds and, on `main` and manual runs, the Android emulators (API 30 alone when the PC takes API 36) |
-| WSL on the LAN PC | `elarni-linux-native`, `elarni-android-windows-host` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`). When idle on `main` and manual runs, with the second label: the API 36 Android emulators, which run on its Windows host (`ELARNI_ANDROID_WINDOWS_SDK`, `ANDROID_HOME` and `JAVA_HOME`, a JDK 17, in its `.env`; see `android/README.md`). Removing the label sends them back to the server |
-| Windows VM on the server | `elarni-windows` | Windows checks and release |
+| WSL on the LAN PC | `elarni-linux-native`, `elarni-android-windows-host` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`). When idle on `main` and manual runs, with the second label, and while the PC's Windows runner is not busy: the API 36 Android emulators, which run on its Windows host (`ELARNI_ANDROID_WINDOWS_SDK`, `ANDROID_HOME` and `JAVA_HOME`, a JDK 17, in its `.env`; see `android/README.md`). Removing the label sends them back to the server |
+| Windows VM on the server | `elarni-windows`, `elarni-windows-pr` | Windows checks and release; those of a pull request go to the pool (`elarni-windows-pr`) it shares with the PC's Windows runner when that one may take them |
+| Windows on the LAN PC | `elarni-windows-pc`, `elarni-windows-pr` | a pull request's Windows checks and release, through the pool, while it is online (busy or not), the WSL runner is idle and the VM carries the pool label; whichever of the two frees first takes them. Never `main` or manual runs, forks or server cores. It runs as a limited local account of its own; its jobs trim only their own temporary folder and keep 30 GB free (the VM: 8) |
 | The owner's Mac | `elarni-mac` | while online, busy or not: the Swift and iPhone part (with the iPhone UI tests on `main` and manual runs) and the macOS release build, queued behind its current job; the macOS checks only when idle, else a hosted runner. Offline or unregistered: hosted macOS runners take all three |
 
 Pull requests from forks, and runs with the repository variable `ELARNI_HOSTED=true`, use only GitHub-hosted
@@ -37,8 +38,9 @@ The runner list is a snapshot taken as the run starts: a job waits for the runne
 frees first, and no runner is reserved. A job queued for a runner that went offline waits until it is back
 (`scripts/ci-wait` exits with code 3); to move it, cancel the run and re-run all its jobs, which reads the list
 again (set `ELARNI_HOSTED=true` first if the runner still shows online). Queued jobs never move by themselves.
-`runner-health.yml` fails every hour while `elarni-linux-server`, `elarni-windows-vm`, `elarni-linux-wsl` or
-`elarni-mac` is offline or unregistered, naming them; a busy runner counts as online.
+Runs that start together see the same list, so the PC's Windows jobs and its API 36 emulators can still overlap.
+`runner-health.yml` fails every hour while `elarni-linux-server`, `elarni-windows-vm`, `elarni-linux-wsl`,
+`elarni-mac` or `elarni-windows-pc` is offline or unregistered, naming them; a busy runner counts as online.
 The iPhone UI tests and the Flutter tests on macOS run on `main` and manual runs, not on pull requests.
 
 ## Host checks

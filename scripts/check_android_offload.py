@@ -3,10 +3,10 @@
 A check-android run started on its own, with --avd and no --serial, runs in the server's Linux container
 (scripts/check-linux-container --host $ELARNI_LINUX_HOST, with the x86_64 twins of the Mac's AVDs, as CI does) when
 every check slot on this machine is taken by another run and CI does not work on the server: the repository's
-self-hosted runners on that server (the Linux one and the Windows VM; not the Mac's or the one in WSL) are idle and no
-queued or running job waits for one. Jobs on GitHub's hosted runners (CodeQL, macOS) do not count. Otherwise, or with ELARNI_ANDROID_OFFLOAD=0, it
-waits for a slot here as before. CI has priority: a self-hosted job that starts meanwhile stops the offloaded
-container, and the run falls back to this machine.
+self-hosted runners on that server (the Linux one and the Windows VM; not the Mac's, nor the one in WSL or the native
+Windows one on the LAN PC) are idle and no queued job could go to one, nor runs on one. Jobs on GitHub's hosted runners
+(CodeQL, macOS) do not count. Otherwise, or with ELARNI_ANDROID_OFFLOAD=0, it waits for a slot here as before. CI has
+priority: a self-hosted job that starts meanwhile stops the offloaded container, and the run falls back to this machine.
 """
 import json
 import os
@@ -51,16 +51,21 @@ def gh_json(run, *args):
         raise Unknown(f'gh printed no JSON: {error}') from error
 
 
-# Labels of the self-hosted runners that are not on the server (the Mac's, and the one in WSL on the LAN PC), and of
-# the jobs only they take: their work leaves the server free. A job labelled only elarni-linux may go to the server.
-OFF_SERVER = {'elarni-mac', 'elarni-linux-native', 'elarni-android-windows-host'}
+# Labels of the self-hosted runners that are not on the server (the Mac's, and the one in WSL and the native Windows one
+# on the LAN PC), and of the jobs only they take: their work leaves the server free. A job labelled only elarni-linux, or
+# elarni-windows-pr (the VM and the PC's Windows runner), may go to the server until a runner off it has taken it.
+OFF_SERVER = {'elarni-mac', 'elarni-linux-native', 'elarni-android-windows-host', 'elarni-windows-pc'}
 
 
 def ci_on_server(run=subprocess.run):
     """What CI does on the server: busy self-hosted runners, or else active self-hosted jobs; raises Unknown."""
     try:
-        runners = [runner for runner in gh_json(run, 'api', f'repos/{REPO}/actions/runners')['runners']
-                   if not OFF_SERVER & {label['name'] for label in runner.get('labels') or ()}]
+        runners, elsewhere = [], set()
+        for runner in gh_json(run, 'api', f'repos/{REPO}/actions/runners')['runners']:
+            if OFF_SERVER & {label['name'] for label in runner.get('labels') or ()}:
+                elsewhere.add(runner['name'])
+            else:
+                runners.append(runner)
         busy = [f"runner {runner['name']} is busy" for runner in runners if runner.get('busy')]
         if busy:
             return busy
@@ -73,7 +78,7 @@ def ci_on_server(run=subprocess.run):
             jobs = gh_json(run, 'api', f"repos/{REPO}/actions/runs/{entry['databaseId']}/jobs?per_page=100")['jobs']
             waiting += [f"{entry.get('workflowName')} run {entry['databaseId']} job {job.get('name')} ({job['status']})"
                         for job in jobs if job.get('status') in ACTIVE and 'self-hosted' in (job.get('labels') or [])
-                        and not OFF_SERVER & set(job.get('labels') or ())]
+                        and not OFF_SERVER & set(job.get('labels') or ()) and job.get('runner_name') not in elsewhere]
         return waiting
     except (KeyError, TypeError, AttributeError) as error:
         raise Unknown(f'unexpected reply from GitHub: {error!r}') from error

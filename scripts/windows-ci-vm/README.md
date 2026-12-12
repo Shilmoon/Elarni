@@ -1,6 +1,7 @@
 # CI Windows VM
 
-CI's Windows jobs run on a self-hosted runner (`elarni-windows`) in a Windows Server 2022
+CI's Windows jobs run on a self-hosted runner (`elarni-windows`; pull requests' also through the pool label
+`elarni-windows-pr`, see `docs/TESTING.md`) in a Windows Server 2022
 evaluation VM on the Linux server, through [dockur/windows](https://github.com/dockur/windows) over KVM.
 The VM gets 8 cores and 8 GB, which ballooning returns under host memory pressure; its disk
 (96 GB, sparse) and the server-side state live in `~/elarni-windows`.
