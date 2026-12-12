@@ -257,7 +257,10 @@ void main() {
   ) async {
     final semantics = tester.ensureSemantics();
     final control = _StyleControl()
-      ..settings = const TunnelSettings(connectOnUntrustedWiFi: true);
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        connectOnUntrustedWiFi: true,
+      );
     await _mount(tester, control);
 
     await openSettings(tester);

@@ -903,3 +903,67 @@ func TestCopyAssetFileRejectsLinkTargetMismatch(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareRefetchesChangedURLWithoutValidatorsOnRuleEditOrOtherFileRefresh(t *testing.T) {
+	root := t.TempDir()
+	ipA := testIP("US", []byte{198, 0, 2, 0}, 24)
+	ipB := testIP("US", []byte{203, 0, 113, 0}, 24)
+	ipC := testIP("US", []byte{192, 0, 2, 0}, 24)
+	siteA := testSite(testSiteEntry("TEST", "example.com"), testSiteEntry("OTHER", "other.example"))
+	payloads := map[string][]byte{
+		"https://a.invalid/geoip.dat":   ipA,
+		"https://b.invalid/geoip.dat":   ipB,
+		"https://c.invalid/geoip.dat":   ipC,
+		"https://a.invalid/geosite.dat": siteA,
+	}
+	var fetched []string
+	fetch := bodies(func(url string) ([]byte, error) {
+		fetched = append(fetched, url)
+		return payloads[url], nil
+	})
+	req := PrepareRequest{
+		Files:     map[string]string{"geoip": "https://a.invalid/geoip.dat", "geosite": "https://a.invalid/geosite.dat"},
+		Selectors: []string{"geoip:us", "geosite:test"},
+		Reduce:    true,
+	}
+	first, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, wantURL := range req.Files {
+		src, ok := readAssetSourceFile(filepath.Join(root, first.AssetRevision, name+".source.json"))
+		if !ok || src.URL != wantURL {
+			t.Fatalf("%s.source.json = %+v (ok=%v), want url=%q", name, src, ok, wantURL)
+		}
+	}
+
+	// Rule edit (Refresh: false) with a changed geoip URL must fetch the new URL instead of copying ipA.
+	fetched = nil
+	req.Previous, req.Refresh, req.Selectors = first.AssetRevision, false, []string{"geoip:us", "geosite:other"}
+	req.Files["geoip"] = "https://b.invalid/geoip.dat"
+	second, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fetched, []string{"https://b.invalid/geoip.dat"}) {
+		t.Fatalf("rule edit fetched %v, want only new geoip URL", fetched)
+	}
+	if body, err := os.ReadFile(filepath.Join(root, second.AssetRevision, "geoip.original.dat")); err != nil || !bytes.Equal(body, ipB) {
+		t.Fatalf("rule edit copied stale geoip original (err=%v)", err)
+	}
+
+	// Single-file refresh of geosite with a changed geoip URL must also fetch the new geoip URL.
+	fetched = nil
+	req.Previous, req.Refresh, req.File = second.AssetRevision, true, "geosite"
+	req.Files["geoip"] = "https://c.invalid/geoip.dat"
+	third, err := Prepare(context.Background(), root, req, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fetched, []string{"https://c.invalid/geoip.dat", "https://a.invalid/geosite.dat"}) {
+		t.Fatalf("other-file refresh fetched %v, want new geoip and refreshed geosite", fetched)
+	}
+	if body, err := os.ReadFile(filepath.Join(root, third.AssetRevision, "geoip.original.dat")); err != nil || !bytes.Equal(body, ipC) {
+		t.Fatalf("other-file refresh copied stale geoip original (err=%v)", err)
+	}
+}

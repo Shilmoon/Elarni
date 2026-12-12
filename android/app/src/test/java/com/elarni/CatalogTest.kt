@@ -416,4 +416,109 @@ class CatalogTest {
         val disabledErr = runCatching { forbidden.replaceNodeConfig("hidden-1", "{}") }.exceptionOrNull() as? AppFailure
         assertEquals("sharing_disabled", disabledErr?.code)
     }
+
+    @Test fun chainedTargetsMatchesFourPathSpecAndNamesAffectedApps() {
+        fun server(id: String, stream: JSONObject) = obj("id" to id, "format" to "xrayProfile",
+            "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless", "streamSettings" to stream)))))
+        val nodes = listOf(
+            server("null-d", obj("sockopt" to obj("dialerProxy" to JSONObject.NULL))),
+            server("empty-d", obj("sockopt" to obj("dialerProxy" to ""))),
+            server("nonstring-d", obj("sockopt" to obj("dialerProxy" to 1))),
+            server("mixed-invalid", obj("sockopt" to obj("dialerProxy" to "hop"), "tlsSettings" to obj("echSockopt" to obj("dialerProxy" to 1)))),
+            server("direct-c", obj("sockopt" to obj("dialerProxy" to "hop"))),
+            server("ech-c", obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "hop")))),
+            server("xhttp-c", obj("network" to "xhttp", "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop")))))),
+            server("xhttp-pen", obj("network" to "xhttp", "sockopt" to obj("penetrate" to true),
+                "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop")))))),
+            server("xhttp-pen-ech", obj("network" to "xhttp", "sockopt" to obj("penetrate" to true),
+                "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "hop"))))))),
+            server("nonobj-extra", obj("network" to "xhttp", "xhttpSettings" to obj("extra" to "bad",
+                "downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop"))))),
+        )
+        val processes = nodes.map { "com.${it.getString("id")}" }
+        val targets = JSONObject().apply { nodes.forEach { put("com.${it.getString("id")}", "node:${it.getString("id")}") } }
+        val settings = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(processes), "perAppTargets" to targets)
+        val expected = listOf("com.direct-c", "com.ech-c", "com.xhttp-c", "com.xhttp-pen-ech")
+        assertEquals(expected, Catalog.chainedTargets(settings, nodes))
+        assertEquals(emptyList<String>(), Catalog.chainedTargets(JSONObject(settings.toString()).put("perAppMode", "off"), nodes))
+        // UID sharing: second app on same UID inherits first app's unchained rule.
+        val uids = mapOf("com.empty-d" to 10100, "com.direct-c" to 10100)
+        assertEquals(listOf("com.ech-c", "com.xhttp-c", "com.xhttp-pen-ech"), Catalog.chainedTargets(settings, nodes, uids::get))
+        // perAppTargets throws per_app_target_chained naming affected apps; missing still wins when present.
+        val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(nodes))))))
+        val err = runCatching { catalog.perAppTargets(settings) { it } }.exceptionOrNull() as? AppFailure
+        assertEquals("per_app_target_chained", err?.code)
+        assertEquals(expected, err?.apps)
+        val withMissing = JSONObject(settings.toString())
+            .put("perAppProcesses", JSONArray(processes + "com.gone"))
+            .put("perAppTargets", JSONObject(targets.toString()).put("com.gone", "node:gone"))
+        val missErr = runCatching { catalog.perAppTargets(withMissing) { it } }.exceptionOrNull() as? AppFailure
+        assertEquals("per_app_target_missing", missErr?.code)
+        assertEquals(listOf("com.gone"), missErr?.apps)
+        // newChainedTargets allows unchanged saves but rejects switching an app from chained A to chained B.
+        val onA = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:direct-c"))
+        val onB = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:ech-c"))
+        assertEquals(emptyList<String>(), Catalog.newChainedTargets(onA, onA, nodes))
+        assertEquals(listOf("com.a"), Catalog.newChainedTargets(onA, onB, nodes))
+        // importText distinguishes re-importing an existing saved subscription URL from adding a new one.
+        val existingCatalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "url" to "https://example.com/sub", "nodes" to JSONArray())))))
+        val calls = mutableListOf<Pair<String, Boolean>>()
+        existingCatalog.importText("https://example.com/sub", normalize = { obj("kind" to "subscription", "text" to it) }, decodeRouting = { null }) { id, existing -> calls += id to existing; null }
+        existingCatalog.importText("https://example.com/new", normalize = { obj("kind" to "subscription", "text" to it) }, decodeRouting = { null }) { id, existing -> calls += id to existing; null }
+        assertEquals(listOf("sub-1" to true, calls[1].first to false), calls)
+    }
+
+    @Test fun managedListAwaitingApprovalIsSkippedOnStartAndClearedOnSourceChange() {
+        fun source(url: String, id: String = "m1") = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
+        val route = obj(
+            "id" to "r1",
+            "profile" to obj("ManagedSources" to JSONArray(listOf(source("https://a.example/list")))),
+            "lists" to JSONObject(),
+            "nextManagedRefreshAt" to 100.0,
+        )
+        assertTrue("Missing managed list fetches on start", Catalog.needsManagedFetchOnStart(route))
+        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0)
+        assertEquals("approval_required", route.string("managedError"))
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        assertFalse("Approval-required route is skipped on start", Catalog.needsManagedFetchOnStart(route))
+
+        // Unchanged managed sources keep approval_required; editing the URL clears it so start fetches again.
+        Catalog.reconcileManagedApproval(route, listOf(source("https://a.example/list")), listOf(source("https://a.example/list")))
+        assertEquals("approval_required", route.string("managedError"))
+        Catalog.reconcileManagedApproval(route, listOf(source("https://a.example/list")), listOf(source("https://b.example/list")))
+        assertTrue(route.isNull("managedError"))
+        assertEquals(0, route.optInt("managedFailures"))
+        assertTrue(Catalog.needsManagedFetchOnStart(route))
+
+        // Manual refresh / approval clearing approval wait and populating lists leaves nothing to fetch on start.
+        Catalog.markManagedApprovalRequired(route, "https://b.example/list", time = 1000.0)
+        Catalog.clearManagedApprovalRequired(route, "https://b.example/list")
+        route.getJSONObject("lists").put("m1", JSONArray(listOf("full:a.example")))
+        assertFalse(Catalog.needsManagedFetchOnStart(route))
+    }
+
+    @Test fun rejectingOneManagedListStillLetsConnectFetchSiblingAndPreservesBackoff() {
+        fun source(id: String, url: String) = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
+        val route = obj("id" to "r1", "profile" to obj("ManagedSources" to JSONArray(listOf(source("a", "https://a.example/list"), source("b", "https://b.example/list")))), "lists" to JSONObject(), "nextManagedRefreshAt" to 100.0)
+        val catalog = Catalog(obj("profiles" to JSONArray(listOf(route))))
+        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0)
+        assertEquals(listOf("b"), Catalog.missingManagedSourcesOnStart(route))
+        val fetched = mutableListOf<String>()
+        catalog.refreshManaged("r1", onlyMissing = true, time = 1010.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        assertEquals(listOf("https://b.example/list"), fetched)
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        // A sibling failure just before the approval retry deadline must not postpone it.
+        fetched.clear()
+        catalog.refreshManaged("r1", onlyMissing = true, time = 8190.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        assertEquals(listOf("https://b.example/list"), fetched)
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        fetched.clear()
+        catalog.refreshManaged("r1", onlyMissing = true, time = 8195.0, fetch = { _, u -> fetched += u; "b.example" }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        assertEquals(listOf("https://b.example/list"), fetched)
+        assertEquals(listOf("full:b.example"), route.mapObject("lists").strings("b"))
+        assertFalse(route.mapObject("lists").has("a"))
+        assertEquals("approval_required", route.string("managedError"))
+        assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
+        assertFalse(Catalog.needsManagedFetchOnStart(route))
+    }
 }

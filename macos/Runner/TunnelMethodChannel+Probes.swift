@@ -106,6 +106,8 @@ extension TunnelMethodChannel {
         // Use ordinary application packets to verify the selected active path.
         let response: [String: Any]
         do {
+          try await spaceProbe(nodeID, outbound: outbound)
+          try requireContext()
           let native: Result<[String: Any], Error>
           do {
             var payload: [String: Any] = [
@@ -194,6 +196,7 @@ extension TunnelMethodChannel {
         "expectedBody": expectedBody,
       ]
       if trace { payload["trace"] = true }
+      try await spaceProbe(nodeID, outbound: outbound)
       let nativeResult = try await Self.invokeManualProbe(payload: payload,
         probeConfiguration: Self.probeConfigurationSummary(outbound: outbound, config: config))
       guard let value = nativeResult["delay"] as? NSNumber else {
@@ -210,6 +213,7 @@ extension TunnelMethodChannel {
         throw RunnerTunnelError.disconnectToTest
       }
       let endpoint = try Self.outboundEndpoint(outbound, requireTCP: true)
+      try await spaceProbe(nodeID, outbound: outbound)
       delay = try await Self.measureTCP(
         host: endpoint.host,
         port: endpoint.port,
@@ -219,6 +223,7 @@ extension TunnelMethodChannel {
     default:
       guard !trace else { throw RunnerTunnelError.pingFailure }
       let endpoint = try Self.outboundEndpoint(outbound)
+      try await spaceProbe(nodeID, outbound: outbound)
       delay = try await measureICMP(
         host: endpoint.host,
         timeout: timeout,
@@ -461,10 +466,21 @@ extension TunnelMethodChannel {
     return ~UInt16(sum)
   }
   nonisolated static func freePort() throws -> Int {
-    let response = try invokeLibXray(method: "getFreePorts", payload: ["count": 1])
-    guard let port = (response["ports"] as? [NSNumber])?.first?.intValue else {
-      throw RunnerTunnelError.pingFailure
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw RunnerTunnelError.pingFailure }
+    defer { Darwin.close(fd) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var length = socklen_t(address.sin_len)
+    let bound = withUnsafeMutablePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { pointer -> Bool in
+        Darwin.bind(fd, pointer, length) == 0 && getsockname(fd, pointer, &length) == 0
+      }
     }
+    let port = Int(UInt16(bigEndian: address.sin_port))
+    guard bound, (1...65_535).contains(port) else { throw RunnerTunnelError.pingFailure }
     return port
   }
   nonisolated static func compilePingConfig(
@@ -508,27 +524,41 @@ extension TunnelMethodChannel {
     object["env"] = ["xray.location.asset": assetDirectory]
     return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
   }
-  nonisolated static func invokeLibXray(method: String, payload: [String: Any], probeConfiguration: [String: Any]? = nil) throws -> [String: Any] {
-    let data = try JSONSerialization.data(withJSONObject: [
-      "apiVersion": 1, "method": method, "payload": payload,
-    ])
-    guard let text = String(data: data, encoding: .utf8), let request = strdup(text) else {
+  nonisolated static func invokeCore(
+    method: String,
+    payload: [String: Any],
+    timeout: Int = 30,
+    probeConfiguration: [String: Any]? = nil
+  ) async throws -> [String: Any] {
+    let response: Data
+    do {
+      if method == "ping" {
+        response = try await ProbeProcess.run(payload)
+      } else {
+        response = try await ProbeProcess.run(method: method, payload: payload, timeout: timeout)
+      }
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
       throw RunnerTunnelError.pingFailure
     }
-    defer { free(request) }
-    guard let pointer = CGoInvoke(request) else { throw RunnerTunnelError.pingFailure }
-    defer { CGoFree(pointer) }
-    return try decodeLibXrayResponse(Data(bytes: pointer, count: strlen(pointer)),
-      method: method, probeConfiguration: probeConfiguration)
+    return try decodeCoreResponse(response, method: method, probeConfiguration: probeConfiguration)
   }
   nonisolated private static func invokeManualProbe(payload: [String: Any], probeConfiguration: [String: Any]? = nil) async throws -> [String: Any] {
-    guard let executable = Bundle.main.url(forAuxiliaryExecutable: "elarni-core") else {
+    guard let executable = ProbeProcess.executableURL() else {
       throw RunnerTunnelError.pingFailure
     }
-    let response = try await ProbeProcess.run(payload, executable: executable)
-    return try decodeLibXrayResponse(response, method: "ping", probeConfiguration: probeConfiguration)
+    let response: Data
+    do {
+      response = try await ProbeProcess.run(payload, executable: executable)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      throw RunnerTunnelError.pingFailure
+    }
+    return try decodeCoreResponse(response, method: "ping", probeConfiguration: probeConfiguration)
   }
-  nonisolated private static func decodeLibXrayResponse(_ data: Data, method: String, probeConfiguration: [String: Any]?) throws -> [String: Any] {
+  nonisolated private static func decodeCoreResponse(_ data: Data, method: String, probeConfiguration: [String: Any]?) throws -> [String: Any] {
     guard let response = try JSONSerialization.jsonObject(
       with: data
     ) as? [String: Any],

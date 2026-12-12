@@ -1,7 +1,9 @@
 name: Runner health
 
-# The checks wait silently for an offline self-hosted runner (the Windows VM was once offline for 21 h). This
-# scheduled run fails when either runner is offline, and GitHub emails a failed scheduled run to its owner.
+# The checks wait silently for an offline self-hosted runner (the Windows VM was once offline for 21 h), and the
+# Apple parts quietly move to slow hosted runners while the Mac's runner is offline. This scheduled run fails when
+# any of the four runners is offline or no longer registered, naming them, and GitHub emails a failed scheduled run
+# to its owner. A busy runner is online. Stopping the Mac's runner on purpose fails this run too.
 # Listing runners needs a token with the repository's Administration read permission, which GITHUB_TOKEN lacks:
 # RUNNER_HEALTH_TOKEN is a fine-grained token for this repository with only that permission.
 on:
@@ -17,17 +19,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require both self-hosted runners online
+      - name: Require the self-hosted runners online
         env:
           GH_TOKEN: ${{ secrets.RUNNER_HEALTH_TOKEN }}
-          EXPECTED: elarni-linux-server elarni-windows-vm
+          # Runner names: the Linux server, the Windows VM on it, the runner in WSL on the LAN PC, the owner's Mac.
+          EXPECTED: elarni-linux-server elarni-windows-vm elarni-linux-wsl elarni-mac
         run: |
           set -e
           test -n "$GH_TOKEN" || { echo '::error::RUNNER_HEALTH_TOKEN is not set'; exit 1; }
           runners=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners" --jq '.runners[] | "\(.name) \(.status) busy=\(.busy)"')
           echo "$runners"
-          failed=0
+          affected=
           for name in $EXPECTED; do
-            echo "$runners" | grep -q "^$name online " || { echo "::error::$name is not online"; failed=1; }
+            status=$(printf '%s\n' "$runners" | awk -v name="$name" '$1 == name { print $2; exit }')
+            case $status in
+              online) ;;
+              '') echo "::error::$name is not registered"; affected="$affected $name" ;;
+              *) echo "::error::$name is $status"; affected="$affected $name" ;;
+            esac
           done
-          exit $failed
+          if [ -n "$affected" ]; then echo "Not online:$affected"; exit 1; fi

@@ -58,6 +58,11 @@ final class DesktopIntegration extends ChangeNotifier {
 
   /// The first close that hid the window to the tray said Elarni keeps running.
   bool trayHintShown = false;
+
+  /// macOS: whether the menu bar shows Elarni's icon, and whether closing the
+  /// window also takes Elarni out of the Dock. The host keeps both, as a
+  /// Cmd-drag out of the menu bar removes the icon; null where it has neither.
+  ({bool menuBarIcon, bool hideDockWhenClosed})? appPresence;
   // An empty feed keeps the update check off; Not now stores the version it hid.
   String updateFeedURL = '', dismissedUpdate = '';
   // The latency test, as Settings > Server tests last left it.
@@ -82,8 +87,21 @@ final class DesktopIntegration extends ChangeNotifier {
   /// cannot make every start exit again.
   String updateAttempted = '';
 
+  /// The core that reads the update feed on every desktop platform.
+  TunnelControl? feedControl;
+
+  // Older builds saved feed tags with `+build` (e.g. `0.7.0+1`); canonicalize
+  // to the `X.Y.Z` form the core now reports so dismissed releases stay held.
+  static String _normalizeDismissedUpdate(String value) {
+    final match = RegExp(
+      r'^[vV]?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:\+[^\x00-\x1f\x7f]+)?$',
+    ).firstMatch(value);
+    if (match == null) return value;
+    return '${int.parse(match.group(1)!)}.${int.parse(match.group(2)!)}.${int.parse(match.group(3)!)}';
+  }
+
   /// The core that replaces this install; null where Elarni does not replace
-  /// itself (macOS), which keeps only the release page link.
+  /// itself (macOS and recording builds), which keeps only the release page link.
   TunnelControl? updateControl;
 
   /// Ends the app; with [restart], starts it again once this process is gone.
@@ -102,12 +120,20 @@ final class DesktopIntegration extends ChangeNotifier {
   /// How this install replaces itself; null until the core answered, or when
   /// it cannot (a portable folder).
   ({String kind, bool silent})? updateSupport;
+  // The held version that the core reported [availableUpdate] is newer than.
+  String? _supersededHeld;
   List<UpdateAsset> _updateAssets = const [];
   // Versions whose download was refused or whose install failed: this run
   // offers only their release page.
   final _refusedUpdates = <String>{};
   Future<void>? _updateStatus;
+  Future<bool>? _discardingUpdate;
+  int _feedGeneration = 0;
+  int _discardEpoch = 0;
+  bool _discardPending = false;
+  bool _persistedDiscardPending = false;
   bool _downloadingUpdate = false;
+  bool _downloadInFlight = false;
   // When the automatic download may run again after one the network cut.
   DateTime? _downloadRetry;
 
@@ -164,7 +190,16 @@ final class DesktopIntegration extends ChangeNotifier {
 
   Future<void> load() async {
     channel.setMethodCallHandler((call) async {
-      if (_closed || call.method != 'action') return;
+      if (_closed) return;
+      // The host changed the choices: a Cmd-drag removed the menu bar icon.
+      if (call.method == 'appPresence') {
+        if (_presence(call.arguments) case final presence?) {
+          appPresence = presence;
+          notifyListeners();
+        }
+        return;
+      }
+      if (call.method != 'action') return;
       // A close hid the window to the tray (Windows, Linux).
       if (call.arguments == 'closedToTray') return _hintTray();
       if (const [
@@ -175,6 +210,7 @@ final class DesktopIntegration extends ChangeNotifier {
         onAction?.call(call.arguments as String);
       }
     });
+    var migratedLegacyFeed = false;
     try {
       final raw = await channel.invokeMethod<String>('getPreferences');
       hostAvailable = true;
@@ -188,9 +224,27 @@ final class DesktopIntegration extends ChangeNotifier {
       final nextLanguage = value['language'] as String? ?? 'system';
       final nextSort = value['sort'] as String? ?? 'provider';
       final nextPins = (value['pinned'] as List? ?? []).cast<String>().toSet();
-      final nextFeed =
+      final storedFeed =
           value['updateFeedURL'] as String? ??
           (kReleaseMode ? elarniReleasesFeed : '');
+      final String nextFeed;
+      if (storedFeed.isEmpty || isHttpsURL(storedFeed)) {
+        nextFeed = storedFeed;
+      } else {
+        // Older builds accepted userinfo in updateFeedURL; clear such a legacy
+        // feed instead of discarding all preferences.
+        final uri = Uri.tryParse(storedFeed);
+        if (storedFeed.length <= 2048 &&
+            uri != null &&
+            uri.isScheme('https') &&
+            uri.host.isNotEmpty &&
+            uri.userInfo.isNotEmpty) {
+          nextFeed = '';
+          migratedLegacyFeed = true;
+        } else {
+          throw const FormatException();
+        }
+      }
       final nextDismissed = value['dismissedUpdate'] as String? ?? '';
       final nextAttempted = value['updateAttempted'] as String? ?? '';
       if ((value['version'] ?? 1) != 1 ||
@@ -201,7 +255,6 @@ final class DesktopIntegration extends ChangeNotifier {
           nextPins.any(
             (id) => !RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(id),
           ) ||
-          (nextFeed.isNotEmpty && !isHttpsURL(nextFeed)) ||
           nextDismissed.length > 64 ||
           nextAttempted.length > 64)
         throw const FormatException();
@@ -222,7 +275,7 @@ final class DesktopIntegration extends ChangeNotifier {
       loginWarningDismissed = value['loginWarningDismissed'] == true;
       trayHintShown = value['trayHintShown'] == true;
       updateFeedURL = nextFeed;
-      dismissedUpdate = nextDismissed;
+      dismissedUpdate = _normalizeDismissedUpdate(nextDismissed);
       // Test settings an older or another version left unreadable keep their
       // defaults; they do not make the other preferences unusable.
       T choice<T>(String key, List<T> choices, T fallback) =>
@@ -256,6 +309,11 @@ final class DesktopIntegration extends ChangeNotifier {
       autoUpdate = value['autoUpdate'] != false;
       // Asked for once: the app connects at this start only.
       _connectPending = value['reconnectAfterUpdate'] == true;
+      _persistedDiscardPending = value['updateDiscardPending'] == true;
+      _discardPending =
+          updateControl != null &&
+          (_persistedDiscardPending || migratedLegacyFeed);
+      if (_discardPending) _discardEpoch++;
       updateAttempted = nextAttempted;
       available = true;
     } on MissingPluginException {
@@ -264,11 +322,63 @@ final class DesktopIntegration extends ChangeNotifier {
       hostAvailable = true;
       if (!_closed) error = l10n.appPreferencesNotLoaded;
     }
+    try {
+      final presence = _presence(
+        await channel.invokeMethod<Object?>('getAppPresence'),
+      );
+      if (!_closed) appPresence = presence;
+    } on Object {
+      // Windows and Linux keep their tray icon and taskbar entry as they are.
+    }
     if (!_closed) notifyListeners();
-    if (_connectPending) await _store(reconnectAfterUpdate: false);
+    if (available && (_connectPending || migratedLegacyFeed)) {
+      await _store(
+        reconnectAfterUpdate: _connectPending ? false : null,
+        updateDiscardPending: migratedLegacyFeed && updateControl != null
+            ? true
+            : null,
+      );
+    }
     _loaded = true;
     _deliverConnect();
+    if (_discardPending) unawaited(_discardStagedUpdate());
     unawaited(checkForUpdate());
+  }
+
+  static ({bool menuBarIcon, bool hideDockWhenClosed})? _presence(
+    Object? value,
+  ) => switch (value) {
+    {
+      'menuBarIcon': final bool menuBarIcon,
+      'hideDockWhenClosed': final bool hideDockWhenClosed,
+    } =>
+      (menuBarIcon: menuBarIcon, hideDockWhenClosed: hideDockWhenClosed),
+    _ => null,
+  };
+
+  /// Asks the host to change [appPresence] and keeps its answer. Never throws:
+  /// a refusal keeps the choices and publishes the error beside them.
+  Future<void> setAppPresence({
+    bool? menuBarIcon,
+    bool? hideDockWhenClosed,
+  }) async {
+    if (_closed || appPresence == null) return;
+    try {
+      final answer = _presence(
+        await channel.invokeMethod<Object?>('setAppPresence', {
+          'menuBarIcon': ?menuBarIcon,
+          'hideDockWhenClosed': ?hideDockWhenClosed,
+        }),
+      );
+      if (_closed) return;
+      if (answer == null) throw const FormatException();
+      appPresence = answer;
+      error = null;
+    } on Object {
+      if (_closed) return;
+      error = l10n.appPreferencesNotSaved;
+    }
+    notifyListeners();
   }
 
   /// Remembers the closed Home groups; waits for a save in progress and never
@@ -290,6 +400,8 @@ final class DesktopIntegration extends ChangeNotifier {
     String? updateAttempted,
     String? pausedPerAppMode,
     bool? trayHintShown,
+    String? dismissedUpdate,
+    bool? updateDiscardPending,
   }) async {
     while (saving && !_closed) await _saved?.future;
     if (_closed || !available) return false;
@@ -299,6 +411,8 @@ final class DesktopIntegration extends ChangeNotifier {
         updateAttempted: updateAttempted,
         pausedPerAppMode: pausedPerAppMode,
         trayHintShown: trayHintShown,
+        dismissedUpdate: dismissedUpdate,
+        updateDiscardPending: updateDiscardPending,
       );
       return true;
     } on Object {
@@ -336,6 +450,7 @@ final class DesktopIntegration extends ChangeNotifier {
     bool? reconnectAfterUpdate,
     String? updateAttempted,
     String? pausedPerAppMode,
+    bool? updateDiscardPending,
   }) async {
     if (_closed || saving || !available)
       throw StateError('Desktop preferences unavailable');
@@ -354,6 +469,15 @@ final class DesktopIntegration extends ChangeNotifier {
           await channel.invokeMethod<bool>('requestNotifications') != true) {
         throw PlatformException(code: 'notifications_denied');
       }
+      final nextDismissed =
+          dismissedUpdate ??
+          (updateFeedURL != null ? '' : this.dismissedUpdate);
+      final feedChanged =
+          updateFeedURL != null &&
+          (updateFeedURL != this.updateFeedURL || updateFeedURL.isEmpty);
+      final nextDiscardPending =
+          updateDiscardPending ??
+          (feedChanged && updateControl != null ? true : _discardPending);
       final next = {
         'version': 1,
         'theme': (theme ?? this.theme).name,
@@ -370,7 +494,7 @@ final class DesktopIntegration extends ChangeNotifier {
             loginWarningDismissed ?? this.loginWarningDismissed,
         'trayHintShown': trayHintShown ?? this.trayHintShown,
         'updateFeedURL': updateFeedURL ?? this.updateFeedURL,
-        'dismissedUpdate': dismissedUpdate ?? this.dismissedUpdate,
+        'dismissedUpdate': nextDismissed,
         'pingProtocol': pingProtocol ?? this.pingProtocol,
         'pingMethod': pingMethod ?? this.pingMethod,
         'pingMode': pingMode ?? this.pingMode,
@@ -383,11 +507,13 @@ final class DesktopIntegration extends ChangeNotifier {
             reconnectAfterUpdate ?? this.reconnectAfterUpdate,
         'updateAttempted': updateAttempted ?? this.updateAttempted,
         'pausedPerAppMode': pausedPerAppMode ?? this.pausedPerAppMode,
+        'updateDiscardPending': nextDiscardPending,
       };
       await channel.invokeMethod<void>('setPreferences', {
         'json': jsonEncode(next),
       });
       if (_closed) return;
+      _persistedDiscardPending = nextDiscardPending;
       this.theme = theme ?? this.theme;
       this.accent = accent ?? this.accent;
       this.language = language ?? this.language;
@@ -401,7 +527,7 @@ final class DesktopIntegration extends ChangeNotifier {
       this.loginWarningDismissed =
           loginWarningDismissed ?? this.loginWarningDismissed;
       this.trayHintShown = trayHintShown ?? this.trayHintShown;
-      this.dismissedUpdate = dismissedUpdate ?? this.dismissedUpdate;
+      this.dismissedUpdate = nextDismissed;
       this.pingProtocol = pingProtocol ?? this.pingProtocol;
       this.pingMethod = pingMethod ?? this.pingMethod;
       this.pingMode = pingMode ?? this.pingMode;
@@ -420,6 +546,7 @@ final class DesktopIntegration extends ChangeNotifier {
         this.updateFeedURL = updateFeedURL;
         _updateCheckedFor = null;
         availableUpdate = null;
+        _supersededHeld = null;
         _updateAssets = const [];
         updateChecked = null;
         // An installer that already runs finishes on its own.
@@ -427,11 +554,20 @@ final class DesktopIntegration extends ChangeNotifier {
           updateStage = UpdateStage.none;
           updateVersion = null;
         }
+        if (feedChanged) {
+          _feedGeneration++;
+          _refusedUpdates.clear();
+          _downloadRetry = null;
+          _requestDiscard();
+          if (updateStage != UpdateStage.installing) {
+            unawaited(_discardStagedUpdate());
+          }
+        }
         unawaited(checkForUpdate());
       } else if (enabled) {
         _startDownload();
         unawaited(checkForUpdate());
-      } else if (dismissedUpdate != null) {
+      } else if (dismissedUpdate != null && dismissedUpdate.isNotEmpty) {
         // Not now on a downloaded release the feed already has a newer one of.
         _releaseHeldUpdate();
         _startDownload();
@@ -454,18 +590,105 @@ final class DesktopIntegration extends ChangeNotifier {
     unawaited(checkForUpdate());
   }
 
+  int _requestDiscard() {
+    if (updateControl == null) return _discardEpoch;
+    _discardPending = true;
+    return ++_discardEpoch;
+  }
+
+  Future<void> _persistDiscardPending(int epoch) async {
+    if (updateControl == null) return;
+    while (saving && !_closed) await _saved?.future;
+    if (_closed ||
+        !available ||
+        _persistedDiscardPending ||
+        !_discardPending ||
+        epoch != _discardEpoch) {
+      return;
+    }
+    await _store(updateDiscardPending: true);
+  }
+
+  Future<void> _clearPersistedDiscard(int epoch) async {
+    while (saving && !_closed) await _saved?.future;
+    if (_closed ||
+        !available ||
+        !_persistedDiscardPending ||
+        _discardPending ||
+        epoch != _discardEpoch ||
+        _downloadInFlight ||
+        updateStage == UpdateStage.installing) {
+      return;
+    }
+    await _store(updateDiscardPending: false);
+  }
+
+  // Serializes update cache cleanup so a concurrent status read or download
+  // cannot race ahead of or resurrect a discarded package. Returns true once
+  // the cache is confirmed empty (or this install has no update cache).
+  Future<bool> _discardStagedUpdate() {
+    final control = updateControl;
+    if (control == null) return Future<bool>.value(true);
+    final prior = _discardingUpdate;
+    late final Future<bool> task;
+    task = () async {
+      if (prior != null) {
+        try {
+          await prior;
+        } on Object {
+          // A prior discard failure does not prevent the next cleanup.
+        }
+      }
+      if (_closed) return false;
+      final epoch = _discardEpoch;
+      final hadDownload = _downloadInFlight;
+      final wasInstalling = updateStage == UpdateStage.installing;
+      var cleared = false;
+      try {
+        await control.discardUpdate();
+        cleared = true;
+      } on Object {
+        // Keep discard pending (including on update_unsupported, where a
+        // temporarily missing installer helper prevented Go from reaching
+        // update.Discard) so the next launch retries once installer support
+        // returns.
+      }
+      if (_closed) return false;
+      if (cleared &&
+          epoch == _discardEpoch &&
+          !hadDownload &&
+          !_downloadInFlight &&
+          !wasInstalling &&
+          updateStage != UpdateStage.installing) {
+        _discardPending = false;
+        await _clearPersistedDiscard(epoch);
+        return true;
+      }
+      return false;
+    }().whenComplete(() {
+      if (identical(_discardingUpdate, task)) _discardingUpdate = null;
+    });
+    return _discardingUpdate = task;
+  }
+
   /// Reads the feed once a day, or hourly while it cannot be read. A newer
   /// release raises a notice the user can dismiss; where the core replaces
   /// this install, it also downloads the release unless [autoUpdate] is off.
   Future<void> checkForUpdate() async {
     final feed = updateFeedURL, version = _appVersion, at = DateTime.now();
+    final generation = _feedGeneration;
     final last = updateChecked;
+    final reader = feedControl ?? updateControl;
+    var startedStatus = false;
     if (!_closed &&
         available &&
         feed.isNotEmpty &&
         version != null &&
-        updateControl != null)
-      _updateStatus ??= _readUpdateStatus(version);
+        updateControl != null &&
+        _updateStatus == null) {
+      startedStatus = true;
+      _updateStatus = _readUpdateStatus();
+    }
     // A download the network cut starts again once its hour has passed.
     _startDownload();
     if (_closed ||
@@ -473,49 +696,81 @@ final class DesktopIntegration extends ChangeNotifier {
         _checkingUpdate ||
         feed.isEmpty ||
         version == null ||
+        reader == null ||
         _updateCheckedFor == '$feed\n$version' &&
             last != null &&
             at.difference(last.at) < Duration(hours: last.read ? 24 : 1))
       return;
     _checkingUpdate = true;
     AvailableUpdate? found;
+    String? supersededHeld;
     var assets = const <UpdateAsset>[];
     var read = false;
     try {
-      String? proxy;
-      if (updateControl != null) {
-        try {
-          proxy = await updateControl!.fetchProxy();
-        } on Object {
-          proxy = null;
-        }
+      while (_discardingUpdate != null) {
+        await _discardingUpdate;
       }
-      final body = await (updateFeedFetchWithProxy != null
-              ? updateFeedFetchWithProxy!(Uri.parse(feed), proxy: proxy)
-              : identical(updateFeedFetch, fetchUpdateFeed)
-              ? fetchUpdateFeed(Uri.parse(feed), proxy: proxy)
-              : updateFeedFetch(Uri.parse(feed)))
-          .timeout(const Duration(seconds: 30));
-      final update = parseUpdateFeed(body);
-      read = update != null;
-      if (update != null &&
-          (compareVersions(update.version, version) ?? 0) > 0) {
-        found = update;
-        assets = parseUpdateAssets(body);
-      }
-      // The core's answer decides which notice the release raises.
+      // Wait for updateStatus first so its staged version is sent as held and
+      // decides which notice the release raises.
       await _updateStatus;
+      if (_closed || feed != updateFeedURL || generation != _feedGeneration)
+        return;
+      if (!startedStatus &&
+          _discardPending &&
+          !_downloadingUpdate &&
+          updateStage != UpdateStage.installing) {
+        await _discardStagedUpdate();
+      }
+      if (_closed || feed != updateFeedURL || generation != _feedGeneration)
+        return;
+      final held = updateVersion;
+      final reply = await reader
+          .checkUpdate(feed, held: held)
+          .timeout(const Duration(seconds: 40));
+      final parsed = readUpdateReply(reply);
+      read = parsed != null;
+      if (parsed != null && parsed.newer) {
+        found = (version: parsed.version, url: parsed.url);
+        assets = parsed.assets;
+        if (held != null && parsed.newerThanHeld) supersededHeld = held;
+      }
     } on Object {
       // An unreachable or unreadable feed only means no notice.
     } finally {
       _checkingUpdate = false;
     }
     // A feed saved while this check ran is checked on its own.
-    if (_closed || feed != updateFeedURL) return;
+    if (_closed || feed != updateFeedURL || generation != _feedGeneration) {
+      if (!_closed && updateFeedURL.isNotEmpty) unawaited(checkForUpdate());
+      return;
+    }
     _updateCheckedFor = '$feed\n$version';
     updateChecked = (at: at, read: read);
     availableUpdate = found;
+    _supersededHeld = supersededHeld;
     _updateAssets = assets;
+    if (read && found == null && updateStage != UpdateStage.installed) {
+      final defer = _downloadInFlight || updateStage == UpdateStage.installing;
+      final hadStaged =
+          updateStage == UpdateStage.ready || updateStage == UpdateStage.failed;
+      if (updateStage != UpdateStage.installing) {
+        updateStage = UpdateStage.none;
+        updateVersion = null;
+      }
+      if (_downloadInFlight) _feedGeneration++;
+      final epoch = _requestDiscard();
+      notifyListeners();
+      if (defer || hadStaged) await _persistDiscardPending(epoch);
+      if (!defer &&
+          !_closed &&
+          !await _discardStagedUpdate() &&
+          !_closed &&
+          _discardPending &&
+          epoch == _discardEpoch) {
+        await _persistDiscardPending(epoch);
+      }
+      return;
+    }
     // A failed install holds back its own version, not another one.
     if (updateStage == UpdateStage.failed &&
         found != null &&
@@ -533,19 +788,31 @@ final class DesktopIntegration extends ChangeNotifier {
   // Asked after each feed read, when a download ends and when Not now is
   // pressed: the feed can name the newer one while the put-off one downloads.
   void _releaseHeldUpdate() {
-    final found = availableUpdate, held = updateVersion;
+    final held = updateVersion;
     if (updateStage == UpdateStage.ready &&
         held != null &&
         held == dismissedUpdate &&
-        found != null &&
-        (compareVersions(found.version, held) ?? 0) > 0) {
+        availableUpdate != null &&
+        _supersededHeld == held) {
       updateStage = UpdateStage.none;
       updateVersion = null;
     }
   }
 
   // Asked once per run: what this install is, and what an earlier run left.
-  Future<void> _readUpdateStatus(String running) async {
+  Future<void> _readUpdateStatus() async {
+    while (_discardingUpdate != null) {
+      await _discardingUpdate;
+    }
+    if (_closed) return;
+    if (_discardPending) {
+      await _discardStagedUpdate();
+      while (_discardingUpdate != null) {
+        await _discardingUpdate;
+      }
+      if (_closed) return;
+    }
+    final generation = _feedGeneration;
     final Map<String, Object?> status;
     try {
       status = await updateControl!.updateStatus();
@@ -554,20 +821,28 @@ final class DesktopIntegration extends ChangeNotifier {
     }
     final kind = status['kind'], ready = status['ready'];
     final failed = status['failed'];
-    if (_closed || kind is! String || kind.isEmpty) return;
+    if (_closed || kind is! String || kind.isEmpty) {
+      return;
+    }
     final support = updateSupport = (
       kind: kind,
       silent: status['silent'] == true,
     );
-    bool newer(Object? version) =>
-        version is String && (compareVersions(version, running) ?? 0) > 0;
-    if (newer(failed)) {
+    // A feed change, clear, or unresolved pending discard means whatever is on
+    // disk is stale; do not resurrect its package or failed marker.
+    if (generation != _feedGeneration ||
+        updateFeedURL.isEmpty ||
+        _discardPending) {
+      notifyListeners();
+      return;
+    }
+    if (failed is String && failed.isNotEmpty) {
       updateStage = UpdateStage.failed;
-      updateVersion = failed as String;
+      updateVersion = failed;
       _refusedUpdates.add(failed);
-    } else if (newer(ready)) {
+    } else if (ready is String && ready.isNotEmpty) {
       updateStage = UpdateStage.ready;
-      updateVersion = ready as String;
+      updateVersion = ready;
     }
     notifyListeners();
     // Not now holds the version back from installing by itself.
@@ -622,6 +897,7 @@ final class DesktopIntegration extends ChangeNotifier {
         found.version == dismissedUpdate ||
         updateStage != UpdateStage.none ||
         _downloadingUpdate ||
+        _discardPending ||
         (_downloadRetry?.isAfter(DateTime.now()) ?? false) ||
         !updateInstallable)
       return;
@@ -637,15 +913,57 @@ final class DesktopIntegration extends ChangeNotifier {
   Future<bool> _download(AvailableUpdate found) async {
     final control = updateControl, assets = _updateAssets;
     if (_closed || control == null || _downloadingUpdate) return false;
+    final generation = _feedGeneration;
     _downloadingUpdate = true;
     updateStage = UpdateStage.downloading;
     updateVersion = found.version;
     notifyListeners();
     var downloaded = false;
+    var discardAfter = false;
     try {
-      final reply = await control.downloadUpdate(assets);
+      while (_discardingUpdate != null) {
+        await _discardingUpdate;
+      }
+      if (!_closed && _discardPending) {
+        await _discardStagedUpdate();
+      }
+      if (_closed ||
+          _discardPending ||
+          generation != _feedGeneration ||
+          updateStage != UpdateStage.downloading) {
+        if (!_closed && updateStage == UpdateStage.downloading) {
+          updateStage = UpdateStage.none;
+          updateVersion = null;
+        }
+        return false;
+      }
+      final Map<String, Object?> reply;
+      _downloadInFlight = true;
+      try {
+        reply = await control.downloadUpdate(assets);
+      } finally {
+        _downloadInFlight = false;
+      }
+      if (_closed) return false;
+      final refused = reply['refused'];
+      if (generation != _feedGeneration || _discardPending) {
+        // The feed changed or reported no newer release while downloading;
+        // discard whatever is on disk once this download settles.
+        discardAfter = true;
+        return false;
+      }
+      if (refused is String && refused.isNotEmpty) {
+        // The core refused the release, and would again: the release page
+        // stays, and this run does not try the version again.
+        _refusedUpdates.add(found.version);
+        if (updateStage == UpdateStage.downloading) {
+          updateStage = UpdateStage.none;
+          updateVersion = null;
+        }
+        return false;
+      }
       // A feed saved meanwhile reset the stage; its own check decides.
-      if (_closed || updateStage != UpdateStage.downloading) return false;
+      if (updateStage != UpdateStage.downloading) return false;
       final version = reply['version'];
       updateStage = UpdateStage.ready;
       updateVersion = version is String && version.isNotEmpty
@@ -655,23 +973,26 @@ final class DesktopIntegration extends ChangeNotifier {
       // that one downloads next (below).
       _releaseHeldUpdate();
       downloaded = updateStage == UpdateStage.ready;
-    } on Object catch (error) {
+    } on Object {
       if (_closed) return false;
-      final code = error is PlatformException ? error.code : '';
-      // The core refused the release, and would again: the release page
-      // stays, and this run does not try the version again. A download the
-      // network cut, or sleep cancelled, is tried again in an hour.
-      if (code.startsWith('update_') ||
-          code == 'approval_required' ||
-          code == 'invalid_request')
-        _refusedUpdates.add(found.version);
-      else
+      if (generation != _feedGeneration || _discardPending) {
+        discardAfter = true;
+      } else {
+        // A download the network cut, or sleep cancelled, is tried again in an hour.
         _downloadRetry = DateTime.now().add(const Duration(hours: 1));
-      if (updateStage == UpdateStage.downloading) {
-        updateStage = UpdateStage.none;
-        updateVersion = null;
+        if (updateStage == UpdateStage.downloading) {
+          updateStage = UpdateStage.none;
+          updateVersion = null;
+        }
       }
     } finally {
+      if (!_closed && discardAfter) {
+        if (updateStage == UpdateStage.downloading) {
+          updateStage = UpdateStage.none;
+          updateVersion = null;
+        }
+        await _discardStagedUpdate();
+      }
       _downloadingUpdate = false;
       if (!_closed) {
         notifyListeners();
@@ -681,10 +1002,17 @@ final class DesktopIntegration extends ChangeNotifier {
     return downloaded;
   }
 
+  /// Clears a previous "Not now" dismissal, waiting for any save in progress.
+  Future<void> clearDismissedUpdate() async {
+    if (dismissedUpdate.isNotEmpty) await _store(dismissedUpdate: '');
+  }
+
   /// Installs the release, downloading it first when the automatic download
   /// is off. [reconnect]: the VPN is on now and connects again after the update.
-  Future<void> installUpdate({required bool reconnect}) =>
-      _install(reconnect: reconnect, user: true);
+  Future<void> installUpdate({required bool reconnect}) async {
+    await clearDismissedUpdate();
+    await _install(reconnect: reconnect, user: true);
+  }
 
   Future<void> _install({
     required bool reconnect,
@@ -750,9 +1078,28 @@ final class DesktopIntegration extends ChangeNotifier {
         return;
       }
     }
+    final generation = _feedGeneration;
+    Future<void> discardInvalidated() async {
+      await releaseReservation();
+      updateStage = UpdateStage.none;
+      updateVersion = null;
+      await _discardStagedUpdate();
+      if (_closed) return;
+      notifyListeners();
+      if (reconnectAfterUpdate) await _store(reconnectAfterUpdate: false);
+      if (!_closed) _startDownload();
+    }
+
     updateStage = UpdateStage.installing;
     notifyListeners();
     if (reconnect) await _store(reconnectAfterUpdate: true);
+    if (_closed) {
+      await releaseReservation();
+      return;
+    }
+    if (_discardPending || generation != _feedGeneration) {
+      return discardInvalidated();
+    }
     Map<String, Object?>? reply;
     Object? failure;
     try {
@@ -774,10 +1121,15 @@ final class DesktopIntegration extends ChangeNotifier {
     await releaseReservation();
     if (reply?['restart'] == true) {
       updateStage = UpdateStage.installed;
+      if (_discardPending) await _discardStagedUpdate();
+      if (_closed) return;
       notifyListeners();
       // An automatic swap keeps the running build until the user restarts.
       if (user) await onQuit?.call(restart: true);
       return;
+    }
+    if (_discardPending || generation != _feedGeneration) {
+      return discardInvalidated();
     }
     final denied =
         failure is PlatformException && failure.code == 'elevation_denied';
@@ -790,6 +1142,7 @@ final class DesktopIntegration extends ChangeNotifier {
   /// Starts the installed build; [reconnect]: the VPN is on now.
   Future<void> restartForUpdate({required bool reconnect}) async {
     if (_closed || updateStage != UpdateStage.installed) return;
+    await clearDismissedUpdate();
     if (!await _quitAllowed() ||
         _closed ||
         updateStage != UpdateStage.installed)

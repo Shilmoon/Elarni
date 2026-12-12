@@ -817,3 +817,18 @@ func TestVPNSessionReportsTheTunnelsPathGeneration(t *testing.T) {
 		t.Fatal("the session survived its owner")
 	}
 }
+
+// An import refusal keeps the unsupported_profile code every app knows and adds only a fixed category for
+// Clash and WireGuard, never the core's text, which may name the provider's servers.
+func TestImportRefusalCategories(t *testing.T) {
+	for text, want := range map[string]string{
+		"proxies:\n  - {name: a, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: x}\nmode: weird\n": `{"success":false,"error":"unsupported_profile","category":"clash"}`,
+		"[Interface]\nPrivateKey = invalid\n[Peer]\n":                                                                    `{"success":false,"error":"unsupported_profile","category":"wireguard"}`,
+		"not a configuration": `{"success":false,"error":"unsupported_profile"}`,
+	} {
+		raw, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "importClientProfiles", "payload": map[string]string{"text": text}})
+		if got := dispatch(string(raw)).text; got != want {
+			t.Fatalf("%q: %s, want %s", text, got, want)
+		}
+	}
+}

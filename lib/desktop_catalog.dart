@@ -35,7 +35,11 @@ PlatformException desktopError(
   // gone or connects through another server, which the window names.
   details:
       listener?.port ??
-      (const {'per_app_target_missing', 'per_app_target_chained'}.contains(code)
+      (const {
+        'per_app_target_missing',
+        'per_app_target_chained',
+        'per_app_proxy_own_port',
+      }.contains(code)
           ? missing
           : null),
   message: switch (code) {
@@ -71,6 +75,8 @@ PlatformException desktopError(
       'An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.',
     'per_app_target_chained' =>
       "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.",
+    'per_app_proxy_own_port' =>
+      "An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app's target first.",
     'invalid_configuration' => 'The connection configuration is invalid.',
     'approval_required' =>
       'This source needs approval before it can be contacted.',
@@ -552,39 +558,71 @@ final class DesktopCatalog {
   ];
 
   static bool _dialsThrough(Object? server) {
-    final outbounds = server is Map ? server['outbounds'] : null;
-    final outbound = outbounds == null
-        ? server
-        : outbounds is List && outbounds.isNotEmpty
-        ? outbounds.first
-        : null;
+    final outbound = server is Map && server.containsKey('outbounds')
+        ? (server['outbounds'] is List &&
+                  (server['outbounds'] as List).isNotEmpty
+              ? (server['outbounds'] as List).first
+              : null)
+        : server;
     final stream = outbound is Map ? outbound['streamSettings'] : null;
     if (stream is! Map) return false;
-    // Match native/elarni-domain/src/compiler.rs: any non-null dialerProxy
-    // value on sockopt, echSockopt, or xhttp/splithttp downloadSettings is
-    // refused by the compiler with PerAppTargetChained.
-    bool hasDialer(Object? sockopt) =>
-        sockopt is Map && sockopt['dialerProxy'] != null;
+    // Match native/elarni-domain/src/compiler.rs: empty "" and null are
+    // unchained; non-null non-string values are left to the compiler as
+    // unsupported_profile (InvalidOutbound).
+    Object? dialer(Object? sockopt) =>
+        sockopt is Map ? sockopt['dialerProxy'] : null;
+    bool invalid(Object? value) => value != null && value is! String;
+    bool chained(Object? value) => value is String && value.isNotEmpty;
     final sockopt = stream['sockopt'];
-    if (hasDialer(sockopt)) return true;
+    final mainDialer = dialer(sockopt);
     final tls = stream['tlsSettings'];
-    if (tls is Map && hasDialer(tls['echSockopt'])) return true;
-    if (sockopt is Map && sockopt['penetrate'] == true) return false;
-    final rawNetwork = (stream['method'] ?? stream['network']) as Object?;
-    final network = rawNetwork is String ? rawNetwork.toLowerCase() : 'raw';
-    if (network != 'xhttp' && network != 'splithttp') return false;
-    final transport = stream['xhttpSettings'] is Map
-        ? stream['xhttpSettings']! as Map
-        : stream['splithttpSettings'] is Map
-        ? stream['splithttpSettings']! as Map
-        : null;
-    if (transport == null) return false;
-    final container = transport['extra'] is Map
-        ? transport['extra']! as Map
-        : transport;
-    final download = container['downloadSettings'];
-    return download is Map && hasDialer(download['sockopt']);
+    final echDialer = dialer(tls is Map ? tls['echSockopt'] : null);
+    final download = _downloadSettings(stream);
+    final downloadDialer = dialer(download?['sockopt']);
+    final downloadTls = download?['tlsSettings'];
+    final downloadEchDialer = dialer(
+      downloadTls is Map ? downloadTls['echSockopt'] : null,
+    );
+    if (invalid(mainDialer) ||
+        invalid(echDialer) ||
+        invalid(downloadDialer) ||
+        invalid(downloadEchDialer)) {
+      return false;
+    }
+    if (chained(mainDialer) || chained(echDialer)) return true;
+    final penetrate = sockopt is Map && sockopt['penetrate'] == true;
+    return (!penetrate && chained(downloadDialer)) ||
+        chained(downloadEchDialer);
   }
+
+  static Map<Object?, Object?>? _downloadSettings(
+    Map<Object?, Object?> stream,
+  ) {
+    final rawNetwork = stream['method'] ?? stream['network'];
+    final network = rawNetwork is String ? rawNetwork.toLowerCase() : 'raw';
+    if (network != 'xhttp' && network != 'splithttp') return null;
+    final key = stream['xhttpSettings'] is Map
+        ? 'xhttpSettings'
+        : 'splithttpSettings';
+    final transport = stream[key];
+    if (transport is! Map) return null;
+    final container = transport['extra'] != null
+        ? transport['extra']
+        : transport;
+    if (container is! Map) return null;
+    final download = container['downloadSettings'];
+    return download is Map ? download : null;
+  }
+
+  /// The per-app rules whose server dials through another one, in the
+  /// settings' order. Off sends no target, so none is chained then.
+  List<String> chainedPerAppTargetRules(TunnelSettings settings) => [
+    if (settings.perAppMode != 'off')
+      for (final MapEntry(key: process, :value)
+          in settings.perAppTargets.entries)
+        if (value.startsWith('node:') && _dialsThrough(_perAppServer(value)))
+          process,
+  ];
 
   /// The per-app rules whose server [before] had and this catalog lacks.
   List<String> perAppTargetsGoneSince(DesktopCatalog before) {
@@ -592,6 +630,19 @@ final class DesktopCatalog {
     return [
       for (final rule in missingPerAppTargets(settings))
         if (!missing.contains(rule)) rule,
+    ];
+  }
+
+  /// The per-app rules whose effective chained server assignment is new or
+  /// changed since [before].
+  List<String> perAppTargetsChainedSince(DesktopCatalog before) {
+    final chained = {
+      for (final rule in before.chainedPerAppTargetRules(before.settings))
+        rule: before.settings.perAppTargets[rule],
+    };
+    return [
+      for (final rule in chainedPerAppTargetRules(settings))
+        if (chained[rule] != settings.perAppTargets[rule]) rule,
     ];
   }
 
@@ -1177,6 +1228,33 @@ final class DesktopCatalog {
     );
   }
 
+  /// Rewrites per-app server targets naming any of [nodeIds] to follow the
+  /// routing rules instead, so deleted or hidden servers never leave broken
+  /// targets.
+  void routePerAppTargetsInstead(Iterable<String> nodeIds) {
+    final ids = nodeIds.toSet();
+    if (ids.isEmpty) return;
+    final settings = catalogMap(data['settings'] ?? {});
+    if (settings['perAppTargets'] case final Map targets) {
+      var changed = false;
+      final updated = <String, Object?>{};
+      for (final MapEntry(:key, :value) in targets.entries) {
+        if (value is String &&
+            value.startsWith('node:') &&
+            ids.contains(value.substring(5))) {
+          updated[key as String] = 'routing';
+          changed = true;
+        } else {
+          updated[key as String] = value;
+        }
+      }
+      if (changed) {
+        settings['perAppTargets'] = updated;
+        data['settings'] = settings;
+      }
+    }
+  }
+
   /// The selected server and a subscription's last one stay. A provider's
   /// server is hidden instead, so that its next refresh keeps it out.
   void deleteNode(String id) {
@@ -1197,6 +1275,7 @@ final class DesktopCatalog {
             nodes.firstWhere((node) => node['id'] == id),
           ],
       });
+      routePerAppTargetsInstead([id]);
       reconcileSelection();
       return;
     }
@@ -1237,13 +1316,14 @@ final class DesktopCatalog {
   /// refresh replaces it like any other change.
   Future<void> replaceNodeConfig(String id, String content) async {
     final current = node(id);
-    if (current['hideURL'] == true ||
-        sources.any(
-          (source) =>
-              catalogMap(source['metadata'] ?? {})['hideURL'] == true &&
-              catalogList(source['nodes']).any((node) => node['id'] == id),
-        ))
+    final source = sources.firstWhere(
+      (source) => catalogList(source['nodes']).any((node) => node['id'] == id),
+    );
+    final metadata = catalogMap(source['metadata'] ?? {});
+    if (current['hideURL'] == true || metadata['hideURL'] == true)
       throw desktopError('sharing_disabled');
+    if (source['url'] != null && metadata['hideURL'] == null)
+      throw desktopError('sharing_refresh_required');
     if (current['format'] != 'xrayProfile')
       throw desktopError('unsupported_profile');
     final profiles = catalogList(
@@ -2025,6 +2105,7 @@ final class DesktopCatalog {
           oldLists.containsKey(item['id']))
         retained[item['id']! as String] = oldLists[item['id']];
     }
+    final retainedApproval = previous == null ? <String>[] : ((managedApprovalRequired(previous)..retainWhere(_managedUrls(managed).contains)).toList()..sort());
     final hasGeo = ['Geoipurl', 'Geositeurl'].any(
       (key) => profile[key] is String && (profile[key] as String).isNotEmpty,
     );
@@ -2033,6 +2114,7 @@ final class DesktopCatalog {
       'lists': retained,
     })['routeModel'];
     activate();
+    final managedChanged = jsonEncode(managed) != jsonEncode(oldSources);
     putRoute({
       if (previous != null) ...previous,
       'id': id,
@@ -2046,6 +2128,7 @@ final class DesktopCatalog {
       'profile': profile,
       'original': provider != null ? profile : previous?['original'] ?? profile,
       'lists': retained,
+      'managedApprovalRequired': retainedApproval,
       'routeModel': routeModel,
       'geofileStatus':
           previous?['geofileStatus'] ?? (hasGeo ? 'pending' : 'ready'),
@@ -2055,12 +2138,21 @@ final class DesktopCatalog {
           (profile['UseChunkFiles'] == 'true' ? 'pending' : 'disabled'),
       'nextManagedRefreshAt': managed.isEmpty
           ? null
-          : jsonEncode(managed) == jsonEncode(oldSources)
+          : !managedChanged || retainedApproval.isNotEmpty
           ? (previous?['nextManagedRefreshAt'] ?? now)
           : now,
+      if (previous != null && (managed.isEmpty || managedChanged)) ...{
+        'managedError': retainedApproval.isEmpty ? null : 'approval_required',
+        if (retainedApproval.isEmpty) 'managedFailures': 0,
+      },
     });
     return id;
   }
+
+  static Set<String> _managedUrls(List<CatalogMap> sources) =>
+      {for (final s in sources) if (s['url'] case final String u when u.isNotEmpty) u};
+  static Set<String> managedApprovalRequired(CatalogMap route) =>
+      {if (route['managedApprovalRequired'] case final List items) for (final item in items) if (item is String && item.isNotEmpty) item};
 
   // Each list refreshes on its own: a failed one keeps its last download, and
   // the route records the first error and retries on the shared schedule.
@@ -2084,9 +2176,11 @@ final class DesktopCatalog {
         if (previous.containsKey(source['id']))
           source['id']! as String: previous[source['id']],
     };
+    final approvalRequired = managedApprovalRequired(item)..retainWhere(_managedUrls(sources).contains);
     String? error;
     for (final source in sources) {
       if (sourceId != null && source['id'] != sourceId) continue;
+      final url = source['url'] as String?;
       try {
         final feed = await (fetch ?? native)('fetchSubscription', {
           'url': source['url'],
@@ -2097,8 +2191,10 @@ final class DesktopCatalog {
           'text': feed['body'],
           'matchMode': source['matchMode'],
         })['domains'];
+        approvalRequired.remove(url);
       } on PlatformException catch (failure) {
         if (failure.code == 'cancelled') rethrow;
+        if (failure.code == 'approval_required' && url != null) approvalRequired.add(url);
         error ??= failure.code;
       }
     }
@@ -2116,15 +2212,24 @@ final class DesktopCatalog {
     final failures = error == null
         ? 0
         : (item['managedFailures'] as int? ?? 0) + 1;
+    final computedNext = now + (error == null ? 86400 : retryDelay(failures));
+    final previousNext = item['nextManagedRefreshAt'] as num?;
+    final keepExisting =
+        approvalRequired.isNotEmpty &&
+        previousNext != null &&
+        previousNext <= now + 86400 &&
+        (sourceId != null || previousNext > computedNext);
+    final nextRefresh = keepExisting ? previousNext : computedNext;
+    final sortedApproval = approvalRequired.toList()..sort();
     putRoute({
       ...item,
+      'managedApprovalRequired': sortedApproval,
       if (routeModel != null) ...{'lists': lists, 'routeModel': routeModel},
       if (sourceId == null || error != null) ...{
-        'nextManagedRefreshAt':
-            now + (error == null ? 86400 : retryDelay(failures)),
+        'nextManagedRefreshAt': nextRefresh,
         'managedError': error,
         'managedFailures': failures,
-      },
+      } else if (item['managedError'] == 'approval_required' && sortedApproval.isEmpty) ...{'managedError': null},
     });
     return error;
   }

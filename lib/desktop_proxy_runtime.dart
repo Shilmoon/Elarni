@@ -8,11 +8,14 @@ extension _ProxyRuntime on DesktopProxy {
         _operation != null ||
         !{'disconnected', 'prepared', 'failed'}.contains(_state))
       throw desktopError('busy');
-    final done = _operation = Completer<void>(), generation = _generation;
+    final done = _operation = Completer<void>();
+    var generation = _generation;
     // Before any check can fail: an earlier port failure must not stand for
     // this attempt's, which would drop the Block without VPN system proxy.
     _listenerFailure = null;
     try {
+      generation = await _interruptManualProbes();
+      _checkGeneration(generation);
       await _stopProcess(hold: true);
       _checkGeneration(generation);
       if (Platform.isWindows || Platform.isLinux) {
@@ -67,25 +70,41 @@ extension _ProxyRuntime on DesktopProxy {
       _guardStale = false;
       _operation = null;
       done.complete();
+      _scheduleAutomation();
     }
   }
 
-  // Another process can empty the geofile cache under the catalog. Prepare the
-  // selected route's files again once, as Refresh routing data would.
+  // Another process can empty the geofile cache under the catalog, and a
+  // backup restore or failed initial download leaves a route with URLs but no
+  // prepared revision yet. Prepare the selected route's files before starting,
+  // and retry once if the cache lost a recorded revision.
   Future<CatalogMap> _connectPreparingLostAssets() async {
-    // Only a Connect with a list to download waits for it: without one,
-    // Connect keeps its turn in the hand-off from a refresh that held the
-    // controller.
+    // Only a Connect with a list or geofiles to download waits for them:
+    // without either, Connect keeps its turn in the hand-off from a refresh
+    // that held the controller.
     final listsMissing =
         _catalog != null &&
         _missingLists(_catalog!) != null &&
         await _downloadMissingLists();
+    if (_catalog != null && _missingGeofiles(_catalog!) != null) {
+      try {
+        await _prepareMissingGeofiles();
+      } on PlatformException catch (error) {
+        if (const {'assets_missing', 'missing_geodata'}.contains(error.code)) {
+          _listenerFailure = null;
+          _state = 'failed';
+          await _syncSystemProxy();
+        }
+        rethrow;
+      }
+    }
     try {
       return await _connect(listsMissing: listsMissing);
     } on PlatformException catch (error) {
       if (error.code != 'assets_missing') rethrow;
     }
     final lost = DesktopProxy._runtimeAssets(_catalog!)['assetRevision'];
+    if (lost == null) throw desktopError('assets_missing');
     final stops = _linkStopGeneration;
     while (_operation != null) await _operation!.future;
     try {
@@ -106,12 +125,8 @@ extension _ProxyRuntime on DesktopProxy {
     return _connect(listsMissing: listsMissing);
   }
 
-  // The selected server's routing profile, when it is on, and its managed
-  // lists that were never downloaded. Their rules are not in the
-  // configuration until they are.
-  static ({String route, List<String> sources})? _missingLists(
-    DesktopCatalog catalog,
-  ) {
+  // The selected server's enabled routing profile, or null.
+  static CatalogMap? _selectedEnabledRoute(DesktopCatalog catalog) {
     final nodeId = catalog.selected;
     if (nodeId == null) return null;
     final source = catalog.sources
@@ -123,13 +138,76 @@ extension _ProxyRuntime on DesktopProxy {
     final id = source == null ? null : catalog.assignments[source['id']];
     if (id == null) return null;
     final route = catalog.route(id as String);
-    if (route['enabled'] != true) return null;
+    return route['enabled'] == true ? route : null;
+  }
+
+  // The selected enabled routing profile's ID when it configures geofile URLs
+  // without a prepared revision yet (for example after restoring a backup).
+  static String? _missingGeofiles(DesktopCatalog catalog) {
+    final route = _selectedEnabledRoute(catalog);
+    if (route == null || route['assetRevision'] != null) return null;
+    final profile = catalogMap(route['profile']);
+    final hasGeo = ['Geoipurl', 'Geositeurl'].any(
+      (key) => profile[key] is String && (profile[key]! as String).isNotEmpty,
+    );
+    return hasGeo ? route['id']! as String : null;
+  }
+
+  // Connect prepares the selected route's geofiles when it configures geofile
+  // URLs without a prepared revision, so Xray never starts with geodata rules
+  // and no assets (which would surface as a generic connection_failed).
+  Future<void> _prepareMissingGeofiles() async {
+    if (_catalog == null ||
+        !{'disconnected', 'prepared', 'failed'}.contains(_state))
+      return;
+    final stops = _linkStopGeneration;
+    while (_operation != null) await _operation!.future;
+    if (_disposed || stops != _linkStopGeneration) {
+      throw desktopError('cancelled');
+    }
+    if (_catalog == null || _missingGeofiles(_catalog!) == null) return;
+    PlatformException? failure;
+    await _mutate((candidate) async {
+      final routeId = _missingGeofiles(candidate);
+      if (routeId == null) return {};
+      try {
+        await _refreshGeofiles(candidate, routeId);
+      } on PlatformException catch (error) {
+        if (error.code == 'cancelled') rethrow;
+        candidate.geofilesFailed(routeId, error);
+        failure = error;
+      }
+      return {};
+    }, refreshAssets: false);
+    if (_disposed || stops != _linkStopGeneration) {
+      throw desktopError('cancelled');
+    }
+    if (failure != null) {
+      if (failure!.code == 'missing_geodata') throw failure!;
+      // The routing profile records the download error; Connect reports missing
+      // geofiles rather than starting Xray without them.
+      throw desktopError('assets_missing');
+    }
+  }
+
+  // The selected server's routing profile, when it is on, and its managed
+  // lists that were never downloaded. Their rules are not in the
+  // configuration until they are.
+  static ({String route, List<String> sources})? _missingLists(
+    DesktopCatalog catalog,
+  ) {
+    final route = _selectedEnabledRoute(catalog);
+    if (route == null) return null;
+    final id = route['id']! as String;
     final lists = catalogMap(route['lists'] ?? {});
+    final approvalRequired = DesktopCatalog.managedApprovalRequired(route);
     final missing = [
       for (final item in catalogList(
         catalogMap(route['profile'])['ManagedSources'],
       ))
-        if (!lists.containsKey(item['id'])) item['id']! as String,
+        if (!lists.containsKey(item['id']) &&
+            !approvalRequired.contains(item['url']))
+          item['id']! as String,
     ];
     return missing.isEmpty ? null : (route: id, sources: missing);
   }
@@ -177,7 +255,10 @@ extension _ProxyRuntime on DesktopProxy {
               fetch: fetch,
             );
         }
-        if (_missingLists(candidate) != null)
+        if (_missingLists(candidate) != null &&
+            DesktopCatalog.managedApprovalRequired(
+              candidate.route(missing.route),
+            ).isEmpty)
           candidate.putRoute({
             ...candidate.route(missing.route),
             'nextManagedRefreshAt': candidate.now,
@@ -285,8 +366,12 @@ extension _ProxyRuntime on DesktopProxy {
   // server. The catalog is unchanged, so nothing is saved.
   Future<void> _restart() async {
     if (_operation != null || _state != 'connected') throw desktopError('busy');
-    final done = _operation = Completer<void>(), generation = _generation;
+    final done = _operation = Completer<void>();
+    var generation = _generation;
     try {
+      generation = await _interruptManualProbes();
+      _checkGeneration(generation);
+      if (_state != 'connected') throw desktopError('busy');
       _state = 'reconnecting';
       await _stopProcess(hold: true);
       _checkGeneration(generation);
@@ -302,6 +387,7 @@ extension _ProxyRuntime on DesktopProxy {
     } finally {
       _operation = null;
       done.complete();
+      _scheduleAutomation();
     }
   }
 
@@ -312,6 +398,7 @@ extension _ProxyRuntime on DesktopProxy {
   }) async {
     _listenerFailure = null;
     if (catalog.selected == null) throw desktopError('invalid_profile');
+    if (_missingGeofiles(catalog) != null) throw desktopError('assets_missing');
     _state = 'connecting';
     _coreStatus = null;
     _coreRuns(catalog, null);
@@ -420,6 +507,8 @@ extension _ProxyRuntime on DesktopProxy {
     _transferNow = false;
     if (_stallRestart != _ProxyAutomation._serverRevision(catalog))
       _stallRestart = null;
+    _checkLivenessChanged();
+    _scheduleAutomation();
   }
 
   // What the app keeps of the servers a core changes between by itself:
@@ -535,6 +624,7 @@ extension _ProxyRuntime on DesktopProxy {
     CatalogMap payload, {
     Duration? timeout,
     bool allowDisposed = false,
+    int? manualProbe,
   }) async {
     final generation = _generation;
     final session = {'runVPN', 'stopVPN', 'reloadVPN'}.contains(method);
@@ -586,7 +676,9 @@ extension _ProxyRuntime on DesktopProxy {
     }
     if (!reused)
       unawaited(process.stderr.drain<void>().catchError((Object _) {}));
+    void cancelProbe() => process.kill();
     if (cancellable) _workers.add(process);
+    if (manualProbe != null) _manualProbeCancels.add(cancelProbe);
     var retained = leased;
     if (!reused)
       unawaited(
@@ -604,7 +696,10 @@ extension _ProxyRuntime on DesktopProxy {
         }),
       );
     try {
-      if (cancellable && !allowDisposed) _checkGeneration(generation);
+      if (cancellable && !allowDisposed && _stale(generation, manualProbe)) {
+        process.kill();
+        throw desktopError('cancelled');
+      }
       if (runtime) {
         _metricsProcess = process;
         _latestMetrics = {};
@@ -694,13 +789,14 @@ extension _ProxyRuntime on DesktopProxy {
       }
       return catalogMap(reply['data'] ?? {});
     } on Object catch (error) {
-      // A worker ended by Stop must stop its caller's loop, not read as failed.
-      if (cancellable && !allowDisposed && generation != _generation)
+      // A worker ended by Stop or probe preemption must stop its caller's loop.
+      if (cancellable && !allowDisposed && _stale(generation, manualProbe))
         throw desktopError('cancelled');
       if (error is PlatformException) rethrow;
       throw desktopError('operation_failed');
     } finally {
       _workers.remove(process);
+      if (manualProbe != null) _manualProbeCancels.remove(cancelProbe);
       if (!retained) {
         if (timeout != null && !runtime && !lease) process.kill();
         await _reap(launch);
@@ -861,12 +957,15 @@ extension _ProxyRuntime on DesktopProxy {
       if (stalled) _transferNow = true;
     }
     _automation.corePathChanged(_now);
+    _checkLivenessChanged();
+    _scheduleAutomation();
   }
 
   void _reportUnexpectedStop({required bool session}) {
     _state = 'failed';
     if (session && _catalog?.settings.blockWithoutVPN == true)
       _guardKept = true;
+    unawaited(_syncSystemProxy());
     // Settings edits reconnect, so the catalog matches the running session.
     final settings = _catalog?.settings;
     _listener?.call(
@@ -1137,11 +1236,10 @@ extension _ProxyRuntime on DesktopProxy {
     final deadline = _disposed ? DateTime.now().add(_helperExitGrace) : null;
     // A connect clears this mark when it ends, which may be before the stops do.
     final stale = _guardStale;
-    for (final worker in _workers.toList()) {
-      worker.kill();
-    }
+    _killWorkers();
     await _stopProcess(release: release, deadline: deadline);
     await _operation?.future;
+    await _manualProbesDone?.future;
     // A launch can cross the first cancellation.
     await _stopProcess(release: release, deadline: deadline);
     // No helper took the stop: one that crashed or was reaped leaves its kill

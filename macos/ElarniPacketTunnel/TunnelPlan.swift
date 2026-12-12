@@ -44,7 +44,10 @@ struct TunnelPlan: Codable, Sendable {
     }) else { throw TunnelPlanError.invalidBounds }
     try Self.validateRouting(revision: routingRevision, digest: routingDigest, assets: assetRevision)
     try runtimeSettings.validate()
-    let routesIPv6 = runtimeSettings.includedRoutes.contains { $0.contains(":") }
+    let routesIPv6 = TunnelSettingsFactory.routesIPv6(
+      includedRoutes: runtimeSettings.includedRoutes,
+      excludedRoutes: runtimeSettings.excludedRoutes + (runtimeSettings.hideVPNIcon ? TunnelSettingsFactory.hideVPNIconRoutes : [])
+    )
     let hasReachableDNS = dnsServers.contains { server in
       var ipv4 = in_addr()
       var ipv6 = in6_addr()

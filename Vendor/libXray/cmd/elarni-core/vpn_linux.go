@@ -1245,16 +1245,18 @@ type linuxRoute struct {
 // linuxPhysicalPath is the route the kernel picks for marked sockets, per family. The
 // lookup (ip route get ... mark) sends nothing; documentation addresses follow the default.
 func linuxPhysicalPath(mark uint32) (path [2]linuxRoute) {
+	families := [2]int{netlink.FAMILY_V4, netlink.FAMILY_V6}
 	for i, destination := range []string{"192.0.2.1", "2001:db8::1"} {
 		routes, err := netlink.RouteGetWithOptions(net.ParseIP(destination), &netlink.RouteGetOptions{Mark: mark})
 		if err == nil && len(routes) > 0 && routes[0].Type == unix.RTN_UNICAST {
-			path[i] = linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String(), routes[0].Table}
+			source := linuxStableLinkAddresses(routes[0].LinkIndex, families[i], routes[0].Src)
+			path[i] = linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), source, routes[0].Table}
 			continue
 		}
 		// Elarni: a route that filters the documentation prefix (unreachable, prohibit, blackhole or
 		// throw 192.0.2.0/24) answers every lookup alike, which would hide a change of the default
 		// route: read that route itself.
-		path[i] = linuxMainDefault([2]int{netlink.FAMILY_V4, netlink.FAMILY_V6}[i])
+		path[i] = linuxMainDefault(families[i])
 	}
 	return path
 }
@@ -1286,7 +1288,7 @@ func linuxMainDefault(family int) linuxRoute {
 	if link == 0 && len(first.MultiPath) > 0 && first.MultiPath[0] != nil {
 		link, gateway = first.MultiPath[0].LinkIndex, first.MultiPath[0].Gw
 	}
-	return linuxRoute{link, gateway.String(), first.Src.String(), first.Table}
+	return linuxRoute{link, gateway.String(), linuxStableLinkAddresses(link, family, first.Src), first.Table}
 }
 
 // linuxStrictReversePath reports whether the IPv4 reverse-path filter is strict (1) on any of the

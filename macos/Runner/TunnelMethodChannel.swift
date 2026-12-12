@@ -11,6 +11,11 @@ import ServiceManagement
 final class TunnelMethodChannel {
   let channel: FlutterMethodChannel
   var manager: NETunnelProviderManager?
+  /// True after `loadAllOwnedManagers()` confirmed no Elarni VPN profile exists, avoiding repeated
+  /// preferences reads during idle polls until configuration changes or a local mutation runs.
+  var managerMissing = false
+  private var managerCacheGeneration: UInt64 = 0
+  private var maintenancePendingCatalog = false
   var subscriptions: SubscriptionStore?
   let settingsStore: TunnelSettingsStore
   let commands: TunnelCommandCoordinator
@@ -18,15 +23,25 @@ final class TunnelMethodChannel {
   let observesSystem: Bool
   let loadPreferences: () async throws -> [NETunnelProviderManager]
   private let makeSubscriptions: @MainActor () throws -> SubscriptionStore
+  /// Where the catalog is kept, for a reset of what in it cannot be read again.
+  private let storageFolders: @MainActor () throws -> CatalogStorage
+  /// Why the catalog's last open failed, until one succeeds (storageStatus).
+  private(set) var storageFailure: StorageFailure?
   private var deepLinkObserver: NSObjectProtocol?
   /// The channel the app's window created, which the Shortcuts actions drive (ConnectionIntents.swift).
   static weak var shared: TunnelMethodChannel?
   var automation = AutomationPolicy()
   var automationConfiguration = AutomationConfiguration()
+  /// Shared pacing ledger across active health checks, recovery/optimization rounds, and manual probes.
+  let probeStarts = ProbeStartSpacing()
   /// Test hook for standalone CLI checks without a bundled elarni-core executable.
   var validatePlanOverride: ((Data) async throws -> Void)?
   /// Test hook overriding the link confirmation sheet when running without NSApp.
   var confirmLinkAction: ((_ message: String, _ action: String) async -> Bool)?
+  /// Test hook overriding `checkUpdate` core fetch; production routes through `SubscriptionFeedFetcher.checkUpdate`.
+  var checkUpdateFetcher: (URL, String?) async throws -> [String: Any] = {
+    try await SubscriptionFeedFetcher.checkUpdate($0, held: $1)
+  }
   var automationUnreadable = false
   var automationStatus = "disabled"
   var automationCandidateFailures: [String: String] = [:]
@@ -89,7 +104,9 @@ final class TunnelMethodChannel {
   ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
-  private var maintenanceNow: () -> Date = Date.init
+  var maintenanceNow: () -> Date = Date.init
+  /// Count of `scheduleMaintenance()` evaluations while observing the system (for tests).
+  var maintenanceScheduleCount = 0
   /// Connect's download of routing lists never downloaded; Stop ends it.
   var connectListDownload: Task<Bool, Never>?
   var automationObservers: [NSObjectProtocol] = []
@@ -106,6 +123,8 @@ final class TunnelMethodChannel {
   var rolledBackPlanDigests: Set<String> = []
   // The provider instance whose version the app last compared with its own.
   private var versionCheckedInstance: String?
+  // The provider session (instance, generation, plan digest) for which a per-app unresolved-target notice was emitted.
+  var perAppUnresolvedNotified: (instanceID: String, generation: UInt64, configurationDigest: String)?
   var automationNow: () -> Double = { ProcessInfo.processInfo.systemUptime }
   var automationSleep: (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
   var automationJitter: () -> Double = { Double.random(in: -1...1) }
@@ -120,6 +139,8 @@ final class TunnelMethodChannel {
   private var explicitStopGeneration: UInt64 = 0
   /// Latency measurement of a server through a probe core of its own.
   var automationProbe: ([String: Any]) async throws -> NativeProbeResult = { try await TunnelMethodChannel.automaticNativeProbe($0) }
+  /// Single transfer check request; overridden in tests that run without `libXray`.
+  var automationTransferProbe: ([String: Any]) async throws -> [String: Any] = { try await TunnelMethodChannel.automaticNativeTransfer($0) }
   /// Shared with the extension: the log level it reads and the lines it kept when it stopped.
   var logsDirectory: () -> URL? = {
     FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac")?
@@ -134,7 +155,8 @@ final class TunnelMethodChannel {
 
   init(messenger: FlutterBinaryMessenger, defaults: UserDefaults = .standard,
        observesSystem: Bool = true,
-       makeSubscriptions: @escaping @MainActor () throws -> SubscriptionStore = { try SubscriptionStore() },
+       makeSubscriptions: (@MainActor () throws -> SubscriptionStore)? = nil,
+       storageFolders: @escaping @MainActor () throws -> CatalogStorage = { try CatalogStorage.standard() },
        loadPreferences: @escaping () async throws -> [NETunnelProviderManager] = {
          try await NETunnelProviderManager.loadAllFromPreferences()
        }) {
@@ -144,7 +166,11 @@ final class TunnelMethodChannel {
     bridgeRestarts = CoreRestartBudget(defaults: defaults, now: Date().timeIntervalSince1970)
     self.observesSystem = observesSystem
     self.loadPreferences = loadPreferences
-    self.makeSubscriptions = makeSubscriptions
+    let settingsStore = self.settingsStore
+    self.makeSubscriptions = makeSubscriptions ?? {
+      try SubscriptionStore(restorePerAppTargets: { try settingsStore.restorePerAppTargets($0) })
+    }
+    self.storageFolders = storageFolders
     channel = FlutterMethodChannel(name: "com.elarni/tunnel", binaryMessenger: messenger)
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(Self.flutterError("unavailable")) }
@@ -174,9 +200,19 @@ final class TunnelMethodChannel {
         break
       }
       Task { @MainActor in
+        // Why the catalog's last open failed: asking opens nothing, not even through the schedulers below.
+        if call.method == "storageStatus" {
+          return result(["code": self.storageFailure.map { $0.code as Any } ?? NSNull(),
+                         "resettable": self.storageFailure?.resettable == true])
+        }
         let checksRevision = Self.automationMutationMethods.contains(call.method)
         let revision = checksRevision ? self.automationRevision() : nil
-        defer { self.scheduleAutomation(); self.scheduleMaintenance() }
+        let readOnly = Self.readOnlyMethods.contains(call.method)
+        if !readOnly { self.invalidateManagerCache() }
+        defer {
+          self.scheduleAutomation()
+          if !readOnly { self.scheduleMaintenance() }
+        }
         do {
           // The recording stays reachable when the catalog cannot be opened, and never reconciles a connection.
           if call.method == "markRecording" {
@@ -190,10 +226,27 @@ final class TunnelMethodChannel {
           if call.method == "saveFile" {
             return result(try self.saveFile(Self.arguments(call)))
           }
-          // Stop must remain available even if the catalog cannot be opened.
-          let stopping = ["disconnect", "repairTunnel"].contains(call.method)
+          // Reading the update feed needs neither the catalog nor the connection command owner.
+          if call.method == "checkUpdate" {
+            let arguments = try Self.arguments(call)
+            guard let text = arguments["url"] as? String, text.utf8.count <= 2048,
+                  !text.unicodeScalars.contains(where: {
+                    $0.value <= 0x20 || $0.value == 0x7f || $0 == "\"" || $0 == "'"
+                  }),
+                  let url = URL(string: text), url.scheme?.lowercased() == "https",
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil else {
+              throw SubscriptionError.invalidURL
+            }
+            guard arguments["held"] == nil || arguments["held"] is NSNull || arguments["held"] is String else {
+              throw SubscriptionError.invalidFeed
+            }
+            return result(try await self.checkUpdateFetcher(url, arguments["held"] as? String))
+          }
+          // Refused before it takes Stop's intent, which would stop a running tunnel.
+          if call.method == "resetStorage", !self.storageResettable() { throw RunnerTunnelError.busy }
+          // Stop, and the reset of a catalog that does not open, must remain available.
+          let stopping = ["disconnect", "repairTunnel", "resetStorage"].contains(call.method)
           let explicitStop = stopping || call.method == "restoreCatalogBackup"
-          let readOnly = Self.readOnlyMethods.contains(call.method)
           let allowsTeardown = Self.explicitTeardownMethods.contains(call.method)
           if explicitStop { self.explicitStopGeneration += 1 }
           let stopGeneration = self.explicitStopGeneration
@@ -254,7 +307,7 @@ final class TunnelMethodChannel {
               return
             }
             var id = ""
-            try await self.commands.perform { id = try store.registerProfiles(content) }
+            try await self.commands.perform { id = try await store.registerProfiles(content) }
             // What the user imports, a subscription or a local server, selects its first server when none is selected (D-6).
             result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             return
@@ -310,12 +363,14 @@ final class TunnelMethodChannel {
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
-          let intent: TunnelCommandCoordinator.Intent? = ["disconnect", "restoreCatalogBackup", "repairTunnel"].contains(call.method)
-            ? .disconnected : (call.method == "connect" ? .connected : nil)
+          let intent: TunnelCommandCoordinator.Intent? = ["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"]
+            .contains(call.method) ? .disconnected : (call.method == "connect" ? .connected : nil)
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
           try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly) {
-            if !["disconnect", "restoreCatalogBackup", "repairTunnel"].contains(call.method) { try await self.reconcileDisconnectedIntent() }
+            if !["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(call.method) {
+              try await self.reconcileDisconnectedIntent()
+            }
             switch call.method {
             case "configureAutomation":
               result(try await self.configureAutomation(Self.arguments(call)))
@@ -326,7 +381,7 @@ final class TunnelMethodChannel {
             case "inboundCredentials":
               result(try self.settingsStore.current.inboundCredentialRef.map { try self.subscriptionStore().inboundCredentials(ref: $0) } ?? [:])
             case "systemInfo":
-              result(Self.systemInfo())
+              result(await Self.systemInfo())
             case "setLaunchAtLogin":
               guard let enabled = try Self.arguments(call)["enabled"] as? Bool else {
                 throw RunnerTunnelError.invalidSettings
@@ -340,13 +395,13 @@ final class TunnelMethodChannel {
                 } else if service.status != .notRegistered {
                   try await service.unregister()
                 }
-                result(Self.systemInfo())
+                result(await Self.systemInfo())
               } catch {
                 let failure = error as NSError
                 result(FlutterError(
                   code: "login_registration_failed",
                   message: "macOS could not update launch at login (\(failure.domain): \(failure.code)).",
-                  details: Self.systemInfo()
+                  details: await Self.systemInfo()
                 ))
               }
             case "routeTable":
@@ -359,9 +414,7 @@ final class TunnelMethodChannel {
                 throw RunnerTunnelError.invalidSettings
               }
               let apps = arguments["apps"] as? [String] ?? []
-              result(try await Task.detached {
-                try SubscriptionFeedFetcher.invoke("checkProcessRules", ["rules": rules, "apps": apps])
-              }.value)
+              result(try await SubscriptionFeedFetcher.invokeAsync("checkProcessRules", ["rules": rules, "apps": apps]))
             case "updateTunnelSettings":
               let settings = try AppTunnelSettings(arguments: Self.arguments(call), base: self.settingsStore.current)
               let applied = try await self.apply(settings: settings)
@@ -401,17 +454,11 @@ final class TunnelMethodChannel {
             case "deleteNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
-              let snapshot = try self.subscriptionStore().deleteNode(id: id)
-              // A server the tunnel's core may move to leaves the tunnel with it. The deletion is saved by
-              // now: a tunnel that does not take its plan is offered it again, and the call does not fail.
-              await self.reconcileCorePlanLater()
-              result(snapshot)
+              result(try await self.deleteNodesAndCleanup(ids: [id]))
             case "deleteNodes":
               let arguments = try Self.arguments(call)
               guard let ids = arguments["nodeIds"] as? [String] else { throw SubscriptionError.invalidState }
-              let snapshot = try self.subscriptionStore().deleteNodes(ids: ids)
-              await self.reconcileCorePlanLater()
-              result(snapshot)
+              result(try await self.deleteNodesAndCleanup(ids: ids))
             case "showNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
@@ -498,7 +545,8 @@ final class TunnelMethodChannel {
               guard let password = try Self.arguments(call)["password"] as? String else { throw SubscriptionError.invalidFeed }
               // Subscriptions a backup may not hold are left out; the result names them.
               let backup = try self.subscriptionStore().backupCatalog()
-              let sealed = try Self.invokeLibXray(method: "sealCatalogBackup", payload: ["catalog": backup.document, "password": password])
+              let sealed = try await Self.invokeCore(method: "sealCatalogBackup",
+                payload: ["catalog": backup.document, "password": password], timeout: 60)
               guard let text = sealed["text"] as? String else { throw SubscriptionError.invalidFeed }
               if (call.arguments as? [String: Any])?["headless"] as? Bool == true {
                 result(["text": text, "excluded": backup.excluded])
@@ -516,8 +564,8 @@ final class TunnelMethodChannel {
                       content.utf8.count <= 12 * 1024 * 1024 else { throw SubscriptionError.invalidFeed }
                 text = content
               } else { text = try CatalogBackupFile.open() }
-              let opened = try Self.invokeLibXray(method: "openCatalogBackup",
-                payload: ["text": text, "password": password])
+              let opened = try await Self.invokeCore(method: "openCatalogBackup",
+                payload: ["text": text, "password": password], timeout: 60)
               guard let payload = opened["catalog"] as? [String: Any] else { throw SubscriptionError.invalidFeed }
               let disabled = AutomationConfiguration()
               let disabledData = try JSONEncoder().encode(disabled)
@@ -526,7 +574,7 @@ final class TunnelMethodChannel {
                 $0.hasPrefix("node:") ? String($0.dropFirst(5)) : nil
               })
               do {
-                _ = try store.beginBackupRestore(payload, perAppServerIDs: perAppServerIDs)
+                _ = try await store.beginBackupRestore(payload, perAppServerIDs: perAppServerIDs)
                 try await self.removeSavedPlan()
                 try Task.checkCancellation()
                 try store.finishBackupRestore()
@@ -546,6 +594,8 @@ final class TunnelMethodChannel {
               self.scheduleMaintenance()
               await self.reclaimRoutingFiles()
               result(store.snapshot())
+            case "resetStorage":
+              result(try await self.resetStorage())
             case "repairTunnel":
               try await self.repairTunnel()
               result(["state": "disconnected"])
@@ -565,7 +615,7 @@ final class TunnelMethodChannel {
               let args = try Self.arguments(call)
               guard let id = args["id"] as? String else { throw SubscriptionError.notFound }
               let text = try self.subscriptionStore().sharingText(id: id, subscription: args["subscription"] as? Bool == true)
-              var shared = try Self.invokeLibXray(method: "clientQR", payload: ["text": text])
+              var shared = try await Self.invokeCore(method: "clientQR", payload: ["text": text])
               shared["text"] = text
               result(shared)
             // A local group has no subscription link; its servers share as links. Flutter words a refusal
@@ -576,7 +626,7 @@ final class TunnelMethodChannel {
                 throw SubscriptionError.notFound
               }
               do {
-                result(["text": try self.subscriptionStore().shareLinks(subscriptionID: id, nodeIDs: nodeIDs)])
+                result(["text": try await self.subscriptionStore().shareLinks(subscriptionID: id, nodeIDs: nodeIDs)])
               } catch SubscriptionError.incompatibleProfile(let message) where message.hasSuffix(SubscriptionStore.noShareLinkSuffix) {
                 result(FlutterError(code: "no_share_link", message: message,
                                     details: String(message.dropLast(SubscriptionStore.noShareLinkSuffix.count))))
@@ -585,7 +635,7 @@ final class TunnelMethodChannel {
               }
             case "qrCode":
               guard let text = try Self.arguments(call)["text"] as? String, !text.isEmpty else { throw SubscriptionError.invalidFeed }
-              result(try Self.invokeLibXray(method: "clientQR", payload: ["text": text]))
+              result(try await Self.invokeCore(method: "clientQR", payload: ["text": text]))
             // Showing a server's config is subject to the same provider limits as sharing it.
             case "nodeConfig":
               guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
@@ -596,7 +646,7 @@ final class TunnelMethodChannel {
               guard NSWorkspace.shared.open(url) else { throw SubscriptionError.invalidURL }
               result(["opened": true])
             case "openUpdateLink":
-              // Only the https page an update feed named; the Flutter UI reads the feed itself.
+              // Only the https page an update feed named; the core reads the feed through checkUpdate.
               guard let text = try Self.arguments(call)["url"] as? String, text.utf8.count <= 2048,
                     let url = URL(string: text), url.scheme == "https", url.host?.isEmpty == false else {
                 throw SubscriptionError.invalidURL
@@ -624,12 +674,23 @@ final class TunnelMethodChannel {
               let removesSelection = store.removesSelection(subscriptionID: id) ||
                 runningSecret.map { store.holdsSecret($0, subscriptionID: id) } == true
               let previousIntent = self.commands.intent
-              var synchronized = false, stopped = false
+              let previousSettings = self.settingsStore.current
+              let deletedNodes = store.nodeIDs(subscriptionID: id)
+              let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedNodes)
+              let affectedTargets = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
+              let requiresPerAppSync = removesSelection ? false : try await self.runningPlanUsesPerAppTargets(
+                affectedTargets, deletedNodeIDs: deletedNodes, subscriptionID: id, store: store)
+              let previousCorePlanStale = self.corePlanStale
+              var synchronized = false, stopped = false, savedSettings = false
               let deleted: (snapshot: [String: Any], removedSelection: Bool)
               do {
-                deleted = try await store.delete(id: id) {
+                deleted = try await store.delete(id: id, perAppTargets: affectedTargets) {
                   // The store has journaled and saved the deletion by now. One that fails earlier leaves
                   // the subscription, so the tunnel, its saved plan and the intent stay as they were.
+                  if !affectedTargets.isEmpty {
+                    try self.settingsStore.save(rewrittenSettings)
+                    savedSettings = true
+                  }
                   if removesSelection {
                     stopped = true
                     try self.commands.persist(.disconnected)
@@ -646,10 +707,12 @@ final class TunnelMethodChannel {
                   } else {
                     // Its servers leave the tunnel whose core may move to them: deleting a keychain entry
                     // does not take a server from a core that already has it.
-                    try await self.reconcileCorePlan()
+                    try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresPerAppSync)
                   }
                 }
               } catch {
+                if savedSettings { try? self.settingsStore.save(previousSettings) }
+                if self.corePlanUnsaved == nil { self.corePlanStale = previousCorePlanStale }
                 if synchronized && !Task.isCancelled {
                   _ = try await self.performRoutingMutation(store) { store.routing.snapshot() }
                 }
@@ -727,7 +790,7 @@ final class TunnelMethodChannel {
                 state = self.stateName(selected.connection.status)
                 if state == "connected" { self.bridgeRestartFailed = false }
                 if ["connected", "reasserting"].contains(state) { metrics = try? await self.runtimeMetrics() }
-                else { self.coreFailover = nil }
+                else { self.coreFailover = nil; self.perAppUnresolvedNotified = nil }
                 // The provider keeps its routes when its core stops by itself, and the system then
                 // says reasserting, as during a server switch; the provider tells the two apart.
                 if state == "reasserting", let metrics, CoreRestartBudget.coreFailed(metrics) {
@@ -744,7 +807,7 @@ final class TunnelMethodChannel {
               }
               // A successful preferences read with no Elarni profile is a
               // known disconnected state. Actual query errors still propagate.
-              catch RunnerTunnelError.notPrepared { state = "disconnected" }
+              catch RunnerTunnelError.notPrepared { state = "disconnected"; self.perAppUnresolvedNotified = nil }
               let liveness = state == "connected" ? metrics?["liveness"] as? String : nil
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
@@ -810,6 +873,8 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "per_app_target_missing", message: "An app in Per-app routing uses a server that no longer exists. Choose another target for it in Per-app routing.", details: rules))
         } catch RunnerTunnelError.perAppTargetChained(let rules) {
           result(FlutterError(code: "per_app_target_chained", message: "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.", details: rules))
+        } catch RunnerTunnelError.perAppProxyOwnPort(let rules) {
+          result(FlutterError(code: "per_app_proxy_own_port", message: "An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app's target first.", details: rules))
         } catch RunnerTunnelError.invalidRouteEnforcement {
           result(FlutterError(code: "invalid_route_enforcement", message: "Route enforcement requires specific included routes and Include all networks off. For a full tunnel, turn enforcement off and use Include all networks.", details: nil))
         } catch let failure as RunnerProbeFailure {
@@ -858,6 +923,8 @@ final class TunnelMethodChannel {
           result(Self.flutterError("fetch_failed"))
         } catch RunnerTunnelError.invalidSettings {
           result(Self.flutterError("invalid_settings"))
+        } catch let failure as StorageFailure {
+          result(Self.flutterError(failure.code))
         } catch {
           let failure = error as NSError
           result(Self.flutterError(failure.domain == NEVPNErrorDomain ? "vpn_configuration_failed" : "operation_failed"))
@@ -875,6 +942,16 @@ final class TunnelMethodChannel {
         await self?.processDeepLinks(RoutingDeepLinkInbox.takeAll())
       }
     }
+    // Observe VPN configuration changes before startup's first preferences lookup so an
+    // invalidation during startup cannot be lost behind a negative-cached miss.
+    automationObservers.append(NotificationCenter.default.addObserver(
+      forName: .NEVPNConfigurationChange, object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        guard let self else { return }
+        self.handleConfigurationChange()
+      }
+    })
     Task { @MainActor [weak self] in
       await self?.processDeepLinks(RoutingDeepLinkInbox.takeAll())
     }
@@ -925,8 +1002,9 @@ final class TunnelMethodChannel {
         if routing {
           try await commands.perform { _ = try await self.importRoutingContent(input.text) }
         } else {
+          defer { scheduleMaintenance() }
           var id = ""
-          try await commands.perform { id = try store.registerProfiles(value) }
+          try await commands.perform { id = try await store.registerProfiles(value) }
           _ = try await store.refresh(id: id, explicitImport: true)
           notice = refreshNotices.removeValue(forKey: id) ?? notice
         }
@@ -960,6 +1038,7 @@ final class TunnelMethodChannel {
     NSApp?.mainWindow?.deminiaturize(nil)
     NSApp?.activate(ignoringOtherApps: true)
     if method == "status" { return }
+    invalidateManagerCache()
     automationCommandReceived(method)
     defer { scheduleAutomation(); scheduleMaintenance() }
     if !stopping { try await downloadMissingLists() }
@@ -1094,10 +1173,18 @@ final class TunnelMethodChannel {
   func runtimeMetrics() async throws -> [String: Any] {
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
-    catch RunnerTunnelError.notPrepared { return [:] }
+    catch RunnerTunnelError.notPrepared {
+      coreFailover = nil
+      perAppUnresolvedNotified = nil
+      return [:]
+    }
     guard let session = selected.connection as? NETunnelProviderSession,
-          [.connected, .reasserting].contains(selected.connection.status),
-          let response = try await sendProviderMessage(Data("state".utf8), session: session),
+          [.connected, .reasserting].contains(selected.connection.status) else {
+      coreFailover = nil
+      perAppUnresolvedNotified = nil
+      return [:]
+    }
+    guard let response = try await sendProviderMessage(Data("state".utf8), session: session),
           let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
       coreFailover = nil
       return [:]
@@ -1110,6 +1197,20 @@ final class TunnelMethodChannel {
       if let own = Self.bundleVersion, running != own {
         channel.invokeMethod("subscriptionsChanged", arguments: ["error": String(localized:
           "The VPN extension that is running (\(running)) is not this app's (\(own)). Delete other copies of Elarni, then disconnect and connect again.")])
+      }
+    }
+    if object["state"] as? String == "connected" {
+      if object["perAppTargetUnresolved"] as? Bool == true,
+         let instance = object["instanceID"] as? String,
+         let generation = object["generation"] as? UInt64 {
+        let key = (instanceID: instance, generation: generation,
+                   configurationDigest: object["configurationDigest"] as? String ?? "")
+        if perAppUnresolvedNotified.map({ $0 != key }) ?? true {
+          perAppUnresolvedNotified = key
+          channel.invokeMethod("subscriptionsChanged", arguments: ["error": "per_app_target_unresolved"])
+        }
+      } else {
+        perAppUnresolvedNotified = nil
       }
     }
     if object["state"] as? String == "connected", commands.intent == .connected,
@@ -1338,13 +1439,53 @@ final class TunnelMethodChannel {
     return [:]
   }
 
+  /// Whether the catalog fails to open now as `storage_corrupt`, the only failure a reset sets aside.
+  @MainActor
+  func storageResettable() -> Bool {
+    (try? subscriptionStore()) == nil && storageFailure?.resettable == true
+  }
+
+  /// The desktop core's resetStorage: sets aside what cannot be read again (CatalogStorage.reset) and
+  /// starts empty. As a restore, it stops the tunnel for the catalog change, removes the saved plan and
+  /// turns recovery off, whose servers are gone; Keychain items and settings stay.
+  @MainActor
+  private func resetStorage() async throws -> [String: Any] {
+    guard storageResettable() else { throw RunnerTunnelError.busy }
+    let storage: CatalogStorage
+    do { storage = try storageFolders() } catch { throw StorageFailure(error) }
+    try await stopForCatalogChange()
+    try await removeSavedPlan()
+    try Task.checkCancellation()
+    try commands.requireReadableIntent()
+    let name = try storage.reset { _ = try self.subscriptionStore() }
+    let disabled = AutomationConfiguration()
+    let disabledData = try JSONEncoder().encode(disabled)
+    invalidateAutomation(configuration: true)
+    automationConfiguration = disabled
+    automationDefaults.set(disabledData, forKey: Self.automationKey)
+    automationUnreadable = false
+    automationPaused = false
+    automationStatus = "disabled"
+    saveEpisode()
+    await reclaimRoutingFiles()
+    return ["setAside": name != nil, "name": name.map { $0 as Any } ?? NSNull(), "state": "disconnected"]
+  }
+
   @MainActor
   func subscriptionStore() throws -> SubscriptionStore {
     if let subscriptions {
       guard !subscriptions.publicationRecoveryRequired else { throw SubscriptionError.invalidState }
       return subscriptions
     }
-    let store = try makeSubscriptions()
+    let store: SubscriptionStore
+    do { store = try makeSubscriptions() }
+    catch {
+      let failure = StorageFailure(error)
+      storageFailure = failure
+      throw failure
+    }
+    storageFailure = nil
+    store.restorePerAppTargets = { [weak self] in try self?.settingsStore.restorePerAppTargets($0) }
     store.recovery = { [weak self] in
       guard let self else { return (false, []) }
       return (self.automationConfiguration.enabled, self.automationConfiguration.nodeIDs)
@@ -1405,6 +1546,10 @@ final class TunnelMethodChannel {
           return store.routing.snapshot()
         }
       }
+    }
+    if maintenancePendingCatalog {
+      maintenancePendingCatalog = false
+      scheduleMaintenance()
     }
     return store
   }
@@ -1477,6 +1622,7 @@ final class TunnelMethodChannel {
   private func reconcileInterruptedPublication(allowProtectedTeardown: Bool = true) async throws {
     let store = try subscriptionStore()
     guard store.runtimeReconciliationRequired else { return }
+    invalidateManagerCache()
     let selected: NETunnelProviderManager?
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { selected = nil }
@@ -1488,8 +1634,9 @@ final class TunnelMethodChannel {
     }
     if !allowProtectedTeardown, let selected,
        !allowsAutomaticProviderRestart(selected),
-       ![.disconnected, .invalid].contains(selected.connection.status) {
-      // Keep a kill-switch-blocking tunnel up until an explicit user Stop or Connect reconciles it.
+       ![.disconnected, .invalid].contains(selected.connection.status)
+         || selected.isOnDemandEnabled {
+      // Keep a kill-switch-blocking tunnel or armed On Demand profile up until an explicit user Stop or Connect reconciles it.
       return
     }
     // The provider can outlive a host crash after candidate activation. A rolled
@@ -1512,8 +1659,68 @@ final class TunnelMethodChannel {
     try Task.checkCancellation()
     try commands.requireReadableIntent()
     try store.finishRuntimeReconciliation()
+    scheduleMaintenance()
     try? store.reclaimRetiredSecrets()
     await reclaimRoutingFiles()
+  }
+
+  /// Whether a running/transitioning tunnel's plan uses any rewritten per-app target or deleted server secret.
+  @MainActor
+  private func runningPlanUsesPerAppTargets(_ affected: [String: String], deletedNodeIDs: Set<String>,
+                                            subscriptionID: String? = nil, store: SubscriptionStore) async throws -> Bool {
+    guard !affected.isEmpty else { return false }
+    let selected: NETunnelProviderManager
+    do { selected = try await loadManager() } catch RunnerTunnelError.notPrepared { return false }
+    guard ![.disconnected, .invalid].contains(selected.connection.status) else { return false }
+    let refs = Set(deletedNodeIDs.compactMap { try? store.outboundRef(nodeID: $0) })
+    let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    return [saved, corePlanUnsaved].compactMap { $0 }.contains {
+      (((try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["settings"] as? [String: Any])?["perAppTargets"] as? [String: String] ?? [:]).contains { rule, value in
+        value.hasPrefix("server:") && {
+          let ref = String(value.dropFirst(7))
+          return affected[rule] != nil || refs.contains(ref) || subscriptionID.map { store.holdsSecret(ref, subscriptionID: $0) } == true
+        }()
+      }
+    }
+  }
+
+  @MainActor
+  private func reconcileDeleteCorePlan(store: SubscriptionStore, requirePerAppTargetSync: Bool) async throws {
+    do { try await reconcileCorePlan(requirePerAppTargetSync: requirePerAppTargetSync) }
+    catch {
+      let restoreFailed = { if case RunnerTunnelError.nodeSwitchRestoreFailed = error { return true }; return false }()
+      if (restoreFailed || corePlanUnsaved != nil), store.publicationInProgress { try store.rollbackPublication(recoveringAfterInterruption: true) }
+      throw error
+    }
+  }
+
+  /// Deletes [ids], rewriting per-app server targets naming them to follow routing rules so headless
+  /// callers never leave broken targets. Settings roll back if the store deletion or running sync fails.
+  @MainActor
+  private func deleteNodesAndCleanup(ids: [String]) async throws -> [String: Any] {
+    let store = try subscriptionStore(), deletedIDs = Set(ids), previousSettings = settingsStore.current
+    let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedIDs)
+    let affected = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
+    let snapshot: [String: Any]
+    if affected.isEmpty {
+      snapshot = try store.deleteNodes(ids: ids)
+      await reconcileCorePlanLater()
+      return snapshot
+    }
+    let requiresSync = try await runningPlanUsesPerAppTargets(affected, deletedNodeIDs: deletedIDs, store: store)
+    let previousStale = corePlanStale
+    var savedSettings = false
+    do {
+      snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected) {
+        try self.settingsStore.save(rewrittenSettings); savedSettings = true
+        try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresSync)
+      }
+    } catch {
+      if savedSettings { try? settingsStore.save(previousSettings) }
+      if corePlanUnsaved == nil { corePlanStale = previousStale }
+      throw error
+    }
+    return snapshot
   }
 
   /// A refresh's result for the window, with the notice its publication left.
@@ -1541,6 +1748,8 @@ final class TunnelMethodChannel {
     // What the window called the selected server, which this publication may remove.
     let previousNode = store.selectedNodeID()
     let previousNames = previousNode.flatMap { store.names(nodeID: $0) }
+    let watchPerApp = !active && !Self.publishingEdit
+    let brokenBefore = watchPerApp ? perAppBrokenTargets(store: store) : (missing: [], chained: [])
     let automatic = !candidate.interactive || Self.automaticPublication
     let removed = try store.beginPublication(candidate)
     var released = selected == nil || selected?.connection.status == .disconnected || selected?.connection.status == .invalid
@@ -1626,6 +1835,10 @@ final class TunnelMethodChannel {
           catch {}
         }
         if !replaced {
+          if automatic, let selected, !allowsAutomaticProviderRestart(selected),
+             active || selected.isOnDemandEnabled {
+            throw RunnerTunnelError.protectedRestartForbidden
+          }
           if selected != nil { try await disconnect() }
           stopped = true
           released = true
@@ -1705,6 +1918,9 @@ final class TunnelMethodChannel {
       }
       throw error
     }
+    let brokenAfter = watchPerApp ? perAppBrokenTargets(store: store) : (missing: [], chained: [])
+    let newlyMissing = watchPerApp && !brokenAfter.missing.subtracting(brokenBefore.missing).isEmpty
+    let newlyChained = watchPerApp && !brokenAfter.chained.subtracting(brokenBefore.chained).isEmpty
     // The refresh result or the scheduled refresh's reload says which server took over.
     if removed, let previousNames, let node = store.selectedNodeID(), node != previousNode,
        let next = store.names(nodeID: node) {
@@ -1712,13 +1928,21 @@ final class TunnelMethodChannel {
         ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and a server that an app is routed through now connects through another server, so it cannot be an app's target. The connection keeps the old settings; choose another server for that app in Per-app routing. \(next.server) is selected now.")
         : perAppTargetGone
           ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and so is a server that an app is routed through. The connection keeps the old settings; choose another server for that app in Per-app routing. \(next.server) is selected now.")
-          : active
-            ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). Connected to \(next.server).")
-            : String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). \(next.server) is selected now.")
+          : newlyMissing
+            ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and so is a server that an app is routed through. Choose another server for that app in Per-app routing. \(next.server) is selected now.")
+            : newlyChained
+              ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription), and a server that an app is routed through now connects through another server, so it cannot be an app's target. Choose another server for that app in Per-app routing. \(next.server) is selected now.")
+              : active
+                ? String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). Connected to \(next.server).")
+                : String(localized: "\(previousNames.server) is gone from \(previousNames.subscription). \(next.server) is selected now.")
     } else if perAppTargetChained {
       refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through now connects through another server, so it cannot be an app's target. The connection keeps the old settings; choose another server for that app in Per-app routing.")
     } else if perAppTargetGone {
       refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through is gone from its subscription. The connection keeps the old settings; choose another server for that app in Per-app routing.")
+    } else if newlyMissing {
+      refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.")
+    } else if newlyChained {
+      refreshNotices[candidate.subscriptionID] = String(localized: "A server that an app is routed through now connects through another server, so it cannot be an app's target. Choose another server for that app in Per-app routing.")
     }
     if released {
       try? store.reclaimRetiredSecrets()
@@ -1852,7 +2076,7 @@ final class TunnelMethodChannel {
     if let validatePlanOverride { try await validatePlanOverride(plan); return }
     guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any],
           let reference = object["secretRef"] as? String,
-          let executable = Bundle.main.url(forAuxiliaryExecutable: "elarni-core") else {
+          let executable = ProbeProcess.executableURL() else {
       throw RunnerTunnelError.invalidSettings
     }
     let store = try subscriptionStore()
@@ -1902,16 +2126,37 @@ final class TunnelMethodChannel {
   }
 
   @MainActor
-  func scheduleMaintenance() {
+  func invalidateManagerCache() {
+    managerMissing = false
+    managerCacheGeneration &+= 1
+  }
+
+  @MainActor
+  func currentManagerCacheGeneration() -> UInt64 {
+    managerCacheGeneration
+  }
+
+  @MainActor
+  func scheduleMaintenance(force: Bool = false) {
     guard observesSystem else { return }
-    guard maintenanceWork == nil, !automation.sleeping, automation.online,
-          let store = try? subscriptionStore(), !store.runtimeReconciliationRequired,
-          let due = [store.nextRefreshDate(), store.routing.nextManagedDate(), store.routing.nextGeofileDate()]
-            .compactMap({ $0 }).min() else {
-      maintenanceTimer?.cancel(); maintenanceTimer = nil
+    maintenanceScheduleCount += 1
+    guard maintenanceWork == nil, !automation.sleeping, automation.online else {
+      maintenanceTimer?.cancel(); maintenanceTimer = nil; maintenanceTimerDue = nil
       return
     }
-    if let timer = maintenanceTimer, !timer.isCancelled, maintenanceTimerDue == due { return }
+    guard let store = try? subscriptionStore() else {
+      maintenancePendingCatalog = true
+      maintenanceTimer?.cancel(); maintenanceTimer = nil; maintenanceTimerDue = nil
+      return
+    }
+    maintenancePendingCatalog = false
+    guard !store.runtimeReconciliationRequired,
+          let due = [store.nextRefreshDate(), store.routing.nextManagedDate(), store.routing.nextGeofileDate()]
+            .compactMap({ $0 }).min() else {
+      maintenanceTimer?.cancel(); maintenanceTimer = nil; maintenanceTimerDue = nil
+      return
+    }
+    if !force, let timer = maintenanceTimer, !timer.isCancelled, maintenanceTimerDue == due { return }
     maintenanceTimer?.cancel()
     maintenanceTimerDue = due
     let delay = max(0, due.timeIntervalSince(maintenanceNow()))
@@ -1950,7 +2195,18 @@ final class TunnelMethodChannel {
     }
   }
 
-  nonisolated private static func systemInfo() -> [String: Any] {
+  private nonisolated static let coreVersionLock = NSLock()
+  private nonisolated(unsafe) static var cachedCoreVersion: String?
+
+  nonisolated private static func coreVersion() async -> String? {
+    if let cached = coreVersionLock.withLock({ cachedCoreVersion }) { return cached }
+    guard let version = (try? await SubscriptionFeedFetcher.invokeAsync("xrayVersion", [:], timeout: 10))?["version"] as? String,
+          !version.isEmpty else { return nil }
+    coreVersionLock.withLock { cachedCoreVersion = version }
+    return version
+  }
+
+  nonisolated private static func systemInfo() async -> [String: Any] {
     let process = ProcessInfo.processInfo
     let loginStatus: String
     switch SMAppService.mainApp.status {
@@ -1976,7 +2232,7 @@ final class TunnelMethodChannel {
       "launchAtLoginStatus": loginStatus,
     ]
     if let version = bundleVersion { info["appVersion"] = version }
-    if let version = (try? SubscriptionFeedFetcher.invoke("xrayVersion", [:]))?["version"] as? String { info["coreVersion"] = version }
+    if let version = await coreVersion() { info["coreVersion"] = version }
     return info
   }
 
@@ -2058,6 +2314,8 @@ enum RunnerTunnelError: Error {
   /// The per-app rules whose server dials through another server, which a target's lone outbound cannot,
   /// in the order of the app list.
   case perAppTargetChained([String])
+  /// The per-app rules whose local proxy uses one of Elarni's own listener ports, in the order of the app list.
+  case perAppProxyOwnPort([String])
   case invalidState
   case bridgeLost
   /// Automatic non-live provider restart refused because kill switch (`includeAllNetworks`) is enabled.

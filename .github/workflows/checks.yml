@@ -94,22 +94,40 @@ jobs:
           # requests: dispatch the workflow to try a branch.
           ios_ui=false
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then ios_ui=true; fi
-          # Self-hosted runners that are online and idle now. The Swift and iPhone part, the macOS checks and the
-          # macOS release build go to the Mac's runner (label elarni-mac) when it is idle, on every event, else to
-          # hosted macOS runners: those can queue for 20 minutes and then drop the job, and the iPhone part with
-          # its UI tests takes 45 to 55 minutes there. The parts run one after another on the Mac. The Linux checks go
-          # to the runner in WSL (elarni-linux-native: no Docker, scripts/check-linux-container runs them natively)
-          # when it is idle, else to whichever runner labelled elarni-linux frees first; the Linux release part
-          # needs the server's Docker and KVM (elarni-linux-docker). Forks and ELARNI_HOSTED runs use none of them.
-          idle=
-          if [ "$FORK" != true ] && [ "$HOSTED" != true ] && [ -n "$RUNNERS_TOKEN" ]; then
-            idle=$(GH_TOKEN=$RUNNERS_TOKEN gh api "repos/$GITHUB_REPOSITORY/actions/runners" \
-              --jq '.runners[] | select(.status == "online" and (.busy | not)) | .labels[].name' || true)
+          # One read of the self-hosted runners: the labels of those online, and of those online and idle. On every
+          # event the Swift and iPhone part and the macOS release build go to the Mac's runner (label elarni-mac)
+          # while it is online, busy or not: they queue there behind its current job, which beats hosted macOS
+          # runners, where a job can queue for 20 minutes and then be dropped, and the iPhone part with its UI tests
+          # takes 45 to 55 minutes. The macOS checks go to the Mac only when it is idle; a busy Mac leaves them to a
+          # hosted runner. An offline or unregistered Mac, or no runner list, sends all three to hosted runners.
+          # The parts run one after another on the Mac. The Linux checks go to the runner in WSL (elarni-linux-native:
+          # no Docker, scripts/check-linux-container runs them natively) when it is idle, else to whichever runner
+          # labelled elarni-linux frees first; the Linux release part needs the server's Docker and KVM
+          # (elarni-linux-docker). Forks and ELARNI_HOSTED runs read no runner list and use none of them.
+          # The list is a snapshot: runners are not reserved, and a job waits for the runner chosen here even when
+          # another frees first. A job queued for a runner that went offline stays queued until the runner is back;
+          # to move it, cancel the run and re-run all its jobs (this step reads the list again; set ELARNI_HOSTED=true
+          # first if the runner still shows online). Jobs already queued never move to another runner.
+          online='' idle=''
+          if [ "$FORK" = true ] || [ "$HOSTED" = true ]; then
+            echo 'Runner list not read: GitHub-hosted runners only'
+          elif [ -z "$RUNNERS_TOKEN" ]; then
+            echo 'Runner list not read: no RUNNER_HEALTH_TOKEN; every job takes its fallback runner'
+          elif runners=$(GH_TOKEN=$RUNNERS_TOKEN gh api "repos/$GITHUB_REPOSITORY/actions/runners" \
+                 --jq '.runners[] | select(.status == "online") | "\(if .busy then "busy" else "idle" end)\t\([.labels[].name] | join(","))\t\(.name)"'); then
+            echo 'Online self-hosted runners (state, labels, name):'
+            printf '%s\n' "$runners"
+            online=$(printf '%s\n' "$runners" | awk -F '\t' '{ gsub(",", "\n", $2); print $2 }')
+            idle=$(printf '%s\n' "$runners" | awk -F '\t' '$1 == "idle" { gsub(",", "\n", $2); print $2 }')
+          else
+            echo '::warning::Could not list the self-hosted runners; every job takes its fallback runner'
           fi
           linux_runner='["self-hosted","elarni-linux"]'
           if printf '%s\n' "$idle" | grep -qx elarni-linux-native; then linux_runner='["self-hosted","elarni-linux-native"]'; fi
-          mac=false
-          if printf '%s\n' "$idle" | grep -qx elarni-mac; then mac=true; fi
+          mac=
+          if printf '%s\n' "$idle" | grep -qx elarni-mac; then mac=idle
+          elif printf '%s\n' "$online" | grep -qx elarni-mac; then mac=busy; fi
+          echo "elarni-mac: ${mac:-offline, unregistered or not listed}"
           # The Android emulators of main and manual runs are shared with the PC when its runner is idle: it has the
           # label elarni-android-windows-host while the emulators on its Windows host are set up (android/README.md).
           # It takes API 36 (the "android emulators" job) and the server keeps API 30; otherwise the server runs both.
@@ -121,9 +139,10 @@ jobs:
             echo "linux_runner=$linux_runner"
             echo "pc_emulators=$pc_emulators"
             echo "matrix=$(jq -c --arg jobs "$jobs" --argjson external "$( [ "$FORK" = true ] || [ "$HOSTED" = true ] && echo true || echo false)" \
-              --argjson mac "$mac" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
+              --arg mac "$mac" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
                 | .runner = (if .job == "windows" and ($external | not) then ["self-hosted", "elarni-windows"]
-                             elif (.job == "apple" or .job == "macos" or .job == "macos-release") and $mac then ["self-hosted", "elarni-mac"]
+                             elif (.job == "apple" or .job == "macos-release") and $mac != "" then ["self-hosted", "elarni-mac"]
+                             elif .job == "macos" and $mac == "idle" then ["self-hosted", "elarni-mac"]
                              else .os end)]' <<< "$MATRIX")"
             echo "server_cores=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$SERVER_CORES_MATRIX")"
             echo "ios_ui=$ios_ui"
@@ -368,7 +387,7 @@ jobs:
     # pull requests from forks, and ELARNI_HOSTED runs, use the GitHub-hosted image, as in the linux job. Self-hosted
     # runners keep their build outputs between jobs.
     # The changes job names each part's runner: the self-hosted Windows VM, the Mac's runner for the Apple parts
-    # when it is idle, or else the hosted image.
+    # (while it is online; the macOS checks only while it is idle), or else the hosted image.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:

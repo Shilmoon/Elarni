@@ -31,6 +31,12 @@ var DiscoveryPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("ff00::/8"),
 }
 
+// desktopTunnelDNS are the desktop TUN's own subnets, carrying TunDNS4 and TunDNS6.
+var desktopTunnelDNS = []netip.Prefix{
+	netip.MustParsePrefix(TunGateway4).Masked(),
+	netip.MustParsePrefix(TunGateway6).Masked(),
+}
+
 // WindowsRoutes derives only routes owned by the disposable tunnel adapter.
 func WindowsRoutes(policy *WindowsRoutePolicy) ([]netip.Prefix, error) {
 	if policy == nil {
@@ -51,17 +57,6 @@ func WindowsRoutes(policy *WindowsRoutePolicy) ([]netip.Prefix, error) {
 	}
 	if policy.IncludeAllNetworks || policy.BlockWithoutVPN {
 		included = append(included, netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0"))
-	}
-	// Elarni: with FakeDNS every name resolves into these ranges, so a list without them sends every
-	// connection by name to the physical network. The IPv6 range joins a list that routes IPv6.
-	routesIPv6 := slices.ContainsFunc(included, func(p netip.Prefix) bool { return p.Addr().Is6() })
-	for _, pool := range fakeDNSPools {
-		if pool.Addr().Is6() && !routesIPv6 {
-			continue
-		}
-		if !slices.ContainsFunc(included, func(p netip.Prefix) bool { return p.Bits() <= pool.Bits() && p.Contains(pool.Addr()) }) {
-			included = append(included, pool)
-		}
 	}
 	excluded := append([]string{}, policy.ExcludedRoutes...)
 	if !policy.BlockWithoutVPN {
@@ -89,6 +84,7 @@ func WindowsRoutes(policy *WindowsRoutePolicy) ([]netip.Prefix, error) {
 	// must keep its own prefix to outrank a longer physical route.
 	routes := []netip.Prefix{}
 	seen := map[netip.Prefix]bool{}
+	var covered netipx.IPSetBuilder
 	for _, p := range included {
 		var set netipx.IPSetBuilder
 		set.AddPrefix(p)
@@ -109,11 +105,42 @@ func WindowsRoutes(policy *WindowsRoutePolicy) ([]netip.Prefix, error) {
 				if !seen[p] {
 					seen[p] = true
 					routes = append(routes, p)
+					covered.AddPrefix(p)
 				}
 			}
 		}
 	}
-	if len(routes) == 0 || len(routes) > 8192 {
+	if len(routes) == 0 {
+		return nil, invalid
+	}
+	coveredSet, err := covered.IPSet()
+	if err != nil {
+		return nil, invalid
+	}
+	// Elarni: with FakeDNS every name resolves into these ranges, and the desktop TUN answers
+	// DNS on its own subnets. Add them after subtracting exclusions so excludedRoutes cannot
+	// carve them out; IPv6 ranges join only when post-exclusion user routes carry IPv6.
+	routesIPv6 := slices.ContainsFunc(routes, func(p netip.Prefix) bool { return p.Addr().Is6() })
+	required := []netip.Prefix{fakeDNSPools[0], desktopTunnelDNS[0]}
+	if routesIPv6 {
+		required = append(required, fakeDNSPools[1], desktopTunnelDNS[1])
+	}
+	for _, pool := range required {
+		var missing netipx.IPSetBuilder
+		missing.AddPrefix(pool)
+		missing.RemoveSet(coveredSet)
+		needed, err := missing.IPSet()
+		if err != nil {
+			return nil, invalid
+		}
+		for _, p := range needed.Prefixes() {
+			if !seen[p] {
+				seen[p] = true
+				routes = append(routes, p)
+			}
+		}
+	}
+	if len(routes) > 8192 {
 		return nil, invalid
 	}
 	return routes, nil

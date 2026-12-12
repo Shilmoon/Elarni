@@ -44,7 +44,7 @@ struct RoutingDetailView: View {
             }.padding(.vertical, 4)
           }
           AppActionRow("Refresh routing data", systemImage: "arrow.clockwise") { model.launch { try await model.refreshAssets(profile) } }.disabled(model.busy)
-        }
+        }.opacity(profile.enabled ? 1 : 0.55)
         // Reading the lists parses the profile's JSON, so the body reads them once.
         let managedSources = profile.managedSources
         if !managedSources.isEmpty {
@@ -78,11 +78,14 @@ struct RoutingDetailView: View {
               }
             }.disabled(model.busy)
           } header: { Text("Managed domain lists") } footer: { Text("Refreshed daily while the app is open. Edit them under Advanced in Edit routing and DNS.") }
+            .opacity(profile.enabled ? 1 : 0.55)
         }
         Section {
           if profile.owner != nil { AppActionRow("Reset to subscription version", systemImage: "arrow.uturn.backward") { resetting = true } }
           AppActionRow("Delete routing profile", systemImage: "trash", role: .destructive) { deleting = true }
         }.disabled(model.busy)
+      } else {
+        AppEmptyState(title: "Routing profile unavailable", systemImage: "arrow.triangle.branch", message: "This routing profile is no longer in your list.")
       }
     }.navigationTitle(profile?.name ?? String(localized: "Routing")).navigationBarTitleDisplayMode(.inline)
     .navigationDestination(isPresented: $editing) { if let profile { RoutingEditor(profile: profile, backTitle: profile.name) } }
@@ -102,16 +105,29 @@ struct RoutingJSONEditor: View {
   @Environment(\.dismiss) private var dismiss
   let profile: RoutingProfile
   @State private var text: String
+  @State private var discarding = false
   init(profile: RoutingProfile) { self.profile = profile; _text = State(initialValue: profile.json) }
+  private var dirty: Bool { text != profile.json }
   var body: some View {
     NavigationStack {
-      TextEditor(text: $text).font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityLabel("Routing JSON")
+      // The ASCII keyboard also turns off smart quotes and dashes, which would break the JSON.
+      TextEditor(text: $text).font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable).accessibilityLabel("Routing JSON")
         .scrollContentBackground(.hidden).padding(8).background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12)).padding().background(AppPalette.inset)
         .navigationTitle("Routing JSON").navigationBarTitleDisplayMode(.inline)
         .toolbar {
-          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-          ToolbarItem(placement: .confirmationAction) { Button("Save") { model.launch { try await model.editRouting { _ = try $0.update(id: profile.id, content: text) }; dismiss() } }.appConfirmButton().disabled(model.busy) }
-        }.interactiveDismissDisabled(model.busy).appErrors()
+          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { if dirty { discarding = true } else { dismiss() } } }
+          ToolbarItem(placement: .confirmationAction) {
+            Button("Save") { model.launch { try await model.editRouting { _ = try $0.update(id: profile.id, content: text) }; dismiss() } }
+              .appConfirmButton().disabled(!dirty || model.busy)
+          }
+        }
+        .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
+          Button("Discard", role: .destructive) { dismiss() }
+          Button("Cancel", role: .cancel) {}
+        } message: {
+          Text("Changes to \(profile.name) are not saved yet.")
+        }
+        .interactiveDismissDisabled(dirty || model.busy).appErrors()
     }
   }
 }

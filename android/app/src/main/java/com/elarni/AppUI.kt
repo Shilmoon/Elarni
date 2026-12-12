@@ -37,6 +37,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -84,6 +85,7 @@ import java.util.Date
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 @Composable fun RouteIcon(kind: String, description: String? = null, color: Color = MaterialTheme.colorScheme.onSurface, iconSize: Dp = 24.dp) {
@@ -111,6 +113,7 @@ import kotlinx.coroutines.withContext
                 "pull" -> { line(12f, 4f, 12f, 19f); line(6f, 13f, 12f, 19f); line(18f, 13f, 12f, 19f) }
                 "search" -> { drawCircle(color, 6.5f, Offset(10f, 10f), style = stroke); line(15f, 15f, 21f, 21f) }
                 "import" -> { line(12f, 2f, 12f, 14f); line(7f, 9f, 12f, 14f); line(12f, 14f, 17f, 9f); line(4f, 13f, 4f, 21f); line(4f, 21f, 20f, 21f); line(20f, 21f, 20f, 13f) }
+                "export" -> { line(12f, 14f, 12f, 2f); line(7f, 7f, 12f, 2f); line(12f, 2f, 17f, 7f); line(4f, 13f, 4f, 21f); line(4f, 21f, 20f, 21f); line(20f, 21f, 20f, 13f) }
                 "ping" -> { line(2f, 12f, 7f, 12f); line(7f, 12f, 10f, 4f); line(10f, 4f, 14f, 20f); line(14f, 20f, 17f, 12f); line(17f, 12f, 22f, 12f) }
                 "forward" -> { line(9f, 5f, 16f, 12f); line(16f, 12f, 9f, 19f) }
                 "info" -> { drawCircle(color, 9f, Offset(12f, 12f), style = stroke); drawCircle(color, 1f, Offset(12f, 7f)); line(12f, 11f, 12f, 17f) }
@@ -288,6 +291,7 @@ private val LocalReselect = compositionLocalOf { 0 }
     var tabs by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
     // The routing profile the Routing tab shows when it is not the one in use; empty shows that one.
     var routingViewed by rememberSaveable { mutableStateOf("") }
+    var perAppSheet by rememberSaveable { mutableStateOf("") }
     var reselect by remember { mutableIntStateOf(0) }
     val screenStates = rememberSaveableStateHolder()
     var confirmation by remember { mutableStateOf<Confirmation?>(null) }
@@ -317,11 +321,13 @@ private val LocalReselect = compositionLocalOf { 0 }
             "nodeConfig" -> listOf("node-config-$id")
             else -> emptyList()
         }
+        if (detail == "perApp") perAppSheet = ""
         screenStates.removeState("$page/$detail/$id")
         activity.interaction.discardDrafts(prefixes)
         val previous = history.lastOrNull()?.let(::JSONObject)
         detail = previous?.string("detail").orEmpty(); id = previous?.string("id").orEmpty(); history = history.dropLast(1)
         activity.interaction.restore = null
+        activity.interaction.perAppImport = null
     }
     /** Makes a move: "back", "top" (close the tab's open pages), "tab <page>" or "open <detail> <id>". [saved] is set when an editor stored its draft for it. */
     fun go(move: String, saved: Boolean = false) {
@@ -401,6 +407,24 @@ private val LocalReselect = compositionLocalOf { 0 }
             } else if (error in Repository.notices) activity.repository.clearError(error)
         }
     }
+    LaunchedEffect(state.perAppTargetUnresolvedEvent, state.perAppTargetUnresolvedPending) {
+        if (!state.perAppTargetUnresolvedPending) return@LaunchedEffect
+        val noticeEvent = state.perAppTargetUnresolvedEvent
+        val message = Repository.perAppTargetUnresolvedMessage(state, activity.interaction.lastUnresolvedNoticeEvent)
+        if (message != null) {
+            // Wait for any active snackbar (such as a lockdown notice) so a rotation before this notice appears
+            // does not mark it already shown.
+            snapshotFlow { snackbar.currentSnackbarData }.first { it == null }
+            activity.interaction.lastUnresolvedNoticeEvent = noticeEvent
+            try {
+                snackbar.showSnackbar(errorMessage(message), withDismissAction = true)
+            } finally {
+                activity.repository.clearPerAppTargetUnresolved(noticeEvent)
+            }
+        } else {
+            activity.repository.clearPerAppTargetUnresolved(noticeEvent)
+        }
+    }
     BackHandler(detail.isNotEmpty() || page != "home") { if (detail.isNotEmpty()) leave("back") else primary("home") }
     ElarniTheme(activity, catalog.settings) {
         Surface(Modifier.fillMaxSize()) {
@@ -426,12 +450,24 @@ private val LocalReselect = compositionLocalOf { 0 }
                                     Text(if (status == "saving") tr(R.string.saving) else tr(R.string.saved), Modifier.padding(horizontal = 16.dp).testTag("save-status"),
                                         style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                                if (detail.isEmpty() && page == "home") ImportMenu(activity, !state.loading && !state.busy) { navigate("scanQR") }
+                                if (detail.isEmpty() && (page == "home" || page == "sources")) ImportMenu(activity, !state.loading && !state.busy) { navigate("scanQR") }
                                 if (detail.isEmpty() && page == "routing" && !state.loading) {
                                     ImportMenu(activity, !state.busy) { navigate("scanQR") }
                                     RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 }
                                 if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy) { RouteIcon("image", tr(R.string.choose_qr_image), MaterialTheme.colorScheme.primary) }
+                                if (detail == "perApp") {
+                                    var open by remember { mutableStateOf(false) }
+                                    Box {
+                                        IconButton({ open = true }, Modifier.testTag("per-app-menu")) { RouteIcon("more", tr(R.string.actions_for, tr(R.string.per_app_routing))) }
+                                        AppMenu(open, { open = false }) {
+                                            DropdownMenuItem({ Text(tr(R.string.recent_connections)) }, { open = false; perAppSheet = "connections" },
+                                                Modifier.testTag("per-app-connections"), enabled = !state.busy)
+                                            DropdownMenuItem({ Text(tr(R.string.package_profile_tools)) }, { open = false; perAppSheet = "tools" },
+                                                Modifier.testTag("per-app-tools"), enabled = !state.busy)
+                                        }
+                                    }
+                                }
                                 // The routing editor saves from the top bar, as its pages scroll under it.
                                 if (detail == "route" || detail == "routeDNS") TextButton({ activity.interaction.editorSave?.invoke() }, enabled = !state.busy,
                                     modifier = Modifier.testTag("routing-editor-save")) { Text(tr(R.string.save), fontWeight = FontWeight.SemiBold) }
@@ -461,7 +497,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 "routeJSON" -> RoutingJsonEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
                                 "routeDetail" -> RoutingDetailScreen(catalog, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
                                 // Each server with its subscription's name, read once per catalog (Catalog.targetServerList).
-                                "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity) { back() }
+                                "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity, perAppSheet, { perAppSheet = "" }) { back() }
                                 "automation" -> AutomationEditor(catalog, state.busy, activity) { back() }
                                 "trustedWiFi" -> TrustedWiFiEditor(catalog, state.busy, activity)
                                 "settingsEditor" -> SettingsEditor(catalog, id, state.busy, activity, { destination, target -> leave("open $destination $target") }, { leave("tab home") }) { back() }
@@ -540,7 +576,7 @@ private val LocalReselect = compositionLocalOf { 0 }
             confirmButton = { TextButton({ activity.interaction.linkConnect = false; activity.connect() }) { Text(tr(R.string.connect)) } }, dismissButton = { TextButton({ activity.interaction.linkConnect = false }) { Text(tr(R.string.cancel)) } })
         if (activity.interaction.linkStop) AlertDialog(onDismissRequest = { activity.interaction.linkStop = false }, title = { Text(tr(R.string.disconnect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_disconnect)) },
             confirmButton = { TextButton({ activity.interaction.linkStop = false; activity.repository.requestStop() }) { Text(tr(R.string.disconnect)) } }, dismissButton = { TextButton({ activity.interaction.linkStop = false }) { Text(tr(R.string.cancel)) } })
-        state.approval?.let { warning -> AlertDialog(onDismissRequest = { activity.run("reject") }, title = { Text(tr(R.string.review_download_destination)) },
+        state.approval?.let { warning -> AlertDialog(onDismissRequest = { if (!state.busy) activity.run("reject") }, title = { Text(tr(R.string.review_download_destination)) },
             text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(tr(R.string.this_download_needs_your_approval_before))
                 // "chain" holds approval fingerprints; the core names each hop's origin beside them.
@@ -1061,9 +1097,16 @@ internal fun protocolParts(node: JSONObject): List<String> {
             RouteIcon("sources", color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(tr(R.string.no_subscriptions), style = MaterialTheme.typography.titleLarge)
             Text(tr(R.string.import_a_provider_link_or_local), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton({ activity.paste() }, enabled = !busy) { Text(tr(R.string.import_from_clipboard)) }
+                OutlinedButton({ navigate("scanQR", "") }, enabled = !busy) { Text(tr(R.string.scan_qr_code)) }
+                OutlinedButton({ activity.pick("import") }, enabled = !busy) { Text(tr(R.string.open_file)) }
+            }
         } }
-        // The update's progress and Cancel, as on Home.
-        if (refreshing) item(key = "updating") { FreshnessLine(null, 0, 0.0, true, hint = false, enabled = false, modifier = Modifier.fillMaxWidth().animateItem(), cancel = { activity.repository.cancelUpdate() }) {} }
+        // Keep a stable header key above keyed items so toggling refreshing does not shift the scroll anchor.
+        item(key = "header") {
+            if (refreshing) FreshnessLine(null, 0, 0.0, true, hint = false, enabled = false, modifier = Modifier.fillMaxWidth(), cancel = { activity.repository.cancelUpdate() }) {}
+        }
         itemsIndexed(sources, key = { _, source -> source.string("id") }) { index, source ->
             var menu by remember { mutableStateOf(false) }
             Box {
@@ -1113,6 +1156,30 @@ internal fun metadataWithAccountUsage(metadata: JSONObject, account: JSONObject?
         listOf("upload", "download", "total", "expire").forEach { key ->
             if (!has(key) && !liveUsage.isNull(key)) put(key, liveUsage.get(key))
         }
+    }
+}
+
+internal data class DeviceIDCacheKey(
+    val id: String, val installationID: String, val url: String, val format: String,
+    val formatLink: String, val lastSuccessfulFetch: String, val deviceSalt: String, val httpHost: String,
+)
+
+internal fun deviceIDCacheKey(id: String, installationID: String, source: JSONObject): DeviceIDCacheKey {
+    val format = source.string("format", "source")
+    val lastFetch = if (source.isNull("lastSuccessfulFetch")) "" else source.opt("lastSuccessfulFetch")?.toString() ?: ""
+    return DeviceIDCacheKey(id, installationID, source.string("url"), format,
+        source.mapObject("links").string(format), lastFetch, source.string("deviceSalt"), source.mapObject("fetchOptions").string("httpHost"))
+}
+
+// Caches only non-null results so a transient failure retries on the next recomposition instead of sticking.
+internal class DeviceIDCache {
+    private var lastKey: DeviceIDCacheKey? = null
+    private var cached: String? = null
+    fun resolve(key: DeviceIDCacheKey, load: () -> String): String? {
+        if (key == lastKey && cached != null) return cached
+        val value = runCatching(load).getOrNull()
+        lastKey = key; cached = value
+        return value
     }
 }
 
@@ -1200,8 +1267,9 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             if (metadata.has("routingEnabled") && !metadata.optBoolean("routingEnabled")) SettingsTile(tr(R.string.provider_routing_is_disabled))
         }
         if (remote) {
-            val deviceID = remember(id, catalog.data.string("installationID"), source.string("url"), source.string("format"), source.string("deviceSalt"), source.mapObject("fetchOptions").string("httpHost")) {
-                runCatching { catalog.deviceID(id) }.getOrNull()
+            val deviceIDCache = remember { DeviceIDCache() }
+            val deviceID = deviceIDCache.resolve(deviceIDCacheKey(id, catalog.data.string("installationID"), source)) {
+                catalog.deviceID(id)
             }
             SettingsGroup(footer = tr(R.string.elarni_sends_each_provider_a_different)) {
                 SettingsTile(tr(R.string.device_id), deviceID?.let { "${it.take(8)}…${it.takeLast(4)}" } ?: tr(R.string.unavailable),
@@ -1300,15 +1368,44 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     if (sharing) ShareServersSheet(catalog, source, activity, busy) { sharing = false }
 }
 
+internal fun nameValidationErrorRes(text: String): Int? = when (Repository.nameProblem(text)) {
+    "empty" -> R.string.enter_a_name
+    "too_long" -> R.string.name_too_long
+    "control" -> R.string.name_contains_invalid_characters
+    else -> null
+}
+
+private fun nameValidationError(text: String): String? = nameValidationErrorRes(text)?.let(::tr)
+
 @Composable private fun RenameSourceDialog(source: JSONObject, activity: MainActivity, busy: Boolean, dismiss: () -> Unit) {
     val id = source.string("id")
     var name by rememberSaveable { mutableStateOf(source.string("name")) }
+    var error by rememberSaveable { mutableStateOf<String?>(null) }
     AlertDialog(onDismissRequest = { if (!busy) dismiss() }, title = { Text(tr(R.string.rename_subscription)) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            OutlinedTextField(name, { name = it }, label = { Text(tr(R.string.name)) }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                name,
+                { typed ->
+                    val cleaned = Repository.singleLineName(typed)
+                    name = cleaned
+                    val problem = nameValidationError(cleaned)
+                    error = if (cleaned.trim().isEmpty()) error?.let { problem } else problem
+                },
+                label = { Text(tr(R.string.name)) },
+                singleLine = true,
+                isError = error != null,
+                supportingText = error?.let { { Text(it) } },
+                modifier = Modifier.fillMaxWidth().testTag("rename-source-field"),
+            )
             if (source.has("url") && source.has("manualName")) TextButton({ dismiss(); activity.run("renameSource", obj("id" to id, "name" to "")) }, enabled = !busy) { Text(tr(R.string.use_provider_name)) }
         }
-    }, confirmButton = { TextButton({ dismiss(); activity.run("renameSource", obj("id" to id, "name" to name)) }, enabled = !busy && name.trim().isNotEmpty()) { Text(tr(R.string.save)) } }, dismissButton = { TextButton(dismiss, enabled = !busy) { Text(tr(R.string.cancel)) } })
+    }, confirmButton = {
+        TextButton({
+            val problem = nameValidationError(name)
+            if (problem != null) error = problem
+            else { dismiss(); activity.run("renameSource", obj("id" to id, "name" to name.trim())) }
+        }, enabled = !busy) { Text(tr(R.string.save)) }
+    }, dismissButton = { TextButton(dismiss, enabled = !busy) { Text(tr(R.string.cancel)) } })
 }
 
 // Touch and hold on a subscription, on Subscriptions and on Home: the actions of its page.
@@ -1374,7 +1471,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     val remote = catalog.sourceFor(id).has("url")
     SettingsColumn {
         SettingsGroup {
-            SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy, label = tr(R.string.name), dialogTitle = tr(R.string.rename_server), confirm = tr(R.string.save)) { activity.run("renameNode", obj("id" to id, "name" to it)) }
+            SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy, label = tr(R.string.name), dialogTitle = tr(R.string.rename_server), confirm = tr(R.string.save),
+                sanitize = Repository::singleLineName, validate = ::nameValidationError) { activity.run("renameNode", obj("id" to id, "name" to it.trim())) }
             val (protocol, transport, security) = protocolParts(node)
             SettingsTile(tr(R.string.protocol), listOf(protocol.uppercase(), transport, security).filter(String::isNotEmpty).joinToString(" · "))
             if (node.has("lastSuccessAt")) SettingsTile(tr(R.string.last_connected_title), date(node.optDouble("lastSuccessAt")))
@@ -1417,33 +1515,44 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     var assign by remember { mutableStateOf(false) }
     val assigned = catalog.sources.filter { catalog.assignments.string(it.string("id")) == id }
     val provider = route.string("providerSubscriptionId")
+    val profileOn = route.optBoolean("enabled", true)
+    val detailModifier = Modifier.alpha(if (profileOn) 1f else 0.55f)
     SettingsColumn {
         SettingsGroup {
-            SettingsSwitch(tr(R.string.profile_on), route.optBoolean("enabled", true), enabled = !busy) { activity.run("enableRouting", obj("id" to id, "value" to it)) }
+            SettingsSwitch(tr(R.string.profile_on), profileOn, enabled = !busy) { activity.run("enableRouting", obj("id" to id, "value" to it)) }
             if (provider.isNotEmpty()) SettingsTile(tr(R.string.provider), (catalog.sources.firstOrNull { it.string("id") == provider }?.string("name") ?: tr(R.string.unavailable)) + if (route.optBoolean("edited")) " · " + tr(R.string.local_override) else "")
         }
-        SettingsGroup {
+        SettingsGroup(modifier = detailModifier) {
             SettingsTile(tr(R.string.edit_routing_and_dns), icon = "settings", enabled = !busy) { navigate("route", id) }
             SettingsTile(tr(R.string.edit_json), icon = "code", enabled = !busy) { navigate("routeJSON", id) }
             ActionTile(tr(R.string.share_routing_profile), "share", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
             ActionTile(tr(R.string.duplicate), "copy", enabled = !busy) { activity.run("duplicateRouting", obj("id" to id)) }
-            ActionTile(tr(R.string.export_json), "share", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
+            ActionTile(tr(R.string.export_json), "export", enabled = !busy) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
         }
-        SettingsGroup(tr(R.string.assignments)) {
+        SettingsGroup(tr(R.string.assignments), modifier = detailModifier) {
             Box {
                 SettingsTile(tr(R.string.assign_to_subscription), when { catalog.sources.isEmpty() -> tr(R.string.no_subscriptions); assigned.isEmpty() -> tr(R.string.not_assigned); else -> tr(R.string.assigned_to, assigned.joinToString { it.string("name") }) },
+                    // The menu assigns and unassigns (#348), so it stays open while every subscription uses this profile.
                     enabled = !busy && catalog.sources.isNotEmpty()) { assign = true }
                 AppMenu(assign, { assign = false }) {
                     catalog.sources.forEach { source ->
-                        DropdownMenuItem({ Text(source.string("name")) }, {
-                            assign = false
-                            activity.run("assignRouting", obj("id" to source.string("id"), "routeId" to id))
-                        }, enabled = !busy && catalog.assignments.string(source.string("id")) != id)
+                        val sourceId = source.string("id")
+                        val assignedRouteId = catalog.assignments.string(sourceId)
+                        val isAssigned = assignedRouteId == id
+                        DropdownMenuItem(
+                            text = { Text(source.string("name")) },
+                            onClick = {
+                                assign = false
+                                activity.run("assignRouting", obj("id" to sourceId, "routeId" to toggledRouteAssignment(assignedRouteId, id)))
+                            },
+                            enabled = !busy,
+                            trailingIcon = if (isAssigned) {{ RouteIcon("check", color = MaterialTheme.colorScheme.primary) }} else null,
+                        )
                     }
                 }
             }
         }
-        SettingsGroup(tr(R.string.routing_data), route.strings("skippedGeodata").takeIf { it.isNotEmpty() }?.let { tr(R.string.direct_block_and_domestic_dns_rules, it.joinToString(", ")) }.orEmpty()) {
+        SettingsGroup(tr(R.string.routing_data), route.strings("skippedGeodata").takeIf { it.isNotEmpty() }?.let { tr(R.string.direct_block_and_domestic_dns_rules, it.joinToString(", ")) }.orEmpty(), modifier = detailModifier) {
             val geoStatus = route.string("geofileStatus")
             SettingsTile(tr(R.string.status), geofileStatusRes(geoStatus)?.let(::tr) ?: geoStatus)
             if (!route.isNull("geofileError")) SettingsTile(errorMessage(route.string("geofileError")), titleColor = MaterialTheme.colorScheme.error)
@@ -1454,7 +1563,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             ActionTile(tr(R.string.refresh_all_routing_data), "refresh", enabled = !busy) { activity.run("refreshGeofiles", obj("id" to id)) }
         }
         val sources = route.mapObject("profile").objects("ManagedSources")
-        if (sources.isNotEmpty()) SettingsGroup(tr(R.string.managed_domain_lists)) {
+        if (sources.isNotEmpty()) SettingsGroup(tr(R.string.managed_domain_lists), modifier = detailModifier) {
             if (!route.isNull("managedError")) SettingsTile(errorMessage(route.string("managedError")), titleColor = MaterialTheme.colorScheme.error)
             sources.forEach { source ->
                 val host = android.net.Uri.parse(source.string("url")).host ?: tr(R.string.domain_list)
@@ -1518,7 +1627,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
             ResetConnectionTile(state, activity, tr(R.string.stops_automatic_recovery_and_clears_the))
             SettingsTile(tr(R.string.troubleshooting)) { navigate("diagnostics", "") }
             SettingsTile(tr(R.string.logs), tr(R.string.the_core_s_own_messages_with)) { navigate("logs", "") }
-            ActionTile(tr(R.string.export_diagnostics), "share", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+            ActionTile(tr(R.string.export_diagnostics), "export", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
         }
     }
 }
@@ -1687,9 +1796,10 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                     SettingsTile(tr(R.string.reset_elarni), enabled = !state.busy, titleColor = MaterialTheme.colorScheme.error, onClick = reset)
                 }
             }
+            val selectedId = remember(state.catalog) { Catalog(state.catalog).selected }
             SettingsGroup {
-                ActionTile(tr(R.string.retry_selected_server), "refresh", enabled = !state.busy) { activity.connect() }
-                ActionTile(tr(R.string.check_selected_server), "ping") { navigate("ping", Catalog(state.catalog).selected) }
+                ActionTile(tr(R.string.retry_selected_server), "refresh", enabled = !state.busy && selectedId.isNotEmpty()) { activity.connect() }
+                ActionTile(tr(R.string.check_selected_server), "ping", enabled = !state.busy && selectedId.isNotEmpty()) { navigate("ping", selectedId) }
                 ResetConnectionTile(state, activity)
                 ActionTile(tr(R.string.open_android_vpn_settings), "open") { activity.vpnSettings() }
             }
@@ -1700,7 +1810,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                 issues.forEach { (message, time) -> SettingsTile(message, date(time)) }
             }
             SettingsGroup {
-                ActionTile(tr(R.string.export_diagnostics), "share") { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+                ActionTile(tr(R.string.export_diagnostics), "export", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
                 SettingsTile(tr(R.string.logs)) { navigate("logs", "") }
             }
             if (BuildConfig.ELARNI_RECORDING) SettingsGroup(tr(R.string.connection_recording), tr(R.string.turn_on_record_connection_diagnostics_in)) {
@@ -1725,7 +1835,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
                 }
                 SettingsGroup {
                     SettingsTile(tr(R.string.troubleshooting)) { navigate("diagnostics", "") }
-                    ActionTile(tr(R.string.export_diagnostics), "share") { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
+                    ActionTile(tr(R.string.export_diagnostics), "export", enabled = !state.busy) { activity.run("diagnostics") { activity.save(it.getString("text"), "elarni-diagnostics.json") } }
                     SettingsTile(tr(R.string.licenses_and_notices)) { navigate("notices", "") }
                 }
             } else {
@@ -1747,13 +1857,14 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
     val level = catalog.settings.string("logLevel", "warning")
     var lines by remember { mutableStateOf(listOf<JSONObject>()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    // Only while the app shows: a Logs screen left open in the background read the core every second.
-    LaunchedEffect(lifecycle) {
+    // Only while the app shows and logging is on: stop polling when level is Off (after reading buffered lines once).
+    LaunchedEffect(lifecycle, level) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 val after = lines.lastOrNull()?.optLong("seq") ?: 0
                 withContext(Dispatchers.IO) { runCatching { Native.call("readLogs", obj("after" to after)) }.getOrNull() }
                     ?.let { read -> lines = (lines + read.objects("entries")).takeLast(1000) }
+                if (level == "none") break
                 delay(1000)
             }
         }
@@ -1761,17 +1872,19 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
     fun text() = (listOf(tr(R.string.elarni_log_level, level)) + lines.map { "${java.time.Instant.ofEpochMilli(it.optLong("time"))} ${it.string("level").uppercase()} ${it.string("text")}" })
         .joinToString("\n")
     val clock = remember { DateFormat.getTimeInstance(DateFormat.MEDIUM) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        ChoiceField(tr(R.string.level), level, Settings.logLevels, listOf(tr(R.string.off), tr(R.string.error), tr(R.string.warning), tr(R.string.info), tr(R.string.debug)), enabled = !busy) {
-            activity.run("settings", obj("settings" to obj("logLevel" to it)))
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SettingsGroup(footer = tr(R.string.keys_addresses_host_names_and_user)) {
+            SettingsChoice(tr(R.string.level), level, Settings.logLevels, listOf(tr(R.string.off), tr(R.string.error), tr(R.string.warning), tr(R.string.info), tr(R.string.debug)), enabled = !busy) {
+                activity.run("settings", obj("settings" to obj("logLevel" to it)))
+            }
         }
-        Text(tr(R.string.keys_addresses_host_names_and_user), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton({ activity.copy(text()) }, enabled = lines.isNotEmpty()) { Text(tr(R.string.copy)) }
             TextButton({ activity.shareFile("elarni-log.txt", "text/plain", tr(R.string.share_log)) { text().toByteArray(Charsets.UTF_8) } }, enabled = lines.isNotEmpty()) { Text(tr(R.string.share)) }
         }
-        if (lines.isEmpty()) Text(if (level == "none") tr(R.string.logging_is_off_choose_a_level) else tr(R.string.no_log_lines_yet_the_core), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        SelectionContainer(Modifier.weight(1f)) {
+        if (level == "none") Text(tr(R.string.logging_is_off_choose_a_level), Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        else if (lines.isEmpty()) Text(tr(R.string.no_log_lines_yet_the_core), Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        SelectionContainer(Modifier.weight(1f).padding(horizontal = 8.dp)) {
             LazyColumn(contentPadding = PaddingValues(bottom = 100.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(lines.asReversed(), key = { it.optLong("seq") }) { line ->
                     Text("${clock.format(Date(line.optLong("time")))} ${line.string("level").uppercase()} ${line.string("text")}",
@@ -1838,73 +1951,88 @@ private fun routedApps(text: String, catalog: Catalog, ids: Collection<String>) 
     Catalog.appsRoutedThrough(catalog.settings, ids).takeIf { it.isNotEmpty() }
         ?.let { "$text ${appsText(if (ids.size > 1) R.plurals.per_app_apps_follow_routing_servers else R.plurals.per_app_apps_follow_routing, it)}" } ?: text
 
+/** Tapping an already-assigned subscription in Profile details unassigns the profile; tapping another assigns it. */
+internal fun toggledRouteAssignment(assignedRouteId: String, targetRouteId: String): String =
+    if (assignedRouteId == targetRouteId) "" else targetRouteId
+
+/** Single-string resource mapping for [errorMessage], separate from dynamic/plural cases for JVM unit testing. */
+internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = when (code) {
+    "cancelled", "fetch_cancelled", "probe_cancelled" -> R.string.operation_cancelled_your_saved_configuration_is
+    "no_selection" -> R.string.select_a_server_before_connecting
+    "vpn_consent_required" -> R.string.allow_elarni_to_create_a_vpn
+    "vpn_revoked" -> R.string.android_revoked_vpn_access_open_elarni
+    "vpn_network_unavailable" -> R.string.android_has_not_made_the_vpn
+    "foreground_start_denied" -> R.string.android_could_not_start_the_service
+    // A key gone for good comes only from loading the saved catalog; a damaged catalog may also be an edit that was refused.
+    "storage_locked" -> R.string.elarni_cannot_read_its_saved_data
+    "storage_corrupt" -> if (unreadable) R.string.elarni_cannot_read_its_saved_data else R.string.elarni_could_not_open_or_save_its
+    "storage_unavailable" -> R.string.elarni_could_not_open_or_save_its
+    "unsupported_profile" -> R.string.this_profile_could_not_be_imported
+    "invalid_input" -> R.string.check_the_entered_value_and_try_again
+    "invalid_target" -> R.string.check_the_entered_host_or_address
+    "no_share_link" -> R.string.a_chosen_server_has_no_share
+    "unencrypted_server" -> R.string.this_server_has_no_encryption
+    "connection_failed" -> R.string.the_connection_could_not_start_check
+    "invalid_settings" -> R.string.some_settings_are_invalid_check_port
+    "invalid_update_feed" -> R.string.use_an_https_address_for_the
+    "invalid_trusted_wifi" -> R.string.use_up_to_64_wi_fi
+    "per_app_target_missing" -> R.string.an_app_in_per_app_routing
+    "per_app_target_chained", "per_app_target_server_chained" -> R.string.an_app_in_per_app_routing_is
+    "per_app_target_unresolved" -> R.string.per_app_target_unresolved
+    "per_app_none_installed" -> R.string.none_of_the_apps_chosen_for_the_vpn
+    "per_app_lockdown_on" -> R.string.android_s_block_connections_without_vpn
+    "per_app_lockdown_off" -> R.string.block_connections_without_vpn_is_off
+    "per_app_needs_vpn" -> R.string.per_app_needs_vpn
+    "per_app_needs_app" -> R.string.per_app_needs_app
+    "per_app_proxy_own_port" -> R.string.per_app_proxy_own_port
+    "per_app_too_many" -> R.string.up_to_256_apps_can_be_listed
+    "invalid_per_app", "app_unavailable" -> R.string.select_installed_android_apps_and_a
+    "invalid_automation" -> R.string.check_the_automation_s_group_selected
+    "inbound_credentials_required" -> R.string.save_a_proxy_username_and_password
+    "invalid_backup" -> R.string.the_backup_or_password_is_invalid
+    "invalid_backup_password" -> R.string.backup_passwords_need_12_to_1024
+    "disconnect_first" -> R.string.disconnect_before_restoring_a_backup
+    "backup_unsupported" -> R.string.this_catalog_cannot_be_backed_up
+    "catalog_limit" -> R.string.elarni_keeps_up_to_1_024
+    "sharing_disabled" -> R.string.the_provider_disabled_sharing_for_this
+    "sharing_refresh_required" -> R.string.refresh_this_subscription_before_sharing_so
+    "approval_expired" -> R.string.this_approval_expired_or_the_catalog
+    "input_too_large" -> R.string.the_input_exceeds_the_supported_size
+    "invalid_qr_image" -> R.string.no_readable_qr_code_was_found
+    "camera_unavailable" -> R.string.no_camera_app_is_available_import
+    "file_unavailable" -> R.string.the_file_could_not_be_read
+    "picker_unavailable" -> R.string.no_app_on_this_device_can_open
+    "system_screen_unavailable" -> R.string.android_on_this_device_cannot_open
+    "recording_empty" -> R.string.nothing_is_recorded_yet_turn_on
+    "recording_failed" -> R.string.the_recording_could_not_be_updated
+    "export_expired" -> R.string.android_restarted_the_app_during_export
+    "link_unavailable" -> R.string.no_app_could_open_this_link
+    "ping_failed" -> R.string.the_server_test_failed_check_the
+    "probe_busy" -> R.string.an_earlier_server_test_is_still
+    "unsupported_ping_method" -> R.string.this_transport_does_not_support_that
+    "hwid_required", "hwid_limit" -> R.string.the_provider_requires_device_registration_or
+    "fetch_failed" -> R.string.the_download_failed_check_this_device
+    "dns_failed" -> R.string.the_address_could_not_be_looked
+    "provider_unreachable" -> R.string.the_provider_s_server_did_not
+    "provider_error" -> R.string.the_provider_s_server_reported_an
+    "rate_limited" -> R.string.the_provider_is_limiting_requests_elarni
+    "subscription_denied" -> R.string.the_provider_refused_the_request_the
+    "subscription_unavailable" -> R.string.the_provider_removed_or_changed_this
+    "encrypted_feed" -> R.string.the_provider_encrypted_this_subscription_for
+    "not_connected" -> R.string.connect_to_this_server_before_testing
+    "assets_unavailable", "invalid_assets", "invalid_geodata" -> R.string.routing_data_is_missing_or_invalid
+    else -> null
+}
+
 /** [unreadable]: the code is the saved catalog's own, which cannot be read, rather than a refused change's. [apps]: the
  *  apps the failure named when it was reported ([AppFailure.apps]), such as those whose server target has no server;
  *  without them the text names none. It reads the package manager for their names: compute it once per code and apps. */
-fun errorMessage(code: String, unreadable: Boolean = false, apps: List<String> = emptyList()): String = when (code) {
-    "cancelled", "fetch_cancelled", "probe_cancelled" -> tr(R.string.operation_cancelled_your_saved_configuration_is)
-    "no_selection" -> tr(R.string.select_a_server_before_connecting)
-    "vpn_consent_required" -> tr(R.string.allow_elarni_to_create_a_vpn)
-    "vpn_revoked" -> tr(R.string.android_revoked_vpn_access_open_elarni)
-    "vpn_network_unavailable" -> tr(R.string.android_has_not_made_the_vpn)
-    "foreground_start_denied" -> tr(R.string.android_could_not_start_the_service)
-    // A key gone for good comes only from loading the saved catalog; a damaged catalog may also be an edit that was refused.
-    "storage_locked" -> tr(R.string.elarni_cannot_read_its_saved_data)
-    "storage_corrupt" -> tr(if (unreadable) R.string.elarni_cannot_read_its_saved_data else R.string.elarni_could_not_open_or_save_its)
-    "storage_unavailable" -> tr(R.string.elarni_could_not_open_or_save_its)
-    "unsupported_profile", "invalid_input" -> tr(R.string.this_profile_could_not_be_imported)
-    "no_share_link" -> tr(R.string.a_chosen_server_has_no_share)
-    "unencrypted_server" -> tr(R.string.this_server_has_no_encryption)
-    "connection_failed" -> tr(R.string.the_connection_could_not_start_check)
-    "invalid_settings" -> tr(R.string.some_settings_are_invalid_check_port)
-    "invalid_update_feed" -> tr(R.string.use_an_https_address_for_the)
-    "invalid_trusted_wifi" -> tr(R.string.use_up_to_64_wi_fi)
+fun errorMessage(code: String, unreadable: Boolean = false, apps: List<String> = emptyList()): String = when {
     // The code itself names no app: it goes into the issue list and the diagnostics export.
-    "per_app_target_missing" -> apps.takeIf { it.isNotEmpty() }?.let { appsText(R.plurals.per_app_target_missing_named, it) } ?: tr(R.string.an_app_in_per_app_routing)
-    "per_app_target_chained" -> tr(R.string.an_app_in_per_app_routing_is)
-    "per_app_none_installed" -> tr(R.string.none_of_the_apps_chosen_for_the_vpn)
-    "per_app_lockdown_on" -> tr(R.string.android_s_block_connections_without_vpn)
-    "per_app_lockdown_off" -> tr(R.string.block_connections_without_vpn_is_off)
-    "per_app_needs_vpn" -> tr(R.string.per_app_needs_vpn)
-    "per_app_needs_app" -> tr(R.string.per_app_needs_app)
-    "per_app_proxy_own_port" -> tr(R.string.per_app_proxy_own_port)
-    "per_app_too_many" -> tr(R.string.up_to_256_apps_can_be_listed)
-    "invalid_per_app", "app_unavailable" -> tr(R.string.select_installed_android_apps_and_a)
-    "invalid_automation" -> tr(R.string.check_the_automation_s_group_selected)
-    "inbound_credentials_required" -> tr(R.string.save_a_proxy_username_and_password)
-    "invalid_backup" -> tr(R.string.the_backup_or_password_is_invalid)
-    "invalid_backup_password" -> tr(R.string.backup_passwords_need_12_to_1024)
-    "disconnect_first" -> tr(R.string.disconnect_before_restoring_a_backup)
-    "backup_unsupported" -> tr(R.string.this_catalog_cannot_be_backed_up)
-    "catalog_limit" -> tr(R.string.elarni_keeps_up_to_1_024)
-    "sharing_disabled" -> tr(R.string.the_provider_disabled_sharing_for_this)
-    "sharing_refresh_required" -> tr(R.string.refresh_this_subscription_before_sharing_so)
-    "approval_expired" -> tr(R.string.this_approval_expired_or_the_catalog)
-    "input_too_large" -> tr(R.string.the_input_exceeds_the_supported_size)
-    "invalid_qr_image" -> tr(R.string.no_readable_qr_code_was_found)
-    "camera_unavailable" -> tr(R.string.no_camera_app_is_available_import)
-    "file_unavailable" -> tr(R.string.the_file_could_not_be_read)
-    "picker_unavailable" -> tr(R.string.no_app_on_this_device_can_open)
-    "system_screen_unavailable" -> tr(R.string.android_on_this_device_cannot_open)
-    "recording_empty" -> tr(R.string.nothing_is_recorded_yet_turn_on)
-    "recording_failed" -> tr(R.string.the_recording_could_not_be_updated)
-    "export_expired" -> tr(R.string.android_restarted_the_app_during_export)
-    "link_unavailable" -> tr(R.string.no_app_could_open_this_link)
-    "ping_failed" -> tr(R.string.the_server_test_failed_check_the)
-    "probe_busy" -> tr(R.string.an_earlier_server_test_is_still)
-    "unsupported_ping_method" -> tr(R.string.this_transport_does_not_support_that)
-    "hwid_required", "hwid_limit" -> tr(R.string.the_provider_requires_device_registration_or)
-    "fetch_failed" -> tr(R.string.the_download_failed_check_this_device)
-    "dns_failed" -> tr(R.string.the_address_could_not_be_looked)
-    "provider_unreachable" -> tr(R.string.the_provider_s_server_did_not)
-    "provider_error" -> tr(R.string.the_provider_s_server_reported_an)
-    "rate_limited" -> tr(R.string.the_provider_is_limiting_requests_elarni)
-    "subscription_denied" -> tr(R.string.the_provider_refused_the_request_the)
-    "subscription_unavailable" -> tr(R.string.the_provider_removed_or_changed_this)
-    "encrypted_feed" -> tr(R.string.the_provider_encrypted_this_subscription_for)
-    "not_connected" -> tr(R.string.connect_to_this_server_before_testing)
-    "assets_unavailable", "invalid_assets", "invalid_geodata" -> tr(R.string.routing_data_is_missing_or_invalid)
+    code == "per_app_target_missing" && apps.isNotEmpty() -> appsText(R.plurals.per_app_target_missing_named, apps)
+    code == "per_app_target_chained" && apps.isNotEmpty() -> appsText(R.plurals.per_app_target_chained_named, apps)
+    code == "per_app_target_server_chained" && apps.isNotEmpty() -> appsText(R.plurals.per_app_target_server_chained, apps)
     // RoutingAssets appends the missing codes to this code.
-    else -> if (code.startsWith("missing_geodata:")) tr(R.string.proxy_rules_and_servers_need_codes, code.substringAfter(':').replace(",", ", "))
-        else tr(R.string.the_operation_could_not_finish_check, code)
+    code.startsWith("missing_geodata:") -> tr(R.string.proxy_rules_and_servers_need_codes, code.substringAfter(':').replace(",", ", "))
+    else -> errorMessageRes(code, unreadable)?.let(::tr) ?: tr(R.string.the_operation_could_not_finish_check, code)
 }

@@ -261,6 +261,16 @@ class _LogsViewState extends State<LogsView> {
           ],
         ),
         const SizedBox(height: 8),
+        if (level == 'none' && _lines.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              l10n.loggingOff,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
         Flexible(
           child: _lines.isEmpty
               ? Padding(

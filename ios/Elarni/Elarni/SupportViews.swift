@@ -10,6 +10,7 @@ struct BackupView: View {
   @State private var exporting = false
   @State private var confirmingRestore = false
   @State private var repairing = false
+  @State private var resetting = false
   @State private var document = TextFile("")
   /// The subscriptions the backup being saved left out, said once it is saved.
   @State private var leftOut: String?
@@ -30,17 +31,31 @@ struct BackupView: View {
         }.disabled(model.busy || password.utf8.count < 12 || password.utf8.count > 1024 || password != confirmation)
         AppActionRow("Restore backup", systemImage: "square.and.arrow.down") { importing = true }.disabled(model.busy || model.vpn.active)
         if restoreText != nil {
-          Label("Backup selected", systemImage: "doc.badge.checkmark")
+          HStack {
+            Label("Backup selected", systemImage: "doc.badge.checkmark")
+            Spacer()
+            Button("Clear") { restoreText = nil }.buttonStyle(.borderless)
+          }
+          if password.isEmpty {
+            Text("Enter the backup password above to restore.").font(.footnote).foregroundStyle(AppPalette.secondary)
+          }
           AppActionRow("Replace with backup", systemImage: "arrow.triangle.2.circlepath", role: .destructive) { confirmingRestore = true }.disabled(model.busy || model.vpn.active || password.isEmpty)
         }
       } footer: { Text("Subscriptions, servers and routing in one file. Restore replaces them: disconnect first.") }
       Section {
         AppActionRow("Repair VPN configuration", systemImage: "wrench.and.screwdriver", role: .destructive) { repairing = true }.disabled(model.busy || model.vpn.active)
       } header: { Text("Connection repair") } footer: { Text("Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward.") }
+      if model.storageResettable {
+        Section {
+          AppActionRow("Reset Elarni", systemImage: "arrow.counterclockwise", role: .destructive) { resetting = true }.disabled(model.busy)
+            .accessibilityIdentifier("resetStorage")
+        } header: { Text("Storage repair") } footer: { Text("Keeps the unreadable file under a new name and starts empty. Restore a backup or add your subscriptions again.") }
+      }
     }.navigationTitle("Backup and repair").navigationBarTitleDisplayMode(.inline)
     .confirmationDialog("Remove Elarni’s saved VPN configuration?", isPresented: $repairing, titleVisibility: .visible) {
       Button("Repair configuration", role: .destructive) { model.launch { try await model.repair() } }
     }
+    .resetStorageDialog(isPresented: $resetting, model: model)
     .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .plainText, .json]) { result in
       do { restoreText = try IOSImport.readText(result.get(), limit: 12 * 1024 * 1024) } catch { model.show(error) }
     }
@@ -58,6 +73,17 @@ struct BackupView: View {
         self.restoreText = nil; password = ""; confirmation = ""
         model.notice = String(localized: "Backup restored. Check your server selection and routing before connecting.")
       } }
+    }
+  }
+}
+
+extension View {
+  func resetStorageDialog(isPresented: Binding<Bool>, model: IOSAppModel) -> some View {
+    confirmationDialog("Reset Elarni?", isPresented: isPresented, titleVisibility: .visible) {
+      Button("Reset Elarni", role: .destructive) { Task { await model.resetStorage() } }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Elarni’s saved data on this device can no longer be read. Reset keeps the unreadable file and starts empty: subscriptions, servers and settings must be restored from a backup or added again. Providers that count devices may see this device as a new device.")
     }
   }
 }
@@ -141,8 +167,11 @@ struct TroubleshootingView: View {
 struct LogsView: View {
   @Environment(IOSAppModel.self) private var model
   @State private var level = "warning"
+  @State private var loaded = false
   @State private var lines: [LogLine] = []
   @State private var after: Int64 = 0
+  static func pollKey(level: String, connected: Bool) -> String { "\(level)|\(connected)" }
+  static func shouldPoll(level: String) -> Bool { level != "none" }
   private static let names = ["none": String(localized: "Off"), "error": String(localized: "Error"), "warning": String(localized: "Warning"), "info": String(localized: "Info"), "debug": String(localized: "Debug")]
 
   var body: some View {
@@ -151,12 +180,16 @@ struct LogsView: View {
         Picker("Level", selection: $level) {
           ForEach(IOSAppModel.logLevels, id: \.self) { Text(Self.names[$0] ?? $0).tag($0) }
         }
-        .onChange(of: level) { _, value in do { try model.setLogLevel(value) } catch { model.show(error) } }
+        .onChange(of: level) { _, value in
+          guard loaded, value != model.logLevel else { return }
+          do { try model.setLogLevel(value) } catch { model.show(error) }
+        }
       } footer: { Text("Keys, addresses, host names and user names are hidden before a line is kept.") }
       Section {
-        if lines.isEmpty {
-          Text(level == "none" ? String(localized: "Logging is off. Choose a level to record the core log.") : String(localized: "No log lines yet. The core records them while it runs."))
-            .foregroundStyle(AppPalette.secondary)
+        if level == "none" {
+          Text("Logging is off. Choose a level to record the core log.").foregroundStyle(AppPalette.secondary)
+        } else if lines.isEmpty {
+          Text("No log lines yet. The core records them while it runs.").foregroundStyle(AppPalette.secondary)
         }
         ForEach(lines.reversed()) { line in
           VStack(alignment: .leading, spacing: 2) {
@@ -173,11 +206,21 @@ struct LogsView: View {
         ShareLink(item: shared) { Label("Share", systemImage: "square.and.arrow.up") }.disabled(lines.isEmpty)
       }
     }
-    .task {
-      level = model.logLevel
+    .task(id: Self.pollKey(level: level, connected: model.vpn.connected)) {
+      if !loaded {
+        let saved = model.logLevel
+        loaded = true
+        if level != saved {
+          level = saved
+          return
+        }
+      }
+      await refresh()
+      guard Self.shouldPoll(level: level) else { return }
       while !Task.isCancelled {
-        await refresh()
         try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled else { break }
+        await refresh()
       }
     }
   }

@@ -518,6 +518,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
     ].join('\n');
   }
 
+  void _moveSource(int index, int delta) {
+    final target = index + delta;
+    if (target < 0 || target >= _sources.length) return;
+    setState(() {
+      final item = _sources.removeAt(index);
+      _sources.insert(target, item);
+    });
+  }
+
   bool _addSource(String url, RuleAction action) {
     if (_sources.length >= _maxSources) return false;
     setState(() => _sources.add((source: {..._newSource(), 'destination': action.name}, url: TextEditingController(text: url))));
@@ -1116,6 +1125,26 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           ),
                         ),
                         const SizedBox(width: 4),
+                        IconButton(
+                          key: ValueKey('routing-source-up:$index'),
+                          tooltip: l10n.moveGroupUp,
+                          iconSize: 16,
+                          visualDensity: VisualDensity.compact,
+                          onPressed: index == 0
+                              ? null
+                              : () => _moveSource(index, -1),
+                          icon: const Icon(CupertinoIcons.arrow_up),
+                        ),
+                        IconButton(
+                          key: ValueKey('routing-source-down:$index'),
+                          tooltip: l10n.moveGroupDown,
+                          iconSize: 16,
+                          visualDensity: VisualDensity.compact,
+                          onPressed: index == _sources.length - 1
+                              ? null
+                              : () => _moveSource(index, 1),
+                          icon: const Icon(CupertinoIcons.arrow_down),
+                        ),
                         IconButton(
                           key: ValueKey('routing-source-remove:$index'),
                           tooltip: l10n.removeList,

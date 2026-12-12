@@ -4,9 +4,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -20,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -34,11 +37,17 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
@@ -82,8 +91,8 @@ import org.json.JSONObject
 @Composable fun SectionHeading(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
-@Composable fun SettingsGroup(title: String = "", footer: String = "", content: @Composable ColumnScope.() -> Unit) {
-    Column {
+@Composable fun SettingsGroup(title: String = "", footer: String = "", modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier) {
         if (title.isNotEmpty()) SectionHeading(title, Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 8.dp))
         // The group's clip rounds only the outer corners of its first and last tiles.
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)), verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
@@ -132,23 +141,40 @@ fun segmentShape(index: Int, count: Int): Shape {
         } } })
 }
 // Like Android's text preferences: the value is the summary and the dialog edits it.
-@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", dialogTitle: String = title, confirm: String = tr(R.string.ok), change: (String) -> Unit) {
+@Composable fun SettingsText(title: String, value: String, summary: String = value, detail: String = "", number: Boolean = false, lines: Int = 1, enabled: Boolean = true, icon: String = "", label: String = "", dialogTitle: String = title, confirm: String = tr(R.string.ok), sanitize: ((String) -> String)? = null, validate: ((String) -> String?)? = null, change: (String) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+    var error by rememberSaveable { mutableStateOf<String?>(null) }
     // The cursor starts after the value, as in Android's EditTextPreference.
-    SettingsTile(title, summary.ifEmpty { tr(R.string.not_set) }, icon, enabled) { draft = TextFieldValue(value, TextRange(value.length)); open = true }
+    SettingsTile(title, summary.ifEmpty { tr(R.string.not_set) }, icon, enabled) { draft = TextFieldValue(value, TextRange(value.length)); error = null; open = true }
     if (open) {
         val focus = remember { FocusRequester() }
         AlertDialog(onDismissRequest = { open = false }, title = { Text(dialogTitle) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(draft, { draft = it }, Modifier.fillMaxWidth().focusRequester(focus),
+                OutlinedTextField(draft, { typed ->
+                    val next = if (sanitize != null) {
+                        val cleaned = sanitize(typed.text)
+                        if (cleaned == typed.text) typed
+                        else TextFieldValue(cleaned, TextRange(typed.selection.start.coerceIn(0, cleaned.length), typed.selection.end.coerceIn(0, cleaned.length)))
+                    } else typed
+                    draft = next
+                    if (validate != null) {
+                        val problem = validate(next.text)
+                        error = if (next.text.trim().isEmpty()) error?.let { problem } else problem
+                    }
+                }, Modifier.fillMaxWidth().focusRequester(focus),
                     label = if (label.isEmpty()) null else {{ Text(label) }}, singleLine = lines == 1, minLines = lines, maxLines = if (lines == 1) 1 else 10,
+                    isError = error != null, supportingText = error?.let { { Text(it) } },
                     keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text, autoCorrectEnabled = false))
                 if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 // The dialog composes in its own window, so focus is requested from inside it.
                 LaunchedEffect(Unit) { focus.requestFocus() }
             } },
-            confirmButton = { TextButton({ change(draft.text); open = false }) { Text(confirm) } },
+            confirmButton = { TextButton({
+                val problem = validate?.invoke(draft.text)
+                if (problem != null) error = problem
+                else { change(draft.text); open = false }
+            }) { Text(confirm) } },
             dismissButton = { TextButton({ open = false }) { Text(tr(R.string.cancel)) } })
     }
 }
@@ -215,14 +241,6 @@ internal fun settingUnitSummary(
 @Composable private fun TextField(label: String, value: String, lines: Int = 1, change: (String) -> Unit) {
     OutlinedTextField(value, change, label = { Text(label) }, modifier = Modifier.fillMaxWidth(), minLines = lines, maxLines = if (lines == 1) 1 else 10,
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
-}
-@Composable private fun Section(title: String, expanded: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
-    var open by rememberSaveable { mutableStateOf(expanded) }
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        HorizontalDivider()
-        TextButton({ open = !open }, modifier = Modifier.fillMaxWidth()) { Text(if (open) tr(R.string.close_2, title) else title, style = MaterialTheme.typography.titleMedium) }
-        if (open) content()
-    }
 }
 private fun lines(value: String) = value.lines().map(String::trim).filter(String::isNotEmpty).distinct()
 @Composable internal fun rememberDraft(activity: MainActivity, key: String, initial: () -> String) = remember(activity.interaction, key) { activity.interaction.draft(key, initial) }
@@ -313,14 +331,22 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     }
     @Composable fun field(field: SettingField) {
         val value = (if (edited(field.key)) values[field.key] else current[field.key]) ?: field.initial.toString()
+        val tunOn = (if (edited("xrayTunEnabled")) values["xrayTunEnabled"] else current["xrayTunEnabled"]) == "true"
+        val headMethod = (if (edited("probeMethod")) values["probeMethod"] else current["probeMethod"]) == "HEAD"
         when {
-            // Shown inverted: dropping the login needs a warning; requiring one without a saved login generates it.
-            field.key == "inboundAuthEnabled" -> SettingsSwitch(field.title, value != "true", field.detail, enabled = !busy) { allow ->
+            // Shown inverted: dropping the login needs a warning; with System VPN on, the proxy always requires a login.
+            field.key == "inboundAuthEnabled" -> SettingsSwitch(field.title, !tunOn && value != "true",
+                if (tunOn) tr(R.string.system_vpn_always_needs_login) else field.detail, enabled = !busy && !tunOn) { allow ->
                 if (allow) askOpenProxy = true else { values[field.key] = "true"; flipped() }
             }
-            field.initial is Boolean -> SettingsSwitch(field.title, value == "true", field.detail,
-                enabled = !busy && (field.key != "allowLAN" || values["inboundAuthEnabled"] == "true")) {
-                values[field.key] = it.toString(); flipped()
+            field.initial is Boolean -> {
+                val authOn = (if (edited("inboundAuthEnabled")) values["inboundAuthEnabled"] else current["inboundAuthEnabled"]) == "true"
+                SettingsSwitch(field.title, value == "true", field.detail,
+                    enabled = !busy && (field.key != "allowLAN" || authOn || tunOn)) {
+                    values[field.key] = it.toString()
+                    if (field.key == "allowLAN" && it && !authOn) values["inboundAuthEnabled"] = "true"
+                    flipped()
+                }
             }
             field.choices.isNotEmpty() -> {
                 val labels = when (field.key) {
@@ -341,21 +367,26 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                 SettingsChoice(field.title, value, field.choices, labels, below = detail) {
                     values[field.key] = it
                     if (field.key == "profilePreferredIP" && it != "inherit") values["preferredIP"] = it
+                    if (field.key == "probeMethod" && it == "HEAD") values["probeExpectedBody"] = ""
                 }
             }
-            else -> SettingsText(field.title, value, when {
-                field.key == "subscriptionAutoUpdateHours" -> if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value)
-                field.key == "updateFeedURL" -> value.ifEmpty { tr(R.string.off) }
-                else -> settingUnitSummary(field.key, value, { tr(R.string.seconds_value, it) }, { tr(R.string.mb_value, it) }, tr(R.string.automatic)) ?: value
-            }, field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1,
-                label = when (field.key) {
-                    "subscriptionAutoUpdateHours" -> tr(R.string.hours)
-                    "updateFeedURL" -> tr(R.string.address)
-                    "probeTimeout" -> tr(R.string.seconds_1_15)
-                    "idleTimeoutSeconds" -> tr(R.string.seconds)
-                    "memoryLimitMB" -> tr(R.string.mb_0_automatic)
-                    else -> ""
-                }) { values[field.key] = it }
+            else -> {
+                val bodyDisabled = field.key == "probeExpectedBody" && headMethod
+                SettingsText(field.title, value, when {
+                    bodyDisabled -> tr(R.string.head_no_response_body)
+                    field.key == "subscriptionAutoUpdateHours" -> if (value == "1") tr(R.string.every_hour) else trPlural(R.plurals.every_n_hours, value.toIntOrNull() ?: 0, value)
+                    field.key == "updateFeedURL" -> value.ifEmpty { tr(R.string.off) }
+                    else -> settingUnitSummary(field.key, value, { tr(R.string.seconds_value, it) }, { tr(R.string.mb_value, it) }, tr(R.string.automatic)) ?: value
+                }, field.detail, number = field.initial is Int, lines = if (field.key == "probeExpectedBody") 2 else 1, enabled = !busy && !bodyDisabled,
+                    label = when (field.key) {
+                        "subscriptionAutoUpdateHours" -> tr(R.string.hours)
+                        "updateFeedURL" -> tr(R.string.address)
+                        "probeTimeout" -> tr(R.string.seconds_1_15)
+                        "idleTimeoutSeconds" -> tr(R.string.seconds)
+                        "memoryLimitMB" -> tr(R.string.mb_0_automatic)
+                        else -> ""
+                    }) { values[field.key] = it }
+            }
         }
     }
     // App-wide addressing; each server's own choice lives in its details.
@@ -370,11 +401,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             SettingsTile(tr(R.string.connection_recovery), if (catalog.data.mapObject("automation").optBoolean("enabled")) tr(R.string.on) else tr(R.string.off)) { navigate("automation", "") }
             SettingsTile(tr(R.string.run_in_the_background), if (batteryExempt) tr(R.string.allowed) else tr(R.string.android_may_stop_the_vpn_while),
                 trailing = if (batteryExempt) null else {{ TextButton({ activity.allowBackground() }) { Text(tr(R.string.allow)) } }})
-            fields.filter { it.key in immediate && it.key != "allowExternalControl" && it.key != "autoUpdate" }.forEach {
-                toggle(it)
-                if (it.key == "expiryReminders" && saved.optBoolean("expiryReminders") && !remindersShown) SettingsTile(tr(R.string.allow_notifications), tr(R.string.reminders_need_elarni_s_notifications),
-                    trailing = { TextButton({ activity.allowNotifications() }) { Text(tr(R.string.allow)) } })
-            }
+            fields.filter { it.key in immediate && it.key !in setOf("expiryReminders", "allowExternalControl", "autoUpdate") }.forEach { toggle(it) }
             if (saved.optBoolean("connectOnUntrustedWiFi")) {
                 SettingsTile(tr(R.string.trusted_wi_fi_networks), saved.strings("trustedWiFiNetworks").joinToString(", ")
                     .ifEmpty { tr(R.string.none_every_wi_fi_network_connects) }) { navigate("trustedWiFi", "") }
@@ -384,7 +411,13 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
         }
         if (listed.isNotEmpty()) SettingsGroup(if (section == "General") tr(R.string.subscriptions) else "") {
             listed.forEach { field(it) }
+            if (section == "General") fields.filter { it.key == "expiryReminders" }.forEach {
+                toggle(it)
+                if (saved.optBoolean("expiryReminders") && !remindersShown) SettingsTile(tr(R.string.allow_notifications), tr(R.string.reminders_need_elarni_s_notifications),
+                    trailing = { TextButton({ activity.allowNotifications() }) { Text(tr(R.string.allow)) } })
+            }
             if (section == "Connection") {
+                val tunOn = (if (edited("xrayTunEnabled")) values["xrayTunEnabled"] else current["xrayTunEnabled"]) == "true"
                 val login = catalog.data.optJSONObject("inboundCredentials")
                 var shown by rememberSaveable { mutableStateOf(false) }
                 if (shown) SecureWindow(activity)
@@ -395,29 +428,41 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     } } }) { navigate("credentials", "") }
                 // Android owns the block; only a running VPN can read whether it is on.
                 val lockdown = activity.repository.engine.service?.readLockdown?.invoke()
-                SettingsTile(tr(R.string.kill_switch), listOfNotNull(lockdown?.let { if (it) tr(R.string.on) else tr(R.string.off) },
+                SettingsTile(tr(R.string.kill_switch), if (!tunOn) tr(R.string.network_routes_in_mode, tr(R.string.system_vpn)) else listOfNotNull(lockdown?.let { if (it) tr(R.string.on) else tr(R.string.off) },
                     tr(R.string.android_manages_this_turn_on_always)).joinToString(" · "),
-                    trailing = { TextButton({ activity.vpnSettings() }) { Text(tr(R.string.open)) } })
+                    enabled = tunOn,
+                    trailing = { TextButton({ activity.vpnSettings() }, enabled = tunOn) { Text(tr(R.string.open)) } })
             }
             if (section == "Server tests") ActionTile(tr(R.string.open_server_list), "list", onClick = openServers)
         }
         if (section == "General") SettingsGroup(tr(R.string.updates), tr(R.string.elarni_reads_this_address_once_a)) {
             fields.filter { it.key == "updateFeedURL" }.forEach { field(it) }
+            val feedConfigured = (if (edited("updateFeedURL")) values["updateFeedURL"] else current["updateFeedURL"]).orEmpty().isNotBlank()
             // A recording build never replaces itself.
-            if (!BuildConfig.ELARNI_RECORDING) fields.filter { it.key == "autoUpdate" }.forEach { toggle(it) }
+            if (!BuildConfig.ELARNI_RECORDING) fields.filter { it.key == "autoUpdate" }.forEach { item ->
+                SettingsSwitch(item.title, feedConfigured && saved.optBoolean(item.key),
+                    if (feedConfigured) item.detail else tr(R.string.auto_update_needs_feed), enabled = !busy && feedConfigured) {
+                    activity.runShown("settings", obj("settings" to obj(item.key to it)))
+                }
+            }
         }
         if (section == "Connection") SettingsGroup(tr(R.string.server_addressing)) {
             fields.filter { it.key in addressing }.forEach { field(it) }
         }
         if (section == "Apps & routes") {
-            SettingsGroup {
-                SettingsTile(tr(R.string.per_app_routing), when (saved.string("perAppMode")) { "bypass" -> tr(R.string.bypass_listed_apps); "proxyOnly" -> tr(R.string.only_listed_apps); else -> tr(R.string.off) }) { navigate("perApp", "") }
-                SettingsTile(tr(R.string.advanced_network_routes), tr(R.string.included_and_excluded_ip_ranges), trailing = { RouteIcon(if (routesOpen) "collapse" else "expand", color = MaterialTheme.colorScheme.onSurfaceVariant) }) { routesOpen = !routesOpen }
+            val tunOn = saved.optBoolean("xrayTunEnabled", true)
+            val routesDim = Modifier.alpha(if (tunOn) 1f else 0.55f)
+            SettingsGroup(footer = if (tunOn) "" else tr(R.string.used_only_with_system_vpn)) {
+                SettingsTile(tr(R.string.per_app_routing), when (saved.string("perAppMode")) { "bypass" -> tr(R.string.bypass_listed_apps); "proxyOnly" -> tr(R.string.only_listed_apps); else -> tr(R.string.off) }, modifier = routesDim) { navigate("perApp", "") }
+                SettingsTile(tr(R.string.advanced_network_routes), tr(R.string.included_and_excluded_ip_ranges), modifier = routesDim, trailing = { RouteIcon(if (routesOpen) "collapse" else "expand", color = MaterialTheme.colorScheme.onSurfaceVariant) }) { routesOpen = !routesOpen }
             }
-            if (routesOpen) SettingsGroup(footer = tr(R.string.excluded_routes_bypass_this_vpn_always)) {
+            if (routesOpen) SettingsGroup(footer = tr(R.string.excluded_routes_bypass_this_vpn_always), modifier = routesDim) {
                 fields.forEach { field(it) }
+                val captureAll = (if (edited("includeAllNetworks")) values["includeAllNetworks"] else current["includeAllNetworks"]) == "true"
                 listOf("includedRoutes" to tr(R.string.included_cidrs), "excludedRoutes" to tr(R.string.excluded_cidrs)).forEach { (key, title) ->
-                    SettingsText(title, values[key] ?: "", lines(values[key] ?: "").joinToString(", ").ifEmpty { tr(R.string.none) }, tr(R.string.one_per_line), lines = 3) { values[key] = it }
+                    val overridden = key == "includedRoutes" && captureAll
+                    SettingsText(title, values[key] ?: "", if (overridden) tr(R.string.included_routes_overridden) else lines(values[key] ?: "").joinToString(", ").ifEmpty { tr(R.string.none) },
+                        tr(R.string.one_per_line), lines = 3, enabled = !busy && !overridden) { values[key] = it }
                 }
             }
         }
@@ -492,41 +537,8 @@ val APP_PRESETS = listOf("discord" to listOf("com.discord" to "Discord"),
 // Instrumentation swaps in apps the emulator has.
 @Volatile var appPresets = APP_PRESETS
 
-/** Russian apps first, offered where listed apps bypass the tunnel; each preset offers its installed apps that are not listed yet. */
-@Composable private fun ColumnScope.AppPresets(apps: List<JSONObject>, packages: List<String>, russian: Boolean, enabled: Boolean, add: (String, List<String>) -> Unit) {
-    var open by rememberSaveable { mutableStateOf<String?>(null) }
-    val presets = (if (russian) listOf("russian" to russianApps) else emptyList()) + appPresets
-    fun label(key: String, members: List<Pair<String, String>>) = when (key) {
-        "russian" -> tr(R.string.russian_apps); "browsers" -> tr(R.string.browsers); "social" -> tr(R.string.social_and_video); else -> members.first().second
-    }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(tr(R.string.presets), Modifier.align(Alignment.CenterVertically), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        presets.forEach { (key, members) -> FilterChip(open == key, { open = if (open == key) null else key }, { Text(label(key, members)) }, enabled = enabled) }
-    }
-    val preset = open ?: return
-    val members = presets.firstOrNull { it.first == preset }?.second ?: return
-    val installed = apps.map { it.string("package") }.toSet()
-    val candidates = members.map { it.first }.filter { it in installed && it !in packages }
-    var chosen by rememberSaveable(preset, candidates) { mutableStateOf(candidates) }
-    members.forEach { (name, label) ->
-        val available = enabled && name in candidates
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("preset-app-$name")
-            .toggleable(name in chosen || name in packages, enabled = available, role = Role.Checkbox) { chosen = if (it) chosen + name else chosen - name },
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Checkbox(name in chosen || name in packages, null, enabled = available)
-            Text(label, Modifier.weight(1f))
-            Text(when { name in packages -> tr(R.string.added); name in installed -> tr(R.string.installed); else -> tr(R.string.not_installed) },
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-    Button({ add(preset, chosen); open = null }, Modifier.align(Alignment.End), enabled = enabled && chosen.isNotEmpty(), colors = accentButtonColors()) {
-        Text(trPlural(R.plurals.add_apps, chosen.size))
-    }
-    if (preset != "russian") return
-    val dark = MaterialTheme.colorScheme.surface == Color(0xFF202124)
-    Text(tr(R.string.these_apps_connect_directly_but_they),
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(if (dark) Color(0xFF453810) else Color(0xFFFEF9C3)).padding(12.dp),
-        color = if (dark) Color(0xFFFDE047) else Color(0xFF854D0E), style = MaterialTheme.typography.bodyMedium)
+private fun presetLabel(key: String, members: List<Pair<String, String>>) = when (key) {
+    "russian" -> tr(R.string.russian_apps); "browsers" -> tr(R.string.browsers); "social" -> tr(R.string.social_and_video); else -> members.first().second
 }
 
 private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSequence().associateWith(map::getString) } ?: emptyMap()
@@ -535,18 +547,22 @@ private fun targetMap(value: JSONObject?) = value?.let { map -> map.keys().asSeq
 fun serverNames(servers: List<PerAppList.TargetServer>) =
     PerAppList.serverLabels(servers, { it }) { name, detail -> tr(R.string.server_in_subscription, name, detail) }
 
-@Composable fun PerAppEditor(saved: JSONObject, servers: List<PerAppList.TargetServer>, busy: Boolean, activity: MainActivity, done: () -> Unit) {
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable fun PerAppEditor(saved: JSONObject, servers: List<PerAppList.TargetServer>, busy: Boolean, activity: MainActivity,
+    sheetRequest: String = "", clearSheetRequest: () -> Unit = {}, done: () -> Unit) {
     var mode by rememberSaveable { mutableStateOf(saved.string("perAppMode")) }
     // Every way into the draft keeps each package once: a repeated one gave two rows one key, which crashes the list.
     var packages by rememberSaveable { mutableStateOf(saved.strings("perAppProcesses").distinct()) }
     var targets by rememberSaveable { mutableStateOf(targetMap(saved.optJSONObject("perAppTargets"))) }
     var proxyFor by rememberSaveable { mutableStateOf<String?>(null) }
-    var showConnections by rememberSaveable { mutableStateOf(false) }
+    var showAddSheet by rememberSaveable { mutableStateOf(false) }
+    var addTab by rememberSaveable { mutableStateOf("installed") }
+    var ticked by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var russianUsed by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    var visibleCount by rememberSaveable(query) { mutableIntStateOf(8) }
     var apps by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
-    // Until it is edited, the package field shows the draft's list as it is now, so "Use package list" keeps an app ticked meanwhile.
+    // Until it is edited, the package field shows the draft's list as it is now, so "Use package list" keeps an app added meanwhile.
     var typed by rememberDraft(activity, "per-app-manual") { "" }
     var typedEdited by rememberDraft(activity, "per-app-manual-edited") { "" }
     val manual = if (typedEdited.isEmpty()) packages.joinToString("\n") else typed
@@ -560,6 +576,29 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
         is PerAppList.NotAPackage -> tr(R.string.not_an_android_package_name, problem.entry.let { if (it.length > 80) it.take(80) + "…" else it })
         PerAppList.OwnApp -> tr(R.string.elarni_itself_cannot_be_listed, activity.packageName)
         PerAppList.TooMany -> tr(R.string.up_to_256_apps_can_be_listed)
+    }
+    LaunchedEffect(sheetRequest) { if (sheetRequest == "connections") { addTab = "connections"; showAddSheet = true; clearSheetRequest() } }
+    // True when the profile was loaded into the draft.
+    fun loadProfile(text: String): Boolean {
+        try {
+            // Checked against these settings' ports, as Save will check it.
+            val value = Settings.perAppProfile(text, saved)
+            // The load's own check passes Elarni, listed alone too (settings drop it); the draft refuses it as the package list does.
+            val listed = value.strings("processes").distinct()
+            error = listError(listed)
+            // Loaded, the package field follows the draft again: text typed before would replace the loaded list.
+            if (error == null) { mode = value.getString("mode"); packages = listed; targets = targetMap(value.optJSONObject("targets")); typed = ""; typedEdited = "" }
+        } catch (failure: Exception) {
+            error = tr(if ((failure as? AppFailure)?.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
+        }
+        return error == null
+    }
+    LaunchedEffect(activity.interaction.perAppImport) {
+        activity.interaction.perAppImport?.let { imported ->
+            activity.interaction.perAppImport = null
+            profile = imported
+            if (loadProfile(imported) && sheetRequest == "tools") clearSheetRequest()
+        }
     }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -605,7 +644,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     // A set, so the rows' keys stay unique whatever the draft holds.
     val missingApps: Set<String> = if (loading || loadError != null) emptySet() else packages.filterTo(LinkedHashSet()) { it !in installedNames }
     // A not-installed app whose row showed a picker keeps it, also once the mode's own target is picked (which takes the
-    // app out of targets): the app cannot be ticked again, so the picker could not come back.
+    // app out of targets): the app cannot be re-added, so the picker could not come back.
     var missingPickers by rememberSaveable { mutableStateOf(targets.keys.toList()) }
     val available = apps.filter { it.string("package") !in packages && PerAppList.matches(it.string("name"), it.string("package"), query) }
     fun select(name: String, selected: Boolean) { packages = if (selected) (packages + name).distinct() else packages.filter { it != name } }
@@ -627,138 +666,227 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
         target.startsWith("node:") -> serverNames[target.substring(5)]?.let { tr(R.string.server, it) } ?: tr(R.string.missing_server)
         else -> target
     }
-    // The target picker of a listed app's row.
-    val targetControl: @Composable (String) -> Unit = { name ->
-        val current = targets[name] ?: modeTarget
-        // A deleted server stays shown until another target replaces it.
-        val choices = listOf("direct", "routing", "block") + servers.map { "node:${it.id}" } +
-            listOfNotNull(current.takeIf { it.startsWith("proxy:") || it.startsWith("node:") && servers.none { server -> "node:${server.id}" == it } }) + "ask-proxy"
-        Box(Modifier.testTag("per-app-target-$name")) {
-            ChoiceField(tr(R.string.traffic), current, choices, choices.map { if (it == "ask-proxy") tr(R.string.local_proxy_2) else label(it) }, enabled = !busy) { value ->
-                if (value == "ask-proxy") proxyFor = name else setTarget(name, value)
-            }
-        }
-    }
-    // With the keyboard open the search field filled the visible list, and what it found stayed below.
-    LaunchedEffect(query) { if (query.isNotEmpty()) list.animateScrollToItem(1) }
+    fun targetChoices(current: String) = listOf("direct", "routing", "block") + servers.map { "node:${it.id}" } +
+        listOfNotNull(current.takeIf { it.startsWith("proxy:") || it.startsWith("node:") && servers.none { server -> "node:${server.id}" == it } }) + "ask-proxy"
+    fun closeAddSheet() { showAddSheet = false; query = ""; ticked = emptyList(); russianUsed = false }
+
     Column(Modifier.fillMaxSize()) {
-    LazyColumn(Modifier.weight(1f).testTag("per-app-list"), list, contentPadding = PaddingValues(horizontal = 24.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (needsVpn) Text(tr(R.string.per_app_turn_on_system_vpn_first), Modifier.testTag("per-app-needs-vpn"), color = MaterialTheme.colorScheme.error)
-        ChoiceField(tr(R.string.mode), mode, listOf("off", "bypass", "proxyOnly"), listOf(tr(R.string.off), tr(R.string.bypass_listed_apps), tr(R.string.only_listed_apps)), enabled = !busy) { mode = it }
-        // It names a connection's app from the installed apps, which are still loading.
-        OutlinedButton({ showConnections = true }, enabled = !busy && !loading, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("per-app-connections")) {
-            Text(tr(R.string.recent_connections))
-        }
-        // Only listed apps already sends the others directly, so it offers no Russian apps; they turn bypassing on.
-        AppPresets(apps, packages, russian = mode != "proxyOnly", !busy && !loading) { preset, added ->
-            packages = (packages + added).distinct()
-            if (preset == "russian" && mode == "off") mode = "bypass"
-        }
-        }
-        }
-        item { Box(Modifier.padding(top = 4.dp)) { TextField(tr(R.string.search_installed_apps), query) { query = it } } }
-        if (loading) item { Text(tr(R.string.loading_app_list), style = MaterialTheme.typography.bodySmall) }
-        val selectedSection: () -> Unit = {
-            if (selectedApps.isNotEmpty() || missingApps.isNotEmpty()) item { Text(tr(R.string.selected_apps, selectedApps.size + missingApps.size), style = MaterialTheme.typography.titleMedium) }
-            items(missingApps.toList(), key = { "missing-$it" }) { name ->
-                Column {
-                    MissingAppRow(name, !busy) { select(name, false) }
-                    // Its target, perhaps a server that is gone, is changed or cleared here; unticking it was the only way.
-                    if (mode != "off" && (name in targets || name in missingPickers)) targetControl(name)
+        LazyColumn(Modifier.weight(1f).testTag("per-app-list"), list, contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp)) {
+            item(key = "mode") {
+                Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (needsVpn) Text(tr(R.string.per_app_turn_on_system_vpn_first), Modifier.testTag("per-app-needs-vpn"), color = MaterialTheme.colorScheme.error)
+                    Segments(listOf("off" to tr(R.string.off), "bypass" to tr(R.string.per_app_mode_bypass), "proxyOnly" to tr(R.string.per_app_mode_only_listed)),
+                        mode, !busy, "per-app-mode", Modifier.fillMaxWidth(),
+                        mapOf("bypass" to tr(R.string.bypass_listed_apps), "proxyOnly" to tr(R.string.only_listed_apps))) { mode = it }
                 }
             }
-            items(selectedApps, key = { it.string("package") }) { app ->
-                val name = app.string("package")
-                Column {
-                    InstalledAppRow(app, true, !busy, activity, sharing[name].orEmpty()) { select(name, it) }
-                    // The target that applies is the shared rule's: this row's own picker would name one that does not.
-                    val from = targetFrom[name]
-                    if (mode != "off" && from != null) Text(tr(R.string.traffic_as_set_for, label(targets.getValue(from)), apps.firstOrNull { it.string("package") == from }?.string("name") ?: from),
-                        Modifier.testTag("per-app-target-from-$name"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    else if (mode != "off") targetControl(name)
+            item(key = "summary") {
+                val (summaryLine, summaryDetail) = when (mode) {
+                    "bypass" -> tr(R.string.per_app_summary_bypass) to tr(R.string.per_app_summary_bypass_other)
+                    "proxyOnly" -> tr(R.string.per_app_summary_only) to tr(R.string.per_app_summary_only_other)
+                    else -> tr(R.string.per_app_summary_off) to if (packages.isNotEmpty()) tr(R.string.per_app_summary_off_kept) else null
+                }
+                Column(Modifier.fillMaxWidth().padding(bottom = 12.dp).testTag("per-app-summary").clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer).padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(summaryLine, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    if (summaryDetail != null) Text(summaryDetail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            if (selectedApps.isNotEmpty() && mode != "off") item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("per-app-other-apps"), verticalAlignment = Alignment.CenterVertically) {
-                        Text(tr(R.string.other_apps), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                        Text(if (mode == "proxyOnly") tr(R.string.direct) else tr(R.string.follow_routing_rules), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            item(key = "header") {
+                Column(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(tr(R.string.selected_apps, selectedApps.size + missingApps.size), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                        Button({ addTab = "installed"; showAddSheet = true }, enabled = !busy && !loading, modifier = Modifier.testTag("per-app-add"),
+                            colors = accentButtonColors(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
+                            RouteIcon("add", color = LocalContentColor.current, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_apps_action))
+                        }
                     }
-                    Text(tr(R.string.each_app_can_connect_directly_follow),
+                    if (loading) Text(tr(R.string.loading_app_list), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            val missingList = missingApps.toList()
+            val totalListed = missingList.size + selectedApps.size
+            if (totalListed == 0 && !loading && packages.isEmpty()) {
+                item(key = "empty") { Text(tr(R.string.no_apps_listed_yet), Modifier.padding(bottom = 12.dp).testTag("per-app-empty"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            } else {
+                itemsIndexed(missingList, key = { _, name -> "missing-$name" }) { index, name ->
+                    val showPicker = mode != "off" && (name in targets || name in missingPickers)
+                    val current = targets[name] ?: modeTarget
+                    ListedAppCardRow(index, totalListed, "per-app-missing-$name", name, name, tr(R.string.app_not_installed), true, null,
+                        showPicker, current, if (showPicker) targetChoices(current) else emptyList(), ::label, !busy, null, null,
+                        { value -> if (value == "ask-proxy") proxyFor = name else setTarget(name, value) }) { select(name, false) }
+                }
+                itemsIndexed(selectedApps, key = { _, app -> app.string("package") }) { offset, app ->
+                    val name = app.string("package")
+                    val from = targetFrom[name]
+                    val showPicker = mode != "off" && from == null
+                    val current = targets[name] ?: modeTarget
+                    val shares = sharing[name].orEmpty()
+                    val sharesText = shares.takeIf { it.isNotEmpty() }?.let { tr(R.string.shares_one_rule_with, PerAppList.fewNames(it) { shown, more -> trPlural(R.plurals.names_and_more, more, shown, more) }) }
+                    val fromText = if (mode != "off" && from != null) tr(R.string.traffic_as_set_for, label(targets.getValue(from)), apps.firstOrNull { it.string("package") == from }?.string("name") ?: from) else null
+                    var icon by remember(name) { mutableStateOf<ImageBitmap?>(null) }
+                    LaunchedEffect(name) { icon = withContext(Dispatchers.IO) { runCatching { activity.packageManager.getApplicationIcon(name).toBitmap(96, 96).asImageBitmap() }.getOrNull() } }
+                    ListedAppCardRow(missingList.size + offset, totalListed, "per-app-$name", name, app.string("name"), sharesText, false, fromText,
+                        showPicker, current, if (showPicker) targetChoices(current) else emptyList(), ::label, !busy, icon, tr(R.string.app_icon, app.string("name")),
+                        { value -> if (value == "ask-proxy") proxyFor = name else setTarget(name, value) }) { select(name, false) }
+                }
+            }
+            if (mode != "off") item(key = "other-apps") {
+                Column(Modifier.fillMaxWidth().padding(top = if (totalListed > 0) 12.dp else 0.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
+                        .heightIn(min = 56.dp).padding(horizontal = 14.dp, vertical = 8.dp).testTag("per-app-other-apps"),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Box(Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+                            RouteIcon("apps", color = MaterialTheme.colorScheme.onSurfaceVariant, iconSize = 20.dp)
+                        }
+                        Text(tr(R.string.all_other_apps), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                        Text(if (mode == "proxyOnly") tr(R.string.direct) else tr(R.string.follow_routing_rules), style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.End)
+                    }
+                    Text(tr(R.string.each_app_can_connect_directly_follow), Modifier.padding(horizontal = 4.dp),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-        }
-        val foundSection: () -> Unit = {
-            if (!loading) item { Text(if (query.isBlank()) tr(R.string.installed_apps) else tr(R.string.search_results), style = MaterialTheme.typography.titleMedium) }
-            // Above the list: with the permission denied, HyperOS and MIUI often still list their own apps, not the user's.
-            if (!loading && appsHidden) item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(tr(R.string.the_system_on_this_phone_keeps), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    OutlinedButton({ activity.appSettings() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("per-app-allow-list")) { Text(tr(R.string.open_app_settings)) }
+            val missing = packages.filter { it !in installedNames }
+            if (loadError != null || (!loading && missing.isNotEmpty())) item(key = "errors") {
+                Column(Modifier.fillMaxWidth().padding(top = if (mode == "off" && totalListed > 0) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Without the installed apps nothing says which listed ones are missing: the list is only named.
+                    loadError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (!loading && missing.isNotEmpty()) {
+                        if (loadError == null) Text(tr(R.string.not_currently_visible_remove_unavailable_apps, missing.joinToString()), color = MaterialTheme.colorScheme.error)
+                        else Text(tr(R.string.listed_apps, missing.joinToString()), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
-            // An app not listed yet names the apps it shares a rule with too: a listed one among them takes it in already.
-            items(available.take(visibleCount), key = { it.string("package") }) { app ->
-                InstalledAppRow(app, false, !busy, activity, sharing[app.string("package")].orEmpty()) { select(app.string("package"), it) }
-            }
-            // With none to show while the permission is denied, the hint above says why instead.
-            if (available.isNotEmpty()) item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(trPlural(R.plurals.showing_apps, available.size, minOf(visibleCount, available.size), available.size), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (visibleCount < available.size) OutlinedButton({ visibleCount += 8 }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(tr(R.string.show_more)) }
-                }
-            } else if (!loading && !(query.isBlank() && appsHidden)) item { Text(if (query.isBlank()) tr(R.string.no_other_installed_apps) else tr(R.string.no_apps_match_your_search), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            // Where a user looks for an app the list lacks, whatever the mode and the list hold.
-            if (!loading) item {
-                Text(tr(R.string.apps_in_a_work_profile_or_private_space), Modifier.testTag("per-app-profiles-note"),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
         }
-        // What a search finds comes right under its field; the selection follows it.
-        if (query.isBlank()) { selectedSection(); foundSection() } else { foundSection(); selectedSection() }
-        item {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        val missing = packages.filter { it !in installedNames }
-        // Without the installed apps nothing says which listed ones are missing: the list is only named.
-        loadError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (!loading && missing.isNotEmpty()) {
-            if (loadError == null) Text(tr(R.string.not_currently_visible_remove_unavailable_apps, missing.joinToString()), color = MaterialTheme.colorScheme.error)
-            else Text(tr(R.string.listed_apps, missing.joinToString()), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Section(tr(R.string.package_profile_tools)) {
-            TextField(tr(R.string.android_packages_one_per_line), manual, 4) { typed = it; typedEdited = "true" }
-            TextButton({
-                val list = lines(manual)
-                error = listError(list)
-                // Taken, the field follows the draft again.
-                if (error == null) { packages = list; typed = ""; typedEdited = "" }
-            }) { Text(tr(R.string.use_package_list)) }
-            TextField(tr(R.string.android_per_app_profile_json), profile, 4) { profile = it }
-            TextButton({
-                try {
-                    // Checked against these settings' ports, as Save will check it.
-                    val value = Settings.perAppProfile(profile, saved)
-                    // The load's own check passes Elarni, listed alone too (settings drop it); the draft refuses it as the package list does.
-                    val listed = value.strings("processes").distinct()
-                    error = listError(listed)
-                    // Loaded, the package field follows the draft again: text typed before would replace the loaded list.
-                    if (error == null) { mode = value.getString("mode"); packages = listed; targets = targetMap(value.optJSONObject("targets")); typed = ""; typedEdited = "" }
-                } catch (failure: Exception) {
-                    error = tr(if ((failure as? AppFailure)?.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
-                }
-            }) { Text(tr(R.string.load_into_draft)) }
-            TextButton({ activity.save(Settings.perAppExport(mode, packages, JSONObject(targets.filterKeys { it in packages })), "elarni-android-apps.json") }) { Text(tr(R.string.export_draft_profile)) }
-        }
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        }
-        }
-    }
         if (dirty) SaveBar(busy, done) { save() }
     }
-    if (showConnections) ConnectionsDialog(apps, packages, saved, servers, serverNames, { select(it, true) }) { showConnections = false }
+
+    if (showAddSheet) {
+        val scheme = MaterialTheme.colorScheme
+        val addSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val pending = ticked.filter { it !in packages && it in installedNames }
+        val pendingSet = pending.toSet()
+        val russianSet = russianApps.mapTo(HashSet()) { it.first }
+        // Only listed apps already sends unlisted apps directly, so it offers no Russian preset; each preset offers its installed unlisted candidates.
+        val offeredPresets = ((if (mode != "proxyOnly") listOf("russian" to russianApps) else emptyList()) + appPresets).mapNotNull { (key, members) ->
+            val candidates = members.map { it.first }.filter { it in installedNames && it !in packages }.distinct()
+            if (candidates.isEmpty()) null else Triple(key, members, candidates)
+        }
+        ModalBottomSheet(onDismissRequest = ::closeAddSheet, modifier = Modifier.testTag("per-app-add-sheet"), sheetState = addSheetState) {
+            Column(Modifier.fillMaxWidth().fillMaxHeight(0.88f).padding(horizontal = 18.dp)) {
+                Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr(R.string.add_apps_title), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                    IconButton(::closeAddSheet) { RouteIcon("close", tr(R.string.close), scheme.onSurfaceVariant, 20.dp) }
+                }
+                androidx.compose.material3.TextField(query, { query = it; if (addTab != "installed") addTab = "installed" },
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp).semantics { contentDescription = tr(R.string.search_installed_apps) }, singleLine = true,
+                    placeholder = { Text(tr(R.string.search_installed_apps), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
+                    trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }) { RouteIcon("close", tr(R.string.clear_search), scheme.onSurfaceVariant, 20.dp) } }},
+                    shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+                    colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                        focusedContainerColor = scheme.surfaceContainerHighest, unfocusedContainerColor = scheme.surfaceContainerHighest))
+                if (offeredPresets.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    offeredPresets.forEach { (key, members, candidates) ->
+                        val selected = candidates.all { it in pendingSet }
+                        val baseLabel = presetLabel(key, members)
+                        FilterChip(selected, {
+                            if (addTab != "installed") addTab = "installed"
+                            if (selected) { ticked = ticked.filter { it !in candidates }; if (key == "russian") russianUsed = false }
+                            else { ticked = (ticked + candidates).distinct(); if (key == "russian") russianUsed = true }
+                        }, {
+                            Text(buildAnnotatedString {
+                                append(baseLabel)
+                                if (candidates.size > 1) { append(" "); withStyle(SpanStyle(color = scheme.primary, fontWeight = FontWeight.Medium)) { append("${candidates.size}") } }
+                            }, maxLines = 1)
+                        }, Modifier.testTag("per-app-preset-$key"), enabled = !busy)
+                    }
+                }
+                PrimaryTabRow(if (addTab == "connections") 1 else 0, containerColor = Color.Transparent, divider = { HorizontalDivider(color = scheme.outlineVariant) }) {
+                    Tab(addTab != "connections", { addTab = "installed" }, Modifier.testTag("per-app-tab-installed"),
+                        text = { Text(tr(R.string.installed), maxLines = 1, overflow = TextOverflow.Ellipsis) }, unselectedContentColor = scheme.onSurfaceVariant)
+                    Tab(addTab == "connections", { addTab = "connections" }, Modifier.testTag("per-app-tab-connections"),
+                        text = { Text(tr(R.string.recent_connections), maxLines = 1, overflow = TextOverflow.Ellipsis) }, unselectedContentColor = scheme.onSurfaceVariant)
+                }
+                if (addTab == "connections") {
+                    ConnectionsTab(apps, loading, packages, saved, servers, serverNames, { pkg -> select(pkg, true); ticked = ticked.filter { it != pkg } }, Modifier.weight(1f))
+                } else {
+                    LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("per-app-installed-list"), contentPadding = PaddingValues(vertical = 8.dp)) {
+                        // Above the list: with the permission denied, HyperOS and MIUI often still list their own apps, not the user's.
+                        if (!loading && appsHidden) item(key = "hidden") {
+                            Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(tr(R.string.the_system_on_this_phone_keeps), color = scheme.onSurfaceVariant)
+                                OutlinedButton({ activity.appSettings() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("per-app-allow-list")) { Text(tr(R.string.open_app_settings)) }
+                            }
+                        }
+                        // An app not listed yet names the apps it shares a rule with too: a listed one among them takes it in already.
+                        items(available, key = { it.string("package") }) { app ->
+                            val pkg = app.string("package")
+                            InstalledAppRow(app, pkg in pendingSet, !busy, activity, sharing[pkg].orEmpty()) { checked ->
+                                ticked = if (checked) (ticked + pkg).distinct() else ticked.filter { it != pkg }
+                            }
+                        }
+                        // With none to show while the permission is denied, the hint above says why instead.
+                        if (available.isEmpty() && !loading && !(query.isBlank() && appsHidden)) item(key = "none") {
+                            Text(if (query.isBlank()) tr(R.string.no_other_installed_apps) else tr(R.string.no_apps_match_your_search), Modifier.padding(vertical = 12.dp), color = scheme.onSurfaceVariant)
+                        }
+                        // Where a user looks for an app the list lacks, whatever the mode and the list hold.
+                        if (!loading) item(key = "profiles-note") {
+                            Text(tr(R.string.apps_in_a_work_profile_or_private_space), Modifier.padding(top = 8.dp).testTag("per-app-profiles-note"),
+                                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                        }
+                    }
+                    Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (mode != "proxyOnly" && pending.any { it in russianSet }) {
+                            val dark = LocalDarkTheme.current
+                            Text(tr(R.string.these_apps_connect_directly_but_they),
+                                Modifier.fillMaxWidth().testTag("per-app-russian-note").clip(RoundedCornerShape(12.dp))
+                                    .background(if (dark) Color(0xFF453810) else Color(0xFFFEF9C3)).padding(12.dp),
+                                color = if (dark) Color(0xFFFDE047) else Color(0xFF854D0E), style = MaterialTheme.typography.bodyMedium)
+                        }
+                        Button({
+                            val russianChipSelected = offeredPresets.firstOrNull { it.first == "russian" }?.third?.all { it in pendingSet } == true
+                            val applyRussianBypass = mode == "off" && (russianChipSelected || (russianUsed && pending.any { it in russianSet }))
+                            packages = (packages + pending).distinct()
+                            if (applyRussianBypass) mode = "bypass"
+                            closeAddSheet()
+                        }, Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("per-app-add-confirm"), enabled = !busy && pending.isNotEmpty(), colors = accentButtonColors()) {
+                            Text(trPlural(R.plurals.add_apps, pending.size))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (sheetRequest == "tools") {
+        val toolsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        fun closeTools() { error = null; clearSheetRequest() }
+        ModalBottomSheet(onDismissRequest = ::closeTools, modifier = Modifier.testTag("per-app-tools-sheet"), sheetState = toolsSheetState) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr(R.string.package_profile_tools), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                    IconButton(::closeTools) { RouteIcon("close", tr(R.string.close), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) }
+                }
+                TextField(tr(R.string.android_packages_one_per_line), manual, 4) { typed = it; typedEdited = "true" }
+                TextButton({
+                    val list = lines(manual)
+                    error = listError(list)
+                    // Taken, the field follows the draft again.
+                    if (error == null) { packages = list; typed = ""; typedEdited = ""; closeTools() }
+                }) { Text(tr(R.string.use_package_list)) }
+                TextField(tr(R.string.android_per_app_profile_json), profile, 4) { profile = it }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton({ if (loadProfile(profile)) closeTools() }, enabled = !busy) { Text(tr(R.string.load_into_draft)) }
+                    TextButton({ activity.pick("perApp") }, enabled = !busy, modifier = Modifier.testTag("per-app-load-file")) { Text(tr(R.string.load_from_file)) }
+                }
+                TextButton({ activity.save(Settings.perAppExport(mode, packages, JSONObject(targets.filterKeys { it in packages })), "elarni-android-apps.json") }, enabled = !busy) { Text(tr(R.string.export_draft_profile)) }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        }
+    }
+
     leaving?.let { move ->
         AlertDialog(onDismissRequest = { leaving = null }, title = { Text(tr(R.string.per_app_leave_needs_vpn_title)) },
             text = { Text(tr(R.string.per_app_leave_needs_vpn)) },
@@ -773,6 +901,47 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
     proxyFor?.let { app ->
         ProxyDialog(targets[app]?.takeIf { it.startsWith("proxy:") }?.substring(6) ?: "socks5://127.0.0.1:1080", saved, { proxyFor = null }) { setTarget(app, "proxy:$it"); proxyFor = null }
+    }
+}
+
+@Composable private fun ListedAppCardRow(index: Int, count: Int, tag: String, packageName: String, title: String, subtitle: String?, subtitleError: Boolean,
+    targetFromText: String?, showPicker: Boolean, currentTarget: String, choices: List<String>, targetLabel: (String) -> String, enabled: Boolean,
+    icon: ImageBitmap?, iconDescription: String?, onPickTarget: (String) -> Unit, onRemove: () -> Unit) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val top = if (index == 0) 18.dp else 0.dp
+    val bottom = if (index == count - 1) 18.dp else 0.dp
+    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(top, top, bottom, bottom)).background(MaterialTheme.colorScheme.surfaceContainer)) {
+        if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag(tag).clickable(enabled = enabled, role = if (showPicker) Role.DropdownList else Role.Button) { menuOpen = true }
+            .padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (icon != null) Image(icon, iconDescription, Modifier.size(40.dp))
+            else Box(Modifier.size(40.dp).then(if (iconDescription == null) Modifier else Modifier.semantics { contentDescription = iconDescription }), contentAlignment = Alignment.Center) {
+                RouteIcon("apps", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = if (subtitleError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                if (targetFromText != null) Text(targetFromText, Modifier.testTag("per-app-target-from-$packageName"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Box {
+                if (showPicker) Row(Modifier.testTag("per-app-target-$packageName"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(targetLabel(currentTarget), Modifier.widthIn(max = 150.dp), style = MaterialTheme.typography.bodyMedium, color = tint, textAlign = TextAlign.End, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    RouteIcon("unfold", color = tint, iconSize = 18.dp)
+                }
+                AppMenu(menuOpen, { menuOpen = false }) {
+                    if (showPicker) {
+                        choices.forEach { value ->
+                            DropdownMenuItem({ Text(if (value == "ask-proxy") tr(R.string.local_proxy_2) else targetLabel(value)) },
+                                { menuOpen = false; onPickTarget(value) }, enabled = enabled, trailingIcon = { if (value == currentTarget) RouteIcon("check") })
+                        }
+                        HorizontalDivider()
+                    }
+                    DropdownMenuItem({ Text(tr(R.string.remove_from_list), color = if (enabled) MaterialTheme.colorScheme.error else Color.Unspecified) },
+                        { menuOpen = false; onRemove() }, Modifier.testTag("per-app-remove-$packageName"), enabled = enabled)
+                }
+            }
+        }
     }
 }
 
@@ -792,8 +961,16 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
 // The core runs in this process, so the list reads its recent routing decisions directly. An entry
 // names its app by UID: the lookup per-app routing already made for it. A listed app's own server or proxy is named by
 // the [saved] settings, which the running core was built from, not by the draft.
-@Composable private fun ConnectionsDialog(apps: List<JSONObject>, packages: List<String>, saved: JSONObject, servers: List<PerAppList.TargetServer>,
-    serverNames: Map<String, String>, add: (String) -> Unit, dismiss: () -> Unit) {
+@Composable private fun ConnectionsTab(
+    apps: List<JSONObject>,
+    loading: Boolean,
+    packages: List<String>,
+    saved: JSONObject,
+    servers: List<PerAppList.TargetServer>,
+    serverNames: Map<String, String>,
+    add: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val perAppOff = saved.string("perAppMode") == "off"
     // Read once per list, not at each poll of the connections.
     val listed = remember(saved) { saved.strings("perAppProcesses") }
@@ -824,69 +1001,53 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
     val byUid = apps.groupBy { it.optInt("uid").toString() }
     val clock = remember { java.text.DateFormat.getTimeInstance(java.text.DateFormat.MEDIUM) }
-    AlertDialog(onDismissRequest = dismiss, title = { Text(tr(R.string.recent_connections)) },
-        confirmButton = { TextButton(dismiss, modifier = Modifier.testTag("per-app-connections-done")) { Text(tr(R.string.done)) } },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(tr(R.string.recent_connections_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (perAppOff) Text(tr(R.string.per_app_off_connections), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                when {
-                    !read -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                    epoch == 0L -> Text(tr(R.string.connect_to_see_connections), Modifier.testTag("per-app-connections-disconnected"))
-                    entries.isEmpty() -> Text(tr(R.string.no_connections_yet))
-                    else -> LazyColumn(Modifier.heightIn(max = 480.dp).testTag("per-app-connections-list")) {
-                        items(entries.values.sortedByDescending { it.optLong("key") }.take(200), key = { it.optLong("key") }) { entry ->
-                            val rules = entry.strings("rules")
-                            // Each listed per-app rule is numbered, and one target can have several: elarni-per-app-listed-0, -1, ...
-                            val listedRule = rules.any { it.startsWith("elarni-per-app-listed") }
-                            val app = if (entry.string("owner") == "found") byUid[entry.string("name")]?.firstOrNull() else null
-                            val title = when (entry.string("owner")) {
-                                "found" -> app?.string("name") ?: tr(R.string.connection_uid, entry.string("name"))
-                                "unknown" -> tr(R.string.unidentified_traffic)
-                                else -> tr(R.string.app_not_looked_up)
-                            }
-                            val host = entry.string("host").let { if (':' in it) "[$it]" else it }
-                            val uidPackages = if (entry.string("owner") == "found") byUid[entry.string("name")].orEmpty().map { it.string("package") } else emptyList()
-                            val route = listOfNotNull(when (entry.string("kind")) {
-                                "direct" -> tr(R.string.direct); "block" -> tr(R.string.connection_blocked); "dns" -> tr(R.string.connection_dns)
-                                "routing" -> tr(R.string.connection_routing)
-                                else -> when (val through = PerAppList.connectionTarget(entry.string("outbound"), uidPackages, listed, savedTargets, shown)) {
-                                    is PerAppList.Through.Server -> tr(R.string.connection_through_named, serverNames.getValue(through.id))
-                                    is PerAppList.Through.Proxy -> tr(R.string.connection_through_proxy, through.address)
-                                    null -> tr(R.string.connection_through_server)
-                                }
-                            }, tr(R.string.connection_per_app_rule).takeIf { listedRule },
-                                tr(R.string.connection_not_listed).takeIf { "elarni-per-app-other" in rules }).joinToString(" · ")
-                            val key = entry.optLong("key")
-                            val pkg = app?.string("package")
-                            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("per-app-connection-$key"), verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(title, style = MaterialTheme.typography.bodyLarge)
-                                    Text("$host:${entry.optInt("port")} · ${entry.string("network").uppercase()} · ${clock.format(java.util.Date(entry.optLong("time")))}",
-                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Text(route, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                if (pkg != null && pkg !in packages && !listedRule) {
-                                    TextButton({ add(pkg) }, modifier = Modifier.testTag("per-app-add-connection-$key")) { Text(tr(R.string.add_to_list)) }
-                                }
-                            }
+    Column(modifier.fillMaxSize().padding(top = 12.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(tr(R.string.recent_connections_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (perAppOff) Text(tr(R.string.per_app_off_connections), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        when {
+            !read || loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            epoch == 0L -> Text(tr(R.string.connect_to_see_connections), Modifier.testTag("per-app-connections-disconnected"))
+            entries.isEmpty() -> Text(tr(R.string.no_connections_yet))
+            else -> LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("per-app-connections-list")) {
+                items(entries.values.sortedByDescending { it.optLong("key") }.take(200), key = { it.optLong("key") }) { entry ->
+                    val rules = entry.strings("rules")
+                    // Each listed per-app rule is numbered, and one target can have several: elarni-per-app-listed-0, -1, ...
+                    val listedRule = rules.any { it.startsWith("elarni-per-app-listed") }
+                    val app = if (entry.string("owner") == "found") byUid[entry.string("name")]?.firstOrNull() else null
+                    val title = when (entry.string("owner")) {
+                        "found" -> app?.string("name") ?: tr(R.string.connection_uid, entry.string("name"))
+                        "unknown" -> tr(R.string.unidentified_traffic)
+                        else -> tr(R.string.app_not_looked_up)
+                    }
+                    val host = entry.string("host").let { if (':' in it) "[$it]" else it }
+                    val uidPackages = if (entry.string("owner") == "found") byUid[entry.string("name")].orEmpty().map { it.string("package") } else emptyList()
+                    val route = listOfNotNull(when (entry.string("kind")) {
+                        "direct" -> tr(R.string.direct); "block" -> tr(R.string.connection_blocked); "dns" -> tr(R.string.connection_dns)
+                        "routing" -> tr(R.string.connection_routing)
+                        else -> when (val through = PerAppList.connectionTarget(entry.string("outbound"), uidPackages, listed, savedTargets, shown)) {
+                            is PerAppList.Through.Server -> tr(R.string.connection_through_named, serverNames.getValue(through.id))
+                            is PerAppList.Through.Proxy -> tr(R.string.connection_through_proxy, through.address)
+                            null -> tr(R.string.connection_through_server)
+                        }
+                    }, tr(R.string.connection_per_app_rule).takeIf { listedRule },
+                        tr(R.string.connection_not_listed).takeIf { "elarni-per-app-other" in rules }).joinToString(" · ")
+                    val key = entry.optLong("key")
+                    val pkg = app?.string("package")
+                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("per-app-connection-$key"), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(Modifier.weight(1f)) {
+                            Text(title, style = MaterialTheme.typography.bodyLarge)
+                            Text("$host:${entry.optInt("port")} · ${entry.string("network").uppercase()} · ${clock.format(java.util.Date(entry.optLong("time")))}",
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(route, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (pkg != null && pkg !in packages && !listedRule) {
+                            TextButton({ add(pkg) }, modifier = Modifier.testTag("per-app-add-connection-$key")) { Text(tr(R.string.add_to_list)) }
                         }
                     }
                 }
             }
-        })
-}
-
-@Composable private fun MissingAppRow(packageName: String, enabled: Boolean, remove: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).testTag("per-app-missing-$packageName").toggleable(true, enabled = enabled, role = Role.Checkbox) { if (!it) remove() },
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { RouteIcon("apps", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        Column(Modifier.weight(1f)) {
-            Text(packageName, style = MaterialTheme.typography.bodyLarge)
-            Text(tr(R.string.app_not_installed), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
-        Checkbox(true, null, enabled = enabled)
     }
 }
 
@@ -1161,10 +1322,13 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
     SaveOnLeave(activity, dirty) { move -> save(move) }
     // The switch saves itself after its pause; the bar is for the rest of the page.
     val typed = dirty && "${!enabled}:${planState()}" != opened
+    val canEnable = catalog.selected in available
     Column(Modifier.fillMaxSize()) {
     SettingsColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
         SettingsGroup {
-            SettingsSwitch(tr(R.string.restore_connection_automatically), enabled, tr(R.string.stop_always_cancels_it)) { enabled = it; flipped() }
+            SettingsSwitch(tr(R.string.restore_connection_automatically), enabled,
+                if (!enabled && !canEnable) tr(R.string.recovery_select_server_first) else tr(R.string.stop_always_cancels_it),
+                enabled = !busy && (enabled || canEnable)) { enabled = it; flipped() }
         }
         if (enabled) {
             val selectedName = catalog.nodeOrNull(catalog.selected)?.string("name") ?: tr(R.string.no_server_selected)
@@ -1235,10 +1399,10 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
                 SettingsChoice(tr(R.string.how_the_connection_is_checked), if (automatic) "auto" else "custom",
                     listOf("auto", "custom"), listOf(tr(R.string.automatic), tr(R.string.my_own_address))) { automatic = it == "auto" }
             }
-            if (!automatic) {
-                TextField(tr(R.string.target_url), customUrl) { customUrl = it }
-                TextField(tr(R.string.expected_http_status), customStatus) { customStatus = it }
-                TextField(tr(R.string.expected_response_body), customBody, 2) { customBody = it }
+            if (!automatic) SettingsGroup {
+                SettingsText(tr(R.string.target_url), customUrl, customUrl) { customUrl = it }
+                SettingsText(tr(R.string.expected_http_status), customStatus, customStatus, number = true) { customStatus = it }
+                SettingsText(tr(R.string.expected_response_body), customBody, customBody, lines = 2) { customBody = it }
             }
         }
     }
@@ -1254,28 +1418,37 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
     var mode by rememberSaveable { mutableStateOf(saved.string("probeVariant", "default")) }
     val clock by rememberClock()
     var expected by rememberSaveable { mutableStateOf(saved.optInt("probeExpectedStatus", 204).toString()) }; var body by rememberDraft(activity, "ping-body-$id") { saved.string("probeExpectedBody") }
-    FormColumn {
-        ChoiceField(tr(R.string.test_method), protocol, listOf("proxy", "tcp", "icmp"), listOf(tr(R.string.proxy), tr(R.string.direct_tcp_2), tr(R.string.direct_icmp_2))) { protocol = it }
-        TextField(tr(R.string.timeout_1_15_s), timeout) { timeout = it }
-        if (protocol == "proxy") {
-            TextField(tr(R.string.test_url), url) { url = it }
-            ChoiceField(tr(R.string.http_method), method, listOf("HEAD", "GET")) { method = it }
-            ChoiceField(tr(R.string.test_mode), mode, listOf("default", "double", "keepalive"), listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive")) { mode = it }
-            TextField(tr(R.string.expected_http_status), expected) { expected = it }
-            TextField(tr(R.string.expected_response_body), body, 2) { body = it }
+    SettingsColumn {
+        SettingsGroup {
+            SettingsChoice(tr(R.string.test_method), protocol, listOf("proxy", "tcp", "icmp"), listOf(tr(R.string.proxy), tr(R.string.direct_tcp_2), tr(R.string.direct_icmp_2)), enabled = !state.busy) { protocol = it }
+            SettingsText(tr(R.string.timeout_1_15_s), timeout, settingUnitSummary("probeTimeout", timeout, { tr(R.string.seconds_value, it) }) ?: timeout, number = true, enabled = !state.busy, label = tr(R.string.seconds_1_15)) { timeout = it }
+            if (protocol == "proxy") {
+                SettingsText(tr(R.string.test_url), url, url, enabled = !state.busy) { url = it }
+                SettingsChoice(tr(R.string.http_method), method, listOf("HEAD", "GET"), enabled = !state.busy) {
+                    method = it
+                    if (it == "HEAD") body = ""
+                }
+                SettingsChoice(tr(R.string.test_mode), mode, listOf("default", "double", "keepalive"), listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive"), enabled = !state.busy) { mode = it }
+                SettingsText(tr(R.string.expected_http_status), expected, expected, number = true, enabled = !state.busy) { expected = it }
+                val headMethod = method == "HEAD"
+                SettingsText(tr(R.string.expected_response_body), body, if (headMethod) tr(R.string.head_no_response_body) else body, lines = 2, enabled = !state.busy && !headMethod) { body = it }
+            }
         }
         Button({
             // The core requires both expectations (an empty body expects an empty response) and admits 1–15 s.
             activity.run("ping", obj("id" to id, "sourceId" to sourceId, "protocol" to protocol, "timeout" to (timeout.toIntOrNull()?.coerceIn(1, 15) ?: 0), "url" to url,
-                "method" to method, "mode" to mode, "expectedStatus" to (expected.toIntOrNull() ?: 0), "expectedBody" to body))
-        }, enabled = !state.busy, colors = accentButtonColors()) { Text(tr(R.string.run_test)) }
+                "method" to method, "mode" to mode, "expectedStatus" to (expected.toIntOrNull() ?: 0), "expectedBody" to if (method == "HEAD") "" else body))
+        }, Modifier.fillMaxWidth().padding(top = 4.dp), enabled = !state.busy, colors = accentButtonColors()) { Text(tr(R.string.run_test)) }
         val scopedIds = remember(catalog, sourceId) { catalog.sources.firstOrNull { it.string("id") == sourceId }?.objects("nodes")?.map { it.string("id") }?.toSet() ?: emptySet() }
-        state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }.forEach { (nodeID, result) ->
-            val node = catalog.nodeOrNull(nodeID)
-            // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
-            val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
-            Text("${node?.string("name") ?: tr(R.string.server_word)}: $outcome")
-            Text("${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val results = state.pings.filterKeys { (id.isEmpty() || it == id) && (sourceId.isEmpty() || it in scopedIds) }
+        if (results.isNotEmpty()) SettingsGroup {
+            results.forEach { (nodeID, result) ->
+                val node = catalog.nodeOrNull(nodeID)
+                // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
+                val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
+                SettingsTile("${node?.string("name") ?: tr(R.string.server_word)}: $outcome",
+                    "${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}")
+            }
         }
     }
 }

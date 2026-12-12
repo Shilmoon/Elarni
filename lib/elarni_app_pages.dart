@@ -1110,10 +1110,28 @@ extension _HomePages on _ElarniHomeState {
       case ProfileAction.details:
         _showRoutingDetails(profile.id);
       case ProfileAction.refresh:
-        _runRouting(
-          () => control.refreshRoutingGeofiles(profile.id),
-          clearExplain: true,
-        );
+        final managed = switch (_decodedProfile(profile.json)) {
+          {'ManagedSources': final List sources} => sources.isNotEmpty,
+          _ => false,
+        };
+        await _runRouting(() async {
+          Object? failure;
+          RoutingSnapshot? latest;
+          try {
+            latest = await control.refreshRoutingGeofiles(profile.id);
+          } on Object catch (error) {
+            failure = error;
+          }
+          if (managed) {
+            try {
+              latest = await control.refreshManagedLists(profile.id);
+            } on Object catch (error) {
+              failure ??= error;
+            }
+          }
+          if (failure != null) throw failure;
+          return latest!;
+        }, clearExplain: true);
       case ProfileAction.share:
         _shareRouting(profile);
       case ProfileAction.export:
@@ -1309,18 +1327,96 @@ extension _HomePages on _ElarniHomeState {
     ?_updateNotice(context),
   ];
 
+  // The VPN is on or coming up, so an update interrupts it.
+  bool get _updateReconnects =>
+      _stateAvailable &&
+      const {
+        TunnelState.connecting,
+        TunnelState.connected,
+        TunnelState.reconnecting,
+        TunnelState.reasserting,
+      }.contains(_state);
+
+  void _openUpdateDownload(String url) {
+    unawaited(widget.desktop.clearDismissedUpdate());
+    unawaited(_openUpdateLink(url));
+  }
+
+  /// Settings > General > Updates row for an available, staged, or installed
+  /// update, shown even after "Not now" so the user is never locked out.
+  Widget? _settingsUpdateTile(BuildContext context) {
+    final desktop = widget.desktop, found = desktop.availableUpdate;
+    final stage = desktop.updateStage, staged = desktop.updateVersion;
+    final reconnect = _updateReconnects;
+    Widget row({
+      required String title,
+      Widget? subtitle,
+      String? label,
+      VoidCallback? onPressed,
+    }) => label == null
+        ? ListTile(
+            key: const Key('settings-update-action'),
+            title: Text(title),
+            subtitle: subtitle,
+          )
+        : ElarniSelectTile(
+            key: const Key('settings-update-action'),
+            title: Text(title),
+            subtitle: subtitle,
+            onTap: onPressed,
+            trailing: FilledButton(onPressed: onPressed, child: Text(label)),
+          );
+    if (staged != null && stage == UpdateStage.downloading) {
+      return row(
+        title: l10n.updateAvailable(staged),
+        subtitle: Text(l10n.updateDownloading),
+      );
+    }
+    if (staged != null && stage == UpdateStage.installing) {
+      return row(
+        title: l10n.updateInstalling(staged),
+        subtitle: const Padding(
+          padding: EdgeInsets.only(top: 6),
+          child: LinearProgressIndicator(minHeight: 3),
+        ),
+      );
+    }
+    if (staged != null && stage == UpdateStage.installed) {
+      return row(
+        title: l10n.updateInstalled(staged),
+        subtitle: Text(l10n.updateRestartToUse),
+        label: l10n.updateRestart,
+        onPressed: () => unawaited(desktop.restartForUpdate(reconnect: reconnect)),
+      );
+    }
+    final ready = stage == UpdateStage.ready && staged != null;
+    if (ready ||
+        found != null &&
+            stage == UpdateStage.none &&
+            desktop.updateInstallable) {
+      final version = ready ? staged : found!.version;
+      return row(
+        title: ready ? l10n.updateReady(version) : l10n.updateAvailable(version),
+        subtitle: reconnect ? Text(l10n.updateReconnects) : null,
+        label: l10n.updateInstall,
+        onPressed: () => unawaited(desktop.installUpdate(reconnect: reconnect)),
+      );
+    }
+    if (found == null) return null;
+    return row(
+      title: l10n.updateAvailable(found.version),
+      subtitle: stage == UpdateStage.failed
+          ? Text(l10n.updateFailed(staged ?? found.version))
+          : null,
+      label: l10n.download,
+      onPressed: () => _openUpdateDownload(found.url),
+    );
+  }
+
   Widget? _updateNotice(BuildContext context) {
     final desktop = widget.desktop, found = desktop.availableUpdate;
     final stage = desktop.updateStage, staged = desktop.updateVersion;
-    // The VPN is on or coming up, so the update interrupts it.
-    final reconnect =
-        _stateAvailable &&
-        const {
-          TunnelState.connecting,
-          TunnelState.connected,
-          TunnelState.reconnecting,
-          TunnelState.reasserting,
-        }.contains(_state);
+    final reconnect = _updateReconnects;
     final currentVersion = '${_systemInfo['appVersion'] ?? ''}'.trim();
     final running = currentVersion.isEmpty
         ? null
@@ -1412,7 +1508,7 @@ extension _HomePages on _ElarniHomeState {
           : running,
       actions: [
         TextButton(
-          onPressed: () => _openUpdateLink(found.url),
+          onPressed: () => _openUpdateDownload(found.url),
           child: Text(l10n.download),
         ),
       ],
@@ -2820,9 +2916,11 @@ extension _HomePages on _ElarniHomeState {
         _detailsPanel = null;
       }),
     );
+    final noServers = group.nodes.isEmpty;
     final searchField = TextFormField(
       key: PageStorageKey('subscription-search:${group.id}'),
       initialValue: search,
+      enabled: !noServers,
       textAlignVertical: TextAlignVertical.center,
       decoration: _searchDecoration(),
       onChanged: (value) => _set(
@@ -2839,8 +2937,10 @@ extension _HomePages on _ElarniHomeState {
                 ? scheme.primary.withValues(alpha: .14)
                 : null,
           ),
-          onPressed: () =>
-              _set(() => _subscriptionFavorites = !_subscriptionFavorites),
+          onPressed: noServers
+              ? null
+              : () =>
+                    _set(() => _subscriptionFavorites = !_subscriptionFavorites),
           icon: Icon(
             _subscriptionFavorites
                 ? CupertinoIcons.star_fill
@@ -2850,7 +2950,8 @@ extension _HomePages on _ElarniHomeState {
           label: Text(l10n.filterFavorites),
         ),
       ),
-      if (widget.desktop.available) _serverSortMenu(labelled: true),
+      if (widget.desktop.available)
+        _serverSortMenu(labelled: true, enabled: !noServers),
       _pingAllButton(subscriptionId: group.id),
     ];
     final selection = Wrap(
@@ -2964,15 +3065,18 @@ extension _HomePages on _ElarniHomeState {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Padding(
-              // The latency heads the column left of the star and the menu, on
-              // the edge of its text rather than of its button.
-              padding: EdgeInsets.fromLTRB(24, 10, selecting ? 30 : 90, 10),
-              child: Row(
-                children: [
-                  Expanded(child: Text(l10n.serverColumn, style: columnStyle)),
-                  Text(l10n.latencyColumn, style: columnStyle),
-                ],
+            Opacity(
+              opacity: noServers ? 0.45 : 1,
+              child: Padding(
+                // The latency heads the column left of the star and the menu, on
+                // the edge of its text rather than of its button.
+                padding: EdgeInsets.fromLTRB(24, 10, selecting ? 30 : 90, 10),
+                child: Row(
+                  children: [
+                    Expanded(child: Text(l10n.serverColumn, style: columnStyle)),
+                    Text(l10n.latencyColumn, style: columnStyle),
+                  ],
+                ),
               ),
             ),
             Divider(height: 1, color: scheme.outlineVariant),
@@ -3064,7 +3168,7 @@ extension _HomePages on _ElarniHomeState {
                         child: Text(profile.name),
                       ),
                   ],
-                  onChanged: _busy
+                  onChanged: _busy || _routing.profiles.isEmpty
                       ? null
                       : (value) => _runRouting(
                           () => widget.tunnelControl.assignRoutingProfile(
@@ -3149,35 +3253,36 @@ extension _HomePages on _ElarniHomeState {
   }
 
   // Home has room for an icon; the Subscriptions page names the order.
-  Widget _serverSortMenu({bool labelled = false}) => PopupMenuButton<String>(
-    key: Key(labelled ? 'subscription-sort' : 'server-sort'),
-    tooltip: l10n.sortServers,
-    enabled: !widget.desktop.saving,
-    icon: labelled
-        ? null
-        : const Icon(CupertinoIcons.arrow_up_arrow_down, size: 20),
-    // The menu button takes the click; the outline only draws it.
-    child: !labelled
-        ? null
-        : ExcludeFocus(
-            child: AbsorbPointer(
-              child: OutlinedButton(
-                onPressed: widget.desktop.saving ? null : () {},
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(switch (widget.desktop.sort) {
-                      'alphabet' => l10n.alphabetical,
-                      'latency' => l10n.lowestLatency,
-                      _ => l10n.providerOrder,
-                    }),
-                    const SizedBox(width: 8),
-                    const Icon(CupertinoIcons.chevron_down, size: 14),
-                  ],
+  Widget _serverSortMenu({bool labelled = false, bool enabled = true}) =>
+      PopupMenuButton<String>(
+        key: Key(labelled ? 'subscription-sort' : 'server-sort'),
+        tooltip: l10n.sortServers,
+        enabled: enabled && !widget.desktop.saving,
+        icon: labelled
+            ? null
+            : const Icon(CupertinoIcons.arrow_up_arrow_down, size: 20),
+        // The menu button takes the click; the outline only draws it.
+        child: !labelled
+            ? null
+            : ExcludeFocus(
+                child: AbsorbPointer(
+                  child: OutlinedButton(
+                    onPressed: !enabled || widget.desktop.saving ? null : () {},
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(switch (widget.desktop.sort) {
+                          'alphabet' => l10n.alphabetical,
+                          'latency' => l10n.lowestLatency,
+                          _ => l10n.providerOrder,
+                        }),
+                        const SizedBox(width: 8),
+                        const Icon(CupertinoIcons.chevron_down, size: 14),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-            ),
-          ),
     onSelected: (value) {
       // The menu was built from the preferences of the moment it opened.
       if (!widget.desktop.available || widget.desktop.saving) return;
@@ -3208,9 +3313,10 @@ extension _HomePages on _ElarniHomeState {
     ],
   );
 
-  Widget _serverLocationMenu() => PopupMenuButton<String>(
+  Widget _serverLocationMenu({bool enabled = true}) => PopupMenuButton<String>(
     key: const Key('server-location'),
     tooltip: l10n.serverLocation,
+    enabled: enabled,
     icon: const Icon(CupertinoIcons.globe, size: 20),
     onSelected: (value) =>
         _set(() => _locationFilter = value == 'all' ? null : value),
@@ -3242,95 +3348,100 @@ extension _HomePages on _ElarniHomeState {
     ],
   );
 
-  Widget _serverHeader() => Padding(
-    padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                l10n.servers,
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-            ),
-            if (widget.desktop.available) _serverSortMenu(),
-            _serverLocationMenu(),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            SegmentSwitch<String>(
-              keyPrefix: 'server-filter',
-              segments: [
-                (value: 'all', label: l10n.filterAll),
-                (value: 'favorites', label: l10n.filterFavorites),
-                (value: 'country', label: l10n.filterByCountry),
-              ],
-              selected: _nodeFilter,
-              reselect: true,
-              onSelected: (value) {
-                _set(() => _nodeFilter = value);
-                // These lists show servers that the groups of All may hide,
-                // and opening a group is what tests a server.
-                if (value == 'favorites' || value == 'country')
-                  _pingOpened(_shownServers());
-              },
-            ),
-            if (_locationFilter case final location?)
-              InputChip(
-                key: const Key('server-location-chip'),
-                avatar: LocationFlag(
-                  location: ServerLocation.fromCode(location),
+  Widget _serverHeader() {
+    final empty = _subscriptions.subscriptions.isEmpty;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l10n.servers,
+                  style: Theme.of(context).textTheme.titleLarge,
                 ),
-                label: Text(
-                  ServerLocation.fromCode(location)?.name ??
-                      l10n.otherLocations,
-                ),
-                onDeleted: () => _set(() => _locationFilter = null),
               ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                key: const Key('node-search'),
-                controller: _nodeSearch,
-                textAlignVertical: TextAlignVertical.center,
-                decoration: _searchDecoration(),
-                onChanged: (value) =>
-                    _set(() => _search = value.trim().toLowerCase()),
-              ),
-            ),
-            const SizedBox(width: 10),
-            _pingAllButton(),
-          ],
-        ),
-        if (_lastSuccessfulNode case final last?)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Tooltip(
-              message: ServerLocation.displayNameOf(last),
-              child: TextButton.icon(
-                key: const Key('use-last-successful'),
-                onPressed: _profileEditsDisabled
-                    ? null
-                    : () => _selectNode(last.id),
-                icon: const Icon(CupertinoIcons.clock, size: 18),
-                label: Text(l10n.useLastSuccessfulServer),
-              ),
-            ),
+              if (widget.desktop.available) _serverSortMenu(enabled: !empty),
+              _serverLocationMenu(enabled: !empty),
+            ],
           ),
-      ],
-    ),
-  );
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SegmentSwitch<String>(
+                keyPrefix: 'server-filter',
+                segments: [
+                  (value: 'all', label: l10n.filterAll),
+                  (value: 'favorites', label: l10n.filterFavorites),
+                  (value: 'country', label: l10n.filterByCountry),
+                ],
+                selected: _nodeFilter,
+                disabled: empty ? const {'all', 'favorites', 'country'} : const {},
+                reselect: true,
+                onSelected: (value) {
+                  _set(() => _nodeFilter = value);
+                  // These lists show servers that the groups of All may hide,
+                  // and opening a group is what tests a server.
+                  if (value == 'favorites' || value == 'country')
+                    _pingOpened(_shownServers());
+                },
+              ),
+              if (_locationFilter case final location?)
+                InputChip(
+                  key: const Key('server-location-chip'),
+                  avatar: LocationFlag(
+                    location: ServerLocation.fromCode(location),
+                  ),
+                  label: Text(
+                    ServerLocation.fromCode(location)?.name ??
+                        l10n.otherLocations,
+                  ),
+                  onDeleted: () => _set(() => _locationFilter = null),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const Key('node-search'),
+                  controller: _nodeSearch,
+                  enabled: !empty,
+                  textAlignVertical: TextAlignVertical.center,
+                  decoration: _searchDecoration(),
+                  onChanged: (value) =>
+                      _set(() => _search = value.trim().toLowerCase()),
+                ),
+              ),
+              const SizedBox(width: 10),
+              _pingAllButton(),
+            ],
+          ),
+          if (_lastSuccessfulNode case final last?)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Tooltip(
+                message: ServerLocation.displayNameOf(last),
+                child: TextButton.icon(
+                  key: const Key('use-last-successful'),
+                  onPressed: _profileEditsDisabled
+                      ? null
+                      : () => _selectNode(last.id),
+                  icon: const Icon(CupertinoIcons.clock, size: 18),
+                  label: Text(l10n.useLastSuccessfulServer),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   Widget _homeContent(String memory, String activity) {
     final scheme = Theme.of(context).colorScheme;

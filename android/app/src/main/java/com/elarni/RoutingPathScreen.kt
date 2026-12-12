@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +65,8 @@ private const val FADED = 0.38f
 /** Which profile the tab shows: the one picked to look at ([viewed]), else the one the chosen server's subscription runs. */
 class RoutingShown(catalog: Catalog, viewed: String) {
     private val source = catalog.selected.takeIf(String::isNotEmpty)?.let { runCatching { catalog.sourceFor(it) }.getOrNull() }
-    /** The chosen server's subscription; null when no server is chosen. */
+    /** The chosen server's subscription ID and name; null when no server is chosen. */
+    val subscriptionId: String? = source?.string("id")
     val subscriptionName: String? = source?.string("name")
     val assignedId: String? = source?.let { catalog.assignments.string(it.string("id")) }?.takeIf(String::isNotEmpty)
     val assigned: JSONObject? = catalog.routes.firstOrNull { it.string("id") == assignedId }
@@ -124,7 +126,7 @@ internal fun actionName(action: PathAction) = when (action) {
     Row(modifier.background(colors.first, RoundedCornerShape(50)).padding(start = if (icon == null) 8.dp else 7.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) { RouteIcon(icon, color = colors.second, iconSize = 12.dp); Spacer(Modifier.width(4.dp)) }
-        Text(label, color = colors.second, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, color = colors.second, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 @Composable internal fun Outcome(action: PathAction, compact: Boolean = false) =
@@ -209,18 +211,19 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
     }
 }
 
-/** A row of the path: [tag] in a column of its own beside [chips]. */
-@Composable private fun Lane(tag: @Composable () -> Unit, chips: List<ChipSpec>, dim: Boolean, testTag: String, more: (Int) -> String = { trPlural(R.plurals.routing_more_rules, it, it) }) {
+/** A row of the path: [tag] in a column of its own, at most [tagMax] wide, beside [chips]. */
+@Composable private fun Lane(tag: @Composable () -> Unit, chips: List<ChipSpec>, dim: Boolean, testTag: String, tagMax: Dp = Dp.Unspecified,
+    more: (Int) -> String = { trPlural(R.plurals.routing_more_rules, it, it) }) {
     val alpha by animateFloatAsState(if (dim) FADED else 1f, label = "lane")
     Row(Modifier.fillMaxWidth().testTag(testTag).semantics { routingDimmed = dim }.alpha(alpha).padding(vertical = 6.dp)) {
-        Box(Modifier.widthIn(min = 84.dp).padding(end = 8.dp, top = 2.dp)) { tag() }
+        Box(Modifier.widthIn(min = 84.dp, max = tagMax).padding(end = 8.dp, top = 2.dp)) { tag() }
         Box(Modifier.weight(1f)) { ChipRows(chips, more, moreKey = "$testTag-more") }
     }
 }
 
-/** One check of the path: its number, and a card that opens its editor. [number] null leaves the number's place empty. */
+/** One check of the path: its number, and a card that opens its editor. [number] null leaves the number's place empty; [badge] follows the title, below it on a narrow screen. */
 @Composable private fun PathStep(number: Int?, title: String, testTag: String, stop: Boolean = false, dim: Boolean = false, subtitle: String? = null,
-    trailing: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit = {}) {
+    badge: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit = {}) {
     val scheme = MaterialTheme.colorScheme
     val alpha by animateFloatAsState(if (dim) FADED else 1f, label = "step")
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, bottom = 10.dp).testTag(testTag).semantics { routingDimmed = dim }.alpha(alpha),
@@ -233,9 +236,12 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier).padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                val name = @Composable { Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold) }
+                // The badge goes below the title when the two do not fit in one row, so a narrow screen does not cut its text.
+                if (badge == null) name() else FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically) { name(); badge() }
                 if (subtitle != null) Text(subtitle, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                else Spacer(Modifier.weight(1f))
+                else if (badge == null) Spacer(Modifier.weight(1f))
                 trailing?.invoke()
                 if (onClick != null) RouteIcon("forward", color = scheme.onSurfaceVariant, iconSize = 18.dp)
             }
@@ -255,7 +261,8 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
  *  done to it. Without a shown profile, New profile in the menu's place. */
 @Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, expanded: Boolean, activity: MainActivity,
     navigate: (String, String) -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
-    val shown = remember(catalog, viewed) { RoutingShown(catalog, viewed) }.shown
+    val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
+    val shown = state.shown
     if (shown == null) {
         if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
             RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
@@ -266,7 +273,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     }
     val id = shown.string("id")
     var open by remember { mutableStateOf(false) }
-    IconButton({ activity.run("refreshGeofiles", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
+    IconButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
     Box {
         IconButton({ open = true }, Modifier.testTag("routing-actions")) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
         AppMenu(open, { open = false }) {
@@ -275,6 +282,13 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             Item(tr(R.string.edit_routing_and_dns)) { navigate("route", id) }
             Item(tr(R.string.edit_json)) { navigate("routeJSON", id) }
             Item(tr(R.string.profile_details)) { navigate("routeDetail", id) }
+            val subscriptionId = state.subscriptionId
+            val subscriptionName = state.subscriptionName
+            if (subscriptionId != null && subscriptionName != null && state.assignedId == id) {
+                Item(tr(R.string.routing_stop_using_for, subscriptionName)) {
+                    activity.run("assignRouting", obj("id" to subscriptionId, "routeId" to "")) { view("") }
+                }
+            }
             HorizontalDivider()
             Item(tr(R.string.share_routing_profile)) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
             Item(tr(R.string.export_json)) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
@@ -407,12 +421,19 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     }
     var picking by rememberSaveable { mutableStateOf(false) }
 
+    val noProfiles = catalog.routes.isEmpty()
+    val profileInactive = active == null
+    val tunOff = !apps.tun
     LazyColumn(state = tabListState(), contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp)) {
-        item(key = "check") { CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback) }
+        item(key = "check") {
+            Box(Modifier.alpha(if (noProfiles && query.isEmpty()) FADED else 1f)) {
+                CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback)
+            }
+        }
         item(key = "profile") {
             Column(Modifier.padding(bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 // New profile is in the toolbar while no profile is shown.
-                if (catalog.routes.isEmpty()) NoProfiles()
+                if (noProfiles) NoProfiles()
                 else {
                     ProfilePicker(catalog, state, counts) { picking = true }
                     if (shown != null) EnabledSwitch(shown, busy) { on -> activity.run("enableRouting", obj("id" to shown.string("id"), "value" to on)) }
@@ -427,29 +448,61 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             }
         }
         item(key = "network") {
-            PathStep(1, tr(R.string.network_routes), "routing-step-network", stop = step == 1, dim = step != null && step != 1,
+            PathStep(1, tr(R.string.network_routes), "routing-step-network", stop = step == 1, dim = if (step != null) step != 1 else noProfiles || tunOff,
                 onClick = { navigate("settingsEditor", "Apps & routes") }) { NetworkRoutes(settings) }
         }
+        // The Apps list is in use: step 2 sorts the listed apps by where they go, and a row after it says which go on to the rules.
+        val appList = apps.tun && apps.listed
         item(key = "apps") {
+            val scheme = MaterialTheme.colorScheme
             // The app the check names is marked in it.
-            PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = step != null && step != 2 && found.app == null,
+            PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = if (step != null) step != 2 && found.app == null else noProfiles || tunOff,
+                badge = if (!appList) null else {{
+                    PathTag("${tr(if (apps.mode == "bypass") R.string.per_app_bypass_selected else R.string.per_app_only_selected)} · ${formatted(apps.processes.size)}",
+                        scheme.primary.copy(alpha = 0.16f) to scheme.primary, modifier = Modifier.testTag("routing-apps-mode"))
+                }},
                 onClick = { navigate("perApp", "") }) {
                 when {
                     !apps.tun -> Subtle(tr(R.string.per_app_turn_on_system_vpn_first))
                     !apps.listed -> Subtle(tr(R.string.per_app_all_follow_rules))
                     else -> {
                         val others = step == 2 && found.app == null
-                        val neutral = MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface
-                        Lane({ PathTag(tr(if (apps.mode == "bypass") R.string.per_app_bypass_selected else R.string.per_app_only_selected), neutral) },
-                            apps.processes.map { ChipSpec("app:$it", label(it), targetLabel(apps.target(it)), ring = it == found?.app) } +
-                                ChipSpec("other-apps", tr(R.string.other_apps), targetLabel(if (apps.mode == "bypass") "routing" else "direct"), ring = others, tail = true),
-                            dim = false, testTag = "routing-lane-apps") { trPlural(R.plurals.routing_more_apps, it, it) }
+                        val neutral = scheme.surfaceContainerHighest to scheme.onSurface
+                        // One lane per target; the last one holds the apps outside the list.
+                        apps.lanes().forEachIndexed { index, lane ->
+                            if (index > 0) HorizontalDivider(color = scheme.outlineVariant)
+                            Lane({ if (lane.target == "routing") PathTag(tr(R.string.routing_by_rules), neutral) else TargetTag(lane.target) },
+                                lane.apps.map { ChipSpec("app:$it", label(it), ring = it == found?.app) } +
+                                    listOfNotNull(if (lane.others) ChipSpec("other-apps", tr(R.string.all_other_apps), ring = others, tail = true) else null),
+                                dim = false, testTag = "routing-lane-apps-$index", tagMax = 160.dp) { trPlural(R.plurals.routing_more_apps, it, it) }
+                        }
                     }
                 }
             }
         }
+        if (appList) item(key = "fork") {
+            val scheme = MaterialTheme.colorScheme
+            val dim = step == 1 || step == 2
+            val alpha by animateFloatAsState(if (dim) FADED else 1f, label = "fork")
+            fun names(list: List<String>) = list.joinToString(", ", transform = ::label)
+            // Only selected: the listed apps that follow the rules go on. Bypass selected: every app but the listed ones with a target of their own.
+            val (lead, rest) = if (apps.mode == "proxyOnly") apps.followers.let { followers -> when {
+                followers.isEmpty() -> tr(R.string.routing_fork_none) to null
+                followers.size <= 3 -> trPlural(R.plurals.routing_fork_only, followers.size, names(followers)) to tr(R.string.routing_fork_only_rest)
+                else -> trPlural(R.plurals.routing_fork_only_count, followers.size, followers.size) to tr(R.string.routing_fork_only_rest)
+            } } else apps.leavers.let { leavers -> when {
+                leavers.isEmpty() -> tr(R.string.routing_fork_all) to null
+                leavers.size <= 3 -> tr(R.string.routing_fork_except, names(leavers)) to null
+                else -> trPlural(R.plurals.routing_fork_except_count, leavers.size, leavers.size) to null
+            } }
+            Text(buildAnnotatedString { append(lead); rest?.let { withStyle(SpanStyle(color = scheme.onSurfaceVariant)) { append(" $it") } } },
+                Modifier.padding(start = (12 + 26 + 10).dp, end = 16.dp, bottom = 10.dp).fillMaxWidth().testTag("routing-apps-fork").semantics { routingDimmed = dim }.alpha(alpha)
+                    .border(1.dp, scheme.primary.copy(alpha = 0.45f), RoundedCornerShape(12.dp)).background(scheme.primary.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                color = scheme.onSurface, style = MaterialTheme.typography.bodySmall)
+        }
         item(key = "rules") {
-            PathStep(3, tr(R.string.routing_step_rules), "routing-step-rules", stop = step == 3, dim = step != null && step != 3,
+            PathStep(3, tr(R.string.routing_step_rules), "routing-step-rules", stop = step == 3, dim = if (step != null) step != 3 else profileInactive,
                 subtitle = state.subscriptionName?.takeIf { !state.viewing }?.let { tr(R.string.routing_for_subscription, it) },
                 // A profile that is off opens too: it is edited before it is turned on.
                 onClick = shown?.takeIf { !busy }?.let { { navigate("route", it.string("id")) } }) {
@@ -457,19 +510,25 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             }
         }
         item(key = "other") {
-            PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = step != null && step != 4, trailing = {
+            PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = if (step != null) step != 4 else profileInactive, trailing = {
                 if (serverRouting && fallback == PathAction.Proxy) PathTag(tr(R.string.routing_server_rules), MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface)
                 else Outcome(fallback)
             })
         }
         item(key = "dns") {
             val fromProfile = settings.optBoolean("useDNSFromJSON", true)
-            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns",
+            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns", dim = profileInactive,
                 onClick = active?.takeIf { !busy && fromProfile }?.let { { navigate("routeDNS", it.string("id")) } }) { Dns(fromProfile, overview, active != null && ready == null) }
         }
     }
     if (picking) ModalBottomSheet(onDismissRequest = { picking = false }, modifier = Modifier.testTag("routing-picker-sheet")) {
-        ProfileSheet(catalog, state, counts, { id -> picking = false; view(if (id == state.assignedId) "" else id) }) { picking = false; navigate("route", "") }
+        val unassign = state.subscriptionId?.takeIf { state.assignedId != null }?.let { sourceId ->
+            {
+                picking = false
+                activity.run("assignRouting", obj("id" to sourceId, "routeId" to "")) { view("") }
+            }
+        }
+        ProfileSheet(catalog, state, counts, busy, { id -> picking = false; view(if (id == state.assignedId) "" else id) }, unassign) { picking = false; navigate("route", "") }
     }
 }
 
@@ -609,13 +668,22 @@ private fun problemOf(route: JSONObject) = when {
 }
 
 /** Every profile, each subscription's under its name and then the others, with headers only when there are two lists or more. */
-@Composable private fun ProfileSheet(catalog: Catalog, state: RoutingShown, counts: Map<String, Int>, pick: (String) -> Unit, create: () -> Unit) {
+@Composable private fun ProfileSheet(catalog: Catalog, state: RoutingShown, counts: Map<String, Int>, busy: Boolean, pick: (String) -> Unit, unassign: (() -> Unit)?, create: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val subscriptions = catalog.sources.associate { it.string("id") to it.string("name") }
     val owned = catalog.routes.groupBy { route -> route.string("providerSubscriptionId").takeIf { it in subscriptions } }
     val groups = subscriptions.mapNotNull { (id, name) -> owned[id]?.let { name to it } } + listOfNotNull(owned[null]?.let { tr(R.string.other_profiles) to it })
     Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(tr(R.string.routing_profile), Modifier.padding(start = 4.dp, bottom = 8.dp).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+        if (unassign != null && state.subscriptionName != null) {
+            val shape = RoundedCornerShape(24.dp)
+            Column(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(shape).background(scheme.surfaceContainerHigh)
+                .clickable(enabled = !busy, role = Role.Button, onClick = unassign).testTag("routing-picker-none").heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.Center) {
+                Text(tr(R.string.no_custom_routing), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(tr(R.string.routing_for_subscription, state.subscriptionName), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
         groups.forEachIndexed { index, (title, routes) ->
             if (groups.size > 1) Text(title, Modifier.padding(start = 4.dp, top = if (index == 0) 4.dp else 14.dp, bottom = 6.dp).semantics { heading() },
                 style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
@@ -656,7 +724,7 @@ private fun problemOf(route: JSONObject) = when {
     FlowRow(Modifier.padding(horizontal = 16.dp).fillMaxWidth().testTag("routing-profile-problem").background(background, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
         Text(text, color = foreground, fontWeight = FontWeight.SemiBold)
-        if (!route.isNull("geofileError")) TextButton({ activity.run("refreshGeofiles", obj("id" to id)) }, enabled = !busy) { Text(tr(R.string.refresh_routing_data), color = foreground) }
+        TextButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy) { Text(tr(R.string.refresh_routing_data), color = foreground) }
         TextButton({ navigate("routeDetail", id) }) { Text(tr(R.string.profile_details), color = foreground) }
     }
 }

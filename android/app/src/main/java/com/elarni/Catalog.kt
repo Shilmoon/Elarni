@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 
-class ResourceReview(val catalog: Catalog, val routeID: String, val url: String, val warning: JSONObject) : Exception()
+class ResourceReview(val catalog: Catalog, val routeID: String, val url: String, val warning: JSONObject, val kind: String = "") : Exception()
 
 /** A backup to seal, and the subscriptions it left out: each a name and a reason, sharing_disabled or sharing_refresh_required. */
 data class Backup(val document: JSONObject, val excluded: List<JSONObject>)
@@ -37,6 +37,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     /** The listed apps whose server target is none of [targetServers]: compiling the tunnel fails for them. With [context],
      *  apps that share a UID take one rule, as compiling does ([Catalog.danglingTargets]). */
     fun danglingTargets(context: Context? = null) = Catalog.danglingTargets(settings, targetServers) { name ->
+        context?.let { runCatching { it.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
+    }
+    /** The listed apps whose server target dials through another server: compiling the tunnel fails for them. With [context],
+     *  apps that share a UID take one rule, as compiling does ([Catalog.chainedTargets]). */
+    fun chainedTargets(context: Context? = null) = Catalog.chainedTargets(settings, nodes) { name ->
         context?.let { runCatching { it.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
     }
     /** Gives the apps routed through [ids], servers that leave the shown ones, the routing rules instead ([Catalog.routeInstead]). */
@@ -177,16 +182,25 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         return Merged(shown, kept, selection.string("action", "keep"), choice, reply.mapObject("skipped"))
     }
-    fun importText(text: String): JSONObject? {
+    internal fun importText(
+        text: String,
+        normalize: (String) -> JSONObject = { Native.call("normalizeClientInput", obj("text" to it)) },
+        decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
+        onSubscription: ((id: String, existing: Boolean) -> JSONObject?)? = null,
+    ): JSONObject? {
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
-        val input = Native.call("normalizeClientInput", obj("text" to text))
+        val input = normalize(text)
         val content = input.getString("text")
-        val decoded = runCatching { Native.domain("decodeRouting", obj("content" to content)) }.getOrNull()
-        if (decoded != null) { importRouting(content); return null }
+        if (decodeRouting(content) != null) { importRouting(content); return null }
         // The core tells a subscription from a proxy link, as on every platform: an http(s) URL is an HTTP proxy at
         // a root path unless it is a panel's https://host/#Name.
         // The user's import selects a server when none is selected (D-6).
-        if (input.string("kind") == "subscription") return refresh(addSource(content.trim(), input), explicitImport = true)
+        if (input.string("kind") == "subscription") {
+            val url = content.trim()
+            val existing = sources.any { it.string("url") == url }
+            val id = addSource(url, input)
+            return if (onSubscription != null) onSubscription(id, existing) else refresh(id, explicitImport = true)
+        }
         val imported = Native.call("importClientProfiles", obj("text" to content))
         // Local imports join one group and skip servers it already has. Hidden
         // imports keep their own group so their sharing limit doesn't spread.
@@ -483,25 +497,32 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             else value.remove("originalAssetRevision")
             value.remove("assetRevision")
         }
+        val oldSources = previous?.mapObject("profile")?.objects("ManagedSources").orEmpty()
+        val newSources = profile.objects("ManagedSources")
+        if (previous != null) reconcileManagedApproval(value, oldSources, newSources)
         value.put("geofileStatus", if (listOf("Geoipurl", "Geositeurl").any { profile.string(it).isNotEmpty() }) "pending" else "ready")
-        value.put("nextManagedRefreshAt", if (profile.objects("ManagedSources").isEmpty()) JSONObject.NULL else now())
+        if (previous == null || previous.isNull("nextManagedRefreshAt") || managedApprovalRequired(value).isEmpty())
+            value.put("nextManagedRefreshAt", if (newSources.isEmpty()) JSONObject.NULL else now())
         putRoute(value)
         return id
     }
     // A full refresh updates each list on its own: a failed one keeps its last download,
     // and the route records the first error and retries on the subscription schedule.
-    fun refreshManaged(id: String, sourceId: String = "") {
-        val route = route(id); val profile = route.getJSONObject("profile")
-        val sources = profile.objects("ManagedSources").filter { sourceId.isEmpty() || it.string("id") == sourceId }
+    fun refreshManaged(id: String, sourceId: String = "", onlyMissing: Boolean = false, time: Double = now(),
+        fetch: (String, String) -> String = { r, u -> String(Base64.decode(resource(r, u, "domains").getString("body"), Base64.DEFAULT), Charsets.UTF_8) },
+        parse: (String, String) -> JSONArray = { t, m -> Native.domain("parseManagedDomains", obj("text" to t, "matchMode" to m)).getJSONArray("domains") },
+        merge: (JSONObject, JSONObject) -> JSONObject = { p, l -> Native.domain("mergeManagedRouting", obj("profile" to p, "lists" to l)).getJSONObject("routeModel") }) {
+        val route = route(id); val profile = route.getJSONObject("profile"); val all = profile.objects("ManagedSources"); val previous = route.mapObject("lists")
+        val waiting = managedApprovalRequired(route).filterTo(mutableSetOf()) { url -> all.any { it.string("url") == url } }
+        val sources = if (sourceId.isNotEmpty()) all.filter { it.string("id") == sourceId }
+            else if (onlyMissing) all.filter { !previous.has(it.string("id")) && it.string("url") !in waiting } else all
         if (sourceId.isNotEmpty() && sources.isEmpty()) throw AppFailure("not_found")
-        val previous = route.mapObject("lists")
-        val lists = if (sourceId.isEmpty()) JSONObject() else previous.copy()
+        val lists = if (sourceId.isEmpty() && !onlyMissing) JSONObject() else previous.copy()
         var error: String? = null
         sources.forEach { source ->
             try {
-                val feed = resource(id, source.getString("url"), "domains")
-                val text = String(Base64.decode(feed.getString("body"), Base64.DEFAULT), Charsets.UTF_8)
-                lists.put(source.getString("id"), Native.domain("parseManagedDomains", obj("text" to text, "matchMode" to source.getString("matchMode"))).getJSONArray("domains"))
+                val url = source.getString("url")
+                lists.put(source.getString("id"), parse(fetch(id, url), source.getString("matchMode"))); waiting.remove(url)
             } catch (failure: AppFailure) {
                 if (sourceId.isNotEmpty() || failure.code in listOf("cancelled", "fetch_cancelled")) throw failure
                 error = error ?: failure.code
@@ -509,13 +530,18 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             }
         }
         // Merged lists over the routing limits are unusable, so the route keeps its previous ones.
-        val model = try { Native.domain("mergeManagedRouting", obj("profile" to profile, "lists" to lists)).getJSONObject("routeModel") }
+        val model = try { merge(profile, lists) }
             catch (failure: AppFailure) { if (sourceId.isNotEmpty()) throw failure; error = failure.code; null }
         if (model != null) route.put("lists", lists).put("routeModel", model)
-        if (sourceId.isNotEmpty()) { route.put("managedError", JSONObject.NULL); return }
+        route.put("managedApprovalRequired", JSONArray(waiting.sorted()))
+        if (sourceId.isNotEmpty()) { if (waiting.isEmpty()) route.put("managedError", JSONObject.NULL); return }
+        if (onlyMissing && error == null && waiting.isNotEmpty()) { route.put("managedError", "approval_required"); return }
         val failures = if (error == null) 0 else route.optInt("managedFailures") + 1
-        route.put("managedError", error ?: JSONObject.NULL).put("managedFailures", failures)
-            .put("nextManagedRefreshAt", now() + if (error == null) 86400 else retryDelay(failures))
+        val computed = time + if (error == null) 86400 else retryDelay(failures)
+        val existing = route.optDouble("nextManagedRefreshAt", Double.NaN)
+        val keepExisting = waiting.isNotEmpty() && !existing.isNaN() && existing <= time + 86400 && (onlyMissing || existing > computed)
+        val next = if (keepExisting) existing else computed
+        route.put("managedError", error ?: JSONObject.NULL).put("managedFailures", failures).put("nextManagedRefreshAt", next)
     }
     /** With a stored copy's [validators] (etag, lastModified) the reply may be notModified, with no body.
      *  A geofile goes to [destination] as it arrives, and the reply has its size instead of a body. */
@@ -524,7 +550,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             "approvedChain" to (route(routeID).mapObject("approvedResources").optJSONArray(url) ?: JSONArray()),
             "etag" to validators.string("etag"), "lastModified" to validators.string("lastModified"))
             .put("proxy", Engine.fetchProxy ?: JSONObject.NULL).put("destination", destination?.absolutePath))
-        feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it) }
+        feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it, kind) }
         return feed
     }
     fun compile(id: String, context: Context? = null, vpn: Boolean = settings.getBoolean("xrayTunEnabled"), inboundAuth: JSONObject? = null): JSONObject =
@@ -603,21 +629,27 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         return config
     }
     // Apps sharing a UID share one rule, so the first listed app's target wins. The failure names every app whose server is
-    // gone, as [danglingTargets] finds them.
-    private fun perAppTargets(setting: JSONObject, process: (String) -> String): JSONArray {
+    // gone or dials through another server, as [danglingTargets] and [chainedTargets] find them.
+    internal fun perAppTargets(setting: JSONObject, process: (String) -> String): JSONArray {
         val targets = setting.mapObject("perAppTargets"); val seen = mutableSetOf<String>()
         val missing = mutableListOf<String>()
+        val chained = mutableListOf<String>()
         val rules = JSONArray(setting.strings("perAppProcesses").filter(targets::has).mapNotNull { name ->
             val id = process(name).takeIf(seen::add) ?: return@mapNotNull null
             val target = targets.getString(name)
             when {
                 target.startsWith("node:") -> nodes.firstOrNull { it.string("id") == target.substring(5) && it.string("format") == "xrayProfile" }
-                    ?.let { obj("process" to id, "target" to "server", "server" to it.getJSONObject("config")) } ?: null.also { missing += name }
+                    ?.let { node ->
+                        val config = node.getJSONObject("config")
+                        if (dialsThrough(config)) chained += name
+                        obj("process" to id, "target" to "server", "server" to config)
+                    } ?: null.also { missing += name }
                 target.startsWith("proxy:") -> obj("process" to id, "target" to "proxy", "proxy" to target.substring(6))
                 else -> obj("process" to id, "target" to target)
             }
         })
         if (missing.isNotEmpty()) throw AppFailure("per_app_target_missing", apps = missing)
+        if (chained.isNotEmpty()) throw AppFailure("per_app_target_chained", apps = chained)
         return rules
     }
     /** Compiles each server in turn, which validates it: 4,096 compiled trees at once outgrew the API 30 heap.
@@ -864,6 +896,56 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             return settings.strings("perAppProcesses").filter { targets.has(it) && seen.add(uid(it)?.toString() ?: it) }
                 .filter { app -> targets.string(app).let { it.startsWith("node:") && it.substring(5) !in servers } }
         }
+        /** Whether [config]'s first outbound dials through another server, matching native/elarni-domain/src/compiler.rs.
+         *  Empty "" and null are unchained; non-null non-string values return false so the compiler rejects them as unsupported_profile. */
+        fun dialsThrough(config: JSONObject): Boolean {
+            val outbound = if (config.has("outbounds")) config.optJSONArray("outbounds")?.optJSONObject(0) else config
+            val stream = outbound?.optJSONObject("streamSettings") ?: return false
+            fun dialer(sockopt: JSONObject?): Any? = sockopt?.opt("dialerProxy")
+            fun invalid(value: Any?) = value != null && value !== JSONObject.NULL && value !is String
+            fun chained(value: Any?) = value is String && value.isNotEmpty()
+            val sockopt = stream.optJSONObject("sockopt")
+            val mainDialer = dialer(sockopt)
+            val echDialer = dialer(stream.optJSONObject("tlsSettings")?.optJSONObject("echSockopt"))
+            val download = downloadSettings(stream)
+            val downloadDialer = dialer(download?.optJSONObject("sockopt"))
+            val downloadEchDialer = dialer(download?.optJSONObject("tlsSettings")?.optJSONObject("echSockopt"))
+            if (invalid(mainDialer) || invalid(echDialer) || invalid(downloadDialer) || invalid(downloadEchDialer)) return false
+            if (chained(mainDialer) || chained(echDialer)) return true
+            val penetrate = sockopt?.opt("penetrate") == true
+            return (!penetrate && chained(downloadDialer)) || chained(downloadEchDialer)
+        }
+        private fun downloadSettings(stream: JSONObject): JSONObject? {
+            val rawMethod = stream.opt("method").takeIf { it != null && it !== JSONObject.NULL }
+            val rawNetwork = rawMethod ?: stream.opt("network")
+            val network = (rawNetwork as? String)?.lowercase() ?: "raw"
+            if (network != "xhttp" && network != "splithttp") return null
+            val key = if (stream.optJSONObject("xhttpSettings") != null) "xhttpSettings" else "splithttpSettings"
+            val transport = stream.optJSONObject(key) ?: return null
+            val rawExtra = transport.opt("extra").takeIf { it != null && it !== JSONObject.NULL }
+            val container = if (rawExtra != null) rawExtra as? JSONObject else transport
+            return container?.optJSONObject("downloadSettings")
+        }
+        /** The listed apps, in list order, whose server target dials through another server: compiling the tunnel fails for them.
+         *  Per-app routing off sends no target. Apps that share a UID ([uid], null for one not installed) share one rule, as compiling does. */
+        fun chainedTargets(settings: JSONObject, nodes: List<JSONObject>, uid: (String) -> Int? = { null }): List<String> {
+            if (settings.string("perAppMode", "off") == "off") return emptyList()
+            val targets = settings.optJSONObject("perAppTargets") ?: return emptyList()
+            val byId = nodes.filter { it.string("format") == "xrayProfile" }.associateBy { it.string("id") }
+            val seen = HashSet<String>()
+            return settings.strings("perAppProcesses").filter { targets.has(it) && seen.add(uid(it)?.toString() ?: it) }
+                .filter { app ->
+                    val target = targets.string(app)
+                    target.startsWith("node:") && byId[target.substring(5)]?.optJSONObject("config")?.let(::dialsThrough) == true
+                }
+        }
+        /** The listed apps whose effective chained server assignment in [next] is new or changed from [saved]. */
+        fun newChainedTargets(saved: JSONObject, next: JSONObject, nodes: List<JSONObject>, uid: (String) -> Int? = { null }): List<String> {
+            val savedTargets = saved.optJSONObject("perAppTargets")
+            val nextTargets = next.optJSONObject("perAppTargets") ?: return emptyList()
+            val before = chainedTargets(saved, nodes, uid).associateWith { savedTargets?.string(it) }
+            return chainedTargets(next, nodes, uid).filter { before[it] != nextTargets.string(it) }
+        }
         /** A server's protocol and address, such as "VLESS 203.0.113.1:443", from its first proxy outbound; "" without either.
          *  It tells apart servers whose names and subscriptions are the same ([PerAppList.serverLabels]). */
         fun endpoint(node: JSONObject): String {
@@ -914,6 +996,32 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         // Managed lists and geodata retry a failed refresh after 60, 300, then 1800 s; subscriptions follow the shared schedule.
         fun retryDelay(failures: Int) = listOf(60, 300, 1800)[(failures - 1).coerceIn(0, 2)]
+        fun managedApprovalRequired(route: JSONObject): Set<String> = route.strings("managedApprovalRequired").filter(String::isNotEmpty).toSet()
+        fun missingManagedSourcesOnStart(route: JSONObject): List<String> = route.mapObject("profile").objects("ManagedSources")
+            .filter { !route.mapObject("lists").has(it.string("id")) && it.string("url") !in managedApprovalRequired(route) }.map { it.string("id") }
+        fun needsManagedFetchOnStart(route: JSONObject): Boolean = missingManagedSourcesOnStart(route).isNotEmpty()
+        /** Records that a managed list on [route] needs user approval, preserving at least a two-hour retry backoff. */
+        fun markManagedApprovalRequired(route: JSONObject, url: String, time: Double = now()) {
+            val waiting = managedApprovalRequired(route).toMutableSet().apply { if (url.isNotEmpty()) add(url) }
+            route.put("managedApprovalRequired", JSONArray(waiting.sorted())).put("managedError", "approval_required")
+            val retryAt = time + 7200
+            if (route.isNull("nextManagedRefreshAt") || route.optDouble("nextManagedRefreshAt") < retryAt) {
+                route.put("nextManagedRefreshAt", retryAt)
+            }
+        }
+        fun clearManagedApprovalRequired(route: JSONObject, url: String) {
+            val waiting = managedApprovalRequired(route).toMutableSet().apply { remove(url) }
+            route.put("managedApprovalRequired", JSONArray(waiting.sorted()))
+            if (waiting.isEmpty() && route.string("managedError") == "approval_required") route.put("managedError", JSONObject.NULL)
+        }
+        /** Clears a route's managed-list error state when its managed sources are removed or edited. */
+        fun reconcileManagedApproval(route: JSONObject, oldSources: List<JSONObject>, newSources: List<JSONObject>) {
+            val kept = managedApprovalRequired(route).filter { url -> newSources.any { it.string("url") == url } }.sorted()
+            route.put("managedApprovalRequired", JSONArray(kept))
+            if (newSources.isEmpty() || canonical(JSONArray(oldSources)) != canonical(JSONArray(newSources))) {
+                if (kept.isEmpty()) route.put("managedError", JSONObject.NULL).put("managedFailures", 0) else route.put("managedError", "approval_required")
+            }
+        }
         /** Whether a refresh stored for [at] is due at [time]. [longest] is the furthest ahead its schedule writes a time; one further
          *  away than that, and an hour for a clock corrected by minutes, was written under a clock since set back and would take years. */
         fun refreshDue(at: Double, time: Double, longest: Double) = at <= time || at > time + longest + 3600

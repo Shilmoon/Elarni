@@ -537,7 +537,9 @@ void main() {
     testWidgets(
       'network routes save on their own tab, apart from the per-app draft ($windows)',
       (tester) async {
-        final control = RejectableEditors()..reject = false;
+        final control = RejectableEditors()
+          ..reject = false
+          ..settings = const TunnelSettings(xrayTunEnabled: true);
         await mount(tester, control);
         await openNetworkRoutes(tester);
         bool checked(String title) => tester
@@ -634,7 +636,10 @@ void main() {
       (tester) async {
         final control = RejectableEditors()
           ..reject = false
-          ..settings = const TunnelSettings(includedRoutes: ['10.0.0.0/8']);
+          ..settings = const TunnelSettings(
+            xrayTunEnabled: true,
+            includedRoutes: ['10.0.0.0/8'],
+          );
         final quitGate = QuitGate();
         await mount(tester, control, quitGate: quitGate);
         await openNetworkRoutes(tester);
@@ -659,7 +664,10 @@ void main() {
         final control = RejectableEditors()
           ..reject = true
           ..pending = pending
-          ..settings = const TunnelSettings(includedRoutes: ['10.0.0.0/8']);
+          ..settings = const TunnelSettings(
+            xrayTunEnabled: true,
+            includedRoutes: ['10.0.0.0/8'],
+          );
         final quitGate = QuitGate();
         await mount(tester, control, quitGate: quitGate);
         await openNetworkRoutes(tester);
@@ -684,7 +692,9 @@ void main() {
     testWidgets(
       'route lists take commas, spaces and bare addresses ($windows)',
       (tester) async {
-        final control = RejectableEditors()..reject = false;
+        final control = RejectableEditors()
+          ..reject = false
+          ..settings = const TunnelSettings(xrayTunEnabled: true);
         await mount(tester, control);
         await openNetworkRoutes(tester);
         await reveal(tester, find.text('Excluded routes'));
@@ -872,6 +882,14 @@ void main() {
                 ? SettingsCategory.advanced
                 : SettingsCategory.connection,
           );
+          if (fragmentation) {
+            control.reject = false;
+            await reveal(tester, find.text('Enable fragmentation'));
+            await tester.tap(find.text('Enable fragmentation'));
+            await tester.pumpAndSettle();
+            control.reject = true;
+            control.writes = 0;
+          }
           final title = fragmentation
               ? 'Fragmentation options'
               : 'SOCKS5 and HTTP ports';

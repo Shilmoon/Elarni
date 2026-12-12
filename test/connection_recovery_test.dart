@@ -807,25 +807,156 @@ void main() {
     }
   });
 
-  testWidgets('switching recovery off saves disabled config', (tester) async {
+  testWidgets('switching recovery off preserves saved plan', (tester) async {
+    const custom = {
+      'id': 'custom_health',
+      'url': 'https://one.example/check',
+      'expectedStatus': 200,
+      'expectedBody': 'ok',
+    };
+    for (final (name, policy, targets, want) in [
+      (
+        'orderedFallback',
+        AutomationSelectionPolicy.orderedFallback,
+        const [
+          {
+            'id': 'gstatic',
+            'url': 'https://www.gstatic.com/generate_204',
+            'expectedStatus': 204,
+          },
+          {
+            'id': 'cloudflare',
+            'url': 'https://cp.cloudflare.com/generate_204',
+            'expectedStatus': 204,
+          },
+        ],
+        const [
+          ('gstatic', 'https://www.gstatic.com/generate_204', 204, ''),
+          ('cloudflare', 'https://cp.cloudflare.com/generate_204', 204, ''),
+        ],
+      ),
+      (
+        'lowestLatency',
+        AutomationSelectionPolicy.lowestLatency,
+        const [custom],
+        const [('custom_health', 'https://one.example/check', 200, 'ok')],
+      ),
+    ]) {
+      final saves = await _openRecoveryDialog(
+        tester,
+        snapshot: _recoverySnapshot(policy: name, targets: targets),
+      );
+      await _tapKey(tester, 'recovery-enabled');
+      expect(find.byKey(const Key('recovery-add-backup')), findsNothing);
+      await _tapText(tester, 'Save');
+      _expectCfg(saves.single, policy, ['a', 'b'], enabled: false);
+      expect(_targetTuples(saves.single.targets), want);
+    }
+  });
+
+  testWidgets('editing plan before switching off saves edits', (tester) async {
     final saves = await _openRecoveryDialog(
       tester,
+      groups: [_groupWith(_vpnNode('c', 'Node C'))],
       snapshot: _recoverySnapshot(
         targets: const [
           {
-            'url': 'https://www.gstatic.com/generate_204',
-            'expectedStatus': 204,
+            'url': 'https://one.example/check',
+            'expectedStatus': 200,
+            'expectedBody': 'one',
           },
         ],
       ),
     );
+    await _addBackupsInDialog(tester, ['c']);
+    await _tapKey(tester, 'recovery-fastest');
+    await _tapKey(tester, 'recovery-checks');
+    await _enterKey(tester, 'recovery-url:0', 'https://edited.example/health');
     await _tapKey(tester, 'recovery-enabled');
-    expect(find.byKey(const Key('recovery-add-backup')), findsNothing);
     await _tapText(tester, 'Save');
-    _expectCfg(saves.single, AutomationSelectionPolicy.fixed, [
+    _expectCfg(saves.single, AutomationSelectionPolicy.lowestLatency, [
       'a',
+      'b',
+      'c',
     ], enabled: false);
-    expect(saves.single.targets, isEmpty);
+    expect(_targetTuples(saves.single.targets), [
+      ('target1', 'https://edited.example/health', 200, 'one'),
+      ('target2', defaultRecoverySecondTarget.url, 204, ''),
+    ]);
+  });
+
+  testWidgets('switching off with invalid custom url keeps saved targets', (
+    tester,
+  ) async {
+    const saved = {
+      'id': 'custom_saved',
+      'url': 'https://one.example/check',
+      'expectedStatus': 200,
+      'expectedBody': 'one',
+    };
+    final longUrl = 'https://one.example/${'a' * 4100}';
+    final longBody = 'b' * 4100;
+    for (final (badUrl, badBody) in [
+      ('', 'one'),
+      ('ftp://bad.example', 'one'),
+      (longUrl, 'one'),
+      ('https://one.example:999999999999999999999999/check', 'one'),
+      ('https://one.example/check', longBody),
+    ]) {
+      final saves = await _openRecoveryDialog(
+        tester,
+        snapshot: _recoverySnapshot(targets: const [saved]),
+      );
+      await _tapKey(tester, 'recovery-checks');
+      await _enterKey(tester, 'recovery-url:0', badUrl);
+      final bodyField = find.byType(TextField).last;
+      await tester.ensureVisible(bodyField);
+      await tester.enterText(bodyField, badBody);
+      await tester.pump();
+      await _tapKey(tester, 'recovery-enabled');
+      await _tapText(tester, 'Save');
+      _expectCfg(saves.single, AutomationSelectionPolicy.orderedFallback, [
+        'a',
+        'b',
+      ], enabled: false);
+      expect(_targetTuples(saves.single.targets), [
+        ('custom_saved', 'https://one.example/check', 200, 'one'),
+      ]);
+    }
+  });
+
+  testWidgets('switching off prunes deleted and telegram servers', (
+    tester,
+  ) async {
+    const tg = SubscriptionNode(
+      id: 'telegram',
+      name: 'Telegram',
+      protocol: 'MTProto',
+      transport: 'Telegram',
+      security: 'MTProto',
+      selected: false,
+      format: 'telegram',
+    );
+    final saves = await _openRecoveryDialog(
+      tester,
+      groups: [_groupWith(tg)],
+      snapshot: _recoverySnapshot(
+        policy: 'lowestLatency',
+        nodes: const ['a', 'deleted', 'telegram', 'b'],
+        targets: const [
+          {'url': 'https://one.example/check', 'expectedStatus': 200},
+        ],
+      ),
+    );
+    await _tapKey(tester, 'recovery-enabled');
+    await _tapText(tester, 'Save');
+    _expectCfg(saves.single, AutomationSelectionPolicy.lowestLatency, [
+      'a',
+      'b',
+    ], enabled: false);
+    expect(_targetTuples(saves.single.targets), [
+      ('target1', 'https://one.example/check', 200, ''),
+    ]);
   });
 
   testWidgets('a saved fixed plan does not treat its old server as a backup', (

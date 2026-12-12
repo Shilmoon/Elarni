@@ -467,6 +467,146 @@ void main() {
     },
   );
 
+  testWidgets(
+    'macOS Settings shows the menu bar icon and Dock choices the host keeps, '
+    'and follows a Cmd-drag that removed the icon',
+    (tester) async {
+      var presence = <String, Object?>{
+        'menuBarIcon': true,
+        'hideDockWhenClosed': false,
+      };
+      final changes = <Map<Object?, Object?>>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'getPreferences':
+            return '{}';
+          case 'getAppPresence':
+            return presence;
+          case 'setAppPresence':
+            final change = Map<Object?, Object?>.from(call.arguments as Map);
+            changes.add(change);
+            presence = {
+              ...presence,
+              for (final entry in change.entries)
+                entry.key! as String: entry.value,
+            };
+            return presence;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.binding.setSurfaceSize(const Size(1200, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: FakeTunnelControl()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+      await selectCategory(tester, SettingsCategory.general);
+      final menuBar = find.widgetWithText(
+        ElarniSwitchTile,
+        'Show icon in the menu bar',
+      );
+      final dock = find.widgetWithText(
+        ElarniSwitchTile,
+        'Hide from the Dock when the window is closed',
+      );
+      await reveal(tester, dock);
+      bool on(Finder row) => tester.widget<ElarniSwitchTile>(row).value;
+      expect(on(menuBar), isTrue);
+      expect(on(dock), isFalse);
+
+      await tester.tap(dock);
+      await tester.pumpAndSettle();
+      expect(changes, [
+        {'hideDockWhenClosed': true},
+      ]);
+      expect(on(dock), isTrue);
+
+      // A Cmd-drag out of the menu bar removed the icon; the host says so.
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(
+          const MethodCall('appPresence', {
+            'menuBarIcon': false,
+            'hideDockWhenClosed': true,
+          }),
+        ),
+        null,
+      );
+      await tester.pumpAndSettle();
+      expect(on(menuBar), isFalse);
+      expect(on(dock), isTrue);
+      expect(changes, hasLength(1));
+
+      await tester.tap(menuBar);
+      await tester.pumpAndSettle();
+      expect(changes.last, {'menuBarIcon': true});
+      expect(on(menuBar), isTrue);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  test(
+    'the Dock and menu bar choices exist only where the host keeps them, and '
+    'a refused change keeps them',
+    () async {
+      Object? answer;
+      var refuse = false;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'getPreferences':
+            return '{}';
+          case 'getAppPresence':
+            if (answer case final Exception error) throw error;
+            return answer;
+          case 'setAppPresence':
+            if (refuse) throw PlatformException(code: 'invalid_request');
+            return {'menuBarIcon': false, 'hideDockWhenClosed': true};
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      // Windows and Linux do not answer; an unreadable answer counts as none.
+      for (final missing in <Object?>[
+        null,
+        MissingPluginException(),
+        {'menuBarIcon': 'yes', 'hideDockWhenClosed': false},
+      ]) {
+        answer = missing;
+        final desktop = DesktopIntegration();
+        await desktop.load();
+        expect(desktop.available, isTrue);
+        expect(desktop.appPresence, isNull);
+        expect(desktop.error, isNull);
+        desktop.dispose();
+      }
+
+      answer = {'menuBarIcon': true, 'hideDockWhenClosed': false};
+      final desktop = DesktopIntegration();
+      await desktop.load();
+      expect(desktop.appPresence, (
+        menuBarIcon: true,
+        hideDockWhenClosed: false,
+      ));
+      refuse = true;
+      await desktop.setAppPresence(hideDockWhenClosed: true);
+      expect(desktop.appPresence, (
+        menuBarIcon: true,
+        hideDockWhenClosed: false,
+      ));
+      expect(desktop.error, 'Desktop preferences could not be saved.');
+      refuse = false;
+      await desktop.setAppPresence(hideDockWhenClosed: true);
+      // The host's answer wins, not the change asked for.
+      expect(desktop.appPresence, (
+        menuBarIcon: false,
+        hideDockWhenClosed: true,
+      ));
+      expect(desktop.error, isNull);
+      desktop.dispose();
+    },
+  );
+
   test(
     'desktop preferences survive relaunch and failed writes preserve prior choices',
     () async {
@@ -843,6 +983,10 @@ void main() {
         await tester.tap(find.byKey(const Key('nav-settings')));
         await tester.pumpAndSettle();
         await selectCategory(tester, SettingsCategory.advanced);
+        await tester.pumpAndSettle();
+        // Fragmentation options stays disabled until fragmentation is turned on.
+        await tester.ensureVisible(find.text('Enable fragmentation'));
+        await tester.tap(find.text('Enable fragmentation'));
         await tester.pumpAndSettle();
         await tester.ensureVisible(find.text('Fragmentation options'));
         await tester.tap(find.text('Fragmentation options'));

@@ -304,9 +304,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         let refreshOnly = request.operation == "refreshPath" &&
           self.backendLock.withLock { self.activePlanDigest == request.envelope.digest }
-        let code = await self.boundedSwitch(plan: plan, generation: generation, refreshOnly: refreshOnly, operationID: id,
+        let code = await self.boundedSwitch(plan: plan, digest: request.envelope.digest, generation: generation, refreshOnly: refreshOnly, operationID: id,
           onDeadline: { self.switchCancellation.cancel(id) }, cancelled: { self.switchCancellation.isCancelled(id) })
-        if code == "switched" { self.backendLock.withLock { self.activePlanDigest = request.envelope.digest } }
 #if os(iOS)
         let current = self.lifecycle.state
         if current == .protectedFailure(generation) || current == .quarantinedFailClosed(generation) {
@@ -365,6 +364,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       let bridgeLost = lifecycleState.generation.map {
         lifecycle.bridgeLost(ProviderLifecycleGeneration(rawValue: $0))
       } ?? false
+      let (configurationDigest, perAppTargetUnresolved) = backendLock.withLock {
+        (activePlanDigest?.base64EncodedString() ?? "", activeConfiguration?.1.perAppTargetUnresolved ?? false)
+      }
       var response: [String: Any] = [
         "schemaVersion": 1,
         "state": lifecycleState.label,
@@ -372,7 +374,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         "sleeping": backendLock.withLock { sleeping },
         "bridgeLost": bridgeLost,
         "resourceRecoveryRequired": bridgeLost,
-        "configurationDigest": backendLock.withLock { activePlanDigest?.base64EncodedString() ?? "" },
+        "configurationDigest": configurationDigest,
         "generation": lifecycleState.generation ?? 0,
         "counters": counters,
         "liveness": liveness.map { $0 as Any } ?? NSNull(),
@@ -380,6 +382,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         "transferStalled": transferStalled,
         // Ends the hold on restarting a server for its stall (AutomationPolicy.transferRead).
         "transferPassed": transferPassed,
+        "perAppTargetUnresolved": perAppTargetUnresolved,
         "endpoint": "[REDACTED]",
         "sharedKeychainResolved": runtime.sharedKeychainResolved,
         "backend": backend?.rawValue ?? "none",
@@ -775,7 +778,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
   /// runSwitch within 15 s. Cancelled (by the bound or `cancelled`) before it committed, the old
   /// core keeps running; after, the switch ends in a protected failure.
-  private func boundedSwitch(plan: TunnelPlan, generation: ProviderLifecycleGeneration, refreshOnly: Bool = false,
+  private func boundedSwitch(plan: TunnelPlan, digest: Data? = nil, generation: ProviderLifecycleGeneration, refreshOnly: Bool = false,
                              operationID: UUID? = nil, onDeadline: @escaping () -> Bool = { true },
                              cancelled: () -> Bool = { false }) async -> String {
     let deadline = Task { [weak self] in
@@ -785,7 +788,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
     defer { deadline.cancel() }
     var code = cancelled() ? "cancelled" :
-      await runSwitch(plan: plan, generation: generation, refreshOnly: refreshOnly, operationID: operationID)
+      await runSwitch(plan: plan, digest: digest, generation: generation, refreshOnly: refreshOnly, operationID: operationID)
     let committed = backendLock.withLock {
       defer { if switchCommitted == generation { switchCommitted = nil } }
       return switchCommitted == generation
@@ -804,7 +807,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     return code
   }
 
-  private func runSwitch(plan: TunnelPlan, generation: ProviderLifecycleGeneration, refreshOnly: Bool = false, operationID: UUID? = nil) async -> String {
+  private func runSwitch(plan: TunnelPlan, digest: Data? = nil, generation: ProviderLifecycleGeneration, refreshOnly: Bool = false, operationID: UUID? = nil) async -> String {
     guard !lifecycle.bridgeLost(generation) else {
       lifecycle.finishSwitch(generation, restored: false)
       return "quarantined"
@@ -893,7 +896,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       try await xray.start(candidate, attempt: attempt)
       noteCorePath(startPath)
       try requireActive(generation)
-      backendLock.withLock { activeConfiguration = (plan, candidate) }
+      backendLock.withLock {
+        activeConfiguration = (plan, candidate)
+        if let digest { activePlanDigest = digest }
+      }
       guard lifecycle.finishSwitch(generation, restored: true, started: true) else { return "cancelled" }
       reasserting = false
       _ = runtime.launchMonitor(generation: generation) { [weak self] in

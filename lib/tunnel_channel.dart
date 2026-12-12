@@ -110,7 +110,7 @@ typedef BackupExclusion = ({String name, String reason});
 abstract interface class TunnelControl implements RoutingExplain {
   void setImportListener(void Function(String? error)? listener);
 
-  /// The platform says its connection status changed; only macOS calls it.
+  /// The platform says its connection status changed.
   void setStateListener(void Function()? listener);
   Future<SubscriptionSnapshot> setNodeFavorite(String nodeId, bool favorite);
 
@@ -169,14 +169,24 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// Opens the https release page an update feed named.
   Future<void> openUpdateLink(String url);
 
+  /// Reads the https update feed [url] through the core and compares it
+  /// against the running build and an optional [held] version:
+  /// `{'version', 'url', 'newer', 'newerThanHeld', 'assets'?: [{name, url}]}`.
+  Future<Map<String, Object?>> checkUpdate(String url, {String? held});
+
   /// Desktop core only (Windows and Linux): how this install replaces itself,
   /// `{'kind': 'msi'|'deb'|'appimage'|'', 'silent': bool, 'ready'?: version,
   /// 'failed'?: version}`. An empty kind cannot replace itself.
   Future<Map<String, Object?>> updateStatus();
 
   /// Desktop core only: downloads a release's files and verifies its
-  /// signature, checksum and version, `{'version', 'name', 'silent'}`.
+  /// signature, checksum and version, `{'version', 'name', 'silent'}`, or
+  /// `{'refused': code}` when the core permanently refuses the release.
   Future<Map<String, Object?>> downloadUpdate(List<UpdateAsset> assets);
+
+  /// Desktop core only: deletes any staged update package and failed-install
+  /// marker from the update cache directory.
+  Future<void> discardUpdate();
 
   /// Desktop core only: installs the verified download. Windows answers
   /// `{'exit': true}`: a helper installs once this app exits and, with
@@ -235,15 +245,15 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<List<BackupExclusion>> exportCatalogBackup(String password);
   Future<SubscriptionSnapshot> restoreCatalogBackup(String password);
 
-  /// Desktop core only (Windows and Linux): why the saved catalog could not
-  /// be loaded, `{'code': String?, 'resettable': bool}`; the code is null
-  /// once it loads. Asking starts no load.
+  /// Windows, Linux and macOS: why the saved catalog could not be loaded,
+  /// `{'code': String?, 'resettable': bool}`; the code is null once it
+  /// loads. Asking starts no load.
   Future<Map<String, Object?>> storageStatus();
 
-  /// Desktop core only: sets a catalog that cannot be read again aside in
-  /// its folder and starts with an empty one, `{'setAside': bool, 'name':
-  /// String?, 'state': String}`. Refused (`busy`) unless [storageStatus]
-  /// says it is resettable.
+  /// Windows, Linux and macOS: sets a catalog that cannot be read again
+  /// aside in its folder and starts with an empty one, `{'setAside': bool,
+  /// 'name': String?, 'state': String}`. Refused (`busy`) unless
+  /// [storageStatus] says it is resettable.
   Future<Map<String, Object?>> resetStorage();
   Future<void> repairTunnel();
   Future<SubscriptionSnapshot> deleteSubscription(String id);
@@ -333,10 +343,13 @@ final class NativeTunnelControl implements TunnelControl {
     Future<Map<String, Object?>> Function(String, Map<String, Object?>?)?
     invoke,
     void Function(void Function(String?)?)? importListener,
+    void Function(void Function()?)? stateListener,
   }) : _invoke = invoke,
-       _importListener = importListener;
+       _importListener = importListener,
+       _stateListenerRegistrar = stateListener;
 
   final void Function(void Function(String?)?)? _importListener;
+  final void Function(void Function()?)? _stateListenerRegistrar;
   void Function()? _stateListener;
 
   @override
@@ -407,6 +420,10 @@ final class NativeTunnelControl implements TunnelControl {
 
   @override
   void setStateListener(void Function()? listener) {
+    if (_stateListenerRegistrar != null) {
+      _stateListenerRegistrar(listener);
+      return;
+    }
     _stateListener = listener;
   }
 
@@ -553,6 +570,13 @@ final class NativeTunnelControl implements TunnelControl {
   }
 
   @override
+  Future<Map<String, Object?>> checkUpdate(String url, {String? held}) =>
+      _mapResult('checkUpdate', <String, Object?>{
+        'url': url,
+        if (held != null && held.isNotEmpty) 'held': held,
+      });
+
+  @override
   Future<Map<String, Object?>> updateStatus() =>
       _mapResult('updateStatus', <String, Object?>{});
 
@@ -563,6 +587,11 @@ final class NativeTunnelControl implements TunnelControl {
           for (final asset in assets) {'name': asset.name, 'url': asset.url},
         ],
       });
+
+  @override
+  Future<void> discardUpdate() async {
+    await _mapResult('discardUpdate', <String, Object?>{});
+  }
 
   @override
   Future<Map<String, Object?>> installUpdate({required bool relaunch}) =>
@@ -1652,6 +1681,29 @@ final class TunnelSettings {
   );
 }
 
+/// Encodes [value] as JSON with every map's keys sorted lexicographically so
+/// equivalent payloads compare equal regardless of platform map iteration order.
+String canonicalJsonEncode(Object? value) {
+  Object? canonical(Object? item) {
+    if (item is Map) {
+      final entries = <MapEntry<String, Object?>>[];
+      for (final entry in item.entries) {
+        final key = entry.key;
+        if (key is! String) throw JsonUnsupportedObjectError(item);
+        entries.add(MapEntry(key, canonical(entry.value)));
+      }
+      entries.sort((a, b) => a.key.compareTo(b.key));
+      return {for (final entry in entries) entry.key: entry.value};
+    }
+    if (item is List) {
+      return [for (final element in item) canonical(element)];
+    }
+    return item;
+  }
+
+  return jsonEncode(canonical(value));
+}
+
 final class SubscriptionSnapshot {
   const SubscriptionSnapshot({
     required this.subscriptions,
@@ -1664,7 +1716,7 @@ final class SubscriptionSnapshot {
         value['subscriptions'] as List<Object?>? ?? const <Object?>[];
     String? signature;
     try {
-      signature = jsonEncode(value);
+      signature = canonicalJsonEncode(value);
     } on Object {
       signature = null;
     }

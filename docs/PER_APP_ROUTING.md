@@ -261,7 +261,7 @@ When you delete or hide a server an app is routed through, or delete its subscri
 confirmation names those apps, and they follow your routing rules from then on. On Android,
 showing the server again does not route them through it again, a server target is saved only for
 a server that is shown, and an app that is listed but not installed keeps its target picker, so
-its target can be changed without unticking it. On Windows and Linux, when the address of such a
+its target can be changed without removing it. On Windows and Linux, when the address of such a
 server cannot be found as the tunnel starts, the tunnel starts without it: that app has no
 network until you reconnect or choose another server, and a notice says so.
 
@@ -360,7 +360,7 @@ Disconnect, or once the tunnel keeps apps out again.
   offering its own.
 - Apps in a work profile or in Private Space are outside this VPN in every mode: Android gives
   each profile its own VPN. Per-app routing cannot list or route them, and the editor says so
-  under its app list.
+  under the installed apps list in **Add apps**.
 
 ## Checking rules
 
@@ -401,7 +401,7 @@ Elarni itself open with per-app routing off, since Elarni is never listed.
 
 ## Recent connections
 
-**Recent connections** in the per-app editor lists the connections apps opened while
+**Recent connections** in the per-app editor (on Android, the second tab of **Add apps** or the top bar menu) lists the connections apps opened while
 Elarni is connected, newest first: the app per-app routing found for each, its address,
 and where it went (direct, through a server, blocked or DNS), with **Per-app rule** when a
 listed app's rule took it and **Not listed** when it was passed on. On Android, a connection

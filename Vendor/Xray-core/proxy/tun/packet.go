@@ -185,6 +185,27 @@ func transportChecksum(ip []byte, proto byte, header, payload []byte) uint16 {
 	return checksum(sum(payload, sum(header, pseudoSum(ip, proto, len(header)+len(payload)))))
 }
 
+// transportChecksumParts is transportChecksum for a payload split across parts, with total payload size.
+func transportChecksumParts(ip []byte, proto byte, header []byte, parts [][]byte, size int) uint16 {
+	s := sum(header, pseudoSum(ip, proto, len(header)+size))
+	odd := len(header)&1 != 0
+	for _, p := range parts {
+		if len(p) == 0 {
+			continue
+		}
+		if odd {
+			s += uint64(p[0])
+			p = p[1:]
+			odd = false
+		}
+		if len(p) > 0 {
+			s = sum(p, s)
+			odd = len(p)&1 != 0
+		}
+	}
+	return checksum(s)
+}
+
 // pseudoSum is what the header ip of a packet adds to the checksum of its TCP or UDP segment of size bytes
 func pseudoSum(ip []byte, proto byte, size int) uint64 {
 	addresses := ip[12:ipv4HeaderSize]
@@ -194,33 +215,47 @@ func pseudoSum(ip []byte, proto byte, size int) uint64 {
 	return sum(addresses, uint64(proto)+uint64(size))
 }
 
-// sum adds the 16-bit words of b to s, with the carry of every addition added back
+// sum adds the 16-bit big-endian words of b to s, with the carry of every addition added back.
+// Accumulating in little-endian 64-bit chunks avoids per-word byte swaps on little-endian CPUs,
+// since rotating each 16-bit word by 8 bits distributes over ones'-complement addition.
 func sum(b []byte, s uint64) uint64 {
-	var c uint64
-	for len(b) >= 32 {
-		s, c = bits.Add64(s, binary.BigEndian.Uint64(b), c)
-		s, c = bits.Add64(s, binary.BigEndian.Uint64(b[8:]), c)
-		s, c = bits.Add64(s, binary.BigEndian.Uint64(b[16:]), c)
-		s, c = bits.Add64(s, binary.BigEndian.Uint64(b[24:]), c)
-		b = b[32:]
+	if len(b) == 0 {
+		return s
+	}
+	var ls, c uint64
+	for len(b) >= 64 {
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b), c)
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b[8:]), c)
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b[16:]), c)
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b[24:]), c)
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b[32:]), c)
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b[40:]), c)
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b[48:]), c)
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b[56:]), c)
+		b = b[64:]
 	}
 	for len(b) >= 8 {
-		s, c = bits.Add64(s, binary.BigEndian.Uint64(b), c)
+		ls, c = bits.Add64(ls, binary.LittleEndian.Uint64(b), c)
 		b = b[8:]
 	}
 	if len(b) >= 4 {
-		s, c = bits.Add64(s, uint64(binary.BigEndian.Uint32(b)), c)
+		ls, c = bits.Add64(ls, uint64(binary.LittleEndian.Uint32(b)), c)
 		b = b[4:]
 	}
 	if len(b) >= 2 {
-		s, c = bits.Add64(s, uint64(binary.BigEndian.Uint16(b)), c)
+		ls, c = bits.Add64(ls, uint64(binary.LittleEndian.Uint16(b)), c)
 		b = b[2:]
 	}
 	if len(b) == 1 {
-		s, c = bits.Add64(s, uint64(b[0])<<8, c)
+		ls, c = bits.Add64(ls, uint64(b[0]), c)
 	}
-	s, c = bits.Add64(s, 0, c)
-	return s + c
+	ls, c = bits.Add64(ls, 0, c)
+	ls += c
+	ls = ls>>32 + ls&0xffffffff
+	ls = ls>>16 + ls&0xffff
+	ls = ls>>16 + ls&0xffff
+	ls = ls>>16 + ls&0xffff
+	return s + uint64(bits.RotateLeft16(uint16(ls), 8))
 }
 
 // checksum folds s into the 16 bits that go into a header

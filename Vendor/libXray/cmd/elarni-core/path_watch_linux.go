@@ -3,12 +3,18 @@
 package main
 
 import (
+	"errors"
+	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
+
+const linuxCommonUnstableFlags = unix.IFA_F_DEPRECATED | unix.IFA_F_TENTATIVE | unix.IFA_F_DADFAILED
 
 // linuxRouteLoss tells a notification that took away a default route, its routing table, the
 // links of its next hops, and its gateway(s): a path read from other tables, on other links, or
@@ -48,17 +54,106 @@ func linuxRouteLoss(update netlink.RouteUpdate) pathChange {
 	return change
 }
 
-// linuxAddressLoss tells a notification that took away a non-temporary, non-deprecated,
-// non-link-local address, and its link: privacy address rotation and link-local churn move
-// nothing, and a path on another link lost nothing.
+func linuxUnstableFlags(ip netip.Addr, hasIP bool, flags int) bool {
+	if flags&linuxCommonUnstableFlags != 0 {
+		return true
+	}
+	// Linux shares bit 0x1 between IPv4 IFA_F_SECONDARY and IPv6 IFA_F_TEMPORARY.
+	return flags&unix.IFA_F_TEMPORARY != 0 && (!hasIP || ip.Is6())
+}
+
+// linuxStablePathAddress reports whether an address belongs to the path signature:
+// IPv6 temporary (privacy), deprecated, tentative, DAD-failed, and link-local addresses are
+// excluded; permanent secondary IPv4 addresses are preserved.
+func linuxStablePathAddress(addr netlink.Addr) (netip.Addr, bool) {
+	if addr.Scope == unix.RT_SCOPE_LINK || addr.IPNet == nil {
+		return netip.Addr{}, false
+	}
+	ip, ok := netip.AddrFromSlice(addr.IP)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || linuxUnstableFlags(ip, true, addr.Flags) {
+		return netip.Addr{}, false
+	}
+	return ip, true
+}
+
+// linuxStableAddressesSignature formats stable link addresses (preserving a stable route source
+// separately) or, on a temporary-only IPv6 link, sorted masked /prefix networks.
+func linuxStableAddressesSignature(addrs []netlink.Addr, selected net.IP) string {
+	var stable []netip.Addr
+	var tempPrefixes []string
+	for _, addr := range addrs {
+		if ip, ok := linuxStablePathAddress(addr); ok {
+			stable = append(stable, ip)
+			continue
+		}
+		if addr.Scope == unix.RT_SCOPE_LINK || addr.IPNet == nil || addr.Flags&linuxCommonUnstableFlags != 0 || addr.Flags&unix.IFA_F_TEMPORARY == 0 {
+			continue
+		}
+		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+			ip = ip.Unmap()
+			if ones, bits := addr.Mask.Size(); ip.Is6() && bits == 128 && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() {
+				tempPrefixes = append(tempPrefixes, netip.PrefixFrom(ip, ones).Masked().String())
+			}
+		}
+	}
+	slices.SortFunc(stable, netip.Addr.Compare)
+	stable = slices.Compact(stable)
+	if len(stable) == 0 {
+		slices.Sort(tempPrefixes)
+		tempPrefixes = slices.Compact(tempPrefixes)
+		if len(tempPrefixes) == 0 {
+			return ""
+		}
+		return "temp:" + strings.Join(tempPrefixes, ",")
+	}
+	parts := make([]string, len(stable))
+	for i, ip := range stable {
+		parts[i] = ip.String()
+	}
+	body := strings.Join(parts, ",")
+	if sel, ok := netip.AddrFromSlice(selected); ok {
+		if sel = sel.Unmap(); slices.Contains(stable, sel) {
+			return sel.String() + "|" + body
+		}
+	}
+	return body
+}
+
+// linuxStableLinkAddresses reads a link's stable addresses for family, preserving selected when stable.
+func linuxStableLinkAddresses(linkIndex, family int, selected net.IP) string {
+	if linkIndex <= 0 {
+		return ""
+	}
+	link := &netlink.GenericLink{LinkAttrs: netlink.LinkAttrs{Index: linkIndex}}
+	addrs, err := netlink.AddrList(link, family)
+	if errors.Is(err, netlink.ErrDumpInterrupted) {
+		addrs, err = netlink.AddrList(link, family)
+	}
+	if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
+		return ""
+	}
+	return linuxStableAddressesSignature(addrs, selected)
+}
+
+// linuxAddressLoss tells a notification that took away a stable, non-link-local address,
+// and its link: IPv6 privacy, deprecated, tentative, DAD-failed, and link-local churn move
+// nothing, while permanent secondary IPv4 removals still count as losses.
 func linuxAddressLoss(update netlink.AddrUpdate) pathChange {
-	if update.NewAddr {
+	if update.NewAddr || update.Scope == unix.RT_SCOPE_LINK {
 		return pathChange{}
 	}
-	if update.Flags&(unix.IFA_F_TEMPORARY|unix.IFA_F_DEPRECATED) != 0 {
-		return pathChange{}
+	ip, ok := netip.AddrFromSlice(update.LinkAddress.IP)
+	if ok {
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return pathChange{}
+		}
 	}
-	if update.Scope == unix.RT_SCOPE_LINK || (update.LinkAddress.IP != nil && update.LinkAddress.IP.IsLinkLocalUnicast()) {
+	if linuxUnstableFlags(ip, ok, update.Flags) {
 		return pathChange{}
 	}
 	change := pathChange{loss: true}

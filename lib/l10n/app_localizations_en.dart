@@ -860,6 +860,60 @@ class AppLocalizationsEn extends AppLocalizations {
   String get perAppAllFollowRules => 'All apps follow the rules below.';
 
   @override
+  String get routingByRules => 'By the rules';
+
+  @override
+  String get allOtherApps => 'All other apps';
+
+  @override
+  String routingForkOnly(int count, String apps) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Only $apps go on.',
+      one: 'Only $apps goes on.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingForkOnlyCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Only $count apps from the list go on.',
+      one: 'Only 1 app from the list goes on.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get routingForkOthersStop => 'Other apps do not reach the rules.';
+
+  @override
+  String get routingForkNone =>
+      'No app goes on: every selected app has its own target.';
+
+  @override
+  String routingForkExcept(String apps) {
+    return 'All apps go on, except $apps.';
+  }
+
+  @override
+  String routingForkExceptCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'All apps go on, except $count selected.',
+      one: 'All apps go on, except 1 selected.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get routingForkAll => 'All apps go on.';
+
+  @override
   String get routingNoServer => 'Choose a server to see the rules it uses.';
 
   @override
@@ -924,6 +978,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String routingUseFor(String subscription) {
     return 'Use for $subscription';
+  }
+
+  @override
+  String routingStopUsingFor(String subscription) {
+    return 'Stop using for $subscription';
   }
 
   @override
@@ -1549,6 +1608,24 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get perAppTargetGone =>
       'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.';
+
+  @override
+  String get perAppTargetChainedKept =>
+      'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server for that app in Per-app routing.';
+
+  @override
+  String perAppTargetChainedKeptNamed(String apps) {
+    return '$apps in Per-app routing: the server now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server in Per-app routing.';
+  }
+
+  @override
+  String get perAppTargetChained =>
+      'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. Choose another server for that app in Per-app routing.';
+
+  @override
+  String perAppTargetChainedNamed(String apps) {
+    return '$apps in Per-app routing: the server now connects through another server, so it cannot be an app\'s target. Choose another server in Per-app routing.';
+  }
 
   @override
   String get perAppTargetUnresolved =>
@@ -2225,6 +2302,21 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get startHiddenInTray => 'Start hidden in the tray';
+
+  @override
+  String get showMenuBarIcon => 'Show icon in the menu bar';
+
+  @override
+  String get showMenuBarIconHelp =>
+      'You can also remove the icon by dragging it out of the menu bar while holding Command (⌘). Turn this on to bring it back.';
+
+  @override
+  String get hideDockWhenClosed =>
+      'Hide from the Dock when the window is closed';
+
+  @override
+  String get hideDockWhenClosedHelp =>
+      'Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.';
 
   @override
   String get windowsWifiLocationHelp =>
@@ -3675,8 +3767,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'Set credentials for SOCKS5 and HTTP connections.';
 
   @override
+  String get copyUsername => 'Copy username';
+
+  @override
+  String get copyPassword => 'Copy password';
+
+  @override
   String get proxyCredentialsStored =>
-      'Stored securely for your account. Existing credentials are never displayed.';
+      'Stored securely for your account. Saving replaces the existing login.';
 
   @override
   String get useValidRanges =>
@@ -4443,6 +4541,9 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get changeManagedOrder => 'Downloaded lists order changed';
+
+  @override
   String changeFallback(String choice) {
     return 'Everything else: $choice';
   }
@@ -4684,4 +4785,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get clearCheck => 'Clear';
+
+  @override
+  String get noMatchingLists => 'No matching lists.';
+
+  @override
+  String get recoverySelectServerFirst => 'Select a server first.';
+
+  @override
+  String get autoUpdateNeedsFeed =>
+      'Set an update feed address above to turn on automatic updates.';
 }
