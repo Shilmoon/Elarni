@@ -1907,6 +1907,13 @@ class AndroidUIE2E {
             ui.waitUntil(15_000) { snapshot().nodes.map { it.string("name") }.containsAll(listOf("Germany Tapped", "Sweden Tapped")) }
             ui.waitUntil(5000) { !repo.state.value.busy }
             ui.onNode(button).assertIsEnabled()
+            // Two presses in one frame, before the button turns off, start one pass: one download per subscription.
+            val ids = snapshot().sources.filter { it.has("url") }.map { it.string("id") }
+            val before = first.requests.get() to second.requests.get()
+            first.stall = 1000
+            ui.runOnUiThread { repeat(2) { ui.activity.refreshAll(ids) } }
+            ui.waitUntil(15_000) { !repo.state.value.busy }
+            assertEquals(before.first + 1 to before.second + 1, first.requests.get() to second.requests.get())
         } }
     }
     // A strip with Cancel used to come up at the bottom over the last servers, once for each subscription, while the

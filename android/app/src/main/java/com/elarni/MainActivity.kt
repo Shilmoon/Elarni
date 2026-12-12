@@ -282,9 +282,11 @@ class MainActivity : ComponentActivity() {
         }
         if (command == "refresh") repository.subscriptionUpdate(work) else repository.scope.launch { work { false } }
     }
+    private var refreshPass: kotlinx.coroutines.Job? = null
     /** Refreshes in turn as one update. It stops at a review, which a later refresh would clear or replace before the
-     *  user sees it, and at a Cancel, which ends the update and not only the download it interrupted. */
-    fun refreshAll(ids: List<String>) =
+     *  user sees it, and at a Cancel, which ends the update and not only the download it interrupted. A second call
+     *  while a pass runs (two taps before the button turns off, a pull during it) gets that pass, not a second one. */
+    @Synchronized fun refreshAll(ids: List<String>): kotlinx.coroutines.Job = refreshPass?.takeIf { it.isActive } ?:
         repository.subscriptionUpdate { ended ->
             for (id in ids) {
                 if (ended() || repository.state.value.approval != null) break
@@ -292,7 +294,7 @@ class MainActivity : ComponentActivity() {
                     resultNotice(repository.execute("refresh", obj("id" to id), ended))?.let { withContext(Dispatchers.Main) { interaction.notice = it } }
                 } catch (_: AppFailure) { }
             }
-        }
+        }.also { refreshPass = it }
     /** What a refresh or restore that applied did beside it, as one notice: a second notice would replace the first before
      *  it shows. A refresh replaced the selected server, or took an app's server; a restore found no server for an app. */
     private fun resultNotice(result: JSONObject): String? = listOfNotNull(
