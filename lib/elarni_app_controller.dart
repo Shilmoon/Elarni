@@ -1385,10 +1385,19 @@ extension _HomeController on _ElarniHomeState {
     if (_busy) return Future.value(false);
     final sent = _routeChecks!;
     final next = _withRouteChecks(_settings);
-    // Settings saved elsewhere since the flip, such as the kill switch.
+    // Settings saved elsewhere since the flip, such as the kill switch. Only
+    // the flip in conflict goes: Enforce, or else Include all networks while
+    // enforcement is saved on; the others stay in the bar.
     if (next.routeEnforcementError case final error?) {
       _set(() {
-        _clearSentRouteChecks(sent);
+        _routeChecks = (
+          enforceRoutes: null,
+          includeAllNetworks: sent.enforceRoutes == null
+              ? null
+              : sent.includeAllNetworks,
+          hideVPNIcon: sent.hideVPNIcon,
+        );
+        _dropSavedRouteChecks();
         _routesNotice = routeEnforcementText(error);
       });
       return Future.value(false);
@@ -1446,7 +1455,9 @@ extension _HomeController on _ElarniHomeState {
       );
       if (confirmed != true) return;
     }
-    if (!mounted) return;
+    // Confirmed after Network routes was left (Cmd+, an import): no bar would
+    // show the flip, so it is not kept.
+    if (!mounted || _page != DesktopPage.routing || _routingTab != 2) return;
     _flipRoute((settings) => settings.copyWith(hideVPNIcon: enabled));
   }
 

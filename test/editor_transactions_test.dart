@@ -1150,6 +1150,78 @@ void main() {
             find.byKey(const Key('network-routes-notice')),
             findsOneWidget,
           );
+          // With another flip pending, only the one in conflict goes: the
+          // other stays in the bar, and Save then writes it.
+          Future<void> saveIncluded(String routes) async {
+            await reveal(tester, find.text('Included routes'));
+            await tester.tap(find.text('Included routes'));
+            await tester.pumpAndSettle();
+            await tester.enterText(
+              find.descendant(
+                of: find.byType(AlertDialog),
+                matching: find.byType(TextField),
+              ),
+              routes,
+            );
+            await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+            await tester.pumpAndSettle();
+          }
+
+          await saveIncluded('10.0.0.0/8');
+          await flipRoute(tester, enforce);
+          await confirmCompat(tester);
+          await saveIncluded('0.0.0.0/0');
+          expect(control.writes, 4);
+          await saveRoutes(tester);
+          expect(control.writes, 4);
+          expect(
+            find.byKey(const Key('network-routes-notice')),
+            findsOneWidget,
+          );
+          expect(checked(tester, enforce), isFalse);
+          expect(checked(tester, compat), isTrue);
+          expect(summaryText(tester), 'Not saved: $compat → on');
+          await saveRoutes(tester);
+          expect(control.writes, 5);
+          expect(control.settings.hideVPNIcon, isTrue);
+          expect(control.settings.enforceRoutes, isFalse);
+          expect(routesBar, findsNothing);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+
+      testWidgets(
+        'a compatibility exclusion confirmed after its view was left records nothing',
+        (tester) async {
+          final control = RejectableEditors()
+            ..reject = false
+            ..settings = specificRoutes;
+          final quitGate = QuitGate();
+          await mount(tester, control, quitGate: quitGate);
+          await openNetworkRoutes(tester);
+          await flipRoute(tester, compat);
+          await tester.pumpAndSettle();
+          // The native Settings action (Cmd+,) leaves under the question.
+          const channel = MethodChannel('com.elarni/desktop');
+          await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+            channel.name,
+            channel.codec.encodeMethodCall(
+              const MethodCall('action', 'settings'),
+            ),
+            null,
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(ElarniSettings), findsOneWidget);
+          await tester.tap(find.widgetWithText(ElarniDangerButton, 'Continue'));
+          await tester.pumpAndSettle();
+          expect(control.writes, 0);
+          await openNetworkRoutes(tester);
+          expect(checked(tester, compat), isFalse);
+          expect(routesBar, findsNothing);
+          final quit = quitGate.allows();
+          await tester.pumpAndSettle();
+          expect(asked, findsNothing);
+          expect(await quit, isTrue);
           await tester.pumpWidget(const SizedBox());
         },
       );
