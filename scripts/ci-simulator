@@ -7,8 +7,9 @@
 A device can stay "Booted" while bootstatus waits on its System App for good (PR #375 waited 84 minutes). After a
 startup that runs out of time, the device is shut down and started once more; a second timeout, or a failure, fails.
 Only the given device is touched: nothing is erased, deleted or shut down besides it. Hosted runners booted a new
-device in 79-160 s, the Mac in 4-12 s; ELARNI_SIMULATOR_START_SECONDS and ..._STOP_SECONDS change the budgets."""
+device in 79-160 s and the Mac in 4-12 s. Allow ten minutes on hosted runners and two on the local Mac."""
 import os
+import re
 import subprocess
 import sys
 import time
@@ -59,7 +60,11 @@ def shutdown(udid, stop_seconds):
 def main(argv):
     if len(argv) != 2 or argv[0] not in ('boot', 'shutdown'):
         sys.exit('usage: scripts/ci-simulator boot|shutdown SIMULATOR-UDID')
-    start_seconds = float(os.environ.get('ELARNI_SIMULATOR_START_SECONDS', 600))
+    # simctl also accepts group selectors such as 'all'. Only a single device UUID is safe here.
+    if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', argv[1], re.IGNORECASE):
+        sys.exit('Expected a single simulator UDID')
+    budget = 120 if os.environ.get('RUNNER_ENVIRONMENT') == 'self-hosted' else 600
+    start_seconds = float(os.environ.get('ELARNI_SIMULATOR_START_SECONDS', budget))
     stop_seconds = float(os.environ.get('ELARNI_SIMULATOR_STOP_SECONDS', 120))
     if argv[0] == 'boot':
         return boot(argv[1], start_seconds, stop_seconds)

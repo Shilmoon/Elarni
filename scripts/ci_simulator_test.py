@@ -3,12 +3,14 @@ stand-in xcrun whose calls succeed, fail or hang in turn, with time budgets of s
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from ci_routing_test import step
 
@@ -68,6 +70,22 @@ class CiSimulator(unittest.TestCase):
 
     def helper(self, *args, plan=None):
         return self.run_with([sys.executable, str(SCRIPTS / 'ci-simulator'), *args, CI], plan or {})
+
+    def test_the_local_mac_recovers_sooner_than_a_cold_hosted_runner(self):
+        main = runpy.run_path(str(SCRIPTS / 'ci-simulator'))['main']
+        for runner, seconds in [('self-hosted', 120), ('github-hosted', 600)]:
+            with self.subTest(runner), patch.dict(os.environ, {'RUNNER_ENVIRONMENT': runner}, clear=True):
+                with patch('subprocess.run') as run:
+                    run.return_value.returncode = 0
+                    self.assertEqual(main(['boot', CI]), 0)
+                    self.assertEqual(run.call_args_list[0].kwargs['timeout'], seconds)
+
+    def test_a_device_group_is_never_passed_to_simctl(self):
+        for action in ('boot', 'shutdown'):
+            with self.subTest(action):
+                result, calls, _ = self.run_with([sys.executable, str(SCRIPTS / 'ci-simulator'), action, 'all'], {})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
 
     def test_a_ready_simulator_is_started_once(self):
         result, calls, _ = self.helper('boot')
