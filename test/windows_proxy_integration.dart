@@ -2926,14 +2926,17 @@ for line in sys.stdin:
           await Future<void>.delayed(const Duration(milliseconds: 20));
         }
         expect((await events.readAsLines()).length, reached);
-        await backend.handleSleep(true);
-        await gate.delete();
-        await expectLater(
+        // Sleep can end the probe before the gate opens: the expectation
+        // listens first, or the error would be uncaught.
+        final cancelled = expectLater(
           ping,
           throwsA(
             isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
           ),
         );
+        await backend.handleSleep(true);
+        await gate.delete();
+        await cancelled;
         await backend.handleSleep(false);
         expect(await backend.control.state(), 'failed');
         await backend.control.connect();
