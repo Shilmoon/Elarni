@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- For contributors: the full iPhone suite (`scripts/check-ios <simulator>`, on `main` and manual runs) runs its test classes on two clones of the simulator at once, except on GitHub-hosted runners, so its tests take about 10.5 instead of 19 minutes on the self-hosted Mac. The UI tests are split into two classes of about equal length, and the check also fails when a test ran more than once. The unit-only run on pull requests is unchanged.
+
 ### Fixed
 
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).

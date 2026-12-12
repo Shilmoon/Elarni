@@ -39,10 +39,18 @@ if [ "$unit_only" -eq 1 ]; then
     -only-testing:ElarniTests \
     CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test || test_status=$?
 else
+  # Xcode gives whole test classes to two clones of the simulator, booted for the run and deleted after it
+  # (the simulator itself runs no test); the two UI test classes take about 9 minutes each. GitHub's hosted
+  # Macs run them one after another on the simulator itself, as before.
+  parallel='-parallel-testing-enabled YES -parallel-testing-worker-count 2'
+  if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    parallel='-parallel-testing-enabled NO'
+  fi
+  # shellcheck disable=SC2086 # $parallel is a list of plain options.
   xcodebuild -quiet -project ios/Elarni/Elarni.xcodeproj -scheme Elarni \
     -configuration Debug -destination "platform=iOS Simulator,id=$target" \
     -derivedDataPath .build/ios/DerivedData -resultBundlePath "$run/Tests.xcresult" \
-    -parallel-testing-enabled NO -collect-test-diagnostics never \
+    $parallel -collect-test-diagnostics never \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 360 -maximum-test-execution-time-allowance 600 \
     CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test || test_status=$?
 fi
@@ -106,8 +114,12 @@ summary_path, tests_path, unit_only = Path(sys.argv[1]), Path(sys.argv[2]), sys.
 data = json.loads(summary_path.read_text())
 tests = json.loads(tests_path.read_text())
 
+# Each test case once: parallel clones must neither drop nor repeat a class.
+runs = {}
 def count_cases(node):
     if node.get('nodeType') == 'Test Case':
+        case = (node.get('nodeIdentifierURL') or node.get('nodeIdentifier') or node.get('name', '')).removeprefix('test://com.apple.xcode/')
+        runs[case] = runs.get(case, 0) + 1
         return (1, 1 if node.get('result') == 'Passed' else 0)
     total = passed = 0
     for child in node.get('children', ()):
@@ -138,6 +150,9 @@ for target, minimum in expected_floors.items():
     total, passed = bundles.get(target, (0, 0))
     if passed < minimum or total != passed:
         missing_or_short.append(f'{target} (passed {passed}/{total}, need >= {minimum})')
+repeated = sorted(case for case, count in runs.items() if count > 1)
+if repeated:
+    missing_or_short.append('ran more than once: ' + ', '.join(repeated))
 
 if (data['result'] != 'Passed' or data['failedTests'] or data['skippedTests']
         or data['passedTests'] != data['totalTestCount'] or missing_or_short):

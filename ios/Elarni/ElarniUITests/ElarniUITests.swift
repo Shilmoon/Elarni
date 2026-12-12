@@ -591,7 +591,11 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(app.buttons[action].waitForExistence(timeout: 5), action)
     app.buttons[action].tap()
   }
+}
 
+// Xcode's parallel testing gives each simulator clone whole classes, so the UI tests are two classes of about
+// equal run time (about 9 minutes each on the self-hosted Mac); the helpers both use are at the end of this file.
+final class ElarniSettingsUITests: XCTestCase {
   // A server's page opens its stored Xray JSON. Typed quotes and dashes stay plain, so the JSON stays valid,
   // and Save waits for a change.
   @MainActor
@@ -1003,29 +1007,6 @@ final class ElarniUITests: XCTestCase {
   }
 
   @MainActor
-  private func settingsCategory(_ app: XCUIApplication, _ category: String) {
-    if !app.navigationBars["Settings"].exists {
-      let back = app.navigationBars.buttons["Settings"]
-      XCTAssertTrue(back.waitForExistence(timeout: 5), "Missing Settings back button before \(category)")
-      back.tap()
-    }
-    XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5), "Settings bar missing before \(category)")
-    let row = app.buttons["settingsCategory.\(category)"]
-    if !row.isHittable {
-      let list = app.collectionViews.firstMatch
-      let firstCategory = app.buttons["settingsCategory.General"]
-      let lastCategory = app.buttons["settingsCategory.Route table"]
-      for _ in 0..<4 where !row.isHittable && !lastCategory.isHittable { list.swipeUp() }
-      for _ in 0..<12 where !row.isHittable && !firstCategory.isHittable { list.swipeDown() }
-      reveal(row, in: app)
-    }
-    row.tap()
-    XCTAssertTrue(app.navigationBars[category].waitForExistence(timeout: 10), "Settings category \(category) did not open")
-    XCTAssertTrue(app.navigationBars[category].buttons["Settings"].exists, "Settings back button missing in \(category)")
-    XCTAssertTrue(app.tabBars.buttons["Settings"].isSelected, "Settings tab not selected in \(category)")
-  }
-
-  @MainActor
   private func menuChoice(_ app: XCUIApplication, _ choice: String, forward: Bool) {
     // Native menus virtualize their rows at accessibility text sizes. Use a
     // swipe instead of the press-and-hold gesture used for the server list.
@@ -1068,15 +1049,41 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(app.tabBars.buttons["Subscriptions"].isSelected)
     XCTAssertFalse(app.buttons["rail.0"].exists)
   }
+}
 
-  private func serverFilter(_ app: XCUIApplication, _ filter: String) {
+// Helpers both UI test classes use.
+private extension XCTestCase {
+  @MainActor
+  func settingsCategory(_ app: XCUIApplication, _ category: String) {
+    if !app.navigationBars["Settings"].exists {
+      let back = app.navigationBars.buttons["Settings"]
+      XCTAssertTrue(back.waitForExistence(timeout: 5), "Missing Settings back button before \(category)")
+      back.tap()
+    }
+    XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5), "Settings bar missing before \(category)")
+    let row = app.buttons["settingsCategory.\(category)"]
+    if !row.isHittable {
+      let list = app.collectionViews.firstMatch
+      let firstCategory = app.buttons["settingsCategory.General"]
+      let lastCategory = app.buttons["settingsCategory.Route table"]
+      for _ in 0..<4 where !row.isHittable && !lastCategory.isHittable { list.swipeUp() }
+      for _ in 0..<12 where !row.isHittable && !firstCategory.isHittable { list.swipeDown() }
+      reveal(row, in: app)
+    }
+    row.tap()
+    XCTAssertTrue(app.navigationBars[category].waitForExistence(timeout: 10), "Settings category \(category) did not open")
+    XCTAssertTrue(app.navigationBars[category].buttons["Settings"].exists, "Settings back button missing in \(category)")
+    XCTAssertTrue(app.tabBars.buttons["Settings"].isSelected, "Settings tab not selected in \(category)")
+  }
+
+  func serverFilter(_ app: XCUIApplication, _ filter: String) {
     let segment = app.segmentedControls.buttons[filter]
     if segment.exists { segment.tap() }
     else { app.buttons["serverFilter"].tap(); app.buttons[filter].tap() }
   }
 
   @MainActor
-  private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
+  func reveal(_ element: XCUIElement, in app: XCUIApplication) {
     let list = app.collectionViews.firstMatch
     for _ in 0..<12 where !element.isHittable {
       list.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.8))
@@ -1086,7 +1093,7 @@ final class ElarniUITests: XCTestCase {
   }
 
   @MainActor
-  private func importClipboard(_ app: XCUIApplication, text: String, importLabel: String = "Paste from clipboard") {
+  func importClipboard(_ app: XCUIApplication, text: String, importLabel: String = "Paste from clipboard") {
     let monitor = addUIInterruptionMonitor(withDescription: "Clipboard permission") { alert in
       let allow = alert.buttons["Allow Paste"]
       guard allow.exists else { return false }
@@ -1105,7 +1112,7 @@ final class ElarniUITests: XCTestCase {
   }
 
   @MainActor
-  private func assertBrandHeader(_ app: XCUIApplication) {
+  func assertBrandHeader(_ app: XCUIApplication) {
     let brand = app.images["brand"]
     XCTAssertTrue(brand.waitForExistence(timeout: 5))
     XCTAssertEqual(brand.label, "Elarni")
@@ -1120,7 +1127,7 @@ final class ElarniUITests: XCTestCase {
   }
 
   @MainActor
-  private func replace(_ field: XCUIElement, text: String) {
+  func replace(_ field: XCUIElement, text: String) {
     field.tap()
     // Clear existing text deterministically instead of relying solely on triple-tap
     // timing, which can fall back to word selection under slow CI simulators.
