@@ -3422,12 +3422,32 @@
         }
       }
     },
+    "Enter subscription URL" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ввести адрес подписки"
+          }
+        }
+      }
+    },
     "Enter the backup password above to restore." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Введите пароль резервной копии выше, чтобы восстановить."
+          }
+        }
+      }
+    },
+    "Enter the subscription link your provider gave you." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Введите ссылку на подписку, которую дал провайдер."
           }
         }
       }
@@ -7617,6 +7637,16 @@
         }
       }
     },
+    "Subscription URL" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес подписки"
+          }
+        }
+      }
+    },
     "Subscription approval" : {
       "localizations" : {
         "ru" : {
@@ -8383,6 +8413,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "В экспорте могут быть учётные данные серверов. Делитесь с теми, кому доверяете."
+          }
+        }
+      }
+    },
+    "This is not a subscription link. A link without a path is an HTTP proxy, and a server’s link goes in through Import." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Это не ссылка на подписку. Ссылка без пути — это HTTP-прокси, а ссылку на сервер добавьте через «Импорт»."
           }
         }
       }

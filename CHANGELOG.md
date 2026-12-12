@@ -18,6 +18,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Added
 
+- Enter subscription URL (Import menu, the empty Home and the empty Subscriptions page on desktop, iPhone and Android): type or paste your provider's link into a field and press Add. Only a subscription link is accepted; a link the app takes for an HTTP proxy, a server or a routing profile is refused below the field, which keeps what you typed. The clipboard is never read. `addSubscription` in headless control likewise refuses anything but a subscription link with `not_subscription_url`.
 - macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
 
 ### Fixed

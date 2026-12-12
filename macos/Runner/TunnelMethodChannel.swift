@@ -331,7 +331,7 @@ final class TunnelMethodChannel {
             } else if call.method == "addSubscription" {
               guard let url = arguments["url"] as? String else { throw SubscriptionError.invalidURL }
               var id = ""
-              try await self.commands.perform { id = try store.register(urlText: url) }
+              try await self.commands.perform { id = try store.registerSubscription(urlText: url) }
               result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             } else {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
@@ -911,6 +911,8 @@ final class TunnelMethodChannel {
           result(Self.flutterError("input_too_large"))
         } catch SubscriptionError.invalidURL {
           result(Self.flutterError("invalid_url"))
+        } catch SubscriptionError.notSubscriptionURL {
+          result(Self.flutterError("not_subscription_url"))
         } catch RunnerTunnelError.invalidState, RunnerTunnelError.bridgeLost, RunnerTunnelError.protectedRestartForbidden {
           result(Self.flutterError("connection_failed"))
         } catch RunnerTunnelError.notPrepared {

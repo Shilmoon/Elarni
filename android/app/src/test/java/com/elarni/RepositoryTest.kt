@@ -485,6 +485,15 @@ class RepositoryTest {
                 publishExisting = { error("not stored") }, refreshNew = { error("refused links download nothing") })
         }.code)
         assertTrue(refused.sources.isEmpty())
+        // Entered as a subscription's, a link the shared reader takes for a server, an HTTP proxy or a routing link adds nothing.
+        for ((text, kind) in listOf("http://203.0.113.5:8080" to "link", "vless://fixture" to "link", "happ://routing/add/e30=" to "link")) {
+            val typed = Catalog(obj("subscriptions" to JSONArray(), "profiles" to JSONArray()))
+            assertEquals(text, "not_subscription_url", assertThrows(AppFailure::class.java) {
+                Repository.importSubscription(typed, text, normalize = { obj("kind" to kind, "text" to it) }, decodeRouting = { error("not decoded") },
+                    publishExisting = { error("not stored") }, refreshNew = { error("nothing downloads") }, subscriptionOnly = true)
+            }.code)
+            assertTrue(typed.sources.isEmpty() && typed.routes.isEmpty())
+        }
     }
     @Test fun perAppTargetUnresolvedIsAOneShotNoticeWithLocalizedResource() {
         assertTrue("Localized string resource must exist", R.string.per_app_target_unresolved != 0)

@@ -733,6 +733,31 @@ class AndroidE2E {
             assertEquals(before, snapshot().sources.map { it.string("id") })
         }
     }
+    // Enter subscription URL: a typed link comes in only as a subscription, through the import's review, refresh and selection;
+    // the same link again refreshes that one; a server's link, an HTTP proxy or a routing link entered there adds nothing.
+    @Test fun e_typedSubscriptionURLAddsOnlyASubscription() {
+        HTTPFixture().use { feed ->
+            feed.body = link("Typed provider")
+            val warning = call("addSubscription", obj("url" to "  ${feed.url}\n")).getJSONObject("warning")
+            assertTrue(snapshot().sources.isEmpty())
+            approvingAll(call("approveSource", obj("token" to warning.getString("token"))))
+            val source = snapshot().sources.single(); val id = source.getString("id")
+            assertEquals(feed.url, source.string("url"))
+            assertEquals("The user's typed link selects its first server (D-6)", snapshot().nodes.single().getString("id"), snapshot().selected)
+            feed.body = link("Typed provider", 18081)
+            approvingAll(call("addSubscription", obj("url" to feed.url)))
+            assertEquals(listOf(id), snapshot().sources.map { it.string("id") })
+            assertEquals(18081, endpointPort(snapshot()))
+            val before = snapshot().data.toString()
+            val routing = "happ://routing/add/" + Base64.encodeToString(obj("Name" to "Typed routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8").toString().toByteArray(), Base64.NO_WRAP)
+            // An HTTP proxy at a root path, a server's link, a routing link and plain text.
+            for (text in listOf("http://127.0.0.1:8080", link("Typed server"), routing, "not a link"))
+                assertEquals(text.take(24), "not_subscription_url", expectFailure { call("addSubscription", obj("url" to text)) })
+            assertEquals(before, snapshot().data.toString())
+            assertTrue(snapshot().routes.isEmpty())
+        }
+    }
     @Test fun e_scheduledRefreshThatCannotApplyBacksOff() {
         HTTPFixture().use { feed ->
             feed.body = link("Provider one")

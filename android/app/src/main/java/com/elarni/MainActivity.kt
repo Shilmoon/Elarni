@@ -51,6 +51,14 @@ class InteractionModel : ViewModel() {
     var dismissEditor by mutableStateOf(false)
     var notice by mutableStateOf<String?>(null)
     var importDestination by mutableStateOf<String?>(null)
+    /** The link Enter subscription URL holds while its dialog is open, null while closed: in memory only, gone with the dialog. */
+    var subscriptionURL by mutableStateOf<String?>(null)
+    /** Set while the typed link's add runs, and the reason a refused link stays under the field: both live here beside the
+     *  link, so a dialog recreated with its activity, as after a rotation, keeps Add disabled and the reason shown. */
+    var subscriptionURLPending by mutableStateOf(false)
+    var subscriptionURLError by mutableStateOf<String?>(null)
+    /** Opens Enter subscription URL with an empty field. */
+    fun openSubscriptionURL() { subscriptionURL = ""; subscriptionURLError = null }
     var importing = false
     var importSources = emptyList<String>()
     var importRoutes = emptyList<String>()
@@ -235,10 +243,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    fun run(command: String, args: JSONObject = JSONObject(), failed: () -> Unit = {}, done: (JSONObject) -> Unit = {}) {
+    /** [failed] gets the failure, whose [AppFailure.source] names a subscription an import kept with its failed first download. */
+    fun run(command: String, args: JSONObject = JSONObject(), failed: (AppFailure?) -> Unit = {}, done: (JSONObject) -> Unit = {}) {
         // Only an approval continues an import; an import whose review vanished must not move a later save.
-        if (command !in listOf("import", "approveSource", "approveResource")) interaction.importing = false
-        if (command == "import") {
+        if (command !in listOf("import", "addSubscription", "approveSource", "approveResource")) interaction.importing = false
+        if (command == "import" || command == "addSubscription") {
             val current = Catalog(repository.state.value.catalog)
             interaction.importing = true
             interaction.importSources = sourcesSnapshot(current)
@@ -278,7 +287,7 @@ class MainActivity : ComponentActivity() {
                     }
                     // A subscription the import added whose first download failed opens with its error, Refresh and Download options.
                     (error as? AppFailure)?.source?.let { interaction.leave = "open source $it" }
-                    failed()
+                    failed(error as? AppFailure)
                 }
             }
         }

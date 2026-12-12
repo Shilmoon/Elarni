@@ -194,6 +194,7 @@ struct GettingStarted: View {
       step(1, "Get a subscription link or QR code from your provider. Elarni has no servers of its own.")
       step(2, "Add it here.")
       VStack(alignment: .leading, spacing: 8) {
+        Button("Enter subscription URL", systemImage: "link", action: actions.url)
         Button("Paste from clipboard", systemImage: "doc.on.clipboard", action: actions.paste)
         Button("Scan QR code", systemImage: "qrcode.viewfinder", action: actions.scan)
         Button("Open file", systemImage: "doc", action: actions.file)

@@ -186,10 +186,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         text: String,
         normalize: (String) -> JSONObject = { Native.call("normalizeClientInput", obj("text" to it)) },
         decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
+        subscriptionOnly: Boolean = false,
         onSubscription: ((id: String, existing: Boolean) -> JSONObject?)? = null,
     ): JSONObject? {
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
         val input = normalize(text)
+        // A link entered as a subscription's ([subscriptionOnly]) comes in only as one: a server's link, an HTTP proxy or a
+        // routing link the shared reader tells apart adds nothing.
+        if (subscriptionOnly && input.string("kind") != "subscription") throw AppFailure("not_subscription_url")
         val content = input.getString("text")
         if (decodeRouting(content) != null) { importRouting(content); return null }
         // The core tells a subscription from a proxy link, as on every platform: an http(s) URL is an HTTP proxy at

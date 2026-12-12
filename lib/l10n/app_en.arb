@@ -2930,5 +2930,11 @@
   "clearCheck": "Clear",
   "noMatchingLists": "No matching lists.",
   "recoverySelectServerFirst": "Select a server first.",
-  "autoUpdateNeedsFeed": "Set an update feed address above to turn on automatic updates."
+  "autoUpdateNeedsFeed": "Set an update feed address above to turn on automatic updates.",
+  "enterSubscriptionUrl": "Enter subscription URL",
+  "subscriptionUrlLabel": "Subscription URL",
+  "addSubscriptionAction": "Add",
+  "enterSubscriptionLink": "Enter the subscription link your provider gave you.",
+  "notSubscriptionLink": "This is not a subscription link. A link without a path is an HTTP proxy, and a server's link goes in through Import.",
+  "invalidSubscriptionUrl": "This is not a valid link. Use the https:// or http:// address your provider gave you."
 }

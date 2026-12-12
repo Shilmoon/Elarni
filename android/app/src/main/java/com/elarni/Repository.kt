@@ -188,11 +188,12 @@ class Repository(private val app: ElarniApplication) {
             decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
             publishExisting: (String) -> JSONObject,
             refreshNew: (String) -> JSONObject?,
+            subscriptionOnly: Boolean = false,
         ): Pair<JSONObject?, JSONObject?> {
             var published: JSONObject? = null
-            val warning = candidate.importText(text, normalize = normalize, decodeRouting = decodeRouting) { subId, existing ->
+            val warning = candidate.importText(text, normalize = normalize, decodeRouting = decodeRouting, subscriptionOnly = subscriptionOnly, onSubscription = { subId, existing ->
                 if (existing) { published = publishExisting(subId); null } else refreshNew(subId)
-            }
+            })
             return published to warning
         }
         internal fun annotateRefresh(result: JSONObject, before: Catalog, after: Catalog, uid: (String) -> Int? = { null }): JSONObject = result.apply {
@@ -1187,9 +1188,10 @@ class Repository(private val app: ElarniApplication) {
         // A delete or hide gave the apps routed through its servers the routing rules ([apply]).
         var targetsMoved = false
         when (command) {
-            "import" -> {
+            // "addSubscription" is a link entered as a subscription's, which comes in only as one.
+            "import", "addSubscription" -> {
                 val (published, importWarning) = importSubscription(
-                    candidate, args.getString("text"),
+                    candidate, args.getString(if (command == "import") "text" else "url"), subscriptionOnly = command == "addSubscription",
                     publishExisting = { subId -> publishRefresh(subId, candidate, generation, manual = true, explicitImport = true) { candidate.refresh(subId, explicitImport = true) } },
                     // A new subscription whose first download fails stays, with its link alone ([recordingFailure]).
                     refreshNew = { subId ->

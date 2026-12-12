@@ -7,6 +7,7 @@ struct ContentView: View {
   @State private var camera = false
   @State private var scannedText: String?
   @State private var file = false
+  @State private var enteringURL = false
   @State private var readingClipboard = false
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   var body: some View {
@@ -25,8 +26,8 @@ struct ContentView: View {
   private var tabView: some View {
     @Bindable var model = model
     return TabView(selection: $model.selectedTab) {
-      NavigationStack { HomeView(importActions: ImportActions(paste: importClipboard, scan: { camera = true }, file: { file = true })).toolbar { importToolbar; brandToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Home", systemImage: "house") }.tag(0)
-      NavigationStack { SubscriptionsView().toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Subscriptions", systemImage: "tray.full") }.tag(2)
+      NavigationStack { HomeView(importActions: ImportActions(url: { enteringURL = true }, paste: importClipboard, scan: { camera = true }, file: { file = true })).toolbar { importToolbar; brandToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Home", systemImage: "house") }.tag(0)
+      NavigationStack { SubscriptionsView(enterURL: { enteringURL = true }).toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Subscriptions", systemImage: "tray.full") }.tag(2)
       NavigationStack { RoutingView().toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Routing", systemImage: "arrow.triangle.branch") }.tag(3)
       NavigationStack { SettingsView() }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Settings", systemImage: "gearshape") }.tag(4)
     }
@@ -56,6 +57,7 @@ struct ContentView: View {
     .sheet(isPresented: $camera, onDismiss: {
       if let scannedText { self.scannedText = nil; importText(scannedText) }
     }) { QRScannerView { scannedText = $0; camera = false } }
+    .sheet(isPresented: $enteringURL) { SubscriptionURLSheet() }
     .fileImporter(isPresented: $file, allowedContentTypes: [.text, .json, .data]) { result in
       do { importText(try IOSImport.readText(result.get())) } catch { model.show(error) }
     }
@@ -63,6 +65,7 @@ struct ContentView: View {
   @ToolbarContentBuilder private var importToolbar: some ToolbarContent {
     ToolbarItem(placement: .topBarTrailing) {
       Menu {
+        Button("Enter subscription URL", systemImage: "link") { enteringURL = true }
         Button("Paste from clipboard", systemImage: "doc.on.clipboard", action: importClipboard)
         Button("Open file", systemImage: "doc") { file = true }
         Button("Scan QR code", systemImage: "qrcode.viewfinder") { camera = true }
@@ -96,6 +99,61 @@ struct ContentView: View {
   }
 }
 
+/// Enter subscription URL: one link the user types or pastes into the field, added only by Add. A refused link stays
+/// with the reason under it. The sheet never reads or writes the clipboard, and the link goes when it closes.
+private struct SubscriptionURLSheet: View {
+  @Environment(IOSAppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+  @State private var link = ""
+  @State private var problem: String?
+  // One add at a time; the sheet stays until the link is stored or refused.
+  @State private var pending = false
+  @FocusState private var focused: Bool
+  private var trimmed: String { link.trimmingCharacters(in: .whitespacesAndNewlines) }
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          TextField("Subscription URL", text: $link, prompt: Text(verbatim: "https://"))
+            .keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+            .submitLabel(.done).onSubmit(add).focused($focused).disabled(pending)
+            .accessibilityIdentifier("subscriptionURL.field")
+        } footer: {
+          if let problem { Text(problem).foregroundStyle(.red).accessibilityIdentifier("subscriptionURL.error") }
+          else { Text("Enter the subscription link your provider gave you.") }
+        }
+      }
+      .onChange(of: link) { problem = nil }
+      .navigationTitle("Enter subscription URL").navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(pending) }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Add", action: add).disabled(pending || trimmed.isEmpty).accessibilityIdentifier("subscriptionURL.add")
+        }
+      }
+    }
+    .interactiveDismissDisabled(pending)
+    .onAppear { focused = true }
+  }
+  private func add() {
+    let text = trimmed
+    guard !pending, !text.isEmpty else { return }
+    pending = true
+    Task {
+      _ = await model.perform {
+        let id: String
+        do { id = try model.addSubscription(text) } catch { problem = model.describe(error); return }
+        // Stored: the first download runs as an import's, and its failure shows as one does.
+        link = ""
+        dismiss()
+        try await model.downloadImported(id)
+        model.reload()
+      }
+      pending = false
+    }
+  }
+}
+
 /// The tabs of an iPhone on its side, at the leading edge.
 private struct TabRail: View {
   @Environment(IOSAppModel.self) private var model
@@ -124,8 +182,9 @@ private struct TabRail: View {
   }
 }
 
-/// Import's three sources, which an empty Home offers as its second step.
+/// Import's sources, which an empty Home offers as its second step.
 struct ImportActions {
+  var url: () -> Void = {}
   var paste: () -> Void = {}
   var scan: () -> Void = {}
   var file: () -> Void = {}

@@ -755,16 +755,28 @@ final class IOSAppModel {
         .compactMap { $0["id"] as? String }.first { !known.contains($0) } ?? routingViewedID
       selectedTab = 3
     } else {
-      let id = try await store.registerProfiles(content)
-      // The user's import selects its first tunnel server when none is selected (D-6).
-      try await refresh(id, explicitImport: true)
-      if store.selectedNodeID() == nil,
-         let source = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == id }),
-         let first = (source["nodes"] as? [[String: Any]])?.first(where: { $0["format"] as? String != "telegram" }),
-         let node = first["id"] as? String { try store.commitSelection(nodeID: node) }
-      selectedTab = 0
+      try await downloadImported(try await store.registerProfiles(content))
     }
     reload()
+  }
+
+  /// Enter subscription URL: what the user typed comes in as a subscription only, never as a server, an HTTP proxy or a
+  /// routing profile. A refused link throws before anything is stored; the first download is `downloadImported`'s.
+  func addSubscription(_ text: String) throws -> String {
+    let id = try catalog().registerSubscription(urlText: text)
+    reload()
+    return id
+  }
+
+  /// The first download of what the user imported or added, which selects its first tunnel server when none is (D-6).
+  func downloadImported(_ id: String) async throws {
+    let store = try catalog()
+    try await refresh(id, explicitImport: true)
+    if store.selectedNodeID() == nil,
+       let source = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == id }),
+       let first = (source["nodes"] as? [[String: Any]])?.first(where: { $0["format"] as? String != "telegram" }),
+       let node = first["id"] as? String { try store.commitSelection(nodeID: node) }
+    selectedTab = 0
   }
 
   func refresh(_ id: String, challenge: String? = nil, format: String? = nil, explicitImport: Bool = false, interactive: Bool = true) async throws {
@@ -2779,7 +2791,7 @@ final class IOSAppModel {
     }
   }
 
-  private func describe(_ error: Error) -> String {
+  func describe(_ error: Error) -> String {
     if let failure = error as? StorageFailure {
       return failure.resettable
         ? String(localized: "Elarni’s saved data on this device can no longer be read. Reset Elarni in Settings › Backup and repair, then restore a backup or add your subscriptions again.")
@@ -2789,6 +2801,7 @@ final class IOSAppModel {
       switch error {
       case .keychainFailure: return String(localized: "Secure storage is unavailable. Use a correctly signed build and reopen the app.")
       case .invalidURL: return String(localized: "The subscription address or download options are invalid. Check the URL and provider-supported formats.")
+      case .notSubscriptionURL: return String(localized: "This is not a subscription link. A link without a path is an HTTP proxy, and a server’s link goes in through Import.")
       case .invalidFeed, .noSupportedNodes, .incompatibleProfile: return String(localized: "No supported server configuration was found. Check the link or file format and try again.")
       case .unencryptedServer: return String(localized: "This server has no encryption: no TLS, REALITY or VLESS encryption. Elarni accepts such a server only on a private network.")
       case .hwidRequired: return String(localized: "This provider requires device registration. Open your provider account or contact support.")

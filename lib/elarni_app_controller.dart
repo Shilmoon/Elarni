@@ -1685,14 +1685,20 @@ extension _HomeController on _ElarniHomeState {
     if (_busy) return;
     // Before the clipboard is read or a file is asked for.
     if (!await _leaveRoutingView() || !mounted || _busy) return;
+    var previousSubscriptions = {
+      for (final group in _subscriptions.subscriptions) group.id,
+    };
+    // A typed subscription link is added by its dialog; what that returned
+    // goes on as any import's result does.
+    final typed = source == 'url' ? await _enterSubscriptionUrl() : null;
+    if (!mounted || (source == 'url' && typed == null)) return;
+    if (typed != null) previousSubscriptions = typed.before;
     _set(() {
       _busy = _importing = true;
       _message = null;
     });
-    final previousSubscriptions = {
-      for (final group in _subscriptions.subscriptions) group.id,
-    };
     try {
+      if (typed?.error case final error?) throw error;
       final clipboard = source == 'clipboard'
           ? (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim()
           : null;
@@ -1701,10 +1707,12 @@ extension _HomeController on _ElarniHomeState {
         _set(() => _message = l10n.clipboardEmpty);
         return;
       }
-      final result = await widget.tunnelControl.importClientProfiles(
-        source: source == 'clipboard' ? 'text' : source,
-        content: clipboard,
-      );
+      final result =
+          typed?.result ??
+          await widget.tunnelControl.importClientProfiles(
+            source: source == 'clipboard' ? 'text' : source,
+            content: clipboard,
+          );
       if (await _applySubscriptionOperation(result)) {
         await _refreshRouting();
         // An import lands on Home, even when it brings a routing profile; an
@@ -1724,31 +1732,106 @@ extension _HomeController on _ElarniHomeState {
         final added = _subscriptions.subscriptions.any(
           (group) => !previousSubscriptions.contains(group.id),
         );
-        final message = switch (error) {
-          // The provider sent what Elarni cannot read: no network problem.
-          PlatformException(code: 'unencrypted_server') when added =>
-            l10n.subscriptionAddedUnencrypted,
-          PlatformException(code: 'unsupported_profile') when added =>
-            l10n.subscriptionAddedUnreadable,
-          _ when added => l10n.subscriptionAddedFirstDownloadFailed,
-          PlatformException(code: 'unsupported_profile') =>
-            l10n.unsupportedProfileTryJson,
-          PlatformException(code: 'unencrypted_server') =>
-            l10n.unencryptedServer,
-          PlatformException(code: 'catalog_limit') => l10n.catalogLimit,
-          PlatformException(code: 'no_selected_subscription') =>
-            l10n.selectServerFirstRoutingLink,
-          PlatformException(code: 'import_too_large' || 'input_too_large') =>
-            l10n.importFileTooLarge,
-          PlatformException(code: 'invalid_qr_image') => l10n.noQrCodeInImage,
-          _ => l10n.couldNotImport,
-        };
-        _set(() => _message = message);
+        _set(() => _message = _importFailure(error, added: added));
       }
     } finally {
       if (mounted) _set(() => _busy = _importing = false);
     }
   }
+
+  /// Enter subscription URL: adds the link the user types as a subscription
+  /// only, never as a server, an HTTP proxy or a routing profile. Null when the
+  /// user cancels; otherwise what adding it returned, or the error of a first
+  /// download that failed after the subscription was kept, with the
+  /// subscriptions stored [before] that add. A link refused with nothing added
+  /// shows in the dialog, which keeps it.
+  Future<
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+  >
+  _enterSubscriptionUrl() async {
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+    outcome;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => SubscriptionUrlDialog(
+        onSubmit: (url) async {
+          _set(() {
+            _busy = _importing = true;
+            _message = null;
+          });
+          try {
+            // What is stored as this add starts: a subscription added while
+            // the dialog was open is not the typed link's.
+            await _refreshSubscriptions();
+            if (!mounted) return null;
+            final before = {
+              for (final group in _subscriptions.subscriptions) group.id,
+            };
+            try {
+              outcome = (
+                result: await widget.tunnelControl.addSubscription(url),
+                error: null,
+                before: before,
+              );
+              return null;
+            } on Object catch (error) {
+              // Only a link the shared reader calls no subscription is
+              // refused before anything is stored; any other failure may come
+              // from the first download of a subscription that was kept.
+              if (error case PlatformException(code: 'not_subscription_url')) {
+                return l10n.notSubscriptionLink;
+              }
+              if (!mounted) return null;
+              await _refreshSubscriptions();
+              if (!mounted) return null;
+              if (_subscriptions.subscriptions.any(
+                (group) => !before.contains(group.id),
+              )) {
+                outcome = (result: null, error: error, before: before);
+                return null;
+              }
+              return switch (error) {
+                PlatformException(
+                  code:
+                      'invalid_url' ||
+                      'invalid_input' ||
+                      'invalid_feed' ||
+                      'invalid_target',
+                ) =>
+                  l10n.invalidSubscriptionUrl,
+                _ => _importFailure(error, added: false),
+              };
+            }
+          } finally {
+            if (mounted) _set(() => _busy = _importing = false);
+          }
+        },
+      ),
+    );
+    return outcome;
+  }
+
+  /// What a failed import says; [added] when it kept a new subscription.
+  String _importFailure(Object error, {required bool added}) =>
+      switch (error) {
+      // The provider sent what Elarni cannot read: no network problem.
+      PlatformException(code: 'unencrypted_server') when added =>
+        l10n.subscriptionAddedUnencrypted,
+      PlatformException(code: 'unsupported_profile') when added =>
+        l10n.subscriptionAddedUnreadable,
+      _ when added => l10n.subscriptionAddedFirstDownloadFailed,
+      PlatformException(code: 'unsupported_profile') =>
+        l10n.unsupportedProfileTryJson,
+      PlatformException(code: 'unencrypted_server') =>
+        l10n.unencryptedServer,
+      PlatformException(code: 'catalog_limit') => l10n.catalogLimit,
+      PlatformException(code: 'no_selected_subscription') =>
+        l10n.selectServerFirstRoutingLink,
+      PlatformException(code: 'import_too_large' || 'input_too_large') =>
+        l10n.importFileTooLarge,
+      PlatformException(code: 'invalid_qr_image') => l10n.noQrCodeInImage,
+      _ => l10n.couldNotImport,
+    };
 
   Future<void> _openTelegram(String id) async {
     try {
