@@ -1307,6 +1307,8 @@ class AndroidUIE2E {
         assertEquals(obj(first to "block", second to "proxy:socks5://127.0.0.1:1080").toString(), snapshot().settings.getJSONObject("perAppTargets").toString())
         // Only listed apps sends the other apps directly; an app that goes back to the mode's target keeps no entry.
         click("Per-app routing")
+        // The reopened editor reads the installed apps again: the mode and other-apps rows come before the listed apps' rows.
+        ui.waitUntil(10_000) { ui.onAllNodesWithText("Listed apps · 2").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithTag("per-app-mode:proxyOnly").performClick()
         list.performScrollToNode(hasTestTag("per-app-other-apps"))
         ui.onNode(hasText("Direct") and hasAnyAncestor(hasTestTag("per-app-other-apps"))).assertExists()
