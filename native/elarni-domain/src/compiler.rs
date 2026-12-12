@@ -793,24 +793,37 @@ pub(crate) const CUSTOM_DNS_FIELDS: [&str; 9] = [
 ];
 
 /// Custom DNS read as a routing profile's DNS fields are, with their defaults and checks. It holds
-/// DNS fields only, and its sites name no geodata list: no profile's files stand behind them.
+/// DNS fields only, and neither its sites nor its fixed names refer to a geodata list: no profile's
+/// files stand behind them. A fixed name is checked as Xray reads a site rule.
 pub(crate) fn custom_dns_route_model(
     custom: &Value,
 ) -> Result<crate::model::RouteModel, CompileError> {
     let fields = custom.as_object().ok_or(CompileError::InvalidDns)?;
-    let lists = |site: &Value| {
-        site.as_str().is_some_and(|site| {
-            let site = site.to_ascii_lowercase();
-            site.starts_with("geosite:") || site.starts_with("ext:")
-        })
+    let geodata = |site: &str| {
+        let site = site.trim_start_matches('!').to_ascii_lowercase();
+        [
+            "geosite:",
+            "geoip:",
+            "ext:",
+            "ext-ip:",
+            "ext-site:",
+            "ext-domain:",
+        ]
+        .iter()
+        .any(|prefix| site.starts_with(prefix))
     };
+    let site = |site: &str| geodata(site) || unreadable_geodata(site) || invalid_regexp(site);
     if fields
         .keys()
         .any(|key| !CUSTOM_DNS_FIELDS.contains(&key.as_str()))
         || fields
             .get("DomesticDNSDomains")
             .and_then(Value::as_array)
-            .is_some_and(|sites| sites.iter().any(lists))
+            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+        || fields
+            .get("DnsHosts")
+            .and_then(Value::as_object)
+            .is_some_and(|hosts| hosts.keys().any(|name| site(name)))
     {
         return Err(CompileError::InvalidDns);
     }
@@ -818,6 +831,28 @@ pub(crate) fn custom_dns_route_model(
         .map_err(|_| CompileError::InvalidDns)?
         .to_route_model()
         .map_err(|_| CompileError::InvalidDns)
+}
+
+/// Custom DNS checked as the tunnel reads it before it is saved: a config is compiled with it, as
+/// [`validate_routing_model`] does for a profile, so whatever the compiler refuses is refused here.
+pub(crate) fn validate_custom_dns(custom: &Value) -> Result<(), CompileError> {
+    let runtime = RuntimeOptions {
+        profile_dns_mode: crate::model::ProfileDnsMode::Custom,
+        custom_dns: Some(custom.clone()),
+        ..RuntimeOptions::default()
+    };
+    // Its own route model stands in for a profile's: Custom's resolvers replace its DNS anyway.
+    let routes = custom_dns_route_model(custom)?;
+    compile_owned_config(
+        json!({"protocol": "blackhole", "settings": {}}),
+        &routes,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &runtime,
+    )
+    .map(|_| ())
+    .map_err(|_| CompileError::InvalidDns)
 }
 
 /// The resolvers of Custom DNS while it is chosen; `None` for any other choice, and for Custom

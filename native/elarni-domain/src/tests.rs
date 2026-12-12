@@ -2225,21 +2225,52 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
     let (status, response) = check(valid.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
     assert_eq!(response.unwrap()["customDns"], valid);
+    // Each refusal changes one field of the valid payload, so nothing else could be why.
+    let with = |changes: Value| {
+        let mut custom = valid.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            custom[key] = value.clone();
+        }
+        custom
+    };
     for invalid in [
         // Each resolver needs its address, as a routing profile's does.
         json!({}),
-        json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "not a url"}),
-        json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "dns.example"}),
-        json!({"DnsHosts": {"nas.home": "not an address"}}),
-        json!({"DomesticDNSDomains": ["geosite:cn"]}),
-        json!({"DomesticDNSDomains": ["EXT:custom.dat:cn"]}),
-        json!({"DirectSites": ["domain:example.cn"]}),
+        with(json!({"RemoteDNSDomain": "not a url"})),
+        with(json!({"DomesticDNSIP": "dns.example"})),
+        with(json!({"DnsHosts": {"nas.home": "not an address"}})),
+        // Everything the compiler refuses: a broken pattern, a dotless rule with a dot, a DoH URL
+        // with a fragment, a fixed address against a bootstrap one, one host with two bootstraps.
+        with(json!({"DomesticDNSDomains": ["regexp:["]})),
+        with(json!({"DomesticDNSDomains": ["dotless:a.b"]})),
+        with(json!({"RemoteDNSDomain": "https://dns.example/dns-query#part"})),
+        with(json!({"DnsHosts": {"dns.example": "192.0.2.99"}})),
+        with(
+            json!({"DomesticDNSType": "DoH", "DomesticDNSDomain": "https://dns.example/dns-query", "DomesticDNSIP": "192.0.2.99"}),
+        ),
+        // No profile's geodata files stand behind Custom DNS, in its sites or its fixed names.
+        with(json!({"DomesticDNSDomains": ["geosite:cn"]})),
+        with(json!({"DomesticDNSDomains": ["EXT:custom.dat:cn"]})),
+        with(json!({"DomesticDNSDomains": ["ext-site:missing.dat:test"]})),
+        with(json!({"DomesticDNSDomains": ["Ext-Domain:missing.dat:test"]})),
+        with(json!({"DomesticDNSDomains": ["!geosite:cn"]})),
+        with(json!({"DnsHosts": {"geosite:": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"geosite:cn": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"ext:custom.dat:cn": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"regexp:[": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"dotless:a.b": "192.0.2.1"}})),
+        with(json!({"DirectSites": ["domain:example.cn"]})),
         json!(["RemoteDNSIP"]),
     ] {
         let (status, response) = check(invalid.clone());
         assert_eq!(status, ELARNI_STATUS_PARSE_ERROR, "{invalid}");
         assert_eq!(response.unwrap()["code"], "invalidDns", "{invalid}");
     }
+    // Fixed names that are patterns still pass when the tunnel reads them.
+    let patterns = with(
+        json!({"DnsHosts": {"domain:nas.home": "192.0.2.10", "regexp:^nas[0-9]+\\.home$": "192.0.2.11"}}),
+    );
+    assert_eq!(check(patterns.clone()).0, ELARNI_STATUS_OK, "{patterns}");
     let unknown = json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": {}, "other": 1}});
     assert_eq!(
         handle.request(unknown.to_string().as_bytes()).0,

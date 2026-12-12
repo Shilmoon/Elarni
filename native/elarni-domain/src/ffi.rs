@@ -450,7 +450,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 }
             };
             // Settings > DNS checks Custom DNS here before it is saved, as the tunnel reads it.
-            match crate::compiler::custom_dns_route_model(&payload.custom_dns) {
+            match crate::compiler::validate_custom_dns(&payload.custom_dns) {
                 Ok(_) => (
                     ELARNI_STATUS_OK,
                     json!({"schemaVersion": 1, "customDns": payload.custom_dns}),
