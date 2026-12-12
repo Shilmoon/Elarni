@@ -46,8 +46,32 @@ struct AcceptanceNetworkChecks {
       if peers.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
     }
     guard peers == [host], try await query.arrivals(of: UUID().uuidString).isEmpty else { throw ProbeFailure.response }
+    // A stream the responder closes without an answer is a transport failure, not a malformed answer.
+    let closed = try AcceptanceSocket(host: host, port: tcp)
+    defer { closed.close() }
+    try await closed.open()
+    do {
+      _ = try await closed.arrivals(of: "no nonce")
+      throw ProbeFailure.response
+    } catch ProbeFailure.transport { }
+    if host == "127.0.0.1" {
+      // The listener probe: the responder's port accepts; a port whose only socket was just closed refuses.
+      let held = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+      var address = sockaddr_in()
+      var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+      address.sin_family = sa_family_t(AF_INET)
+      address.sin_addr.s_addr = inet_addr("127.0.0.1")
+      let bound = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.bind(held, $0, length) == 0 && getsockname(held, $0, &length) == 0
+        }
+      }
+      Darwin.close(held)
+      guard bound, try AcceptanceSocket.listening(tcp),
+            try !AcceptanceSocket.listening(UInt16(bigEndian: address.sin_port)) else { throw ProbeFailure.response }
+    }
     guard await AcceptanceSocket.resolves("localhost", family: AF_INET) else { throw ProbeFailure.response }
     print("Swift network oracle: TCP/UDP round trips, retained stream, wrong egress, replaced stream, closed socket, " +
-          "one-way arrival, resolver passed")
+          "one-way arrival, unanswered stream, listener probe, resolver passed")
   }
 }

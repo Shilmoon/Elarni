@@ -116,7 +116,8 @@ final class AcceptanceSocket: @unchecked Sendable {
   func exchange(egress: [String], connectionID: String? = nil) async throws -> ProbeObservation {
     let nonce = UUID().uuidString
     try await send(nonce)
-    guard let value = try? JSONDecoder().decode(ProbeObservation.self, from: try await reply()) else {
+    let data = try await reply() // An answer that never came is a transport failure, not a malformed one.
+    guard let value = try? JSONDecoder().decode(ProbeObservation.self, from: data) else {
       throw ProbeFailure.response
     }
     try value.check(nonce: nonce, egress: egress, connection: connectionID)
@@ -136,7 +137,8 @@ final class AcceptanceSocket: @unchecked Sendable {
   func arrivals(of nonce: String) async throws -> [String] {
     struct Arrivals: Decodable { let nonce: String; let peers: [String] }
     try await send("seen " + nonce)
-    guard let value = try? JSONDecoder().decode(Arrivals.self, from: try await reply()),
+    let data = try await reply()
+    guard let value = try? JSONDecoder().decode(Arrivals.self, from: data),
           value.nonce == nonce else { throw ProbeFailure.response }
     return value.peers
   }
@@ -160,6 +162,26 @@ final class AcceptanceSocket: @unchecked Sendable {
       if datagram || received.last == 10 { return received }
     }
     throw ProbeFailure.response
+  }
+
+  /// Whether a TCP listener on 127.0.0.1 accepts on `port`, as the core's local proxy does until the core
+  /// stops. A refusal is immediate; any other error is neither answer.
+  static func listening(_ port: UInt16) throws -> Bool {
+    let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { throw ProbeFailure.transport }
+    defer { Darwin.close(descriptor) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = port.bigEndian
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let status = withUnsafePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    guard status == 0 || errno == ECONNREFUSED else { throw ProbeFailure.transport }
+    return status == 0
   }
 
   /// Whether the system resolver answers `host` with an address of `family` within `seconds`.

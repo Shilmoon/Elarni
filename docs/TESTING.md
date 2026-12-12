@@ -143,6 +143,8 @@ rules of either platform change.
   ports that the fixture's routing profile sends Direct (`DirectIp`) while `ipv4`/`ipv6` stay
   proxied. The case asks each responder (`seen <nonce>` on its TCP port) whether a datagram sent
   while traffic was blocked arrived, and prints what Standard does not cover as `RECORD` lines.
+  The wildcard DNS zones must also resolve with no tunnel up: the case reads a failed lookup during
+  the failure as a query that met no resolver. It does not see a query whose answer was lost.
 - Android: `scripts/check-android`, see [android/README.md](../android/README.md).
 - iOS: `scripts/check-ios <simulator-udid>`, see [ios/README.md](../ios/README.md).
 - Sleep and idle cost: with Elarni connected, `python scripts/measure-wake`

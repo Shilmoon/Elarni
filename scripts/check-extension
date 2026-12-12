@@ -57,11 +57,12 @@ def validate_fixture(path, full, direct_routed=False):
     require(url.scheme in ("http", "https") and url.hostname and not url.username and
             not url.password and not url.fragment and not url.query and
             (url.port is None or 1 <= url.port <= 65535), "invalid credential-free probe URL")
-    if full:
-        net = value.get("network")
+    net = value.get("network")
+    # The standard case also needs a responder pair that the fixture's routing profile sends Direct. A
+    # fixture that names one has its network checked in every run, a lifecycle-only one too.
+    routed = ("directRoutedIPv4", "directRoutedIPv6")
+    if full or isinstance(net, dict) and any(key in net for key in routed):
         require(isinstance(net, dict), "full/case run requires network fixture")
-        # The standard case also needs a responder pair that the fixture's routing profile sends Direct.
-        routed = ("directRoutedIPv4", "directRoutedIPv6")
         require(not direct_routed or all(key in net for key in routed),
                 "the standard-protection case requires network.directRoutedIPv4 and directRoutedIPv6")
         extra = tuple(zip(routed, (4, 6))) if any(key in net for key in routed) else ()

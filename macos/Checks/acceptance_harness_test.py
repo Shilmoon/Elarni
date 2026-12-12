@@ -78,6 +78,14 @@ class RunnerChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "directRoutedIPv4"):
                 runner.main(["--validate-fixture", str(path), "--case", "standard-protection"])
 
+    def test_a_lifecycle_run_checks_a_direct_routed_pair_that_is_present(self):
+        routed = copy.deepcopy(FIXTURE)
+        routed["network"].update(directRoutedIPv4="192.0.2.5", directRoutedIPv6="2001:db8::5")
+        self.assertEqual(self.validate(routed, full=False), routed)
+        routed["network"]["directRoutedIPv4"] = "not-an-ip"
+        with self.assertRaises(ValueError):
+            self.validate(routed, full=False)
+
     def test_reject_credentials_and_duplicate_nodes(self):
         for key, value in [("probeURL", "https://user:secret@example/check"), ("nodeIDs", ["same", "same"])]:
             fixture = copy.deepcopy(FIXTURE)
@@ -192,6 +200,20 @@ class ResponderChecks(unittest.TestCase):
                 for nonce, peers in ((sent, ["127.0.0.1"]), (missing, [])):
                     stream.sendall(b"seen " + nonce.encode() + b"\n")
                     self.assertEqual(json.loads(reader.readline(4096)), {"nonce": nonce, "peers": peers})
+
+    def test_the_oldest_udp_arrival_is_forgotten_first(self):
+        # The installed case trusts "not seen" only while an older, answered nonce is still listed.
+        with servers("127.0.0.1") as (_, tcp, udp):
+            nonces = [str(uuid.uuid4()) for _ in range(4098)]
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                datagram.settimeout(3)
+                for nonce in nonces:
+                    datagram.sendto(nonce.encode() + b"\n", udp.server_address)
+                    datagram.recvfrom(4096)
+            with socket.create_connection(tcp.server_address, timeout=3) as stream, stream.makefile("rb") as reader:
+                for nonce, peers in ((nonces[1], []), (nonces[2], ["127.0.0.1"]), (nonces[-1], ["127.0.0.1"])):
+                    stream.sendall(b"seen " + nonce.encode() + b"\n")
+                    self.assertEqual(json.loads(reader.readline(4096))["peers"], peers)
 
     def test_swift_oracle_real_tcp_udp_ipv4_ipv6(self):
         executable = os.environ.get("ELARNI_ACCEPTANCE_PROBE_CHECK")

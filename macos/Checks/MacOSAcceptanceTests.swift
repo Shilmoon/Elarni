@@ -44,14 +44,20 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
     do { try await socket.open(); return socket } catch { socket.close(); throw error }
   }
 
-  private func flows(_ network: AcceptanceNetwork, hosts: [String]? = nil, egress: [String]) async throws {
+  /// Returns the datagrams that were answered, which each host's responder now lists.
+  @discardableResult
+  private func flows(_ network: AcceptanceNetwork, hosts: [String]? = nil,
+                     egress: [String]) async throws -> [(host: String, nonce: String)] {
+    var answered: [(host: String, nonce: String)] = []
     for host in hosts ?? [network.ipv4, network.ipv6] {
       for udp in [false, true] {
         let stream = try await socket(network, host: host, udp: udp)
         defer { stream.close() }
-        _ = try await stream.exchange(egress: egress)
+        let seen = try await stream.exchange(egress: egress)
+        if udp { answered.append((host, seen.nonce)) }
       }
     }
+    return answered
   }
 
   private func dns(_ network: AcceptanceNetwork, egress: [String]) async throws {
@@ -86,16 +92,19 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
     }
   }
 
-  /// Stops the running core as a core that fails by itself; the receipt confirms the stop was seen.
+  /// Stops the running core as one that fails by itself. The receipt only says the provider failed (heldFailure).
   private func stopCore(_ node: String, owner: [String: Any]) async throws {
     let id = try await fault("coreExit", node: node, owner: owner, code: nil)
     try await receipt(id, outcome: "coreExited", points: ["coreExit"], owner: owner)
   }
 
-  /// For `seconds`, the OS, the provider and the channel each say the stopped core is held failed.
-  private func heldFailure(_ owner: [String: Any], seconds: Double) async throws {
+  /// For `seconds`, the core's local proxy on `port` refuses (a receipt also comes for a core in an unknown
+  /// state), and the OS, the provider and the channel each say the stopped core is held failed.
+  private func heldFailure(_ owner: [String: Any], port: UInt16, seconds: Double) async throws {
     let deadline = Date().addingTimeInterval(seconds)
     repeat {
+      let listens = try AcceptanceSocket.listening(port)
+      try require(!listens, "the core still listens: its stop is not confirmed")
       let profiles = try await NETunnelProviderManager.loadAllFromPreferences()
       try require(profiles.count == 1 && profiles[0].connection.status == .reasserting,
         "OS: a held failure must keep the tunnel up, reasserting")
@@ -131,6 +140,13 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
     return sent
   }
 
+  /// Host routes outside the tunnel's interface, each as "destination interface".
+  private func hostRoutes() async throws -> Set<String> {
+    let rows = ((try await call("routeTable"))["table"] as? String ?? "").split(separator: "\n")
+      .map { $0.split(separator: " ") }.filter { $0.count >= 4 && $0[2].contains("H") && !$0[3].hasPrefix("utun") }
+    return Set(rows.map { String($0[0]) + " " + String($0[3]) })
+  }
+
   /// Which OS states a server switch passed through, and whether it kept the provider. Printed only.
   private func switchStates(to node: String, owner: [String: Any]) async throws -> String {
     let watcher = Task { @MainActor () -> Set<String> in
@@ -143,6 +159,7 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
       }
       return seen
     }
+    defer { watcher.cancel() }
     _ = try await call("selectNode", ["id": node])
     let after = try await waitFor("runtimeMetrics", key: "state", value: "connected")
     watcher.cancel()
@@ -441,7 +458,15 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
       let direct = try XCTUnwrap(net.directRouted, "this case needs network.directRoutedIPv4/IPv6 routed Direct")
       let proxied = net.nodeEgress[original]!
       var datagrams: [(host: String, nonce: String)] = []
-      for xray in [false, true] {
+      var answered: [(host: String, nonce: String)] = []
+      // With no tunnel up these zones resolve: an answer that leaks around a failed tunnel would be seen.
+      let zones = [(net.dnsIPv4Suffix, AF_INET), (net.dnsIPv6Suffix, AF_INET6)]
+      for (suffix, family) in zones {
+        let resolved = await AcceptanceSocket.resolves(UUID().uuidString.lowercased() + "." + suffix, family: family)
+        try require(resolved, "the fixture's DNS zones must resolve without the tunnel")
+      }
+      // Xray first: its hold must not rest on a restart budget that the native backend has spent.
+      for xray in [true, false] {
         let label = xray ? "xrayTun" : "nativeTun2Proxy"
         func record(_ text: String) { print("RECORD standard \(label): " + text) }
         _ = try await call("updateTunnelSettings", ["includeAllNetworks": false, "protectOnFailure": true,
@@ -449,10 +474,13 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
         let standard = try await call("tunnelSettings")
         try require(standard["includeAllNetworks"] as? Bool == false && standard["protectOnFailure"] as? Bool == true,
           "the channel did not select Standard")
+        let port = try XCTUnwrap(UInt16(exactly: standard["socksPort"] as? Int ?? 0))
+        let outside = try await hostRoutes()
         var owner = try await start(xray: xray)
-        try await flows(net, egress: proxied)
-        try await flows(net, hosts: direct, egress: net.directEgress)
+        answered += try await flows(net, egress: proxied)
+        answered += try await flows(net, hosts: direct, egress: net.directEgress)
         try await dns(net, egress: proxied)
+        let added = try await hostRoutes().subtracting(outside)
         // Recovery off: the app restarts a stopped core live behind the kept routes, twice in ten minutes.
         for _ in 0..<(xray ? 0 : CoreRestartBudget.limit) {
           try await stopCore(candidate, owner: owner)
@@ -473,23 +501,27 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
         defer { established.close() }
         let flow = try await established.exchange(egress: proxied)
         // Held: Xray's TUN has no live restart; the native backend has spent its restart budget.
+        let listens = try AcceptanceSocket.listening(port)
+        try require(listens, "the running core's local proxy must accept")
         try await stopCore(candidate, owner: owner)
         try await osStatus(.reasserting)
-        try await heldFailure(owner, seconds: 5)
+        try await heldFailure(owner, port: port, seconds: 5)
         datagrams += try await blocked(net, hosts: [net.ipv4, net.ipv6] + direct)
-        for (suffix, family) in [(net.dnsIPv4Suffix, AF_INET), (net.dnsIPv6Suffix, AF_INET6)] {
+        for (suffix, family) in zones {
           let name = UUID().uuidString.lowercased() + "." + suffix
           let resolved = await AcceptanceSocket.resolves(name, family: family, seconds: 10)
           try require(!resolved, "DNS answered while the core was stopped")
         }
-        try await heldFailure(owner, seconds: 1)
+        try await heldFailure(owner, port: port, seconds: 1)
         let answered = (try? await established.exchange(egress: proxied, connectionID: flow.connection)) != nil
         record("established TCP flow answered during the held failure: \(answered)")
-        let rows = ((try await call("routeTable"))["table"] as? String ?? "").split(separator: "\n")
-          .map { $0.split(separator: " ") }.filter { $0.count >= 4 && $0[2].contains("H") && !$0[3].hasPrefix("utun") }
-        let excluded = rows.filter { row in Self.exclusions.contains { $0.hasPrefix(row[0] + "/") } }
-        record("user exclusions outside utun: \(excluded.map { $0.joined(separator: " ") }); " +
-          "host routes outside utun (endpoint, discovery, LAN): \(rows.count)")
+        // The host routes the tunnel added outside itself are the user's exclusions and the server's addresses.
+        let routes = try await hostRoutes()
+        let user = added.filter { route in Self.exclusions.contains { $0.hasPrefix(route.prefix { $0 != " " } + "/") } }
+        let endpoint = added.subtracting(user).sorted()
+          .map { ($0.contains(":") ? "IPv6" : "IPv4") + (routes.contains($0) ? " kept" : " gone") }
+        record("user exclusions outside utun: \(user.sorted()), kept: \(user.isSubset(of: routes)); " +
+          "each server address route outside utun: \(endpoint)")
         // Recovery: an explicit reconnect, live on the native backend; only this ends Xray's failure.
         _ = try await call("connect")
         let recovered = try await waitFor("runtimeMetrics", key: "state", value: "connected")
@@ -508,12 +540,16 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
         datagrams += try await blocked(net, hosts: direct)
         try await disconnect()
       }
-      // With no tunnel up, the responder tells whether any datagram sent while blocked arrived.
-      for (host, nonce) in datagrams {
-        let query = try await socket(net, host: host)
-        defer { query.close() }
-        let peers = try await query.arrivals(of: nonce)
-        try require(peers.isEmpty, "a datagram sent while blocked reached \(host) from \(peers)")
+      // With no tunnel up, the responder tells whether any datagram sent while blocked arrived. Its history
+      // is bounded, oldest out first: one that still lists the datagrams it answered before lost no later one.
+      for (kept, sent) in [(true, answered), (false, datagrams)] {
+        for (host, nonce) in sent {
+          let query = try await socket(net, host: host)
+          defer { query.close() }
+          let peers = try await query.arrivals(of: nonce)
+          try require(peers.isEmpty != kept, kept ? "the responder at \(host) lost its history of datagrams"
+            : "a datagram sent while blocked reached \(host) from \(peers)")
+        }
       }
     }
   }
