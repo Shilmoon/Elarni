@@ -58,7 +58,7 @@ struct RoutingChipSheet: View {
           if wasFitted { detent = fitted }
         }
       }
-      .toolbar { ToolbarItem(placement: .topBarTrailing) { Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel(Text("Close")) } }
+      .toolbar { ToolbarItem(placement: .topBarTrailing) { Button { dismiss() } label: { Image(systemName: "xmark") }.appToolbarIcon().accessibilityLabel(Text("Close")) } }
     }
     .presentationDetents([fitted, .large], selection: $detent)
     .presentationBackground(AppPalette.inset)

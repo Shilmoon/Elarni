@@ -15,6 +15,8 @@ import androidx.compose.ui.test.junit4.accessibility.enableAccessibilityChecks
 import com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckResult
 import com.google.android.apps.common.testing.accessibility.framework.integrations.AccessibilityViewCheckException
 import com.google.android.apps.common.testing.accessibility.framework.integrations.espresso.AccessibilityValidator
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.test.platform.app.InstrumentationRegistry
@@ -26,6 +28,7 @@ import org.json.JSONObject
 import org.junit.*
 import org.junit.Assert.*
 import java.io.File
+import kotlin.math.abs
 
 /** Form/save/review behavior through the production Compose and catalog boundaries. */
 class AndroidUIE2E {
@@ -2077,7 +2080,11 @@ class AndroidUIE2E {
                 ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
                 click(snapshot().sources.single().string("name"))
                 click("Select servers")
+                // Delete waits for a choice: until then it dims like any disabled button.
+                val delete = ui.onNode(hasText("Delete") and hasClickAction()).assertIsNotEnabled()
+                val idle = ink(delete)
                 click("Select unreachable")
+                assertTrue("Disabled Delete $idle is not lighter than enabled ${ink(delete)}", idle.luminance() > ink(delete).luminance() + 0.1f)
                 ui.onNodeWithText("1 selected").assertExists()
                 ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Netherlands D"))
                 ui.onNodeWithTag("select-node-${id("Netherlands D")}", useUnmergedTree = true).assertIsNotEnabled()
@@ -2336,6 +2343,9 @@ class AndroidUIE2E {
             .fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(badge)
         assertFalse("The badge is cut short", badge.single().isLineEllipsized(0))
         top(); capture("routing-path-en")
+        // The top bar's actions share one ink: Import, refresh and the profile menu.
+        val inks = listOf(ui.onNodeWithContentDescription("Import profiles"), ui.onNodeWithContentDescription("Refresh routing data"), node("routing-actions")).map(::ink)
+        assertTrue("Top bar inks differ: $inks", inks.all { ink -> listOf(ink.red - inks[0].red, ink.green - inks[0].green, ink.blue - inks[0].blue).all { abs(it) < 0.12f } })
 
         // A site the Direct group takes: one answer, at step 3, by its rule; the rule is ringed, the rest of the path dims.
         check("music.example.ru")
@@ -2910,6 +2920,12 @@ class AndroidUIE2E {
         click("Server tests")
         click("HTTP method"); click("HEAD")
         ui.onNode(hasText("Expected response body") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+    }
+    // A control's darkest pixel on the light theme is its ink: the icon's or the label's color.
+    private fun ink(node: SemanticsNodeInteraction): androidx.compose.ui.graphics.Color {
+        ui.waitForIdle()
+        val pixels = node.captureToImage().toPixelMap()
+        return (0 until pixels.width).flatMap { x -> (0 until pixels.height).map { y -> pixels[x, y] } }.minBy { it.luminance() }
     }
     private fun capture(name: String) {
         ui.waitForIdle()

@@ -88,7 +88,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
-@Composable fun RouteIcon(kind: String, description: String? = null, color: Color = MaterialTheme.colorScheme.onSurface, iconSize: Dp = 24.dp) {
+// Icons take their container's content color, so they match their neighbours and dim with a disabled button.
+@Composable fun RouteIcon(kind: String, description: String? = null, color: Color = LocalContentColor.current, iconSize: Dp = 24.dp) {
     Canvas(Modifier.size(iconSize).then(if (description == null) Modifier else Modifier.semantics { contentDescription = description })) {
         val stroke = Stroke(1.8f, cap = StrokeCap.Round)
         scale(size.width / 24, size.height / 24, Offset.Zero) {
@@ -160,6 +161,11 @@ internal val LocalDarkTheme = staticCompositionLocalOf { false }
 internal val PaletteColor.current: Color @Composable @ReadOnlyComposable get() = of(LocalDarkTheme.current)
 
 @Composable internal fun accentButtonColors() = ButtonDefaults.buttonColors(containerColor = LocalAccentFill.current, contentColor = Palette.onAccent.current)
+// Action icons in bars, headers and rows are grey; the accent is for primary actions, selection and links.
+@Composable internal fun actionIconColors() = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+@Composable internal fun actionTextColors() = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+// The checkmark on the chosen menu item is selection, so it takes the accent and dims with a disabled item.
+@Composable internal fun checkedItemColors() = MenuDefaults.itemColors(trailingIconColor = MaterialTheme.colorScheme.primary)
 @Composable internal fun accentSwitchColors() = SwitchDefaults.colors(checkedTrackColor = LocalAccentFill.current, checkedThumbColor = Palette.onAccent.current)
 
 @Composable internal fun AppMenu(expanded: Boolean, onDismissRequest: () -> Unit, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
@@ -221,8 +227,8 @@ private val LocalReselect = compositionLocalOf { 0 }
 @Composable private fun ImportMenu(activity: MainActivity, enabled: Boolean, description: String = tr(R.string.import_profiles), scan: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton({ open = true }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = description }) {
-            RouteIcon("import", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.import_action))
+        TextButton({ open = true }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = description }, colors = actionTextColors()) {
+            RouteIcon("import"); Spacer(Modifier.width(8.dp)); Text(tr(R.string.import_action))
         }
         AppMenu(open, { open = false }) {
             DropdownMenuItem({ Text(tr(R.string.import_from_clipboard)) }, { open = false; activity.paste() })
@@ -425,7 +431,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                         val railColors = if (LocalDarkTheme.current) NavigationRailItemDefaults.colors(
                             selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
                             unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant) else NavigationRailItemDefaults.colors()
-                        destinations.forEach { (key, label) -> NavigationRailItem(page == key, { tab(key) }, { RouteIcon(key, color = LocalContentColor.current) }, label = { Text(label, textAlign = TextAlign.Center) }, colors = railColors) }
+                        destinations.forEach { (key, label) -> NavigationRailItem(page == key, { tab(key) }, { RouteIcon(key) }, label = { Text(label, textAlign = TextAlign.Center) }, colors = railColors) }
                     }
                     Scaffold(Modifier.weight(1f),
                         topBar = { TopAppBar(title = { if (page == "home" && detail.isEmpty()) Image(painterResource(R.drawable.elarni_icon), "Elarni", Modifier.size(36.dp).clip(MaterialTheme.shapes.small)) else Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -441,11 +447,11 @@ private val LocalReselect = compositionLocalOf { 0 }
                                     ImportMenu(activity, !state.busy) { navigate("scanQR") }
                                     RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 }
-                                if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy) { RouteIcon("image", tr(R.string.choose_qr_image), MaterialTheme.colorScheme.primary) }
+                                if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy, colors = actionIconColors()) { RouteIcon("image", tr(R.string.choose_qr_image)) }
                                 if (detail == "perApp") {
                                     var open by remember { mutableStateOf(false) }
                                     Box {
-                                        IconButton({ open = true }, Modifier.testTag("per-app-menu")) { RouteIcon("more", tr(R.string.actions_for, tr(R.string.per_app_routing))) }
+                                        IconButton({ open = true }, Modifier.testTag("per-app-menu"), colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, tr(R.string.per_app_routing))) }
                                         AppMenu(open, { open = false }) {
                                             DropdownMenuItem({ Text(tr(R.string.recent_connections)) }, { open = false; perAppSheet = "connections" },
                                                 Modifier.testTag("per-app-connections"), enabled = !state.busy)
@@ -462,7 +468,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                             val barColors = if (LocalDarkTheme.current) NavigationBarItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
                                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant) else NavigationBarItemDefaults.colors()
-                            destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key, color = LocalContentColor.current) }, label = {
+                            destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key) }, label = {
                                 // One line each; only a label that doesn't fit shrinks.
                                 Text(label, textAlign = TextAlign.Center, maxLines = 1, softWrap = false,
                                     autoSize = TextAutoSize.StepBased(minFontSize = 9.sp, maxFontSize = LocalTextStyle.current.fontSize, stepSize = 0.5.sp))
@@ -852,30 +858,30 @@ fun updatedAgo(seconds: Double): String = when {
                                 label = { Text(title, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }) }
                         }
                         // Home keeps just the lists; search, sort and favorites-first are on a subscription's server list and in Settings.
-                        if (sourceId.isEmpty()) IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty()) { RouteIcon("ping", tr(R.string.test_visible_servers), MaterialTheme.colorScheme.primary) }
+                        if (sourceId.isEmpty()) IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty(), colors = actionIconColors()) { RouteIcon("ping", tr(R.string.test_visible_servers)) }
                         else Box {
-                            IconButton({ options = true }) { RouteIcon("settings", tr(R.string.server_options), MaterialTheme.colorScheme.primary) }
+                            IconButton({ options = true }, colors = actionIconColors()) { RouteIcon("settings", tr(R.string.server_options)) }
                             AppMenu(options, { options = false }) {
                                 Text(tr(R.string.country), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
-                                DropdownMenuItem({ Text(tr(R.string.all_locations)) }, { country = ""; options = false }, trailingIcon = { if (country.isEmpty()) RouteIcon("check") })
-                                countries.forEach { location -> DropdownMenuItem({ Text(location.name) }, { country = location.code; options = false }, trailingIcon = { if (country == location.code) RouteIcon("check") }) }
+                                DropdownMenuItem({ Text(tr(R.string.all_locations)) }, { country = ""; options = false }, trailingIcon = { if (country.isEmpty()) RouteIcon("check") }, colors = checkedItemColors())
+                                countries.forEach { location -> DropdownMenuItem({ Text(location.name) }, { country = location.code; options = false }, trailingIcon = { if (country == location.code) RouteIcon("check") }, colors = checkedItemColors()) }
                                 if (sources.flatMap { it.objects("nodes") }.any { locationByName[it.string("name")] == null }) DropdownMenuItem({ Text(tr(R.string.other_locations)) }, { country = "other"; options = false })
                                 HorizontalDivider()
                                 Text(tr(R.string.sort), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
                                 listOf("provider" to tr(R.string.provider_order), "alphabet" to tr(R.string.alphabetical), "latency" to tr(R.string.lowest_latency)).forEach { (value, label) ->
-                                    DropdownMenuItem({ Text(label) }, { options = false; activity.run("settings", obj("settings" to obj("sort" to value))) }, trailingIcon = { if (catalog.settings.string("sort") == value) RouteIcon("check") })
+                                    DropdownMenuItem({ Text(label) }, { options = false; activity.run("settings", obj("settings" to obj("sort" to value))) }, trailingIcon = { if (catalog.settings.string("sort") == value) RouteIcon("check") }, colors = checkedItemColors())
                                 }
                                 HorizontalDivider()
-                                DropdownMenuItem({ Text(tr(R.string.favorites_first)) }, { options = false; activity.run("settings", obj("settings" to obj("favoritesFirst" to !favoritesFirst))) }, trailingIcon = { if (favoritesFirst) RouteIcon("check") })
+                                DropdownMenuItem({ Text(tr(R.string.favorites_first)) }, { options = false; activity.run("settings", obj("settings" to obj("favoritesFirst" to !favoritesFirst))) }, trailingIcon = { if (favoritesFirst) RouteIcon("check") }, colors = checkedItemColors())
                             }
                         }
                     }
                     if (sourceId.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextField(search, { search = it }, label = { Text(tr(R.string.search_servers)) }, leadingIcon = { RouteIcon("search", color = MaterialTheme.colorScheme.onSurfaceVariant) },
                             singleLine = true, shape = MaterialTheme.shapes.medium,
-                            trailingIcon = if (search.isEmpty()) null else {{ IconButton({ search = "" }) { RouteIcon("clear", tr(R.string.clear_search)) } }},
+                            trailingIcon = if (search.isEmpty()) null else {{ IconButton({ search = "" }, colors = actionIconColors()) { RouteIcon("clear", tr(R.string.clear_search)) } }},
                             colors = TextFieldDefaults.colors(focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow), modifier = Modifier.weight(1f))
-                        IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty()) { RouteIcon("ping", tr(R.string.test_visible_servers), MaterialTheme.colorScheme.primary) }
+                        IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty(), colors = actionIconColors()) { RouteIcon("ping", tr(R.string.test_visible_servers)) }
                     }
                     if (country.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(countries.firstOrNull { it.code == country }?.name ?: tr(R.string.other_locations), Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -927,7 +933,7 @@ fun updatedAgo(seconds: Double): String = when {
                                 }
                                 if (node.optBoolean("favorite")) RouteIcon("star-filled", tr(R.string.favorite), MaterialTheme.colorScheme.primary)
                                 Box {
-                                    IconButton({ menu = true }) { RouteIcon("more", tr(R.string.server_actions)) }
+                                    IconButton({ menu = true }, colors = actionIconColors()) { RouteIcon("more", tr(R.string.server_actions)) }
                                     AppMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text(tr(R.string.server_details)) }, { menu = false; navigate("node", node.string("id")) })
                                         DropdownMenuItem({ Text(if (node.optBoolean("favorite")) tr(R.string.remove_favorite) else tr(R.string.add_favorite)) }, { menu = false; activity.run("favorite", obj("id" to node.string("id"), "value" to !node.optBoolean("favorite"))) }, enabled = !state.busy)
@@ -984,7 +990,7 @@ fun updatedAgo(seconds: Double): String = when {
                                 Text(source.string("name"), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(trPlural(R.plurals.server_count, groups.sumOf { it.entries.size }), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            RouteIcon(if (isOpen) "collapse" else "expand")
+                            RouteIcon(if (isOpen) "collapse" else "expand", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         // The provider's message lines, such as the traffic left: text only, outside the header's tap target.
                         source.strings("notices").forEach { notice ->
@@ -1315,7 +1321,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                             confirm(if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count), routedApps(if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), catalog, ids), if (remote) tr(R.string.hide_2) else tr(R.string.delete), !remote) {
                                 activity.run("deleteNodes", obj("ids" to JSONArray(ids))) { selecting = false; chosen = emptyList() }
                             }
-                        }, enabled = !busy && ids.isNotEmpty() && ids.size < nodes.size) { Text(if (remote) tr(R.string.hide_2) else tr(R.string.delete), color = MaterialTheme.colorScheme.error) }
+                        }, enabled = !busy && ids.isNotEmpty() && ids.size < nodes.size, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(if (remote) tr(R.string.hide_2) else tr(R.string.delete)) }
                         TextButton({ selecting = false; chosen = emptyList() }) { Text(tr(R.string.cancel)) }
                     } })
                 }
@@ -1331,7 +1337,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                     leadingContent = { Checkbox(nodeID in chosen, null, enabled = enabled) }, colors = colors,
                     modifier = shape.testTag("select-node-$nodeID").toggleable(nodeID in chosen, enabled = enabled, role = Role.Checkbox) { chosen = if (it) chosen + nodeID else chosen - nodeID })
             } else ListItem(headlineContent = { Text(node.string("name")) }, supportingContent = { ServerProtocol(node) },
-                trailingContent = { RouteIcon(if (catalog.selected == nodeID) "check" else "forward", color = MaterialTheme.colorScheme.primary) }, colors = colors,
+                trailingContent = { if (catalog.selected == nodeID) RouteIcon("check", color = MaterialTheme.colorScheme.primary) else RouteIcon("forward", color = MaterialTheme.colorScheme.onSurfaceVariant) }, colors = colors,
                 modifier = shape.clickable { navigate("node", nodeID) })
         }
         if (hidden.isNotEmpty()) item {
@@ -1530,7 +1536,8 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
                                 activity.run("assignRouting", obj("id" to sourceId, "routeId" to toggledRouteAssignment(assignedRouteId, id)))
                             },
                             enabled = !busy,
-                            trailingIcon = if (isAssigned) {{ RouteIcon("check", color = MaterialTheme.colorScheme.primary) }} else null,
+                            trailingIcon = if (isAssigned) {{ RouteIcon("check") }} else null,
+                            colors = checkedItemColors(),
                         )
                     }
                 }
@@ -1542,7 +1549,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
             if (!route.isNull("geofileError")) SettingsTile(errorMessage(route.string("geofileError")), titleColor = MaterialTheme.colorScheme.error)
             route.objects("geofiles").forEach { file ->
                 SettingsTile(file.string("name", tr(R.string.file)), listOfNotNull(file.string("source", tr(R.string.not_configured)), if (file.has("bytes")) bytes(file.optLong("bytes")) else null, if (file.has("updatedAt")) date(file.optDouble("updatedAt")) else tr(R.string.never)).joinToString("\n"),
-                    trailing = { IconButton({ activity.run("refreshGeofiles", obj("id" to id, "kind" to file.string("name"))) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_2_2, file.string("name", "file")), MaterialTheme.colorScheme.primary) } })
+                    trailing = { IconButton({ activity.run("refreshGeofiles", obj("id" to id, "kind" to file.string("name"))) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("refresh", tr(R.string.refresh_2_2, file.string("name", "file"))) } })
             }
             ActionTile(tr(R.string.refresh_all_routing_data), "refresh", enabled = !busy) { activity.run("refreshGeofiles", obj("id" to id)) }
         }
@@ -1553,7 +1560,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
                 val host = android.net.Uri.parse(source.string("url")).host ?: tr(R.string.domain_list)
                 val destination = when (source.string("destination")) { "block" -> tr(R.string.block_word); "direct" -> tr(R.string.direct_word); "proxy" -> tr(R.string.proxy_word); "dns" -> tr(R.string.direct_dns_word); else -> source.string("destination").replaceFirstChar { it.uppercase() } }
                 SettingsTile(host, "$destination · ${if (source.string("matchMode") == "exact") tr(R.string.exact_domains_label) else tr(R.string.including_subdomains)}",
-                    trailing = { IconButton({ activity.run("refreshManaged", obj("id" to id, "sourceId" to source.string("id"))) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_2_2, host), MaterialTheme.colorScheme.primary) } })
+                    trailing = { IconButton({ activity.run("refreshManaged", obj("id" to id, "sourceId" to source.string("id"))) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("refresh", tr(R.string.refresh_2_2, host)) } })
             }
             ActionTile(tr(R.string.refresh_lists), "refresh", enabled = !busy) { activity.run("refreshManaged", obj("id" to id)) }
         }

@@ -1822,7 +1822,7 @@ extension _HomePages on _ElarniHomeState {
         padding: const EdgeInsets.symmetric(horizontal: 10),
         child: Material(
           color: node.selected
-              ? scheme.primary.withValues(alpha: .14)
+              ? elarniSelectedColors(context).fill
               : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
           child: GestureDetector(
@@ -2938,7 +2938,7 @@ extension _HomePages on _ElarniHomeState {
           key: const Key('subscription-favorites'),
           style: OutlinedButton.styleFrom(
             backgroundColor: _subscriptionFavorites
-                ? scheme.primary.withValues(alpha: .14)
+                ? elarniSelectedColors(context).fill
                 : null,
           ),
           onPressed: noServers

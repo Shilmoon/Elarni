@@ -55,4 +55,48 @@ void main() {
       }
     }
   });
+
+  testWidgets('Menu buttons and plain icons draw in the icon buttons\' grey, and dim with them', (tester) async {
+    for (final brightness in Brightness.values) {
+      for (final enabled in [true, false]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme(brightness, 'evergreen'),
+            home: Scaffold(
+              body: Row(
+                children: [
+                  IconButton(
+                    key: const Key('button'),
+                    onPressed: enabled ? () {} : null,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                  PopupMenuButton<int>(
+                    key: const Key('menu'),
+                    enabled: enabled,
+                    itemBuilder: (_) => const [PopupMenuItem(value: 1, child: Text('One'))],
+                  ),
+                  const Icon(Icons.drag_handle, key: Key('plain')),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Color? drawn(String key) => tester
+            .widget<RichText>(
+              find.descendant(of: find.byKey(Key(key)), matching: find.byType(RichText)),
+            )
+            .text
+            .style
+            ?.color;
+        final scheme = theme(brightness, 'evergreen').colorScheme;
+        final expected = enabled
+            ? scheme.onSurfaceVariant
+            : scheme.onSurface.withValues(alpha: ElarniPalette.disabledOpacity);
+        expect(drawn('button'), expected, reason: '$brightness enabled=$enabled');
+        expect(drawn('menu'), expected, reason: '$brightness enabled=$enabled');
+        if (enabled) expect(drawn('plain'), scheme.onSurfaceVariant);
+      }
+    }
+  });
 }

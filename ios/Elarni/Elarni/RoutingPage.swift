@@ -640,7 +640,7 @@ struct RoutingView: View {
       Button("Refresh routing data", systemImage: "arrow.clockwise") {
         if let shown { model.launch { try await model.refreshRoutingData(shown) } }
       }
-      .disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
+      .appToolbarIcon().disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
     }
     ToolbarItem(placement: .topBarTrailing) {
       Menu {
@@ -672,7 +672,7 @@ struct RoutingView: View {
       } label: {
         Label(shown.map { String(localized: "Actions for \($0.name)") } ?? String(localized: "Routing"), systemImage: "ellipsis.circle")
       }
-      .disabled(model.busy).accessibilityIdentifier("routing.actions")
+      .appToolbarIcon().disabled(model.busy).accessibilityIdentifier("routing.actions")
     }
   }
 }

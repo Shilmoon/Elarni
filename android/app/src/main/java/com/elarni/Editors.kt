@@ -80,7 +80,7 @@ import org.json.JSONObject
                 Text(labels.getOrNull(choices.indexOf(selected)) ?: selected, Modifier.widthIn(max = 200.dp), style = MaterialTheme.typography.bodyLarge, color = tint, textAlign = TextAlign.End)
                 RouteIcon("unfold", color = tint)
             }
-            AppMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }) } }
+            AppMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }, colors = checkedItemColors()) } }
         }
     }
 }
@@ -219,7 +219,7 @@ internal fun settingUnitSummary(
         SettingsGroup(tr(R.string.trusted), footer = tr(R.string.joining_a_trusted_network_leaves)) {
             if (trusted.isEmpty()) SettingsTile(tr(R.string.none_every_wi_fi_network_connects))
             trusted.forEach { name ->
-                SettingsTile(name, icon = "wifi", trailing = { IconButton({ save(trusted - name) }, enabled = !busy) { RouteIcon("clear", tr(R.string.remove_name, name)) } })
+                SettingsTile(name, icon = "wifi", trailing = { IconButton({ save(trusted - name) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("clear", tr(R.string.remove_name, name)) } })
             }
             SettingsText(tr(R.string.add_by_name), "", tr(R.string.for_a_network_that_is_not), detail = tr(R.string.for_a_network_that_is_not), icon = "add", label = tr(R.string.network_name)) { typed ->
                 val name = typed.trim()
@@ -702,7 +702,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                         Text(tr(R.string.selected_apps, selectedApps.size + missingApps.size), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                         Button({ addTab = "installed"; showAddSheet = true }, enabled = !busy && !loading, modifier = Modifier.testTag("per-app-add"),
                             colors = accentButtonColors(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
-                            RouteIcon("add", color = LocalContentColor.current, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_apps_action))
+                            RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_apps_action))
                         }
                     }
                     if (loading) Text(tr(R.string.loading_app_list), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -781,13 +781,13 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
             Column(Modifier.fillMaxWidth().fillMaxHeight(0.88f).padding(horizontal = 18.dp)) {
                 Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr(R.string.add_apps_title), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                    IconButton(::closeAddSheet) { RouteIcon("close", tr(R.string.close), scheme.onSurfaceVariant, 20.dp) }
+                    IconButton(::closeAddSheet, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
                 }
                 androidx.compose.material3.TextField(query, { query = it; if (addTab != "installed") addTab = "installed" },
                     Modifier.fillMaxWidth().padding(bottom = 8.dp).semantics { contentDescription = tr(R.string.search_installed_apps) }, singleLine = true,
                     placeholder = { Text(tr(R.string.search_installed_apps), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-                    trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }) { RouteIcon("close", tr(R.string.clear_search), scheme.onSurfaceVariant, 20.dp) } }},
+                    trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }, colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_search), iconSize = 20.dp) } }},
                     shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
                     colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
                         focusedContainerColor = scheme.surfaceContainerHighest, unfocusedContainerColor = scheme.surfaceContainerHighest))
@@ -871,7 +871,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr(R.string.package_profile_tools), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                    IconButton(::closeTools) { RouteIcon("close", tr(R.string.close), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) }
+                    IconButton(::closeTools, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
                 }
                 TextField(tr(R.string.android_packages_one_per_line), manual, 4) { typed = it; typedEdited = "true" }
                 TextButton({
@@ -937,7 +937,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                     if (showPicker) {
                         choices.forEach { value ->
                             DropdownMenuItem({ Text(if (value == "ask-proxy") tr(R.string.local_proxy_2) else targetLabel(value)) },
-                                { menuOpen = false; onPickTarget(value) }, enabled = enabled, trailingIcon = { if (value == currentTarget) RouteIcon("check") })
+                                { menuOpen = false; onPickTarget(value) }, enabled = enabled, trailingIcon = { if (value == currentTarget) RouteIcon("check") }, colors = checkedItemColors())
                         }
                         HorizontalDivider()
                     }
@@ -1357,15 +1357,15 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
                                 if (backups.size > 1) {
                                     val canUp = position > 0
                                     val canDown = position < backups.lastIndex
-                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }, enabled = canUp) {
-                                        RouteIcon("collapse", tr(R.string.move_group_up), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else Palette.DISABLED_OPACITY), 20.dp)
+                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }, enabled = canUp, colors = actionIconColors()) {
+                                        RouteIcon("collapse", tr(R.string.move_group_up), iconSize = 20.dp)
                                     }
-                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }, enabled = canDown) {
-                                        RouteIcon("expand", tr(R.string.move_group_down), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else Palette.DISABLED_OPACITY), 20.dp)
+                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }, enabled = canDown, colors = actionIconColors()) {
+                                        RouteIcon("expand", tr(R.string.move_group_down), iconSize = 20.dp)
                                     }
                                 }
-                                IconButton({ setBackups(backups - id) }) {
-                                    RouteIcon("close", tr(R.string.remove_backup), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp)
+                                IconButton({ setBackups(backups - id) }, colors = actionIconColors()) {
+                                    RouteIcon("close", tr(R.string.remove_backup), iconSize = 20.dp)
                                 }
                             }
                         })

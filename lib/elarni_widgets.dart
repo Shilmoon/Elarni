@@ -61,6 +61,9 @@ ThemeData elarniTheme({
     colorScheme: scheme,
     scaffoldBackgroundColor: surface,
     disabledColor: disabled,
+    // Action icons are grey, as IconButton draws them: PopupMenuButton and
+    // plain icons would take Flutter's black otherwise.
+    iconTheme: IconThemeData(color: secondary),
     visualDensity: VisualDensity.standard,
   );
   final titleLarge = base.textTheme.titleLarge?.copyWith(
@@ -191,6 +194,7 @@ ThemeData elarniTheme({
       ),
     ),
     popupMenuTheme: PopupMenuThemeData(
+      iconColor: secondary,
       color: surface,
       surfaceTintColor: Colors.transparent,
       elevation: 2,

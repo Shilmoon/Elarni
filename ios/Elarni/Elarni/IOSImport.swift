@@ -243,7 +243,7 @@ struct QRScannerView: View {
         ToolbarItem(placement: .topBarTrailing) {
           PhotosPicker(selection: $photo, matching: .images) {
             Image(systemName: "photo").frame(width: 44, height: 44)
-          }.accessibilityLabel("Import QR image").accessibilityIdentifier("qrImage").disabled(decoding || delivered)
+          }.appToolbarIcon().accessibilityLabel("Import QR image").accessibilityIdentifier("qrImage").disabled(decoding || delivered)
         }
       }
       .overlay { if decoding { ProgressView("Reading QR image…").padding().background(.regularMaterial, in: .rect(cornerRadius: 12)) } }
