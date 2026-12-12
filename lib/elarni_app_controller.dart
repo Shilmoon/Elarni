@@ -1775,20 +1775,13 @@ extension _HomeController on _ElarniHomeState {
               );
               return null;
             } on Object catch (error) {
-              // Refused before anything was stored: the link stays with its
-              // reason, whatever else the catalog gained meanwhile.
-              final refused = switch (error) {
-                PlatformException(code: 'not_subscription_url') =>
-                  l10n.notSubscriptionLink,
-                PlatformException(
-                  code: 'invalid_url' || 'invalid_input' || 'invalid_target',
-                ) =>
-                  l10n.invalidSubscriptionUrl,
-                PlatformException(code: 'input_too_large') =>
-                  l10n.importFileTooLarge,
-                _ => null,
-              };
-              if (refused != null || !mounted) return refused;
+              // Only a link the shared reader calls no subscription is
+              // refused before anything is stored; any other failure may come
+              // from the first download of a subscription that was kept.
+              if (error case PlatformException(code: 'not_subscription_url')) {
+                return l10n.notSubscriptionLink;
+              }
+              if (!mounted) return null;
               await _refreshSubscriptions();
               if (!mounted) return null;
               if (_subscriptions.subscriptions.any(
@@ -1798,7 +1791,13 @@ extension _HomeController on _ElarniHomeState {
                 return null;
               }
               return switch (error) {
-                PlatformException(code: 'invalid_feed') =>
+                PlatformException(
+                  code:
+                      'invalid_url' ||
+                      'invalid_input' ||
+                      'invalid_feed' ||
+                      'invalid_target',
+                ) =>
                   l10n.invalidSubscriptionUrl,
                 _ => _importFailure(error, added: false),
               };

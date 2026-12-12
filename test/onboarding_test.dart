@@ -160,6 +160,38 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  // Only a link the shared reader calls no subscription is refused before
+  // it is stored; any other failure may come from the first download of a
+  // subscription that was kept.
+  for (final code in ['input_too_large', 'invalid_target', 'invalid_url']) {
+    testWidgets('a typed link kept before $code opens as added', (
+      tester,
+    ) async {
+      final control = await pumpEmpty(tester);
+      await tester.tap(find.byKey(const Key('onboarding-url')));
+      await tester.pumpAndSettle();
+      control.onAdd = () async {
+        control.snapshot = fixtureSubscriptions;
+        throw PlatformException(code: code);
+      };
+      await tester.enterText(
+        find.byKey(const Key('subscription-url-field')),
+        'https://provider.example/feed',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('subscription-url-add')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('subscription-url-field')), findsNothing);
+      expect(
+        find.text(
+          'Subscription added, but the first download failed. Refresh to retry.',
+        ),
+        findsOne,
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
   testWidgets('an empty Subscriptions page adds a typed subscription link', (
     tester,
   ) async {
