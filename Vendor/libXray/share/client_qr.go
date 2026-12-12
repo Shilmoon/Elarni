@@ -62,7 +62,7 @@ func DecodeQRImage(data []byte) (string, error) {
 // DecodeQRLuma reads a camera frame's brightness plane, width*height bytes row by row,
 // so a frame needs no image file in between.
 func DecodeQRLuma(luma []byte, width, height int) (string, error) {
-	if width <= 0 || height <= 0 || width > maxQRDimension || height > maxQRDimension || int64(width)*int64(height) > maxQRPixels || len(luma) != width*height {
+	if width <= 0 || height <= 0 || width > maxQRDimension || height > maxQRDimension || len(luma) != width*height {
 		return "", errors.New("invalid_qr_image")
 	}
 	return decodeQR(&image.Gray{Pix: luma, Stride: width, Rect: image.Rect(0, 0, width, height)})
