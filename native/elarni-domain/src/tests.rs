@@ -2190,3 +2190,16 @@ fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{response:?}");
     assert!(response.unwrap()["error"].is_string());
 }
+
+// New server answers an Xray object in a one-element array (share/compose_server.go), which every client's
+// import checks as a routing profile first: an array is never one, whatever names its server carries.
+#[test]
+fn a_new_server_in_an_array_is_no_routing_profile() {
+    let server = json!({"Name": "Office", "outbounds": [{"protocol": "socks",
+        "settings": {"address": "127.0.0.1", "port": 1080}}]});
+    assert!(
+        decode_routing(&server.to_string()).is_ok(),
+        "the object alone reads as a profile"
+    );
+    assert!(decode_routing(&json!([server]).to_string()).is_err());
+}

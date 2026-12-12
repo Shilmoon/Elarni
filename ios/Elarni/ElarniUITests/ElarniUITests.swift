@@ -277,6 +277,43 @@ final class ElarniUITests: XCTestCase {
     XCTAssertEqual(kept.count, 1)
   }
 
+  // New server adds the one server typed into its form, with nothing downloaded: a field the core refuses stays named
+  // with the draft, and Add stores the server as a pasted link would.
+  @MainActor
+  func testNewServerAddsOneTypedServer() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    let start = app.buttons.matching(NSPredicate(format: "label == 'New server'")).firstMatch
+    XCTAssertTrue(start.waitForExistence(timeout: 10))
+    start.tap()
+    let add = app.buttons["newServer.add"], host = app.textFields["newServer.host"]
+    XCTAssertTrue(add.waitForExistence(timeout: 5))
+    add.tap()
+    let error = app.staticTexts["newServer.error"]
+    XCTAssertTrue(error.waitForExistence(timeout: 5))
+    XCTAssertTrue(error.label.contains("Address") && error.label.contains("Required"), error.label)
+    // The UUID is a secret: it is typed into a masked field.
+    XCTAssertTrue(app.secureTextFields["newServer.id"].exists)
+    app.textFields["newServer.name"].tap()
+    app.textFields["newServer.name"].typeText("Typed server")
+    host.tap()
+    host.typeText("127.0.0.1")
+    XCTAssertFalse(error.exists, "editing clears the reason")
+    app.textFields["newServer.port"].tap()
+    app.textFields["newServer.port"].typeText("8443")
+    app.secureTextFields["newServer.id"].tap()
+    app.secureTextFields["newServer.id"].typeText("00000000-0000-4000-8000-000000000001")
+    add.tap()
+    XCTAssertTrue(add.waitForNonExistence(timeout: 10))
+    // It is the selected server on Home, in the local group a pasted link joins.
+    XCTAssertTrue(app.staticTexts["Typed server"].firstMatch.waitForExistence(timeout: 10))
+    app.tabBars.buttons["Subscriptions"].tap()
+    let local = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Local profiles' AND label CONTAINS '1 server'"))
+    XCTAssertTrue(local.firstMatch.waitForExistence(timeout: 5))
+  }
+
   // With no routing profile yet, a subscription's routing choice offers New profile, whose Save adds one profile that
   // the choice then lists, without assigning it.
   @MainActor

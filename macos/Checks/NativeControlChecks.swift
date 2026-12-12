@@ -3084,6 +3084,26 @@ struct NativeControlChecks {
       throw Failure(message: "saveFile accepted a kind the app never saves")
     } catch let failure as Failure where failure.message == "saveFile: invalid_request" {}
     print("PASS qrCode draws any text, and saveFile refuses an unknown kind before a panel opens")
+
+    // New server: the core makes the typed server's link, or names what it cannot use; nothing is stored or fetched.
+    let servers = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let composed = try await messenger.call("composeServer", arguments: [
+      "fields": ["protocol": "socks", "name": "Typed", "host": "127.0.0.1", "port": 1080, "username": "user", "password": "p@ss"],
+    ])
+    guard composed["text"] as? String == "socks://user:p%40ss@127.0.0.1:1080#Typed", composed["field"] == nil else {
+      throw Failure(message: "composeServer made \(composed)")
+    }
+    for (arguments, field) in [(["fields": ["protocol": "socks", "host": "127.0.0.1", "port": 0]], "port"),
+                               (["text": "https://provider.example/sub"], "config")] as [([String: Any], String)] {
+      let refused = try await messenger.call("composeServer", arguments: arguments)
+      guard refused["field"] as? String == field, refused["text"] == nil else {
+        throw Failure(message: "composeServer answered \(refused) for \(field)")
+      }
+    }
+    guard (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).count == servers.count else {
+      throw Failure(message: "composeServer stored a subscription")
+    }
+    print("PASS composeServer makes a typed server's link and names the field it cannot use, storing nothing")
   }
 
   // A local group's servers share as the store's links. A server without one is refused by name and a

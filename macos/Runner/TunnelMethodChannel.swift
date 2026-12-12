@@ -100,7 +100,7 @@ final class TunnelMethodChannel {
   private static let readOnlyMethods: Set<String> = [
     "state", "subscriptions", "routingProfiles", "tunnelSettings", "inboundCredentials",
     "automationStatus", "runtimeMetrics", "readLogs", "readConnections", "systemInfo", "routeTable",
-    "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID",
+    "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID", "composeServer",
   ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
@@ -649,6 +649,13 @@ final class TunnelMethodChannel {
             case "qrCode":
               guard let text = try Self.arguments(call)["text"] as? String, !text.isEmpty else { throw SubscriptionError.invalidFeed }
               result(try await Self.invokeCore(method: "clientQR", payload: ["text": text]))
+            // New server: the core makes the one server's text, or names the field to fix; nothing is stored.
+            case "composeServer":
+              let arguments = try Self.arguments(call)
+              var payload: [String: Any] = [:]
+              if let fields = arguments["fields"] as? [String: Any] { payload["fields"] = fields }
+              if let text = arguments["text"] as? String { payload["text"] = text }
+              result(try await Self.invokeCore(method: "composeServer", payload: payload))
             // Showing a server's config is subject to the same provider limits as sharing it.
             case "nodeConfig":
               guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }

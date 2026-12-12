@@ -760,6 +760,16 @@ final class IOSAppModel {
     reload()
   }
 
+  /// New server: the core makes the one server's link from the form's [fields], or takes the advanced [text] as one
+  /// server; otherwise it names the field to fix. Nothing is stored or downloaded here; `importInput` adds the text.
+  func composeServer(fields: [String: Any]?, text: String?) throws -> (text: String?, field: String?) {
+    var payload: [String: Any] = [:]
+    if let fields { payload["fields"] = fields }
+    if let text { payload["text"] = text }
+    let value = try NativeAPI.invoke("composeServer", payload)
+    return ((value["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }, value["field"] as? String)
+  }
+
   /// Enter subscription URL: what the user typed comes in as a subscription only, never as a server, an HTTP proxy or a
   /// routing profile. A refused link throws before anything is stored; the first download is `downloadImported`'s.
   func addSubscription(_ text: String) throws -> String {

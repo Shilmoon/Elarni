@@ -125,6 +125,12 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		}
 		result, err := share.NormalizeClientInput(payload.Text)
 		return encodeInvokeResponse(result, err)
+	case LibXrayMethodComposeServer:
+		payload, err := decodePayload[ComposeServerRequest](request.Payload)
+		if err != nil {
+			return encodeInvokeResponse(nil, errors.New("invalid server payload"))
+		}
+		return encodeInvokeResponse(share.ComposeServer(payload.Fields, payload.Text), nil)
 	case LibXrayMethodClientQR:
 		payload, err := decodePayload[ConvertShareLinksToXrayJsonRequest](request.Payload)
 		if err != nil {

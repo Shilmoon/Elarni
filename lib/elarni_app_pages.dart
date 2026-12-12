@@ -2202,6 +2202,7 @@ extension _HomePages on _ElarniHomeState {
               children: [
                 for (final (source, label, icon) in [
                   ('url', l10n.enterSubscriptionUrl, CupertinoIcons.link),
+                  ('server', l10n.newServer, CupertinoIcons.add),
                   (
                     'clipboard',
                     l10n.importFromClipboard,

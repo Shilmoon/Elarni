@@ -59,6 +59,18 @@ class InteractionModel : ViewModel() {
     var subscriptionURLError by mutableStateOf<String?>(null)
     /** Opens Enter subscription URL with an empty field. */
     fun openSubscriptionURL() { subscriptionURL = ""; subscriptionURLError = null }
+    /** New server's draft by field name while its dialog is open, null while closed; with it the running add and the field
+     *  the core named to fix ([newServerField]) or the import's reason ([newServerMessage]), so a recreated dialog keeps
+     *  them. In memory only: typed secrets go with the dialog. */
+    var newServer by mutableStateOf<Map<String, String>?>(null)
+    var newServerPending by mutableStateOf(false)
+    var newServerField by mutableStateOf<String?>(null)
+    var newServerMessage by mutableStateOf<String?>(null)
+    /** Opens New server on a blank VLESS form. */
+    fun openNewServer() {
+        newServer = mapOf("protocol" to "vless", "method" to "2022-blake3-aes-128-gcm", "transport" to "tcp", "security" to "tls")
+        newServerField = null; newServerMessage = null
+    }
     var importing = false
     var importSources = emptyList<String>()
     var importRoutes = emptyList<String>()

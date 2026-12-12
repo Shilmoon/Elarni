@@ -212,6 +212,15 @@ abstract interface class TunnelControl implements RoutingExplain {
   /// [text] as a QR code: `{'png': base64}`, without it when it is too long.
   Future<Map<String, Object?>> qrCode(String text);
 
+  /// New server: the text an import adds as exactly one server, made from the
+  /// form's [fields] or taken from its advanced [text]; otherwise the `field`
+  /// that keeps it from being one ("config" for the advanced text, "server"
+  /// when the fields make no usable server). Stores and fetches nothing.
+  Future<({String? text, String? field})> composeServer({
+    Map<String, Object?>? fields,
+    String? text,
+  });
+
   /// The share links of [nodeIds] in a local group, one per line in group
   /// order. A server without one is refused as `no_share_link`, with its name
   /// as the details.
@@ -628,6 +637,18 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<Map<String, Object?>> qrCode(String text) =>
       _mapResult('qrCode', {'text': text});
+
+  @override
+  Future<({String? text, String? field})> composeServer({
+    Map<String, Object?>? fields,
+    String? text,
+  }) async {
+    final value = await _mapResult('composeServer', {
+      if (fields != null) 'fields': fields,
+      if (text != null) 'text': text,
+    });
+    return (text: value['text'] as String?, field: value['field'] as String?);
+  }
 
   @override
   Future<String> shareLinks(

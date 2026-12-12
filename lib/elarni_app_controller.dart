@@ -1690,8 +1690,13 @@ extension _HomeController on _ElarniHomeState {
     };
     // A typed subscription link is added by its dialog; what that returned
     // goes on as any import's result does.
-    final typed = source == 'url' ? await _enterSubscriptionUrl() : null;
-    if (!mounted || (source == 'url' && typed == null)) return;
+    final typed = switch (source) {
+      'url' => await _enterSubscriptionUrl(),
+      'server' => await _newServer(),
+      _ => null,
+    };
+    if (!mounted || (const {'url', 'server'}.contains(source) && typed == null))
+      return;
     if (typed != null) previousSubscriptions = typed.before;
     _set(() {
       _busy = _importing = true;
@@ -1802,6 +1807,55 @@ extension _HomeController on _ElarniHomeState {
                 _ => _importFailure(error, added: false),
               };
             }
+          } finally {
+            if (mounted) _set(() => _busy = _importing = false);
+          }
+        },
+      ),
+    );
+    return outcome;
+  }
+
+  /// New server: adds the one server the user typed, field by field or as
+  /// one link or Xray configuration, through the import a pasted link takes.
+  /// Nothing is downloaded. Null when the user cancels; otherwise what the
+  /// import returned. A server refused stays in the dialog with the reason.
+  Future<
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+  >
+  _newServer() async {
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+    outcome;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => NewServerDialog(
+        onSubmit: ({fields, text}) async {
+          _set(() {
+            _busy = _importing = true;
+            _message = null;
+          });
+          try {
+            final composed = await widget.tunnelControl.composeServer(
+              fields: fields,
+              text: text,
+            );
+            final server = composed.text;
+            if (server == null || server.isEmpty) {
+              return (field: composed.field ?? 'server', message: null);
+            }
+            outcome = (
+              result: await widget.tunnelControl.importClientProfiles(
+                source: 'text',
+                content: server,
+              ),
+              error: null,
+              before: {
+                for (final group in _subscriptions.subscriptions) group.id,
+              },
+            );
+            return null;
+          } on Object catch (error) {
+            return (field: null, message: _importFailure(error, added: false));
           } finally {
             if (mounted) _set(() => _busy = _importing = false);
           }
