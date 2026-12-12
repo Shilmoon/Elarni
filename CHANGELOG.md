@@ -18,6 +18,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Added
 
+- For contributors: `elarni-domain` gains `directSources`, which takes the payload of `compileOutbound` or `compileProfile` (plus optional geodata `files`) and says whether the config it compiles to sends anything Direct and from where (route rules, the default route, DNS, per-app routing, the provider profile's own routing), each `certain` or `possible`. Nothing uses it yet; the macOS and iOS kill switch warning will.
 - macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
 
 ### Fixed

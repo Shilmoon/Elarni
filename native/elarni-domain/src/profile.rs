@@ -36,6 +36,8 @@ pub struct CompiledProfile {
     pub failover: Option<ProfileFailover>,
     /// The failover candidates that do not stand in, each with the reason.
     pub left_out: Vec<FailoverLeftOut>,
+    /// The prefix of the tags that are Elarni's in `config` (`Tunnel::prefix`).
+    pub(crate) prefix: String,
 }
 
 /// A server's identity for failover deduplication: its tag-stripped standing outbound plus the
@@ -564,7 +566,7 @@ fn normalize_xray_dns_address(address: &str) -> &str {
 // Xray normalizes each address via net.ParseAddress and parses it with Go's url.Parse (where
 // an empty trailing `#` fragment is omitted from u.String(), and non-ASCII runes are
 // percent-encoded so only ASCII case variants match "localhost").
-fn is_system_dns_address(address: &str) -> bool {
+pub(crate) fn is_system_dns_address(address: &str) -> bool {
     let normalized = normalize_xray_dns_address(address);
     let bare = normalized.strip_suffix('#').unwrap_or(normalized);
     bare.eq_ignore_ascii_case("localhost")
@@ -626,6 +628,7 @@ pub fn compile_profile(
     runtime: &RuntimeOptions,
     preferred_ip: Option<PreferredIp>,
 ) -> Result<CompiledProfile, CompileError> {
+    let prefix;
     let (config, failover, left_out) = if runtime.failover_candidates.is_empty() {
         let tunnel = compile_tunnel(
             profile,
@@ -636,6 +639,7 @@ pub fn compile_profile(
             runtime,
             preferred_ip,
         )?;
+        prefix = tunnel.prefix;
         (tunnel.config, tunnel.failover, Vec::new())
     } else {
         // A candidate's own tunnel is compiled as the tunnel is, by itself: the request its
@@ -652,6 +656,7 @@ pub fn compile_profile(
             &own,
             preferred_ip,
         )?;
+        prefix = tunnel.prefix.clone();
         own.failover_servers.clear();
         crate::rule_sets::stand_in(
             tunnel,
@@ -684,6 +689,7 @@ pub fn compile_profile(
         endpoints,
         failover,
         left_out,
+        prefix,
     })
 }
 
@@ -1466,7 +1472,7 @@ pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileE
     Ok(())
 }
 
-fn selector_matches(tag: &str, selector: &str) -> bool {
+pub(crate) fn selector_matches(tag: &str, selector: &str) -> bool {
     selector
         .strip_prefix("elarni-exact:")
         .map_or_else(|| tag.starts_with(selector), |exact| tag == exact)
