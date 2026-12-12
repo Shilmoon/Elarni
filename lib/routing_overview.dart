@@ -369,6 +369,7 @@ class RoutingOverview extends StatefulWidget {
     required this.onEditApps,
     required this.onEditProfile,
     this.onNewProfile,
+    this.onCustomDns,
     required this.onAssign,
     required this.explain,
     this.files,
@@ -407,6 +408,9 @@ class RoutingOverview extends StatefulWidget {
 
   /// New profile: an empty draft whose Save adds one more profile.
   final VoidCallback? onNewProfile;
+
+  /// Opens Settings > DNS's Custom DNS, whose Save chooses it for every server.
+  final VoidCallback? onCustomDns;
 
   /// Gives the chosen server's subscription a profile, turning it on when
   /// it is off.
@@ -1908,17 +1912,25 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     RoutingProfile? active,
     RoutingOverviewData? overview, {
     required bool dim,
-  }) => _DnsPanel(
-    key: const Key('routing-dns-panel'),
-    fromProfile: settings.useDNSFromJSON,
-    hasProfile: active != null,
-    dns: overview?.dns,
-    pending: active != null && _overview.pending,
-    dim: dim,
-    onEdit: active != null && enabled && settings.useDNSFromJSON
-        ? () => widget.onEditProfile(active, section: 1)
-        : null,
-  );
+  }) {
+    final custom = settings.profileDNSMode == 'custom';
+    final shown = _shown;
+    return _DnsPanel(
+      key: const Key('routing-dns-panel'),
+      fromProfile: settings.useDNSFromJSON && !custom,
+      custom: custom ? settings.customDNS ?? const {} : null,
+      hasProfile: active != null,
+      dns: overview?.dns,
+      pending: active != null && _overview.pending,
+      dim: dim,
+      // A turned-off profile's DNS can be edited before it is turned on.
+      onEditProfile:
+          shown != null && enabled && settings.useDNSFromJSON && !custom
+          ? () => widget.onEditProfile(shown, section: 1)
+          : null,
+      onCustomDns: enabled ? widget.onCustomDns : null,
+    );
+  }
 }
 
 /// The profile's DNS: one fact a row, with where each resolver's own
@@ -1927,22 +1939,32 @@ class _DnsPanel extends StatefulWidget {
   const _DnsPanel({
     super.key,
     required this.fromProfile,
+    required this.custom,
     required this.hasProfile,
     required this.dns,
     required this.pending,
     required this.dim,
-    required this.onEdit,
+    required this.onEditProfile,
+    required this.onCustomDns,
   });
 
   /// Whether the DNS is the profile's; Settings > DNS can set its own.
   final bool fromProfile;
+
+  /// Custom DNS's fields while Settings > DNS chooses it, else null.
+  final Map<String, Object?>? custom;
 
   /// Whether an enabled profile is shown.
   final bool hasProfile;
   final DnsView? dns;
   final bool pending;
   final bool dim;
-  final VoidCallback? onEdit;
+
+  /// The shown profile's DNS, which the profile has whether or not it is on.
+  final VoidCallback? onEditProfile;
+
+  /// Settings > DNS's own resolvers, for every server, apart from any profile.
+  final VoidCallback? onCustomDns;
 
   @override
   State<_DnsPanel> createState() => _DnsPanelState();
@@ -1972,7 +1994,16 @@ class _DnsPanelState extends State<_DnsPanel> {
       ),
     );
     final List<Widget> children;
-    if (!widget.fromProfile) {
+    if (widget.custom case final custom?) {
+      children = [
+        Text(l10n.routingDnsCustom, style: subtle),
+        if (custom.isNotEmpty)
+          row(
+            l10n.routingDnsLookups,
+            Text(customDnsSummary(custom), key: const Key('routing-dns-custom-summary')),
+          ),
+      ];
+    } else if (!widget.fromProfile) {
       children = [Text(l10n.routingDnsFromSettings, style: subtle)];
     } else if (!widget.hasProfile) {
       children = [Text(l10n.routingDnsNoProfile, style: subtle)];
@@ -2098,13 +2129,50 @@ class _DnsPanelState extends State<_DnsPanel> {
         ),
       ];
     }
+    // Every state has a way on: the profile's DNS while a profile supplies
+    // it, and Custom DNS, which is the app's, apart from any profile.
+    final actions = [
+      if (widget.onEditProfile case final edit?)
+        OutlinedButton(
+          key: const Key('routing-dns-edit-profile'),
+          onPressed: edit,
+          child: Text(l10n.editProfileDns),
+        ),
+      if (widget.onCustomDns case final custom?)
+        OutlinedButton(
+          key: const Key('routing-dns-custom'),
+          onPressed: custom,
+          child: Text(l10n.customDns),
+        ),
+    ];
     return _Panel(
       title: SettingsCategory.dns.label,
       dim: widget.dim,
-      onEdit: widget.onEdit,
-      children: children,
+      children: [
+        ...children,
+        if (actions.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Wrap(spacing: 8, runSpacing: 6, children: actions),
+          ),
+      ],
     );
   }
+}
+
+/// Custom DNS's resolvers in a line: each one's address and kind, as the
+/// Routing page's DNS panel names them.
+String customDnsSummary(Map<String, Object?> fields) {
+  String resolver(String role) {
+    final doh = fields['${role}DNSType'] == 'DoH';
+    final host = doh
+        ? Uri.tryParse('${fields['${role}DNSDomain'] ?? ''}')?.host ?? ''
+        : '';
+    final address = host.isEmpty ? '${fields['${role}DNSIP'] ?? ''}' : host;
+    return '$address · ${doh ? 'DoH' : 'UDP'}';
+  }
+
+  return {resolver('Remote'), resolver('Domestic')}.join(', ');
 }
 
 TextStyle _subtle(BuildContext context) =>
@@ -2474,13 +2542,11 @@ class _Panel extends StatelessWidget {
     required this.title,
     required this.children,
     this.dim = false,
-    this.onEdit,
   });
 
   final String title;
   final List<Widget> children;
   final bool dim;
-  final VoidCallback? onEdit;
 
   @override
   Widget build(BuildContext context) {
@@ -2502,8 +2568,6 @@ class _Panel extends StatelessWidget {
                 ),
               ),
             ),
-            if (onEdit != null)
-              OutlinedButton(onPressed: onEdit, child: Text(l10n.edit)),
           ],
         ),
         const SizedBox(height: 6),

@@ -522,6 +522,13 @@
   },
   "routingDnsFromSettings": "1.1.1.1, chosen in Settings → DNS.",
   "routingDnsNoProfile": "From the server’s configuration, else 1.1.1.1.",
+  "customDns": "Custom DNS",
+  "customDnsHelp": "Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile.",
+  "customDnsScope": "Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.",
+  "customDnsNotSet": "Not set up yet",
+  "setUp": "Set up",
+  "routingDnsCustom": "Custom DNS, chosen in Settings → DNS.",
+  "editProfileDns": "Edit profile DNS",
   "routingProfilesCount": "{count, plural, =1{1 profile} other{{count} profiles}}, {enabled} enabled",
   "@routingProfilesCount": {
     "placeholders": {

@@ -228,6 +228,7 @@ struct ConnectionEditor: View {
   @State private var base: IOSTunnelSettings
   @State private var editingDNS: RoutingProfile?
   @State private var creatingDNS = false
+  @State private var editingCustomDNS = false
   @State private var advancedRoutesOpen = false
   init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
   enum SwitchSavePlan: Equatable {
@@ -398,9 +399,21 @@ struct ConnectionEditor: View {
         Section {
           Picker("DNS settings", selection: $value.profileDNSMode) {
             Text("Provider profile").tag("inherit"); Text("Routing profile").tag("routing"); Text("1.1.1.1").tag("default")
+            Text("Custom DNS").tag("custom")
+          }
+          // Custom DNS not set up yet opens its editor, whose Save chooses it.
+          .onChange(of: value.profileDNSMode) { old, new in
+            if new == "custom", model.settings.customDNS == nil { value.profileDNSMode = old; editingCustomDNS = true }
           }
           Toggle("Resolve server before connecting", isOn: $value.resolveServer)
         } footer: { Text("Default DNS is 1.1.1.1. Other DNS and domain rules are set in a routing profile.") }
+        // Opens even with no server or profile, and keeps its resolvers while another choice is in force.
+        Section {
+          AppActionRow(model.settings.customDNS == nil ? "Set up Custom DNS" : "Edit Custom DNS", systemImage: "server.rack") { editingCustomDNS = true }
+            .disabled(model.busy).accessibilityIdentifier("settings.customDNS")
+        } footer: {
+          Text(model.settings.customDNSSummary ?? String(localized: "Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile."))
+        }
         if value.profileDNSMode == "routing" {
           Section("Routing profiles") {
             ForEach(model.routingProfiles.filter(\.enabled)) { profile in AppActionRow("Edit DNS: \(profile.name)", systemImage: "slider.horizontal.3") { editingDNS = profile } }
@@ -471,6 +484,12 @@ struct ConnectionEditor: View {
     }
     .sheet(item: $editingDNS) { profile in NavigationStack { RoutingEditor(profile: profile, initialSection: "dns", inSheet: true) } }
     .sheet(isPresented: $creatingDNS) { NavigationStack { RoutingEditor(profile: nil, initialSection: "dns", inSheet: true) } }
+    // Custom DNS's Save chooses it: the picker shows what is saved, unless it was changed here.
+    .sheet(isPresented: $editingCustomDNS, onDismiss: {
+      if model.settings.profileDNSMode != base.profileDNSMode {
+        value.profileDNSMode = model.settings.profileDNSMode; base.profileDNSMode = model.settings.profileDNSMode
+      }
+    }) { NavigationStack { RoutingEditor(customDNS: RoutingDomainDecoder.customDNSFields(model.settings.customDNS)) } }
   }
 }
 

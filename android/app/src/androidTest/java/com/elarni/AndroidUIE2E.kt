@@ -239,6 +239,66 @@ class AndroidUIE2E {
         assertEquals("", snapshot().assignments.string(source.string("id")))
     }
 
+    // Custom DNS needs no server or profile: Settings > DNS's tile and the Routing tab's DNS card open one editor. Back drops
+    // its draft, a draft the tunnel could not read is refused with nothing saved, and Save stores it and chooses it.
+    @Test fun customDnsWorksWithoutAServerOrProfile() {
+        fun customDns() = snapshot().settings.optJSONObject("customDNS")
+        fun leaveEditor() {
+            dismissKeyboard()
+            ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+            click("Discard")
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("custom-dns-editor").fetchSemanticsNodes().isEmpty() }
+        }
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("DNS")
+        ui.onNodeWithTag("settings-custom-dns").performScrollTo().assert(hasText("Not set up yet", substring = true))
+        ui.onNodeWithTag("settings-custom-dns").performClick()
+        ui.onNodeWithTag("custom-dns-scope").assertExists()
+        ui.onNodeWithTag("routing-dns-ip:Remote").performTextReplacement("203.0.113.53")
+        leaveEditor()
+        assertNull(customDns())
+        assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
+
+        ui.onNodeWithTag("settings-custom-dns").performScrollTo().performClick()
+        ui.onNodeWithTag("routing-dns-ip:Remote").assertTextContains("1.1.1.1")
+        ui.onNodeWithTag("routing-host-add").performScrollTo().performClick()
+        ui.onNodeWithTag("routing-host:0").performTextInput("fixture.test")
+        ui.onNodeWithTag("routing-host-address:0").performTextInput("not-an-address")
+        dismissKeyboard()
+        ui.onNodeWithTag("routing-editor-save").performClick()
+        ui.waitUntil(5000) { repo.state.value.error != null }
+        ui.onNodeWithTag("custom-dns-editor").assertExists()
+        assertNull(customDns())
+        assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
+        ui.onNodeWithContentDescription("Dismiss").performClick()
+
+        ui.onNodeWithTag("routing-host-remove:0").performScrollTo().performClick()
+        ui.onNodeWithTag("routing-dns-ip:Remote").performScrollTo().performTextReplacement("203.0.113.53")
+        dismissKeyboard()
+        ui.onNodeWithTag("routing-editor-save").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("custom-dns-editor").fetchSemanticsNodes().isEmpty() }
+        assertEquals("custom", snapshot().settings.string("profileDNSMode"))
+        assertEquals("203.0.113.53", customDns()?.string("RemoteDNSIP"))
+        assertTrue(snapshot().routes.isEmpty())
+        ui.onNodeWithTag("settings-custom-dns").performScrollTo().assert(hasText("203.0.113.53 · UDP, 1.1.1.1 · UDP", substring = true))
+
+        // Another choice keeps the resolvers as a draft; the Routing tab says which DNS is in force and opens the same editor.
+        call("settings", obj("settings" to obj("profileDNSMode" to "default")))
+        assertEquals("203.0.113.53", customDns()?.string("RemoteDNSIP"))
+        call("settings", obj("settings" to obj("profileDNSMode" to "custom")))
+        ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-dns"))
+        ui.onNodeWithTag("routing-dns-custom-summary", useUnmergedTree = true).assertTextContains("203.0.113.53 · UDP, 1.1.1.1 · UDP")
+        ui.onNodeWithTag("routing-dns-edit-profile").assertDoesNotExist()
+        ui.onNodeWithTag("routing-dns-custom").performClick()
+        ui.onNodeWithTag("routing-dns-ip:Remote").assertTextContains("203.0.113.53")
+        ui.onNodeWithTag("routing-dns-ip:Remote").performTextReplacement("203.0.113.54")
+        dismissKeyboard()
+        ui.onNodeWithTag("routing-editor-save").performClick()
+        ui.waitUntil(5000) { customDns()?.string("RemoteDNSIP") == "203.0.113.54" }
+        ui.onNodeWithTag("routing-dns").assertExists()
+    }
+
     @Test fun rawRoutingSaveUsesVisibleTextAndRefreshesForm() {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
         clickNewProfile()

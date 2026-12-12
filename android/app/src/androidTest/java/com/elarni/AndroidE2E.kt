@@ -249,6 +249,49 @@ class AndroidE2E {
         assertEquals("firefox", snapshot().settings.getString("tlsFingerprint"))
     }
 
+    // Custom DNS replaces only the resolvers, and only while it is chosen: as a draft under another choice it changes nothing,
+    // the assigned profile's rules stay, a draft the tunnel could not read is refused with the saved one kept, and it is stored.
+    @Test fun e_customDnsReachesTheCompiledServerOnlyWhileChosen() {
+        call("import", obj("text" to link()))
+        val id = snapshot().nodes.single().getString("id")
+        call("select", obj("id" to id))
+        fun dns() = snapshot().compile(id, ui.activity).getJSONObject("dns").toString()
+        fun rules() = snapshot().compile(id, ui.activity).getJSONObject("routing")
+        val custom = obj("RemoteDNSType" to "DoU", "RemoteDNSIP" to "203.0.113.53", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "203.0.113.54", "FakeDNS" to "false")
+        call("settings", obj("settings" to obj("customDNS" to custom)))
+        assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
+        assertFalse(dns().contains("203.0.113.53"))
+
+        val profile = obj("Name" to "Synthetic routing", "DomainStrategy" to "IPOnDemand", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "DirectSites" to JSONArray(listOf("domain:example.test")))
+        call("import", obj("text" to "elarni://routing/add/" + android.util.Base64.encodeToString(profile.toString().toByteArray(), android.util.Base64.NO_WRAP)))
+        val route = snapshot().routes.single().getString("id")
+        call("assignRouting", obj("id" to snapshot().sources.single().getString("id"), "routeId" to route))
+        call("settings", obj("settings" to obj("profileDNSMode" to "routing")))
+        assertTrue(dns().contains("8.8.8.8")); assertFalse(dns().contains("203.0.113.53"))
+        val assignments = snapshot().assignments.toString()
+
+        call("settings", obj("settings" to obj("profileDNSMode" to "custom")))
+        assertTrue(dns().contains("203.0.113.53")); assertTrue(dns().contains("203.0.113.54")); assertFalse(dns().contains("8.8.8.8"))
+        assertEquals("IPOnDemand", rules().getString("domainStrategy"))
+        assertTrue(rules().getJSONArray("rules").toString().contains("example.test"))
+        assertEquals(assignments, snapshot().assignments.toString())
+
+        val refused = JSONObject(custom.toString()).put("DomesticDNSDomains", JSONArray(listOf("geosite:cn")))
+        assertEquals("invalid_settings", expectFailure { call("settings", obj("settings" to obj("customDNS" to refused))) })
+        assertEquals("invalid_settings", expectFailure { call("settings", obj("settings" to obj("customDNS" to JSONObject(custom.toString()).put("RemoteDNSType", "DoH").put("RemoteDNSDomain", "not a url")))) })
+        assertEquals(Catalog.canonical(custom), Catalog.canonical(snapshot().settings.getJSONObject("customDNS")))
+        assertTrue(dns().contains("203.0.113.53"))
+
+        // Another choice keeps it as a draft, and choosing it again brings it back.
+        call("settings", obj("settings" to obj("profileDNSMode" to "default")))
+        assertFalse(dns().contains("203.0.113.53")); assertTrue(dns().contains("1.1.1.1"))
+        call("settings", obj("settings" to obj("profileDNSMode" to "custom")))
+        assertTrue(dns().contains("203.0.113.53"))
+        val saved = Catalog(EncryptedStore(ui.activity).load()!!.getJSONObject("committed"))
+        assertEquals("custom", saved.settings.getString("profileDNSMode"))
+        assertEquals(Catalog.canonical(custom), Catalog.canonical(saved.settings.getJSONObject("customDNS")))
+    }
+
     // As on the desktop, a server's stored Xray JSON can be replaced by one that still reads as one server.
     @Test fun e_serverConfigEditReplacesTheStoredServer() {
         call("import", obj("text" to link()))

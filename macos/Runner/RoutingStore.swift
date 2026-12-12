@@ -1572,6 +1572,19 @@ enum RoutingDomainDecoder {
       profile: decoded["profile"] as? [String: Any], routeModel: decoded["routeModel"] as? [String: Any])
   }
 
+  /// Settings > DNS's Custom DNS fields as the domain checked them, as the tunnel reads them, in JSON text
+  /// with sorted keys; nil when refused.
+  static func customDNSText(_ fields: [String: Any]) -> String? {
+    guard let checked = try? request("customDns", payload: ["customDns": fields])["customDns"],
+          let data = try? JSONSerialization.data(withJSONObject: checked, options: [.sortedKeys]) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  /// The fields of saved Custom DNS text.
+  static func customDNSFields(_ text: String?) -> [String: Any]? {
+    text.flatMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
+  }
+
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
     let reply = try requestStatus(operation, payload: payload)
     guard reply.status == ELARNI_STATUS_OK, let response = reply.response else { throw RoutingStoreError.invalidImport }

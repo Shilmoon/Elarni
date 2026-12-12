@@ -597,6 +597,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             "perAppMode" to setting.getString("perAppMode"), "perAppProcesses" to JSONArray(setting.strings("perAppProcesses").map(::process)))
         // Validating every server leaves targets out: one deleted server must fail its app's connect, not every catalog change.
         if (perApp) runtime.put("perAppTargets", perAppTargets(setting, ::process))
+        if (setting.optString("profileDNSMode") == "custom") setting.optJSONObject("customDNS")?.let { runtime.put("customDns", it) }
         (if (setting.getBoolean("inboundAuthEnabled")) data.getJSONObject("inboundCredentials") else inboundAuth)?.let { runtime.put("inboundAuth", it) }
         val request = obj("socksPort" to setting.getInt("socksPort"), "packetBackend" to if (vpn) "xrayTun" else "nativeTun2Proxy", "tunMtu" to ElarniVpnService.MTU, "runtime" to runtime)
         route?.let { request.put("routes", it.getJSONObject("routeModel")) }

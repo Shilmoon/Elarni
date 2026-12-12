@@ -80,7 +80,7 @@ def fixture_mtu():
 RUNNER = 'com.elarni.debug.test/androidx.test.runner.AndroidJUnitRunner'
 # Tests per class (the catalog's without its large-geofile test, with the one that runs apart before the restart tests);
 # shards of one AVD must add up to them.
-EXPECTED = {'com.elarni.AndroidE2E': 80, 'com.elarni.AndroidUIE2E': 66, 'com.elarni.AndroidVpnE2E': 32}
+EXPECTED = {'com.elarni.AndroidE2E': 81, 'com.elarni.AndroidUIE2E': 67, 'com.elarni.AndroidVpnE2E': 32}
 out = ROOT / '.build/android-development'
 native_env = env.copy()
 host = 'darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64'

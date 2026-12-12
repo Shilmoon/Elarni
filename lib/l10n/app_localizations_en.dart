@@ -1059,6 +1059,29 @@ class AppLocalizationsEn extends AppLocalizations {
       'From the server’s configuration, else 1.1.1.1.';
 
   @override
+  String get customDns => 'Custom DNS';
+
+  @override
+  String get customDnsHelp =>
+      'Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile.';
+
+  @override
+  String get customDnsScope =>
+      'Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.';
+
+  @override
+  String get customDnsNotSet => 'Not set up yet';
+
+  @override
+  String get setUp => 'Set up';
+
+  @override
+  String get routingDnsCustom => 'Custom DNS, chosen in Settings → DNS.';
+
+  @override
+  String get editProfileDns => 'Edit profile DNS';
+
+  @override
   String routingProfilesCount(int count, int enabled) {
     String _temp0 = intl.Intl.pluralLogic(
       count,

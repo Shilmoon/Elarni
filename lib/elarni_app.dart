@@ -13,7 +13,8 @@ import 'routing_editor.dart';
 import 'desktop_integration.dart';
 import 'per_app_routing.dart';
 import 'routing_explain.dart' show GeoFilePaths, RoutingExplainClient;
-import 'routing_overview.dart' show ProfileAction, RoutingOverview;
+import 'routing_overview.dart'
+    show ProfileAction, RoutingOverview, customDnsSummary;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
@@ -334,6 +335,8 @@ typedef _RoutingEditing = ({
   DesktopPage from,
   int? back,
   RoutingEditorDraft draft,
+  // Settings > DNS's Custom DNS rather than a profile.
+  bool customDns,
 });
 
 /// The record a failed server test leaves at [at], or null when the test
@@ -1067,6 +1070,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       onEditProfile: (profile, {section = 0}) =>
           unawaited(_editStructuredRouting(profile, initialSection: section)),
       onNewProfile: () => unawaited(_editStructuredRouting(null)),
+      onCustomDns: () => unawaited(_editCustomDns()),
       onAssign: (id) {
         if (routedGroup case final group?) {
           final off = _routing.profiles.any(
@@ -1771,18 +1775,40 @@ class _ElarniHomeState extends State<ElarniHome> {
                 child: Text(l10n.routingProfile),
               ),
               DropdownMenuItem(value: 'default', child: Text('1.1.1.1')),
+              DropdownMenuItem(value: 'custom', child: Text(l10n.customDns)),
             ],
             onChanged: _busy
                 ? null
                 : (value) {
-                    if (value != null)
+                    // Custom DNS not set yet opens its editor, whose Save
+                    // chooses it; a saved one is chosen again as it was.
+                    if (value == 'custom' && _settings.customDNS == null) {
+                      unawaited(_editCustomDns());
+                    } else if (value != null) {
                       _saveSettings(
                         _settings.copyWith(
                           profileDNSMode: value,
                           useDNSFromJSON: value != 'default',
                         ),
                       );
+                    }
                   },
+          ),
+        ),
+        // Opens even with no server or profile, and keeps its resolvers while
+        // another choice is in force.
+        KeyedSubtree(
+          key: const Key('settings-custom-dns'),
+          child: action(
+            title: ElarniHelpLabel(l10n.customDns, help: l10n.customDnsHelp),
+            subtitle: Text(
+              switch (_settings.customDNS) {
+                final fields? => customDnsSummary(fields),
+                null => l10n.customDnsNotSet,
+              },
+            ),
+            label: _settings.customDNS == null ? l10n.setUp : l10n.edit,
+            onPressed: _busy ? null : () => unawaited(_editCustomDns()),
           ),
         ),
         if (_settings.profileDNSMode == 'routing') ...[

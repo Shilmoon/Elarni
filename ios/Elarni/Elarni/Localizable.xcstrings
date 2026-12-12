@@ -1275,6 +1275,16 @@
         }
       }
     },
+    "Add a site…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить сайт…"
+          }
+        }
+      }
+    },
     "Add by name" : {
       "localizations" : {
         "ru" : {
@@ -2594,6 +2604,26 @@
         }
       }
     },
+    "Custom DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Свой DNS"
+          }
+        }
+      }
+    },
+    "Custom DNS, chosen in Settings → DNS." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Свой DNS, выбран в Настройки → DNS."
+          }
+        }
+      }
+    },
     "DNS" : {
       "shouldTranslate" : false
     },
@@ -3276,6 +3306,16 @@
         }
       }
     },
+    "Edit Custom DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить свой DNS"
+          }
+        }
+      }
+    },
     "Edit DNS: %@" : {
       "localizations" : {
         "ru" : {
@@ -3302,6 +3342,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Изменить как текст"
+          }
+        }
+      }
+    },
+    "Edit profile DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить DNS профиля"
           }
         }
       }
@@ -7477,6 +7527,16 @@
         }
       }
     },
+    "Set up Custom DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настроить свой DNS"
+          }
+        }
+      }
+    },
     "Settings" : {
       "localizations" : {
         "ru" : {
@@ -9170,6 +9230,16 @@
         }
       }
     },
+    "Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется для всех серверов и профилей маршрутизации, пока в Настройки → DNS выбран свой DNS. Сохранение выбирает его; правила и назначения профилей не меняются."
+          }
+        }
+      }
+    },
     "Used for no site: its site list is empty" : {
       "localizations" : {
         "ru" : {
@@ -9484,6 +9554,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ваше значение"
+          }
+        }
+      }
+    },
+    "Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ваши DNS-серверы для всех серверов и профилей маршрутизации, пока выше выбран свой DNS. Профиль маршрутизации не нужен."
           }
         }
       }

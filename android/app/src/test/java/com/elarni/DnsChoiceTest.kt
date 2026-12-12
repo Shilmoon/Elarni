@@ -31,6 +31,34 @@ class DnsChoiceTest {
         }
     }
 
+    // Custom DNS is chosen on purpose: a load keeps it whatever the old flag said, and a save keeps it.
+    @Test fun customDnsIsKeptByALoadAndASave() {
+        for (flag in listOf(true, false)) {
+            val value = saved(flag, "custom").put("customDNS", JSONObject(DnsChoice.CUSTOM_DEFAULTS.toString()))
+            assertEquals(!flag, DnsChoice.migrate(value))
+            assertEquals(true to "custom", pair(value))
+            assertFalse(DnsChoice.migrate(value))
+            assertEquals("1.1.1.1", value.getJSONObject("customDNS").getString("RemoteDNSIP"))
+        }
+    }
+
+    @Test fun customDnsKeepsOnlyItsResolverKeys() {
+        val profile = JSONObject(DnsChoice.CUSTOM_DEFAULTS.toString()).put("Name", "Profile").put("DirectSites", org.json.JSONArray(listOf("domain:example.test")))
+            .put("DnsHosts", JSONObject().put("fixture.test", "192.0.2.1")).put("DomesticDNSDomains", org.json.JSONArray(listOf("domain:example.test")))
+        val fields = DnsChoice.customFields(profile)
+        assertEquals(setOf("RemoteDNSType", "RemoteDNSIP", "DomesticDNSType", "DomesticDNSIP", "FakeDNS", "DnsHosts", "DomesticDNSDomains"), fields.keys().asSequence().toSet())
+        assertTrue(DnsChoice.CUSTOM_FIELDS.containsAll(fields.keys().asSequence().toList()))
+    }
+
+    // The Routing card and the Settings tile name each resolver once: a DoH resolver by its URL's host.
+    @Test fun customDnsSummaryNamesEachResolver() {
+        assertEquals("1.1.1.1 · UDP", DnsChoice.customSummary(DnsChoice.CUSTOM_DEFAULTS))
+        val doh = JSONObject(DnsChoice.CUSTOM_DEFAULTS.toString()).put("RemoteDNSType", "DoH").put("RemoteDNSDomain", "https://dns.example.test/dns-query").put("RemoteDNSIP", "192.0.2.53")
+        assertEquals("dns.example.test · DoH, 1.1.1.1 · UDP", DnsChoice.customSummary(doh))
+        // A DoH URL with no host is named by its bootstrap address.
+        assertEquals("192.0.2.53 · DoH, 1.1.1.1 · UDP", DnsChoice.customSummary(doh.put("RemoteDNSDomain", "")))
+    }
+
     // An edit merges the new mode into settings whose flag still follows the old one.
     @Test fun anEditedModeIsNotTurnedBackByTheOldFlag() {
         for ((mode, flag) in listOf("inherit" to true, "routing" to true, "default" to false)) {

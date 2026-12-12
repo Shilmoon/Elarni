@@ -11,6 +11,7 @@ struct RoutingView: View {
   @State private var sheet: RoutingSheet?
   /// The rules editor pushed on this page.
   @State private var editing: RoutingEditorTarget?
+  @State private var editingCustomDNS = false
   @State private var details: String?
   @State private var routes = false
   @State private var deleting = false
@@ -91,6 +92,9 @@ struct RoutingView: View {
       }
     }
     .sheet(item: $share) { ShareView(item: $0) }
+    .sheet(isPresented: $editingCustomDNS) {
+      NavigationStack { RoutingEditor(customDNS: RoutingDomainDecoder.customDNSFields(model.settings.customDNS)) }
+    }
     .confirmationDialog("Delete this routing profile?", isPresented: $deleting, titleVisibility: .visible, presenting: shown) { profile in
       Button("Delete profile", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.delete(id: profile.id) } } }
     }
@@ -550,7 +554,7 @@ struct RoutingView: View {
 
   // MARK: DNS
 
-  private var dnsFromProfile: Bool { model.settings.profileDNSMode != "default" }
+  private var dnsFromProfile: Bool { !["default", "custom"].contains(model.settings.profileDNSMode) }
 
   private var dnsCard: some View {
     let open: (() -> Void)? = if let active, dnsFromProfile, !model.busy { { editing = RoutingEditorTarget(profileID: active.id, section: "dns") } } else { nil }
@@ -566,6 +570,16 @@ struct RoutingView: View {
         }
       }
       dnsContent
+      // Every state has a way on: the shown profile's DNS while a profile supplies it, even turned off, and Custom DNS,
+      // which is the app's, apart from any profile.
+      HStack(spacing: 8) {
+        if let shown, dnsFromProfile {
+          Button("Edit profile DNS") { editing = RoutingEditorTarget(profileID: shown.id, section: "dns") }
+            .accessibilityIdentifier("routing.dns.editProfile")
+        }
+        Button("Custom DNS") { editingCustomDNS = true }.accessibilityIdentifier("routing.dns.custom")
+      }
+      .buttonStyle(.bordered).controlSize(.small).font(.footnote).disabled(model.busy)
     }
     .padding(.horizontal, 12).padding(.vertical, 10)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -576,7 +590,12 @@ struct RoutingView: View {
   }
 
   @ViewBuilder private var dnsContent: some View {
-    if !dnsFromProfile {
+    if model.settings.profileDNSMode == "custom" {
+      subtle(String(localized: "Custom DNS, chosen in Settings → DNS."))
+      if let summary = model.settings.customDNSSummary {
+        dnsRow(String(localized: "Lookups")) { Text(verbatim: summary).accessibilityIdentifier("routing.dns.customSummary") }
+      }
+    } else if !dnsFromProfile {
       subtle(String(localized: "1.1.1.1, chosen in Settings → DNS."))
     } else if let rules {
       dnsRows(rules)
