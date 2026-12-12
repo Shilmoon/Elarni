@@ -244,7 +244,7 @@ private val LocalReselect = compositionLocalOf { 0 }
             RouteIcon("import", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.import_action))
         }
         AppMenu(open, { open = false }) {
-            DropdownMenuItem({ Text(tr(R.string.enter_subscription_url)) }, { open = false; activity.interaction.subscriptionURL = "" })
+            DropdownMenuItem({ Text(tr(R.string.enter_subscription_url)) }, { open = false; activity.interaction.openSubscriptionURL() })
             DropdownMenuItem({ Text(tr(R.string.import_from_clipboard)) }, { open = false; activity.paste() })
             DropdownMenuItem({ Text(tr(R.string.open_file)) }, { open = false; activity.pick("import") })
             DropdownMenuItem({ Text(tr(R.string.scan_qr_code)) }, { open = false; scan() })
@@ -258,20 +258,21 @@ private val LocalReselect = compositionLocalOf { 0 }
 @Composable private fun SubscriptionURLDialog(activity: MainActivity) {
     val interaction = activity.interaction
     val text = interaction.subscriptionURL ?: return
-    var error by remember { mutableStateOf<String?>(null) }
-    var pending by remember { mutableStateOf(false) }
+    val pending = interaction.subscriptionURLPending
+    val error = interaction.subscriptionURLError
     fun submit() {
-        if (pending) return
-        if (text.isBlank()) { error = tr(R.string.enter_the_subscription_link); return }
-        pending = true; error = null
+        if (interaction.subscriptionURLPending) return
+        if (text.isBlank()) { interaction.subscriptionURLError = tr(R.string.enter_the_subscription_link); return }
+        interaction.subscriptionURLPending = true; interaction.subscriptionURLError = null
         activity.run("addSubscription", obj("url" to text), failed = { failure ->
-            pending = false
-            if (failure?.source != null) interaction.subscriptionURL = null else error = errorMessage(failure?.code ?: "operation_failed")
-        }) { pending = false; interaction.subscriptionURL = null }
+            interaction.subscriptionURLPending = false
+            if (failure?.source != null) interaction.subscriptionURL = null
+            else interaction.subscriptionURLError = errorMessage(failure?.code ?: "operation_failed")
+        }) { interaction.subscriptionURLPending = false; interaction.subscriptionURL = null }
     }
     AlertDialog(onDismissRequest = { if (!pending) interaction.subscriptionURL = null }, title = { Text(tr(R.string.enter_subscription_url)) },
         text = {
-            OutlinedTextField(text, { interaction.subscriptionURL = it; error = null }, Modifier.fillMaxWidth().testTag("subscription-url-field"),
+            OutlinedTextField(text, { interaction.subscriptionURL = it; interaction.subscriptionURLError = null }, Modifier.fillMaxWidth().testTag("subscription-url-field"),
                 enabled = !pending, singleLine = true, label = { Text(tr(R.string.subscription_url)) }, placeholder = { Text("https://") },
                 isError = error != null, supportingText = error?.let { { Text(it) } },
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
@@ -883,7 +884,7 @@ fun updatedAgo(seconds: Double): String = when {
                     OnboardingStep(1, tr(R.string.get_a_subscription_link_or_qr))
                     OnboardingStep(2, tr(R.string.add_it_here)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton({ activity.interaction.subscriptionURL = "" }, enabled = !state.busy) { Text(tr(R.string.enter_subscription_url)) }
+                            OutlinedButton({ activity.interaction.openSubscriptionURL() }, enabled = !state.busy) { Text(tr(R.string.enter_subscription_url)) }
                             OutlinedButton({ activity.paste() }, enabled = !state.busy) { Text(tr(R.string.import_from_clipboard)) }
                             OutlinedButton({ navigate("scanQR", "") }, enabled = !state.busy) { Text(tr(R.string.scan_qr_code)) }
                             OutlinedButton({ activity.pick("import") }, enabled = !state.busy) { Text(tr(R.string.open_file)) }
@@ -1137,7 +1138,7 @@ internal fun protocolParts(node: JSONObject): List<String> {
             Text(tr(R.string.no_subscriptions), style = MaterialTheme.typography.titleLarge)
             Text(tr(R.string.import_a_provider_link_or_local), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton({ activity.interaction.subscriptionURL = "" }, enabled = !busy) { Text(tr(R.string.enter_subscription_url)) }
+                OutlinedButton({ activity.interaction.openSubscriptionURL() }, enabled = !busy) { Text(tr(R.string.enter_subscription_url)) }
                 OutlinedButton({ activity.paste() }, enabled = !busy) { Text(tr(R.string.import_from_clipboard)) }
                 OutlinedButton({ navigate("scanQR", "") }, enabled = !busy) { Text(tr(R.string.scan_qr_code)) }
                 OutlinedButton({ activity.pick("import") }, enabled = !busy) { Text(tr(R.string.open_file)) }

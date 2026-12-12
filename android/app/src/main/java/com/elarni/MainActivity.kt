@@ -53,6 +53,12 @@ class InteractionModel : ViewModel() {
     var importDestination by mutableStateOf<String?>(null)
     /** The link Enter subscription URL holds while its dialog is open, null while closed: in memory only, gone with the dialog. */
     var subscriptionURL by mutableStateOf<String?>(null)
+    /** Set while the typed link's add runs, and the reason a refused link stays under the field: both live here beside the
+     *  link, so a dialog recreated with its activity, as after a rotation, keeps Add disabled and the reason shown. */
+    var subscriptionURLPending by mutableStateOf(false)
+    var subscriptionURLError by mutableStateOf<String?>(null)
+    /** Opens Enter subscription URL with an empty field. */
+    fun openSubscriptionURL() { subscriptionURL = ""; subscriptionURLError = null }
     var importing = false
     var importSources = emptyList<String>()
     var importRoutes = emptyList<String>()

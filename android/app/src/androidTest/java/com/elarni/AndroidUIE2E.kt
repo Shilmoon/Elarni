@@ -1727,6 +1727,28 @@ class AndroidUIE2E {
         assertNull(ui.activity.interaction.subscriptionURL)
         assertEquals(1, snapshot().sources.size)
     }
+    // The typed link's add outlives a recreated activity, as after a rotation: the dialog keeps its draft with Add disabled
+    // until the add ends, so a second tap cannot start a second download.
+    @Test fun enterSubscriptionURLStaysPendingAcrossRecreation() {
+        HTTPFixture().use { feed ->
+            feed.body = "socks://127.0.0.1:18100#Provider%20server"
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val requests = feed.requests.get()
+            // The subscription's approved download holds its answer while the activity is recreated.
+            feed.stall = 8000
+            ui.onNodeWithContentDescription("Import profiles").performClick()
+            ui.onNode(hasText("Enter subscription URL") and hasAnyAncestor(isPopup())).performClick()
+            ui.onNodeWithTag("subscription-url-field").performTextInput(feed.url)
+            click("Add")
+            ui.waitUntil(10_000) { feed.requests.get() > requests }
+            ui.activityRule.scenario.recreate()
+            ui.onNodeWithTag("subscription-url-field").assert(hasText(feed.url))
+            ui.onNode(hasText("Add") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsNotEnabled().performClick()
+            ui.waitUntil(20_000) { ui.onAllNodesWithTag("subscription-url-field").fetchSemanticsNodes().isEmpty() }
+            assertEquals(requests + 1, feed.requests.get())
+            assertEquals(1, snapshot().sources.size)
+        }
+    }
     @Test fun providerRoutingNoteSitsInsideItsAssignment() {
         HTTPFixture().use { feed ->
             val profile = obj("Name" to "Provider routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
