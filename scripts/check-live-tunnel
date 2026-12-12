@@ -6,6 +6,11 @@ cd "$ROOT"
 if [ -z "${ELARNI_CHECK_REPORT:-}" ]; then
   exec python3 scripts/check_report.py -- sh "$ROOT/scripts/check-live-tunnel" "$@"
 fi
+# A fixture process is stopped with stop(), never waited for with waitUntilExit() (see launch in the checks).
+if grep -nE '\.waitUntilExit\(' macos/Checks/LiveTunnelChecks.swift; then
+  echo "FAIL live tunnel checks wait with waitUntilExit(); use launch and stop" >&2
+  exit 1
+fi
 python3 scripts/native-build rust --release
 python3 scripts/native-build go
 mkdir -p .build/checks

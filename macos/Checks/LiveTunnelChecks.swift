@@ -491,9 +491,27 @@ struct LiveTunnelChecks {
     print("PASS a restart with unchanged inputs reuses the running configuration and other inputs compile")
   }
 
+  /// Runs a fixture process; the semaphore is signalled when it exits. Async checks must not call
+  /// `waitUntilExit()`: Foundation decides whether to wait for the launching thread's run loop by looking for the
+  /// task's address in the waiting thread's list of tasks it launched. That list keeps the addresses of freed tasks,
+  /// and a new task can get one of them. An async check resumes on any pool thread, none of which runs its run loop,
+  /// so the wait for the plan's own server hung until the watchdog failed the run.
+  static func launch(_ process: Process) throws -> DispatchSemaphore {
+    let exited = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in exited.signal() }
+    try process.run()
+    return exited
+  }
+
+  /// Stops a process `launch` ran and waits for its exit, on whatever thread this runs.
+  static func stop(_ process: Process, _ exited: DispatchSemaphore) {
+    process.terminate()
+    exited.wait()
+  }
+
   /// A VLESS server on this machine that hands every connection to `target`: a process of its own, so
   /// that it can die under a running core.
-  static func serverProcess(target: UInt16) throws -> (process: Process, port: UInt16) {
+  static func serverProcess(target: UInt16) throws -> (process: Process, port: UInt16, exited: DispatchSemaphore) {
     guard CommandLine.arguments.count > 1 else { throw Failure(message: "the path of elarni-core is the first argument") }
     let listener = try boundSocket(SOCK_STREAM)
     Darwin.close(listener.fd)
@@ -503,7 +521,7 @@ struct LiveTunnelChecks {
     process.standardInput = input
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
-    try process.run()
+    let exited = try launch(process)
     let config: [String: Any] = [
       "log": ["loglevel": "none"],
       "inbounds": [["listen": "127.0.0.1", "port": Int(listener.port), "protocol": "vless",
@@ -524,7 +542,7 @@ struct LiveTunnelChecks {
       process.terminate()
       throw Failure(message: "a fixture server did not start")
     }
-    return (process, listener.port)
+    return (process, listener.port, exited)
   }
 
   // The core keeps the plan's backup servers as outbounds and moves to one by itself when the plan's own
@@ -628,8 +646,7 @@ struct LiveTunnelChecks {
       let again = try await prepare()
       try require(again.source == prepared.source && again.failover == prepared.failover,
         "the running configuration handed back lost its failover request")
-      first.process.terminate()
-      first.process.waitUntilExit()
+      stop(first.process, first.exited)
       let deadline = Date().addingTimeInterval(30)
       var passed = false
       while !passed, Date() < deadline {
@@ -735,8 +752,7 @@ struct LiveTunnelChecks {
       try require(status?.active == "rules-a" && status?.switches == 0, "the selector at the start: \(String(describing: status))")
       var passes = reached("198.51.100.7"), blocked = reached("198.51.100.8")
       try require(passes && !blocked, "the plan's own rules: the address the backup blocks \(passes), its own blocked one \(blocked)")
-      first.process.terminate()
-      first.process.waitUntilExit()
+      stop(first.process, first.exited)
       let deadline = Date().addingTimeInterval(30)
       var moved = false
       while !moved, Date() < deadline {
@@ -751,8 +767,7 @@ struct LiveTunnelChecks {
       blocked = reached("198.51.100.7")
       try require(passes && !blocked, "the backup's rules: the address the first server blocks \(passes), its own blocked one \(blocked)")
       // The next server runs under the plan's own rules again.
-      second.process.terminate()
-      second.process.waitUntilExit()
+      stop(second.process, second.exited)
       let later = Date().addingTimeInterval(30)
       moved = false
       while !moved, Date() < later {
