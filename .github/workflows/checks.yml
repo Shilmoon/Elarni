@@ -581,9 +581,9 @@ jobs:
             udid=$(xcrun simctl create 'Elarni CI iPhone' "$type" "$runtime")
           fi
           echo "udid=$udid" >> "$GITHUB_OUTPUT"
-          # A runner launched against a simulator that is still booting fails as "Busy".
-          xcrun simctl boot "$udid" 2>/dev/null || true
-          xcrun simctl bootstatus "$udid" -b
+          # A runner launched against a simulator that is still booting fails as "Busy". The wait is bounded:
+          # a device can stay "Booted" while bootstatus waits for good, so it is restarted once, then fails.
+          python3 scripts/ci-simulator boot "$udid"
           if [ "$IOS_UI" = true ]; then
             echo "Running ElarniTests + ElarniUITests on iOS Simulator $udid"
             sh scripts/check-ios "$udid"
@@ -596,7 +596,8 @@ jobs:
         if: always() && steps.simulator.outputs.udid != '' && runner.environment == 'self-hosted'
         env:
           UDID: ${{ steps.simulator.outputs.udid }}
-        run: xcrun simctl shutdown "$UDID" || true
+        run: |
+          python3 scripts/ci-simulator shutdown "$UDID" || true
       - name: Retain candidates (not production releases)
         if: matrix.release && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
