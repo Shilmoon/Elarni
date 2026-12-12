@@ -252,7 +252,7 @@ pub struct RuleCheck {
 }
 
 /// A checked site or address, as a connection names it.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Target {
     Name(String),
