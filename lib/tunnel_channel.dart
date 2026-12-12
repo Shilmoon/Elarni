@@ -141,6 +141,11 @@ abstract interface class TunnelControl implements RoutingExplain {
     List<String> apps = const [],
   });
 
+  /// What the selected server sends Direct under the saved settings and its
+  /// subscription's routing ([decodeDirectSources]); null when not known. Only
+  /// macOS answers: elsewhere the kill switch does not drop Direct traffic.
+  Future<List<DirectSource>?> directSources();
+
   /// Gives this subscription a new device ID; the others keep theirs.
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id);
   Future<Map<String, Object?>> configureAutomation(
@@ -344,10 +349,13 @@ final class NativeTunnelControl implements TunnelControl {
     invoke,
     void Function(void Function(String?)?)? importListener,
     void Function(void Function()?)? stateListener,
+    bool? macOS,
   }) : _invoke = invoke,
        _importListener = importListener,
-       _stateListenerRegistrar = stateListener;
+       _stateListenerRegistrar = stateListener,
+       _macOS = macOS ?? Platform.isMacOS;
 
+  final bool _macOS;
   final void Function(void Function(String?)?)? _importListener;
   final void Function(void Function()?)? _stateListenerRegistrar;
   void Function()? _stateListener;
@@ -861,6 +869,16 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
       RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
+
+  @override
+  Future<List<DirectSource>?> directSources() async {
+    if (!_macOS) return null;
+    try {
+      return decodeDirectSources(await _mapResult('directSources'));
+    } on PlatformException {
+      return null;
+    }
+  }
 
   @override
   Future<TunnelSettings> tunnelSettings() async =>

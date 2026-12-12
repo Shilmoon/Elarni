@@ -66,6 +66,17 @@ final class RoutingStore {
   private var routeKeys: [String: (model: Data, sorted: Data, digest: String)] = [:]
   private static let noRoutes = (sorted: Data("{}".utf8), digest: Data(SHA256.hash(data: Data("{}".utf8))).base64EncodedString())
 
+  /// The complete original geofiles of the routing previewRoutes returns (each profile's `original` in
+  /// snapshot()), as the explain operations and `directSources` take them (`GeoFiles`); empty without one.
+  func geoFiles(subscriptionID: String) -> [String: String] {
+    guard let id = catalog.assignments[subscriptionID],
+          let record = catalog.profiles.first(where: { $0.id == id && $0.enabled }) else { return [:] }
+    var files: [String: String] = [:]
+    if let sites = originalAssetURL(for: record, name: "geosite") { files["sites"] = sites.path }
+    if let networks = originalAssetURL(for: record, name: "geoip") { files["networks"] = networks.path }
+    return files
+  }
+
   func previewAssetRevision(subscriptionID: String) -> String? {
     guard let id = catalog.assignments[subscriptionID],
           let record = catalog.profiles.first(where: { $0.id == id && $0.enabled }) else { return nil }

@@ -29,6 +29,13 @@ final class TunnelMethodChannel {
   private let storageFolders: @MainActor () throws -> CatalogStorage
   /// Why the catalog's last open failed, until one succeeds (storageStatus).
   private(set) var storageFailure: StorageFailure?
+  /// The last `directSources` answer by its request's digest, and how many requests reached the domain (checks).
+  var directSourcesAnswer: (key: Data, answer: [String: Any])?
+  var directSourcesRequests = 0
+  /// The domain's `directSources` answer to a request, nil when it refuses it (replaced in checks).
+  var directSourcesDomain: ([String: Any]) async -> [String: Any]? = {
+    try? await RoutingDomainDecoder.explain("directSources", payload: $0)
+  }
   private var deepLinkObserver: NSObjectProtocol?
   /// The channel the app's window created, which the Shortcuts actions drive (ConnectionIntents.swift).
   static weak var shared: TunnelMethodChannel?
@@ -197,6 +204,10 @@ final class TunnelMethodChannel {
             result(Self.flutterError("native_unavailable"))
           }
         }
+        return
+      // Advisory and read-only: it never waits for the command owner.
+      case "directSources":
+        Task { @MainActor in result(await self.directSources()) }
         return
       default:
         break
@@ -1510,14 +1521,8 @@ final class TunnelMethodChannel {
     }
     store.compilePreview = { [weak self, weak store] outbound, routes, preference in
       guard let self, let store else { throw CancellationError() }
-      let settings = self.settingsStore.current.applyingIPPreference(preference)
-      var runtime = settings.compilerRuntime
-      if settings.inboundAuthEnabled, let ref = settings.inboundCredentialRef {
-        runtime["inboundAuth"] = try store.inboundCredentials(ref: ref)
-      }
-      let text = try Self.compilePingConfig(outbound: outbound, socksPort: settings.socksPort, routes: routes,
-        runtime: runtime, profilePreferredIP: settings.profilePreferredIP,
-        packetBackend: settings.xrayTunEnabled ? "xrayTun" : "nativeTun2Proxy")
+      let request = try self.tunnelCompilePayload(outbound: outbound, routes: routes, preference: preference, store: store)
+      let text = try Self.compiledConfig(request.operation, request.payload)
       guard let config = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
       return config
     }

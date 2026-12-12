@@ -400,6 +400,8 @@ struct NativeControlChecks {
     await record("icmpKillSwitchGuardAndSettingsRestartCheck") { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
     await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
     await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
+    await record("directSourcesCheck") { try await directSourcesCheck(defaults: defaults) }
+    await record("directSourcesFreshInstallCheck") { try await directSourcesFreshInstallCheck() }
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
 
@@ -915,6 +917,143 @@ struct NativeControlChecks {
       } catch let failure as Failure where failure.message == "\(method): \(expectedCode)" {}
     }
     print("PASS macOS routing explain channel runs all five elarni-domain operations without catalog and maps errors")
+  }
+
+  // directSources answers for the selected server under the saved settings and the routing of its subscription,
+  // compiled as the extension compiles it; "not known" is nil, never an empty list, and one answer is kept.
+  static func directSourcesCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-direct-sources-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+    defaults.set(try JSONEncoder().encode(AppTunnelSettings.defaults), forKey: "ElarniTunnelSettingsV1")
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.direct-sources-checks")
+    func importNode(_ link: String) async throws -> (subscription: String, node: String) {
+      let id = try await store.registerProfiles(link)
+      _ = try await store.refresh(id: id)
+      let group = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == id }!
+      return (id, (group["nodes"] as! [[String: Any]])[0]["id"] as! String)
+    }
+    let selected = try await importNode("socks://127.0.0.1:1080#Selected")
+    let other = try await importNode("#hide-url: yes\nsocks://127.0.0.1:1081#Other")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    func ids() async throws -> [String]? {
+      guard let answer = try await messenger.callAny("directSources") as? [String: Any] else { return nil }
+      return (answer["sources"] as? [[String: Any]])?.compactMap { $0["id"] as? String }
+    }
+    func sorted(_ value: Any?) throws -> Data { try JSONSerialization.data(withJSONObject: value ?? NSNull(), options: [.sortedKeys, .fragmentsAllowed]) }
+    _ = try controller.subscriptionStore()
+    guard try await ids() == nil else { throw Failure(message: "directSources answered without a selected server") }
+    try store.commitSelection(nodeID: selected.node)
+
+    func routing(_ name: String) throws -> String {
+      let snapshot = try store.routing.importContent(#"{"Name":"\#(name)","DirectSites":["domain:example.com"],"# +
+        #""RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#, selectedSubscriptionID: nil)
+      return ((snapshot["profiles"] as? [[String: Any]])?.first { $0["name"] as? String == name }?["id"] as? String)!
+    }
+    _ = try store.routing.assign(subscriptionID: selected.subscription, profileID: try routing("Direct Fixture"))
+    // The preview compiles what it compiled before it shared its payload with directSources.
+    let outbound = try store.outbound(nodeID: selected.node)
+    let routes = try store.routing.previewRoutes(subscriptionID: selected.subscription)
+    let settings = AppTunnelSettings.defaults.applyingIPPreference("ipv6")
+    // A stored server is a profile.
+    let old: [String: Any] = ["profile": outbound, "socksPort": settings.socksPort, "runtime": settings.compilerRuntime,
+      "packetBackend": "nativeTun2Proxy", "tunMtu": 1500, "routes": routes!, "preferredIp": "ipv6"]
+    let compiled = try RoutingDomainDecoder.requestStatus("compileProfile", payload: old)
+    guard let text = compiled.response?["configUtf8"] as? String else {
+      throw Failure(message: "the fixture does not compile: \(String(describing: compiled.response))")
+    }
+    let expected = try JSONSerialization.jsonObject(with: Data(text.utf8))
+    guard try sorted(store.compilePreview?(outbound, routes, "ipv6")) == sorted(expected) else {
+      throw Failure(message: "the preview compile changed with the shared payload")
+    }
+    let request = try controller.directSourcesRequest(store: store)
+    guard (request?["runtime"] as? [String: Any])?["udpSocketFlows"] as? Bool == true, request?["files"] is [String: Any] else {
+      throw Failure(message: "the directSources request lacks the native backend's UDP socket flows or the files: \(String(describing: request))")
+    }
+
+    // A Direct rule of the selected server's routing; another server's routing has none. One request per state.
+    let before = controller.directSourcesRequests
+    let first = try await ids()
+    guard first?.contains("rules") == true, try await ids() == first, controller.directSourcesRequests == before + 1 else {
+      throw Failure(message: "the selected server's Direct rule: \(String(describing: first)), \(controller.directSourcesRequests - before) requests")
+    }
+    try store.commitSelection(nodeID: other.node)
+    let plain = try await ids()
+    guard let plain, !plain.contains("rules"), !plain.contains("perApp"), controller.directSourcesRequests == before + 2 else {
+      throw Failure(message: "another server reused the answer or asked again: \(String(describing: plain))")
+    }
+    // A profile not assigned to the selected server's subscription changes nothing.
+    _ = try routing("Unassigned Direct")
+    guard try await ids() == plain, controller.directSourcesRequests == before + 2 else {
+      throw Failure(message: "an unassigned routing profile changed the answer")
+    }
+
+    // Per-app routing: a direct target is perApp; server and proxy targets reach the compiler as the extension passes them.
+    let apps = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/"]
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": apps,
+      "perAppTargets": [apps[0]: "node:\(selected.node)", apps[1]: "proxy:socks5://127.0.0.1:1080", apps[2]: "direct"]])
+    guard try await ids()?.contains("perApp") == true else { throw Failure(message: "a direct per-app target is not perApp") }
+    let runtime = try controller.directSourcesRequest(store: store)?["runtime"] as? [String: Any]
+    let targets: [[String: Any]] = [["process": apps[0], "target": "server", "server": outbound],
+      ["process": apps[1], "target": "proxy", "proxy": "socks5://127.0.0.1:1080"], ["process": apps[2], "target": "direct"]]
+    guard try sorted(runtime?["perAppTargets"]) == sorted(targets), runtime?["udpSocketFlows"] == nil else {
+      throw Failure(message: "per-app targets differ from the extension's: \(String(describing: runtime?["perAppTargets"]))")
+    }
+
+    // A compile the domain refuses, and a server whose keychain entry cannot be read: not known, and not kept.
+    let reference = try store.outboundRef(nodeID: other.node)
+    let saved = keychain.values[reference]
+    keychain.values[reference] = Data(#"{"protocol":"unknown-fixture"}"#.utf8)
+    let asked = controller.directSourcesRequests
+    guard try await ids() == nil, try await ids() == nil, controller.directSourcesRequests == asked + 2 else {
+      throw Failure(message: "a refused compile was not \"not known\" or was kept")
+    }
+    keychain.values.removeValue(forKey: reference)
+    guard try await ids() == nil else { throw Failure(message: "an unreadable server was not \"not known\"") }
+    keychain.values[reference] = saved
+    guard try await ids()?.contains("perApp") == true else { throw Failure(message: "the answer did not come back") }
+    // An answer this version does not read (another schema, an unknown certainty) is not known, and not kept.
+    let unread: [[String: Any]] = [["schemaVersion": 2, "sources": [Any]()],
+      ["schemaVersion": 1, "sources": [["id": "later", "certainty": "likely"]]]]
+    for answer in unread {
+      controller.directSourcesAnswer = nil
+      controller.directSourcesDomain = { _ in answer }
+      let asked = controller.directSourcesRequests
+      guard try await messenger.callAny("directSources") == nil, try await messenger.callAny("directSources") == nil,
+            controller.directSourcesRequests == asked + 2 else {
+        throw Failure(message: "an answer this version does not read was given or kept: \(answer)")
+      }
+    }
+    print("PASS directSources answers for the selected server's routing and per-app targets, keeps one answer, and says not known")
+  }
+
+  // Asking is advisory: before the catalog is open the answer is not known, and asking does not open it, since the
+  // first open gives a fresh install its listener login and saves the settings.
+  static func directSourcesFreshInstallCheck() async throws {
+    let suite = "com.elarni.direct-sources-checks.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-direct-sources-fresh-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.direct-sources-fresh-checks")
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    guard try await messenger.callAny("directSources") == nil, controller.subscriptions == nil,
+          defaults.data(forKey: "ElarniTunnelSettingsV1") == nil, keychain.values.isEmpty else {
+      throw Failure(message: "directSources opened the catalog of a fresh install: settings saved " +
+        "\(defaults.data(forKey: "ElarniTunnelSettingsV1") != nil), \(keychain.values.count) keychain entries")
+    }
+    print("PASS directSources does not open the catalog or set a fresh install up")
   }
 
   static func idlePerformanceAndCachingCheck(defaults: UserDefaults) async throws {
