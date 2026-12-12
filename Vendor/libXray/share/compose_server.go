@@ -64,16 +64,33 @@ func ComposeServer(fields *ServerFields, text string) ComposedServer {
 			return ComposedServer{Field: "config"}
 		}
 		input, _ := NormalizeClientInput(text)
-		return ComposedServer{Text: input.Text}
+		server := input.Text
+		// An object goes in a one-element array, which the importer reads as this one server and which no
+		// decoder of an object reads otherwise (a routing profile, a stored group's elarniLocalNodes).
+		if strings.HasPrefix(server, "{") {
+			server = "[" + server + "]"
+		}
+		if !settled(server) {
+			return ComposedServer{Field: "config"}
+		}
+		return ComposedServer{Text: server}
 	}
 	link, field := composeServerLink(*fields)
 	if field != "" {
 		return ComposedServer{Field: field}
 	}
-	if !oneServer(link) {
+	if !settled(link) {
 		return ComposedServer{Field: "server"}
 	}
 	return ComposedServer{Text: link}
+}
+
+// settled reports whether an import reads [text] as it is, one server, with no further decoding: each
+// importer normalizes its input again, and text that one more Base64 layer hides would decode to something
+// else there (a subscription link).
+func settled(text string) bool {
+	input, err := NormalizeClientInput(text)
+	return err == nil && input.Kind == ClientInputLink && input.Text == text && oneServer(text)
 }
 
 // oneServer reports whether an import of [text] adds exactly one server and nothing else: no subscription

@@ -1,6 +1,7 @@
 package share
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -138,13 +139,45 @@ func TestComposeServerTakesOneServerAsAdvancedText(t *testing.T) {
 				t.Errorf("%q: got %+v, want the config field", text, got)
 			}
 		case "json":
-			if got.Field != "" || !strings.HasPrefix(got.Text, "{") {
+			// An object goes in a one-element array: what is imported is the server that was checked.
+			if got.Field != "" || !strings.HasPrefix(got.Text, "[{") {
 				t.Errorf("%q: got %+v", text, got)
 			}
 		default:
 			if got.Field != "" || got.Text != want {
 				t.Errorf("%q: got %+v, want %q", text, got, want)
 			}
+		}
+	}
+}
+
+// The answer is imported as exactly the one server that was checked: it decodes to nothing else on a second
+// reading (a subscription after one more Base64 layer), and an object reaches no decoder that reads an object
+// otherwise (a routing profile's name, a stored group's elarniLocalNodes).
+func TestComposeServerAnswersWhatAnImportReadsAsTheCheckedServer(t *testing.T) {
+	encode := func(text string) string { return base64.StdEncoding.EncodeToString([]byte(text)) }
+	for _, text := range []string{
+		encode(encode("https://127.0.0.1:8443/#Plan")),
+		encode(encode(encode("https://127.0.0.1:8443/#Plan"))),
+	} {
+		if got := ComposeServer(nil, text); got.Field != "config" || got.Text != "" {
+			t.Errorf("%q: got %+v, want the config field", text, got)
+		}
+	}
+	socks := `{"protocol":"socks","settings":{"address":"127.0.0.1","port":1080}}`
+	for _, text := range []string{
+		`{"Name":"Office","outbounds":[` + socks + `]}`,
+		`{"outbounds":[` + socks + `],"elarniLocalNodes":[{"outbounds":[` + socks + `]},{"outbounds":[` + socks + `]}]}`,
+	} {
+		got := ComposeServer(nil, text)
+		var servers []json.RawMessage
+		if got.Field != "" || json.Unmarshal([]byte(got.Text), &servers) != nil || len(servers) != 1 {
+			t.Fatalf("%q: got %+v, want one server in an array", text, got)
+		}
+		input, err := NormalizeClientInput(got.Text)
+		imported, importErr := ImportClientProfiles(got.Text)
+		if err != nil || input.Kind != ClientInputLink || input.Text != got.Text || importErr != nil || len(imported.Profiles) != 1 {
+			t.Errorf("%q: %+v reads as %+v (%v), imports %+v (%v)", text, got, input, err, imported, importErr)
 		}
 	}
 }
