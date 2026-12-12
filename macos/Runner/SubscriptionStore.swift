@@ -2427,6 +2427,8 @@ final class SubscriptionStore {
           scheme == "http" || scheme == "https",
           let host = components.host,
           !host.isEmpty,
+          // The feed download refuses a port outside 1-65535; a link it never fetches is not kept to retry.
+          components.port.map({ (1...65535).contains($0) }) ?? true,
           let url = components.url else { throw SubscriptionError.invalidURL }
     return url
   }

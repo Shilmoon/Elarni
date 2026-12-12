@@ -400,7 +400,9 @@ private val LocalReselect = compositionLocalOf { 0 }
                     if (error in Repository.notices) activity.repository.clearError(error)
                 } else {
                     val support = source.mapObject("links").string("support").takeIf { error in providerFaults && it.isNotEmpty() }
-                    val result = snackbar.showSnackbar(tr(R.string.the_last_working_servers_were_kept, refreshFailure(error, source.string("name"))), support?.let { tr(R.string.contact_provider) }, withDismissAction = true)
+                    // A subscription without servers, one that never downloaded, has none to keep, as on desktop.
+                    val failure = refreshFailure(error, source.string("name"))
+                    val result = snackbar.showSnackbar(if (source.objects("nodes").isEmpty()) failure else tr(R.string.the_last_working_servers_were_kept, failure), support?.let { tr(R.string.contact_provider) }, withDismissAction = true)
                     if (result == SnackbarResult.ActionPerformed && support != null) activity.openURL(support)
                 }
             // A rotation cut the notice's message short: it does not come back, so it must not stay as the error either.

@@ -775,7 +775,8 @@ final class IOSAppModel {
     do { result = try await store.refresh(id: id, interactive: interactive, challenge: challenge, format: format, explicitImport: explicitImport) }
     catch let error as SubscriptionError {
       // A failed download names its provider, so the provider's outages are not reported as app bugs.
-      guard case .fetchClass(let code) = error, let name = subscriptions.first(where: { $0.id == id })?.name else { throw error }
+      guard case .fetchClass(let code) = error, let source = subscriptions.first(where: { $0.id == id }) else { throw error }
+      let name = source.name
       let text = switch code {
       case "provider_unreachable": String(localized: "\(name)’s server did not answer. Your network may block it, or it is down. Retry later or ask the provider for a mirror.")
       case "provider_error": String(localized: "\(name)’s server reported an error. Nothing is wrong with Elarni or this device; retry later.")
@@ -785,7 +786,8 @@ final class IOSAppModel {
       case "encrypted_feed": String(localized: "\(name) encrypted this subscription for another app, such as Happ, and Elarni cannot read it. Ask the provider for a link without encryption.")
       default: describe(error)
       }
-      throw IOSAppError.refreshFailed(text + String(localized: " The last working servers were kept."))
+      // A subscription without servers, one that never downloaded, has none to keep, as on desktop.
+      throw IOSAppError.refreshFailed(source.nodes.isEmpty ? text : text + String(localized: " The last working servers were kept."))
     }
     approvalFormats[id] = result.warning == nil ? nil : format
     // Another subscription's success must not hide a pending prompt.
