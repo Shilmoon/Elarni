@@ -31,6 +31,23 @@ struct AcceptanceNetworkChecks {
         throw ProbeFailure.response
       } catch ProbeFailure.transport { }
     }
-    print("Swift network oracle: TCP/UDP round trips, retained stream, wrong egress, replaced stream, closed socket passed")
+    // A one-way datagram is reported by the receiver, and an unsent nonce is not.
+    let datagram = try AcceptanceSocket(host: host, port: udp, datagram: true)
+    defer { datagram.close() }
+    try await datagram.open()
+    let sent = UUID().uuidString
+    try await datagram.send(sent)
+    let query = try AcceptanceSocket(host: host, port: tcp)
+    defer { query.close() }
+    try await query.open()
+    var peers: [String] = []
+    for _ in 0..<40 where peers.isEmpty {
+      peers = try await query.arrivals(of: sent)
+      if peers.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+    }
+    guard peers == [host], try await query.arrivals(of: UUID().uuidString).isEmpty else { throw ProbeFailure.response }
+    guard await AcceptanceSocket.resolves("localhost", family: AF_INET) else { throw ProbeFailure.response }
+    print("Swift network oracle: TCP/UDP round trips, retained stream, wrong egress, replaced stream, closed socket, " +
+          "one-way arrival, resolver passed")
   }
 }

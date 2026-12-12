@@ -36,11 +36,11 @@ FIXTURE = {
 
 
 class RunnerChecks(unittest.TestCase):
-    def validate(self, value, full=True):
+    def validate(self, value, full=True, **options):
         with tempfile.TemporaryDirectory(prefix="elarni-harness-") as directory:
             path = Path(directory) / "fixture.json"
             path.write_text(json.dumps(value))
-            return runner.validate_fixture(path, full)
+            return runner.validate_fixture(path, full, **options)
 
     def test_legacy_fixture_and_full_requirements(self):
         legacy = {key: value for key, value in FIXTURE.items() if key != "network"}
@@ -60,6 +60,23 @@ class RunnerChecks(unittest.TestCase):
             mutate(fixture["network"])
             with self.assertRaises((ValueError, TypeError)):
                 self.validate(fixture)
+
+    def test_standard_case_requires_a_distinct_direct_routed_pair(self):
+        routed = copy.deepcopy(FIXTURE)
+        routed["network"].update(directRoutedIPv4="192.0.2.5", directRoutedIPv6="2001:db8::5")
+        self.assertEqual(self.validate(routed, direct_routed=True), routed)
+        with self.assertRaisesRegex(ValueError, "directRoutedIPv4"):
+            self.validate(FIXTURE, direct_routed=True)
+        for key, value in [("directRoutedIPv4", "2001:db8::5"), ("directRoutedIPv6", "2001:db8::1")]:
+            fixture = copy.deepcopy(routed)
+            fixture["network"][key] = value
+            with self.assertRaises(ValueError):
+                self.validate(fixture)
+        with tempfile.TemporaryDirectory(prefix="elarni-harness-") as directory:
+            path = Path(directory) / "fixture.json"
+            path.write_text(json.dumps(FIXTURE))
+            with self.assertRaisesRegex(ValueError, "directRoutedIPv4"):
+                runner.main(["--validate-fixture", str(path), "--case", "standard-protection"])
 
     def test_reject_credentials_and_duplicate_nodes(self):
         for key, value in [("probeURL", "https://user:secret@example/check"), ("nodeIDs", ["same", "same"])]:
@@ -163,6 +180,18 @@ class ResponderChecks(unittest.TestCase):
                 stream.sendto(b"invalid", udp.server_address)
                 with self.assertRaises(socket.timeout):
                     stream.recvfrom(4096)
+
+    def test_udp_arrival_is_answered_by_the_receiver_over_tcp(self):
+        with servers("127.0.0.1") as (_, tcp, udp):
+            sent, missing = str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                datagram.settimeout(3)
+                datagram.sendto(sent.encode() + b"\n", udp.server_address)
+                datagram.recvfrom(4096)  # The responder records a datagram before it answers.
+            with socket.create_connection(tcp.server_address, timeout=3) as stream, stream.makefile("rb") as reader:
+                for nonce, peers in ((sent, ["127.0.0.1"]), (missing, [])):
+                    stream.sendall(b"seen " + nonce.encode() + b"\n")
+                    self.assertEqual(json.loads(reader.readline(4096)), {"nonce": nonce, "peers": peers})
 
     def test_swift_oracle_real_tcp_udp_ipv4_ipv6(self):
         executable = os.environ.get("ELARNI_ACCEPTANCE_PROBE_CHECK")

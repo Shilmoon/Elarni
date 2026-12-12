@@ -27,6 +27,7 @@ CASES = {
     "xray-failure": "MacOSAcceptanceTests/testXrayStartupAndProtectedCoreFailure",
     "deletion": "MacOSAcceptanceTests/testSelectedSourceDeletionDisarmsOnDemand",
     "settings": "MacOSAcceptanceTests/testOccupiedListenerAndInvalidSettingsRecover",
+    "standard-protection": "MacOSAcceptanceTests/testStandardProtectionHeldFailureAndStrictContrast",
 }
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -40,7 +41,7 @@ def require(condition, message):
         raise ValidationFailure(message)
 
 
-def validate_fixture(path, full):
+def validate_fixture(path, full, direct_routed=False):
     require(path.stat().st_size <= 32768, "fixture exceeds 32 KiB")
     value = json.loads(path.read_text())
     require(isinstance(value, dict), "fixture must be an object")
@@ -59,12 +60,19 @@ def validate_fixture(path, full):
     if full:
         net = value.get("network")
         require(isinstance(net, dict), "full/case run requires network fixture")
-        for key, version in (("ipv4", 4), ("ipv6", 6)):
+        # The standard case also needs a responder pair that the fixture's routing profile sends Direct.
+        routed = ("directRoutedIPv4", "directRoutedIPv6")
+        require(not direct_routed or all(key in net for key in routed),
+                "the standard-protection case requires network.directRoutedIPv4 and directRoutedIPv6")
+        extra = tuple(zip(routed, (4, 6))) if any(key in net for key in routed) else ()
+        for key, version in (("ipv4", 4), ("ipv6", 6)) + extra:
             require(isinstance(net.get(key), str), "network addresses must be strings")
             address = ipaddress.ip_address(net.get(key, ""))
             require(address.version == version and not address.is_loopback and not address.is_unspecified
                     and not address.is_link_local and not address.is_multicast,
                     "network requires routable responder " + key)
+        responders = {ipaddress.ip_address(net[key]) for key, _ in (("ipv4", 4), ("ipv6", 6)) + extra}
+        require(len(responders) == 2 + len(extra), "Direct-routed addresses must differ from the responder's")
         for key in ("tcpPort", "udpPort"):
             require(type(net.get(key)) is int and 1 <= net[key] <= 65535, "invalid " + key)
         require(isinstance(net.get("directEgress"), list) and 0 < len(net["directEgress"]) <= 16,
@@ -130,7 +138,8 @@ def main(argv=None):
     selected = list(dict.fromkeys(args.case or (CASES if args.suite == "full" else ["lifecycle"])))
     if args.fixture or args.validate_fixture:
         path = (args.fixture or args.validate_fixture).resolve(strict=True)
-        fixture = validate_fixture(path, full=selected != ["lifecycle"])
+        fixture = validate_fixture(path, full=selected != ["lifecycle"],
+                                   direct_routed="standard-protection" in selected)
         if args.validate_fixture:
             print("Fixture schema valid; no account, signing, networking or runtime checks performed.")
             return 0

@@ -18,6 +18,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Added
 
+- For contributors: the installed macOS suite has a `standard-protection` case (`scripts/check-extension --case standard-protection`) for the Standard kill switch on both backends: Direct and proxied traffic work, a stopped core held failed lets no TCP, UDP or DNS through, the core restarts as the recovery matrix says, and Strict blocks the same Direct address. Its fixture names a second responder pair that the routing profile sends Direct, and the responder answers whether a datagram arrived.
 - macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
 
 ### Fixed

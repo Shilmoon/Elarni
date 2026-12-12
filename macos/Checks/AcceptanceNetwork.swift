@@ -14,6 +14,16 @@ struct AcceptanceNetwork: Decodable {
   // uses a new label; a cached result for the previous test cannot establish DNS.
   let dnsIPv4Suffix: String
   let dnsIPv6Suffix: String
+  // Standard's case only: a second responder pair, on the same ports, that the fixture's routing
+  // profile sends Direct (DirectIp) while ipv4/ipv6 stay proxied.
+  let directRoutedIPv4: String?
+  let directRoutedIPv6: String?
+
+  var directRouted: [String]? {
+    guard let v4 = directRoutedIPv4, let v6 = directRoutedIPv6, IPv4Address(v4) != nil, IPv6Address(v6) != nil,
+          Set([v4, v6, ipv4, ipv6].map(Self.normalized)).count == 4 else { return nil }
+    return [v4, v6]
+  }
 
   func validate(nodes: [String]) throws {
     guard IPv4Address(ipv4) != nil, IPv6Address(ipv6) != nil,
@@ -105,12 +115,33 @@ final class AcceptanceSocket: @unchecked Sendable {
 
   func exchange(egress: [String], connectionID: String? = nil) async throws -> ProbeObservation {
     let nonce = UUID().uuidString
-    let data = Data((nonce + "\n").utf8)
+    try await send(nonce)
+    guard let value = try? JSONDecoder().decode(ProbeObservation.self, from: try await reply()) else {
+      throw ProbeFailure.response
+    }
+    try value.check(nonce: nonce, egress: egress, connection: connectionID)
+    return value
+  }
+
+  /// Sends one line and waits for no answer: a datagram's arrival is asked of the receiver (`arrivals`).
+  func send(_ line: String) async throws {
     let _: Void = try await operation { finish in
-      connection.send(content: data, completion: .contentProcessed { error in
+      connection.send(content: Data((line + "\n").utf8), completion: .contentProcessed { error in
         finish(error == nil ? .success(()) : .failure(ProbeFailure.transport))
       })
     }
+  }
+
+  /// Over a TCP stream: the addresses the responder saw send `nonce` by UDP, empty when none arrived.
+  func arrivals(of nonce: String) async throws -> [String] {
+    struct Arrivals: Decodable { let nonce: String; let peers: [String] }
+    try await send("seen " + nonce)
+    guard let value = try? JSONDecoder().decode(Arrivals.self, from: try await reply()),
+          value.nonce == nonce else { throw ProbeFailure.response }
+    return value.peers
+  }
+
+  private func reply() async throws -> Data {
     var received = Data()
     // Bound framing as well as each I/O. Partial TCP reads are normal.
     for _ in 0..<16 {
@@ -126,15 +157,26 @@ final class AcceptanceSocket: @unchecked Sendable {
       }
       received.append(part)
       guard received.count <= 4096 else { throw ProbeFailure.response }
-      if datagram || received.last == 10 {
-        guard let value = try? JSONDecoder().decode(ProbeObservation.self, from: received) else {
-          throw ProbeFailure.response
-        }
-        try value.check(nonce: nonce, egress: egress, connection: connectionID)
-        return value
-      }
+      if datagram || received.last == 10 { return received }
     }
     throw ProbeFailure.response
+  }
+
+  /// Whether the system resolver answers `host` with an address of `family` within `seconds`.
+  static func resolves(_ host: String, family: Int32, seconds: Double = 15) async -> Bool {
+    (try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
+      let completion = ProbeCompletion(continuation)
+      DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { completion.finish(.success(false)) }
+      DispatchQueue.global().async {
+        var hints = addrinfo()
+        hints.ai_family = family
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, nil, &hints, &result)
+        if let result { freeaddrinfo(result) }
+        completion.finish(.success(status == 0))
+      }
+    }) ?? false
   }
 }
 

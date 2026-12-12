@@ -137,6 +137,12 @@ rules of either platform change.
 - macOS: `python3 scripts/check-extension --disposable-machine --fixture <file>` on a disposable Mac
   account, with `macos/Checks/AcceptanceResponder.py` serving the network
   fixture (`--list` shows the cases, `--build-only` only compiles).
+  The `standard-protection` case selects the Standard kill switch (Include all networks off,
+  `protectOnFailure` on) on both backends, holds a stopped core and contrasts Strict. Its fixture
+  adds `network.directRoutedIPv4` and `directRoutedIPv6`: a second responder pair on the same
+  ports that the fixture's routing profile sends Direct (`DirectIp`) while `ipv4`/`ipv6` stay
+  proxied. The case asks each responder (`seen <nonce>` on its TCP port) whether a datagram sent
+  while traffic was blocked arrived, and prints what Standard does not cover as `RECORD` lines.
 - Android: `scripts/check-android`, see [android/README.md](../android/README.md).
 - iOS: `scripts/check-ios <simulator-udid>`, see [ios/README.md](../ios/README.md).
 - Sleep and idle cost: with Elarni connected, `python scripts/measure-wake`
