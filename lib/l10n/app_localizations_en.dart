@@ -1147,7 +1147,70 @@ class AppLocalizationsEn extends AppLocalizations {
       'No apps selected. Add apps to create a routing rule.';
 
   @override
-  String get selectedApps => 'Selected apps';
+  String selectedAppsCount(int count) {
+    return 'Selected apps · $count';
+  }
+
+  @override
+  String get perAppUnsaved => 'Not saved:';
+
+  @override
+  String get perAppNotSavedTag => 'Not saved';
+
+  @override
+  String get perAppInList => 'In list';
+
+  @override
+  String get perAppWillBeRemoved => 'Will be removed on save';
+
+  @override
+  String get perAppRestore => 'Restore';
+
+  @override
+  String get perAppDiscardAll => 'Discard all';
+
+  @override
+  String get perAppSavedMark => '✓ Saved';
+
+  @override
+  String perAppSummaryMode(String mode) {
+    return 'mode: $mode';
+  }
+
+  @override
+  String perAppSummaryTarget(String apps) {
+    return 'target of $apps';
+  }
+
+  @override
+  String perAppSummaryRule(String apps) {
+    return 'rule of $apps';
+  }
+
+  @override
+  String perAppSummaryMore(String names, int count) {
+    return '$names and $count more';
+  }
+
+  @override
+  String get perAppSummaryList => 'app list';
+
+  @override
+  String get perAppSaveReconnectsApps =>
+      'Saving reconnects the apps whose route changes. Other apps keep their connections.';
+
+  @override
+  String get perAppSaveRestarts =>
+      'Saving restarts the connection for a few seconds; open connections drop.';
+
+  @override
+  String get perAppLeaveTitle => 'Save changes?';
+
+  @override
+  String get perAppLeaveStay => 'Stay';
+
+  @override
+  String get perAppLeaveDiscard => 'Don\'t save';
 
   @override
   String get perAppOnlySelected => 'Only selected';

@@ -1163,7 +1163,70 @@ class AppLocalizationsRu extends AppLocalizations {
       'Приложения не выбраны. Добавьте приложения, чтобы создать правило маршрутизации.';
 
   @override
-  String get selectedApps => 'Выбранные приложения';
+  String selectedAppsCount(int count) {
+    return 'Выбранные приложения · $count';
+  }
+
+  @override
+  String get perAppUnsaved => 'Не сохранено:';
+
+  @override
+  String get perAppNotSavedTag => 'Не сохранено';
+
+  @override
+  String get perAppInList => 'В списке';
+
+  @override
+  String get perAppWillBeRemoved => 'Будет удалено при сохранении';
+
+  @override
+  String get perAppRestore => 'Вернуть';
+
+  @override
+  String get perAppDiscardAll => 'Отменить всё';
+
+  @override
+  String get perAppSavedMark => '✓ Сохранено';
+
+  @override
+  String perAppSummaryMode(String mode) {
+    return 'режим: $mode';
+  }
+
+  @override
+  String perAppSummaryTarget(String apps) {
+    return 'цель у $apps';
+  }
+
+  @override
+  String perAppSummaryRule(String apps) {
+    return 'правило у $apps';
+  }
+
+  @override
+  String perAppSummaryMore(String names, int count) {
+    return '$names и ещё $count';
+  }
+
+  @override
+  String get perAppSummaryList => 'список приложений';
+
+  @override
+  String get perAppSaveReconnectsApps =>
+      'При сохранении приложения, чей маршрут меняется, переподключатся. Остальные связь не потеряют.';
+
+  @override
+  String get perAppSaveRestarts =>
+      'При сохранении подключение перезапустится на пару секунд, открытые соединения оборвутся.';
+
+  @override
+  String get perAppLeaveTitle => 'Сохранить изменения?';
+
+  @override
+  String get perAppLeaveStay => 'Остаться';
+
+  @override
+  String get perAppLeaveDiscard => 'Не сохранять';
 
   @override
   String get perAppOnlySelected => 'Только выбранные';

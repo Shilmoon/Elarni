@@ -12,7 +12,6 @@ import 'elarni_app_test.dart'
         openNetworkRoutes,
         openRoutingOverview,
         openPerAppRouting,
-        openRouting,
         openSettings,
         selectCategory,
         reveal;
@@ -101,11 +100,17 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    Future<void> answer(WidgetTester tester, String choice) async {
+      await tester.tap(find.byKey(Key('per-app-leave-$choice')));
+      await tester.pumpAndSettle();
+    }
+
     testWidgets(
-      'leaving the per-app page saves its draft, and a rejected draft stays open until cancelled ($windows)',
+      'leaving the per-app page with unsaved edits asks: Stay keeps them, a refused Save keeps the page, Save and Don\'t save leave ($windows)',
       (tester) async {
         final control = RejectableEditors();
         await mount(tester, control);
+        final asked = find.text('Save changes?');
         await openPerAppRouting(tester);
         await tester.tap(find.text('Add apps'));
         await tester.pumpAndSettle();
@@ -116,23 +121,37 @@ void main() {
         await tester.pumpAndSettle();
         final rules = fieldLabeled('Executable names or full paths');
         await tester.enterText(rules, 'browser.exe');
-        // Another page and another view both save first; the rejected draft
-        // keeps this page open with what was typed and the reason.
+        // Another page asks first, naming the edits; Stay keeps all of them.
         await openSettings(tester);
+        expect(asked, findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('+ Example Browser'),
+          ),
+          findsOneWidget,
+        );
+        await answer(tester, 'stay');
+        expect(control.writes, 0);
+        expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
+        // A refused Save keeps the page with what was typed and the reason,
+        // said once by the editor, nothing over the page.
+        await openSettings(tester);
+        await answer(tester, 'save');
         expect(control.writes, 1);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
-        // The editor says it, once; nothing is said over the page.
         expect(find.byTooltip('Dismiss message'), findsNothing);
         await tester.tap(find.byKey(const Key('nav-routing')));
         await tester.pumpAndSettle();
+        await answer(tester, 'save');
         expect(control.writes, 2);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(find.byTooltip('Dismiss message'), findsNothing);
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Done'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         expect(find.text('Example Browser'), findsOneWidget);
         // A setting saved elsewhere while this draft is open stays as saved.
@@ -145,22 +164,35 @@ void main() {
         control.reject = false;
         await tester.tap(find.byKey(const Key('nav-home')));
         await tester.pumpAndSettle();
+        await answer(tester, 'save');
         expect(control.writes, 3);
         expect(find.text('Example Browser'), findsNothing);
         expect(control.settings.perAppProcesses, ['browser.exe']);
         expect(control.settings.resolveServer, isTrue);
         expect(control.settings.excludedRoutes, ['192.168.0.0/16']);
-        // Nothing is left to save on the way out again.
-        await openRouting(tester);
+        // Nothing is left to save on the way out again: nothing is asked.
+        await openPerAppRouting(tester);
         await openSettings(tester);
+        expect(asked, findsNothing);
         expect(control.writes, 3);
+        // Don't save drops the edits and leaves; the page shows the saved.
+        await openPerAppRouting(tester);
+        await tester.tap(find.byTooltip('Remove Example Browser'));
+        await tester.pumpAndSettle();
+        await openSettings(tester);
+        await answer(tester, 'discard');
+        expect(find.byKey(const Key('per-app-routing-mode')), findsNothing);
+        expect(control.writes, 3);
+        await openPerAppRouting(tester);
+        expect(find.byTooltip('Remove Example Browser'), findsOneWidget);
+        expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
         expect(control.connectCalls + control.disconnectCalls, 0);
         await tester.pumpWidget(const SizedBox());
       },
     );
 
     testWidgets(
-      'Import saves the per-app draft first, and a rejected draft keeps the page and imports nothing ($windows)',
+      'Import asks about the per-app edits first, and a refused Save keeps the page and imports nothing ($windows)',
       (tester) async {
         final control = RejectableEditors();
         await mount(tester, control);
@@ -184,11 +216,12 @@ void main() {
           savedAtImport = control.settings.perAppProcesses;
           return SubscriptionOperationResult(snapshot: control.snapshot);
         };
-        Future<void> import(String source) async {
+        Future<void> import(String source, String choice) async {
           await tester.tap(find.byKey(const Key('import-toggle')));
           await tester.pumpAndSettle();
           await tester.tap(find.byKey(Key('import-$source')));
           await tester.pumpAndSettle();
+          await answer(tester, choice);
         }
 
         await openPerAppRouting(tester);
@@ -196,13 +229,16 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Example Browser'));
         await tester.pumpAndSettle();
-        // The rejected draft stops each import before the clipboard is read
-        // or a file is asked for; the page stays, with the reason, once.
-        await import('clipboard');
+        // Stay, and a refused Save, stop each import before the clipboard is
+        // read or a file is asked for; the page stays, with the reason, once.
+        await import('clipboard', 'stay');
+        expect(control.writes, 0);
+        expect(clipboardReads, 0);
+        await import('clipboard', 'save');
         expect(control.writes, 1);
         expect(clipboardReads, 0);
         expect(control.importedSources, isEmpty);
-        await import('file');
+        await import('file', 'save');
         expect(control.writes, 2);
         expect(control.importedSources, isEmpty);
         expect(find.textContaining('draft is kept'), findsOneWidget);
@@ -211,7 +247,7 @@ void main() {
         expect(find.text('Example Browser'), findsOneWidget);
         // A draft that saves is saved before the import, which lands on Home.
         control.reject = false;
-        await import('clipboard');
+        await import('clipboard', 'save');
         expect(control.writes, 3);
         expect(clipboardReads, 1);
         expect(control.importedSources, ['text']);
@@ -496,14 +532,22 @@ void main() {
     );
 
     testWidgets(
-      'a quit saves the per-app draft first, and a rejected draft cancels it with the page kept ($windows)',
+      'a quit asks about the per-app edits as leaving does: Stay and a refused Save cancel it ($windows)',
       (tester) async {
         final control = RejectableEditors();
-        final quitGate = QuitGate();
+        var presented = 0;
+        final quitGate = QuitGate(onConfirming: () async => presented++);
         await mount(tester, control, quitGate: quitGate);
-        Future<bool> quit() async {
+        // Answers the quit's question with [choice], or none is asked.
+        Future<bool> quit([String? choice]) async {
           final allowed = quitGate.allows();
           await tester.pumpAndSettle();
+          if (choice != null) {
+            expect(quitGate.confirming, isTrue);
+            await answer(tester, choice);
+          }
+          expect(find.text('Save changes?'), findsNothing);
+          expect(quitGate.confirming, isFalse);
           return allowed;
         }
 
@@ -511,25 +555,37 @@ void main() {
         expect(await quit(), isTrue);
         await openPerAppRouting(tester);
         expect(await quit(), isTrue);
-        expect(control.writes, 0);
+        expect(presented, 0);
         await tester.tap(find.text('Add apps'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Example Browser'));
         await tester.pumpAndSettle();
-        // A rejected draft cancels the quit; the page stays with the reason.
-        expect(await quit(), isFalse);
+        // The window is shown for the question; Stay cancels the quit.
+        expect(await quit('stay'), isFalse);
+        expect(presented, 1);
+        expect(control.writes, 0);
+        // A refused Save cancels it; the page stays with the reason.
+        expect(await quit('save'), isFalse);
         expect(control.writes, 1);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(find.byTooltip('Dismiss message'), findsNothing);
         expect(find.byKey(const Key('per-app-back')), findsOneWidget);
         expect(find.text('Example Browser'), findsOneWidget);
         control.reject = false;
-        expect(await quit(), isTrue);
+        expect(await quit('save'), isTrue);
         expect(control.writes, 2);
         expect(control.settings.perAppProcesses, ['browser.exe']);
-        // Saved: the next quit has nothing to save.
+        // Saved: the next quit has nothing to ask about.
         expect(await quit(), isTrue);
         expect(control.writes, 2);
+        // Saved from Add apps, the list is shown. Don't save drops the edits
+        // and quits without a write.
+        expect(find.byKey(const Key('per-app-back')), findsNothing);
+        await tester.tap(find.byTooltip('Remove Example Browser'));
+        await tester.pumpAndSettle();
+        expect(await quit('discard'), isTrue);
+        expect(control.writes, 2);
+        expect(control.settings.perAppProcesses, ['browser.exe']);
         await tester.pumpWidget(const SizedBox());
       },
     );

@@ -340,6 +340,7 @@ class ElarniSelect<T> extends StatefulWidget {
     this.hint,
     this.selectedChild,
     this.isExpanded = false,
+    this.borderColor,
     super.key,
   });
 
@@ -355,6 +356,10 @@ class ElarniSelect<T> extends StatefulWidget {
   /// Shown in the closed control in place of the chosen item's child.
   final Widget? selectedChild;
   final bool isExpanded;
+
+  /// The closed control's border in place of the outline colour, such as
+  /// for a value that is not saved yet.
+  final Color? borderColor;
 
   @override
   State<ElarniSelect<T>> createState() => _ElarniSelectState<T>();
@@ -531,7 +536,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                   textStyle: textStyle,
                   foregroundColor: scheme.onSurface,
                   backgroundColor: scheme.surfaceContainerLow,
-                  side: BorderSide(color: scheme.outline),
+                  side: BorderSide(color: widget.borderColor ?? scheme.outline),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(8),
                   ),

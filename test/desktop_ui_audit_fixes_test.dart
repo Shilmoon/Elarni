@@ -240,14 +240,9 @@ void main() {
       expect(find.byKey(const Key('per-app-mode-summary')), findsOneWidget);
       expect(find.byKey(const Key('per-app-other-apps')), findsNothing);
       expect(find.byKey(const Key('per-app-target:chrome.exe')), findsNothing);
-      expect(
-        tester
-            .widget<FilledButton>(
-              find.widgetWithText(FilledButton, 'Save changes'),
-            )
-            .onPressed,
-        isNull,
-      );
+      // Nothing to save: no save bar.
+      expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
+      expect(find.text('Save changes'), findsNothing);
 
       // Entering Add apps and leaving via sidebar resets back to Selected apps.
       await tester.tap(find.text('Add apps'));

@@ -970,9 +970,12 @@ void main() {
 
         await tester.tap(find.byKey(const Key('nav-home')));
         await tester.pumpAndSettle();
+        // Asked, Save is refused.
+        await tester.tap(find.byKey(const Key('per-app-leave-save')));
+        await tester.pumpAndSettle();
         expect(find.byKey(const Key('per-app-routing-mode')), findsOneWidget);
         expect(find.byKey(const Key('routing-back')), findsOneWidget);
-        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Discard all'), findsOneWidget);
         expect(
           find.text('Add at least one app, or set the mode to Off.'),
           findsOneWidget,
@@ -989,16 +992,18 @@ void main() {
 
         final allowed = quitGate.allows();
         await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('per-app-leave-save')));
+        await tester.pumpAndSettle();
         expect(await allowed, isFalse);
         expect(find.byKey(const Key('per-app-routing-mode')), findsOneWidget);
-        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Discard all'), findsOneWidget);
         expect(
           find.text('Add at least one app, or set the mode to Off.'),
           findsOneWidget,
         );
 
-        // User can now Cancel and Quit cleanly.
-        await tester.tap(find.text('Cancel'));
+        // User can now discard the edits and Quit cleanly.
+        await tester.tap(find.text('Discard all'));
         await tester.pumpAndSettle();
         final afterCancel = quitGate.allows();
         await tester.pumpAndSettle();

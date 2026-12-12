@@ -1125,9 +1125,10 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  /// Leaving the per-app page saves its unsaved edits first, as "Save changes"
-  /// does; so do an import, which lands on Home, and a quit. Edits that cannot
-  /// be saved keep the page open, where the editor says why; Cancel drops them.
+  /// Leaving the per-app page with edits not saved asks whether to save them,
+  /// as an import, which lands on Home, and a quit do. Stay keeps the page,
+  /// Don't save drops them, and Save saves as the save bar does: edits that
+  /// cannot be saved keep the page open, where the editor says why.
   /// Whether the Routing view open now may close: an editor's changes not
   /// saved are asked about, per-app edits are saved or not as asked.
   Future<bool> _leaveRoutingView({bool forQuit = false}) async {
@@ -1168,6 +1169,21 @@ extension _HomeController on _ElarniHomeState {
       }
     }
     if (!draft.dirty) return true;
+    if (forQuit) {
+      await widget.quitGate?.beginConfirming();
+      if (!mounted) return true;
+    }
+    final bool? save;
+    try {
+      save = await _askSavePerApp(draft.summary?.call() ?? '');
+    } finally {
+      if (forQuit) widget.quitGate?.confirming = false;
+    }
+    if (save == null || !mounted) return false;
+    if (!save) {
+      _set(draft.discard);
+      return true;
+    }
     return await draft.save?.call() ?? true;
   }
 

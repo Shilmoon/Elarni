@@ -1862,11 +1862,113 @@ abstract class AppLocalizations {
   /// **'No apps selected. Add apps to create a routing rule.'**
   String get noAppsSelected;
 
-  /// No description provided for @selectedApps.
+  /// No description provided for @selectedAppsCount.
   ///
   /// In en, this message translates to:
-  /// **'Selected apps'**
-  String get selectedApps;
+  /// **'Selected apps · {count}'**
+  String selectedAppsCount(int count);
+
+  /// No description provided for @perAppUnsaved.
+  ///
+  /// In en, this message translates to:
+  /// **'Not saved:'**
+  String get perAppUnsaved;
+
+  /// No description provided for @perAppNotSavedTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Not saved'**
+  String get perAppNotSavedTag;
+
+  /// No description provided for @perAppInList.
+  ///
+  /// In en, this message translates to:
+  /// **'In list'**
+  String get perAppInList;
+
+  /// No description provided for @perAppWillBeRemoved.
+  ///
+  /// In en, this message translates to:
+  /// **'Will be removed on save'**
+  String get perAppWillBeRemoved;
+
+  /// No description provided for @perAppRestore.
+  ///
+  /// In en, this message translates to:
+  /// **'Restore'**
+  String get perAppRestore;
+
+  /// No description provided for @perAppDiscardAll.
+  ///
+  /// In en, this message translates to:
+  /// **'Discard all'**
+  String get perAppDiscardAll;
+
+  /// No description provided for @perAppSavedMark.
+  ///
+  /// In en, this message translates to:
+  /// **'✓ Saved'**
+  String get perAppSavedMark;
+
+  /// No description provided for @perAppSummaryMode.
+  ///
+  /// In en, this message translates to:
+  /// **'mode: {mode}'**
+  String perAppSummaryMode(String mode);
+
+  /// No description provided for @perAppSummaryTarget.
+  ///
+  /// In en, this message translates to:
+  /// **'target of {apps}'**
+  String perAppSummaryTarget(String apps);
+
+  /// No description provided for @perAppSummaryRule.
+  ///
+  /// In en, this message translates to:
+  /// **'rule of {apps}'**
+  String perAppSummaryRule(String apps);
+
+  /// No description provided for @perAppSummaryMore.
+  ///
+  /// In en, this message translates to:
+  /// **'{names} and {count} more'**
+  String perAppSummaryMore(String names, int count);
+
+  /// No description provided for @perAppSummaryList.
+  ///
+  /// In en, this message translates to:
+  /// **'app list'**
+  String get perAppSummaryList;
+
+  /// No description provided for @perAppSaveReconnectsApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Saving reconnects the apps whose route changes. Other apps keep their connections.'**
+  String get perAppSaveReconnectsApps;
+
+  /// No description provided for @perAppSaveRestarts.
+  ///
+  /// In en, this message translates to:
+  /// **'Saving restarts the connection for a few seconds; open connections drop.'**
+  String get perAppSaveRestarts;
+
+  /// No description provided for @perAppLeaveTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Save changes?'**
+  String get perAppLeaveTitle;
+
+  /// No description provided for @perAppLeaveStay.
+  ///
+  /// In en, this message translates to:
+  /// **'Stay'**
+  String get perAppLeaveStay;
+
+  /// No description provided for @perAppLeaveDiscard.
+  ///
+  /// In en, this message translates to:
+  /// **'Don\'t save'**
+  String get perAppLeaveDiscard;
 
   /// No description provided for @perAppOnlySelected.
   ///

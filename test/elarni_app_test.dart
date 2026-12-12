@@ -2726,8 +2726,8 @@ void main() {
         );
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await reveal(tester, find.text('Done'));
-        await tester.tap(find.text('Done'));
+        await reveal(tester, find.text('Back to apps'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         final target = find.byKey(const Key('per-app-target:curl'));
         await reveal(tester, target);
@@ -2998,8 +2998,8 @@ void main() {
         );
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await reveal(tester, find.text('Done'));
-        await tester.tap(find.text('Done'));
+        await reveal(tester, find.text('Back to apps'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         await reveal(tester, find.text('Save changes'));
         final readsBefore = reads;
@@ -3978,8 +3978,8 @@ void main() {
     // Other settings still say it over the page.
     control.onUpdate = (_) async =>
         throw PlatformException(code: 'busy', message: 'native text');
-    await reveal(tester, find.widgetWithText(TextButton, 'Cancel'));
-    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await reveal(tester, find.widgetWithText(TextButton, 'Discard all'));
+    await tester.tap(find.widgetWithText(TextButton, 'Discard all'));
     await tester.pumpAndSettle();
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.advanced);
@@ -4916,6 +4916,59 @@ void main() {
     }
     expect(center('home').dy, lessThan(200));
     expect(center('settings').dy, greaterThan(800));
+  });
+
+  testWidgets('the per-app save bar stays under a list taller than the window', (
+    tester,
+  ) async {
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..phase = 'connected'
+      ..settings = TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [for (var i = 0; i < 40; i++) 'app$i.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    final bar = find.byKey(const Key('per-app-save-bar'));
+    expect(bar, findsNothing);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
+    await tester.pumpAndSettle();
+    final list = find.byKey(const ValueKey('routing-list'));
+    final scrollable = find
+        .descendant(of: list, matching: find.byType(Scrollable))
+        .first;
+    expect(
+      tester.state<ScrollableState>(scrollable).position.maxScrollExtent,
+      greaterThan(900),
+    );
+    // On screen under the list, at either end of it.
+    final pinned = tester.getRect(bar);
+    expect(pinned.top, greaterThanOrEqualTo(tester.getRect(list).bottom));
+    expect(pinned.bottom, lessThanOrEqualTo(900));
+    await tester.drag(list, const Offset(0, -3000));
+    await tester.pumpAndSettle();
+    expect(
+      tester.state<ScrollableState>(scrollable).position.pixels,
+      greaterThan(900),
+    );
+    expect(tester.getRect(bar), pinned);
+    // Connected in VPN mode on Windows, saving reconnects only some apps.
+    expect(
+      find.text(
+        'Saving reconnects the apps whose route changes. Other apps keep '
+        'their connections.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('per-app-save')));
+    await tester.pumpAndSettle();
+    expect(control.settings.perAppMode, 'proxyOnly');
+    expect(bar, findsNothing);
+    expect(find.byKey(const Key('per-app-saved')), findsOneWidget);
   });
 
   testWidgets('a narrow window gives the per-app editor the page width', (
