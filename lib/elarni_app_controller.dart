@@ -11,6 +11,7 @@ extension _HomeController on _ElarniHomeState {
       _refreshAutomation(),
     ]);
     _firstLoaded = true;
+    _followDirectSources();
     if (mounted && _connectAfterLoad) {
       _connectAfterLoad = false;
       if (_canConnect) unawaited(_connect());
@@ -358,15 +359,139 @@ extension _HomeController on _ElarniHomeState {
       !_settings.inboundAuthEnabled;
 
   // Only while it blocks: the connection failed and the guard, or on macOS
-  // Include all networks, keeps traffic from leaving outside the tunnel. In
-  // System proxy mode the OS proxy stays on the closed listener.
+  // the kill switch at Standard or Strict, keeps traffic from leaving outside
+  // the tunnel. In System proxy mode the OS proxy stays on the closed listener.
   bool get _blockingWithoutVPN =>
       _stateAvailable &&
       _state == TunnelState.failed &&
       (widget.desktopCore
           ? (_settings.xrayTunEnabled || _settings.systemProxy) &&
                 _settings.blockWithoutVPN
-          : _settings.includeAllNetworks);
+          : _settings.killSwitchLevel != KillSwitchLevel.off);
+
+  /// Saves the macOS kill switch at [level], as its switch saved it.
+  void _saveKillSwitchLevel(KillSwitchLevel level) {
+    final next = _settings.withKillSwitchLevel(level);
+    if (next.routeEnforcementError case final error?) {
+      _set(() => _message = routeEnforcementText(error));
+    } else {
+      unawaited(_saveSettings(next));
+    }
+  }
+
+  /// macOS under Strict: asks where traffic goes Direct when what the answer
+  /// depends on changed, and says it once while something does.
+  void _followDirectSources() {
+    if (!mounted || widget.desktopCore || !_firstLoaded) return;
+    if (_settings.killSwitchLevel != KillSwitchLevel.strict) {
+      if (_directSourcesAsked != null) {
+        _directSourcesRun++;
+        _set(() {
+          _directSources = null;
+          _directSourcesAsked = _directSourcesFor = null;
+        });
+      }
+      return;
+    }
+    final inputs = (_settings, _subscriptions, _routing);
+    final asked = _directSourcesAsked;
+    if (asked != null && _sameDirectInputs(asked, inputs)) {
+      if (identical(asked, _directSourcesFor)) _offerStrictNotice();
+      return;
+    }
+    _directSourcesAsked = inputs;
+    final run = ++_directSourcesRun;
+    unawaited(() async {
+      List<DirectSource>? answer;
+      try {
+        answer = await widget.tunnelControl.directSources();
+      } on Object {
+        // Not known: no warning.
+      }
+      if (!mounted || run != _directSourcesRun) return;
+      _set(() {
+        _directSources = answer;
+        _directSourcesFor = inputs;
+      });
+    }());
+  }
+
+  // Periodic reads give new objects: equal values ask nothing.
+  static bool _sameDirectInputs(_DirectInputs a, _DirectInputs b) =>
+      (identical(a.$1, b.$1) || _sameJson(a.$1.toMap(), b.$1.toMap())) &&
+      (identical(a.$2, b.$2) ||
+          a.$2.signature != null && a.$2.signature == b.$2.signature) &&
+      identical(a.$3, b.$3);
+
+  /// Strict blocks what goes Direct: says from where, with the change to
+  /// Standard. Null while nothing is known to go Direct.
+  Widget? _strictDirectWarning() {
+    final sources = _directSources;
+    if (widget.desktopCore ||
+        _settings.killSwitchLevel != KillSwitchLevel.strict ||
+        sources == null ||
+        sources.isEmpty) {
+      return null;
+    }
+    return DetailNotice(
+      key: const Key('strict-direct-warning'),
+      icon: CupertinoIcons.exclamationmark_triangle,
+      title: l10n.strictDirectWarningTitle,
+      body: l10n.strictDirectWarningBody(directSourceNames(sources)),
+      warning: true,
+      action: OutlinedButton(
+        onPressed: _busy
+            ? null
+            : () => _saveKillSwitchLevel(KillSwitchLevel.standard),
+        child: Text(l10n.switchToStandard),
+      ),
+    );
+  }
+
+  /// Says once, over the window, that Strict blocks what goes Direct: for
+  /// those who had the kill switch on before its levels. Remembered once
+  /// shown; while the answer is not known it waits.
+  void _offerStrictNotice() {
+    final sources = _directSources;
+    if (_strictNoticeOpen ||
+        _busy ||
+        sources == null ||
+        sources.isEmpty ||
+        !widget.desktop.available ||
+        widget.desktop.strictDirectNoticeShown ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _strictNoticeOpen = true;
+    final choice = showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(l10n.strictDirectWarningTitle),
+        content: Text(l10n.strictDirectWarningBody(directSourceNames(sources))),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(l10n.notNow),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(l10n.switchToStandard),
+          ),
+        ],
+      ),
+    );
+    unawaited(widget.desktop.rememberStrictDirectNotice());
+    unawaited(
+      choice.then((standard) {
+        _strictNoticeOpen = false;
+        if (standard == true &&
+            mounted &&
+            _settings.killSwitchLevel == KillSwitchLevel.strict) {
+          _saveKillSwitchLevel(KillSwitchLevel.standard);
+        }
+      }),
+    );
+  }
 
   Future<void> _allowAppsWithoutLogin() async {
     final ports = _settings.httpInboundEnabled

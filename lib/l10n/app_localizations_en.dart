@@ -284,7 +284,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get issueUnsupportedPolicyRemedy =>
-      'On macOS, checks require a full tunnel, no route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.';
+      'On macOS, checks require the kill switch set to Strict, a full tunnel without route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.';
 
   @override
   String get issueUnsupportedPolicy =>
@@ -2134,7 +2134,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get killSwitchMacHelp =>
-      'macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel.';
+      'macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel. Direct rules and directly dialled DNS do not work: macOS blocks them.';
 
   @override
   String get killSwitchDesktopHelp =>
@@ -2142,6 +2142,68 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get killSwitch => 'Kill switch';
+
+  @override
+  String get killSwitchOff => 'Off';
+
+  @override
+  String get killSwitchStandard => 'Standard';
+
+  @override
+  String get killSwitchStrict => 'Strict';
+
+  @override
+  String get killSwitchOffLine =>
+      'If the VPN fails, traffic goes outside the tunnel.';
+
+  @override
+  String get killSwitchStandardLine =>
+      'If the VPN fails, traffic does not leave outside the tunnel. Direct rules work.';
+
+  @override
+  String get killSwitchStrictLine =>
+      'The system sends every connection into the tunnel. Route exclusions do not apply.';
+
+  @override
+  String get killSwitchOffHelp =>
+      'After a failure Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile.';
+
+  @override
+  String get killSwitchStandardHelp =>
+      'If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel\'s routes (your route exclusions, the VPN server\'s own address, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.';
+
+  @override
+  String get strictDirectWarningTitle =>
+      'In Strict mode macOS blocks Direct connections';
+
+  @override
+  String strictDirectWarningBody(String sources) {
+    return 'Going Direct now: $sources. Standard removes the system-level block and keeps Direct working.';
+  }
+
+  @override
+  String get directSourceRules => 'routing rules';
+
+  @override
+  String get directSourceDefaultRoute => 'the default route';
+
+  @override
+  String get directSourcePerApp => 'per-app rules';
+
+  @override
+  String get directSourceProfileOwn => 'the provider profile\'s own rules';
+
+  @override
+  String directSourcePossibly(String source) {
+    return '$source (possibly)';
+  }
+
+  @override
+  String get switchToStandard => 'Switch to Standard';
+
+  @override
+  String get trafficInRoutesBlockedUntilReconnect =>
+      'Traffic the tunnel\'s routes cover is blocked until you reconnect';
 
   @override
   String get connectWithoutAdminApprovalHelp =>

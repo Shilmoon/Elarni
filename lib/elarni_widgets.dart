@@ -1654,13 +1654,15 @@ class StatusPill extends StatelessWidget {
 }
 
 /// One thing the subscription details have to say, with its icon: amber for
-/// a [warning], tinted with the accent otherwise.
+/// a [warning], tinted with the accent otherwise, and the one [action] it
+/// offers.
 class DetailNotice extends StatelessWidget {
   const DetailNotice({
     required this.icon,
     required this.title,
     this.body,
     this.warning = false,
+    this.action,
     super.key,
   });
 
@@ -1668,6 +1670,7 @@ class DetailNotice extends StatelessWidget {
   final String title;
   final String? body;
   final bool warning;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
@@ -1711,6 +1714,10 @@ class DetailNotice extends StatelessWidget {
                         color: scheme.onSurfaceVariant,
                       ),
                     ),
+                  ],
+                  if (action case final action?) ...[
+                    const SizedBox(height: 8),
+                    action,
                   ],
                 ],
               ),

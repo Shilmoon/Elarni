@@ -1278,7 +1278,12 @@ extension _HomePages on _ElarniHomeState {
     if (_blockingWithoutVPN)
       _homeNotice(
         context,
-        title: l10n.trafficBlockedUntilReconnect,
+        // Standard keeps the tunnel's routes, not every connection.
+        title:
+            !widget.desktopCore &&
+                _settings.killSwitchLevel == KillSwitchLevel.standard
+            ? l10n.trafficInRoutesBlockedUntilReconnect
+            : l10n.trafficBlockedUntilReconnect,
         body: l10n.connectionStoppedUnexpectedlyShort,
         severe: true,
         actions: [

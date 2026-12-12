@@ -379,6 +379,7 @@ class RoutingOverview extends StatefulWidget {
     this.usedBy = const {},
     this.serverCarriesUdp = true,
     this.serverRouting = false,
+    this.notice,
   });
 
   /// The settings as saved, with network route checkboxes flipped and not
@@ -441,6 +442,9 @@ class RoutingOverview extends StatefulWidget {
   /// Whether the chosen server is a full Xray configuration: with no profile
   /// running, its own routing decides what the steps above do not.
   final bool serverRouting;
+
+  /// What the page says over the steps about the kill switch, or null.
+  final Widget? notice;
 
   @override
   State<RoutingOverview> createState() => _RoutingOverviewState();
@@ -750,6 +754,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             ?_problemNote(context),
             ?_viewingStrip(context),
           ],
+          if (widget.notice case final notice?)
+            Padding(padding: const EdgeInsets.only(top: 10), child: notice),
           const SizedBox(height: 16),
           if (constraints.maxWidth >= 760)
             Row(
