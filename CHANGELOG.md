@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- For contributors: `scripts/check-android` now gives each emulator start its own boot allowance instead of a fresh five minutes after each earlier one, restarts a start that exits at once, and stops the emulators it started when a start fails twice. On a Windows host it starts one emulator after the one before it has booted, as side-by-side cold starts hung in most CI runs, and stops a restarted start's qemu, which outlived it for days.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 

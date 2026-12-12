@@ -1,0 +1,234 @@
+"""check-android's emulator startup through a fake emulator and adb: each start keeps its own boot allowance, a start
+that exits or hangs is restarted once, a failed run stops what it started, and on a Windows host one emulator starts at
+a time and a hung start's qemu does not outlive it."""
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parent
+# FAKE_EMULATOR says, per port, what each start does in turn ("5554=hang,boot"): "boot" is listed by adb, then boots;
+# "hang" never shows up; "stall" is listed but never boots; "exit" ends at once. With FAKE_QEMU set, a start leaves a
+# child in its own session, as emulator.exe leaves qemu on Windows, and names it as the emulator does. Every event is
+# appended to state/events as "<event> <port> <time> <pid>".
+FAKE_EMULATOR = r'''#!/usr/bin/env python3
+import os, subprocess, sys, time
+from pathlib import Path
+arguments = sys.argv[1:]
+avd, port = arguments[arguments.index('-avd') + 1], arguments[arguments.index('-port') + 1]
+state = Path(os.environ['FAKE_STATE'])
+def note(event, pid=os.getpid()):
+    with open(state / 'events', 'a') as events:
+        events.write(f'{event} {port} {time.time()} {pid}\n')
+events = (state / 'events').read_text().splitlines() if (state / 'events').exists() else []
+attempt = sum(line.startswith(f'launch {port} ') for line in events)
+plan = dict(item.split('=') for item in os.environ['FAKE_EMULATOR'].split(';') if item).get(port, 'boot').split(',')
+behavior = plan[min(attempt, len(plan) - 1)]
+note('launch')
+if behavior == 'exit':
+    sys.exit(1)
+if os.environ.get('FAKE_QEMU'):
+    qemu = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)
+    note('qemu', qemu.pid)
+    print(f'INFO         | Storing crashdata in: C:\\Temp, detection is enabled for process: {qemu.pid}', flush=True)
+(state / f'avd-{port}').write_text(avd)
+if behavior != 'hang':
+    time.sleep(float(os.environ.get('FAKE_LISTED_AFTER', '0.2')))
+    (state / f'listed-{port}').write_text(str(os.getpid()))
+    note('listed')
+if behavior == 'boot':
+    time.sleep(float(os.environ.get('FAKE_BOOTED_AFTER', '0.4')))
+    (state / f'booted-{port}').write_text(str(os.getpid()))
+    note('booted')
+time.sleep(120)
+'''
+FAKE_ADB = r'''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+state = Path(os.environ['FAKE_STATE'])
+def running(name, port):
+    marker = state / f'{name}-{port}'
+    if not marker.exists():
+        return 0
+    pid = int(marker.read_text())
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return 0
+    return pid
+arguments = sys.argv[1:]
+if arguments == ['devices']:
+    print('List of devices attached')
+    for marker in sorted(state.glob('listed-*')):
+        if running('listed', marker.name[7:]):
+            print(f'emulator-{marker.name[7:]}\t' + ('device' if running('booted', marker.name[7:]) else 'offline'))
+    sys.exit()
+port, command = arguments[1][9:], ' '.join(arguments[2:])
+avd = (state / f'avd-{port}').read_text() if (state / f'avd-{port}').exists() else ''
+if command == 'emu kill' and running('listed', port):
+    os.kill(running('listed', port), 9)
+elif command == 'emu avd name':
+    print(avd)
+elif 'sys.boot_completed' in command:
+    print('1' if running('booted', port) else '')
+elif 'ro.build.version.sdk' in command:
+    print('30' if avd == 'Elarni_API_30' else '36')
+elif 'PAGESIZE' in command:
+    print('4096' if avd == 'Elarni_API_30' else '16384')
+elif 'am instrument' in command:
+    print('INSTRUMENTATION_STATUS: class=com.elarni.AndroidUIE2E\nINSTRUMENTATION_STATUS: test=slowButton')
+    print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1')
+'''
+# Stand in for wslpath (-w for the emulator wrapper's folders, -u for the Windows programs) and for taskkill.exe,
+# which records its arguments and stops the process its PID filter names.
+FAKE_WSLPATH = r'''#!/bin/sh
+if [ "$1" = -u ]; then echo "$FAKE_WINDOWS/${2##*\\}"; else echo "W:$2"; fi
+'''
+FAKE_TASKKILL = r'''#!/usr/bin/env python3
+import os, re, sys
+from pathlib import Path
+with open(Path(os.environ['FAKE_STATE']) / 'taskkill', 'a') as calls:
+    calls.write(' '.join(sys.argv[1:]) + '\n')
+for value in sys.argv[1:]:
+    if (pid := re.fullmatch(r'PID eq (\d+)', value)):
+        try:
+            os.kill(int(pid.group(1)), 9)
+        except OSError:
+            pass
+'''
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    # A killed child of an exited parent may linger as a zombie until its new parent reaps it.
+    status = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(status) and not status.startswith('Z')
+
+
+@unittest.skipIf(os.name == 'nt', 'the fake emulator, adb and Windows programs are POSIX executables')
+class EmulatorStartup(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # A copy of the scripts runs, so its emulator logs land in a folder of its own, not in this checkout's .build
+        # (on a CI runner, the logs of its last real emulator run).
+        cls.root = Path(tempfile.mkdtemp(prefix='elarni-boot-root-')).resolve()
+        shutil.copytree(SCRIPTS, cls.root / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix='elarni-boot-')).resolve()
+        (self.directory / 'state').mkdir()
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        self.addCleanup(self.stop_fakes)
+
+    def stop_fakes(self):
+        for event in self.events():
+            try:
+                os.kill(event[3], signal.SIGKILL)
+            except OSError:
+                pass
+
+    def write(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def events(self, kind=None):
+        """(event, port, time, pid) for each event of the fake emulators, in order."""
+        path = self.directory / 'state/events'
+        lines = path.read_text().splitlines() if path.exists() else []
+        events = [(event, int(port), float(at), int(pid)) for event, port, at, pid in (line.split() for line in lines)]
+        return [event for event in events if kind in (None, event[0])]
+
+    def at(self, kind, port, attempt=0):
+        return [event[2] for event in self.events(kind) if event[1] == port][attempt]
+
+    def check(self, plan, avds=('Elarni_API_36_16K',) * 3, windows=False, waits='3,0.05,0.05', **fake):
+        """Run check-android on fake emulators; return its exit code, output and run time."""
+        env = dict(os.environ, FAKE_STATE=str(self.directory / 'state'), FAKE_EMULATOR=plan, ELARNI_CHECK_REPORT='test', **fake)
+        if windows:
+            sdk, system = self.directory / 'windows/sdk', self.directory / 'windows/system32'
+            self.write(sdk / 'platform-tools/adb.exe', FAKE_ADB)
+            self.write(sdk / 'emulator/emulator.exe', FAKE_EMULATOR)
+            self.write(system / 'taskkill.exe', FAKE_TASKKILL)
+            self.write(self.directory / 'bin/wslpath', FAKE_WSLPATH)
+            env.update(ELARNI_ANDROID_WINDOWS_SDK=str(sdk), FAKE_WINDOWS=str(system), PATH=f"{self.directory / 'bin'}:{os.environ['PATH']}")
+        else:
+            self.write(self.directory / 'sdk/platform-tools/adb', FAKE_ADB)
+            self.write(self.directory / 'sdk/emulator/emulator', FAKE_EMULATOR)
+            env.update(ANDROID_HOME=str(self.directory / 'sdk'), ELARNI_ANDROID_WINDOWS_SDK='')
+        command = [sys.executable, str(self.root / 'scripts/check-android'), '--skip-build', '--case', 'ui', '--test-method', 'slowButton', '--startup-waits', waits]
+        for avd in avds:
+            command += ['--avd', avd]
+        started = time.monotonic()
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
+        return result.returncode, result.stdout + result.stderr, time.monotonic() - started
+
+    def test_emulators_that_hang_together_are_each_restarted_one_allowance_after_their_own_start(self):
+        # Two of three starts hung on the PC in most CI runs. The second was restarted only after the first one's
+        # five minutes and its restart's boot, and then a fresh five minutes of its own.
+        code, output, _ = self.check('5554=hang,boot;5558=hang,boot')
+        self.assertEqual(code, 0, output)
+        self.assertIn('emulator-5554 did not boot in 0.05 minutes; restarting it once', output)
+        self.assertIn('emulator-5558 did not boot in 0.05 minutes; restarting it once', output)
+        self.assertNotIn('emulator-5556 did not boot', output)
+        for port in (5554, 5558):
+            self.assertLess(self.at('launch', port, 1) - self.at('launch', port), 3 * 1.5, output)
+        self.assertIn('Booted Elarni_API_36_16K as emulator-5554, Elarni_API_36_16K as emulator-5556, Elarni_API_36_16K as emulator-5558', output)
+
+    def test_a_start_that_exits_is_restarted_without_waiting_out_its_allowance(self):
+        code, output, seconds = self.check('5554=exit,boot', avds=('Elarni_API_30',), waits='60,0.05,0.05')
+        self.assertEqual(code, 0, output)
+        self.assertIn('emulator-5554 exited with code 1 before it booted; restarting it once', output)
+        self.assertLess(seconds, 30, output)
+        self.assertEqual(len(self.events('launch')), 2, output)
+
+    def test_a_start_that_fails_again_after_its_restart_fails_the_run_and_stops_every_emulator(self):
+        code, output, _ = self.check('5556=stall', avds=('Elarni_API_36_16K', 'Elarni_API_30'), waits='1,0.05,0.05')
+        self.assertNotEqual(code, 0, output)
+        self.assertIn('emulator-5556 did not boot in', output)
+        self.assertIn('after a restart; see', output)
+        self.assertEqual(len([event for event in self.events('launch') if event[1] == 5556]), 2, output)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and any(alive(event[3]) for event in self.events('launch')):
+            time.sleep(0.1)
+        self.assertEqual([event for event in self.events('launch') if alive(event[3])], [], output)
+
+    def test_other_hosts_start_every_emulator_at_once(self):
+        code, output, _ = self.check('', FAKE_LISTED_AFTER='1')
+        self.assertEqual(code, 0, output)
+        launches = [event[2] for event in self.events('launch')]
+        self.assertEqual(len(launches), 3, output)
+        self.assertLess(max(launches) - min(launches), 0.9, output)
+
+    def test_a_windows_host_starts_each_emulator_after_the_one_before_it_has_booted(self):
+        code, output, _ = self.check('', windows=True)
+        self.assertEqual(code, 0, output)
+        self.assertGreaterEqual(self.at('launch', 5556), self.at('booted', 5554), output)
+        self.assertGreaterEqual(self.at('launch', 5558), self.at('booted', 5556), output)
+
+    def test_a_windows_host_stops_the_qemu_a_hung_start_leaves_and_restarts_it_before_the_next_start(self):
+        # Killing the emulator from WSL left its qemu running on Windows: hung starts stayed for days, 318 MB each.
+        code, output, _ = self.check('5554=hang,boot', avds=('Elarni_API_36_16K',) * 2, windows=True, FAKE_QEMU='1')
+        self.assertEqual(code, 0, output)
+        first, second = [event[3] for event in self.events('qemu') if event[1] == 5554]
+        self.assertFalse(alive(first), output)
+        self.assertIn(f'/F /FI PID eq {first} /FI IMAGENAME eq qemu-system-x86_64-headless.exe',
+                      (self.directory / 'state/taskkill').read_text())
+        self.assertNotIn(f'PID eq {second}', (self.directory / 'state/taskkill').read_text())
+        self.assertGreaterEqual(self.at('launch', 5556), self.at('booted', 5554), output)
+
+
+if __name__ == '__main__':
+    unittest.main()

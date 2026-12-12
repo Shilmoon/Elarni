@@ -1,0 +1,5 @@
+#!/bin/sh
+# taskkill on the Windows host, called from WSL (scripts/check-android): an emulator killed from WSL leaves its qemu
+# running on Windows.
+set -eu
+exec "$(wslpath -u 'C:\Windows\System32\taskkill.exe')" "$@"
