@@ -3545,7 +3545,7 @@ abstract class AppLocalizations {
   /// No description provided for @killSwitchStandardLine.
   ///
   /// In en, this message translates to:
-  /// **'If the VPN fails, traffic does not leave outside the tunnel. Direct rules work.'**
+  /// **'If the VPN fails, traffic the tunnel\'s routes cover is blocked. Direct rules work.'**
   String get killSwitchStandardLine;
 
   /// No description provided for @killSwitchStrictLine.

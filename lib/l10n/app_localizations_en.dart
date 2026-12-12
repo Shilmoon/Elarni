@@ -2158,7 +2158,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get killSwitchStandardLine =>
-      'If the VPN fails, traffic does not leave outside the tunnel. Direct rules work.';
+      'If the VPN fails, traffic the tunnel\'s routes cover is blocked. Direct rules work.';
 
   @override
   String get killSwitchStrictLine =>

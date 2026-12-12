@@ -396,7 +396,7 @@ extension _HomeController on _ElarniHomeState {
     final inputs = (_settings, _subscriptions, _routing);
     final asked = _directSourcesAsked;
     if (asked != null && _sameDirectInputs(asked, inputs)) {
-      if (identical(asked, _directSourcesFor)) _offerStrictNotice();
+      _offerStrictNotice();
       return;
     }
     _directSourcesAsked = inputs;
@@ -449,14 +449,17 @@ extension _HomeController on _ElarniHomeState {
   }
 
   /// Says once, over the window, that Strict blocks what goes Direct: for
-  /// those who had the kill switch on before its levels. Remembered once
-  /// shown; while the answer is not known it waits.
+  /// those who had the kill switch on before its levels. Remembered once it
+  /// is on screen; while the answer is not known, the window is hidden or
+  /// another dialog is over the page, it waits and is offered every second.
   void _offerStrictNotice() {
     final sources = _directSources;
     if (_strictNoticeOpen ||
         _busy ||
+        !_windowShown ||
         sources == null ||
         sources.isEmpty ||
+        !identical(_directSourcesAsked, _directSourcesFor) ||
         !widget.desktop.available ||
         widget.desktop.strictDirectNoticeShown ||
         ModalRoute.of(context)?.isCurrent != true) {
@@ -480,7 +483,9 @@ extension _HomeController on _ElarniHomeState {
         ],
       ),
     );
-    unawaited(widget.desktop.rememberStrictDirectNotice());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => unawaited(widget.desktop.rememberStrictDirectNotice()),
+    );
     unawaited(
       choice.then((standard) {
         _strictNoticeOpen = false;

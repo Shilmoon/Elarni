@@ -2189,7 +2189,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get killSwitchStandardLine =>
-      'При сбое трафик не уходит мимо туннеля. Правила «Напрямую» работают.';
+      'При сбое трафик по маршрутам туннеля блокируется. Правила «Напрямую» работают.';
 
   @override
   String get killSwitchStrictLine =>

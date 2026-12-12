@@ -715,6 +715,8 @@ class _ElarniHomeState extends State<ElarniHome> {
     // disconnected macOS window polls every 5 s as a fallback. The backend
     // pushes status changes as they happen.
     _localStateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      // A Strict notice that could not be shown is offered again.
+      if (mounted) _offerStrictNotice();
       if (mounted && !_busy && timer.tick % 60 == 0) {
         unawaited(widget.desktop.remindExpiring(_subscriptions));
       }

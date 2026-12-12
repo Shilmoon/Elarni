@@ -21,6 +21,17 @@ const reservedPort10890 =
     '(Hyper-V, WSL and Docker reserve them) or another program holds it for '
     'itself. Choose another port in Settings › Connection, under Local proxy.';
 
+/// Answers `directSources` only once [answer] completes.
+class _LateDirectSources extends FakeTunnelControl {
+  final answer = Completer<void>();
+
+  @override
+  Future<List<DirectSource>?> directSources() async {
+    await answer.future;
+    return const [DirectSource(DirectSourceId.rules, DirectCertainty.certain)];
+  }
+}
+
 Future<void> pumpApp(
   WidgetTester tester,
   FakeTunnelControl control, {
@@ -3147,7 +3158,7 @@ void main() {
   group('macOS kill switch levels', () {
     const offLine = 'If the VPN fails, traffic goes outside the tunnel.';
     const standardLine =
-        'If the VPN fails, traffic does not leave outside the tunnel. '
+        "If the VPN fails, traffic the tunnel's routes cover is blocked. "
         'Direct rules work.';
     const strictLine =
         'The system sends every connection into the tunnel. '
@@ -3413,6 +3424,56 @@ void main() {
       await tester.pumpAndSettle();
       expect(dialog, findsNothing);
       expect(saved(control), (false, true));
+    });
+
+    testWidgets('the notice waits for a hidden window', (tester) async {
+      final stored = desktopPreferences(tester);
+      final notice = find.widgetWithText(AlertDialog, warningTitle);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      final control = _LateDirectSources()..settings = strict;
+      await pumpApp(tester, control);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      control.answer.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(notice, findsOneWidget);
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+    });
+
+    testWidgets('the notice waits for another dialog to close', (tester) async {
+      final stored = desktopPreferences(tester);
+      final notice = find.widgetWithText(AlertDialog, warningTitle);
+      final control = _LateDirectSources()..settings = strict;
+      await pumpApp(tester, control);
+      final home = tester.element(find.byType(ElarniHome));
+      unawaited(
+        showDialog<void>(
+          context: home,
+          builder: (_) => const AlertDialog(title: Text('Another')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      control.answer.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(notice, findsNothing);
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+      // It closes with no change to the page.
+      Navigator.of(home).pop();
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(notice, findsOneWidget);
+      expect(stored()['strictDirectNoticeShown'], isTrue);
     });
   });
 
