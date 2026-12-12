@@ -892,6 +892,7 @@ class ElarniSwitchTile extends StatelessWidget {
     required this.onChanged,
     this.subtitle,
     this.contentPadding,
+    this.tag,
     super.key,
   });
   final Widget title;
@@ -900,10 +901,23 @@ class ElarniSwitchTile extends StatelessWidget {
   final bool value;
   final ValueChanged<bool>? onChanged;
 
+  /// Shown after the title, such as that the value is not saved; the
+  /// switch is still named by the title alone.
+  final Widget? tag;
+
   @override
   Widget build(BuildContext context) => ListTile(
     contentPadding: contentPadding,
-    title: title,
+    title: switch (tag) {
+      null => title,
+      final tag => Row(
+        children: [
+          Flexible(child: title),
+          const SizedBox(width: 7),
+          tag,
+        ],
+      ),
+    },
     subtitle: subtitle,
     onTap: onChanged == null ? null : () => onChanged!(!value),
     trailing: Semantics(

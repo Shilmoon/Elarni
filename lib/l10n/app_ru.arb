@@ -312,6 +312,8 @@
   "perAppLeaveTitle": "Сохранить изменения?",
   "perAppLeaveStay": "Остаться",
   "perAppLeaveDiscard": "Не сохранять",
+  "networkRouteSummaryOn": "{name} → вкл.",
+  "networkRouteSummaryOff": "{name} → выкл.",
   "perAppOnlySelected": "Только выбранные",
   "perAppBypassSelected": "Выбранные в обход",
   "perAppRouting": "Маршрутизация приложений",

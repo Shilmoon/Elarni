@@ -644,6 +644,22 @@
   "perAppLeaveTitle": "Save changes?",
   "perAppLeaveStay": "Stay",
   "perAppLeaveDiscard": "Don't save",
+  "networkRouteSummaryOn": "{name} → on",
+  "@networkRouteSummaryOn": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "networkRouteSummaryOff": "{name} → off",
+  "@networkRouteSummaryOff": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
   "perAppOnlySelected": "Only selected",
   "perAppBypassSelected": "Bypass selected",
   "perAppRouting": "Per-app routing",

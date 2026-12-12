@@ -3072,9 +3072,11 @@ void main() {
     await reveal(tester, find.text('Enforce tunnel routes'));
     await tester.tap(find.text('Enforce tunnel routes'));
     await tester.pump();
-    // Back on per-app routing within the pause, the mode changes unsaved
-    // while the checkbox saves itself.
+    // Leaving for per-app routing asks; Save saves the checkbox, and there
+    // the mode changes unsaved.
     await tester.tap(find.byKey(const Key('routing-back')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('per-app-leave-save')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('routing-edit-apps')));
     await tester.pumpAndSettle();
@@ -3082,7 +3084,6 @@ void main() {
     await tester.tap(find.byKey(const Key('per-app-routing-mode')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
-    await tester.pump(settingsAutoApplyDelay);
     await tester.pumpAndSettle();
     expect(control.settings.enforceRoutes, isTrue);
     expect(control.settings.perAppMode, 'bypass');
@@ -3095,7 +3096,7 @@ void main() {
   });
 
   testWidgets(
-    'a route checkbox saved later keeps a kill switch turned on meanwhile',
+    'a route checkbox not saved on leaving never overrides a kill switch turned on later',
     (tester) async {
       const desktop = MethodChannel('com.elarni/desktop');
       final messenger =
@@ -3118,9 +3119,11 @@ void main() {
       await reveal(tester, find.text('Enforce tunnel routes'));
       await tester.tap(find.text('Enforce tunnel routes'));
       await tester.pump();
-      // Within the pause, the kill switch (Include all networks on macOS) is
-      // turned on in Settings.
+      // Leaving asks; not saved, the kill switch (Include all networks on
+      // macOS) is turned on in Settings.
       await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('per-app-leave-discard')));
       for (var frame = 0; frame < 5; frame++) {
         await tester.pump(const Duration(milliseconds: 20));
       }
@@ -3132,12 +3135,14 @@ void main() {
       }
       expect(control.settings.includeAllNetworks, isTrue);
       expect(control.settings.enforceRoutes, isFalse);
-      // The flipped checkbox then meets the kill switch: enforcement cannot go
-      // with it, so it is not saved, and the kill switch stays on.
+      // The dropped checkbox is not saved later, and the kill switch stays
+      // on: back on Network routes nothing waits to be saved.
       await tester.pump(settingsAutoApplyDelay);
       await tester.pumpAndSettle();
       expect(control.settings.includeAllNetworks, isTrue);
       expect(control.settings.enforceRoutes, isFalse);
+      await openNetworkRoutes(tester);
+      expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
     },
   );
 

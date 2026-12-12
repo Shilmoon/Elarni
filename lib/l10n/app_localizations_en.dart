@@ -1213,6 +1213,16 @@ class AppLocalizationsEn extends AppLocalizations {
   String get perAppLeaveDiscard => 'Don\'t save';
 
   @override
+  String networkRouteSummaryOn(String name) {
+    return '$name → on';
+  }
+
+  @override
+  String networkRouteSummaryOff(String name) {
+    return '$name → off';
+  }
+
+  @override
   String get perAppOnlySelected => 'Only selected';
 
   @override
