@@ -3437,7 +3437,7 @@ final class ElarniTests: XCTestCase {
     // On Demand connected an untrusted network while the app was stopped.
     tunnel.session.fixtureStatus = .connected
     try await model.vpn.refreshProvider()
-    model.adoptUntrustedWiFiConnection()
+    await model.adoptUntrustedWiFiConnection()
     XCTAssertEqual(TunnelCommandCoordinator().intent, .connected, "The app did not take over the On Demand connection")
     await model.disconnect()
     XCTAssertFalse(tunnel.isOnDemandEnabled, "Disconnect left the Wi-Fi rule armed")
@@ -3454,6 +3454,181 @@ final class ElarniTests: XCTestCase {
     try await model.saveSettings(original)
     model.vpn.manager = nil
     try await model.delete(group)
+  }
+
+  // Standard is protectOnFailure alone, Strict is Include all networks whatever protectOnFailure says, and neither the
+  // plan's settings nor the installed profile depends on it. A file without the key loads as Off, also one an older
+  // build saved over Standard.
+  func testProtectionLevelsDecodeAndLegacyStrictStaysStrict() async throws {
+    XCTAssertNil(IOSTunnelSettings().protectOnFailure)
+    XCTAssertFalse(IOSTunnelSettings().retainsProtection)
+    XCTAssertFalse(String(decoding: try JSONEncoder().encode(IOSTunnelSettings()), as: UTF8.self).contains("protectOnFailure"))
+    var standard = IOSTunnelSettings(); standard.protectOnFailure = true
+    XCTAssertTrue(standard.retainsProtection)
+    XCTAssertFalse(standard.includeAllNetworks)
+    // The runtime settings encode their keys in no fixed order.
+    let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+    let runtime = try encoder.encode(IOSTunnelSettings().runtime())
+    XCTAssertEqual(try encoder.encode(standard.runtime()), runtime, "The plan's settings depend on protectOnFailure")
+    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(standard)) as? [String: Any])
+    XCTAssertEqual(saved["protectOnFailure"] as? Bool, true)
+    saved.removeValue(forKey: "protectOnFailure")
+    let downgraded = try JSONDecoder().decode(IOSTunnelSettings.self, from: JSONSerialization.data(withJSONObject: saved))
+    XCTAssertFalse(downgraded.retainsProtection, "An older build's save over Standard did not load as Off")
+    // Legacy Strict with the key absent, false and true: one installed profile and one plan.
+    let vpn = IOSVPNController()
+    var installed: [[String]] = []
+    for value in [nil, false, true] as [Bool?] {
+      var strict = IOSTunnelSettings(); strict.includeAllNetworks = true; strict.onDemandEnabled = false
+      strict.protectOnFailure = value
+      XCTAssertTrue(strict.retainsProtection)
+      let tunnel = FixtureTunnel(plan: Data("{}".utf8))
+      vpn.manager = tunnel
+      try await vpn.persist(Data("{}".utf8), settings: strict, allowOnDemand: true)
+      let rules = tunnel.onDemandRules ?? []
+      installed.append(["\((tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true)",
+        "\(tunnel.isOnDemandEnabled)", "\(rules.map(\.action.rawValue))", "\(rules.map(\.interfaceTypeMatch.rawValue))",
+        try encoder.encode(strict.runtime()).base64EncodedString()])
+    }
+    XCTAssertEqual(Set(installed).count, 1, "Legacy Strict installs differ by protectOnFailure: \(installed)")
+    XCTAssertEqual(installed.first.map { Array($0.prefix(3)) }, ["true", "true", "[\(NEOnDemandRuleAction.connect.rawValue)]"])
+  }
+
+  // Off <-> Standard is policy-only: while connected, reconnecting or still connecting, with the user's On Demand off,
+  // the provider neither stops nor starts and its plan stays; only the unconditional Connect rule comes and goes. A
+  // preference save that fails keeps the previous level and rule.
+  func testProtectionLevelOffStandardChangesOnlyOnDemand() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let original = model.settings
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Protection%20Level")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    addTeardownBlock { @MainActor in
+      await model.disconnect(); model.vpn.manager = nil
+      if model.settings != original { try? await model.saveSettings(original) }
+      try? await model.delete(group)
+    }
+    var off = original
+    off.onDemandEnabled = false; off.includeAllNetworks = false; off.protectOnFailure = nil; off.connectOnUntrustedWiFi = false
+    if off != model.settings { try await model.saveSettings(off) }
+    var standard = off; standard.protectOnFailure = true
+    let plan = try await model.makePlan(nodeID: node.id)
+    let standardPlan = try await model.makePlan(nodeID: node.id, settings: standard)
+    XCTAssertEqual(standardPlan, plan, "The plan depends on protectOnFailure")
+    let tunnel = FixtureTunnel(plan: plan)
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
+    func connectRuleOnly() -> Bool {
+      let rules = tunnel.onDemandRules ?? []
+      return tunnel.isOnDemandEnabled && rules.count == 1 && rules.first?.action == .connect
+        && rules.first?.interfaceTypeMatch == .any && rules.first?.ssidMatch == nil
+    }
+    for status in [NEVPNStatus.connected, .reasserting, .connecting] {
+      tunnel.session.fixtureStatus = status
+      try await model.vpn.refreshProvider()
+      tunnel.isOnDemandEnabled = false; tunnel.onDemandRules = nil
+      let counts = [tunnel.session.startAttempts, tunnel.session.stops, tunnel.session.switches]
+      func untouched(_ step: String) {
+        XCTAssertEqual([tunnel.session.startAttempts, tunnel.session.stops, tunnel.session.switches], counts, step)
+        XCTAssertEqual(tunnel.session.fixtureStatus, status, step)
+        XCTAssertEqual(model.vpn.savedPlan, plan, step)
+      }
+      let name = "while \(status.rawValue)"
+      try await model.saveSettings(standard)
+      XCTAssertTrue(connectRuleOnly(), "Off -> Standard \(name) did not install one Connect rule")
+      XCTAssertEqual((tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planDigest"] as? Data,
+                     Data(SHA256.hash(data: plan)), "Off -> Standard \(name) changed the plan's digest")
+      untouched("Off -> Standard \(name)")
+      try await model.saveSettings(off)
+      XCTAssertFalse(tunnel.isOnDemandEnabled, "Standard -> Off \(name) left On Demand on")
+      XCTAssertTrue((tunnel.onDemandRules ?? []).isEmpty, "Standard -> Off \(name) left a rule")
+      untouched("Standard -> Off \(name)")
+      tunnel.failNextSave = true
+      do { try await model.saveSettings(standard); XCTFail("Off -> Standard \(name) succeeded although the save failed") } catch {}
+      XCTAssertEqual(model.settings, off)
+      XCTAssertFalse(tunnel.isOnDemandEnabled, "A failed Off -> Standard \(name) left the Connect rule")
+      untouched("a failed Off -> Standard \(name)")
+      try await model.saveSettings(standard)
+      tunnel.failNextSave = true
+      do { try await model.saveSettings(off); XCTFail("Standard -> Off \(name) succeeded although the save failed") } catch {}
+      XCTAssertEqual(model.settings, standard)
+      XCTAssertTrue(connectRuleOnly(), "A failed Standard -> Off \(name) did not restore the Connect rule")
+      untouched("a failed Standard -> Off \(name)")
+      try await model.saveSettings(off)
+    }
+  }
+
+  // A connection On Demand started on an untrusted Wi-Fi network becomes the app's. Under Standard and Strict, or with
+  // the user's On Demand on, its profile then carries one unconditional Connect rule instead of the Wi-Fi rule, as on
+  // macOS; an explicit Stop removes it.
+  func testAdoptedUntrustedWiFiConnectionKeepsOneConnectRule() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let original = model.settings
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Adopted%20WiFi")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    addTeardownBlock { @MainActor in
+      await model.disconnect(); model.vpn.manager = nil
+      if model.settings != original { try? await model.saveSettings(original) }
+      try? await model.delete(group)
+    }
+    let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: node.id))
+    model.vpn.manager = tunnel
+    for (level, onDemand) in [("Standard", false), ("Strict", false), ("Off with On Demand", true)] {
+      tunnel.session.fixtureStatus = .disconnected
+      try await model.vpn.refreshProvider()
+      await model.disconnect()
+      var base = original
+      base.onDemandEnabled = onDemand; base.includeAllNetworks = level == "Strict"
+      base.protectOnFailure = level == "Standard" ? true : nil
+      base.connectOnUntrustedWiFi = false; base.trustedWiFiNetworks = ["Home"]
+      if base != model.settings { try await model.saveSettings(base) }
+      var armed = base; armed.connectOnUntrustedWiFi = true
+      try await model.saveSettings(armed)
+      XCTAssertEqual(tunnel.onDemandRules?.map(\.action), [.ignore, .connect, .ignore], "\(level): the Wi-Fi rule was not armed")
+      let counts = [tunnel.session.startAttempts, tunnel.session.stops], plan = model.vpn.savedPlan
+      tunnel.session.fixtureStatus = .connected
+      try await model.vpn.refreshProvider()
+      await model.adoptUntrustedWiFiConnection()
+      XCTAssertEqual(TunnelCommandCoordinator().intent, .connected, "\(level): the app did not take the connection over")
+      let rules = tunnel.onDemandRules ?? []
+      XCTAssertTrue(tunnel.isOnDemandEnabled, "\(level): adoption disarmed On Demand")
+      XCTAssertEqual(rules.map(\.action), [.connect], "\(level): adoption kept the conditional Wi-Fi rule")
+      XCTAssertEqual(rules.first?.interfaceTypeMatch, .any)
+      XCTAssertNil(rules.first?.ssidMatch)
+      XCTAssertEqual([tunnel.session.startAttempts, tunnel.session.stops], counts, "\(level): adoption restarted the tunnel")
+      XCTAssertEqual(model.vpn.savedPlan, plan)
+      await model.disconnect()
+      XCTAssertFalse(tunnel.isOnDemandEnabled, "\(level): Stop left On Demand armed")
+      XCTAssertTrue((tunnel.onDemandRules ?? []).isEmpty, "\(level): Stop left a rule")
+    }
+  }
+
+  // A failed automatic start keeps On Demand under Standard and Strict, so iOS starts the tunnel again; a failed
+  // start the user asked for does not. Standard's provider is never stopped and started automatically.
+  func testFailedAutomaticConnectKeepsOnDemandUnderProtection() async throws {
+    let vpn = IOSVPNController()
+    vpn.allowSimulatorConnect = true
+    let plan = Data("{}".utf8)
+    for level in ["Standard", "Strict"] {
+      var settings = IOSTunnelSettings(); settings.onDemandEnabled = false
+      settings.includeAllNetworks = level == "Strict"; settings.protectOnFailure = level == "Standard" ? true : nil
+      let tunnel = FixtureTunnel(plan: plan)
+      tunnel.session.fixtureStatus = .disconnected
+      tunnel.session.failStart = true
+      vpn.manager = tunnel
+      XCTAssertFalse(vpn.allowsAutomaticProviderRestart(settings: settings), "\(level) allows an automatic restart")
+      do { try await vpn.replacePlan(plan, settings: settings, automatic: true); XCTFail("\(level): the start succeeded") } catch {}
+      XCTAssertEqual(tunnel.session.stops, 0, "\(level): a failed automatic start stopped the tunnel")
+      XCTAssertTrue(tunnel.isOnDemandEnabled, "\(level): a failed automatic start disarmed On Demand")
+      XCTAssertEqual(tunnel.onDemandRules?.map(\.action), [.connect])
+      do { try await vpn.connect(plan, settings: settings); XCTFail("\(level): the start succeeded") } catch {}
+      XCTAssertFalse(tunnel.isOnDemandEnabled, "\(level): a failed start the user asked for kept On Demand")
+    }
   }
 
   // Stop frees route models and asset revisions that nothing names. The files

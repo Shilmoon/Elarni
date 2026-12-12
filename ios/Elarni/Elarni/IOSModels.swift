@@ -319,6 +319,9 @@ struct IOSTunnelSettings: Codable, Equatable {
   var connectOnUntrustedWiFi: Bool?
   var trustedWiFiNetworks: [String]?
   var includeAllNetworks = false
+  /// A failed tunnel keeps its routes and its On Demand Connect rule, and the app never stops it by itself, without
+  /// Include all networks; nil is off. Optional: older saved settings lack it. Not part of the plan.
+  var protectOnFailure: Bool?
   var enforceRoutes = false
   /// The route exclusions of the hide-icon workaround; nil is off. Optional: older saved settings lack it.
   var hideVPNIcon: Bool?
@@ -342,6 +345,10 @@ struct IOSTunnelSettings: Codable, Equatable {
   var udpMaxConnections = 1_024
   var includedRoutes = ["0.0.0.0/0", "::/0"]
   var excludedRoutes: [String] = []
+
+  /// Failure protection at either level: Include all networks (strict) or protectOnFailure (standard). What needs
+  /// the OS to force every socket into the tunnel reads includeAllNetworks alone.
+  var retainsProtection: Bool { includeAllNetworks || protectOnFailure == true }
 
   static func validRange(_ text: String, low: Int, high: Int) -> Bool {
     let parts = text.split(separator: "-", omittingEmptySubsequences: false)

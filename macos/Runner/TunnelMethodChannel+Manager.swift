@@ -32,8 +32,10 @@ extension TunnelMethodChannel {
     // A cancelled switch may have saved its candidate without committing selection.
     try await synchronizeSelectedPlan(store)
   }
+  /// `automatic` says the app, not the user, asked for this start: under failure protection it never stops a failed
+  /// provider that On Demand started meanwhile, so the provider keeps its routes and its Connect rule.
   @MainActor
-  func connect(options: [String: NSObject]? = nil) async throws {
+  func connect(options: [String: NSObject]? = nil, automatic: Bool) async throws {
     try Task.checkCancellation()
     guard commands.intent == .connected else { throw RunnerTunnelError.connectionIntentRequired }
     try settingsStore.current.validateRoutePolicy()
@@ -51,12 +53,17 @@ extension TunnelMethodChannel {
       let needsFullRestart: Bool
       if CoreRestartBudget.bridgeLost(metrics) { needsFullRestart = true }
       else { needsFullRestart = try await !restartFailedCore(selected) }
-      if needsFullRestart { try await stopForRestart(selected) }
+      if needsFullRestart {
+        // The state Connect cannot start from: the caller retries later or leaves it to the user, as for a
+        // tunnel still stopping.
+        guard !automatic || allowsAutomaticProviderRestart(selected) else { throw RunnerTunnelError.invalidState }
+        try await stopForRestart(selected)
+      }
     }
     if [.connected, .connecting, .reasserting].contains(selected.connection.status) {
       try await setOnDemand(selected,
         enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
-        retainingProtection: settingsStore.current.includeAllNetworks, untrustedWiFi: untrustedWiFiArmed)
+        retainingProtection: settingsStore.current.retainsProtection, untrustedWiFi: untrustedWiFiArmed)
       bridgeRestartFailed = false
       return
     }
@@ -72,7 +79,7 @@ extension TunnelMethodChannel {
       // Fault options must reach explicit start before On Demand can start without them.
       try await setOnDemand(selected,
         enabled: !deferOnDemand && settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
-        retainingProtection: !deferOnDemand && settingsStore.current.includeAllNetworks,
+        retainingProtection: !deferOnDemand && settingsStore.current.retainsProtection,
         untrustedWiFi: !deferOnDemand && untrustedWiFiArmed)
       try Task.checkCancellation()
       try await reload(selected)
@@ -87,7 +94,7 @@ extension TunnelMethodChannel {
         try selected.connection.startVPNTunnel(options: options)
         try await setOnDemand(selected,
           enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
-          retainingProtection: settingsStore.current.includeAllNetworks, untrustedWiFi: untrustedWiFiArmed)
+          retainingProtection: settingsStore.current.retainsProtection, untrustedWiFi: untrustedWiFiArmed)
       } else { try selected.connection.startVPNTunnel() }
 #else
       try selected.connection.startVPNTunnel()
@@ -100,7 +107,7 @@ extension TunnelMethodChannel {
               (selected.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true else { throw error }
         try await setOnDemand(selected,
           enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
-          retainingProtection: settingsStore.current.includeAllNetworks, untrustedWiFi: untrustedWiFiArmed)
+          retainingProtection: settingsStore.current.retainsProtection, untrustedWiFi: untrustedWiFiArmed)
       }
 #endif
       throw error
@@ -279,7 +286,7 @@ extension TunnelMethodChannel {
         try commands.persist(.connected)
         try await setOnDemand(selected,
           enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
-          retainingProtection: settingsStore.current.includeAllNetworks, untrustedWiFi: untrustedWiFiArmed)
+          retainingProtection: settingsStore.current.retainsProtection, untrustedWiFi: untrustedWiFiArmed)
       } else {
         try await setOnDemand(selected, enabled: false, untrustedWiFi: true)
       }
@@ -406,7 +413,7 @@ extension TunnelMethodChannel {
           let current = try await loadManager()
           if current.connection.status == .disconnected {
             try await persistPlan(previousPlan)
-            try await connect()
+            try await connect(automatic: false)
             try await waitForConnected()
           } else {
             do { try await switchProvider(plan: previousPlan, selected: current) }
@@ -477,11 +484,11 @@ extension TunnelMethodChannel {
           try await self.disconnect()
         }, start: {
           try await self.persistPlan(plan)
-          try await self.connect()
+          try await self.connect(automatic: automatic)
           try await self.waitForConnected()
         }, restore: {
           try await self.persistPlan(previous)
-          try await self.connect()
+          try await self.connect(automatic: automatic)
           try await self.waitForConnected()
         })
       } catch TunnelCommandCoordinator.ReconnectFailure.restored {
@@ -659,7 +666,7 @@ extension TunnelMethodChannel {
     }
     try await setOnDemand(selected,
       enabled: commands.intent == .connected && settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
-      retainingProtection: commands.intent == .connected && settingsStore.current.includeAllNetworks,
+      retainingProtection: commands.intent == .connected && settingsStore.current.retainsProtection,
       configurationChanged: configurationChanged, untrustedWiFi: untrustedWiFiArmed)
     manager = selected
     rolledBackPlanDigests.remove(Self.planDigest(plan))
@@ -705,13 +712,13 @@ extension TunnelMethodChannel {
     try await setOnDemand(selected, enabled: false)
     try await disconnectAndWait()
   }
-  /// Whether stopping and starting the provider automatically is safe: when Include all networks
-  /// (the kill switch) is enabled on settings or the installed profile, stopping the failed
-  /// provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
+  /// Whether stopping and starting the provider automatically is safe: under failure protection (Include all
+  /// networks, the kill switch, or protectOnFailure in settings, or Include all networks on the installed profile)
+  /// stopping the failed provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
   /// the user explicitly disconnects or reconnects.
   @MainActor
   func allowsAutomaticProviderRestart(_ selected: NETunnelProviderManager) -> Bool {
-    !settingsStore.current.includeAllNetworks
+    !settingsStore.current.retainsProtection
       && (selected.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
   }
   @MainActor
@@ -740,7 +747,8 @@ extension TunnelMethodChannel {
     defer { providerRestartDepth -= 1 }
     try await stopForRestart(selected)
     if let plan { try await persistPlan(plan) }
-    try await connect()
+    // Every caller decided on this restart; the provider is stopped and its Connect rule removed.
+    try await connect(automatic: false)
     try await waitForConnected()
   }
   @MainActor

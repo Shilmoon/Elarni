@@ -547,7 +547,7 @@ final class IOSAppModel {
     guard loaded else { return }
     try? await vpn.refreshProvider()
     syncPendingLogLevelIfConnected()
-    adoptUntrustedWiFiConnection()
+    await adoptUntrustedWiFiConnection()
     noteUnexpectedDisconnect()
     guard !busy, let store else { return }
     noteTransferCheck()
@@ -681,9 +681,17 @@ final class IOSAppModel {
     backgroundTime = .invalid
   }
 
-  /// On Demand connected an untrusted Wi-Fi network; that connection is the app's from now on.
-  func adoptUntrustedWiFiConnection() {
-    if vpn.connected, commands.intent != .connected, untrustedWiFiArmed, !busy { try? commands.persist(.connected) }
+  /// On Demand connected an untrusted Wi-Fi network; that connection is the app's from now on. Under failure
+  /// protection or the user's On Demand its profile then carries the unconditional Connect rule a Connect installs,
+  /// instead of the Wi-Fi rule; a Stop removes it.
+  func adoptUntrustedWiFiConnection() async {
+    guard vpn.connected, commands.intent != .connected, untrustedWiFiArmed, !busy else { return }
+    do { try commands.persist(.connected) } catch { return }
+    guard settings.onDemandEnabled || settings.retainsProtection else { return }
+    try? await commands.perform(automatic: true) { [self] in
+      guard commands.intent == .connected, vpn.connected, let plan = vpn.savedPlan else { return }
+      try await vpn.persist(plan, settings: settings, allowOnDemand: true)
+    }
   }
 
   /// Reports a VPN that went down without the user's Stop, while the app was open or suspended.
@@ -694,7 +702,7 @@ final class IOSAppModel {
     sawConnected = false
     guard commands.intent == .connected, !IOSConnectionAlerts.stoppedByUser() else { return }
     notice = String(localized: "Elarni disconnected without a Stop from you. Tap Connect to reconnect.") +
-      (settings.onDemandEnabled || settings.includeAllNetworks ? "" : String(localized: " Turn on On Demand in Settings › General so iOS reconnects it automatically."))
+      (settings.onDemandEnabled || settings.retainsProtection ? "" : String(localized: " Turn on On Demand in Settings › General so iOS reconnects it automatically."))
   }
 
   /// Disconnect alerts come from the VPN extension under the app's notification permission.
@@ -1448,6 +1456,7 @@ final class IOSAppModel {
       connectionSettings.connectOnUntrustedWiFi = previous.connectOnUntrustedWiFi
       connectionSettings.trustedWiFiNetworks = previous.trustedWiFiNetworks
       connectionSettings.monitoringEnabled = previous.monitoringEnabled
+      connectionSettings.protectOnFailure = previous.protectOnFailure
       // Policy/UI-only edits update preferences and On-Demand rules without tearing down an active VPN.
       let policyOnly = connectionSettings == previous
       guard policyOnly || vpn.connected || !vpn.active else { throw IOSAppError.busy }
@@ -1464,6 +1473,7 @@ final class IOSAppModel {
         let onDemandChanged = next.onDemandEnabled != previous.onDemandEnabled
           || next.connectOnUntrustedWiFi != previous.connectOnUntrustedWiFi
           || next.trustedWiFiNetworks != previous.trustedWiFiNetworks
+          || next.retainsProtection != previous.retainsProtection
         let nextPlan: Data?
         if onDemandChanged, !vpn.active, waiting || nextOnDemandWaiting, let id = selectedID {
           nextPlan = try await makePlan(nodeID: id, settings: next)
