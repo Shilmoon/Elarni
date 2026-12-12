@@ -779,6 +779,62 @@ fn dns_forward_target(server: &Value) -> Option<(String, u16, &'static str)> {
     Some((ip.to_string(), 53, ""))
 }
 
+/// The fields Custom DNS holds: a routing profile's DNS fields, nothing of its rules.
+pub(crate) const CUSTOM_DNS_FIELDS: [&str; 9] = [
+    "RemoteDNSType",
+    "RemoteDNSDomain",
+    "RemoteDNSIP",
+    "DomesticDNSType",
+    "DomesticDNSDomain",
+    "DomesticDNSIP",
+    "DomesticDNSDomains",
+    "DnsHosts",
+    "FakeDNS",
+];
+
+/// Custom DNS read as a routing profile's DNS fields are, with their defaults and checks. It holds
+/// DNS fields only, and its sites name no geodata list: no profile's files stand behind them.
+pub(crate) fn custom_dns_route_model(
+    custom: &Value,
+) -> Result<crate::model::RouteModel, CompileError> {
+    let fields = custom.as_object().ok_or(CompileError::InvalidDns)?;
+    let lists = |site: &Value| {
+        site.as_str().is_some_and(|site| {
+            let site = site.to_ascii_lowercase();
+            site.starts_with("geosite:") || site.starts_with("ext:")
+        })
+    };
+    if fields
+        .keys()
+        .any(|key| !CUSTOM_DNS_FIELDS.contains(&key.as_str()))
+        || fields
+            .get("DomesticDNSDomains")
+            .and_then(Value::as_array)
+            .is_some_and(|sites| sites.iter().any(lists))
+    {
+        return Err(CompileError::InvalidDns);
+    }
+    serde_json::from_value::<crate::routing::HappRoutingProfile>(custom.clone())
+        .map_err(|_| CompileError::InvalidDns)?
+        .to_route_model()
+        .map_err(|_| CompileError::InvalidDns)
+}
+
+/// The resolvers of Custom DNS while it is chosen; `None` for any other choice, and for Custom
+/// without resolvers, which the app's default resolver stands in for.
+pub(crate) fn custom_dns_routes(
+    runtime: &RuntimeOptions,
+) -> Result<Option<crate::model::RouteModel>, CompileError> {
+    if runtime.profile_dns_mode != crate::model::ProfileDnsMode::Custom {
+        return Ok(None);
+    }
+    runtime
+        .custom_dns
+        .as_ref()
+        .map(custom_dns_route_model)
+        .transpose()
+}
+
 pub(crate) fn compile_owned_config(
     mut proxy_outbound: Value,
     routes: &crate::model::RouteModel,
@@ -788,7 +844,18 @@ pub(crate) fn compile_owned_config(
     runtime: &RuntimeOptions,
 ) -> Result<Vec<u8>, CompileError> {
     let mut default_dns_routes;
-    let routes = if runtime.use_dns_from_json {
+    let routes = if let Some(custom) = custom_dns_routes(runtime)? {
+        // Custom DNS takes the resolvers alone: the rules, the fallback and the hosts stay the
+        // profile's, and Custom's own hosts join them, answering for a name both list.
+        default_dns_routes = routes.clone();
+        default_dns_routes.dns_servers = custom.dns_servers;
+        default_dns_routes.dns_policy = custom.dns_policy;
+        default_dns_routes.fake_dns = custom.fake_dns;
+        default_dns_routes.static_hosts.extend(custom.static_hosts);
+        &default_dns_routes
+    } else if runtime.use_dns_from_json
+        && runtime.profile_dns_mode != crate::model::ProfileDnsMode::Custom
+    {
         routes
     } else {
         default_dns_routes = routes.clone();

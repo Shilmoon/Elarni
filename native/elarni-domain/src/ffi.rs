@@ -434,6 +434,30 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "customDns" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct CustomDnsRequest {
+                custom_dns: Value,
+            }
+            let payload: CustomDnsRequest = match serde_json::from_value(envelope.payload) {
+                Ok(payload) => payload,
+                Err(_) => {
+                    return (
+                        ELARNI_STATUS_INVALID_ARGUMENT,
+                        json!({"code": "invalidPayload", "error": "invalid custom DNS payload"}),
+                    );
+                }
+            };
+            // Settings > DNS checks Custom DNS here before it is saved, as the tunnel reads it.
+            match crate::compiler::custom_dns_route_model(&payload.custom_dns) {
+                Ok(_) => (
+                    ELARNI_STATUS_OK,
+                    json!({"schemaVersion": 1, "customDns": payload.custom_dns}),
+                ),
+                Err(_) => (ELARNI_STATUS_PARSE_ERROR, json!({"code": "invalidDns"})),
+            }
+        }
         "decodeRouting" => {
             let payload: RoutingRequest = match serde_json::from_value(envelope.payload) {
                 Ok(payload) => payload,

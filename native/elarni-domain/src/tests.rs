@@ -390,6 +390,10 @@ fn compile_request() -> CompileRequest {
     }
 }
 
+pub(crate) fn compile_request_for_tests() -> CompileRequest {
+    compile_request()
+}
+
 fn compiled(request: &CompileRequest) -> Value {
     serde_json::from_slice(&compile_xray_config(request).unwrap()).unwrap()
 }
@@ -2202,4 +2206,43 @@ fn a_new_server_in_an_array_is_no_routing_profile() {
         "the object alone reads as a profile"
     );
     assert!(decode_routing(&json!([server]).to_string()).is_err());
+}
+
+// Settings > DNS checks Custom DNS with the domain before saving it, as the tunnel reads it: DNS
+// fields only, valid resolvers and hosts, and sites that name no geodata list.
+#[test]
+fn custom_dns_is_checked_as_the_tunnel_reads_it() {
+    let handle = FfiHandle::new();
+    let check = |custom: Value| {
+        let request =
+            json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": custom}});
+        handle.request(request.to_string().as_bytes())
+    };
+    let valid = json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "https://dns.example/dns-query",
+        "RemoteDNSIP": "192.0.2.53", "DomesticDNSType": "DoU", "DomesticDNSIP": "192.0.2.54",
+        "DomesticDNSDomains": ["domain:example.cn", "full:nas.example"], "DnsHosts": {"nas.home": "192.0.2.10"},
+        "FakeDNS": "true"});
+    let (status, response) = check(valid.clone());
+    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
+    assert_eq!(response.unwrap()["customDns"], valid);
+    for invalid in [
+        // Each resolver needs its address, as a routing profile's does.
+        json!({}),
+        json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "not a url"}),
+        json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "dns.example"}),
+        json!({"DnsHosts": {"nas.home": "not an address"}}),
+        json!({"DomesticDNSDomains": ["geosite:cn"]}),
+        json!({"DomesticDNSDomains": ["EXT:custom.dat:cn"]}),
+        json!({"DirectSites": ["domain:example.cn"]}),
+        json!(["RemoteDNSIP"]),
+    ] {
+        let (status, response) = check(invalid.clone());
+        assert_eq!(status, ELARNI_STATUS_PARSE_ERROR, "{invalid}");
+        assert_eq!(response.unwrap()["code"], "invalidDns", "{invalid}");
+    }
+    let unknown = json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": {}, "other": 1}});
+    assert_eq!(
+        handle.request(unknown.to_string().as_bytes()).0,
+        ELARNI_STATUS_INVALID_ARGUMENT
+    );
 }
