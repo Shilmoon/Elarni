@@ -282,5 +282,15 @@ final class RoutingExplainTests: XCTestCase {
     let dualExcluded = (dualPayload["excluded"] as? [String]) ?? []
     XCTAssertFalse(dualExcluded.contains("fc00::/7"), "IPv6 FakeDNS must be protected when IPv6 is routed")
     XCTAssertTrue(dualExcluded.contains("fd00::/8"), "Non-overlapping ULA remainder must stay excluded")
+
+    var splitV6Excluded = IOSTunnelSettings()
+    splitV6Excluded.includedRoutes = ["10.0.0.0/8", "2001:db8::/32"]
+    splitV6Excluded.excludedRoutes = ["2001:db8::/32", "fc00::/7"]
+    let splitPayload = RoutingNetworkRoutes(splitV6Excluded).payload
+    let splitIncluded = (splitPayload["included"] as? [String]) ?? []
+    let splitExcluded = (splitPayload["excluded"] as? [String]) ?? []
+    XCTAssertFalse(splitIncluded.contains("fc00::/18"))
+    XCTAssertFalse(splitIncluded.contains("2001:2::1/128"))
+    XCTAssertTrue(splitExcluded.contains("fc00::/7"))
   }
 }

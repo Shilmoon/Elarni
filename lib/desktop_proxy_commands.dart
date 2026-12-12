@@ -21,6 +21,7 @@ extension _ProxyCommands on DesktopProxy {
     }().whenComplete(() {
       if (_manualDisconnecting == task) _manualDisconnecting = null;
       if (_disconnecting == task) _disconnecting = null;
+      _scheduleAutomation();
     });
     return _manualDisconnecting = _disconnecting = task;
   }
@@ -57,8 +58,22 @@ extension _ProxyCommands on DesktopProxy {
       if (url is! String || !isHttpsURL(url)) throw desktopError('invalid_url');
       return _platformRequest('openURL', {'url': url});
     }
+    if (method == 'checkUpdate') {
+      final url = arguments?['url'], held = arguments?['held'];
+      if (url is! String || !isHttpsURL(url)) throw desktopError('invalid_url');
+      if (held != null && held is! String)
+        throw desktopError('invalid_request');
+      // Through the tunnel while it is up, as the other downloads go.
+      final proxy = _tunnelFetchProxy();
+      return _native('checkUpdate', {
+        'url': url,
+        if (held is String && held.isNotEmpty) 'held': held,
+        if (proxy != null) 'proxy': proxy,
+      }, timeout: const Duration(seconds: 35));
+    }
     // Updates replace the app, not the catalog. The core checks each file.
     if (method == 'updateStatus') return _native('updateStatus', {});
+    if (method == 'discardUpdate') return _native('discardUpdate', {});
     if (method == 'fetchProxy') {
       final proxy = _tunnelFetchProxy();
       return <String, Object?>{if (proxy != null) 'proxy': proxy};
@@ -76,6 +91,7 @@ extension _ProxyCommands on DesktopProxy {
           !_updateReserved &&
           _pendingConnects == 0 &&
           _operation == null &&
+          _manualProbes == 0 &&
           _disconnecting == null &&
           !_automation.intent &&
           (_state == 'disconnected' || _state == 'prepared');
@@ -154,6 +170,9 @@ extension _ProxyCommands on DesktopProxy {
     if (method == 'connect' && !automatic && _disconnecting != null)
       await _disconnecting!.catchError((Object _) => <String, Object?>{});
     if (_disconnecting != null && !readOnly) throw desktopError('busy');
+    // A probe belongs to the generation it was asked in: a sleep while it
+    // waits for the catalog or the operation slot cancels it.
+    final requestGeneration = _generation;
     final stopGeneration = _linkStopGeneration;
     await _initialize();
     if (_disposed || !readOnly && stopGeneration != _linkStopGeneration)
@@ -186,6 +205,7 @@ extension _ProxyCommands on DesktopProxy {
           _automation.intent = true;
           _automation.rearm(_now);
           await _persistAutomation();
+          _scheduleAutomation();
         }
         if (_updateReserved) throw desktopError('busy');
         try {
@@ -220,6 +240,7 @@ extension _ProxyCommands on DesktopProxy {
             : 'disabled';
         _candidateFailures.clear();
         await _persistAutomation();
+        _scheduleAutomation();
         return _automationStatus();
       case 'automationStatus':
         return _automationStatus();
@@ -280,20 +301,53 @@ extension _ProxyCommands on DesktopProxy {
         final pingTimeout = args['timeout'];
         if (pingTimeout is! int || pingTimeout < 1 || pingTimeout > 60)
           throw desktopError('invalid_request');
+        _checkGeneration(requestGeneration);
         final exclusive = args['protocol'] == 'icmp';
-        if (_interruptingProbes ||
-            (_operation != null && (exclusive || _manualProbes == 0)) ||
+        if (exclusive) {
+          if (_interruptingProbes > 0 ||
+              _operation != null ||
+              _manualProbes > 0 ||
+              {'connecting', 'disconnecting'}.contains(_state))
+            throw desktopError('busy');
+          final done = _operation = Completer<void>();
+          try {
+            return await _pingICMP(args, requestGeneration);
+          } finally {
+            _operation = null;
+            done.complete();
+            _scheduleAutomation();
+          }
+        }
+        if (_interruptingProbes > 0 ||
             {'connecting', 'disconnecting'}.contains(_state))
           throw desktopError('busy');
-        final done = _operation ??= Completer<void>();
-        if (!exclusive) _manualProbes++;
+        final probeClock = Stopwatch()..start();
+        final budget = Duration(seconds: DesktopAutomation.probeSeconds(pingTimeout, args['samples'] is int ? args['samples']! as int : 0));
+        while (_operation != null) {
+          final remaining = budget - probeClock.elapsed;
+          if (remaining <= Duration.zero) throw desktopError('ping_failed');
+          try {
+            await _operation!.future.timeout(remaining);
+          } on TimeoutException {
+            throw desktopError(
+              _stale(requestGeneration) ? 'cancelled' : 'ping_failed',
+            );
+          }
+          if (_disposed) throw desktopError('cancelled');
+          if (_interruptingProbes > 0 ||
+              _disconnecting != null ||
+              {'connecting', 'disconnecting'}.contains(_state))
+            throw desktopError('busy');
+          _checkGeneration(requestGeneration);
+        }
+        if (probeClock.elapsed >= budget) throw desktopError('ping_failed');
+        final done = _manualProbesDone ??= Completer<void>();
+        _manualProbes++;
         try {
-          return await (exclusive
-              ? _pingICMP(args, _generation)
-              : _ping(args, _generation));
+          return await _ping(args, requestGeneration, manualProbe: _manualProbeGeneration, probeClock: probeClock);
         } finally {
-          if (exclusive || --_manualProbes == 0) {
-            _operation = null;
+          if (--_manualProbes == 0) {
+            _manualProbesDone = null;
             done.complete();
           }
         }
@@ -657,10 +711,13 @@ extension _ProxyCommands on DesktopProxy {
     // whether it ended the connection intent.
     String? published;
     var intentEnded = false;
+    var refreshedSubscription = method == 'refreshSubscription';
     final publication = _mutate((candidate) async {
       CatalogMap? warning;
       String addSource(CatalogMap input) {
+        final existing = {for (final s in candidate.sources) s['id']};
         final id = candidate.addSource(input['text']! as String);
+        if (existing.contains(id)) refreshedSubscription = true;
         final source = candidate.source(id);
         final name = candidate.display(input['name']);
         candidate.putSource({
@@ -731,8 +788,10 @@ extension _ProxyCommands on DesktopProxy {
               final unchecked = {
                 for (final node in nodes)
                   if (!visible.contains(node['id']) ||
-                      semantics[node['id']]?.compiled ==
-                          'per_app_target_missing')
+                      const {
+                        'per_app_target_missing',
+                        'per_app_target_chained',
+                      }.contains(semantics[node['id']]?.compiled))
                     node['id']! as String,
               };
               refused = unchecked.isEmpty
@@ -845,7 +904,11 @@ extension _ProxyCommands on DesktopProxy {
               // server is gone; it is checked here.
               final unchecked = {
                 for (final id in added)
-                  if (semantics[id]?.compiled == 'per_app_target_missing') id,
+                  if (const {
+                    'per_app_target_missing',
+                    'per_app_target_chained',
+                  }.contains(semantics[id]?.compiled))
+                    id,
               };
               if (unchecked.isNotEmpty) {
                 final refused = await DesktopProxy._refusedOff(
@@ -1019,7 +1082,14 @@ extension _ProxyCommands on DesktopProxy {
                     : Uri.parse(source['url']! as String).host),
           });
         case 'deleteSubscription':
-          final id = candidate.source(args['id']! as String)['id'];
+          final source = candidate.source(args['id']! as String);
+          final id = source['id'];
+          candidate.routePerAppTargetsInstead([
+            for (final node in catalogList(source['nodes']))
+              node['id']! as String,
+            for (final node in catalogList(source['hiddenNodes']))
+              node['id']! as String,
+          ]);
           candidate.data['subscriptions'] = candidate.sources
               .where((item) => item['id'] != id)
               .toList();
@@ -1179,7 +1249,7 @@ extension _ProxyCommands on DesktopProxy {
         },
         _ => candidate.routingSnapshot(),
       };
-    }, subscriptionRefresh: method == 'refreshSubscription');
+    }, isSubscriptionRefresh: () => refreshedSubscription, automatic: automatic);
     final CatalogMap result;
     try {
       result = await publication;
@@ -1207,7 +1277,10 @@ extension _ProxyCommands on DesktopProxy {
     if (refreshError != null) throw refreshError!;
     // The publication ended the connection intent (D-5): this stops the
     // recovery episode too.
-    if (intentEnded) _automation.manualStop();
+    if (intentEnded) {
+      _automation.manualStop();
+      _scheduleAutomation();
+    }
     // The refresh removed the selected server and selected another; manual
     // and scheduled refreshes both say so, once.
     if (_catalog!.replacedSelection(selectedBeforeRefresh))

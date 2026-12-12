@@ -230,4 +230,57 @@ class RoutingDraftTest {
         ), changes.map { it.toString() })
         assertTrue("Expected O(N) diff under 2s, took ${elapsedMs}ms", elapsedMs < 2000)
     }
+
+    @Test fun downloadedListsReorderUpdatesDraftTracksChangeAndUndoesCleanly() {
+        val base = JSONObject(profile).put("ManagedSources", JSONArray(listOf(
+            obj("id" to "a", "url" to "https://a.example/list.txt", "destination" to "block", "matchMode" to "subdomains"),
+            obj("id" to "b", "url" to "https://b.example/list.txt", "destination" to "direct", "matchMode" to "subdomains"),
+            obj("id" to "c", "url" to "https://c.example/list.txt", "destination" to "proxy", "matchMode" to "exact"),
+        )))
+        val before = RoutingDraft.open(base).compose()
+        val draft = RoutingDraft.load(before)
+
+        // Bounds and zero-step no-ops keep the same draft instance.
+        assertSame(draft, draft.shiftSource(0, -1))
+        assertSame(draft, draft.shiftSource(2, 1))
+        assertSame(draft, draft.shiftSource(1, 0))
+        assertSame(draft, draft.shiftSource(-1, 1))
+        assertSame(draft, draft.shiftSource(3, -1))
+
+        // Reorder c up then a down: [a, b, c] -> [a, c, b] -> [c, a, b].
+        val reordered = draft.shiftSource(2, -1).shiftSource(0, 1)
+        assertEquals(listOf("c", "a", "b"), reordered.sources.map { it.string("id") })
+        val reorderedComposed = reordered.compose()
+        assertFalse(RoutingChanges.same(before, reorderedComposed))
+        val onlyOrder = RoutingChanges.describe(before, reorderedComposed)
+        assertEquals(listOf("~ Setting managedSourcesOrder → []"), onlyOrder.map { it.toString() })
+        val undoneOrder = onlyOrder.single().revert()
+        assertTrue(RoutingChanges.describe(before, undoneOrder).isEmpty())
+        assertTrue(RoutingChanges.same(before, undoneOrder))
+
+        // Adding or removing without reordering surviving sources does not report an order change.
+        val addedOnly = draft.addSource("https://d.example/list.txt", "block")!!.compose()
+        assertFalse(RoutingChanges.describe(before, addedOnly).any { it.subject == "managedSourcesOrder" })
+        val removedOnly = draft.sources(draft.sources.filterIndexed { index, _ -> index != 1 }).compose()
+        assertFalse(RoutingChanges.describe(before, removedOnly).any { it.subject == "managedSourcesOrder" })
+
+        // Reorder + edit + add: each change undoes independently and undoing all returns to baseline.
+        val editedSources = draft.shiftSource(2, -1).sources.map { item ->
+            if (item.string("id") == "b") item.copy().put("matchMode", "exact") else item
+        } + obj("id" to "d", "url" to "https://d.example/list.txt", "destination" to "dns", "matchMode" to "exact")
+        val combined = draft.sources(editedSources).compose()
+        val changes = RoutingChanges.describe(before, combined)
+        assertEquals(listOf(
+            "~ Edited b.example → []",
+            "+ Added d.example →dns []",
+            "~ Setting managedSourcesOrder → []",
+        ), changes.map { it.toString() })
+        for (change in changes) {
+            val undone = change.revert()
+            assertEquals("Undo of $change", changes.filter { it !== change }.map { it.toString() }, RoutingChanges.describe(before, undone).map { it.toString() })
+        }
+        val allUndone = changes.fold(combined) { value, change -> RoutingChanges.describe(before, value).first { it.toString() == change.toString() }.revert() }
+        assertTrue(RoutingChanges.describe(before, allUndone).isEmpty())
+        assertTrue(RoutingChanges.same(before, allUndone))
+    }
 }

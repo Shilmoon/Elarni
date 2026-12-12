@@ -16,6 +16,8 @@ final class IOSVPNController {
   /// Latched when `load()` finds duplicate app-owned profiles so `persist()` refuses to save a
   /// third profile until `removePlan()` (repair) clears the duplicates.
   private(set) var duplicateManagers = false
+  /// True when an automatic bridge restart stopped the provider and failed to bring it back.
+  var bridgeRestartFailed = false
 #if targetEnvironment(simulator)
   /// Test-only opt-in to exercise full connect/restart flows against an injected fixture manager.
   var allowSimulatorConnect = false
@@ -23,6 +25,10 @@ final class IOSVPNController {
   @ObservationIgnored private var observer: NSObjectProtocol?
   /// Whether Connect on untrusted Wi-Fi may install its rules now; the app model decides.
   @ObservationIgnored var untrustedWiFiArmed: () -> Bool = { false }
+  /// Called when VPN status changes so the app model can flush or clear pending live updates.
+  @ObservationIgnored var onStatusChange: (() -> Void)?
+  /// Invoked after `persist()` saves a plan so the model can stop treating its digest as rolled back.
+  @ObservationIgnored var onPersistedPlan: ((Data) -> Void)?
   /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
   @ObservationIgnored var loadPreferences: (() async throws -> [NETunnelProviderManager])?
   private static func isActive(_ status: NEVPNStatus) -> Bool {
@@ -38,8 +44,11 @@ final class IOSVPNController {
   var noTraffic: Bool { providerReady && provider["liveness"] as? String == "noTraffic" }
   /// Small probes pass, but two transfer checks in a row stalled: the server's network cuts transfers off.
   var stalled: Bool { providerReady && provider["liveness"] as? String == "stalled" }
-  /// The provider holds routes but carries no traffic until it is restarted.
-  var failed: Bool { active && CoreRestartBudget.coreFailed(provider) }
+  /// The provider holds routes but carries no traffic until it is restarted, or a bridge restart left it down.
+  var failed: Bool {
+    (active && CoreRestartBudget.coreFailed(provider))
+      || (!active && bridgeRestartFailed)
+  }
   /// The provider's packet bridge stopped on its own; only a full provider restart recovers it.
   var bridgeLost: Bool { active && CoreRestartBudget.bridgeLost(provider) }
   /// Whether stopping and starting the provider automatically is safe: when Include all networks
@@ -120,10 +129,11 @@ final class IOSVPNController {
     updateStatus()
   }
 
-  private func updateStatus() {
+  func updateStatus() {
     let wasActive = active, wasStatus = status
     status = manager?.connection.status ?? .disconnected
     connectedAt = manager?.connection.connectedDate
+    if status == .connected { bridgeRestartFailed = false }
     if !active { provider = [:] }
     let widgetState = ConnectionWidgetStatus.state([status])
     ConnectionWidgetStatus.publish(state: widgetState)
@@ -133,6 +143,7 @@ final class IOSVPNController {
     if widgetState != ConnectionWidgetStatus.state([wasStatus]) {
       WidgetCenter.shared.reloadTimelines(ofKind: ConnectionWidgetStatus.kind)
     }
+    if status != wasStatus { onStatusChange?() }
   }
 
   func persist(_ data: Data, settings: IOSTunnelSettings, allowOnDemand: Bool) async throws {
@@ -174,6 +185,7 @@ final class IOSVPNController {
       throw error
     }
     IOSOnDemandRestart.setArmed(selected.isOnDemandEnabled)
+    onPersistedPlan?(data)
     manager = selected
     try await selected.loadFromPreferences()
     try Task.checkCancellation()
@@ -344,8 +356,10 @@ final class IOSVPNController {
 
   func replacePlan(_ data: Data, settings: IOSTunnelSettings,
                    automatic: Bool = false,
-                   allowBridgeRestart: () -> Bool = { true }) async throws {
+                   allowBridgeRestart: () -> Bool = { true },
+                   onMutated: () -> Void = {}) async throws {
     if connected && !bridgeLost && Self.canSwitchLive(from: savedPlan, to: data) {
+      onMutated()
       do {
         try await switchPlan(data)
         return
@@ -383,6 +397,7 @@ final class IOSVPNController {
     if automatic && active && !allowsAutomaticProviderRestart(settings: settings) {
       throw bridgeLost ? IOSAppError.bridgeLost : AutomationFailure.unsupportedPolicy
     }
+    onMutated()
     if active { try await disconnect() }
     try Task.checkCancellation()
     try await connect(data, settings: settings, preserveOnDemandOnFailure: automatic && settings.includeAllNetworks)

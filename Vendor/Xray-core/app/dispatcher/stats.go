@@ -23,3 +23,18 @@ func (w *SizeStatWriter) Close() error {
 func (w *SizeStatWriter) Interrupt() {
 	common.Interrupt(w.Writer)
 }
+
+func (w *SizeStatWriter) Cancel() {
+	if c, ok := w.Writer.(interface{ Cancel() }); ok {
+		c.Cancel()
+		return
+	}
+	common.Close(w.Writer)
+}
+
+// Draining passes on whether the writer it counts for still drains what it queued (Elarni: proxy/tun's
+// TCPWriter), so that a Mux carrier does not wait on that writer's end.
+func (w *SizeStatWriter) Draining() bool {
+	d, ok := w.Writer.(interface{ Draining() bool })
+	return ok && d.Draining()
+}

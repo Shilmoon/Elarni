@@ -6,6 +6,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' show sha256;
 import 'awake_timeout.dart';
+import 'cidr.dart';
 import 'platform_services.dart';
 import 'domain_ffi.dart';
 import 'tunnel_channel.dart';
@@ -37,6 +38,7 @@ final class DesktopProxy {
     DesktopRequest? catalogIO,
     DesktopRequest? platformIO,
     DesktopRequest? domainIO,
+    DomainRequest? domainSync,
     Future<String> Function(Future<String> Function(Uint8List))? cameraScan,
     void Function()? cancelCamera,
     Future<bool> Function(String prompt)? confirmLink,
@@ -58,12 +60,15 @@ final class DesktopProxy {
     Duration? wifiInterval,
     SystemProxySession? systemProxy,
     bool? coreFailover,
+    bool? linux,
+    Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
        _catalogIO = catalogIO,
        _platformIO = platformIO,
        _domainIO = domainIO,
+       _domainSync = domainSync,
        _cameraScan = cameraScan,
        _cancelCamera = cancelCamera,
        _confirmLink = confirmLink,
@@ -95,7 +100,9 @@ final class DesktopProxy {
        _wifiNetwork = wifiNetwork ?? readWiFiNetwork,
        _wifiInterval = wifiInterval ?? const Duration(seconds: 5),
        _systemProxy = systemProxy,
-       _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows);
+       _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
+       _linux = linux ?? Platform.isLinux,
+       _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel)));
   final String corePath, domainPath;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
@@ -110,7 +117,9 @@ final class DesktopProxy {
     CatalogMap arguments = const {},
   ]) => _invoke(method, arguments);
   final Future<Process> Function(String) _startProcess;
+  final Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int) _tcpDial;
   final DesktopRequest? _catalogIO, _platformIO, _domainIO;
+  final DomainRequest? _domainSync;
   final Future<String> Function(Future<String> Function(Uint8List))?
   _cameraScan;
   final void Function()? _cancelCamera;
@@ -124,7 +133,7 @@ final class DesktopProxy {
   // Whether the core is given the allowed backups and moves new connections
   // to one by itself, without a restart (Vendor/libXray/xray/failover.go).
   // On Linux and Windows, which run this class; tests choose.
-  final bool _coreFailover;
+  final bool _coreFailover, _linux;
   // The server each outbound of the running tunnel's failover is, and the
   // core's last status of it: null until its first, and with no failover.
   Map<String, String> _coreNodes = const {};
@@ -225,6 +234,7 @@ final class DesktopProxy {
   late final TunnelControl control = NativeTunnelControl(
     invoke: _invoke,
     importListener: (listener) => _listener = listener,
+    stateListener: (listener) => _stateListener = listener,
   );
   ElarniDomainFfi? _domain;
   DesktopCatalog? _catalog;
@@ -278,9 +288,12 @@ final class DesktopProxy {
   Completer<CatalogMap>? _vpnReply;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
+  final Set<void Function()> _manualProbeCancels = {};
   Completer<void>? _operation;
+  Completer<void>? _manualProbesDone;
   int _manualProbes = 0;
-  bool _interruptingProbes = false;
+  int _manualProbeGeneration = 0;
+  int _interruptingProbes = 0;
   String? _coreVersion;
   ({Object? enabled, int at})? _vpnService;
   Timer? _timer, _initRetry;
@@ -290,7 +303,8 @@ final class DesktopProxy {
   String? _initFailure;
   String _rejectedRevision = '';
   void Function(String?)? _listener;
-  bool _disposed = false, _storageLost = false;
+  void Function()? _stateListener;
+  bool _disposed = false, _storageLost = false, _initialized = false;
   int _generation = 0;
   Process? _metricsProcess;
   CatalogMap _latestMetrics = {};
@@ -305,7 +319,13 @@ final class DesktopProxy {
   DesktopAutomation _automation = DesktopAutomation({});
   final Stopwatch _clock = Stopwatch()..start();
   Timer? _automationTimer;
+  Duration? _lastAutomationDelay;
+  int _automationTicks = 0;
   bool _automationBusy = false;
+  /// Delay chosen by the adaptive automation scheduler, or null when unscheduled.
+  Duration? get nextAutomationDelay => _lastAutomationDelay;
+  /// Number of automation timer firings since initialization.
+  int get automationTicks => _automationTicks;
   final CatalogMap _candidateFailures = {};
   int _lastAutomaticProbe = -1000;
   // Automatic probes and failover attempts, by SNI and server address.
@@ -322,7 +342,26 @@ final class DesktopProxy {
           'targets': [],
         },
   );
-  String _state = 'disconnected', _revision = '';
+  String _currentState = 'disconnected', _revision = '';
+  String? _lastReportedLiveness;
+  String get _state => _currentState;
+  set _state(String value) {
+    if (_currentState == value) return;
+    _currentState = value;
+    _lastReportedLiveness = value == 'connected' ? _reportedLiveness : null;
+    if (value == 'disconnected' || value == 'prepared') _otherVPNs.rest();
+    if (!_disposed) {
+      _stateListener?.call();
+      _scheduleAutomation();
+    }
+  }
+
+  void _checkLivenessChanged() {
+    final current = _state == 'connected' ? _reportedLiveness : null;
+    if (current == _lastReportedLiveness) return;
+    _lastReportedLiveness = current;
+    if (!_disposed) _stateListener?.call();
+  }
   // The login of the VPN's listeners when the user set none; only probes use it.
   CatalogMap? _vpnLogin;
   // The address each server endpoint of the last prepared tunnel resolved to.
@@ -564,7 +603,11 @@ final class DesktopProxy {
         _automation.intent = _catalog!.data['connectionIntent'] == true;
         try {
           DesktopAutomation.validate(_automationConfig, _catalog!);
-          if (unattended && _automation.intent) _automation.rearm(_now);
+          if (!_automation.intent || _catalog!.selected == null) {
+            _automation.status = 'intentRequired';
+          } else if (unattended && _automation.intent) {
+            _automation.rearm(_now);
+          }
         } on Object {
           _automation.intent = false;
           _automation.status = 'unreadableConfiguration';
@@ -593,13 +636,8 @@ final class DesktopProxy {
             _refreshInterval,
             (_) => unawaited(_refreshDue()),
           );
-          _automationTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-            unawaited(_automationTick());
-            unawaited(_livenessTick());
-            unawaited(_transferTick());
-            unawaited(_syncSystemProxy());
-            unawaited(_otherVPNTick());
-          });
+          _initialized = true;
+          _scheduleAutomation();
           _wifiTimer = Timer.periodic(
             _wifiInterval,
             (_) => unawaited(_wifiTick()),
@@ -739,16 +777,27 @@ final class DesktopProxy {
             ? (context: null, error: null)
             : contexts['$routeID $preference'] ??= () {
                 try {
-                  return (
-                    context: _compileContext(
-                      catalog,
-                      routing,
-                      _preferring(settings, preference),
-                    ),
-                    error: null,
+                  final context = _compileContext(
+                    catalog,
+                    routing,
+                    _preferring(settings, preference),
                   );
+                  final chained = DesktopCatalog.chainedPerAppTargets(
+                    catalogList(
+                      catalogMap(context['runtime'])['perAppTargets'],
+                    ),
+                  );
+                  if (chained.isNotEmpty) {
+                    throw desktopError(
+                      'per_app_target_chained',
+                      missing: chained,
+                    );
+                  }
+                  return (context: context, error: null);
                 } on PlatformException catch (error) {
-                  if (error.code != 'per_app_target_missing') rethrow;
+                  if (error.code != 'per_app_target_missing' &&
+                      error.code != 'per_app_target_chained')
+                    rethrow;
                   if (checking) {
                     return (
                       context: _compileContext(
@@ -1037,8 +1086,14 @@ final class DesktopProxy {
         : {};
   }
 
-  void _checkGeneration(int generation) {
-    if (_disposed || generation != _generation) throw desktopError('cancelled');
+  bool _stale(int generation, [int? manualProbe]) =>
+      _disposed || generation != _generation || manualProbe != null && manualProbe != _manualProbeGeneration;
+  void _checkGeneration(int generation, [int? manualProbe]) {
+    if (_stale(generation, manualProbe)) throw desktopError('cancelled');
+  }
+  void _killWorkers() {
+    for (final worker in _workers.toList()) worker.kill();
+    for (final cancel in _manualProbeCancels.toList()) cancel();
   }
 
   Future<void> handleSleep(bool sleeping) async {
@@ -1047,9 +1102,7 @@ final class DesktopProxy {
       _cancelCamera?.call();
       // Cancel probes even when the connection is allowed to remain up.
       _generation++;
-      for (final worker in _workers.toList()) {
-        worker.kill();
-      }
+      _killWorkers();
       if (_catalog?.settings.disconnectOnSleep == true) {
         final existing = _disconnecting;
         if (existing != null) {
@@ -1068,6 +1121,100 @@ final class DesktopProxy {
       }
       if (_automation.sleeping) _automation.status = 'sleeping';
     }
+    _scheduleAutomation();
+  }
+
+  static const _minAutomationDelay = Duration(seconds: 1);
+  static const _maxAutomationDelay = Duration(seconds: 30);
+
+  void _scheduleAutomation() {
+    _automationTimer?.cancel();
+    _automationTimer = null;
+    _lastAutomationDelay = null;
+    if (_disposed || !_initialized || _catalog == null) return;
+    final delay = _nextAutomationDelay();
+    _lastAutomationDelay = delay;
+    _automationTimer = Timer(delay, _runAutomationTick);
+  }
+
+  void _runAutomationTick() {
+    if (_disposed) return;
+    _automationTimer = null;
+    _automationTicks++;
+    unawaited(_automationTick());
+    unawaited(_livenessTick());
+    unawaited(_transferTick());
+    unawaited(_syncSystemProxy());
+    unawaited(_otherVPNTick());
+    _scheduleAutomation();
+  }
+
+  bool get _coreFollowPending {
+    final active = _coreNodes[_coreStatus?['active']];
+    return _state == 'connected' &&
+        active != null &&
+        active != _catalog?.selected &&
+        !_followingCore;
+  }
+
+  Duration _nextAutomationDelay() {
+    final now = _now, catalog = _catalog;
+    if (catalog == null || _storageLost) return _maxAutomationDelay;
+    double? earliest;
+    void consider(double? at) {
+      if (at != null && (earliest == null || at < earliest!)) earliest = at;
+    }
+
+    if (_coreFollowPending) consider(now);
+    if (!_automationBusy && _automation.intent && catalog.selected != null) {
+      if (_automation.sleeping) {
+        // stillSleeping counts 60 ticks as a 1-minute missed-wake fallback.
+        consider(now);
+      } else {
+        final enabled = _automationConfig['enabled'] == true;
+        final dead =
+            _state == 'connected' &&
+            !_coreSelecting &&
+            _livenessFailures >= 2 &&
+            _trafficServer == _ProxyAutomation._serverRevision(catalog);
+        if (!enabled && _state == 'connected' && !dead) {
+          if (_liveness == 'ok' && _automation.recovering) consider(now);
+        } else {
+          consider(!_automation.online ? now : _pathReadAt + 5);
+          if (_automation.online) {
+            if (_automation.exhausted && unattended)
+              consider(_automation.unattendedRearmAt ?? now);
+            if ((_state != 'connected' || dead) && _automation.retryAt == null)
+              consider(now);
+            consider(_automation.retryAt);
+            if (_automation.retryAt == null) consider(_automation.healthAt);
+          }
+        }
+      }
+    }
+    if (_state == 'connected' && !_livenessBusy)
+      consider(_livenessAt == null ? now : _livenessAt! + _livenessSeconds);
+    if (_state == 'connected' &&
+        !_coreSelecting &&
+        !_transferBusy &&
+        _transferTargets.isNotEmpty &&
+        _transferAt != null)
+      consider(_transferNow ? now : _transferAt);
+    if ((Platform.isWindows || Platform.isLinux) &&
+        _state == 'connected' &&
+        catalog.settings.xrayTunEnabled)
+      consider(_otherVPNs.nextCheck ?? now);
+    if (_systemProxy?.nextSyncDelay(_wantedSystemProxyPort()) case final delay?)
+      consider(now + delay.inMilliseconds / 1000);
+    if (earliest == null) return _maxAutomationDelay;
+    final remainingMs = ((earliest! - now) * 1000).ceil();
+    final targetMs = remainingMs > 0 ? remainingMs + 15 : remainingMs;
+    return Duration(
+      milliseconds: targetMs.clamp(
+        _minAutomationDelay.inMilliseconds,
+        _maxAutomationDelay.inMilliseconds,
+      ),
+    );
   }
 
   /// Puts the user's proxy setting back. A quit waits for [dispose] only so
@@ -1092,7 +1239,13 @@ final class DesktopProxy {
   }) async {
     // Once dispose has begun, releaseSystemProxy already owns proxy restoration;
     // avoid chaining _disconnect or unwinding connect ops behind a hung queue.
-    if (_disposed && !bypassDisposed) return;
+    if (_disposed && !bypassDisposed || _systemProxy == null) return;
+    final code = await _systemProxy.sync(_proxyPort = _wantedSystemProxyPort(), force: force);
+    _scheduleAutomation();
+    if (code != null) _listener?.call(code);
+  }
+
+  int? _wantedSystemProxyPort() {
     final settings = _catalog?.settings;
     final wanted =
         !_disposed &&
@@ -1110,11 +1263,7 @@ final class DesktopProxy {
           'failed' => settings.blockWithoutVPN && _listenerFailure == null,
           _ => false,
         };
-    final code = await _systemProxy?.sync(
-      _proxyPort = wanted ? settings.httpPort : null,
-      force: force,
-    );
-    if (code != null) _listener?.call(code);
+    return wanted ? settings.httpPort : null;
   }
 
   // Another VPN that cannot work beside this connection is named to the user:
@@ -1139,6 +1288,7 @@ final class DesktopProxy {
       _now,
       killSwitch: settings.blockWithoutVPN,
     );
+    _scheduleAutomation();
     if (code != null && !_disposed && _state == 'connected')
       _listener?.call(code);
   }
@@ -1153,8 +1303,10 @@ final class DesktopProxy {
     _timer?.cancel();
     _initRetry?.cancel();
     _automationTimer?.cancel();
+    _lastAutomationDelay = null;
     _wifiTimer?.cancel();
     _listener = null;
+    _stateListener = null;
     // Start proxy restoration if quitDesktop did not already start one, without
     // letting a hung OS proxy subprocess starve VPN/helper teardown.
     final proxyRelease = _proxyReleased ? null : releaseSystemProxy();

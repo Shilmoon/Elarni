@@ -25,15 +25,29 @@ struct NativeControlChecks {
 
   private nonisolated static let checkLock = NSLock()
   private nonisolated(unsafe) static var activeCheck = "startup"
+  private nonisolated(unsafe) static var activeSince = DispatchTime.now()
   nonisolated static var currentCheck: String {
     get { checkLock.withLock { activeCheck } }
-    set { checkLock.withLock { activeCheck = newValue } }
+    set { checkLock.withLock { activeCheck = newValue; activeSince = .now() } }
   }
+  // Each check gets its own time, so a hung check fails however many checks ran before it on however slow a runner.
+  // One time for the whole run failed on GitHub's macOS runners once the checks took 6 s on a fast Mac.
+  nonisolated static let checkTimeout = 20.0
 
   static func main() async {
-    DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
-      fputs("FAIL [\(currentCheck)] native control checks timed out\n", stderr)
-      exit(1)
+    if CommandLine.arguments.count > 1 {
+      let core = URL(fileURLWithPath: CommandLine.arguments[1])
+      ProbeProcess.setExecutableResolver { core }
+    }
+    Thread.detachNewThread {
+      while true {
+        Thread.sleep(forTimeInterval: 0.5)
+        let (check, since) = checkLock.withLock { (activeCheck, activeSince) }
+        if DispatchTime.now() > since + checkTimeout {
+          fputs("FAIL [\(check)] native control check timed out after \(Int(checkTimeout)) s\n", stderr)
+          exit(1)
+        }
+      }
     }
     do { try await run() }
     catch let failure as Failure { fputs("FAIL [\(currentCheck)] \(failure.message)\n", stderr); exit(1) }
@@ -113,6 +127,56 @@ struct NativeControlChecks {
       _ = try AppTunnelSettings(arguments: ["excludedRoutes": ["ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/\(prefix)"]], base: .defaults)
     }
     print("PASS non-byte-aligned CIDR routes canonicalize without trapping")
+    for (included, excluded) in [
+      (["10.0.0.0/8"], ["10.0.0.0/8"]),
+      (["10.0.0.0/8"], ["10.0.0.0/9", "10.128.0.0/9"]),
+      (["0.0.0.0/0", "::/0"], ["0.0.0.0/0", "::/0"]),
+    ] {
+      do {
+        _ = try AppTunnelSettings(arguments: ["includedRoutes": included, "excludedRoutes": excluded], base: .defaults)
+        throw Failure(message: "completely excluded routes were accepted: \(included) minus \(excluded)")
+      } catch RunnerTunnelError.invalidSettings {}
+    }
+    let partialRoutes = try AppTunnelSettings(arguments: [
+      "includedRoutes": ["10.0.0.0/8"],
+      "excludedRoutes": ["10.0.0.0/9"],
+    ], base: .defaults)
+    guard partialRoutes.includedRoutes == ["10.0.0.0/8"], partialRoutes.excludedRoutes == ["10.0.0.0/9"] else {
+      throw Failure(message: "partially excluded routes were altered or rejected")
+    }
+    print("PASS macOS settings reject completely covered includedRoutes and accept partial cover")
+    // Upgrade regression: legacy covered routes load intact, refuse connect, and allow route recovery.
+    do {
+      let suite = "elarni-legacy-routes-\(UUID().uuidString)"
+      let legacyDefaults = UserDefaults(suiteName: suite)!
+      let legacyDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+      defer { legacyDefaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: legacyDir) }
+      var legacy = AppTunnelSettings.defaults
+      legacy.includeAllNetworks = true; legacy.muxEnabled = true
+      legacy.includedRoutes = ["10.0.0.0/8"]; legacy.excludedRoutes = ["10.0.0.0/8"]
+      legacyDefaults.set(try JSONEncoder().encode(legacy), forKey: "ElarniTunnelSettingsV1")
+      let (legacyStore, legacySelected, _) = try await twoSubscriptions(legacyDir)
+      let legacyManager = SwitchManager(plan: Data("{}".utf8)); legacyManager.fixtureSession.startable = true
+      let legacyMessenger = ControlMessenger()
+      let legacyController = TunnelMethodChannel(messenger: legacyMessenger, defaults: legacyDefaults,
+        observesSystem: false, makeSubscriptions: { legacyStore }, loadPreferences: { [legacyManager] })
+      defer { withExtendedLifetime(legacyController) {} }
+      let loaded = legacyController.settingsStore.current
+      guard loaded.includeAllNetworks, loaded.muxEnabled, loaded.includedRoutes == ["10.0.0.0/8"],
+            loaded.excludedRoutes == ["10.0.0.0/8"] else { throw Failure(message: "legacy covered routes lost on load") }
+      do { _ = try legacyController.connectionPlanSettings(loaded, store: legacyStore); throw Failure(message: "plan accepted covered routes") }
+      catch RunnerTunnelError.invalidSettings {}
+      do { _ = try await legacyMessenger.call("connect"); throw Failure(message: "connect accepted covered routes") }
+      catch let failure as Failure where failure.message == "connect: invalid_settings" {}
+      guard legacyManager.fixtureSession.starts == 0 else { throw Failure(message: "connect started tunnel with covered routes") }
+      do { _ = try await legacyMessenger.call("updateTunnelSettings", arguments: ["muxEnabled": false]); throw Failure(message: "save kept covered routes") }
+      catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
+      let fixed = try await legacyMessenger.call("updateTunnelSettings", arguments: ["excludedRoutes": ["10.0.0.0/9"]])
+      guard fixed["includeAllNetworks"] as? Bool == true, fixed["muxEnabled"] as? Bool == true,
+            fixed["excludedRoutes"] as? [String] == ["10.0.0.0/9"] else { throw Failure(message: "route edit lost unrelated settings") }
+      _ = try legacyController.makePlan(secretRef: legacyStore.outboundRef(nodeID: legacySelected.node))
+      print("PASS macOS legacy covered routes load intact, refuse connect, and allow route recovery")
+    }
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])
       throw Failure(message: "a routing link without a selected server was accepted")
@@ -217,6 +281,59 @@ struct NativeControlChecks {
       }
     }
     print("PASS unreadable catalog does not prevent Stop or profile repair")
+    guard !TunnelMethodChannel.automationMutationMethods.contains("checkUpdate") else {
+      throw Failure(message: "checkUpdate must not be an automation mutation")
+    }
+    for badURL in [
+      "http://mirror.example/feed.json",
+      "https://user:pass@mirror.example/feed.json",
+      "https://mirror.example/a b",
+      "https://mirror.example/a\"b",
+    ] {
+      do {
+        _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": badURL])
+        throw Failure(message: "bad checkUpdate URL \(badURL) was accepted")
+      } catch let failure as Failure where failure.message == "checkUpdate: invalid_url" {}
+    }
+    do {
+      _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": "https://mirror.example/feed.json", "held": 7])
+      throw Failure(message: "non-string checkUpdate held was accepted")
+    } catch let failure as Failure where failure.message == "checkUpdate: invalid_profile" {}
+    for blockedURL in [
+      "https://127.0.0.1:9/feed.json",
+      "https://10.0.0.1/feed.json",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::1]:9/feed.json",
+    ] {
+      do {
+        _ = try await damagedMessenger.call("checkUpdate", arguments: ["url": blockedURL, "held": "0.6.0"])
+        throw Failure(message: "SSRF checkUpdate feed \(blockedURL) was accepted")
+      } catch let failure as Failure where failure.message == "checkUpdate: fetch_failed" {}
+    }
+    var forwardedURL: String?
+    var forwardedHeld: String?
+    damagedController.checkUpdateFetcher = { url, held in
+      forwardedURL = url.absoluteString
+      forwardedHeld = held
+      return [
+        "version": "0.8.0",
+        "url": "https://mirror.example/elarni/0.8.0",
+        "newer": true,
+        "newerThanHeld": true,
+      ]
+    }
+    let updateReply = try await damagedMessenger.call("checkUpdate", arguments: [
+      "url": "https://mirror.example/feed.json",
+      "held": "0.7.0",
+    ])
+    guard forwardedURL == "https://mirror.example/feed.json",
+          forwardedHeld == "0.7.0",
+          updateReply["version"] as? String == "0.8.0",
+          updateReply["newer"] as? Bool == true,
+          updateReply["newerThanHeld"] as? Bool == true else {
+      throw Failure(message: "checkUpdate did not forward feed response: \(updateReply)")
+    }
+    print("PASS checkUpdate runs through the core without a catalog, refuses SSRF targets, and returns valid replies")
 
     try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "subscriptions": [],
       "runtimeReconciliationRequired": true]).write(to: catalog, options: .atomic)
@@ -243,6 +360,7 @@ struct NativeControlChecks {
     currentCheck = "freshInstallLoginChecks"
     try await freshInstallLoginChecks()
     await record("otherSubscriptionAssetsCheck") { try await otherSubscriptionAssetsCheck(defaults: defaults) }
+    await record("connectAfterBackupRestorePreparesAssetsCheck") { try await connectAfterBackupRestorePreparesAssetsCheck(defaults: defaults) }
     await record("crossSubscriptionRecoveryCheck") { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
     await record("coreFailoverCheck") { try await coreFailoverCheck(defaults: defaults) }
     await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
@@ -263,6 +381,8 @@ struct NativeControlChecks {
     await record("perAppTargetRulesCheck") { try await perAppTargetRulesCheck(defaults: defaults) }
     await record("perAppTargetChainedCheck") { try await perAppTargetChainedCheck(defaults: defaults) }
     await record("perAppTargetChainedRefreshCheck") { try await perAppTargetChainedRefreshCheck(defaults: defaults) }
+    await record("perAppDisconnectedRefreshNoticeCheck") { try await perAppDisconnectedRefreshNoticeCheck(defaults: defaults) }
+    await record("perAppDeleteCleanupCheck") { try await perAppDeleteCleanupCheck(defaults: defaults) }
     await record("perAppTargetChainedFallbackFailureCheck") { try await perAppTargetChainedFallbackFailureCheck(defaults: defaults) }
     await record("retiredSecretDeletionCheck") { try await retiredSecretDeletionCheck(defaults: defaults) }
     await record("failedDeletionCheck") { try await failedDeletionCheck(defaults: defaults) }
@@ -275,6 +395,8 @@ struct NativeControlChecks {
     await record("icmpKillSwitchGuardAndSettingsRestartCheck") { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
     await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
     await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
+    await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
+    await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
 
     currentCheck = "icmpProbeChecks"
 
@@ -295,7 +417,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("41 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("42 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -525,7 +647,7 @@ struct NativeControlChecks {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
-    let subID = try store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
     _ = try await store.refresh(id: subID)
     let nodeID = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
     guard !nodeID.isEmpty else { throw Failure(message: "missing node in ICMP check fixture") }
@@ -617,7 +739,7 @@ struct NativeControlChecks {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
-    let subID = try store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One")
     _ = try await store.refresh(id: subID)
     let nodeID = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String ?? ""
     let secretRef = try store.outboundRef(nodeID: nodeID)
@@ -649,7 +771,7 @@ struct NativeControlChecks {
 
     // Verify makePlan(settings:) passes overrideSettings into coreFailover (both recoverySettingsHold
     // and profilePreferredIP) so pre-stop checks build the exact failover plan that apply(settings:) uses.
-    let sub2 = try store.registerProfiles("socks://127.0.0.1:1080#Primary%20F\nsocks://127.0.0.1:1081#Backup%20F")
+    let sub2 = try await store.registerProfiles("socks://127.0.0.1:1080#Primary%20F\nsocks://127.0.0.1:1081#Backup%20F")
     _ = try await store.refresh(id: sub2)
     let sub2Nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
       .first { $0["id"] as? String == sub2 }?["nodes"] as? [[String: Any]]) ?? []
@@ -790,6 +912,290 @@ struct NativeControlChecks {
     print("PASS macOS routing explain channel runs all five elarni-domain operations without catalog and maps errors")
   }
 
+  static func idlePerformanceAndCachingCheck(defaults: UserDefaults) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-idle-\(UUID())")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 1. Unscheduled/never-fetched remote subscriptions omit moving `now` from snapshot()
+    //    while remaining immediately due; scheduled subscriptions keep bit-identical nextRefreshAt.
+    let store = try makeFixtureStore(in: dir)
+    var clock = Date(timeIntervalSince1970: 1_767_225_600.123456)
+    store.now = { clock }
+    let unscheduledID = try store.register(urlText: "https://provider.example/feed")
+    let snap1 = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == unscheduledID }
+    guard snap1?["nextRefreshAt"] is NSNull else {
+      throw Failure(message: "unscheduled subscription emitted non-null nextRefreshAt: \(String(describing: snap1?["nextRefreshAt"]))")
+    }
+    clock = clock.addingTimeInterval(15.75)
+    let snap2 = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == unscheduledID }
+    guard snap2?["nextRefreshAt"] is NSNull else {
+      throw Failure(message: "unscheduled subscription emitted moving nextRefreshAt after clock advance")
+    }
+    guard store.dueSubscriptions().contains(unscheduledID), store.nextRefreshDate() == clock else {
+      throw Failure(message: "unscheduled subscription lost immediate refresh scheduling")
+    }
+
+    let scheduledDir = dir.appendingPathComponent("scheduled")
+    try FileManager.default.createDirectory(at: scheduledDir, withIntermediateDirectories: true)
+    let wallNow = Date()
+    let last = wallNow.addingTimeInterval(-600)
+    let storedNext = wallNow.addingTimeInterval(3600)
+    try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1,
+      "subscriptions": [[
+        "id": "sched",
+        "providerName": "Scheduled",
+        "sourceRef": "synthetic",
+        "nodes": [],
+        "status": "ready",
+        "isLocal": false,
+        "lastSuccessfulFetch": last.timeIntervalSinceReferenceDate,
+        "refreshInterval": 4 * 3600,
+        "refreshSchedule": [
+          "nextRefreshAt": storedNext.timeIntervalSinceReferenceDate,
+          "retryIndex": 0,
+          "paused": false,
+        ],
+      ]],
+    ]).write(to: scheduledDir.appendingPathComponent("subscriptions-v1.json"))
+    let scheduledStore = try makeFixtureStore(in: scheduledDir)
+    var scheduledClock = wallNow.addingTimeInterval(0.111111)
+    scheduledStore.now = { scheduledClock }
+    let firstNext = ((scheduledStore.snapshot()["subscriptions"] as? [[String: Any]])?.first)?["nextRefreshAt"] as? Double
+    scheduledClock = scheduledClock.addingTimeInterval(5.123456)
+    let secondNext = ((scheduledStore.snapshot()["subscriptions"] as? [[String: Any]])?.first)?["nextRefreshAt"] as? Double
+    scheduledClock = scheduledClock.addingTimeInterval(37.987654)
+    let thirdNext = ((scheduledStore.snapshot()["subscriptions"] as? [[String: Any]])?.first)?["nextRefreshAt"] as? Double
+    guard let firstNext, firstNext == secondNext, firstNext == thirdNext else {
+      throw Failure(message: "scheduled nextRefreshAt drifted across snapshots: \(String(describing: firstNext)), \(String(describing: secondNext)), \(String(describing: thirdNext))")
+    }
+
+    // 2. readOnlyMethods do not invoke scheduleMaintenance(), while startup and mutations do.
+    let maintMessenger = ControlMessenger()
+    let maintController = TunnelMethodChannel(messenger: maintMessenger, defaults: defaults,
+      observesSystem: true, makeSubscriptions: { scheduledStore }, loadPreferences: { [] })
+    defer { withExtendedLifetime(maintController) {} }
+    for _ in 0..<200 where maintController.maintenanceScheduleCount == 0 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    maintController.pathMonitors.forEach { $0.cancel() }
+    // Allow any already-enqueued path update Task to settle on MainActor before snapshotting count.
+    try await Task.sleep(for: .milliseconds(25))
+    guard maintController.maintenanceScheduleCount >= 1 else {
+      throw Failure(message: "startup did not evaluate scheduleMaintenance()")
+    }
+    let beforeReadOnly = maintController.maintenanceScheduleCount
+    for method in ["state", "subscriptions", "automationStatus", "tunnelSettings", "routingProfiles"] {
+      _ = try await maintMessenger.call(method)
+    }
+    await Task.yield()
+    guard maintController.maintenanceScheduleCount == beforeReadOnly else {
+      throw Failure(message: "readOnlyMethods triggered scheduleMaintenance() (\(beforeReadOnly) -> \(maintController.maintenanceScheduleCount))")
+    }
+    _ = try await maintMessenger.call("renameSubscription", arguments: ["id": "sched", "name": "Renamed"])
+    for _ in 0..<50 where maintController.maintenanceScheduleCount == beforeReadOnly {
+      await Task.yield()
+    }
+    guard maintController.maintenanceScheduleCount == beforeReadOnly + 1 else {
+      throw Failure(message: "mutation did not trigger scheduleMaintenance()")
+    }
+
+    // 3. loadManager() negative-caches notPrepared, does not cache transient errors,
+    //    and invalidates on NEVPNConfigurationChange and mutations.
+    var loadCalls = 0
+    var failLoad = true
+    var profiles: [NETunnelProviderManager] = []
+    let cacheMessenger = ControlMessenger()
+    let cacheController = TunnelMethodChannel(messenger: cacheMessenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { scheduledStore }, loadPreferences: {
+        loadCalls += 1
+        if failLoad { throw NSError(domain: NEVPNErrorDomain, code: 5) }
+        return profiles
+      })
+    defer { withExtendedLifetime(cacheController) {} }
+    do {
+      _ = try await cacheMessenger.call("state")
+      throw Failure(message: "transient preferences error was ignored")
+    } catch let failure as Failure where failure.message == "state: vpn_configuration_failed" {}
+    guard loadCalls == 1, !cacheController.managerMissing else {
+      throw Failure(message: "transient load error polluted negative cache")
+    }
+
+    failLoad = false
+    for _ in 0..<3 {
+      let reply = try await cacheMessenger.call("state")
+      guard reply["state"] as? String == "disconnected" else {
+        throw Failure(message: "unexpected state without VPN profile: \(reply)")
+      }
+    }
+    guard loadCalls == 2, cacheController.managerMissing else {
+      throw Failure(message: "loadManager did not negative-cache notPrepared (loadCalls=\(loadCalls))")
+    }
+
+    let created = SwitchManager(plan: Data("{}".utf8))
+    created.fixtureSession.fixtureStatus = .disconnected
+    profiles = [created]
+    cacheController.handleConfigurationChange()
+    let afterChange = try await cacheMessenger.call("state")
+    guard afterChange["state"] as? String == "disconnected", loadCalls == 3, cacheController.manager === created else {
+      throw Failure(message: "handleConfigurationChange did not invalidate negative cache")
+    }
+
+    // Mutation also invalidates the negative cache without needing a configuration change notification.
+    cacheController.manager = nil
+    profiles = []
+    _ = try await cacheMessenger.call("state")
+    guard loadCalls == 4, cacheController.managerMissing else {
+      throw Failure(message: "did not re-establish negative cache after clearing manager")
+    }
+    profiles = [created]
+    _ = try await cacheMessenger.call("disconnect")
+    guard loadCalls == 5, cacheController.manager === created, !cacheController.managerMissing else {
+      throw Failure(message: "mutation did not invalidate negative cache (loadCalls=\(loadCalls))")
+    }
+
+    // 4. An in-flight empty preferences read must not overwrite a concurrent configuration-change invalidation.
+    var suspendLoad = false
+    var pendingReply: CheckedContinuation<[NETunnelProviderManager], Error>?
+    var raceCalls = 0
+    var raceProfiles: [NETunnelProviderManager] = []
+    let raceMessenger = ControlMessenger()
+    let raceController = TunnelMethodChannel(messenger: raceMessenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { scheduledStore }, loadPreferences: {
+        raceCalls += 1
+        if suspendLoad {
+          suspendLoad = false
+          return try await withCheckedThrowingContinuation { continuation in
+            pendingReply = continuation
+          }
+        }
+        return raceProfiles
+      })
+    defer { withExtendedLifetime(raceController) {} }
+    suspendLoad = true
+    let inflightState = Task { try await raceMessenger.call("state") }
+    for _ in 0..<200 where pendingReply == nil {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    guard let releaseEmpty = pendingReply else {
+      throw Failure(message: "suspended preferences read did not start")
+    }
+    pendingReply = nil
+    raceProfiles = [created]
+    raceController.handleConfigurationChange()
+    releaseEmpty.resume(returning: [])
+    _ = try await inflightState.value
+    guard !raceController.managerMissing else {
+      throw Failure(message: "stale empty preferences read overwrote concurrent configuration change invalidation")
+    }
+    let discovered = try await raceMessenger.call("state")
+    guard discovered["state"] as? String == "disconnected", raceCalls == 2, raceController.manager === created else {
+      throw Failure(message: "next state poll after concurrent invalidation did not discover manager (raceCalls=\(raceCalls))")
+    }
+
+    // 5. Catalog recovery: if makeSubscriptions fails during startup, a later read-only poll that
+    //    succeeds in opening the catalog must arm maintenance so due subscriptions still refresh.
+    let recoverDir = dir.appendingPathComponent("recover")
+    try FileManager.default.createDirectory(at: recoverDir, withIntermediateDirectories: true)
+    let recoverStore = try makeFixtureStore(in: recoverDir)
+    let recoverDueID = try recoverStore.register(urlText: "https://127.0.0.1:1/feed")
+    var catalogReadable = false
+    let recoverMessenger = ControlMessenger()
+    let recoverController = TunnelMethodChannel(messenger: recoverMessenger, defaults: defaults,
+      observesSystem: true, makeSubscriptions: {
+        if !catalogReadable { throw SubscriptionError.invalidState }
+        return recoverStore
+      }, loadPreferences: { [] })
+    defer { withExtendedLifetime(recoverController) {} }
+    recoverController.automationSleep = { _ in }
+    for _ in 0..<200 where recoverController.maintenanceScheduleCount == 0 {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    recoverController.pathMonitors.forEach { $0.cancel() }
+    try await Task.sleep(for: .milliseconds(25))
+    let beforeRecoverChanged = recoverMessenger.subscriptionsChangedCount
+    guard recoverStore.dueSubscriptions().contains(recoverDueID) else {
+      throw Failure(message: "maintenance ran before catalog became readable")
+    }
+    catalogReadable = true
+    _ = try await recoverMessenger.call("subscriptions")
+    for _ in 0..<200 where recoverMessenger.subscriptionsChangedCount == beforeRecoverChanged {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    guard recoverMessenger.subscriptionsChangedCount > beforeRecoverChanged, !recoverStore.dueSubscriptions().contains(recoverDueID) else {
+      throw Failure(message: "recovered catalog did not arm maintenance refresh")
+    }
+
+    // 6. Clock correction: NSSystemClockDidChange replaces an already-armed future sleep with an immediate refresh.
+    let clockDir = dir.appendingPathComponent("clock")
+    try FileManager.default.createDirectory(at: clockDir, withIntermediateDirectories: true)
+    var testClock = Date(timeIntervalSince1970: 1_800_000_000)
+    try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1,
+      "subscriptions": [[
+        "id": "clock-sub",
+        "providerName": "Clock",
+        "sourceRef": "clock-ref",
+        "nodes": [],
+        "status": "ready",
+        "isLocal": false,
+        "lastSuccessfulFetch": testClock.addingTimeInterval(-600).timeIntervalSinceReferenceDate,
+        "refreshInterval": 4 * 3600,
+        "refreshSchedule": [
+          "nextRefreshAt": testClock.addingTimeInterval(3600).timeIntervalSinceReferenceDate,
+          "retryIndex": 0,
+          "paused": false,
+        ],
+      ]],
+    ]).write(to: clockDir.appendingPathComponent("subscriptions-v1.json"))
+    var clockSecrets: [String: Data] = ["clock-ref": Data("https://127.0.0.1:1/feed".utf8)]
+    func clockKey(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    let clockAccess = SubscriptionSecretAccess(add: { query, _ in
+      clockSecrets[clockKey(query)] = (query as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, copy: { query, output in
+      guard let data = clockSecrets[clockKey(query)] else { return errSecItemNotFound }
+      output?.pointee = data as CFData; return errSecSuccess
+    }, update: { query, attributes in
+      clockSecrets[clockKey(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, delete: { query in clockSecrets.removeValue(forKey: clockKey(query)); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.clock-checks" })
+    let clockStore = try SubscriptionStore(directory: clockDir,
+      routing: RoutingStore(directory: clockDir.appendingPathComponent("routing")), secretAccess: clockAccess)
+    clockStore.now = { testClock }
+    var sleepDelays: [Double] = []
+    let clockMessenger = ControlMessenger()
+    let clockController = TunnelMethodChannel(messenger: clockMessenger, defaults: defaults,
+      observesSystem: true, makeSubscriptions: { clockStore }, loadPreferences: { [] })
+    defer { withExtendedLifetime(clockController) {} }
+    clockController.maintenanceNow = { testClock }
+    clockController.automationSleep = { delay in
+      sleepDelays.append(delay)
+      if delay > 1 {
+        try await Task.sleep(for: .seconds(60))
+      }
+    }
+    for _ in 0..<200 where sleepDelays.isEmpty {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    clockController.pathMonitors.forEach { $0.cancel() }
+    try await Task.sleep(for: .milliseconds(25))
+    let beforeClockChanged = clockMessenger.subscriptionsChangedCount
+    guard sleepDelays.last.map({ $0 > 1800 }) == true, clockStore.dueSubscriptions().isEmpty else {
+      throw Failure(message: "clock test did not arm future maintenance timer (delays=\(sleepDelays))")
+    }
+    // Jump clock backward 30 days so the ahead-of-clock schedule is immediately due.
+    testClock = testClock.addingTimeInterval(-30 * 86400)
+    clockController.handleSystemClockChange()
+    for _ in 0..<200 where clockMessenger.subscriptionsChangedCount == beforeClockChanged {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    guard sleepDelays.contains(where: { $0 == 0 }), clockMessenger.subscriptionsChangedCount > beforeClockChanged else {
+      throw Failure(message: "clock correction did not replace future timer with immediate refresh (delays=\(sleepDelays))")
+    }
+    print("PASS idle maintenance guard, loadManager negative cache, clock/catalog recovery, and stable nextRefreshAt snapshots")
+  }
+
   // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
   static func freshInstallLoginChecks() async throws {
     var values: [String: Data] = [:]
@@ -871,7 +1277,7 @@ struct NativeControlChecks {
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#First\nsocks://127.0.0.1:1081#Second")
     _ = try await store.refresh(id: id)
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
     let nodes = groups[0]["nodes"] as! [[String: Any]]
@@ -1054,9 +1460,11 @@ struct NativeControlChecks {
     await record("fixedAutomationSelectionCheck") { try await fixedAutomationSelectionCheck(store: store, defaults: defaults, plan: candidate, pinned: second, other: first) }
     await record("refusedAutomaticSwitchCheck") { try await refusedAutomaticSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("failedSampleCheck") { try await failedSampleCheck(store: store, defaults: defaults, nodes: [first, second]) }
+    await record("probeSpacingCheck") { try await probeSpacingCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("restoringSwitchCheck") { try await restoringSwitchCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("restoringSwitchEdgeCasesCheck") { try await restoringSwitchEdgeCasesCheck(store: store, defaults: defaults, nodes: [first, second]) }
     await record("extensionVersionCheck") { try await extensionVersionCheck(store: store, defaults: defaults, plan: candidate) }
+    await record("perAppTargetUnresolvedCheck") { try await perAppTargetUnresolvedCheck(store: store, defaults: defaults, plan: candidate) }
     await record("stateDuringAutomaticWorkCheck") { try await stateDuringAutomaticWorkCheck(store: store, defaults: defaults, plan: candidate) }
     await record("stoppedCoreCheck") { try await stoppedCoreCheck(store: store, defaults: defaults, plan: candidate) }
     await record("lostBridgeRecoveryCheck") { try await lostBridgeRecoveryCheck(store: store, defaults: defaults, plan: candidate) }
@@ -1127,6 +1535,85 @@ struct NativeControlChecks {
     }
     guard samples == 2 else { throw Failure(message: "a server was sampled again after a failed sample: \(samples) samples of 2 servers") }
     print("PASS a failed sample ends that server's measurement in a recovery round")
+  }
+
+  // Shared ProbeStartSpacing spaces activeHealth targets and carries into selectAutomatically and manual probes.
+  static func probeSpacingCheck(store: SubscriptionStore, defaults: UserDefaults, nodes: [String]) async throws {
+    guard let current = store.selectedNodeID(), let other = nodes.first(where: { $0 != current }) else {
+      throw Failure(message: "probe spacing fixture")
+    }
+    let settings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(settings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+      forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data()), messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
+      "policy": "lowestLatency", "subscriptionID": try store.subscriptionID(nodeID: current), "nodeIDs": [current, other],
+      "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""],
+                  ["id": "two", "url": "https://two.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+    try await controller.commands.perform {}
+    await Task.yield()
+    var clock = 10.0, starts: [Double] = []
+    controller.automationNow = { clock }
+    controller.automationSleep = { seconds in
+      try Task.checkCancellation()
+      if seconds > 1 { try await Task.sleep(for: .seconds(seconds)); return }
+      clock += seconds
+    }
+    controller.automation.pathChanged("fixture", available: true, now: clock)
+    let ctx = try controller.automationContext(nodeID: current)
+    manager.fixtureSession.providerState = "connected"
+    manager.fixtureSession.configurationDigest = Data(SHA256.hash(data: ctx.plan)).base64EncodedString()
+    controller.automationProbe = { _ in
+      starts.append(clock)
+      throw RunnerProbeFailure(details: ["code": "timeout", "stage": "target_request"])
+    }
+    do { _ = try await controller.activeHealth(ctx) } catch AutomationFailure.endpointFailure {}
+    guard starts.count == 2, starts[1] - starts[0] >= 0.5 - 1e-6 else {
+      throw Failure(message: "activeHealth targets were not spaced by 0.5 s: \(starts)")
+    }
+    do { try await controller.selectAutomatically(current: try controller.automationContext(nodeID: current), healthy: true) }
+    catch AutomationFailure.exhaustedCandidates {}
+    guard starts.count >= 3, starts[2] - starts[1] >= 0.5 - 1e-6 else {
+      throw Failure(message: "selectAutomatically did not inherit activeHealth probeStarts spacing: \(starts)")
+    }
+    let beforeManual = clock
+    try await controller.spaceProbe(current)
+    guard clock - starts[2] >= 0.5 - 1e-6, clock > beforeManual else {
+      throw Failure(message: "shared probeStarts did not space follow-up probe: before=\(beforeManual) after=\(clock)")
+    }
+    // Fast health success followed by two transfer attempts on the same candidate must space all three starts.
+    let previous = try controller.automationContext(nodeID: current)
+    let candidate = try controller.automationContext(nodeID: other)
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": previous.plan]
+    manager.fixtureSession.configurationDigest = Data(SHA256.hash(data: candidate.plan)).base64EncodedString()
+    var transferStarts: [Double] = []
+    clock = 20.0
+    controller.automationProbe = { _ in
+      transferStarts.append(clock)
+      return (12.0, [], [:])
+    }
+    controller.automationTransferProbe = { _ in
+      transferStarts.append(clock)
+      return ["verdict": transferStarts.count == 2 ? "stalled" : "ok"]
+    }
+    defer { try? store.commitSelection(nodeID: current) }
+    try await controller.commands.perform(automatic: true) {
+      try await controller.replaceAutomatically(candidate, previousHealthy: false, checkTransfer: true)
+    }
+    guard transferStarts.count == 3,
+          transferStarts[1] - transferStarts[0] >= 0.5 - 1e-6,
+          transferStarts[2] - transferStarts[1] >= 0.5 - 1e-6 else {
+      throw Failure(message: "automaticTransfer did not space after activeHealth and across targets: \(transferStarts)")
+    }
+    print("PASS shared ProbeStartSpacing spaces activeHealth targets, selectAutomatically, automaticTransfer, and manual probes")
   }
 
   // A failed switch puts the previous server back under the mark that an interrupted switch leaves
@@ -1887,7 +2374,7 @@ struct NativeControlChecks {
     pubStore.publishRefresh = { candidate in
       _ = try pubStore.beginPublication(candidate); try pubStore.finishPublication(candidate)
     }
-    let pubSubID = try pubStore.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Backup")
+    let pubSubID = try await pubStore.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Backup")
     _ = try await pubStore.refresh(id: pubSubID)
     let pubNodes = (pubStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
     let pubSelected = pubNodes[0]["id"] as! String
@@ -2026,6 +2513,79 @@ struct NativeControlChecks {
       throw Failure(message: "scheduled refresh disconnected healthy kill-switch tunnel on protectedRestartForbidden")
     }
 
+    // 10b. Scheduled refresh removing the selected server with NO eligible replacement (Telegram-only feed)
+    // must refuse teardown under kill switch both when connected and while On Demand waits, rolling back cleanly.
+    pubManager.isOnDemandEnabled = true
+    pubManager.onDemandRules = [NEOnDemandRuleConnect()]
+    let stopsBeforeNoReplacement = pubManager.fixtureSession.stops
+    pubValues["subscription.\(pubSubID).source"] = Data("tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000".utf8)
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh with no replacement disconnected active kill-switch tunnel")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    guard pubManager.fixtureSession.stops == stopsBeforeNoReplacement,
+          pubManager.fixtureSession.fixtureStatus == .connected,
+          pubManager.isOnDemandEnabled,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh with no replacement dropped active macOS kill switch")
+    }
+    pubManager.fixtureSession.fixtureStatus = .disconnected
+    let stopsBeforeWaitingNoReplacement = pubManager.fixtureSession.stops
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh with no replacement disarmed waiting On Demand kill switch")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    guard pubManager.fixtureSession.stops == stopsBeforeWaitingNoReplacement,
+          pubManager.isOnDemandEnabled,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh with no replacement dropped waiting On Demand macOS kill switch")
+    }
+
+    // 10c. Disconnected intent with armed untrusted-Wi-Fi On Demand rules under kill switch:
+    // scheduled refresh removal and startup reconciliation must preserve armed rules and saved plan.
+    defaults.set(try JSONSerialization.data(withJSONObject: [
+      "xrayTunEnabled": true, "includeAllNetworks": true,
+      "connectOnUntrustedWiFi": true, "trustedWiFiNetworks": ["Home"],
+    ]), forKey: "ElarniTunnelSettingsV1")
+    let wifiCommands = TunnelCommandCoordinator(defaults: defaults)
+    try wifiCommands.persist(.disconnected)
+    wifiCommands.armUntrustedWiFi()
+    pubManager.isOnDemandEnabled = true
+    pubManager.onDemandRules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: ["Home"])
+    let stopsBeforeWifi = pubManager.fixtureSession.stops
+    do {
+      _ = try await pubStore.refresh(id: pubSubID, interactive: false)
+      throw Failure(message: "scheduled refresh disarmed untrusted-Wi-Fi kill-switch profile with disconnected intent")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    guard pubManager.fixtureSession.stops == stopsBeforeWifi, pubManager.isOnDemandEnabled,
+          (pubManager.onDemandRules ?? []).map(\.action) == [.ignore, .connect, .ignore],
+          (pubManager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data == xraySelectedPlan,
+          pubStore.selectedNodeID() == pubSelected, !pubStore.runtimeReconciliationRequired else {
+      throw Failure(message: "scheduled refresh with disconnected intent dropped untrusted-Wi-Fi macOS kill switch")
+    }
+    let pubCatalogURL = pubDir.appendingPathComponent("subscriptions-v1.json")
+    var pubCatalogJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: pubCatalogURL)) as! [String: Any]
+    pubCatalogJSON["runtimeReconciliationRequired"] = true
+    try JSONSerialization.data(withJSONObject: pubCatalogJSON).write(to: pubCatalogURL, options: [.atomic])
+    let reconciledStore = try SubscriptionStore(directory: pubDir,
+      routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets)
+    let reconcileMessenger = ControlMessenger()
+    let reconcileController = TunnelMethodChannel(messenger: reconcileMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { reconciledStore }, loadPreferences: { [pubManager] })
+    defer { withExtendedLifetime(reconcileController) {} }
+    _ = try await reconcileMessenger.call("state")
+    guard pubManager.fixtureSession.stops == stopsBeforeWifi, pubManager.isOnDemandEnabled,
+          (pubManager.onDemandRules ?? []).map(\.action) == [.ignore, .connect, .ignore],
+          (pubManager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data == xraySelectedPlan,
+          reconciledStore.selectedNodeID() == pubSelected, reconciledStore.runtimeReconciliationRequired else {
+      throw Failure(message: "startup reconciliation with disconnected intent disarmed untrusted-Wi-Fi macOS kill switch")
+    }
+    try reconciledStore.finishRuntimeReconciliation()
+    try wifiCommands.persist(.connected)
+    pubValues["subscription.\(pubSubID).source"] = Data("socks://127.0.0.1:1081#Backup".utf8)
+
     // 11. Live switchProvider returning restore_failed in performRoutingMutation keeps
     // runtimeReconciliationRequired pending because onMutated() runs before sending the request.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
@@ -2158,7 +2718,7 @@ struct NativeControlChecks {
     pubStore.publishRefresh = { candidate in
       _ = try pubStore.beginPublication(candidate); try pubStore.finishPublication(candidate)
     }
-    let providerSubID = try pubStore.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1089#ProviderOnly")
+    let providerSubID = try await pubStore.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1089#ProviderOnly")
     guard providerSubID != pubSubID else { throw Failure(message: "provider routing fixture did not create a distinct subscription") }
     _ = try await pubStore.refresh(id: providerSubID)
     // Re-bind publishRefresh to raceController cleanly (raceController already owns pubStore).
@@ -2265,6 +2825,65 @@ struct NativeControlChecks {
     print("PASS the app warns once per instance when the running extension is not its own version")
   }
 
+  // A per-app target server whose address failed resolution emits per_app_target_unresolved once per
+  // (instanceID, generation, configurationDigest) and resets on disconnect or resolution recovery.
+  static func perAppTargetUnresolvedCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: plan)
+    manager.fixtureSession.providerState = "connected"
+    manager.fixtureSession.configurationDigest = "digest-a"
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    _ = try await messenger.call("state")
+    guard messenger.notices.isEmpty else { throw Failure(message: "emitted notice when perAppTargetUnresolved was false: \(messenger.notices)") }
+    manager.fixtureSession.perAppTargetUnresolved = true
+    manager.fixtureSession.providerState = "reasserting"
+    _ = try await messenger.call("state")
+    guard messenger.notices.isEmpty else { throw Failure(message: "emitted notice while provider was reasserting: \(messenger.notices)") }
+    manager.fixtureSession.providerState = "connected"
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("runtimeMetrics")
+    guard messenger.notices == ["per_app_target_unresolved"] else {
+      throw Failure(message: "notice was not emitted once per session digest: \(messenger.notices)")
+    }
+    // A transient IPC drop while connected must not cause a duplicate notice on the next poll.
+    manager.fixtureSession.dropState = true
+    _ = try await messenger.call("state")
+    manager.fixtureSession.dropState = false
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 1 else { throw Failure(message: "transient state drop re-emitted notice: \(messenger.notices)") }
+    // A live switch (new digest) or new generation notifies once more.
+    manager.fixtureSession.configurationDigest = "digest-b"
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 2 else { throw Failure(message: "new configurationDigest did not emit once: \(messenger.notices)") }
+    manager.fixtureSession.generation = 2
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 3 else { throw Failure(message: "new generation did not emit once: \(messenger.notices)") }
+    // Disconnect resets tracking so reconnecting with the same identity notifies again.
+    manager.fixtureSession.fixtureStatus = .disconnected
+    _ = try await messenger.call("state")
+    manager.fixtureSession.fixtureStatus = .connected
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 4 else {
+      throw Failure(message: "disconnect did not reset perAppTargetUnresolved notice tracking: \(messenger.notices)")
+    }
+    // Resolution recovery while connected resets tracking so a later unresolved restart notifies again.
+    manager.fixtureSession.perAppTargetUnresolved = false
+    _ = try await messenger.call("state")
+    manager.fixtureSession.perAppTargetUnresolved = true
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("state")
+    guard messenger.notices.count == 5, messenger.notices.allSatisfy({ $0 == "per_app_target_unresolved" }) else {
+      throw Failure(message: "resolution recovery did not reset perAppTargetUnresolved notice tracking: \(messenger.notices)")
+    }
+    print("PASS per_app_target_unresolved is emitted once per (instanceID, generation, configurationDigest) and resets on disconnect or recovery")
+  }
+
   // Settings hide the test URL for TCP and ICMP, so the app sends it empty.
   static func pingChecks(store: SubscriptionStore, defaults: UserDefaults) async throws {
     // A listening socket completes the TCP handshake without accept().
@@ -2281,7 +2900,7 @@ struct NativeControlChecks {
       }
     }
     guard listener >= 0, listening else { throw Failure(message: "ping fixture listener") }
-    let id = try store.registerProfiles("socks://127.0.0.1:\(UInt16(bigEndian: address.sin_port))#Ping")
+    let id = try await store.registerProfiles("socks://127.0.0.1:\(UInt16(bigEndian: address.sin_port))#Ping")
     _ = try await store.refresh(id: id)
     let subscriptions = store.snapshot()["subscriptions"] as! [[String: Any]]
     guard let nodes = subscriptions.first(where: { $0["id"] as? String == id })?["nodes"] as? [[String: Any]],
@@ -2295,9 +2914,16 @@ struct NativeControlChecks {
       try await messenger.call("pingNode", arguments: ["nodeId": node, "protocol": pingProtocol,
         "method": "GET", "mode": "default", "timeout": 5, "url": ""])
     }
+    var pingClock = 100.0
+    controller.automationNow = { pingClock }
+    controller.automationSleep = { pingClock += $0 }
     let reply = try await ping("tcp")
     guard reply["status"] as? String == "success", reply["latencyMs"] is Int else {
       throw Failure(message: "TCP ping without a test URL")
+    }
+    _ = try await ping("tcp")
+    guard pingClock >= 100.5 - 1e-6 else {
+      throw Failure(message: "manual pingNode did not space consecutive probes via shared probeStarts: \(pingClock)")
     }
     do { _ = try await ping("proxy"); throw Failure(message: "proxy ping accepted an empty test URL") }
     catch let failure as Failure where failure.message == "pingNode: operation_failed" {}
@@ -2350,7 +2976,7 @@ struct NativeControlChecks {
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
     func importNode(_ link: String) async throws -> (subscription: String, node: String) {
-      let id = try store.registerProfiles(link)
+      let id = try await store.registerProfiles(link)
       _ = try await store.refresh(id: id)
       let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
       let nodes = groups.first(where: { $0["id"] as? String == id })!["nodes"] as! [[String: Any]]
@@ -2413,7 +3039,42 @@ struct NativeControlChecks {
           try store.configurationRevision(nodeID: local.node) != revision else {
       throw Failure(message: "a valid edit was not saved as the server's config with a new revision: \(saved)")
     }
-    print("PASS a server's config shows and takes one Xray server; hidden providers and other edits are refused")
+    var remoteValues: [String: Data] = [:]
+    let remoteSecrets = SubscriptionSecretAccess(
+      add: { q, _ in let k = (q as NSDictionary)[kSecAttrAccount] as! String; guard remoteValues[k] == nil else { return errSecDuplicateItem }; remoteValues[k] = (q as NSDictionary)[kSecValueData] as? Data; return errSecSuccess },
+      copy: { q, out in guard let d = remoteValues[(q as NSDictionary)[kSecAttrAccount] as! String] else { return errSecItemNotFound }; out?.pointee = d as CFData; return errSecSuccess },
+      update: { q, a in remoteValues[(q as NSDictionary)[kSecAttrAccount] as! String] = (a as NSDictionary)[kSecValueData] as? Data; return errSecSuccess },
+      delete: { q in remoteValues.removeValue(forKey: (q as NSDictionary)[kSecAttrAccount] as! String); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.other-assets-checks" })
+    let remoteDir = directory.appendingPathComponent("remote")
+    func openRemote() throws -> SubscriptionStore {
+      let s = try SubscriptionStore(directory: remoteDir, routing: RoutingStore(directory: remoteDir.appendingPathComponent("routing")), secretAccess: remoteSecrets)
+      s.publishRefresh = { _ = try s.beginPublication($0); try s.finishPublication($0) }
+      return s
+    }
+    let remoteStore = try openRemote()
+    let remoteConfig: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
+    _ = try await remoteStore.beginBackupRestore(["version": 1, "routes": [], "assignments": [:], "subscriptions": [[
+      "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub", "fallbackHosts": [], "fetchOptions": [:],
+      "nodes": [["id": "fresh-1", "name": "Fresh", "format": "xrayProfile", "config": remoteConfig, "groupOverrides": [:], "ipPreference": NSNull()]],
+    ]]])
+    try remoteStore.finishBackupRestore()
+    let remoteNode = ((remoteStore.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]])[0]["id"] as! String
+    do { _ = try await remoteStore.replaceNodeConfig(nodeID: remoteNode, content: edit); throw Failure(message: "replaceNodeConfig allowed an unrefreshed remote subscription") }
+    catch NodeConfigRefusal.refreshRequired {}
+    let remoteCatalogURL = remoteDir.appendingPathComponent("subscriptions-v1.json")
+    var remoteCatalog = try JSONSerialization.jsonObject(with: Data(contentsOf: remoteCatalogURL)) as! [String: Any]
+    var remoteSubs = remoteCatalog["subscriptions"] as! [[String: Any]]
+    var remoteMeta = remoteSubs[0]["metadata"] as? [String: Any] ?? [:]
+    remoteMeta["hideURL"] = false
+    remoteSubs[0]["metadata"] = remoteMeta
+    remoteCatalog["subscriptions"] = remoteSubs
+    try JSONSerialization.data(withJSONObject: remoteCatalog).write(to: remoteCatalogURL)
+    let refreshedRemote = try openRemote()
+    _ = try await refreshedRemote.replaceNodeConfig(nodeID: remoteNode, content: edit)
+    let refreshedConfig = String(decoding: try JSONSerialization.data(withJSONObject: try refreshedRemote.nodeConfig(nodeID: remoteNode)), as: UTF8.self)
+    guard refreshedConfig.contains("1090") else { throw Failure(message: "remote subscription with hideURL == false did not store edit") }
+    print("PASS a server's config shows and takes one Xray server; hidden, unrefreshed remote and other edits are refused")
 
     guard try await messenger.call("qrCode", arguments: ["text": "elarni-check"])["png"] is String else {
       throw Failure(message: "qrCode returned no image")
@@ -2434,7 +3095,7 @@ struct NativeControlChecks {
     // HTTP proxies now export as http:// links; libXray writes no link for WireGuard.
     let wireKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
     let wireLink = "wireguard://\(wireKey)@127.0.0.1:51820?publickey=\(wireKey.replacingOccurrences(of: "=", with: "%3D"))&address=10.0.0.2%2F32#WG"
-    _ = try await store.refresh(id: try store.registerProfiles("http://127.0.0.1:8080#Web\n\(wireLink)"))
+    _ = try await store.refresh(id: try await store.registerProfiles("http://127.0.0.1:8080#Web\n\(wireLink)"))
     let groups = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
     let nodes = groups.first { $0["id"] as? String == local.subscription }?["nodes"] as? [[String: Any]] ?? []
     guard let web = nodes.first(where: { $0["name"] as? String == "Web" })?["id"] as? String,
@@ -2448,7 +3109,7 @@ struct NativeControlChecks {
     defer { withExtendedLifetime(controller) {} }
     let text = try await messenger.call("shareLinks",
       arguments: ["subscriptionId": local.subscription, "nodeIds": [local.node]])["text"] as? String
-    guard let text, text == (try store.shareLinks(subscriptionID: local.subscription, nodeIDs: [local.node])),
+    guard let text, text == (try await store.shareLinks(subscriptionID: local.subscription, nodeIDs: [local.node])),
           text.hasPrefix("socks://"), text.hasSuffix("#Selected") else {
       throw Failure(message: "shareLinks did not return the store's link of a local group's server: \(text ?? "none")")
     }
@@ -2456,6 +3117,62 @@ struct NativeControlChecks {
       arguments: ["subscriptionId": local.subscription, "nodeIds": [web]])["text"] as? String
     guard let httpText, httpText.hasPrefix("http://"), httpText.hasSuffix("#Web") else {
       throw Failure(message: "shareLinks did not return an http:// link for an HTTP proxy: \(httpText ?? "none")")
+    }
+    // Bulk sharing converts in one helper launch off the main actor, so another callback completes while it waits.
+    let originalCore = store.invokeCore
+    defer { store.invokeCore = originalCore }
+    final class ShareGate: @unchecked Sendable {
+      let lock = NSLock()
+      var entered = false
+      var continuation: CheckedContinuation<Void, Never>?
+      func waitIfFirst() async {
+        let shouldWait: Bool = lock.withLock {
+          if entered { return false }
+          entered = true
+          return true
+        }
+        if shouldWait {
+          await withCheckedContinuation { cont in
+            lock.withLock { continuation = cont }
+          }
+        }
+      }
+      func isWaiting() -> Bool { lock.withLock { continuation != nil } }
+      func release() {
+        let cont = lock.withLock { let c = continuation; continuation = nil; return c }
+        cont?.resume()
+      }
+    }
+    let gate = ShareGate()
+    defer { gate.release() }
+    store.invokeCore = { requests in
+      await gate.waitIfFirst()
+      return try await originalCore(requests)
+    }
+    let launches = ProbeProcess.launchCount
+    let bulkShare = Task {
+      try await messenger.call("shareLinks",
+        arguments: ["subscriptionId": local.subscription, "nodeIds": [web, local.node]])["text"] as? String
+    }
+    for _ in 0..<200 where !gate.isWaiting() {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    guard gate.isWaiting() else {
+      throw Failure(message: "bulk shareLinks did not enter off-actor conversion")
+    }
+    // Service another main-actor callback while bulk share conversion is suspended.
+    let concurrentState = try await messenger.call("state")
+    guard concurrentState["state"] as? String == "disconnected" else {
+      gate.release()
+      throw Failure(message: "main actor could not service state callback while bulk shareLinks was pending")
+    }
+    gate.release()
+    let bulkLines = (try await bulkShare.value)?.components(separatedBy: "\n") ?? []
+    guard bulkLines.count == 2, bulkLines[0].hasPrefix("socks://"), bulkLines[1].hasPrefix("http://") else {
+      throw Failure(message: "bulk shareLinks did not preserve group order off-actor: \(bulkLines)")
+    }
+    guard ProbeProcess.launchCount - launches == 1 else {
+      throw Failure(message: "bulk shareLinks started \(ProbeProcess.launchCount - launches) helpers, not one")
     }
     let refusals: [(arguments: [String: Any], code: String, details: String?)] = [
       (["subscriptionId": local.subscription, "nodeIds": [local.node, wg]], "no_share_link", "WG"),
@@ -2690,7 +3407,7 @@ struct NativeControlChecks {
     // A third allowed server. A tunnel that refuses its plan when that server is deleted does not undo the
     // deletion, which is saved by then: the call succeeds, and the plan is offered again (a recovery
     // round does that) until the tunnel has it.
-    let group = try store.registerProfiles("socks://127.0.0.1:1082#Extra")
+    let group = try await store.registerProfiles("socks://127.0.0.1:1082#Extra")
     _ = try await store.refresh(id: group)
     let listed = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == group }!["nodes"] as! [[String: Any]]
     let extra = listed.compactMap { $0["id"] as? String }.first { $0 != selected.node }!
@@ -2855,7 +3572,7 @@ struct NativeControlChecks {
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
-    let group = try store.registerProfiles((0..<17).map { "socks://127.0.0.1:\(1100 + $0)#More\($0)" }.joined(separator: "\n"))
+    let group = try await store.registerProfiles((0..<17).map { "socks://127.0.0.1:\(1100 + $0)#More\($0)" }.joined(separator: "\n"))
     _ = try await store.refresh(id: group)
     let listed = (store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == group }!["nodes"] as! [[String: Any]]
     let others = listed.compactMap { $0["id"] as? String }.filter { $0 != selected.node }
@@ -2991,14 +3708,41 @@ struct NativeControlChecks {
       return (plan["settings"] as? [String: Any])?["perAppTargets"] as? [String: String]
     }
     let socksPort = try await messenger.call("tunnelSettings")["socksPort"] as! Int
+    let httpPort = try await messenger.call("tunnelSettings")["httpPort"] as! Int
     let otherRef = try store.outboundRef(nodeID: other.node)
     let invalid: [[String: String]] = [["/Applications/C.app/": "direct"], [apps[0]: "server:\(otherRef)"], [apps[0]: "node:"],
       [apps[0]: "proxy:socks5://192.0.2.1:1080"], [apps[0]: "proxy:socks5://user:secret@127.0.0.1:1080"],
-      [apps[0]: "proxy:socks5://127.0.0.1"], [apps[0]: "proxy:socks5://127.0.0.1:\(socksPort)"]]
+      [apps[0]: "proxy:socks5://127.0.0.1"]]
     for targets in invalid {
       do { _ = try await update(targets); throw Failure(message: "settings accepted the per-app target \(targets)") }
       catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
     }
+    // Own-port conflicts report per_app_proxy_own_port with conflicting rules in list order.
+    do {
+      _ = try await update([apps[0]: "proxy:socks5://127.0.0.1:\(socksPort)", apps[1]: "proxy:http://127.0.0.1:\(socksPort)"])
+      throw Failure(message: "settings accepted per-app proxies on socksPort")
+    } catch let failure as Failure where failure.message == "updateTunnelSettings: per_app_proxy_own_port" {
+      guard messenger.lastError?.details as? [String] == apps else {
+        throw Failure(message: "own-port SOCKS error details: \(String(describing: messenger.lastError?.details))")
+      }
+    }
+    // HTTP port conflicts only when httpInboundEnabled is true.
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "httpInboundEnabled": false, "perAppMode": "bypass", "perAppProcesses": apps,
+      "perAppTargets": [apps[1]: "proxy:http://127.0.0.1:\(httpPort)"]])
+    do {
+      _ = try await messenger.call("updateTunnelSettings", arguments: ["httpInboundEnabled": true])
+      throw Failure(message: "enabling HTTP inbound accepted conflicting per-app proxy")
+    } catch let failure as Failure where failure.message == "updateTunnelSettings: per_app_proxy_own_port" {
+      guard messenger.lastError?.details as? [String] == [apps[1]] else {
+        throw Failure(message: "own-port HTTP error details: \(String(describing: messenger.lastError?.details))")
+      }
+    }
+    do {
+      _ = try AppTunnelSettings(arguments: ["xrayTunEnabled": true, "perAppMode": "bypass", "perAppProcesses": [apps[0]],
+        "perAppTargets": [apps[0]: "proxy:socks5://127.0.0.1:\(socksPort)"]], base: .defaults)
+      throw Failure(message: "AppTunnelSettings.validate accepted own socksPort")
+    } catch RunnerTunnelError.perAppProxyOwnPort(let rules) where rules == [apps[0]] {}
     let targets = [apps[0]: "node:\(other.node)", apps[1]: "proxy:socks5://127.0.0.1:1080"]
     let reply = try await update(targets)
     guard reply["perAppTargets"] as? [String: String] == targets,
@@ -3011,7 +3755,7 @@ struct NativeControlChecks {
       throw Failure(message: "per-app routing off sent its targets to the provider or lost them")
     }
     _ = try await update(targets)
-    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    _ = try await store.delete(id: other.subscription)
     _ = try await messenger.call("assignRoutingProfile", arguments: ["subscriptionId": selected.subscription])
     do { _ = try await messenger.call("connect"); throw Failure(message: "Connect accepted a deleted per-app target server") }
     catch let failure as Failure where failure.message == "connect: per_app_target_missing" {}
@@ -3075,8 +3819,8 @@ struct NativeControlChecks {
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
     let password = "per-app-restore-check"
     let document = try elsewhere.backupCatalog().document
-    func sealed(_ document: [String: Any]) throws -> String {
-      try TunnelMethodChannel.invokeLibXray(method: "sealCatalogBackup", payload: ["catalog": document, "password": password])["text"] as! String
+    func sealed(_ document: [String: Any]) async throws -> String {
+      try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": document, "password": password])["text"] as! String
     }
 
     // A restore that fails leaves the settings as they were: here the Mac refuses a group choice the
@@ -3090,7 +3834,7 @@ struct NativeControlChecks {
     let before = store.snapshot() as NSDictionary
     do {
       _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true,
-        "content": try sealed(refused)])
+        "content": try await sealed(refused)])
       throw Failure(message: "the Mac restored a backup with a group choice its server does not offer")
     } catch let failure as Failure where failure.message.hasPrefix("restoreCatalogBackup: ") {}
     guard try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [app: "node:\(selected.node)"],
@@ -3099,7 +3843,7 @@ struct NativeControlChecks {
     }
 
     _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true,
-      "content": try sealed(document)])
+      "content": try await sealed(document)])
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
     let restoredNodes = groups.count == 1 ? groups[0]["nodes"] as? [[String: Any]] ?? [] : []
     let restored = restoredNodes.count == 1 ? restoredNodes[0]["id"] as? String : nil
@@ -3134,7 +3878,7 @@ struct NativeControlChecks {
     }
     let apps = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/", "/Applications/D.app/"]
     // A link import joins the shown server's group: a server of this Mac that the backup does not have.
-    let spareGroup = try store.registerProfiles("socks://127.0.0.1:1082#Spare")
+    let spareGroup = try await store.registerProfiles("socks://127.0.0.1:1082#Spare")
     _ = try await store.refresh(id: spareGroup)
     let spareNodes = (store.snapshot()["subscriptions"] as! [[String: Any]])
       .first { $0["id"] as? String == spareGroup }?["nodes"] as? [[String: Any]] ?? []
@@ -3146,13 +3890,13 @@ struct NativeControlChecks {
       apps[3]: "direct"]
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": apps, "perAppTargets": targets])
-    // Settings refuse a target on no server; one is left so when its subscription is deleted headless.
-    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    // Leave apps[2] pointing at a gone server (as after a refresh) so restoreCatalogBackup exercises remapping it.
+    _ = try await store.delete(id: other.subscription)
     guard try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == targets else {
-      throw Failure(message: "a headless delete changed the per-app targets")
+      throw Failure(message: "store.delete changed the per-app targets")
     }
     let password = "per-app-restore-fallback-check"
-    let sealed = try TunnelMethodChannel.invokeLibXray(method: "sealCatalogBackup",
+    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup",
       payload: ["catalog": try elsewhere.backupCatalog().document, "password": password])["text"] as! String
     _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": sealed])
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
@@ -3178,7 +3922,7 @@ struct NativeControlChecks {
     let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
     // Another catalog with the same server under another ID, and a second server in its group.
     let (elsewhere, copy, _) = try await twoSubscriptions(directory.appendingPathComponent("elsewhere"))
-    let shownGroup = try elsewhere.registerProfiles("socks://127.0.0.1:1085#Shown")
+    let shownGroup = try await elsewhere.registerProfiles("socks://127.0.0.1:1085#Shown")
     _ = try await elsewhere.refresh(id: shownGroup)
     guard shownGroup == copy.subscription else { throw Failure(message: "the shown server did not join the copy's group") }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
@@ -3208,7 +3952,7 @@ struct NativeControlChecks {
     document["subscriptions"] = sources
     document["selectedNodeId"] = nodes[0]["id"]
     let password = "per-app-restore-hidden-check"
-    let sealed = try TunnelMethodChannel.invokeLibXray(method: "sealCatalogBackup",
+    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup",
       payload: ["catalog": document, "password": password])["text"] as! String
     do {
       _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": sealed])
@@ -3250,7 +3994,7 @@ struct NativeControlChecks {
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
     let nodes = groups[0]["nodes"] as! [[String: Any]]
@@ -3337,7 +4081,7 @@ struct NativeControlChecks {
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed\nsocks://127.0.0.1:1082#Fallback")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: id)
     let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
     guard nodes.count == 3 else { throw Failure(message: "per-app selection refresh fixture import") }
@@ -3432,7 +4176,7 @@ struct NativeControlChecks {
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1082#Fallback")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: id)
     let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
     guard nodes.count == 2 else { throw Failure(message: "probe policy handover fixture import") }
@@ -3488,7 +4232,7 @@ struct NativeControlChecks {
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, _, other) = try await twoSubscriptions(directory)
     // Two more servers in a third subscription, deleted below.
-    let gone = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone A\nsocks://127.0.0.1:1083#Gone B")
+    let gone = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone A\nsocks://127.0.0.1:1083#Gone B")
     _ = try await store.refresh(id: gone)
     let goneNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? [])
       .first { $0["id"] as? String == gone }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -3510,7 +4254,7 @@ struct NativeControlChecks {
                    apps[2]: "node:\(other.node)", apps[3]: "node:\(goneNodes[0])", apps[4]: "direct"]
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": apps, "perAppTargets": targets])
-    _ = try await messenger.call("deleteSubscription", arguments: ["id": gone])
+    _ = try await store.delete(id: gone)
     guard goneNodes.allSatisfy({ (try? store.outboundRef(nodeID: $0)) == nil }),
           (try? store.outboundRef(nodeID: other.node)) != nil else {
       throw Failure(message: "the per-app target rules fixture did not delete exactly the two servers")
@@ -3540,6 +4284,260 @@ struct NativeControlChecks {
     print("PASS the error for deleted per-app servers names every rule routed through one, in list order, for Connect and a settings change")
   }
 
+  // Saved data that can never be read again (storage_corrupt) fails every call with the desktop core's code;
+  // resetStorage renames only what does not open, in its folder and never over another file, then starts
+  // empty. A read that fails otherwise (storage_unavailable) or a catalog that opens is never reset.
+  static func storageResetCheck(defaults: UserDefaults) async throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent("elarni-storage-reset-\(UUID())")
+    defer { try? files.removeItem(at: root) }
+    let intentKey = "ElarniConnectionIntentV1"
+    let kept = [intentKey, TunnelMethodChannel.automationKey].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    func storage(_ name: String, now: Date? = nil) -> CatalogStorage {
+      let directory = root.appendingPathComponent(name, isDirectory: true)
+      var storage = CatalogStorage(directory: directory,
+        routingDirectory: directory.appendingPathComponent("routing", isDirectory: true))
+      if let now { storage.now = { now } }
+      return storage
+    }
+    // keychainStore keeps the routing store in "routing" beside the catalog, as storage(_:) names it.
+    func open(_ storage: CatalogStorage) throws -> SubscriptionStore {
+      try keychainStore(storage.directory, group: "TEST.com.elarni.storage-reset-checks").store
+    }
+    func channel(_ storage: CatalogStorage) -> (ControlMessenger, TunnelMethodChannel) {
+      let messenger = ControlMessenger()
+      return (messenger, TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { try open(storage) }, storageFolders: { storage }, loadPreferences: { [] }))
+    }
+    func failure(_ messenger: ControlMessenger, _ method: String) async -> String {
+      do { _ = try await messenger.callAny(method); return "none" } catch { return messenger.lastError?.code ?? "\(error)" }
+    }
+    func status(_ messenger: ControlMessenger) async throws -> String {
+      let value = try await messenger.call("storageStatus")
+      return "\(value["code"] as? String ?? "null") \(value["resettable"] as? Bool == true)"
+    }
+    func listing(_ storage: CatalogStorage) -> [String] {
+      [storage.directory, storage.routingDirectory].flatMap { folder in
+        ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+      }
+    }
+    func aside(_ folder: URL, _ stem: String) -> [String] {
+      ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(stem + ".unreadable-") }.sorted()
+    }
+    func stamped(_ name: String, _ stem: String) -> Bool {
+      name.range(of: "^\(stem)\\.unreadable-[0-9]{8}T[0-9]{6}Z\\.json$", options: .regularExpression) != nil
+    }
+    func intent() -> TunnelCommandCoordinator.Intent? { TunnelCommandCoordinator(defaults: defaults).intent }
+
+    // 1. A damaged catalog and journal: Reset keeps both, byte for byte, under new names and starts empty.
+    let damaged = storage("damaged")
+    try files.createDirectory(at: damaged.directory, withIntermediateDirectories: true)
+    let catalogBytes = Data(#"{"schemaVersion":1,"subscriptions":["#.utf8)
+    let journalBytes = Data("not a journal".utf8)
+    try catalogBytes.write(to: damaged.directory.appendingPathComponent("subscriptions-v1.json"))
+    try journalBytes.write(to: damaged.directory.appendingPathComponent("refresh-transaction-v1.json"))
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    do {
+      let (messenger, controller) = channel(damaged)
+      defer { withExtendedLifetime(controller) {} }
+      for method in ["state", "subscriptions", "routingProfiles"] {
+        let code = await failure(messenger, method)
+        guard code == "storage_corrupt" else { throw Failure(message: "\(method) on a damaged catalog: \(code)") }
+      }
+      let before = listing(damaged)
+      guard try await status(messenger) == "storage_corrupt true", listing(damaged) == before else {
+        throw Failure(message: "storageStatus did not offer to reset a damaged catalog, or changed its files")
+      }
+      let reset = try await messenger.call("resetStorage")
+      let name = reset["name"] as? String ?? ""
+      let journal = aside(damaged.directory, "refresh-transaction-v1")
+      guard reset["setAside"] as? Bool == true, reset["state"] as? String == "disconnected",
+            stamped(name, "subscriptions-v1"),
+            try Data(contentsOf: damaged.directory.appendingPathComponent(name)) == catalogBytes,
+            journal.count == 1, stamped(journal[0], "refresh-transaction-v1"),
+            try Data(contentsOf: damaged.directory.appendingPathComponent(journal[0])) == journalBytes else {
+        throw Failure(message: "resetStorage did not keep the damaged catalog and journal: \(reset), \(listing(damaged))")
+      }
+      let listed = try await messenger.call("subscriptions")["subscriptions"] as? [Any]
+      guard listed?.isEmpty == true, try await status(messenger) == "null false", intent() == .disconnected else {
+        throw Failure(message: "after a reset the catalog did not open empty, or the reset did not take Stop's intent")
+      }
+      let again = await failure(messenger, "resetStorage")
+      guard again == "busy" else { throw Failure(message: "a catalog that opens was reset again: \(again)") }
+    }
+
+    // 2. A damaged routing file alone: only it is set aside; the subscriptions stay as they were.
+    let routing = storage("routing")
+    let content = try open(routing)
+    let id = try await content.registerProfiles("socks://127.0.0.1:1080#Kept")
+    _ = try await content.refresh(id: id)
+    let catalogURL = routing.directory.appendingPathComponent("subscriptions-v1.json")
+    let savedCatalog = try Data(contentsOf: catalogURL)
+    let routingBytes = Data("{ damaged routing".utf8)
+    try routingBytes.write(to: routing.routingDirectory.appendingPathComponent("routing-v1.json"))
+    do {
+      let (messenger, controller) = channel(routing)
+      defer { withExtendedLifetime(controller) {} }
+      let code = await failure(messenger, "subscriptions")
+      guard code == "storage_corrupt", try await status(messenger) == "storage_corrupt true" else {
+        throw Failure(message: "a damaged routing file was not reported as storage_corrupt: \(code)")
+      }
+      let reset = try await messenger.call("resetStorage")
+      let name = reset["name"] as? String ?? ""
+      let listed = (try await messenger.call("subscriptions")["subscriptions"] as? [[String: Any]] ?? [])
+        .compactMap { $0["id"] as? String }
+      guard reset["setAside"] as? Bool == true, stamped(name, "routing-v1"),
+            try Data(contentsOf: routing.routingDirectory.appendingPathComponent(name)) == routingBytes,
+            aside(routing.directory, "subscriptions-v1").isEmpty, aside(routing.directory, "refresh-transaction-v1").isEmpty,
+            try Data(contentsOf: catalogURL) == savedCatalog, listed == [id] else {
+        throw Failure(message: "a reset of the routing file touched the subscriptions: \(reset), \(listed), \(listing(routing))")
+      }
+    }
+
+    // 3. A set-aside name already taken gets the next number, as the desktop core counts; nothing is replaced.
+    let stamp = "20231114T221320Z"
+    let collision = storage("collision", now: Date(timeIntervalSince1970: 1_700_000_000))
+    try files.createDirectory(at: collision.directory, withIntermediateDirectories: true)
+    let earlier = collision.directory.appendingPathComponent("subscriptions-v1.unreadable-\(stamp).json")
+    try Data("earlier".utf8).write(to: earlier)
+    var names: [String?] = []
+    for round in 1...2 {
+      try Data("damaged \(round)".utf8).write(to: collision.directory.appendingPathComponent("subscriptions-v1.json"))
+      names.append(try collision.reset { _ = try open(collision) })
+    }
+    guard names == ["subscriptions-v1.unreadable-\(stamp)-2.json", "subscriptions-v1.unreadable-\(stamp)-3.json"],
+          try Data(contentsOf: earlier) == Data("earlier".utf8),
+          try Data(contentsOf: collision.directory.appendingPathComponent(names[0] ?? "")) == Data("damaged 1".utf8) else {
+      throw Failure(message: "set-aside names collided or replaced a file: \(names), \(listing(collision))")
+    }
+
+    // 4. A folder in the catalog's place cannot be read but is not damaged: no Reset, and a refused one
+    // takes no Stop intent (which would stop a running tunnel).
+    let blocked = storage("blocked")
+    try files.createDirectory(at: blocked.directory.appendingPathComponent("subscriptions-v1.json"), withIntermediateDirectories: true)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    do {
+      let (messenger, controller) = channel(blocked)
+      defer { withExtendedLifetime(controller) {} }
+      let code = await failure(messenger, "subscriptions")
+      let before = listing(blocked)
+      let refused = await failure(messenger, "resetStorage")
+      guard code == "storage_unavailable", try await status(messenger) == "storage_unavailable false",
+            refused == "busy", listing(blocked) == before, intent() == .connected else {
+        throw Failure(message: "an unreadable, undamaged catalog: \(code), reset \(refused), \(intent().map { "\($0)" } ?? "nil")")
+      }
+    }
+    do {
+      _ = try blocked.reset { _ = try open(blocked) }
+      throw Failure(message: "CatalogStorage reset a catalog that is not damaged")
+    } catch let failure as StorageFailure where failure.code == "storage_unavailable" {}
+
+    // 5. A catalog that opens: no code, no Reset, no change.
+    let healthy = storage("healthy")
+    do {
+      let (messenger, controller) = channel(healthy)
+      defer { withExtendedLifetime(controller) {} }
+      _ = try await messenger.call("subscriptions")
+      let before = listing(healthy)
+      let refused = await failure(messenger, "resetStorage")
+      guard try await status(messenger) == "null false", refused == "busy", listing(healthy) == before,
+            intent() == .connected else {
+        throw Failure(message: "a catalog that opens was offered or given a reset: \(refused)")
+      }
+    }
+
+    // 6. A routing edit was interrupted, which leaves its journal, and the routing file is damaged. Reset
+    // sets aside only the routing file: the journal still reads, so the open that follows replays it as
+    // any start does, and the subscriptions and profiles of before that edit are there, now and reopened.
+    let interrupted = storage("interrupted")
+    let edited = try open(interrupted)
+    let editedID = try await edited.registerProfiles("socks://127.0.0.1:1080#Kept")
+    _ = try await edited.refresh(id: editedID)
+    _ = try edited.routing.importContent(
+      #"{"Name":"Before","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+      selectedSubscriptionID: nil)
+    try edited.beginRoutingPublication()
+    let journalURL = interrupted.directory.appendingPathComponent("refresh-transaction-v1.json")
+    guard files.fileExists(atPath: journalURL.path) else { throw Failure(message: "the routing edit left no journal") }
+    try routingBytes.write(to: interrupted.routingDirectory.appendingPathComponent("routing-v1.json"))
+    for round in ["reset", "reopened"] {
+      let (messenger, controller) = channel(interrupted)
+      defer { withExtendedLifetime(controller) {} }
+      if round == "reset" {
+        let code = await failure(messenger, "subscriptions")
+        guard code == "storage_corrupt" else { throw Failure(message: "a damaged routing file beside a journal: \(code)") }
+        let reset = try await messenger.call("resetStorage")
+        guard stamped(reset["name"] as? String ?? "", "routing-v1"), aside(interrupted.directory, "subscriptions-v1").isEmpty,
+              aside(interrupted.directory, "refresh-transaction-v1").isEmpty else {
+          throw Failure(message: "a reset beside a journal set aside more than the routing file: \(reset), \(listing(interrupted))")
+        }
+      }
+      let listed = (try await messenger.call("subscriptions")["subscriptions"] as? [[String: Any]] ?? [])
+        .compactMap { $0["id"] as? String }
+      let profiles = (try await messenger.call("routingProfiles")["profiles"] as? [[String: Any]] ?? [])
+        .compactMap { $0["name"] as? String }
+      guard listed == [editedID], profiles == ["Before"], !files.fileExists(atPath: journalURL.path),
+            try await status(messenger) == "null false" else {
+        throw Failure(message: "\(round) after an interrupted routing edit: subscriptions \(listed), profiles \(profiles), \(listing(interrupted))")
+      }
+    }
+
+    // 7. A malformed journal beside a populated valid catalog: Reset sets aside only the journal,
+    // keeping subscriptions-v1.json and its subscriptions intact.
+    let badJournal = storage("bad-journal")
+    let validStore = try open(badJournal)
+    let keptID = try await validStore.registerProfiles("socks://127.0.0.1:1080#Kept")
+    _ = try await validStore.refresh(id: keptID)
+    let validCatalogURL = badJournal.directory.appendingPathComponent("subscriptions-v1.json")
+    let validCatalogBytes = try Data(contentsOf: validCatalogURL)
+    try journalBytes.write(to: badJournal.directory.appendingPathComponent("refresh-transaction-v1.json"))
+    for round in ["reset", "reopened"] {
+      let (messenger, controller) = channel(badJournal)
+      defer { withExtendedLifetime(controller) {} }
+      if round == "reset" {
+        let code = await failure(messenger, "subscriptions")
+        guard code == "storage_corrupt", try await status(messenger) == "storage_corrupt true" else {
+          throw Failure(message: "a malformed journal beside a valid catalog: \(code)")
+        }
+        let reset = try await messenger.call("resetStorage")
+        let name = reset["name"] as? String ?? ""
+        guard reset["setAside"] as? Bool == true, stamped(name, "refresh-transaction-v1"),
+              try Data(contentsOf: badJournal.directory.appendingPathComponent(name)) == journalBytes,
+              aside(badJournal.directory, "subscriptions-v1").isEmpty,
+              try Data(contentsOf: validCatalogURL) == validCatalogBytes else {
+          throw Failure(message: "a malformed journal reset touched the valid catalog: \(reset), \(listing(badJournal))")
+        }
+      }
+      let listed = (try await messenger.call("subscriptions")["subscriptions"] as? [[String: Any]] ?? [])
+        .compactMap { $0["id"] as? String }
+      guard listed == [keptID], try await status(messenger) == "null false" else {
+        throw Failure(message: "\(round) after a malformed journal reset: subscriptions \(listed), \(listing(badJournal))")
+      }
+    }
+
+    // 8. An unreadable saved connection intent beside a corrupt catalog: Reset fails with
+    // connection_intent_unreadable and leaves the catalog file untouched.
+    let badIntent = storage("bad-intent")
+    try files.createDirectory(at: badIntent.directory, withIntermediateDirectories: true)
+    let badIntentCatalog = badIntent.directory.appendingPathComponent("subscriptions-v1.json")
+    try catalogBytes.write(to: badIntentCatalog)
+    defaults.set(Data("corrupt intent".utf8), forKey: intentKey)
+    do {
+      let (messenger, controller) = channel(badIntent)
+      defer { withExtendedLifetime(controller) {} }
+      let code = await failure(messenger, "subscriptions")
+      let resetCode = await failure(messenger, "resetStorage")
+      guard code == "storage_corrupt", resetCode == "connection_intent_unreadable",
+            try await status(messenger) == "storage_corrupt true",
+            aside(badIntent.directory, "subscriptions-v1").isEmpty,
+            try Data(contentsOf: badIntentCatalog) == catalogBytes else {
+        throw Failure(message: "unreadable intent reset: open \(code), reset \(resetCode), \(listing(badIntent))")
+      }
+    }
+    print("PASS storage_corrupt offers Reset, which keeps only what does not open under a new name and starts empty")
+  }
+
   final class FixtureKeychain {
     var values: [String: Data] = [:]
     /// Called with each entry the store reads, before the store gets it.
@@ -3547,8 +4545,8 @@ struct NativeControlChecks {
   }
 
   // A store over an in-memory keychain whose entries the check reads and replaces.
-  static func keychainStore(_ directory: URL, group: String) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
-    let keychain = FixtureKeychain()
+  static func keychainStore(_ directory: URL, group: String, keychain: FixtureKeychain = FixtureKeychain(),
+                            restorePerAppTargets: (([String: String]) throws -> Void)? = nil) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
     func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
     let secrets = SubscriptionSecretAccess(add: { query, _ in
       let account = key(query)
@@ -3564,7 +4562,8 @@ struct NativeControlChecks {
     }, delete: { query in keychain.values.removeValue(forKey: key(query)); return errSecSuccess },
       accessGroup: { group })
     let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets,
+      restorePerAppTargets: restorePerAppTargets)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
@@ -3600,10 +4599,10 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-checks")
-    let local = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Chained")
+    let local = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Chained")
     _ = try await store.refresh(id: local)
     // A hidden import keeps a subscription of its own, deleted below.
-    let gone = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone")
+    let gone = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Gone")
     _ = try await store.refresh(id: gone)
     func nodes(_ id: String) -> [String] {
       ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
@@ -3662,8 +4661,52 @@ struct NativeControlChecks {
     _ = try await messenger.call("disconnect")
     if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
     guard session.starts == 0 else { throw Failure(message: "a chained per-app server started the tunnel") }
+    let baseChained = try store.outbound(nodeID: chained)
+    func withStream(_ stream: [String: Any]) throws -> [String: Any] {
+      var copy = baseChained
+      var outbounds = copy["outbounds"] as? [[String: Any]] ?? []
+      outbounds[0]["streamSettings"] = stream
+      copy["outbounds"] = outbounds
+      return copy
+    }
+    // Empty dialerProxy ("") and downloadSettings.sockopt under penetrate: true are unchained.
+    for (label, stream) in [
+      ("empty", ["sockopt": ["dialerProxy": ""]] as [String: Any]),
+      ("penetrate-download-sockopt", [
+        "network": "xhttp", "sockopt": ["penetrate": true],
+        "xhttpSettings": ["extra": ["downloadSettings": ["sockopt": ["dialerProxy": "hop"]]]],
+      ]),
+    ] {
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
+      guard !TunnelMethodChannel.outboundDialsThrough(try withStream(stream)) else {
+        throw Failure(message: "\(label) was flagged as chained")
+      }
+    }
+    // echSockopt and downloadSettings.tlsSettings.echSockopt (even with penetrate: true) are chained.
+    for stream in [
+      ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]] as [String: Any],
+      ["network": "xhttp", "sockopt": ["penetrate": true],
+       "xhttpSettings": ["extra": ["downloadSettings": ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]]]]],
+    ] {
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
+    }
+    // Non-string dialerProxy is left to the compiler as unsupported_profile, not per_app_target_chained.
+    let nonString = try withStream(["sockopt": ["dialerProxy": 1]])
+    keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: nonString)
+    _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
+    let compileReply = try RoutingDomainDecoder.requestStatus("compileProfile", payload: [
+      "profile": try store.outbound(nodeID: selected), "socksPort": 1080,
+      "runtime": ["perAppMode": "bypass", "perAppProcesses": [apps[0]],
+                  "perAppTargets": [["process": apps[0], "target": "server", "server": nonString]]],
+    ])
+    guard compileReply.status == ELARNI_STATUS_COMPILE_ERROR else {
+      throw Failure(message: "non-string dialerProxy compiled with status \(compileReply.status), expected compile error")
+    }
+    keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: baseChained)
     // With a deleted server among the targets, that one is named.
-    _ = try await messenger.call("deleteSubscription", arguments: ["id": gone])
+    _ = try await store.delete(id: gone)
     if let wrong = await refusal("connect", code: "per_app_target_missing", rules: [apps[1]]) { throw Failure(message: wrong) }
     guard session.starts == 0 else {
       throw Failure(message: "a deleted per-app server beside a chained one started the tunnel")
@@ -3683,7 +4726,7 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-refresh-checks")
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
     func nodes() -> [String] {
       ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
@@ -3757,6 +4800,195 @@ struct NativeControlChecks {
     print("PASS a refresh that chains a per-app target's server publishes while connected, keeps the tunnel and says why")
   }
 
+  // While disconnected, a refresh that drops or chains a per-app target sets a disconnected notice once,
+  // without claiming the connection keeps old settings, and does not re-notify on an unchanged refresh.
+  static func perAppDisconnectedRefreshNoticeCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-disc-notice-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-disc-notice")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#RoutedA\nsocks://127.0.0.1:1082#RoutedB")
+    _ = try await store.refresh(id: id)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
+      as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    guard nodes.count == 3 else { throw Failure(message: "disconnected refresh fixture import") }
+    let selected = nodes[0], routedA = nodes[1], routedB = nodes[2]
+    try store.commitSelection(nodeID: selected)
+    var selProfile = try store.outbound(nodeID: selected), aProfile = try store.outbound(nodeID: routedA),
+        bChained = try chainedProfile(store.outbound(nodeID: routedB))
+    selProfile["remarks"] = "Selected"; aProfile["remarks"] = "RoutedA"; bChained["remarks"] = "RoutedB"
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let appA = "/Applications/A.app/", appB = "/Applications/B.app/"
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": [appA, appB],
+      "perAppTargets": [appA: "node:\(routedA)", appB: "node:\(routedB)"]])
+    // 1. Chain RoutedB while disconnected: notice once, no "keeps the old settings".
+    let chainedFeed = try JSONSerialization.data(withJSONObject: [selProfile, aProfile, bChained])
+    keychain.values["subscription.\(id).source"] = chainedFeed
+    let r1 = try await messenger.call("refreshSubscription", arguments: ["id": id])
+    let chainedNotice = "A server that an app is routed through now connects through another server, so it cannot be an app's target. Choose another server for that app in Per-app routing."
+    guard r1["notice"] as? String == chainedNotice else {
+      throw Failure(message: "disconnected chained refresh notice: \(String(describing: r1["notice"]))")
+    }
+    let r2 = try await messenger.call("refreshSubscription", arguments: ["id": id])
+    guard r2["notice"] == nil else { throw Failure(message: "unchanged chained refresh re-notified: \(String(describing: r2["notice"]))") }
+    // 2. Drop RoutedA while disconnected: gone notice once, not re-notified on repeat.
+    keychain.values["subscription.\(id).source"] = try JSONSerialization.data(withJSONObject: [selProfile, bChained])
+    let r3 = try await messenger.call("refreshSubscription", arguments: ["id": id])
+    let goneNotice = "A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing."
+    guard r3["notice"] as? String == goneNotice else {
+      throw Failure(message: "disconnected gone refresh notice: \(String(describing: r3["notice"]))")
+    }
+    let r4 = try await messenger.call("refreshSubscription", arguments: ["id": id])
+    guard r4["notice"] == nil else { throw Failure(message: "unchanged gone refresh re-notified: \(String(describing: r4["notice"]))") }
+    print("PASS disconnected refresh notifies once for newly missing or chained per-app targets")
+  }
+
+  // Direct deleteNode, deleteNodes and deleteSubscription calls rewrite per-app targets to "routing",
+  // roll back on refusal, and keep a connected tunnel reconciled.
+  static func perAppDeleteCleanupCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-delete-cleanup-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey]
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-delete-cleanup")
+    let subA = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#N1\nsocks://127.0.0.1:1082#N2\nsocks://127.0.0.1:1083#N3\nsocks://127.0.0.1:1084#N4")
+    _ = try await store.refresh(id: subA)
+    let otherSub = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1085#Other")
+    _ = try await store.refresh(id: otherSub)
+    let groups = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let aNodes = (groups.first { $0["id"] as? String == subA }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let otherNodes = (groups.first { $0["id"] as? String == otherSub }?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    guard aNodes.count == 5, otherNodes.count == 1 else { throw Failure(message: "delete cleanup fixture import") }
+    let selected = (subscription: subA, node: aNodes[0]), other = (subscription: otherSub, node: otherNodes[0]), subNodes = Array(aNodes.dropFirst())
+    try store.commitSelection(nodeID: selected.node)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    manager.fixtureSession.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { manager.system() })
+    defer { withExtendedLifetime(controller) {} }
+    let apps = ["/Applications/One.app/", "/Applications/Two.app/", "/Applications/Three.app/",
+                "/Applications/Four.app/", "/Applications/Sub.app/"]
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": apps, "perAppTargets": [
+        apps[0]: "node:\(subNodes[0])", apps[1]: "node:\(subNodes[1])", apps[2]: "node:\(subNodes[2])",
+        apps[3]: "node:\(selected.node)", apps[4]: "node:\(other.node)"]])
+    manager.fixtureSession.fixtureStatus = .connected
+    // Refused deleteNode (selected server) rolls back settings.
+    do {
+      _ = try await messenger.call("deleteNode", arguments: ["nodeId": selected.node])
+      throw Failure(message: "deleteNode accepted selected server")
+    } catch let failure as Failure where failure.message.hasPrefix("deleteNode: ") {}
+    guard storedSettings(defaults).perAppTargets[apps[3]] == "node:\(selected.node)" else {
+      throw Failure(message: "refused deleteNode did not roll back perAppTargets")
+    }
+    // Restored startup failure (recovery disabled) rolls back catalog+settings; interrupted delete recovers both on reopen.
+    func verifyFailureAndCrash(_ method: String, _ args: [String: Any], app: String, node: String) async throws {
+      let ref = try store.outboundRef(nodeID: node)
+      manager.fixtureSession.failNextStart = true
+      do { _ = try await messenger.call(method, arguments: args); throw Failure(message: "\(method) succeeded after restored failure") }
+      catch let failure as Failure where failure.message == "\(method): node_switch_failed_restored" {}
+      guard (try? store.outboundRef(nodeID: node)) == ref, storedSettings(defaults).perAppTargets[app] == "node:\(node)",
+            (planSettings(manager)?["perAppTargets"] as? [String: String])?[app] == "server:\(ref)",
+            manager.fixtureSession.fixtureStatus == .connected, !store.runtimeReconciliationRequired else {
+        throw Failure(message: "restored startup failure did not roll back \(method) catalog and settings")
+      }
+      let crashDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-crash-\(UUID())")
+      let crashSuite = "com.elarni.crash-check.\(UUID())"
+      defer { try? FileManager.default.removeItem(at: crashDir); UserDefaults(suiteName: crashSuite)?.removePersistentDomain(forName: crashSuite) }
+      var captured = false
+      manager.fixtureSession.onStop = {
+        guard !captured else { return }; captured = true
+        try? FileManager.default.copyItem(at: directory, to: crashDir)
+        UserDefaults(suiteName: crashSuite)?.set(defaults.data(forKey: "ElarniTunnelSettingsV1"), forKey: "ElarniTunnelSettingsV1")
+      }
+      defer { manager.fixtureSession.onStop = nil }
+      _ = try await messenger.call(method, arguments: args)
+      let crashedDefaults = UserDefaults(suiteName: crashSuite)!, journal = crashDir.appendingPathComponent("refresh-transaction-v1.json").path
+      guard captured, FileManager.default.fileExists(atPath: journal), storedSettings(crashedDefaults).perAppTargets[app] == "routing" else {
+        throw Failure(message: "\(method) crash fixture did not capture post-settings journal")
+      }
+      let reopenedSettings = TunnelSettingsStore(defaults: crashedDefaults)
+      let (reopenedStore, _) = try keychainStore(crashDir, group: "TEST.com.elarni.per-app-delete-cleanup",
+        keychain: keychain, restorePerAppTargets: { try reopenedSettings.restorePerAppTargets($0) })
+      guard !FileManager.default.fileExists(atPath: journal), (try? reopenedStore.outboundRef(nodeID: node)) != nil,
+            reopenedSettings.current.perAppTargets[app] == "node:\(node)", storedSettings(crashedDefaults).perAppTargets[app] == "node:\(node)" else {
+        throw Failure(message: "interrupted \(method) did not restore server and original perAppTargets together")
+      }
+    }
+    try await verifyFailureAndCrash("deleteNode", ["nodeId": subNodes[0]], app: apps[0], node: subNodes[0])
+    guard storedSettings(defaults).perAppTargets[apps[0]] == "routing",
+          (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "routing" else {
+      throw Failure(message: "deleteNode did not rewrite perAppTargets or reconcile plan")
+    }
+    // deleteNodes rewrites both targets atomically.
+    _ = try await messenger.call("deleteNodes", arguments: ["nodeIds": [subNodes[1], subNodes[2]]])
+    guard storedSettings(defaults).perAppTargets[apps[1]] == "routing",
+          storedSettings(defaults).perAppTargets[apps[2]] == "routing",
+          storedSettings(defaults).perAppTargets[apps[4]] == "node:\(other.node)" else {
+      throw Failure(message: "deleteNodes did not rewrite targets cleanly")
+    }
+    try await verifyFailureAndCrash("deleteSubscription", ["id": other.subscription], app: apps[4], node: other.node)
+    guard storedSettings(defaults).perAppTargets[apps[4]] == "routing",
+          (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[4]] == "routing" else {
+      throw Failure(message: "deleteSubscription did not rewrite perAppTargets or reconcile plan")
+    }
+    // Disconnected deleteNode must reconcile the saved plan inside the journaled transaction: a save error rolls back both.
+    let sub3Ref = try store.outboundRef(nodeID: subNodes[3])
+    manager.fixtureSession.fixtureStatus = .disconnected
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": true,
+      "perAppMode": "bypass", "perAppProcesses": [apps[0]], "perAppTargets": [apps[0]: "node:\(subNodes[3])"]])
+    _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true, "policy": "fixed",
+      "subscriptionID": selected.subscription, "nodeIDs": [selected.node],
+      "targets": [["id": "one", "url": "https://one.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+    manager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
+    do {
+      _ = try await messenger.call("deleteNode", arguments: ["nodeId": subNodes[3]])
+      throw Failure(message: "disconnected deleteNode succeeded after saved-plan write failure")
+    } catch let failure as Failure where failure.message.hasPrefix("deleteNode: ") {}
+    _ = try await controller.loadManager()
+    guard !controller.corePlanStale, (try? store.outboundRef(nodeID: subNodes[3])) == sub3Ref,
+          storedSettings(defaults).perAppTargets[apps[0]] == "node:\(subNodes[3])",
+          (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "server:\(sub3Ref)" else {
+      throw Failure(message: "disconnected deleteNode save failure did not roll back node and perAppTargets")
+    }
+    // Fixed recovery + Include All Networks: an automatic cycle must not stop the tunnel for a pending target rewrite.
+    let stalePlan = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"]
+    manager.saveError = nil
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": subNodes[3]])
+    guard storedSettings(defaults).perAppTargets[apps[0]] == "routing",
+          (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "routing" else {
+      throw Failure(message: "disconnected deleteNode did not update saved plan after saveError cleared")
+    }
+    if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+      var config = proto.providerConfiguration ?? [:]; config["planPayload"] = stalePlan; proto.providerConfiguration = config
+    }
+    controller.corePlanStale = true
+    let stopsBefore = manager.fixtureSession.stops, startsBefore = manager.fixtureSession.starts
+    manager.fixtureSession.fixtureStatus = .connected; manager.fixtureSession.providerState = "connected"
+    _ = controller.automation.pathChanged("path", available: true, now: controller.automationNow())
+    try await controller.runAutomationCycle()
+    guard manager.fixtureSession.stops == stopsBefore, manager.fixtureSession.starts == startsBefore,
+          controller.corePlanStale, manager.fixtureSession.fixtureStatus == .connected,
+          (planSettings(manager)?["perAppTargets"] as? [String: String])?[apps[0]] == "server:\(sub3Ref)" else {
+      throw Failure(message: "automatic cycle stopped kill-switch tunnel or cleared pending target rewrite")
+    }
+    print("PASS direct deleteNode, deleteNodes and deleteSubscription rewrite per-app targets to routing")
+  }
+
   // While connected, an update that drops the selected server falls back to the app's server, now chained, so
   // the fallback would keep the old plan. When that selection cannot be saved, the tunnel stops as with no
   // fallback; the refresh used to say all the same that the connection keeps the old settings.
@@ -3768,7 +5000,7 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-chained-fallback-checks")
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
     let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
       as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -3837,11 +5069,13 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.retired-secret-deletion-checks")
-    let local = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
+    let local = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: local)
     // A hidden import keeps a subscription of its own.
-    let other = try store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Fallback")
+    let other = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: other)
+    let third = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1084#ThirdA\nsocks://127.0.0.1:1085#ThirdB")
+    _ = try await store.refresh(id: third)
     func nodes(_ id: String) -> [String] {
       ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
         as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -3853,6 +5087,7 @@ struct NativeControlChecks {
     let (selected, routed, fallback) = (ids[0], ids[1], otherIDs[0])
     try store.commitSelection(nodeID: selected)
     let selectedRef = try store.outboundRef(nodeID: selected)
+    let thirdTarget = nodes(third)[0], thirdRef = try store.outboundRef(nodeID: thirdTarget)
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     let session = manager.fixtureSession
@@ -3867,8 +5102,9 @@ struct NativeControlChecks {
       makeSubscriptions: { store }, loadPreferences: { [manager] })
     defer { withExtendedLifetime(controller) {} }
     let app = "/Applications/A.app/"
+    let app3 = "/Applications/Third.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
-      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(routed)"]])
+      "perAppMode": "bypass", "perAppProcesses": [app, app3], "perAppTargets": [app: "node:\(routed)", app3: "node:\(thirdTarget)"]])
     // Recovery's first allowed server is the other subscription's: the refresh falls back to it.
     _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true, "policy": "fixed",
       "subscriptionID": local, "nodeIDs": [fallback, selected],
@@ -3890,6 +5126,16 @@ struct NativeControlChecks {
           savedPlan() == running, keychain.values[selectedRef] != nil else {
       throw Failure(message: "the retired-secret deletion fixture's refresh did not keep the tunnel on the dropped " +
         "server with the other subscription's server selected: \(session.stops) stops")
+    }
+    // Deleting a targeted server or subscription from a third subscription while the retained plan runs
+    // cannot reconcile onto the mismatched primary, so both catalog and settings roll back.
+    for (method, args) in [("deleteNode", ["nodeId": thirdTarget]), ("deleteSubscription", ["id": third])] {
+      do { _ = try await messenger.call(method, arguments: args); throw Failure(message: "\(method) succeeded against retained plan") }
+      catch let failure as Failure where failure.message == "\(method): connection_failed" {}
+      guard (try? store.outboundRef(nodeID: thirdTarget)) == thirdRef, keychain.values[thirdRef] != nil,
+            storedSettings(defaults).perAppTargets[app3] == "node:\(thirdTarget)", savedPlan() == running, session.stops == 0 else {
+        throw Failure(message: "\(method) against refresh-retained plan did not roll back catalog and settings")
+      }
     }
     do { _ = try await messenger.call("deleteSubscription", arguments: ["id": local]) }
     catch let failure as Failure {
@@ -3935,7 +5181,7 @@ struct NativeControlChecks {
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(other.node)"]])
     let otherRef = try store.outboundRef(nodeID: other.node)
-    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    _ = try await store.delete(id: other.subscription)
     guard (planSettings(manager)?["perAppTargets"] as? [String: String]) == [app: "server:\(otherRef)"],
           (try? store.outboundRef(nodeID: other.node)) == nil else {
       throw Failure(message: "the missing per-app target fixture does not run a plan with the deleted server")
@@ -4184,7 +5430,7 @@ struct NativeControlChecks {
     defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.per-app-store-error-checks")
-    let id = try store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Other\n" +
+    let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Other\n" +
       "tg://proxy?server=127.0.0.1&port=1443&secret=000102030405060708090a0b0c0d0e0f")
     _ = try await store.refresh(id: id)
     let ids = ((store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).first { $0["id"] as? String == id }?["nodes"]
@@ -4345,6 +5591,100 @@ struct NativeControlChecks {
       throw Failure(message: "a server of another subscription was saved without its routing geofiles")
     }
     print("PASS selecting a server of another subscription prepares its routing geofiles")
+  }
+
+  // Connecting right after restoring a backup prepares pending routing geofiles before saving the plan,
+  // including when a background maintenance refresh is already downloading the same profile.
+  static func connectAfterBackupRestorePreparesAssetsCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-restore-connect-assets-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
+    func field(_ number: UInt8, _ bytes: Data) -> Data { Data([number << 3 | 2, UInt8(bytes.count)]) + bytes }
+    func site(_ code: String, _ domain: String) -> Data {
+      field(1, field(1, Data(code.utf8)) + field(2, Data([8, 3]) + field(2, Data(domain.utf8))))
+    }
+    let seedHex = String(repeating: "0", count: 64)
+    let seedDir = directory.appendingPathComponent("device/routing/Assets/\(seedHex)", isDirectory: true)
+    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    var prepareCalls = 0
+    var gate: CheckedContinuation<Void, Error>?
+    var waitForGate = false
+    store.routing.prepareRoutingAssets = { request in
+      prepareCalls += 1
+      if waitForGate {
+        try await withCheckedThrowingContinuation { gate = $0 }
+      }
+      var seeded = request
+      seeded["previous"] = seedHex
+      seeded["refresh"] = false
+      return try await RoutingResourceFetcher.prepareRoutingAssets(seeded)
+    }
+    try store.routing.importProvider(
+      #"{"Name":"Backup asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+      subscriptionID: selected.subscription
+    )
+    let password = "restore-connect-assets-check"
+    let sealed = try await TunnelMethodChannel.invokeCore(
+      method: "sealCatalogBackup",
+      payload: ["catalog": try store.backupCatalog().document, "password": password]
+    )["text"] as! String
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let manager = SwitchManager(plan: Data(#"{"outboundFormat":"xrayProfile"}"#.utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    manager.fixtureSession.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+
+    // 1. Direct Connect after restoreCatalogBackup (without selectNode) prepares pending geofiles.
+    _ = try await messenger.call("restoreCatalogBackup", arguments: [
+      "password": password, "headless": true, "content": sealed,
+    ])
+    // Restore removed old assets; re-seed the synthetic source dir so prepareRoutingAssets works offline.
+    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    _ = try await messenger.call("connect")
+    var saved = (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as! Data
+    var plan = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+    guard plan["routingRevision"] is String, plan["assetRevision"] is String, prepareCalls == 1 else {
+      throw Failure(message: "connect after restoreCatalogBackup saved plan without assetRevision: \(plan)")
+    }
+    _ = try await messenger.call("disconnect")
+
+    // 2. Connect while background refreshGeofiles is already downloading joins the same job without deadlock.
+    _ = try await messenger.call("restoreCatalogBackup", arguments: [
+      "password": password, "headless": true, "content": sealed,
+    ])
+    try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
+    try (site("TEST", "example.com") + site("UNUSED", "unused.example"))
+      .write(to: seedDir.appendingPathComponent("geosite.original.dat"))
+    let restoredRouteID = ((store.routing.snapshot()["profiles"] as! [[String: Any]]).first!["id"] as! String)
+    gate = nil
+    waitForGate = true
+    let bgRefresh = Task { @MainActor in try await store.routing.refreshGeofiles(id: restoredRouteID) }
+    let deadline = Date().addingTimeInterval(2)
+    while gate == nil && Date() < deadline { await Task.yield() }
+    guard let resumed = gate else { bgRefresh.cancel(); throw Failure(message: "background refresh did not start") }
+    let connectTask = Task { @MainActor in try await messenger.call("connect") }
+    let joinDeadline = Date().addingTimeInterval(2)
+    while TunnelCommandCoordinator(defaults: defaults).intent != .connected && Date() < joinDeadline {
+      await Task.yield()
+    }
+    for _ in 0..<5 { await Task.yield() }
+    resumed.resume(returning: ())
+    _ = try await connectTask.value
+    _ = try await bgRefresh.value
+    saved = (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as! Data
+    plan = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+    guard plan["routingRevision"] is String, plan["assetRevision"] is String, prepareCalls == 2 else {
+      throw Failure(message: "connect joining in-flight refresh did not reuse its assetRevision: calls=\(prepareCalls) plan=\(plan)")
+    }
+    _ = try await messenger.call("disconnect")
+    print("PASS connecting after backup restore prepares pending geofiles and joins an in-flight refresh")
   }
 
   // Connect on untrusted Wi-Fi arms On Demand before any Connect; a connection it starts becomes the
@@ -4607,8 +5947,10 @@ final class SwitchSession: NETunnelProviderSession {
   var startedStatus: NEVPNStatus = .connected
   var logReads: [Int] = []
   var instanceID = "fixture"
+  var generation: UInt64 = 1
   // As NativeControlInfo.plist gives this check binary; nil models an extension from before the field.
   var extensionVersion: String? = "1.2.3+45"
+  var perAppTargetUnresolved = false
   // The provider's lifecycle in its state answer (ProviderLifecycleState.label); nil leaves it out.
   var providerState: String?
   var bridgeLost = false
@@ -4668,7 +6010,7 @@ final class SwitchSession: NETunnelProviderSession {
     fixtureStatus = startedStatus
   }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
-    let identity: [String: Any] = ["instanceID": instanceID, "generation": 1]
+    let identity: [String: Any] = ["instanceID": instanceID, "generation": generation]
     if messageData == Data("state".utf8) {
       if dropState { responseHandler?(nil); return }
       var state = identity
@@ -4676,6 +6018,7 @@ final class SwitchSession: NETunnelProviderSession {
       state["state"] = providerState
       state["bridgeLost"] = bridgeLost
       state["resourceRecoveryRequired"] = bridgeLost
+      state["perAppTargetUnresolved"] = perAppTargetUnresolved
       if transferStalled { state["transferStalled"] = true }
       if transferPassed { state["transferPassed"] = true }
       state["failover"] = failover
@@ -4753,6 +6096,7 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
   var handler: FlutterBinaryMessageHandler?
   /// Errors the handler showed through subscriptionsChanged.
   var notices: [String] = []
+  var subscriptionsChangedCount = 0
   /// The last call's error, whose details the thrown failure leaves out.
   var lastError: FlutterError?
   func send(onChannel channel: String, message: Data?) { note(message) }
@@ -4760,8 +6104,11 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
   private func note(_ message: Data?) {
     guard let message else { return }
     let call = FlutterStandardMethodCodec.sharedInstance().decodeMethodCall(message)
-    if call.method == "subscriptionsChanged", let error = (call.arguments as? [String: Any])?["error"] as? String {
-      notices.append(error)
+    if call.method == "subscriptionsChanged" {
+      subscriptionsChangedCount += 1
+      if let error = (call.arguments as? [String: Any])?["error"] as? String {
+        notices.append(error)
+      }
     }
   }
   func setMessageHandlerOnChannel(_ channel: String, binaryMessageHandler handler: FlutterBinaryMessageHandler?) -> FlutterBinaryMessengerConnection {

@@ -4,8 +4,9 @@ extension _ProxyCatalog on DesktopProxy {
   // A probe core's config: one server, and no failover.
   Future<String> _prepareConfig(
     DesktopCatalog catalog,
-    CatalogMap node,
-  ) async => (await _prepare(catalog, node)).config;
+    CatalogMap node, {
+    int? manualProbe,
+  }) async => (await _prepare(catalog, node, manualProbe: manualProbe)).config;
 
   // The servers the selected one's core may move to by itself; none where
   // the core is not asked to.
@@ -130,6 +131,7 @@ extension _ProxyCatalog on DesktopProxy {
     CatalogMap node, {
     bool reload = false,
     List<String> backups = const [],
+    int? manualProbe,
   }) async {
     if (catalog.settings.xrayTunEnabled &&
         !catalog.settings.inboundAuthEnabled) {
@@ -195,6 +197,7 @@ extension _ProxyCatalog on DesktopProxy {
         nodeId: node['id'] as String?,
       ),
       optional: (endpoint) => backup(endpoint) != null,
+      manualProbe: manualProbe,
     );
     // A backup's endpoint is optional, and reached as that server's own
     // settings say: the address family the user chose for the server in
@@ -223,12 +226,15 @@ extension _ProxyCatalog on DesktopProxy {
               ),
               mapping: mappings[path],
               optional: optional,
+              manualProbe: manualProbe,
             )).first.address;
       } on Object catch (error) {
         // A declined clear of a crashed helper's kill switch is its own error.
         if (!optional &&
             error is PlatformException &&
             error.code == 'vpn_guard_stale')
+          rethrow;
+        if (manualProbe != null && _manualProbeGeneration != manualProbe)
           rethrow;
         unavailable.add(path);
       }
@@ -372,6 +378,13 @@ extension _ProxyCatalog on DesktopProxy {
       ? _listenerProxy(_catalog!)
       : null;
 
+  static List<String> _geofileURLMismatches(CatalogMap route) {
+    final profile = catalogMap(route['profile']);
+    final recorded = {for (final e in catalogList(route['geofiles'])) if (e['name'] is String && e['source'] is String) e['name']! as String: e['source']! as String};
+    if (recorded.isEmpty) return const [];
+    return [for (final e in const {'geoip': 'Geoipurl', 'geosite': 'Geositeurl'}.entries) if (profile[e.value] case final String url when url.isNotEmpty && recorded[e.key] != url) e.key];
+  }
+
   Future<void> _refreshGeofiles(
     DesktopCatalog candidate,
     String id, {
@@ -400,14 +413,30 @@ extension _ProxyCatalog on DesktopProxy {
       });
       return;
     }
+    final changedFiles = _geofileURLMismatches(route);
+    final target = file != null && file.isNotEmpty ? file : null;
+    final bool requestRefresh;
+    final String requestFile;
+    if (refresh) {
+      requestRefresh = true;
+      requestFile = target != null && changedFiles.any((name) => name != target)
+          ? ''
+          : (target ?? '');
+    } else if (changedFiles.isNotEmpty) {
+      requestRefresh = true;
+      requestFile = changedFiles.length == 1 ? changedFiles.single : '';
+    } else {
+      requestRefresh = false;
+      requestFile = '';
+    }
     final proxy = _tunnelFetchProxy();
     final assets = await _native('prepareRoutingAssets', {
       'files': files,
       'previous': route['assetRevision'] ?? '',
       ..._assetSelectors(candidate, route),
       'reduce': profile['UseChunkFiles'] == 'true',
-      'refresh': refresh,
-      'file': file ?? '',
+      'refresh': requestRefresh,
+      'file': requestFile,
       if (proxy != null) 'proxy': proxy,
     });
     candidate.putRoute({
@@ -456,7 +485,8 @@ extension _ProxyCatalog on DesktopProxy {
     bool forceRestart = false,
     bool refreshAssets = true,
     // A subscription refresh, which may take a server per-app routing names.
-    bool subscriptionRefresh = false,
+    bool Function()? isSubscriptionRefresh,
+    bool automatic = false,
     Future<void> Function(DesktopCatalog)? verifyRuntime,
     // Failover: the server to start instead of one that failed to start or
     // verify, or null to roll back.
@@ -469,23 +499,45 @@ extension _ProxyCatalog on DesktopProxy {
     // it touches the running core.
     int? automationEpoch,
   }) async {
-    _checkGeneration(await _interruptManualProbes());
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
     final done = _operation = Completer<void>();
-    final generation = _generation,
-        before = _catalog!,
-        candidate = _catalog!.copy();
+    var generation = _generation;
+    final before = _catalog!, candidate = _catalog!.copy();
     final previousState = _state;
     final wasConnected = previousState == 'connected';
     var checkpoint = false, runtimeChanged = false;
     try {
+      generation = await _interruptManualProbes();
+      _checkGeneration(generation);
       final result = await edit(candidate);
+      final subscriptionRefresh = isSubscriptionRefresh?.call() ?? false;
       _checkGeneration(generation);
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
       _validateSettings(candidate.settings);
+      // Never tear down an active Kill Switch (TUN, kept guard, or System proxy
+      // fail-closed block) during an automatic refresh with no replacement.
+      final killSwitchActive =
+          before.settings.blockWithoutVPN &&
+          ((wasConnected &&
+                  (before.settings.xrayTunEnabled ||
+                      before.settings.systemProxy)) ||
+              _guardKept ||
+              (previousState == 'failed' &&
+                  before.settings.systemProxy &&
+                  _listenerFailure == null));
+      if (automatic &&
+          subscriptionRefresh &&
+          candidate.selected == null &&
+          before.selected != null &&
+          killSwitchActive)
+        throw desktopError('protected_restart_forbidden');
       final beforeSemantics = await _semantics(before);
+      final selectedMissingGeo = wasConnected || forceRestart
+          ? _ProxyRuntime._missingGeofiles(candidate)
+          : null;
+      PlatformException? selectedGeoFailure;
       for (final route in refreshAssets ? candidate.routes : <CatalogMap>[]) {
         final old = before.routes
             .where((old) => old['id'] == route['id'])
@@ -502,7 +554,17 @@ extension _ProxyCatalog on DesktopProxy {
             profile['UseChunkFiles'] != oldProfile['UseChunkFiles'] ||
             jsonEncode(_assetSelectors(candidate, route)) !=
                 jsonEncode(old == null ? {} : _assetSelectors(before, old));
-        if (old != null && !changedURLs && !assetInputsChanged) continue;
+        final needsSelectedAssets = route['id'] == selectedMissingGeo;
+        final pendingURLMismatch =
+            old != null &&
+            jsonEncode(profile) != jsonEncode(oldProfile) &&
+            _geofileURLMismatches(route).isNotEmpty;
+        if (old != null &&
+            !changedURLs &&
+            !assetInputsChanged &&
+            !needsSelectedAssets &&
+            !pendingURLMismatch)
+          continue;
         try {
           await _refreshGeofiles(
             candidate,
@@ -512,6 +574,7 @@ extension _ProxyCatalog on DesktopProxy {
         } on PlatformException catch (error) {
           _checkGeneration(generation);
           candidate.geofilesFailed(route['id']! as String, error);
+          if (needsSelectedAssets) selectedGeoFailure = error;
         }
       }
       candidate.validate();
@@ -530,6 +593,12 @@ extension _ProxyCatalog on DesktopProxy {
         }
       }
       _checkGeneration(generation);
+      if (!subscriptionRefresh) {
+        final newlyChained = candidate.perAppTargetsChainedSince(before);
+        if (newlyChained.isNotEmpty) {
+          throw desktopError('per_app_target_chained', missing: newlyChained);
+        }
+      }
       if (!forceRestart &&
           jsonEncode(candidate.data) == jsonEncode(before.data))
         return result;
@@ -578,17 +647,36 @@ extension _ProxyCatalog on DesktopProxy {
       // Another change that would restart the tunnel without that server fails
       // before the tunnel stops.
       var targetGone = false;
+      var chainedKept = const <String>[];
       if (restart && candidate.selected != null) {
         try {
-          candidate.perAppTargets(candidate.settings);
+          final targets = candidate.perAppTargets(candidate.settings);
+          final chained = DesktopCatalog.chainedPerAppTargets(targets);
+          if (chained.isNotEmpty) {
+            throw desktopError('per_app_target_chained', missing: chained);
+          }
         } on PlatformException catch (error) {
-          if (error.code != 'per_app_target_missing' ||
+          if ((error.code != 'per_app_target_missing' &&
+                  error.code != 'per_app_target_chained') ||
               !subscriptionRefresh ||
               !wasConnected)
             rethrow;
           restart = false;
-          targetGone = true;
+          if (error.code == 'per_app_target_chained') {
+            chainedKept = (error.details as List).cast<String>();
+          } else {
+            targetGone = true;
+          }
         }
+      }
+      if (restart &&
+          next == null &&
+          candidate.selected != null &&
+          _ProxyRuntime._missingGeofiles(candidate) != null) {
+        if (selectedGeoFailure?.code == 'missing_geodata') {
+          throw selectedGeoFailure!;
+        }
+        throw desktopError('assets_missing');
       }
       // A change of routing rules alone, as per-app routing makes, goes to the
       // running tunnel, which keeps its connections; a restart cuts them all.
@@ -633,6 +721,10 @@ extension _ProxyCatalog on DesktopProxy {
         for (;;) {
           if (candidate.selected != null) await beforeAttempt?.call(candidate);
           try {
+            if (candidate.selected != null &&
+                _ProxyRuntime._missingGeofiles(candidate) != null) {
+              throw desktopError('assets_missing');
+            }
             // A running VPN captures this app's lookups too, so the
             // replacement's servers would resolve through the old tunnel,
             // which may be dead.
@@ -694,15 +786,20 @@ extension _ProxyCatalog on DesktopProxy {
       // show at the next Connect, which it fails.
       final targetLeft =
           subscriptionRefresh &&
-          !wasConnected &&
           candidate.perAppTargetsGoneSince(before).isNotEmpty;
-      _listener?.call(
-        targetGone
-            ? 'per_app_target_missing'
-            : targetLeft
-            ? 'per_app_target_gone'
-            : null,
-      );
+      final newlyChained = subscriptionRefresh
+          ? candidate.perAppTargetsChainedSince(before)
+          : const <String>[];
+      final chainedRules = chainedKept.isNotEmpty ? chainedKept : newlyChained;
+      final notices = <String>[
+        if (targetGone || (wasConnected && targetLeft))
+          'per_app_target_missing'
+        else if (targetLeft)
+          'per_app_target_gone',
+        if (chainedRules.isNotEmpty)
+          '${wasConnected ? 'per_app_target_chained_kept' : 'per_app_target_chained'}:${jsonEncode(chainedRules)}',
+      ];
+      _listener?.call(notices.isEmpty ? null : notices.join('\n'));
       return _currentResult(result, candidate);
     } on Object catch (error) {
       if (checkpoint) {
@@ -760,6 +857,7 @@ extension _ProxyCatalog on DesktopProxy {
         await _retireAssets();
       _operation = null;
       done.complete();
+      _scheduleAutomation();
     }
   }
 
@@ -872,11 +970,43 @@ extension _ProxyCatalog on DesktopProxy {
           'automatic',
         }.contains(settings.profilePreferredIP) ||
         !{'inherit', 'default', 'routing'}.contains(settings.profileDNSMode) ||
-        !settings.validPerApp ||
         !settings.validTrustedWiFi)
       throw desktopError('invalid_settings');
-    _canonicalRoutes(settings.includedRoutes);
-    _canonicalRoutes(settings.excludedRoutes);
+    final included = _canonicalRoutes(settings.includedRoutes);
+    final excluded = _canonicalRoutes(settings.excludedRoutes);
+    final baseIncluded =
+        settings.includeAllNetworks || settings.blockWithoutVPN
+        ? const ['0.0.0.0/0', '::/0']
+        : included;
+    final effectiveExcluded = [
+      ...excluded,
+      if (settings.xrayTunEnabled && !settings.blockWithoutVPN)
+        ...const ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'],
+      if (settings.xrayTunEnabled && settings.hideVPNIcon && !_linux)
+        ...const ['0.0.0.0/8', '::/128'],
+    ];
+    if (!hasEffectiveUserRoutes(baseIncluded, effectiveExcluded)) {
+      throw desktopError('invalid_settings');
+    }
+    if (settings.perAppError case final error?) {
+      if (error.cause == 'ownPort') {
+        final seen = <String>{};
+        final rules = [
+          for (final rule in settings.perAppProcesses)
+            if (seen.add(rule))
+              if (settings.perAppTargets[rule] case final target?
+                  when target.startsWith('proxy:') &&
+                      TunnelSettings.perAppProxyError(
+                            target.substring(6),
+                            settings,
+                          ) ==
+                          'ownPort')
+                rule,
+        ];
+        throw desktopError('per_app_proxy_own_port', missing: rules);
+      }
+      throw desktopError('invalid_settings');
+    }
   }
 
   List<String> _canonicalRoutes(List<String> routes) => routes
@@ -907,6 +1037,7 @@ extension _ProxyCatalog on DesktopProxy {
       .toList();
 
   CatalogMap _domainRequest(String operation, CatalogMap payload) {
+    if (_domainSync case final fn?) return fn(operation, payload);
     try {
       _domain ??= ElarniDomainFfi.openLibrary(domainPath);
     } on Object {

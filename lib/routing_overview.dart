@@ -285,6 +285,58 @@ const _brands = {
   'youtube': 'YouTube',
 };
 
+/// The rows of the Apps step: the listed [apps] grouped by [target], the
+/// list's own default first ("routing" in Only selected, "direct" in Bypass
+/// selected), then each other target in the order of its first app, and the
+/// target of the apps outside the list last, marked [others]. A row with no
+/// app is left out, all but the last, which holds All other apps.
+List<({String target, List<String> apps, bool others})> appLanes(
+  String mode,
+  List<String> apps,
+  String Function(String) target,
+) {
+  final bypass = mode == 'bypass';
+  final lanes = <String, List<String>>{bypass ? 'direct' : 'routing': []};
+  for (final app in apps) {
+    (lanes[target(app)] ??= []).add(app);
+  }
+  final last = bypass ? 'routing' : 'direct';
+  final outside = lanes.remove(last) ?? <String>[];
+  return [
+    for (final MapEntry(:key, :value) in lanes.entries)
+      if (value.isNotEmpty) (target: key, apps: value, others: false),
+    (target: last, apps: outside, others: true),
+  ];
+}
+
+/// The line between the Apps and Rules steps: which apps go on to the rules,
+/// from the names of the listed apps that follow the rules ([followers]) and
+/// of those that do not ([leavers]); and, in Only selected, that other apps
+/// do not.
+({String lead, String? rest}) appForkText(
+  String mode, {
+  required List<String> followers,
+  required List<String> leavers,
+}) {
+  if (mode == 'bypass') {
+    return (
+      lead: switch (leavers.length) {
+        0 => l10n.routingForkAll,
+        <= 3 => l10n.routingForkExcept(leavers.join(', ')),
+        final count => l10n.routingForkExceptCount(count),
+      },
+      rest: null,
+    );
+  }
+  if (followers.isEmpty) return (lead: l10n.routingForkNone, rest: null);
+  return (
+    lead: followers.length <= 3
+        ? l10n.routingForkOnly(followers.length, followers.join(', '))
+        : l10n.routingForkOnlyCount(followers.length),
+    rest: l10n.routingForkOthersStop,
+  );
+}
+
 /// The Routing page: the checks a connection passes, in the order Elarni
 /// makes them, each with the way to change it.
 /// What the menu beside the profile picker does to the profile shown.
@@ -593,21 +645,31 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   @override
   Widget build(BuildContext context) {
     final active = _active;
+    final shown = _shown;
+    final noProfiles = profiles.isEmpty;
+    final profileInactive = active == null;
     final overview = active == null ? null : _overview.value;
     final found = _find(overview);
     final step = found?.step;
     final app = found?.app;
     // An app the list does not have stops at Other apps.
     final others = step == 2 && app == null;
+    // While the Apps list is in use the path forks after it: steps 3 and 4
+    // are only for the apps that go on.
+    final listed = settings.xrayTunEnabled && _appList;
     final path = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _checkField(context, overview, found),
+        AnimatedOpacity(
+          opacity: noProfiles && _check.text.trim().isEmpty ? _Card.faded : 1,
+          duration: _Card.fading,
+          child: _checkField(context, overview, found),
+        ),
         _Step(
           key: const Key('routing-step-network'),
           number: 1,
           stop: step == 1,
-          dim: step != null && step != 1,
+          dim: step != null ? step != 1 : noProfiles,
           title: l10n.networkRoutes,
           help: l10n.networkRoutesHelp,
           onEdit: widget.onEditNetworkRoutes,
@@ -620,8 +682,10 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           number: 2,
           stop: step == 2,
           // The app the check names is marked in it.
-          dim: step != null && step != 2 && app == null,
+          dim: step != null ? step != 2 && app == null : noProfiles,
           title: l10n.routingStepApps,
+          badge: listed ? _appsMode(context) : null,
+          accent: listed,
           onEdit: widget.onEditApps,
           editKey: const Key('routing-edit-apps'),
           showEdit: true,
@@ -629,20 +693,23 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             _apps(context, [if (app != null) app], others: others),
           ],
         ),
+        if (listed) _appFork(dim: step == 1 || step == 2),
         _Step(
           key: const Key('routing-step-rules'),
           number: 3,
           stop: step == 3,
-          dim: step != null && step != 3,
+          dim: step != null ? step != 3 : profileInactive,
+          accent: listed,
           title: l10n.routingStepRules,
           subtitle: subscriptionName == null || _viewing
               ? null
               : l10n.routingForSubscription(subscriptionName!),
-          onEdit: active != null && enabled
-              ? () => widget.onEditProfile(active)
+          // A turned-off profile can still be edited before it is turned on.
+          onEdit: shown != null && enabled
+              ? () => widget.onEditProfile(shown)
               : null,
           editKey: const Key('routing-edit-rules'),
-          showEdit: active != null,
+          showEdit: shown != null,
           children: _rules(
             context,
             overview,
@@ -653,8 +720,9 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           key: const Key('routing-step-other'),
           number: 4,
           stop: step == 4,
-          dim: step != null && step != 4,
+          dim: step != null ? step != 4 : profileInactive,
           title: l10n.routingStepOther,
+          accent: listed,
           last: true,
           compact: true,
           trailing: active != null && overview == null ? null : _outcomeTag(
@@ -670,7 +738,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         ),
       ],
     );
-    final side = _dns(active, overview);
+    final side = _dns(active, overview, dim: profileInactive || step != null);
     return LayoutBuilder(
       builder: (context, constraints) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1124,44 +1192,105 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         settings.perAppProcesses.isEmpty) {
       return Text(l10n.perAppAllFollowRules, style: _subtle(context));
     }
-    const shown = 8;
-    final apps = settings.perAppProcesses;
+    // A row per target, as the rules step has a row per action.
+    const shown = 6;
     final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(top: 2, bottom: 4),
-      child: _TagRow(
-        tag: _Tag(
-          label: mode == 'bypass'
-              ? l10n.perAppBypassSelected
-              : l10n.perAppOnlySelected,
-          background: scheme.surfaceContainerHighest,
-          foreground: scheme.onSurface,
-        ),
-        chips: [
-          for (final rule in apps.take(shown))
-            _Chip(
-              key: ValueKey('routing-overview-app:$rule'),
-              label: perAppRuleName(rule),
-              detail: _targetLabel(_appTarget(rule)),
-              tooltip: rule,
-              ring: marked.contains(rule),
-              wrap: true,
+    final lanes = appLanes(mode, settings.perAppProcesses, _appTarget);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final (index, lane) in lanes.indexed) ...[
+          if (index > 0) const Divider(height: 1),
+          Padding(
+            key: ValueKey('routing-apps-lane:${lane.target}'),
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: _TagRow(
+              // Wide enough for By the rules, so the rows' chips line up;
+              // a server's long name is cut short and said in a tooltip.
+              minTag: 128,
+              maxTag: 220,
+              tag: lane.target == 'routing'
+                  ? _Tag(
+                      label: l10n.routingByRules,
+                      icon: CupertinoIcons.arrow_down,
+                      background: scheme.surfaceContainerHighest,
+                      foreground: scheme.onSurface,
+                    )
+                  : Tooltip(
+                      message: _targetLabel(lane.target),
+                      child: _targetTag(context, lane.target),
+                    ),
+              chips: [
+                for (final rule in lane.apps.take(shown))
+                  _Chip(
+                    key: ValueKey('routing-overview-app:$rule'),
+                    label: perAppRuleName(rule),
+                    tooltip: rule,
+                    ring: marked.contains(rule),
+                    wrap: true,
+                  ),
+                if (lane.apps.length > shown)
+                  _Chip(
+                    key: ValueKey('routing-apps-more:${lane.target}'),
+                    label: l10n.routingMoreApps(lane.apps.length - shown),
+                    tooltip: lane.apps
+                        .skip(shown)
+                        .take(40)
+                        .map(perAppRuleName)
+                        .join('\n'),
+                    ring: lane.apps.skip(shown).any(marked.contains),
+                    wrap: true,
+                  ),
+                if (lane.others)
+                  _Chip(
+                    key: const Key('routing-overview-other-apps'),
+                    label: l10n.allOtherApps,
+                    ring: others,
+                    wrap: true,
+                  ),
+              ],
             ),
-          if (apps.length > shown)
-            _Chip(
-              label: l10n.routingMoreApps(apps.length - shown),
-              ring: apps.skip(shown).any(marked.contains),
-              wrap: true,
-            ),
-          _Chip(
-            key: const Key('routing-overview-other-apps'),
-            label: l10n.otherApps,
-            detail: _targetLabel(mode == 'bypass' ? 'routing' : 'direct'),
-            ring: others,
-            wrap: true,
           ),
         ],
-      ),
+      ],
+    );
+  }
+
+  /// Beside the Apps step's title while its list is in use: the mode, and
+  /// how many apps the list names.
+  Widget _appsMode(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mode = settings.perAppMode == 'bypass'
+        ? l10n.perAppBypassSelected
+        : l10n.perAppOnlySelected;
+    return _Tag(
+      key: const Key('routing-apps-mode'),
+      label: '$mode · ${settings.perAppProcesses.length}',
+      icon: CupertinoIcons.circle_fill,
+      background: scheme.primary.withValues(alpha: 0.16),
+      foreground: scheme.primary,
+    );
+  }
+
+  /// The fork after the Apps step: which apps go on to the rules.
+  Widget _appFork({required bool dim}) {
+    final apps = settings.perAppProcesses;
+    final (:lead, :rest) = appForkText(
+      settings.perAppMode,
+      followers: [
+        for (final rule in apps)
+          if (_appTarget(rule) == 'routing') perAppRuleName(rule),
+      ],
+      leavers: [
+        for (final rule in apps)
+          if (_appTarget(rule) != 'routing') perAppRuleName(rule),
+      ],
+    );
+    return _AppFork(
+      key: const Key('routing-apps-fork'),
+      lead: lead,
+      rest: rest,
+      dim: dim,
     );
   }
 
@@ -1272,16 +1401,20 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     );
   }
 
+  static const _unassignAction = Object();
+
   Widget _profileMenu(
     BuildContext context,
     RoutingProfile profile,
     void Function(RoutingProfile, ProfileAction) act,
   ) {
-    PopupMenuItem<ProfileAction> item(
-      ProfileAction action,
+    PopupMenuItem<Object> item(
+      Object action,
       String label, {
+      Key? key,
       bool danger = false,
-    }) => PopupMenuItem(
+    }) => PopupMenuItem<Object>(
+      key: key,
       value: action,
       child: Text(
         label,
@@ -1290,7 +1423,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             : null,
       ),
     );
-    return PopupMenuButton<ProfileAction>(
+    return PopupMenuButton<Object>(
       key: ValueKey('routing-actions:${profile.id}'),
       tooltip: l10n.actionsFor(profile.name),
       enabled: enabled,
@@ -1299,6 +1432,14 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         item(ProfileAction.edit, l10n.editRoutingAndDns),
         item(ProfileAction.json, l10n.editJson),
         item(ProfileAction.details, l10n.profileDetails),
+        if (subscriptionName != null && profile.id == assignedId) ...[
+          const PopupMenuDivider(),
+          item(
+            _unassignAction,
+            l10n.routingStopUsingFor(subscriptionName!),
+            key: const Key('routing-unassign-profile'),
+          ),
+        ],
         const PopupMenuDivider(),
         item(ProfileAction.share, l10n.shareRoutingProfile),
         item(ProfileAction.export, l10n.exportJson),
@@ -1310,7 +1451,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         const PopupMenuDivider(),
         item(ProfileAction.delete, l10n.delete, danger: true),
       ],
-      onSelected: (action) => act(profile, action),
+      onSelected: (action) {
+        if (identical(action, _unassignAction)) {
+          widget.onAssign(null);
+        } else {
+          act(profile, action as ProfileAction);
+        }
+      },
     );
   }
 
@@ -1323,7 +1470,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
 
   /// Under the picker when the shown profile's lists failed to download:
   /// what failed, with the refresh that fixes it and the details that say
-  /// which file. Managed lists are refreshed from the details.
+  /// which file.
   Widget? _problemNote(BuildContext context) {
     final shown = _shown;
     final problem = shown == null ? null : _problem(shown);
@@ -1355,7 +1502,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             ),
           ),
           if (act != null) ...[
-            if (shown.geofileError != null)
+            if (shown.geofileError != null || shown.managedError != null)
               TextButton(
                 style: style,
                 onPressed: enabled
@@ -1693,15 +1840,20 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                     padding: const EdgeInsets.symmetric(vertical: 6),
                     child: _TagRow(
                       tag: RuleOutcome(run.action),
-                      chips: [
-                        for (final url in run.urls)
-                          _Chip(
-                            key: ValueKey('routing-overview-list:$url'),
-                            label: managedListName(url),
-                            tooltip: url,
-                            ring: marked[run.action]?.contains(url) ?? false,
-                          ),
-                      ],
+                      chips: () {
+                        final seen = <String, int>{};
+                        return [
+                          for (final url in run.urls)
+                            _Chip(
+                              key: ValueKey(
+                                _uniqueKey('routing-overview-list:$url', seen),
+                              ),
+                              label: managedListName(url),
+                              tooltip: url,
+                              ring: marked[run.action]?.contains(url) ?? false,
+                            ),
+                        ];
+                      }(),
                     ),
                   ),
                 ),
@@ -1727,17 +1879,21 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     ];
   }
 
-  Widget _dns(RoutingProfile? active, RoutingOverviewData? overview) =>
-      _DnsPanel(
-        key: const Key('routing-dns-panel'),
-        fromProfile: settings.useDNSFromJSON,
-        hasProfile: active != null,
-        dns: overview?.dns,
-        pending: active != null && _overview.pending,
-        onEdit: active != null && enabled && settings.useDNSFromJSON
-            ? () => widget.onEditProfile(active, section: 1)
-            : null,
-      );
+  Widget _dns(
+    RoutingProfile? active,
+    RoutingOverviewData? overview, {
+    required bool dim,
+  }) => _DnsPanel(
+    key: const Key('routing-dns-panel'),
+    fromProfile: settings.useDNSFromJSON,
+    hasProfile: active != null,
+    dns: overview?.dns,
+    pending: active != null && _overview.pending,
+    dim: dim,
+    onEdit: active != null && enabled && settings.useDNSFromJSON
+        ? () => widget.onEditProfile(active, section: 1)
+        : null,
+  );
 }
 
 /// The profile's DNS: one fact a row, with where each resolver's own
@@ -1749,6 +1905,7 @@ class _DnsPanel extends StatefulWidget {
     required this.hasProfile,
     required this.dns,
     required this.pending,
+    required this.dim,
     required this.onEdit,
   });
 
@@ -1759,6 +1916,7 @@ class _DnsPanel extends StatefulWidget {
   final bool hasProfile;
   final DnsView? dns;
   final bool pending;
+  final bool dim;
   final VoidCallback? onEdit;
 
   @override
@@ -1917,6 +2075,7 @@ class _DnsPanelState extends State<_DnsPanel> {
     }
     return _Panel(
       title: SettingsCategory.dns.label,
+      dim: widget.dim,
       onEdit: widget.onEdit,
       children: children,
     );
@@ -1925,6 +2084,12 @@ class _DnsPanelState extends State<_DnsPanel> {
 
 TextStyle _subtle(BuildContext context) =>
     TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant);
+
+String _uniqueKey(String base, Map<String, int> seen) {
+  final count = (seen[base] ?? 0) + 1;
+  seen[base] = count;
+  return count == 1 ? base : '$base#$count';
+}
 
 extension on String {
   String? get nonEmpty => isEmpty ? null : this;
@@ -1940,6 +2105,7 @@ class _Step extends StatelessWidget {
     required this.children,
     this.help,
     this.subtitle,
+    this.badge,
     this.trailing,
     this.onEdit,
     this.editKey,
@@ -1948,11 +2114,15 @@ class _Step extends StatelessWidget {
     this.compact = false,
     this.stop = false,
     this.dim = false,
+    this.accent = false,
   });
 
   final int number;
   final String title;
   final String? help, subtitle;
+
+  /// After the title, before the subtitle.
+  final Widget? badge;
   final Widget? trailing;
   final VoidCallback? onEdit;
   final Key? editKey;
@@ -1966,6 +2136,10 @@ class _Step extends StatelessWidget {
 
   /// Whether a checked connection stops here, or passes it by.
   final bool stop, dim;
+
+  /// Whether the step is on the path only some apps take: its number and
+  /// its line to the next step are in the accent colour.
+  final bool accent;
   final List<Widget> children;
 
   // The title row's least height, and the card's padding above it.
@@ -2004,14 +2178,25 @@ class _Step extends StatelessWidget {
             height: _number,
             alignment: Alignment.center,
             decoration: BoxDecoration(
-              color: stop ? scheme.primary : scheme.surfaceContainerHighest,
+              color: stop
+                  ? scheme.primary
+                  : accent
+                  ? scheme.primaryContainer
+                  : scheme.surfaceContainerHighest,
+              border: accent && !stop
+                  ? Border.all(color: scheme.primary, width: 2)
+                  : null,
               shape: BoxShape.circle,
             ),
             child: Text(
               '$number',
               style: TextStyle(
                 fontWeight: FontWeight.w700,
-                color: stop ? scheme.onPrimary : null,
+                color: stop
+                    ? scheme.onPrimary
+                    : accent
+                    ? scheme.onPrimaryContainer
+                    : null,
               ),
             ),
           ),
@@ -2024,11 +2209,11 @@ class _Step extends StatelessWidget {
         // The line runs from under this number to under the next, which are
         // drawn over it; both sit about this far down their step.
         if (!last)
-          const PositionedDirectional(
+          PositionedDirectional(
             start: _number / 2 - 1,
             top: 31,
             bottom: -31,
-            child: _StepLine(),
+            child: _StepLine(accent: accent),
           ),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -2062,6 +2247,7 @@ class _Step extends StatelessWidget {
                                           : ElarniHelpLabel(title, help: help!),
                                     ),
                                   ),
+                                  ?badge,
                                   if (subtitle != null)
                                     Padding(
                                       padding: const EdgeInsets.only(bottom: 1),
@@ -2109,11 +2295,113 @@ class _Step extends StatelessWidget {
 }
 
 class _StepLine extends StatelessWidget {
-  const _StepLine();
+  const _StepLine({this.accent = false});
+
+  final bool accent;
 
   @override
-  Widget build(BuildContext context) =>
-      Container(width: 2, color: Theme.of(context).colorScheme.outlineVariant);
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      width: 2,
+      color: accent ? scheme.primary : scheme.outlineVariant,
+    );
+  }
+}
+
+/// On the path between the Apps and Rules steps while the Apps list is in
+/// use: a dot on the line, and which apps go on to the rules.
+class _AppFork extends StatelessWidget {
+  const _AppFork({
+    super.key,
+    required this.lead,
+    this.rest,
+    this.dim = false,
+  });
+
+  final String lead;
+
+  /// A quieter sentence after [lead].
+  final String? rest;
+
+  /// Whether a checked connection stops before it.
+  final bool dim;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        // From the top of the row to the next step's number, under it.
+        const PositionedDirectional(
+          start: _Step._number / 2 - 1,
+          top: 0,
+          bottom: -31,
+          child: _StepLine(accent: true),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: AnimatedOpacity(
+            opacity: dim ? _Card.faded : 1,
+            duration: _Card.fading,
+            child: Row(
+              children: [
+                SizedBox(
+                  width: _Step._number + _Step._gap,
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Padding(
+                      padding: const EdgeInsetsDirectional.only(
+                        start: _Step._number / 2 - 6,
+                      ),
+                      child: Container(
+                        width: 12,
+                        height: 12,
+                        decoration: BoxDecoration(
+                          color: scheme.primary,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.primary.withValues(alpha: 0.08),
+                      border: Border.all(
+                        color: scheme.primary.withValues(alpha: 0.45),
+                      ),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text.rich(
+                      TextSpan(
+                        text: lead,
+                        style: TextStyle(color: scheme.onSurface),
+                        children: [
+                          if (rest != null)
+                            TextSpan(
+                              text: ' $rest',
+                              style: TextStyle(color: scheme.onSurfaceVariant),
+                            ),
+                        ],
+                      ),
+                      style: const TextStyle(fontSize: 13.5),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class _Card extends StatelessWidget {
@@ -2157,37 +2445,55 @@ class _Card extends StatelessWidget {
 }
 
 class _Panel extends StatelessWidget {
-  const _Panel({required this.title, required this.children, this.onEdit});
+  const _Panel({
+    required this.title,
+    required this.children,
+    this.dim = false,
+    this.onEdit,
+  });
 
   final String title;
   final List<Widget> children;
+  final bool dim;
   final VoidCallback? onEdit;
 
   @override
-  Widget build(BuildContext context) => _Card(
-    children: [
-      Row(
-        children: [
-          Expanded(
-            child: Semantics(
-              header: true,
-              child: Text(title, style: elarniSectionStyle(context)),
+  Widget build(BuildContext context) {
+    Widget fade(Widget child) => AnimatedOpacity(
+      opacity: dim ? _Card.faded : 1,
+      duration: _Card.fading,
+      child: child,
+    );
+    return _Card(
+      dim: dim,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: fade(
+                Semantics(
+                  header: true,
+                  child: Text(title, style: elarniSectionStyle(context)),
+                ),
+              ),
+            ),
+            if (onEdit != null)
+              OutlinedButton(onPressed: onEdit, child: Text(l10n.edit)),
+          ],
+        ),
+        const SizedBox(height: 6),
+        fade(
+          DefaultTextStyle.merge(
+            style: const TextStyle(fontSize: 13, height: 1.45),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: children,
             ),
           ),
-          if (onEdit != null)
-            OutlinedButton(onPressed: onEdit, child: Text(l10n.edit)),
-        ],
-      ),
-      const SizedBox(height: 6),
-      DefaultTextStyle.merge(
-        style: const TextStyle(fontSize: 13, height: 1.45),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: children,
         ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 /// A rule group: its action, then its lists and rules, each list by name.
@@ -2220,6 +2526,9 @@ class _Lane extends StatelessWidget {
         overlapsByRule.putIfAbsent(item.rule, () => item);
       }
     }
+    final seen = <String, int>{};
+    ValueKey<String> chipKey(String text) =>
+        ValueKey(_uniqueKey('routing-overview-chip:$text', seen));
     final named = <Widget>[];
     final single = <(String, String)>[];
     for (final rule in group.rules) {
@@ -2229,7 +2538,7 @@ class _Lane extends StatelessWidget {
       } else {
         named.add(
           _Chip(
-            key: ValueKey('routing-overview-chip:${rule.text}'),
+            key: chipKey(rule.text),
             label: name,
             detail: size,
             tooltip: rule.text,
@@ -2241,7 +2550,7 @@ class _Lane extends StatelessWidget {
       }
     }
     Widget chip((String, String) item) => _Chip(
-      key: ValueKey('routing-overview-chip:${item.$2}'),
+      key: chipKey(item.$2),
       label: item.$1,
       overlap: overlapsByRule[item.$2],
       overview: overview,
@@ -2527,13 +2836,18 @@ class _Tag extends StatelessWidget {
           Icon(icon, size: 12, color: foreground),
           const SizedBox(width: 4),
         ],
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: compact ? 11.5 : 12,
-            fontWeight: FontWeight.w600,
-            color: foreground,
-            height: 1.2,
+        // A name wider than its column ends in "…".
+        Flexible(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: compact ? 11.5 : 12,
+              fontWeight: FontWeight.w600,
+              color: foreground,
+              height: 1.2,
+            ),
           ),
         ),
       ],
@@ -2545,10 +2859,19 @@ class _Tag extends StatelessWidget {
 /// longest word of the rows around it allows, beside the [chips]. The tag is
 /// centred on the first row of chips.
 class _TagRow extends StatelessWidget {
-  const _TagRow({required this.tag, required this.chips});
+  const _TagRow({
+    required this.tag,
+    required this.chips,
+    this.minTag = 96,
+    this.maxTag = double.infinity,
+  });
 
   final Widget tag;
   final List<Widget> chips;
+
+  /// The tag column's least and greatest width; a tag wider than the
+  /// greatest is cut short.
+  final double minTag, maxTag;
 
   @override
   Widget build(BuildContext context) => Row(
@@ -2556,7 +2879,7 @@ class _TagRow extends StatelessWidget {
     children: [
       // Chips line up across rows; a longer word pushes them along.
       ConstrainedBox(
-        constraints: const BoxConstraints(minWidth: 96),
+        constraints: BoxConstraints(minWidth: minTag, maxWidth: maxTag),
         child: SizedBox(
           height: _chipHeight,
           child: Align(

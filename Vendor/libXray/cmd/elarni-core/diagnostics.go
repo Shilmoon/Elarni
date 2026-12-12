@@ -61,6 +61,12 @@ func recordingRequest(payload json.RawMessage) (any, error) {
 		return nil, errors.New("recording_failed")
 	}
 	switch request.Action {
+	case "status":
+		status, err := flightrecorder.Command(json.RawMessage(`{"action":"status"}`))
+		if err != nil {
+			return nil, errors.New("recording_failed")
+		}
+		return status, nil
 	case "mark":
 		// The recording core may be elevated, so the mark goes in a small file of the app's own beside it.
 		if !flightrecorder.Enabled() {

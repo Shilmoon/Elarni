@@ -227,12 +227,17 @@ struct RoutingAddSheet: View {
 struct RoutingTextSheet: View {
   @Environment(\.dismiss) private var dismiss
   let action: RuleAction
+  let initialSites: String
+  let initialIps: String
   @State var sites: String
   @State var ips: String
+  @State private var discarding = false
   let done: (String, String) -> Void
   init(action: RuleAction, sites: String, ips: String, done: @escaping (String, String) -> Void) {
-    self.action = action; _sites = State(initialValue: sites); _ips = State(initialValue: ips); self.done = done
+    self.action = action; initialSites = sites; initialIps = ips
+    _sites = State(initialValue: sites); _ips = State(initialValue: ips); self.done = done
   }
+  private var dirty: Bool { sites != initialSites || ips != initialIps }
   var body: some View {
     NavigationStack {
       AppForm {
@@ -244,9 +249,16 @@ struct RoutingTextSheet: View {
       .textInputAutocapitalization(.never).autocorrectionDisabled()
       .navigationTitle(RoutingWords.action(action)).navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { if dirty { discarding = true } else { dismiss() } } }
         ToolbarItem(placement: .confirmationAction) { Button("Done") { done(sites, ips); dismiss() }.appConfirmButton().accessibilityIdentifier("routing.text.done") }
       }
+      .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
+        Button("Discard", role: .destructive) { dismiss() }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text("Changes to \(RoutingWords.action(action)) are not saved yet.")
+      }
+      .interactiveDismissDisabled(dirty)
     }
   }
 }
@@ -283,5 +295,6 @@ struct RoutingChangesSheet: View {
     }
     .presentationDetents([.medium, .large])
     .presentationBackground(AppPalette.inset)
+    .appErrors()
   }
 }

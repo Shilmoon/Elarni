@@ -4,7 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/proxyman"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
@@ -143,5 +145,45 @@ func TestHandlerRejectsInvalidSendThroughCIDRInsteadOfDialingUnbound(t *testing.
 			_ = conn.Close()
 		}
 		t.Fatal("Handler.Dial dialed unbound despite invalid sendThrough CIDR")
+	}
+}
+
+type cancelProxy struct{}
+
+func (cancelProxy) Process(context.Context, *transport.Link, internet.Dialer) error {
+	return context.Canceled
+}
+
+type cancelTrackingWriter struct {
+	canceled int
+	closed   int
+}
+
+func (w *cancelTrackingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return nil
+}
+func (w *cancelTrackingWriter) Close() error { w.closed++; return nil }
+func (w *cancelTrackingWriter) Cancel()      { w.canceled++ }
+
+func TestHandlerCancelCallsWriterCancelOnContextCanceled(t *testing.T) {
+	h := &Handler{proxy: cancelProxy{}}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		Target: net.TCPDestination(net.LocalHostIP, 80),
+	}})
+
+	direct := &cancelTrackingWriter{}
+	reader1, _ := pipe.New()
+	h.Dispatch(ctx, &transport.Link{Reader: reader1, Writer: direct})
+	if direct.canceled != 1 || direct.closed != 0 {
+		t.Fatalf("direct writer: canceled=%d closed=%d, want 1, 0", direct.canceled, direct.closed)
+	}
+
+	wrappedInner := &cancelTrackingWriter{}
+	wrapped := &dispatcher.SizeStatWriter{Writer: wrappedInner}
+	reader2, _ := pipe.New()
+	h.Dispatch(ctx, &transport.Link{Reader: reader2, Writer: wrapped})
+	if wrappedInner.canceled != 1 || wrappedInner.closed != 0 {
+		t.Fatalf("SizeStatWriter inner: canceled=%d closed=%d, want 1, 0", wrappedInner.canceled, wrappedInner.closed)
 	}
 }

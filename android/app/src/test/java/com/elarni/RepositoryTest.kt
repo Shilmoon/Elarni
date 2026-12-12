@@ -3,7 +3,9 @@ package com.elarni
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -219,6 +221,8 @@ class RepositoryTest {
         // The apps a failure names go with its event and its issue, as they were when it failed; the next event names its own.
         val named = Repository.reported(start, "per_app_target_missing", null, null, JSONObject().put("code", "per_app_target_missing"), apps = listOf("com.a", "com.b"))
         assertEquals(listOf("com.a", "com.b"), named.eventApps)
+        val chained = Repository.reported(start, "per_app_target_chained", null, null, JSONObject().put("code", "per_app_target_chained"), apps = listOf("com.c"))
+        assertEquals(listOf("com.c"), chained.eventApps)
         assertEquals(emptyList<String>(), Repository.reported(named, "invalid_settings", null, null).eventApps)
         // An error that was no refusal stays, as does its event's code.
         val connect = Repository.succeeded(Repository.reported(start, "connection_failed", source = null, refused = null))
@@ -275,5 +279,220 @@ class RepositoryTest {
         assertEquals(20L, kept.getLong("download"))
         assertEquals(100L, kept.getLong("total"))
         assertEquals(0L, kept.getLong("expire"))
+    }
+
+    @Test fun takeApprovalClearsExpiredStaleAndMismatchedApprovalsAndPublishesClearedState() {
+        val candidate = Catalog(JSONObject())
+        val warning = obj("token" to "tok-1", "routeId" to "r1")
+        val resource = Repository.Approval("tok-1", base = 5L, expires = 100.0, candidate = candidate, warning = warning, command = "refreshRouting", args = obj("id" to "r1"))
+        val source = Repository.Approval("tok-2", base = 5L, expires = 100.0, candidate = candidate, warning = obj("token" to "tok-2", "subscriptionId" to "s1"))
+
+        fun expectExpired(current: Repository.Approval?, isResource: Boolean, token: String, revision: Long, time: Double, expectClear: Boolean) {
+            var cleared = false
+            var retired = false
+            val error = assertThrows(AppFailure::class.java) {
+                Repository.takeApproval(current, isResource, token, revision, time, clear = { cleared = true }, onExpired = { retired = true })
+            }
+            assertEquals("approval_expired", error.code)
+            assertEquals("Approval cleared", expectClear, cleared)
+            assertEquals("Assets retired on expiry", expectClear, retired)
+        }
+
+        // Absent approval
+        expectExpired(null, isResource = true, token = "tok-1", revision = 5L, time = 50.0, expectClear = false)
+        // Expired resource approval
+        expectExpired(resource, isResource = true, token = "tok-1", revision = 5L, time = 101.0, expectClear = true)
+        // Stale revision on resource approval
+        expectExpired(resource, isResource = true, token = "tok-1", revision = 6L, time = 50.0, expectClear = true)
+        // Token mismatch on resource approval
+        expectExpired(resource, isResource = true, token = "wrong", revision = 5L, time = 50.0, expectClear = true)
+        // Wrong mode (subscription token passed to approveResource)
+        expectExpired(source, isResource = true, token = "tok-2", revision = 5L, time = 50.0, expectClear = true)
+        // Expired subscription approval
+        expectExpired(source, isResource = false, token = "tok-2", revision = 5L, time = 101.0, expectClear = true)
+        // Token mismatch on subscription approval
+        expectExpired(source, isResource = false, token = "wrong", revision = 5L, time = 50.0, expectClear = true)
+        // Wrong mode (resource token passed to approveSource)
+        expectExpired(resource, isResource = false, token = "tok-1", revision = 5L, time = 50.0, expectClear = true)
+
+        // Subscription approvals survive revision increments (D-2) and still clear before running the fetch.
+        var cleared = false
+        var retired = false
+        val takenSource = Repository.takeApproval(source, isResource = false, token = "tok-2", revision = 99L, time = 50.0, clear = { cleared = true }, onExpired = { retired = true })
+        assertEquals("tok-2", takenSource.token)
+        assertTrue(cleared)
+        assertFalse(retired)
+
+        // Valid resource approval clears before running the fetch (so a subsequent fetch failure leaves approval = null).
+        cleared = false; retired = false
+        val takenResource = Repository.takeApproval(resource, isResource = true, token = "tok-1", revision = 5L, time = 100.0, clear = { cleared = true }, onExpired = { retired = true })
+        assertEquals("tok-1", takenResource.token)
+        assertTrue(cleared)
+        assertFalse(retired)
+
+        // publish() detects approval clearing so state.approval updates to null even on exception.
+        val openSig = Repository.publishSignature(false, 1L, warning, "disabled", false, "disconnected", null, null)
+        val clearedSig = Repository.publishSignature(false, 1L, null, "disabled", false, "disconnected", null, null)
+        assertNotEquals(openSig, clearedSig)
+    }
+
+    @Test fun routingRefreshRefreshesBothManagedListsAndGeofilesAndResumesAcrossApprovals() {
+        val catalog = Catalog(JSONObject())
+        val events = mutableListOf<String>()
+
+        // Both managed lists and geofiles refresh when managed sources are present.
+        assertNull(Repository.runRoutingRefresh(
+            hasManaged = true,
+            args = obj("id" to "r1"),
+            refreshManaged = { events += "managed" },
+            refreshGeofiles = { events += "geofiles" },
+        ))
+        assertEquals(listOf("managed", "geofiles"), events)
+
+        // Without managed sources, only geofiles refresh.
+        events.clear()
+        assertNull(Repository.runRoutingRefresh(
+            hasManaged = false,
+            args = obj("id" to "r1"),
+            refreshManaged = { events += "managed" },
+            refreshGeofiles = { events += "geofiles" },
+        ))
+        assertEquals(listOf("geofiles"), events)
+
+        // Multi-hop approval: managed list requires approval, then geoip requires approval, then geosite requires approval.
+        events.clear()
+        var managedApprovalsLeft = 1
+        var geoApprovalsLeft = 2
+        var args = obj("id" to "r1")
+        var hops = 0
+        while (true) {
+            val pause = Repository.runRoutingRefresh(
+                hasManaged = true,
+                args = args,
+                refreshManaged = {
+                    events += "managed"
+                    if (managedApprovalsLeft-- > 0) throw ResourceReview(catalog, "r1", "https://lists.example/a.txt", obj("destinations" to org.json.JSONArray()))
+                },
+                refreshGeofiles = {
+                    events += "geofiles"
+                    if (geoApprovalsLeft-- > 0) throw ResourceReview(catalog, "r1", "https://geo.example/$geoApprovalsLeft.dat", obj("destinations" to org.json.JSONArray()))
+                },
+            ) ?: break
+            hops++
+            if (hops == 1) {
+                assertFalse("Managed approval pause must retry managed on resume", pause.resumeArgs.optBoolean("managedDone"))
+            } else {
+                assertTrue("Geofile approval pause must skip already-completed managed refresh on resume", pause.resumeArgs.optBoolean("managedDone"))
+            }
+            args = pause.resumeArgs
+        }
+        assertEquals(3, hops)
+        // Managed runs twice (initial challenge + approved completion), then is skipped while geoip and geosite approvals finish.
+        assertEquals(listOf("managed", "managed", "geofiles", "geofiles", "geofiles"), events)
+    }
+
+    @Test fun nameValidationSanitizesNewlinesAndRejectsBlankControlAndOversizedValues() {
+        assertEquals("Line one Line two Line three Line four", Repository.singleLineName("Line one\nLine two\r\nLine three\rLine four"))
+        assertEquals("empty", Repository.nameProblem(""))
+        assertEquals("empty", Repository.nameProblem("   "))
+        assertEquals("control", Repository.nameProblem("Bad\tName"))
+        assertEquals("control", Repository.nameProblem("Bad\nName"))
+        assertEquals("control", Repository.nameProblem("Bad\u0000Name"))
+        assertNull(Repository.nameProblem("x".repeat(1024)))
+        assertEquals("too_long", Repository.nameProblem("x".repeat(1025)))
+        assertNull(Repository.nameProblem("  Frankfurt #1  "))
+    }
+
+    @Test fun keepsRunningAfterPerAppTargetMissingOrChainedUnlessLockdownChanged() {
+        for (code in listOf("per_app_target_missing", "per_app_target_chained")) {
+            assertTrue(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = null))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = false, lockdownChange = null))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = true))
+            assertFalse(code, Repository.keepsRunningAfter(code, running = true, lockdownChange = false))
+        }
+        assertFalse(Repository.keepsRunningAfter("connection_failed", running = true, lockdownChange = null))
+        assertTrue("per_app_target_chained" in Repository.perAppTargetErrors)
+    }
+
+    @Test fun reimportingExistingSubscriptionAndScheduledRefreshSurfaceChainedTargetsOnce() {
+        fun cat(chained: Boolean) = Catalog(obj(
+            "selectedNodeId" to "sel",
+            "settings" to obj("perAppMode" to "bypass", "perAppProcesses" to org.json.JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:t")),
+            "subscriptions" to org.json.JSONArray(listOf(obj("id" to "sub", "url" to "https://example.com/sub", "nodes" to org.json.JSONArray(listOf(
+                obj("id" to "sel", "format" to "xrayProfile", "config" to obj("outbounds" to org.json.JSONArray(listOf(obj("protocol" to "vless"))))),
+                obj("id" to "t", "format" to "xrayProfile", "config" to obj("outbounds" to org.json.JSONArray(listOf(obj("protocol" to "vless").apply { if (chained) put("streamSettings", obj("sockopt" to obj("dialerProxy" to "hop"))) })))),
+            ))))),
+        ))
+        val before = cat(false); val after = cat(true)
+        // Deleting the active subscription clears selection and must NOT evaluate compileBlocked (next).
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = false, hasSelection = false) { error("must short-circuit") })
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = false) { error("must short-circuit") })
+        // Exercise Repository.importSubscription in both connected and disconnected states.
+        for (connected in listOf(true, false)) {
+            var restarted = false; var publishedExisting = false
+            val (published, warning) = Repository.importSubscription(
+                before.copy(), "https://example.com/sub",
+                normalize = { obj("kind" to "subscription", "text" to it) },
+                decodeRouting = { null },
+                publishExisting = { subId ->
+                    assertEquals("sub", subId); publishedExisting = true
+                    if (connected && !Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = true) { true }) restarted = true
+                    Repository.annotateRefresh(obj("saved" to true), before, after)
+                },
+                refreshNew = { error("existing URL must route through publishExisting") },
+            )
+            assertTrue(publishedExisting); assertFalse(restarted); assertNull(warning)
+            assertEquals(listOf("com.a"), published!!.strings("perAppTargetsChained"))
+        }
+        assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).has("perAppTargetsChained"))
+        var state = AppState(catalog = before.data); var current = before
+        Repository.runScheduledRefreshes(before.sources, isDue = { false }, refresh = { error("not due") }) { error("unexpected") }
+        assertEquals(0L, state.event)
+        fun runDue() = Repository.runScheduledRefreshes(before.sources, isDue = { true }, refresh = { val p = current; current = after; Repository.annotateRefresh(obj("saved" to true), p, current) }) { n ->
+            state = Repository.reported(state, n.code, null, null, apps = n.apps)
+        }
+        runDue()
+        assertEquals(1L, state.event); assertEquals("per_app_target_server_chained", state.error); assertEquals(listOf("com.a"), state.eventApps)
+        assertTrue("per_app_target_server_chained" in Repository.notices)
+        assertEquals("per_app_target_server_chained", Repository.eventMessage(state, opened = state.event))
+        assertNull(Repository.eventMessage(state.copy(error = null), opened = state.event))
+        runDue(); assertEquals(1L, state.event)
+    }
+    @Test fun perAppTargetUnresolvedIsAOneShotNoticeWithLocalizedResource() {
+        assertTrue("Localized string resource must exist", R.string.per_app_target_unresolved != 0)
+        val start = AppState(catalog = JSONObject(), connection = "connected")
+        val reported = Repository.reportedPerAppTargetUnresolved(start, JSONObject().put("code", "per_app_target_unresolved"))
+        assertTrue(reported.perAppTargetUnresolvedPending && reported.perAppTargetUnresolvedEvent == 1L)
+        assertEquals("per_app_target_unresolved", reported.issues.first().getString("code"))
+        assertTrue("A succeeding command keeps the pending notice", Repository.succeeded(reported).perAppTargetUnresolvedPending)
+        assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(reported, lastShown = 0L))
+        assertNull("Rotation after display started does not re-show it", Repository.perAppTargetUnresolvedMessage(reported, lastShown = reported.perAppTargetUnresolvedEvent))
+        val consumed = Repository.clearedPerAppTargetUnresolved(reported, reported.perAppTargetUnresolvedEvent)
+        assertFalse(consumed.perAppTargetUnresolvedPending)
+        assertNull("Cleared once shown so reopening Elarni does not show it again", Repository.perAppTargetUnresolvedMessage(consumed, lastShown = 0L))
+        val newer = Repository.reportedPerAppTargetUnresolved(reported, JSONObject().put("code", "per_app_target_unresolved"))
+        assertTrue("Stale consume must not clear a newer notice", Repository.clearedPerAppTargetUnresolved(newer, reported.perAppTargetUnresolvedEvent).perAppTargetUnresolvedPending)
+        assertFalse("Unconditional clear drops the pending notice", Repository.clearedPerAppTargetUnresolved(newer).perAppTargetUnresolvedPending)
+        assertTrue(Repository.keepsUnresolvedNotice("connected") && Repository.keepsUnresolvedNotice("connecting"))
+        for (ended in listOf("disconnecting", "disconnected", "paused", "failed")) assertFalse(ended, Repository.keepsUnresolvedNotice(ended))
+    }
+    @Test fun perAppTargetUnresolvedSurvivesLockdownRebuildEventAndNeitherOverwritesTheOther() {
+        val start = AppState(catalog = JSONObject(), connection = "connected")
+        for (lockdownCode in listOf("per_app_lockdown_on", "per_app_lockdown_off", "per_app_none_installed")) {
+            val afterStart = Repository.reportedPerAppTargetUnresolved(start, JSONObject().put("code", "per_app_target_unresolved"))
+            val afterLockdown = Repository.reported(afterStart, lockdownCode, null, null, JSONObject().put("code", lockdownCode))
+            assertEquals(lockdownCode, Repository.eventMessage(afterLockdown, opened = start.event))
+            assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(afterLockdown, lastShown = 0L))
+            assertEquals(listOf(lockdownCode, "per_app_target_unresolved"), afterLockdown.issues.take(2).map { it.getString("code") })
+            val afterUnresolvedShown = Repository.clearedPerAppTargetUnresolved(afterLockdown, afterLockdown.perAppTargetUnresolvedEvent)
+            assertEquals(lockdownCode, afterUnresolvedShown.error)
+            assertNull(Repository.perAppTargetUnresolvedMessage(afterUnresolvedShown, lastShown = 0L))
+            assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(afterLockdown.copy(error = null), lastShown = 0L))
+            if (lockdownCode == "per_app_lockdown_on") {
+                val repeated = Repository.reportedPerAppTargetUnresolved(afterUnresolvedShown, JSONObject().put("code", "per_app_target_unresolved"))
+                assertEquals("per_app_lockdown_on", repeated.error)
+                assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(repeated, lastShown = afterLockdown.perAppTargetUnresolvedEvent))
+            }
+        }
     }
 }

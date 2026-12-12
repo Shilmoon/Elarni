@@ -325,4 +325,47 @@ void main() {
       expect(catalog.subscriptionRefreshDue({'id': 'local'}), isFalse);
     },
   );
+
+  test('editing managed source URL clears approval_required error', () async {
+    final now = DateTime.fromMillisecondsSinceEpoch(100000 * 1000);
+    CatalogMap profile(String url) => {
+      'Name': 'R',
+      'ManagedSources': [
+        {'id': 'm1', 'url': url, 'destination': 'proxy', 'matchMode': 'exact'},
+      ],
+    };
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (_, _) async => {
+        'warning': {
+          'riskCodes': ['privateTarget'],
+        },
+      },
+      (operation, payload) => switch (operation) {
+        'decodeRouting' => {
+          'import': {
+            'action': 'add',
+            'profile': profile(payload['content']! as String),
+          },
+        },
+        'mergeManagedRouting' => {
+          'routeModel': {'lists': payload['lists']},
+        },
+        _ => throw StateError(operation),
+      },
+      clock: () => now,
+    );
+    final id = catalog.importRouting('https://a.example/list')!;
+    expect(await catalog.refreshManaged(id), 'approval_required');
+    expect(catalog.route(id)['managedError'], 'approval_required');
+    expect(catalog.route(id)['managedApprovalRequired'], ['https://a.example/list']);
+    expect(catalog.route(id)['nextManagedRefreshAt'], catalog.now + 60);
+    catalog.importRouting('https://a.example/list', update: id);
+    expect(catalog.route(id)['managedError'], 'approval_required');
+    expect(catalog.route(id)['managedApprovalRequired'], ['https://a.example/list']);
+    catalog.importRouting('https://b.example/list', update: id);
+    expect(catalog.route(id)['managedError'], isNull);
+    expect(catalog.route(id)['managedFailures'], 0);
+    expect(catalog.route(id)['managedApprovalRequired'], isEmpty);
+  });
 }

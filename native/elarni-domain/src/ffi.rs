@@ -472,6 +472,26 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 None => (ELARNI_STATUS_PARSE_ERROR, json!({"code":"invalidBase64"})),
             }
         }
+        "normalizeClientInput" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Payload {
+                text: String,
+            }
+            let Ok(payload) = serde_json::from_value::<Payload>(envelope.payload) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code":"invalidPayload"}),
+                );
+            };
+            match crate::client_input::normalize_client_input(&payload.text) {
+                Ok(normalized) => (ELARNI_STATUS_OK, json!(normalized)),
+                Err(error) => (
+                    ELARNI_STATUS_PARSE_ERROR,
+                    json!({"code":"invalidClientInput", "error": error.to_string()}),
+                ),
+            }
+        }
         // Routing explanations (routing_explain.rs documents each request and response).
         "routingOverview" => {
             let Ok(payload) =

@@ -1062,6 +1062,67 @@ struct CoreChecks {
         "per-app routing off still sent targets")
     }
 
+    try check("perAppOnlyEndpoint matches Dart semantics for per-app-only outbounds") {
+      func path(_ index: Int) -> String { "/outbounds/\(index)/settings/vnext/0/address" }
+      for prefix in ["elarni-", "elarni1-"] {
+        let own = prefix == "elarni-" ? "provider-app" : "elarni-app-0"
+        let compiled: [String: Any] = [
+          "outbounds": [
+            ["tag": "proxy", "protocol": "vless"],
+            ["tag": own, "protocol": "vless"],
+            ["tag": "\(prefix)direct", "protocol": "freedom"],
+            ["tag": "\(prefix)app-0", "protocol": "vless"],
+            ["tag": "\(prefix)app-1", "protocol": "socks"],
+            ["tag": "elarni-failover-1", "protocol": "vless"],
+          ],
+          "routing": [
+            "rules": [
+              ["ruleTag": "elarni-per-app-listed-0", "outboundTag": "\(prefix)app-0"],
+              ["ruleTag": "elarni-per-app-listed-1", "outboundTag": "\(prefix)direct"],
+              ["ruleTag": "provider-rule", "outboundTag": own],
+              ["outboundTag": "proxy"],
+            ],
+          ],
+        ]
+        try expect(PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: [path(3)]), "\(prefix) per-app outbound")
+        try expect(PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: [path(0), path(3)]), "\(prefix) mixed with main")
+        try expect(!PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: [path(0), path(1), path(2), path(4), path(5)]),
+                   "\(prefix) main, stand-in, and unreferenced outbounds ignored")
+        try expect(!PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: []), "\(prefix) empty paths")
+        try expect(!PreparedXray.perAppOnlyEndpoint(config: compiled, unavailablePaths: ["/outbounds/99/address", "/inbounds/3/address", "host"]),
+                   "\(prefix) out-of-range or non-outbound paths")
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: compiled), as: UTF8.self)
+        try expect(PreparedXray.perAppOnlyEndpoint(configJSON: json, unavailablePaths: [path(3)]), "\(prefix) configJSON helper")
+        try expect(!PreparedXray.perAppOnlyEndpoint(configJSON: json, unavailablePaths: [path(5)]), "\(prefix) configJSON ignores stand-in")
+      }
+      let hashed: [String: Any] = [
+        "outbounds": [
+          ["tag": "proxy", "protocol": "vless"],
+          ["tag": "elarni-app-9f86d081884c7d65", "protocol": "vless"],
+          ["tag": "elarni2-app-9f86d081884c7d65-1", "protocol": "vless"],
+          ["tag": "elarni-app-gateway", "protocol": "vless"],
+          ["tag": "elarni-app-4e07408562bedb8b", "protocol": "vless"],
+        ],
+        "routing": [
+          "rules": [
+            ["ruleTag": "elarni-per-app-listed-0", "outboundTag": "elarni-app-9f86d081884c7d65"],
+            ["ruleTag": "elarni-per-app-listed-1", "outboundTag": "elarni2-app-9f86d081884c7d65-1"],
+            ["ruleTag": "elarni-per-app-listed-2", "outboundTag": "elarni-app-gateway"],
+            ["ruleTag": "provider-rule", "outboundTag": "elarni-app-4e07408562bedb8b"],
+          ],
+        ],
+      ]
+      try expect(PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(1)]), "16-hex per-app tag")
+      try expect(PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(2)]), "16-hex suffixed per-app tag")
+      try expect(!PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(3)]), "non-hex tag ignored")
+      try expect(!PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(4)]), "provider-rule tag ignored")
+      try expect(!PreparedXray.perAppOnlyEndpoint(config: hashed, unavailablePaths: [path(0)]), "main outbound ignored")
+      let defaultPrepared = PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      let unresolvedPrepared = PreparedXray(config: "", addresses: [], memoryLimitBytes: 0, perAppTargetUnresolved: true)
+      try expect(!defaultPrepared.perAppTargetUnresolved && unresolvedPrepared.perAppTargetUnresolved,
+                 "PreparedXray defaults perAppTargetUnresolved to false and carries true when set")
+    }
+
     try check("desktop memory policy migrates old plans without forcing zero-byte GC") {
       try expect(TunnelRuntimeSettings.defaults.memoryLimitMB == 0, "desktop default must be automatic")
       for limit in [0, 40, 45, 50] {
@@ -1151,6 +1212,21 @@ struct CoreChecks {
       let incompatible = try plan(["dnsServers": ["2001:2::1"]], settings: ["includedRoutes": ["10.0.0.0/8"]])
       try rejects { try incompatible.validate() }
       try rejects { _ = try TunnelSettingsFactory.make(plan: incompatible, excludedEndpointAddresses: ["203.0.113.1"]) }
+      // Post-exclusion IPv6 detection: excluding the only IPv6 include disables IPv6 routes, FakeDNS, and DNS.
+      let splitIncluded = ["10.0.0.0/8", "2001:db8::/32"]
+      let splitExcluded = ["2001:db8::/32"]
+      try expect(!TunnelSettingsFactory.routesIPv6(includedRoutes: splitIncluded, excludedRoutes: splitExcluded), "excluded IPv6 route still claimed IPv6")
+      try expect(TunnelSettingsFactory.dnsServers(includedRoutes: splitIncluded, excludedRoutes: splitExcluded) == ["198.18.0.1"], "excluded IPv6 route advertised IPv6 DNS")
+      try expect(TunnelSettingsFactory.routed(splitIncluded, excluded: splitExcluded) == ["10.0.0.0/8", "2001:db8::/32", "198.18.0.0/15"], "excluded IPv6 route added IPv6 FakeDNS/DNS")
+      let split = try TunnelSettingsFactory.make(
+        plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: ["includedRoutes": splitIncluded, "excludedRoutes": splitExcluded]),
+        excludedEndpointAddresses: ["203.0.113.1"]
+      )
+      try expect(split.ipv6Settings == nil && split.dnsSettings?.servers == ["198.18.0.1"], "split route installed IPv6 settings or DNS")
+      try expect(split.ipv4Settings?.includedRoutes?.map(\.destinationAddress) == ["10.0.0.0", "198.18.0.0"], "split route IPv4 includes")
+      let splitV6DNSOnly = try plan(["dnsServers": ["2001:2::1"]], settings: ["includedRoutes": splitIncluded, "excludedRoutes": splitExcluded])
+      try rejects { try splitV6DNSOnly.validate() }
+      try rejects { _ = try TunnelSettingsFactory.make(plan: splitV6DNSOnly, excludedEndpointAddresses: ["203.0.113.1"]) }
       // User exclusions overlapping tunnel DNS or FakeDNS are subtracted so they cannot carve out required ranges.
       let carving = try TunnelSettingsFactory.make(
         plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: [
@@ -1166,6 +1242,17 @@ struct CoreChecks {
       try expect(!carvedV6.contains { $0.destinationAddress == "fc00::" && $0.destinationNetworkPrefixLength.intValue <= 18 }, "IPv6 exclusion carved out FakeDNS")
       try expect(!carvedV6.contains { $0.destinationAddress == "2001:2::" && $0.destinationNetworkPrefixLength.intValue <= 48 }, "IPv6 exclusion carved out IPv6 DNS")
       try expect(carvedV6.contains { $0.destinationAddress == "fd00::" && $0.destinationNetworkPrefixLength.intValue == 8 }, "non-overlapping ULA remainder lost")
+      // Included routes completely covered by excludedRoutes must be rejected; partial cover succeeds.
+      for (included, excluded) in [
+        (["10.0.0.0/8"], ["10.0.0.0/8"]),
+        (["10.0.0.0/8"], ["10.0.0.0/9", "10.128.0.0/9"]),
+        (["0.0.0.0/0", "::/0"], ["0.0.0.0/0", "::/0"]),
+      ] {
+        try expect(!TunnelSettingsFactory.hasEffectiveUserRoutes(included: included, excluded: excluded), "completely covered routes reported effective")
+        let covered = try plan(settings: ["includedRoutes": included, "excludedRoutes": excluded])
+        try rejects { _ = try TunnelSettingsFactory.make(plan: covered, excludedEndpointAddresses: ["203.0.113.1"]) }
+      }
+      try expect(TunnelSettingsFactory.hasEffectiveUserRoutes(included: ["10.0.0.0/8"], excluded: ["10.0.0.0/9"]), "partial cover rejected")
       for family in ["ipv4", "ipv6"] {
         let one = try TunnelSettingsFactory.make(plan: plan(settings: ["preferredIP": family]), excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"])
         try expect(one.ipv4Settings != nil && one.ipv6Settings != nil, "preferred family still routes both families")

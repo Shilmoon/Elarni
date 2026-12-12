@@ -145,6 +145,12 @@ func (m *SessionManager) Remove(locked bool, id uint16) {
 }
 
 func (m *SessionManager) Get(id uint16) (*Session, bool) {
+	s, _ := m.lookup(id)
+	return s, s != nil
+}
+
+// An ending session still counts toward retirement but must not accept more data.
+func (m *SessionManager) lookup(id uint16) (s *Session, ending bool) {
 	m.RLock()
 	defer m.RUnlock()
 
@@ -152,8 +158,8 @@ func (m *SessionManager) Get(id uint16) (*Session, bool) {
 		return nil, false
 	}
 
-	s, found := m.sessions[id]
-	return s, found
+	s = m.sessions[id]
+	return s, s != nil && s.closed
 }
 
 func (m *SessionManager) CloseIfNoSessionAndIdle(checkSize int, checkCount int) bool {
@@ -174,21 +180,37 @@ func (m *SessionManager) CloseIfNoSessionAndIdle(checkSize int, checkCount int) 
 	return true
 }
 
+func (m *SessionManager) takeOpenStreamsLocked() []*Session {
+	streams := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		if !s.closed {
+			s.closed = true
+			if s.XUDP != nil {
+				// Keep XUDP detach serialized under m.Lock() so a concurrent replacement
+				// carrier calling x.Mux.Close(false) cannot reuse x before Status is updated.
+				s.finishXUDPEnd()
+				continue
+			}
+			streams = append(streams, s)
+		}
+	}
+	m.sessions = nil
+	return streams
+}
+
 func (m *SessionManager) Close() error {
 	m.Lock()
-	defer m.Unlock()
-
 	if m.closed {
+		m.Unlock()
 		return nil
 	}
-
 	m.closed = true
+	streams := m.takeOpenStreamsLocked()
+	m.Unlock()
 
-	for _, s := range m.sessions {
-		s.Close(true)
+	for _, s := range streams {
+		s.finishStreamEnd(false)
 	}
-
-	m.sessions = nil
 	return nil
 }
 
@@ -196,19 +218,17 @@ func (m *SessionManager) Close() error {
 // their outputs are interrupted rather than closed as replies that ended.
 func (m *SessionManager) Interrupt() {
 	m.Lock()
-	defer m.Unlock()
-
 	if m.closed {
+		m.Unlock()
 		return
 	}
-
 	m.closed = true
+	streams := m.takeOpenStreamsLocked()
+	m.Unlock()
 
-	for _, s := range m.sessions {
-		s.end(true, true)
+	for _, s := range streams {
+		s.finishStreamEnd(true)
 	}
-
-	m.sessions = nil
 }
 
 // Session represents a client connection in a Mux connection.
@@ -225,56 +245,105 @@ type Session struct {
 
 // Close closes all resources associated with this session.
 func (s *Session) Close(locked bool) error {
-	return s.end(locked, false)
+	s.end(locked, false, false)
+	return nil
 }
 
 // Interrupt ends a session whose carrier failed (Elarni): its output is interrupted, not closed.
 func (s *Session) Interrupt(locked bool) {
-	s.end(locked, true)
+	s.end(locked, true, false)
 }
 
-func (s *Session) end(locked, interrupted bool) error {
+// drainingWriter is an output whose Close or Interrupt waits for what it queued to reach the app (Elarni:
+// proxy/tun's async TCPWriter on Windows, behind an app whose receive window is closed);
+// dispatcher.SizeStatWriter passes it on.
+type drainingWriter interface {
+	Draining() bool
+}
+
+// endOffReader ends s for a frame that the carrier's reader read (Elarni). A stream whose output still
+// drains ends that output on a goroutine of its own, so that the reader shared by the carrier's sessions
+// goes on to its next frame; the output still ends before s.done wakes the dispatch waiter, and s leaves
+// the manager after both. Other sessions end as in end.
+func (s *Session) endOffReader(interrupted bool) {
+	s.end(false, interrupted, true)
+}
+
+func (s *Session) end(locked, interrupted, offReader bool) {
 	if !locked {
 		s.parent.Lock()
-		defer s.parent.Unlock()
 	}
-	locked = true
 	if s.closed {
-		return nil
+		if !locked {
+			s.parent.Unlock()
+		}
+		return
 	}
 	s.closed = true
-	if s.XUDP == nil {
-		common.Interrupt(s.input)
-		if interrupted {
-			common.Interrupt(s.output)
-		} else {
-			common.Close(s.output)
+	if s.XUDP != nil {
+		// Keep XUDP detach serialized under its original session-manager lock.
+		s.finishXUDPEnd()
+		s.parent.Remove(true, s.ID)
+		if !locked {
+			s.parent.Unlock()
 		}
-		// Elarni: the output ends before the dispatch waiter wakes; woken first, the inbound would close the
-		// app's socket with a FIN before an interrupted output could reset it.
-		if s.done != nil {
-			s.done.Close()
-		}
-	} else {
-		if s.done != nil {
-			s.done.Close()
-		}
-		// Stop existing handle(), then trigger writer.Close().
-		// Note that s.output may be dispatcher.SizeStatWriter.
-		s.input.(*pipe.Reader).ReturnAnError(io.EOF)
-		runtime.Gosched()
-		// If the error set by ReturnAnError still exists, clear it.
-		s.input.(*pipe.Reader).Recover()
-		XUDPManager.Lock()
-		if s.XUDP.Status == Active {
-			s.XUDP.Expire = time.Now().Add(time.Minute)
-			s.XUDP.Status = Expiring
-			errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
-		}
-		XUDPManager.Unlock()
+		return
 	}
+	if !locked {
+		// Release the manager lock before closing s.output (which may drain an async TUN
+		// writer), while keeping output completion ordered before s.done wakes the waiter
+		// and before removing the session from the manager.
+		s.parent.Unlock()
+	}
+	if offReader {
+		if d, ok := s.output.(drainingWriter); ok && d.Draining() {
+			common.Interrupt(s.input)
+			go func() {
+				s.endOutput(interrupted)
+				s.parent.Remove(false, s.ID)
+			}()
+			return
+		}
+	}
+	s.finishStreamEnd(interrupted)
 	s.parent.Remove(locked, s.ID)
-	return nil
+}
+
+func (s *Session) finishStreamEnd(interrupted bool) {
+	common.Interrupt(s.input)
+	s.endOutput(interrupted)
+}
+
+func (s *Session) endOutput(interrupted bool) {
+	if interrupted {
+		common.Interrupt(s.output)
+	} else {
+		common.Close(s.output)
+	}
+	// Elarni: the output ends before the dispatch waiter wakes; woken first, the inbound would close the
+	// app's socket with a FIN before an interrupted output could reset it.
+	if s.done != nil {
+		s.done.Close()
+	}
+}
+
+func (s *Session) finishXUDPEnd() {
+	if s.done != nil {
+		s.done.Close()
+	}
+	// Stop existing handle(), then trigger writer.Close().
+	// Note that s.output may be dispatcher.SizeStatWriter.
+	s.input.(*pipe.Reader).ReturnAnError(io.EOF)
+	runtime.Gosched()
+	// If the error set by ReturnAnError still exists, clear it.
+	s.input.(*pipe.Reader).Recover()
+	XUDPManager.Lock()
+	if s.XUDP.Status == Active {
+		s.XUDP.Expire = time.Now().Add(time.Minute)
+		s.XUDP.Status = Expiring
+		errors.LogDebug(context.Background(), "XUDP put ", s.XUDP.GlobalID)
+	}
+	XUDPManager.Unlock()
 }
 
 // NewReader creates a buf.Reader based on the transfer type of this Session.

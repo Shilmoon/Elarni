@@ -213,11 +213,33 @@ extension _HomeEditors on _ElarniHomeState {
     _troubleshootRefresh = null;
   }
 
-  Future<void> _commitEditor(
+  Widget _dialogError(BuildContext context, String error) => Padding(
+    padding: const EdgeInsets.only(top: 12),
+    child: Semantics(
+      liveRegion: true,
+      child: Text(
+        error,
+        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+          color: Theme.of(context).colorScheme.error,
+          height: 1.4,
+        ),
+      ),
+    ),
+  );
+
+  /// Moves the latest page-level failure message into an open dialog so it is
+  /// visible above the modal barrier and leaves no stale banner after Cancel.
+  String? _takeDialogError() {
+    final failure = _message;
+    if (failure != null && mounted) _set(() => _message = null);
+    return failure;
+  }
+
+  Future<bool?> _commitEditor(
     BuildContext dialogContext,
     Future<bool> Function() save,
   ) async {
-    if (_busy) return;
+    if (_busy) return null;
     final route = ModalRoute.of(dialogContext);
     final bool saved;
     _editorSaving.value = true;
@@ -229,6 +251,7 @@ extension _HomeEditors on _ElarniHomeState {
     if (saved && dialogContext.mounted && route?.isCurrent == true) {
       Navigator.pop(dialogContext);
     }
+    return saved;
   }
 
   Future<void> _editListenerPorts() async {
@@ -715,12 +738,13 @@ extension _HomeEditors on _ElarniHomeState {
       text: _settings.trustedWiFiNetworks.join('\n'),
     );
     String? error;
-    final names = await _showEditorDialog<List<String>>(
+    await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           constraints: const BoxConstraints(minWidth: 280, maxWidth: 508),
           title: Text(l10n.trustedWifiNetworks),
+          scrollable: true,
           content: SizedBox(
             width: 460,
             child: Semantics(
@@ -732,29 +756,35 @@ extension _HomeEditors on _ElarniHomeState {
                 decoration: InputDecoration(
                   hintText: l10n.oneNetworkPerLine,
                   errorText: error,
+                  errorMaxLines: 4,
                 ),
               ),
             ),
           ),
           actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(l10n.cancel),
-            ),
+            _EditorCancelButton(saving: _editorSaving),
             FilledButton(
-              onPressed: () {
+              onPressed: () async {
+                if (_busy) return;
                 final names = controller.text
                     .split('\n')
                     .map((line) => line.trim())
                     .where((line) => line.isNotEmpty)
                     .toSet()
                     .toList(growable: false);
-                if (_settings
-                    .copyWith(trustedWiFiNetworks: names)
-                    .validTrustedWiFi) {
-                  Navigator.pop(context, names);
-                } else {
+                final next = _settings.copyWith(trustedWiFiNetworks: names);
+                if (!next.validTrustedWiFi) {
                   update(() => error = l10n.trustedWifiRules);
+                  return;
+                }
+                if (error != null) update(() => error = null);
+                final saved = await _commitEditor(
+                  context,
+                  () => _saveSettings(next),
+                );
+                if (saved == false && context.mounted) {
+                  final failure = _takeDialogError();
+                  if (failure != null) update(() => error = failure);
                 }
               },
               child: Text(l10n.save),
@@ -764,9 +794,6 @@ extension _HomeEditors on _ElarniHomeState {
       ),
     );
     controller.dispose();
-    if (!mounted || _busy) return;
-    if (names != null)
-      await _saveSettings(_settings.copyWith(trustedWiFiNetworks: names));
   }
 
   Future<void> _catalogBackup({required bool restore}) async {
@@ -1058,55 +1085,78 @@ extension _HomeEditors on _ElarniHomeState {
     String text,
     List<Widget> content, {
     Uint8List? png,
-  }) => showDialog<void>(
-    context: context,
-    builder: (context) {
-      Future<void> save(String kind, Uint8List bytes) async {
-        if (await _saveFile(kind, bytes) && context.mounted)
-          Navigator.pop(context);
-      }
+  }) {
+    String? error;
+    return showDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) {
+          Future<void> save(String kind, Uint8List bytes) async {
+            if (error != null) update(() => error = null);
+            if (await _saveFile(kind, bytes)) {
+              if (context.mounted) Navigator.pop(context);
+            } else if (context.mounted) {
+              final failure = _takeDialogError();
+              if (failure != null) update(() => error = failure);
+            }
+          }
 
-      return AlertDialog(
-        title: Text(title),
-        scrollable: true,
-        // The four actions stay on one row: they are wider than the QR code and the 480 limit.
-        constraints: const BoxConstraints(minWidth: 280),
-        content: SizedBox(
-          width: 384,
-          child: Column(mainAxisSize: MainAxisSize.min, children: content),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(l10n.close),
-          ),
-          OutlinedButton(
-            key: const Key('shared-save-text'),
-            onPressed: () => save('text', utf8.encode(text)),
-            child: Text(l10n.saveToFile),
-          ),
-          if (png != null)
-            OutlinedButton(
-              key: const Key('shared-save-qr'),
-              onPressed: () => save('png', png),
-              child: Text(l10n.saveQrImage),
+          return AlertDialog(
+            title: Text(title),
+            scrollable: true,
+            // The four actions stay on one row: they are wider than the QR code and the 480 limit.
+            constraints: const BoxConstraints(minWidth: 280),
+            content: SizedBox(
+              width: 384,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ...content,
+                  if (error != null)
+                    Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: _dialogError(context, error!),
+                    ),
+                ],
+              ),
             ),
-          FilledButton(
-            onPressed: () async {
-              try {
-                await Clipboard.setData(ClipboardData(text: text));
-                if (context.mounted) Navigator.pop(context);
-                if (mounted) _set(() => _message = null);
-              } on Object {
-                if (mounted) _set(() => _message = l10n.copyDetailsFailed);
-              }
-            },
-            child: Text(l10n.copy),
-          ),
-        ],
-      );
-    },
-  );
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: Text(l10n.close),
+              ),
+              OutlinedButton(
+                key: const Key('shared-save-text'),
+                onPressed: () => save('text', utf8.encode(text)),
+                child: Text(l10n.saveToFile),
+              ),
+              if (png != null)
+                OutlinedButton(
+                  key: const Key('shared-save-qr'),
+                  onPressed: () => save('png', png),
+                  child: Text(l10n.saveQrImage),
+                ),
+              FilledButton(
+                onPressed: () async {
+                  if (error != null) update(() => error = null);
+                  try {
+                    await Clipboard.setData(ClipboardData(text: text));
+                    if (context.mounted) Navigator.pop(context);
+                    if (mounted) _set(() => _message = null);
+                  } on Object {
+                    if (context.mounted) {
+                      update(() => error = l10n.copyDetailsFailed);
+                    }
+                  }
+                },
+                child: Text(l10n.copy),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
 
   /// Opens Flutter's license page, with the notices desktop packages ship.
   void _openLicenses() {
@@ -1535,38 +1585,55 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _renameSubscription(SubscriptionGroup group) async {
     final controller = TextEditingController(text: group.name);
+    String? error;
     await _showEditorDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.renameSubscription),
-        content: SizedBox(
-          width: 360,
-          child: ElarniField(
-            label: l10n.name,
-            child: TextField(
-              controller: controller,
-              autofocus: true,
-              maxLength: 256,
-              buildCounter: _noCounter,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: Text(l10n.renameSubscription),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ElarniField(
+                  label: l10n.name,
+                  child: TextField(
+                    controller: controller,
+                    autofocus: true,
+                    maxLength: 256,
+                    buildCounter: _noCounter,
+                  ),
+                ),
+                if (error != null) _dialogError(context, error!),
+              ],
             ),
           ),
+          actions: <Widget>[
+            _EditorCancelButton(saving: _editorSaving),
+            FilledButton(
+              onPressed: () async {
+                if (_busy) return;
+                if (error != null) update(() => error = null);
+                final name = controller.text;
+                final saved = await _commitEditor(
+                  context,
+                  () => _saveSubscription(
+                    () =>
+                        widget.tunnelControl.renameSubscription(group.id, name),
+                    l10n.renameFailed,
+                  ),
+                );
+                if (saved == false && context.mounted) {
+                  final failure = _takeDialogError();
+                  if (failure != null) update(() => error = failure);
+                }
+              },
+              child: Text(l10n.save),
+            ),
+          ],
         ),
-        actions: <Widget>[
-          _EditorCancelButton(saving: _editorSaving),
-          FilledButton(
-            onPressed: () {
-              final name = controller.text;
-              _commitEditor(
-                context,
-                () => _saveSubscription(
-                  () => widget.tunnelControl.renameSubscription(group.id, name),
-                  l10n.renameFailed,
-                ),
-              );
-            },
-            child: Text(l10n.save),
-          ),
-        ],
       ),
     );
     controller.dispose();
@@ -1574,43 +1641,59 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _renameNode(SubscriptionNode node) async {
     final controller = TextEditingController(text: node.name);
+    String? error;
     await _showEditorDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.renameServer),
-        content: SizedBox(
-          width: 360,
-          child: ElarniField(
-            label: l10n.name,
-            child: TextField(
-              controller: controller,
-              autofocus: true,
-              maxLength: 256,
-              buildCounter: _noCounter,
-              decoration: InputDecoration(
-                // helperText keeps the muted helper colour in both themes.
-                helperText: l10n.emptyUsesProviderName,
-                helperMaxLines: 3,
-              ),
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: Text(l10n.renameServer),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ElarniField(
+                  label: l10n.name,
+                  child: TextField(
+                    controller: controller,
+                    autofocus: true,
+                    maxLength: 256,
+                    buildCounter: _noCounter,
+                    decoration: InputDecoration(
+                      // helperText keeps the muted helper colour in both themes.
+                      helperText: l10n.emptyUsesProviderName,
+                      helperMaxLines: 3,
+                    ),
+                  ),
+                ),
+                if (error != null) _dialogError(context, error!),
+              ],
             ),
           ),
+          actions: <Widget>[
+            _EditorCancelButton(saving: _editorSaving),
+            FilledButton(
+              onPressed: () async {
+                if (_busy) return;
+                if (error != null) update(() => error = null);
+                final name = controller.text;
+                final saved = await _commitEditor(
+                  context,
+                  () => _saveSubscription(
+                    () => widget.tunnelControl.renameNode(node.id, name),
+                    l10n.renameFailed,
+                  ),
+                );
+                if (saved == false && context.mounted) {
+                  final failure = _takeDialogError();
+                  if (failure != null) update(() => error = failure);
+                }
+              },
+              child: Text(l10n.save),
+            ),
+          ],
         ),
-        actions: <Widget>[
-          _EditorCancelButton(saving: _editorSaving),
-          FilledButton(
-            onPressed: () {
-              final name = controller.text;
-              _commitEditor(
-                context,
-                () => _saveSubscription(
-                  () => widget.tunnelControl.renameNode(node.id, name),
-                  l10n.renameFailed,
-                ),
-              );
-            },
-            child: Text(l10n.save),
-          ),
-        ],
       ),
     );
     controller.dispose();
@@ -1644,66 +1727,80 @@ extension _HomeEditors on _ElarniHomeState {
     }
     if (!mounted) return;
     final controller = TextEditingController(text: config);
+    String? error;
     await _showEditorDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
-        title: Text(ServerLocation.displayNameOf(node)),
-        scrollable: true,
-        content: SizedBox(
-          width: 720,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ElarniField(
-                label: 'Xray JSON',
-                child: TextField(
-                  key: const Key('node-config-json'),
-                  controller: controller,
-                  maxLines: 22,
-                  minLines: 12,
-                  style: elarniMonoStyle.copyWith(fontSize: 13),
-                ),
-              ),
-              if (!group.isLocal) ...[
-                const SizedBox(height: 8),
-                Text(
-                  l10n.nextRefreshReplacesEdits(group.name),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
+          title: Text(ServerLocation.displayNameOf(node)),
+          scrollable: true,
+          content: SizedBox(
+            width: 720,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ElarniField(
+                  label: 'Xray JSON',
+                  child: TextField(
+                    key: const Key('node-config-json'),
+                    controller: controller,
+                    maxLines: 22,
+                    minLines: 12,
+                    style: elarniMonoStyle.copyWith(fontSize: 13),
                   ),
                 ),
+                if (!group.isLocal) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    l10n.nextRefreshReplacesEdits(group.name),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+                if (error != null) _dialogError(context, error!),
               ],
-            ],
+            ),
           ),
+          actions: <Widget>[
+            _EditorCancelButton(saving: _editorSaving),
+            OutlinedButton(
+              onPressed: () async {
+                if (error != null) update(() => error = null);
+                try {
+                  await Clipboard.setData(ClipboardData(text: controller.text));
+                } on Object {
+                  if (context.mounted) {
+                    update(() => error = l10n.copyConfigFailed);
+                  }
+                }
+              },
+              child: Text(l10n.copy),
+            ),
+            FilledButton(
+              onPressed: () async {
+                if (_busy) return;
+                if (error != null) update(() => error = null);
+                final content = controller.text;
+                final saved = await _commitEditor(
+                  context,
+                  () => _saveSubscription(
+                    () =>
+                        widget.tunnelControl.updateNodeConfig(node.id, content),
+                    l10n.configNotSaved,
+                  ),
+                );
+                if (saved == false && context.mounted) {
+                  final failure = _takeDialogError();
+                  if (failure != null) update(() => error = failure);
+                }
+              },
+              child: Text(l10n.validateAndSave),
+            ),
+          ],
         ),
-        actions: <Widget>[
-          _EditorCancelButton(saving: _editorSaving),
-          OutlinedButton(
-            onPressed: () async {
-              try {
-                await Clipboard.setData(ClipboardData(text: controller.text));
-              } on Object {
-                if (mounted) _set(() => _message = l10n.copyConfigFailed);
-              }
-            },
-            child: Text(l10n.copy),
-          ),
-          FilledButton(
-            onPressed: () {
-              final content = controller.text;
-              _commitEditor(
-                context,
-                () => _saveSubscription(
-                  () => widget.tunnelControl.updateNodeConfig(node.id, content),
-                  l10n.configNotSaved,
-                ),
-              );
-            },
-            child: Text(l10n.validateAndSave),
-          ),
-        ],
       ),
     );
     controller.dispose();
@@ -2100,43 +2197,59 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _editRouting(RoutingProfile profile) async {
     final controller = TextEditingController(text: profile.json);
+    String? error;
     await _showEditorDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
-        title: Text(l10n.editNamed(profile.name)),
-        // The label above the field leaves it no height limit of its own.
-        scrollable: true,
-        content: SizedBox(
-          width: 720,
-          child: ElarniField(
-            label: l10n.happRoutingJson,
-            child: TextField(
-              controller: controller,
-              maxLines: 22,
-              minLines: 12,
-              style: elarniMonoStyle.copyWith(fontSize: 13),
-            ),
-          ),
-        ),
-        actions: <Widget>[
-          _EditorCancelButton(saving: _editorSaving),
-          FilledButton(
-            onPressed: () {
-              final content = controller.text;
-              _commitEditor(
-                context,
-                () => _runRouting(
-                  () => widget.tunnelControl.updateRoutingProfile(
-                    profile.id,
-                    content,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
+          title: Text(l10n.editNamed(profile.name)),
+          // The label above the field leaves it no height limit of its own.
+          scrollable: true,
+          content: SizedBox(
+            width: 720,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ElarniField(
+                  label: l10n.happRoutingJson,
+                  child: TextField(
+                    controller: controller,
+                    maxLines: 22,
+                    minLines: 12,
+                    style: elarniMonoStyle.copyWith(fontSize: 13),
                   ),
                 ),
-              );
-            },
-            child: Text(l10n.validateAndSave),
+                if (error != null) _dialogError(context, error!),
+              ],
+            ),
           ),
-        ],
+          actions: <Widget>[
+            _EditorCancelButton(saving: _editorSaving),
+            FilledButton(
+              onPressed: () async {
+                if (_busy) return;
+                if (error != null) update(() => error = null);
+                final content = controller.text;
+                final saved = await _commitEditor(
+                  context,
+                  () => _runRouting(
+                    () => widget.tunnelControl.updateRoutingProfile(
+                      profile.id,
+                      content,
+                    ),
+                  ),
+                );
+                if (saved == false && context.mounted) {
+                  final failure = _takeDialogError();
+                  if (failure != null) update(() => error = failure);
+                }
+              },
+              child: Text(l10n.validateAndSave),
+            ),
+          ],
+        ),
       ),
     );
     controller.dispose();

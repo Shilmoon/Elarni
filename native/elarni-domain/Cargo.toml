@@ -9,6 +9,7 @@ rust-version.workspace = true
 crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
 base64 = "=0.23.1"
 percent-encoding = "=2.3.2"
 # Go RE2 semantics for regexp: rules: perl classes and case folding as Go spells them, and the

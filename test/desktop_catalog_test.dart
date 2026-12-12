@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
 import 'support/subscription_domain.dart';
@@ -376,6 +377,40 @@ void main() {
       // An empty catalog has nothing left out and saves as before.
       expect(catalogOf({}).backup().excluded, isEmpty);
     });
+
+    test('replaceNodeConfig requires refresh on unrefreshed remotes', () async {
+      final edited = node('e', 'edited.example')['config']! as CatalogMap;
+      final catalog = DesktopCatalog(
+        {
+          ...DesktopCatalog.empty(),
+          'subscriptions': [
+            source('local', 'Local', [node('local-1', 'local.example')]),
+            source('provider', 'Allowed', [node('provider-1', 'ok.example')],
+                url: 'https://ok.example/sub', hideURL: false),
+            source('forbidden', 'Hidden', [node('forbidden-1', 'no.example')],
+                url: 'https://no.example/sub', hideURL: true),
+            source('fresh', 'Fresh', [node('fresh-1', 'fresh.example')],
+                url: 'https://fresh.example/sub'),
+          ],
+        },
+        (m, _) async => m == 'importClientProfiles'
+            ? {'profiles': [{'format': 'xrayProfile', 'config': edited}]}
+            : throw StateError(m),
+        (op, _) => throw StateError(op),
+      );
+      await expectLater(
+        catalog.replaceNodeConfig('fresh-1', '{}'),
+        refused('sharing_refresh_required'),
+      );
+      await expectLater(
+        catalog.replaceNodeConfig('forbidden-1', '{}'),
+        refused('sharing_disabled'),
+      );
+      for (final id in ['local-1', 'provider-1']) {
+        await catalog.replaceNodeConfig(id, '{}');
+        expect(catalog.node(id)['config'], edited);
+      }
+    });
   });
 
   test(
@@ -697,124 +732,51 @@ void main() {
     });
 
     test(
-      'chainedPerAppTargets matches compiler non-null dialerProxy and detects echSockopt and downloadSettings chaining',
+      'chainedPerAppTargets matches compiler 4-path spec including downloadSettings echSockopt',
       () {
+        CatalogMap serverTarget(String process, CatalogMap stream) => {
+          'process': process,
+          'target': 'server',
+          'server': {
+            'outbounds': [
+              {'streamSettings': stream},
+            ],
+          },
+        };
         final targets = <CatalogMap>[
-          {
-            'process': 'null.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'sockopt': {'dialerProxy': null},
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'empty.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'sockopt': {'dialerProxy': ''},
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'nonstring.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'sockopt': {'dialerProxy': 1},
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'direct-chain.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'sockopt': {'dialerProxy': 'relay'},
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'ech-chain.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'tlsSettings': {
-                      'echSockopt': {'dialerProxy': 'relay'},
-                    },
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'xhttp-chain.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'network': 'xhttp',
-                    'xhttpSettings': {
-                      'extra': {
-                        'downloadSettings': {
-                          'sockopt': {'dialerProxy': 'relay'},
-                        },
-                      },
-                    },
-                  },
-                },
-              ],
-            },
-          },
-          {
-            'process': 'xhttp-penetrate.exe',
-            'target': 'server',
-            'server': {
-              'outbounds': [
-                {
-                  'streamSettings': {
-                    'network': 'xhttp',
-                    'sockopt': {'penetrate': true},
-                    'xhttpSettings': {
-                      'extra': {
-                        'downloadSettings': {
-                          'sockopt': {'dialerProxy': 'relay'},
-                        },
-                      },
-                    },
-                  },
-                },
-              ],
-            },
-          },
+          serverTarget('null.exe', {'sockopt': {'dialerProxy': null}}),
+          serverTarget('empty.exe', {'sockopt': {'dialerProxy': ''}}),
+          serverTarget('nonstring.exe', {'sockopt': {'dialerProxy': 1}}),
+          serverTarget('mixed-invalid.exe', {
+            'sockopt': {'dialerProxy': 'relay'},
+            'tlsSettings': {'echSockopt': {'dialerProxy': 1}},
+          }),
+          serverTarget('direct-chain.exe', {'sockopt': {'dialerProxy': 'relay'}}),
+          serverTarget('ech-chain.exe', {'tlsSettings': {'echSockopt': {'dialerProxy': 'relay'}}}),
+          serverTarget('xhttp-chain.exe', {
+            'network': 'xhttp',
+            'xhttpSettings': {'extra': {'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}}},
+          }),
+          serverTarget('xhttp-penetrate.exe', {
+            'network': 'xhttp',
+            'sockopt': {'penetrate': true},
+            'xhttpSettings': {'extra': {'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}}},
+          }),
+          serverTarget('xhttp-penetrate-ech.exe', {
+            'network': 'xhttp',
+            'sockopt': {'penetrate': true},
+            'xhttpSettings': {'extra': {'downloadSettings': {'tlsSettings': {'echSockopt': {'dialerProxy': 'relay'}}}}},
+          }),
+          serverTarget('xhttp-nonmap-extra.exe', {
+            'network': 'xhttp',
+            'xhttpSettings': {'extra': 'ignored', 'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}},
+          }),
         ];
         expect(DesktopCatalog.chainedPerAppTargets(targets), [
-          'empty.exe',
-          'nonstring.exe',
           'direct-chain.exe',
           'ech-chain.exe',
           'xhttp-chain.exe',
+          'xhttp-penetrate-ech.exe',
         ]);
       },
     );
@@ -1053,6 +1015,14 @@ void main() {
       catalog(['de-1'], off).perAppTargetsGoneSince(catalog(['nl-4'], off)),
       isEmpty,
     );
+    // Retargeting an app from chained server A to chained server B is newly chained.
+    DesktopCatalog chainedCat(String id) => DesktopCatalog({
+      ...DesktopCatalog.empty(),
+      'settings': settings.copyWith(perAppProcesses: ['telegram.exe'], perAppTargets: {'telegram.exe': 'node:$id'}).toMap(),
+      'subscriptions': [{'id': 'sub', 'nodes': [for (final n in ['a', 'b']) {'id': n, 'name': n, 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'vless', 'streamSettings': {'sockopt': {'dialerProxy': 'hop'}}}, {'tag': 'hop', 'protocol': 'freedom'}]}}]}],
+    }, (m, p) async => throw StateError(m), (o, p) => throw StateError(o));
+    expect(chainedCat('a').perAppTargetsChainedSince(chainedCat('a')), isEmpty);
+    expect(chainedCat('b').perAppTargetsChainedSince(chainedCat('a')), ['telegram.exe']);
   });
 
   // A per-app server whose name does not resolve is closed in the tunnel;
@@ -2483,5 +2453,110 @@ void main() {
     // Subsequent fetch in the active 'json' format still resolves its URL.
     await catalog.fetchFeed('feed');
     expect(fetchedURL, 'https://provider.example/old-json');
+  });
+
+  test('updateTunnelSettings rejects includedRoutes completely covered by excludedRoutes', () async {
+    Object? stored;
+    var revision = 0;
+    final proxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      catalogIO: (method, payload) async {
+        if (method == 'loadCatalog') return {'catalog': stored, 'revision': '$revision'};
+        if (method == 'saveCatalog') {
+          stored = payload['catalog'];
+          return {'revision': '${++revision}'};
+        }
+        return {};
+      },
+      platformIO: (_, _) async => {},
+    );
+    addTearDown(proxy.dispose);
+    final base = await proxy.control.tunnelSettings();
+    for (final (included, excluded) in const [
+      (['10.0.0.0/8'], ['10.0.0.0/8']),
+      (['10.0.0.0/8'], ['10.0.0.0/9', '10.128.0.0/9']),
+      (['0.0.0.0/0', '::/0'], ['0.0.0.0/0', '::/0']),
+    ]) {
+      await expectLater(
+        proxy.control.updateTunnelSettings(
+          base.copyWith(includedRoutes: included, excludedRoutes: excluded),
+        ),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'invalid_settings'),
+        ),
+      );
+    }
+    final partial = await proxy.control.updateTunnelSettings(
+      base.copyWith(includedRoutes: const ['10.0.0.0/8'], excludedRoutes: const ['10.0.0.0/9']),
+    );
+    expect(partial.includedRoutes, const ['10.0.0.0/8']);
+    expect(partial.excludedRoutes, const ['10.0.0.0/9']);
+  });
+
+  test('updateTunnelSettings enforces platform implicit discovery and hideVPNIcon exclusions in TUN mode', () async {
+    final invalid = throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_settings'));
+    for (final linux in [false, true]) {
+      Object? stored;
+      var rev = 0;
+      final proxy = DesktopProxy(
+        corePath: 'unused-core', domainPath: 'unused-domain', linux: linux,
+        catalogIO: (m, p) async {
+          if (m == 'loadCatalog') return {'catalog': stored, 'revision': '$rev'};
+          if (m == 'saveCatalog') { stored = p['catalog']; return {'revision': '${++rev}'}; }
+          return {};
+        },
+        platformIO: (_, _) async => {},
+      );
+      addTearDown(proxy.dispose);
+      final base = (await proxy.control.tunnelSettings()).copyWith(xrayTunEnabled: true);
+      await expectLater(proxy.control.updateTunnelSettings(
+        base.copyWith(includedRoutes: const ['10.0.0.0/8', 'ff00::/8'], excludedRoutes: const ['10.0.0.0/8']),
+      ), invalid);
+      await expectLater(proxy.control.updateTunnelSettings(base.copyWith(includedRoutes: const ['224.0.0.0/4'])), invalid);
+      final kept = await proxy.control.updateTunnelSettings(base.copyWith(
+        blockWithoutVPN: true, includedRoutes: const ['10.0.0.0/8', 'ff00::/8'], excludedRoutes: const ['10.0.0.0/8'],
+      ));
+      expect(kept.blockWithoutVPN, isTrue);
+      final hideOnly = base.copyWith(hideVPNIcon: true, includedRoutes: const ['::/128']);
+      if (!linux) {
+        await expectLater(proxy.control.updateTunnelSettings(hideOnly), invalid);
+        await expectLater(proxy.control.updateTunnelSettings(base.copyWith(hideVPNIcon: true, includedRoutes: const ['0.0.0.0/8'])), invalid);
+        expect((await proxy.control.updateTunnelSettings(base.copyWith(includedRoutes: const ['::/128']))).includedRoutes, const ['::/128']);
+      } else {
+        expect((await proxy.control.updateTunnelSettings(hideOnly)).includedRoutes, const ['::/128']);
+      }
+    }
+  });
+
+  test('deleteNode and routePerAppTargetsInstead rewrite deleted server targets to routing', () {
+    final catalog = DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(),
+        'selectedNodeId': 'keep',
+        'settings': const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['a.exe', 'b.exe', 'c.exe'],
+          perAppTargets: {'a.exe': 'node:drop', 'b.exe': 'node:keep', 'c.exe': 'direct'},
+        ).toMap(),
+        'subscriptions': [
+          {
+            'id': 'local',
+            'name': 'Local',
+            'nodes': [
+              {'id': 'keep', 'name': 'Keep', 'format': 'xrayProfile', 'config': {'protocol': 'vless'}},
+              {'id': 'drop', 'name': 'Drop', 'format': 'xrayProfile', 'config': {'protocol': 'vless'}},
+            ],
+          },
+        ],
+      },
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => throw StateError(operation),
+    );
+    catalog.deleteNode('drop');
+    expect(catalog.settings.perAppTargets, {'a.exe': 'routing', 'b.exe': 'node:keep', 'c.exe': 'direct'});
+    catalog.routePerAppTargetsInstead(['keep']);
+    expect(catalog.settings.perAppTargets['b.exe'], 'routing');
   });
 }

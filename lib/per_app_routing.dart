@@ -670,7 +670,7 @@ class PerAppRoutingDraft {
 
   late TunnelSettings settings;
   TunnelSettings _saved;
-  String search = '', input = '';
+  String search = '', input = '', inputOpened = '';
   _AppView view = _AppView.selected;
   bool toolsExpanded = false;
 
@@ -693,6 +693,18 @@ class PerAppRoutingDraft {
       }
     }
   }
+
+  void resetView() {
+    view = _AppView.selected;
+    input = '';
+    inputOpened = '';
+  }
+
+  /// Whether an open text editor sub-view (`rules` or `paste`) has edits that
+  /// have not been applied to the draft yet.
+  bool get hasUnsavedTextEdit =>
+      (view == _AppView.rules || view == _AppView.paste) &&
+      input != inputOpened;
 
   void reset(TunnelSettings saved) {
     _noteTargets(_saved, saved);
@@ -719,6 +731,10 @@ class PerAppRoutingDraft {
   /// Set by the editor while it is on screen: saves the draft as "Save
   /// changes" does and tells whether it was saved. Leaving the page calls it.
   Future<bool> Function()? save;
+
+  /// Set by the editor while it is on screen: returns from a sub-view to the
+  /// main selected-apps view without clearing the validation error.
+  VoidCallback? returnToSelected;
 
   TunnelSettings applyTo(TunnelSettings saved) {
     final mode = settings.perAppMode == _saved.perAppMode
@@ -912,6 +928,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     search.addListener(() => draft.search = search.text);
     input.addListener(() => draft.input = input.text);
     draft.save = _save;
+    draft.returnToSelected = _returnToSelected;
     _detailsChanged();
     _loadApps();
     if (view == _AppView.connections) _watchConnections();
@@ -951,6 +968,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   @override
   void dispose() {
     if (draft.save == _save) draft.save = null;
+    if (draft.returnToSelected == _returnToSelected) {
+      draft.returnToSelected = null;
+    }
     _connectionsTimer?.cancel();
     _checkRetry?.cancel();
     _appsRetry?.cancel();
@@ -1528,7 +1548,21 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     return false;
   }
 
+  void _returnToSelected() {
+    if (view == _AppView.selected) return;
+    setState(() => view = _AppView.selected);
+    _connectionsTimer?.cancel();
+    _connectionsTimer = null;
+  }
+
   void _show(_AppView next) {
+    if (view == _AppView.connections && next != _AppView.connections) {
+      connectionSearch.clear();
+    }
+    if (next != _AppView.picker) {
+      _preset = null;
+      _presetChosen = null;
+    }
     setState(() {
       view = next;
       notice = null;
@@ -2002,7 +2036,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     final data = await Clipboard.getData('text/plain');
     if (!mounted) return;
     setState(() {
-      input.text = data?.text ?? '';
+      final pasted = data?.text ?? '';
+      draft.inputOpened = pasted;
+      input.text = pasted;
       view = _AppView.paste;
     });
   });
@@ -2199,7 +2235,10 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       name: _appName,
       edited: true,
     );
-    if (error != null) throw FormatException(error);
+    if (error != null) {
+      _returnToSelected();
+      throw FormatException(error);
+    }
     await widget.onSave(draft.applyTo(widget.settings));
   });
 
@@ -2486,6 +2525,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       onPressed: enabled
           ? () {
               search.clear();
+              _preset = null;
+              _presetChosen = null;
               _group = _AppGroup.apps; // the list opens on the installed apps
               _show(_AppView.picker);
             }
@@ -2520,7 +2561,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           subtitle: _ruleStatus(app),
           trailing: Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
-            children: [_targetSelect(process), details, remove],
+            children: [
+              if (mode != 'off') _targetSelect(process),
+              details,
+              remove,
+            ],
           ),
         );
       }
@@ -2563,8 +2608,10 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                       remove,
                     ],
                   ),
-                  const SizedBox(height: 8),
-                  _targetSelect(process, width: null),
+                  if (mode != 'off') ...[
+                    const SizedBox(height: 8),
+                    _targetSelect(process, width: null),
+                  ],
                 ],
               ),
             ),
@@ -2620,7 +2667,30 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                     : null,
               ),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('per-app-mode-summary'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: Theme.of(
+                  context,
+                ).colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                switch (mode) {
+                  'bypass' => l10n.perAppBypassHelp,
+                  'proxyOnly' => l10n.perAppOnlyHelp,
+                  _ => l10n.perAppOffHelp,
+                },
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
             if (narrow) ...[
               heading,
               const SizedBox(height: 8),
@@ -2653,13 +2723,16 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 ),
               ),
             for (final (process, app) in selectedApps)
-              Column(
-                children: [
-                  appRow(process, app, narrow: narrow),
-                  const Divider(height: 1),
-                ],
+              Opacity(
+                opacity: mode == 'off' ? 0.55 : 1,
+                child: Column(
+                  children: [
+                    appRow(process, app, narrow: narrow),
+                    const Divider(height: 1),
+                  ],
+                ),
               ),
-            if (selectedApps.isNotEmpty)
+            if (selectedApps.isNotEmpty && mode != 'off')
               ListTile(
                 key: const Key('per-app-other-apps'),
                 contentPadding: const EdgeInsets.symmetric(
@@ -2717,7 +2790,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             ],
             _footer([
               TextButton(
-                onPressed: enabled
+                onPressed: enabled && draft.dirty
                     ? () => setState(() {
                         draft.reset(widget.settings);
                         notice = null;
@@ -2727,7 +2800,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 child: Text(l10n.cancel),
               ),
               FilledButton(
-                onPressed: enabled ? _save : null,
+                onPressed: enabled && draft.dirty ? _save : null,
                 child: Text(l10n.saveChanges),
               ),
             ], divider: false),
@@ -2896,7 +2969,9 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   TextButton(
                     onPressed: enabled
                         ? () {
-                            input.text = selections.join('\n');
+                            final opened = selections.join('\n');
+                            draft.inputOpened = opened;
+                            input.text = opened;
                             _show(_AppView.rules);
                           }
                         : null,

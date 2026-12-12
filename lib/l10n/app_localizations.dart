@@ -1520,6 +1520,60 @@ abstract class AppLocalizations {
   /// **'All apps follow the rules below.'**
   String get perAppAllFollowRules;
 
+  /// Tag of the Routing page's Apps step row whose apps go on to the rules.
+  ///
+  /// In en, this message translates to:
+  /// **'By the rules'**
+  String get routingByRules;
+
+  /// Last chip of the Routing page's Apps step: every app the Apps list does not name.
+  ///
+  /// In en, this message translates to:
+  /// **'All other apps'**
+  String get allOtherApps;
+
+  /// Between the Apps and Rules steps in Only selected mode: the listed apps that go on to the rules, by name; count is how many.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{Only {apps} goes on.} other{Only {apps} go on.}}'**
+  String routingForkOnly(int count, String apps);
+
+  /// Between the Apps and Rules steps in Only selected mode, when more than three listed apps go on to the rules.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{Only 1 app from the list goes on.} other{Only {count} apps from the list go on.}}'**
+  String routingForkOnlyCount(int count);
+
+  /// After routingForkOnly or routingForkOnlyCount: apps outside the list connect directly.
+  ///
+  /// In en, this message translates to:
+  /// **'Other apps do not reach the rules.'**
+  String get routingForkOthersStop;
+
+  /// Between the Apps and Rules steps in Only selected mode, when every listed app has a target of its own.
+  ///
+  /// In en, this message translates to:
+  /// **'No app goes on: every selected app has its own target.'**
+  String get routingForkNone;
+
+  /// Between the Apps and Rules steps in Bypass selected mode: the listed apps that do not go on to the rules, by name.
+  ///
+  /// In en, this message translates to:
+  /// **'All apps go on, except {apps}.'**
+  String routingForkExcept(String apps);
+
+  /// Between the Apps and Rules steps in Bypass selected mode, when more than three listed apps do not go on to the rules.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{All apps go on, except 1 selected.} other{All apps go on, except {count} selected.}}'**
+  String routingForkExceptCount(int count);
+
+  /// Between the Apps and Rules steps in Bypass selected mode, when every listed app follows the rules.
+  ///
+  /// In en, this message translates to:
+  /// **'All apps go on.'**
+  String get routingForkAll;
+
   /// No description provided for @routingNoServer.
   ///
   /// In en, this message translates to:
@@ -1609,6 +1663,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Use for {subscription}'**
   String routingUseFor(String subscription);
+
+  /// No description provided for @routingStopUsingFor.
+  ///
+  /// In en, this message translates to:
+  /// **'Stop using for {subscription}'**
+  String routingStopUsingFor(String subscription);
 
   /// No description provided for @routingViewingOff.
   ///
@@ -2527,6 +2587,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'A server that an app is routed through is gone from its subscription. Choose another server for that app in Per-app routing.'**
   String get perAppTargetGone;
+
+  /// No description provided for @perAppTargetChainedKept.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server for that app in Per-app routing.'**
+  String get perAppTargetChainedKept;
+
+  /// No description provided for @perAppTargetChainedKeptNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server now connects through another server, so it cannot be an app\'s target. The connection keeps the old settings; choose another server in Per-app routing.'**
+  String perAppTargetChainedKeptNamed(String apps);
+
+  /// No description provided for @perAppTargetChained.
+  ///
+  /// In en, this message translates to:
+  /// **'A server that an app is routed through now connects through another server, so it cannot be an app\'s target. Choose another server for that app in Per-app routing.'**
+  String get perAppTargetChained;
+
+  /// No description provided for @perAppTargetChainedNamed.
+  ///
+  /// In en, this message translates to:
+  /// **'{apps} in Per-app routing: the server now connects through another server, so it cannot be an app\'s target. Choose another server in Per-app routing.'**
+  String perAppTargetChainedNamed(String apps);
 
   /// No description provided for @perAppTargetUnresolved.
   ///
@@ -3715,6 +3799,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Start hidden in the tray'**
   String get startHiddenInTray;
+
+  /// No description provided for @showMenuBarIcon.
+  ///
+  /// In en, this message translates to:
+  /// **'Show icon in the menu bar'**
+  String get showMenuBarIcon;
+
+  /// No description provided for @showMenuBarIconHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'You can also remove the icon by dragging it out of the menu bar while holding Command (⌘). Turn this on to bring it back.'**
+  String get showMenuBarIconHelp;
+
+  /// No description provided for @hideDockWhenClosed.
+  ///
+  /// In en, this message translates to:
+  /// **'Hide from the Dock when the window is closed'**
+  String get hideDockWhenClosed;
+
+  /// No description provided for @hideDockWhenClosedHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.'**
+  String get hideDockWhenClosedHelp;
 
   /// No description provided for @windowsWifiLocationHelp.
   ///
@@ -6050,10 +6158,22 @@ abstract class AppLocalizations {
   /// **'Set credentials for SOCKS5 and HTTP connections.'**
   String get setProxyCredentials;
 
+  /// No description provided for @copyUsername.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy username'**
+  String get copyUsername;
+
+  /// No description provided for @copyPassword.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy password'**
+  String get copyPassword;
+
   /// No description provided for @proxyCredentialsStored.
   ///
   /// In en, this message translates to:
-  /// **'Stored securely for your account. Existing credentials are never displayed.'**
+  /// **'Stored securely for your account. Saving replaces the existing login.'**
   String get proxyCredentialsStored;
 
   /// No description provided for @useValidRanges.
@@ -7238,6 +7358,12 @@ abstract class AppLocalizations {
   /// **'Order: {order}'**
   String changeOrder(String order);
 
+  /// No description provided for @changeManagedOrder.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloaded lists order changed'**
+  String get changeManagedOrder;
+
   /// No description provided for @changeFallback.
   ///
   /// In en, this message translates to:
@@ -7597,6 +7723,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Clear'**
   String get clearCheck;
+
+  /// No description provided for @noMatchingLists.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching lists.'**
+  String get noMatchingLists;
+
+  /// No description provided for @recoverySelectServerFirst.
+  ///
+  /// In en, this message translates to:
+  /// **'Select a server first.'**
+  String get recoverySelectServerFirst;
+
+  /// No description provided for @autoUpdateNeedsFeed.
+  ///
+  /// In en, this message translates to:
+  /// **'Set an update feed address above to turn on automatic updates.'**
+  String get autoUpdateNeedsFeed;
 }
 
 class _AppLocalizationsDelegate

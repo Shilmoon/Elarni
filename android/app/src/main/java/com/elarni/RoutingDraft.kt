@@ -124,6 +124,14 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
 
     val sources: List<JSONObject> get() = profile.objects("ManagedSources")
     fun sources(items: List<JSONObject>) = edit { put("ManagedSources", JSONArray(items)) }
+    /** Moves downloaded list at [index] by [step]: up is -1. */
+    fun shiftSource(index: Int, step: Int): RoutingDraft {
+        val items = sources.toMutableList()
+        val to = index + step
+        if (index !in items.indices || to !in items.indices || step == 0) return this
+        items.add(to, items.removeAt(index))
+        return sources(items)
+    }
     /** A downloaded list of [url] whose sites go to [destination]; null when no more fit. */
     fun addSource(url: String, destination: String): RoutingDraft? = if (sources.size >= MAX_SOURCES) null
         else sources(sources + obj("id" to newId(), "url" to url, "destination" to destination, "matchMode" to "subdomains"))
@@ -243,14 +251,30 @@ object RoutingChanges {
             if (!matched[index]) lines += RoutingChange('−', ChangeKind.Removed, from.rule, rule = true, from = from.action.name.lowercase(), revert = undo { restore(from.key, from.rule) })
         }
 
-        val oldSources = sources(before).associateBy { it.opt("id").toString() }
-        val newSources = sources(after).associateBy { it.opt("id").toString() }
-        // The downloaded lists of a profile with [id]'s as [before] had it, or without it when [before] had none.
+        fun sourceId(source: JSONObject) = source.opt("id")?.toString() ?: "null"
+        val oldSources = sources(before).associateBy(::sourceId)
+        val newSources = sources(after).associateBy(::sourceId)
+        val oldOrder = sources(before).map(::sourceId).filter { it in newSources }
+        val newOrder = sources(after).map(::sourceId).filter { it in oldSources }
+        // The downloaded lists of a profile with [id]'s as [before] had it (in place when still present so a reorder
+        // stays intact), or without it when [before] had none.
         fun JSONObject.putBack(id: String) {
-            val items = sources(this).filter { it.opt("id").toString() != id }.toMutableList()
-            val at = sources(before).indexOfFirst { it.opt("id").toString() == id }
-            if (at >= 0) items.add(at.coerceIn(0, items.size), sources(before)[at].copy())
-            put("ManagedSources", JSONArray(items))
+            val current = sources(this).map { it.copy() }.toMutableList()
+            val existing = current.indexOfFirst { sourceId(it) == id }
+            val at = sources(before).indexOfFirst { sourceId(it) == id }
+            when {
+                at < 0 -> if (existing >= 0) current.removeAt(existing)
+                existing >= 0 -> current[existing] = sources(before)[at].copy()
+                else -> current.add(at.coerceIn(0, current.size), sources(before)[at].copy())
+            }
+            put("ManagedSources", JSONArray(current))
+        }
+        fun JSONObject.restoreSourceOrder() {
+            val current = sources(this)
+            val byId = current.associateBy(::sourceId)
+            val ordered = oldOrder.mapNotNull { byId[it]?.copy() }
+            val added = current.filter { sourceId(it) !in oldSources }.map { it.copy() }
+            put("ManagedSources", JSONArray(ordered + added))
         }
         for ((id, source) in newSources) {
             val old = oldSources[id]
@@ -265,6 +289,8 @@ object RoutingChanges {
         }
         for ((id, source) in oldSources) if (id !in newSources)
             lines += RoutingChange('−', ChangeKind.Removed, host(source.string("url")), from = destination(source.opt("destination")), revert = undo { putBack(id) })
+        if (oldOrder != newOrder)
+            lines += RoutingChange('~', ChangeKind.Setting, "managedSourcesOrder", revert = undo { restoreSourceOrder() })
 
         // Sets [keys] of a copy of [after] as [before] has them.
         fun reset(keys: Collection<String>) = undo { keys.forEach { key -> if (before.has(key)) put(key, before.get(key).let { if (it is JSONObject || it is JSONArray) JSONObject(obj("v" to it).toString()).get("v") else it }) else remove(key) } }

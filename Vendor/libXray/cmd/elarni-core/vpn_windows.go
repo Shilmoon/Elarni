@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -794,6 +795,8 @@ type childGuard struct {
 	held      bool // kept by the app's restart stop: unlike a lost tunnel's, a plain stop lifts it
 	hold      bool // the stop that ended the tunnel announced another start
 	failed    bool // the last release failed; each settle retries it
+
+	release func() error // releaseGuard unless a test replaces it
 }
 
 // ended decides what stays after a tunnel; code 0 is a requested stop. With Block traffic
@@ -830,7 +833,11 @@ func (g *childGuard) claim() error {
 // settle lifts a guard that is not kept and gives up the claim once none is left.
 func (g *childGuard) settle() {
 	if g.installed && !g.keep {
-		g.failed = releaseGuard() != nil // On failure the marker also stays, for Repair.
+		release := g.release
+		if release == nil {
+			release = releaseGuard
+		}
+		g.failed = release() != nil // On failure the marker also stays, for Repair.
 		g.installed = g.failed
 	}
 	if !g.installed && g.owner != 0 {
@@ -965,6 +972,55 @@ func coreStage(err error) string {
 	return "core"
 }
 
+// startFailure reports a protectDNS error from the pre-start hook as "dns" instead of "core".
+func startFailure(err, dnsErr error) (string, error) {
+	if dnsErr != nil {
+		return "dns", dnsErr
+	}
+	return coreStage(err), err
+}
+
+// preStartGuard installs the WFP DNS/protected-routes guard from WindowsTun.Start's pre-start
+// hook before any Wintun routes, DNS settings, or DNS cache flush take effect.
+type preStartGuard struct {
+	mu                              sync.Mutex
+	guard                           *childGuard
+	protected, named                []netip.Prefix
+	protect                         func(luid uint64, others []uint64, protected, named []netip.Prefix) error
+	installed, committed, abandoned bool
+	dnsErr                          error
+}
+
+func (p *preStartGuard) beforeStart(luid uint64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.abandoned {
+		return errors.New("vpn_start_cancelled")
+	}
+	setActiveTunnelLUID(winipcfg.LUID(luid))
+	physicalNetwork.invalidate()
+	if err := p.protect(luid, nil, p.protected, p.named); err != nil {
+		p.dnsErr = err
+		return err
+	}
+	p.installed = true
+	return nil
+}
+
+func (p *preStartGuard) finish() (installed bool, dnsErr error) {
+	p.mu.Lock()
+	p.abandoned = true
+	installed, dnsErr = p.installed, p.dnsErr
+	commit := installed && !p.committed
+	p.committed = p.committed || commit
+	p.mu.Unlock()
+	if commit {
+		// It also replaced any guard a lost tunnel kept.
+		p.guard.installed, p.guard.keep, p.guard.failed = true, false, false
+	}
+	return installed, dnsErr
+}
+
 // runVPNTunnel runs one tunnel. code 0 is a requested stop; ready says the tunnel
 // was up; fatal says this process cannot run another one.
 func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, commands <-chan vpnCommand, closed <-chan struct{}, guard *childGuard, held *heldAssets) (code int, ready, fatal bool) {
@@ -1041,6 +1097,10 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	if err != nil {
 		return fail("routes", err)
 	}
+	protected, err := share.WindowsProtectedRoutes(request.RoutePolicy)
+	if err != nil {
+		return fail("routes", err)
+	}
 	fallback := fallbackRoutes(tunnelRoutes, request.RoutePolicy != nil && request.RoutePolicy.BlockWithoutVPN)
 	// Taken before the routes are placed, so the app gets a warning about them with the tunnel's first lines.
 	logCursor := xray.LastLogSeq()
@@ -1073,9 +1133,16 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	// Clear after StopXray closes the Wintun adapter so shutdown refreshes still exclude it by LUID.
 	defer setActiveTunnelLUID(0)
+	preStart := &preStartGuard{guard: guard, protected: protected, named: placement.named, protect: protectDNS}
+	tun.SetBeforeStart(preStart.beforeStart)
 	// The caller lifts the DNS guard after this returns, so DNS stays blocked until
-	// the tunnel is gone.
-	go func() { started <- xray.RunXrayFromJSON(string(config)) }()
+	// the tunnel is gone. Clear the pre-start hook only after RunXrayFromJSON exits so
+	// an abandoned start still sees the registered callback and aborts before Wintun setup.
+	go func() {
+		err := xray.RunXrayFromJSON(string(config))
+		tun.SetBeforeStart(nil)
+		started <- err
+	}()
 	defer func() {
 		done := make(chan error, 1)
 		go func() { done <- xray.StopXray() }()
@@ -1093,6 +1160,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 			fatal = true // Never reuse globals while a previous runtime is stopping.
 		}
 	}()
+	defer preStart.finish()
 	select {
 	case err = <-started:
 	case <-closed:
@@ -1103,18 +1171,18 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		}
 		return 1, false, true
 	}
+	guardInstalled, dnsErr := preStart.finish()
 	if err != nil {
-		return fail(coreStage(err), err)
+		stage, cause := startFailure(err, dnsErr)
+		return fail(stage, cause)
 	}
 	iface, err := tunnelInterface(tun.AdapterGUID(adapter))
 	if err != nil {
 		return fail("adapter", err)
 	}
-	setActiveTunnelLUID(iface.InterfaceLUID)
-	physicalNetwork.invalidate()
-	protected, err := share.WindowsProtectedRoutes(request.RoutePolicy)
-	if err != nil {
-		return fail("routes", err)
+	if !guardInstalled {
+		setActiveTunnelLUID(iface.InterfaceLUID)
+		physicalNetwork.invalidate()
 	}
 	// Without protected routes the DNS servers of other VPNs' adapters stay reachable; the loop
 	// below follows those adapters as they come, go and change their routes.
@@ -1125,11 +1193,13 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		})
 		others.start(time.Now())
 	}
-	if err := protectDNS(uint64(iface.InterfaceLUID), nil, protected, placement.named); err != nil {
-		return fail("dns", err)
+	if !guardInstalled {
+		if err := protectDNS(uint64(iface.InterfaceLUID), nil, protected, placement.named); err != nil {
+			return fail("dns", err)
+		}
+		// It also replaced any guard a lost tunnel kept.
+		guard.installed, guard.keep, guard.failed = true, false, false
 	}
-	// It also replaced any guard a lost tunnel kept.
-	guard.installed, guard.keep, guard.failed = true, false, false
 	if flightrecorder.Enabled() {
 		flightrecorder.Record(flightrecorder.Event{Name: "windows_vpn_ready", Values: map[string]int64{"interface_index": int64(iface.InterfaceIndex)}})
 	}

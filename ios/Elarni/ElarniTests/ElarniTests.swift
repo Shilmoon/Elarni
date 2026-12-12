@@ -16,7 +16,7 @@ final class ElarniTests: XCTestCase {
     let fixture = try CatalogFixture()
     defer { fixture.remove() }
     let store = try fixture.store()
-    let source = try store.registerProfiles("socks://127.0.0.1:1080#Fixture")
+    let source = try await store.registerProfiles("socks://127.0.0.1:1080#Fixture")
     let result = try await store.refresh(id: source)
     XCTAssertNil(result.warning)
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
@@ -31,11 +31,14 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual((saved.first?["nodes"] as? [[String: Any]])?.first?["favorite"] as? Bool, true)
   }
 
-  func testMalformedImportDoesNotCreateGroup() throws {
+  func testMalformedImportDoesNotCreateGroup() async throws {
     let fixture = try CatalogFixture()
     defer { fixture.remove() }
     let store = try fixture.store()
-    XCTAssertThrowsError(try store.registerProfiles("not a configuration"))
+    do {
+      _ = try await store.registerProfiles("not a configuration")
+      XCTFail("A malformed import must be refused")
+    } catch {}
     XCTAssertEqual((store.snapshot()["subscriptions"] as? [[String: Any]])?.count, 0)
   }
 
@@ -43,7 +46,7 @@ final class ElarniTests: XCTestCase {
     let fixture = try CatalogFixture()
     defer { fixture.remove() }
     let store = try fixture.store()
-    let source = try store.registerProfiles("tuic://00000000-0000-4000-8000-000000000001:p%40ss%3A%E2%9C%93@[::1]:443?sni=tuic.example&udp_relay_mode=quic#TUIC%20fixture")
+    let source = try await store.registerProfiles("tuic://00000000-0000-4000-8000-000000000001:p%40ss%3A%E2%9C%93@[::1]:443?sni=tuic.example&udp_relay_mode=quic#TUIC%20fixture")
     let refreshed = try await store.refresh(id: source)
     XCTAssertNil(refreshed.warning)
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
@@ -267,7 +270,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(decoded, text)
     let fixture = try CatalogFixture(); defer { fixture.remove() }
     let store = try fixture.store()
-    let id = try store.registerProfiles(decoded)
+    let id = try await store.registerProfiles(decoded)
     _ = try await store.refresh(id: id)
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
     XCTAssertEqual((groups.first?["nodes"] as? [[String: Any]])?.first?["name"] as? String, "QR Fixture")
@@ -303,7 +306,7 @@ final class ElarniTests: XCTestCase {
   func testEncryptedBackupRestoresSelectionRoutingAndCredentials() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }
     let store = try fixture.store()
-    let source = try store.registerProfiles("socks://test-user:test-password@127.0.0.1:1080#Backup")
+    let source = try await store.registerProfiles("socks://test-user:test-password@127.0.0.1:1080#Backup")
     _ = try await store.refresh(id: source)
     let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
     let node = try XCTUnwrap((groups.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String)
@@ -323,7 +326,7 @@ final class ElarniTests: XCTestCase {
       XCTFail("A wrong password must not open the catalog")
     } catch { XCTAssertEqual(store.selectedNodeID(), node) }
     let opened = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": password])
-    _ = try store.beginBackupRestore(XCTUnwrap(opened["catalog"] as? [String: Any]))
+    _ = try await store.beginBackupRestore(XCTUnwrap(opened["catalog"] as? [String: Any]))
     try store.finishBackupRestore()
     let restored = try fixture.store()
     let restoredNode = try XCTUnwrap(restored.selectedNodeID())
@@ -429,6 +432,54 @@ final class ElarniTests: XCTestCase {
     let old = try JSONDecoder().decode(IOSTunnelSettings.self, from: JSONSerialization.data(withJSONObject: json))
     XCTAssertNil(old.hideVPNIcon)
     XCTAssertFalse(try old.runtime().hideVPNIcon)
+  }
+
+  func testValidateRejectsCompletelyExcludedIncludedRoutes() throws {
+    for (included, excluded) in [
+      (["10.0.0.0/8"], ["10.0.0.0/8"]),
+      (["10.0.0.0/8"], ["10.0.0.0/9", "10.128.0.0/9"]),
+      (["0.0.0.0/0", "::/0"], ["0.0.0.0/0", "::/0"]),
+    ] {
+      var covered = IOSTunnelSettings()
+      covered.includedRoutes = included
+      covered.excludedRoutes = excluded
+      XCTAssertThrowsError(try covered.validate()) { error in
+        XCTAssertEqual(error as? IOSAppError, .invalidSettings)
+      }
+    }
+    var partial = IOSTunnelSettings()
+    partial.includedRoutes = ["10.0.0.0/8"]
+    partial.excludedRoutes = ["10.0.0.0/9"]
+    XCTAssertNoThrow(try partial.validate())
+  }
+
+  func testLegacyCoveredRoutesLoadIntactAllowEditingAndRefuseStart() async throws {
+    let file = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      .appendingPathComponent("Elarni/ios-settings.json")
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let saved = try? Data(contentsOf: file)
+    defer { if let saved { try? saved.write(to: file) } else { try? FileManager.default.removeItem(at: file) } }
+    var legacy = IOSTunnelSettings()
+    legacy.includeAllNetworks = true; legacy.muxEnabled = true
+    legacy.includedRoutes = ["10.0.0.0/8"]; legacy.excludedRoutes = ["10.0.0.0/8"]
+    try JSONEncoder().encode(legacy).write(to: file)
+    let model = IOSAppModel(); await model.start()
+    XCTAssertTrue(model.loaded); XCTAssertNil(model.errorMessage)
+    XCTAssertTrue(model.settings.includeAllNetworks && model.settings.muxEnabled)
+    XCTAssertEqual(model.settings.includedRoutes, ["10.0.0.0/8"])
+    XCTAssertEqual(model.settings.excludedRoutes, ["10.0.0.0/8"])
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Legacy")
+    let node = try XCTUnwrap(group.nodes.first)
+    do { _ = try await model.makePlan(nodeID: node.id); XCTFail("makePlan accepted legacy covered routes") }
+    catch IOSAppError.invalidSettings {}
+    var stillInvalid = model.settings; stillInvalid.muxEnabled = false
+    do { try await model.saveSettings(stillInvalid); XCTFail("saveSettings accepted legacy covered routes") }
+    catch IOSAppError.invalidSettings {}
+    var fixed = model.settings; fixed.excludedRoutes = ["10.0.0.0/9"]
+    try await model.saveSettings(fixed)
+    XCTAssertTrue(model.settings.includeAllNetworks && model.settings.muxEnabled)
+    XCTAssertEqual(model.settings.excludedRoutes, ["10.0.0.0/9"])
+    _ = try await model.makePlan(nodeID: node.id)
   }
 
   func testChangedIPPreferenceRequiresProviderRestart() throws {
@@ -1317,7 +1368,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.selectedID, first.id)
 
     // 2. replaceAutomatically with `includeAllNetworks: true` (kill switch) must NOT tear down the
-    // failed provider on bridge loss; it keeps routes blocking and clears reconciliation.
+    // failed provider on mid-switch bridge loss; it keeps routes blocking and leaves reconciliation pending.
     var recovery = model.preferences
     recovery.automation = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: group.id,
       nodeIDs: [first.id, second.id],
@@ -1343,6 +1394,8 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(tunnel.session.starts, startsBefore, "replaceAutomatically restarted under kill switch")
     XCTAssertEqual(tunnel.session.stops, stopsBefore)
     XCTAssertEqual(tunnel.session.fixtureStatus, .reasserting)
+    XCTAssertEqual(model.store?.runtimeReconciliationRequired, true, "mid-switch bridgeLost cleared reconciliation")
+    try model.store?.finishRuntimeReconciliation()
 
     // 2b. Non-live automatic replacePlan under `includeAllNetworks: true` must refuse BEFORE
     // calling disconnect(), both when bridgeLost == true and when healthy (unsupportedPolicy).
@@ -1627,6 +1680,748 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(tunnel.session.starts, startsBeforeOpenRetry + 1, "non-kill-switch recovery did not reconnect provider")
     XCTAssertEqual(tunnel.session.switches, switchesBeforeOpenRetry, "non-kill-switch recovery needlessly attempted live switch instead of full restart")
     model.vpn.allowSimulatorConnect = false
+  }
+
+  // Automatic subscription refresh that removes the selected server with no eligible tunnel
+  // replacement (for example, a Telegram-only feed) must never tear down an active kill-switch
+  // tunnel or disarm its armed On Demand rules on iOS.
+  func testIOSAutomaticRefreshRemovalPreservesKillSwitch() async throws {
+    let feed = try await serveFeed()
+    defer { feed.stop() }
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let originalSettings = model.settings
+    let existing = Set(model.subscriptions.map(\.id))
+    addTeardownBlock { @MainActor in
+      model.approval = nil
+      await model.disconnect()
+      model.vpn.manager = nil
+      model.vpn.loadPreferences = nil
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      model.reload()
+      for source in model.subscriptions where !existing.contains(source.id) { try? await model.delete(source) }
+    }
+
+    try await model.importInput("http://127.0.0.1:\(feed.port)/telegram-only")
+    for _ in 0..<2 {
+      guard let warning = model.approval else { break }
+      try await model.refresh(warning.subscriptionID, challenge: warning.challenge)
+    }
+    model.reload()
+    let source = try XCTUnwrap(model.subscriptions.first { !existing.contains($0.id) })
+    let node = try XCTUnwrap(source.nodes.first)
+    try await model.select(node)
+
+    var strict = model.settings
+    strict.includeAllNetworks = true
+    strict.onDemandEnabled = true
+    try await model.saveSettings(strict)
+
+    let tunnel = try await fixtureTunnel(model, on: node)
+    tunnel.isOnDemandEnabled = true
+    tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    let planBefore = try XCTUnwrap(model.vpn.savedPlan)
+
+    // Switch the feed to a Telegram-only entry so the selected VPN node is removed with no fallback.
+    feed.fail()
+
+    // 1. Active kill-switch tunnel: automatic refresh refuses teardown and rolls back the catalog.
+    let stopsBefore = tunnel.session.stops
+    do {
+      try await model.refresh(source.id, interactive: false)
+      XCTFail("automatic refresh removing selected server unexpectedly disconnected kill-switch tunnel")
+    } catch AutomationFailure.unsupportedPolicy {}
+    model.reload()
+    XCTAssertEqual(tunnel.session.stops, stopsBefore, "automatic refresh disconnected active kill-switch tunnel")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "automatic refresh disabled On Demand on active kill-switch tunnel")
+    XCTAssertTrue(model.vpn.active, "automatic refresh stopped active kill-switch tunnel")
+    XCTAssertEqual(model.vpn.savedPlan, planBefore)
+    XCTAssertEqual(model.selectedID, node.id, "catalog did not roll back removed selected server")
+
+    // 2. Inactive tunnel with On Demand armed under kill switch: automatic refresh must not disarm On Demand.
+    tunnel.session.fixtureStatus = .disconnected
+    try await model.vpn.refreshProvider()
+    tunnel.isOnDemandEnabled = true
+    tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    let stopsBeforeWaiting = tunnel.session.stops
+    do {
+      try await model.refresh(source.id, interactive: false)
+      XCTFail("automatic refresh removing selected server unexpectedly disarmed On Demand under kill switch")
+    } catch AutomationFailure.unsupportedPolicy {}
+    model.reload()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeWaiting)
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "automatic refresh disarmed On Demand kill switch while waiting")
+    XCTAssertEqual(model.vpn.savedPlan, planBefore)
+    XCTAssertEqual(model.selectedID, node.id, "catalog did not roll back while On Demand waited")
+
+    // 2b. Disconnected intent with armed untrusted-Wi-Fi On Demand rules under kill switch:
+    // both automatic refresh removal and startup reconciliation must preserve the armed profile and rules.
+    await model.disconnect()
+    var wifiStrict = strict
+    wifiStrict.onDemandEnabled = false
+    wifiStrict.connectOnUntrustedWiFi = true
+    wifiStrict.trustedWiFiNetworks = ["Home"]
+    try await model.saveSettings(wifiStrict)
+    let wifiPlan = try XCTUnwrap(model.vpn.savedPlan)
+    let wifiRules = tunnel.onDemandRules ?? []
+    XCTAssertEqual(TunnelCommandCoordinator().intent, .disconnected)
+    XCTAssertTrue(tunnel.isOnDemandEnabled)
+    XCTAssertEqual(wifiRules.map(\.action), [.ignore, .connect, .ignore])
+    let stopsBeforeWifi = tunnel.session.stops
+    do {
+      try await model.refresh(source.id, interactive: false)
+      XCTFail("automatic refresh disarmed untrusted-Wi-Fi kill-switch profile with disconnected intent")
+    } catch AutomationFailure.unsupportedPolicy {}
+    model.reload()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeWifi)
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "automatic refresh disarmed untrusted-Wi-Fi On Demand rules")
+    XCTAssertEqual((tunnel.onDemandRules ?? []).map(\.action), [.ignore, .connect, .ignore])
+    XCTAssertEqual(model.vpn.savedPlan, wifiPlan)
+    XCTAssertEqual(model.selectedID, node.id)
+
+    let catalogURL = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+      appropriateFor: nil, create: true).appendingPathComponent("Elarni/subscriptions-v1.json")
+    var catalogJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    catalogJSON["runtimeReconciliationRequired"] = true
+    try JSONSerialization.data(withJSONObject: catalogJSON).write(to: catalogURL, options: [.atomic])
+    let relaunched = IOSAppModel()
+    relaunched.vpn.loadPreferences = { [tunnel] }
+    await relaunched.start()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeWifi)
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "startup reconciliation disarmed untrusted-Wi-Fi kill-switch rules")
+    XCTAssertEqual((tunnel.onDemandRules ?? []).map(\.action), [.ignore, .connect, .ignore])
+    XCTAssertEqual(relaunched.vpn.savedPlan, wifiPlan)
+    XCTAssertEqual(relaunched.selectedID, node.id)
+    XCTAssertNotNil(relaunched.notice)
+    await relaunched.disconnect()
+    model.reload()
+
+    // 3. Contrast: with kill switch off, automatic refresh removing the selected server still disconnects cleanly.
+    var open = originalSettings
+    open.includeAllNetworks = false
+    open.onDemandEnabled = false
+    try await model.saveSettings(open)
+    tunnel.session.fixtureStatus = .connected
+    tunnel.session.providerState = "connected"
+    tunnel.setPlan(planBefore)
+    tunnel.isOnDemandEnabled = false
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = false
+    try await model.vpn.refreshProvider()
+    let stopsBeforeOpen = tunnel.session.stops
+    try await model.refresh(source.id, interactive: false)
+    model.reload()
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeOpen + 1, "non-kill-switch automatic refresh did not disconnect removed server")
+    XCTAssertNil(model.selectedID)
+  }
+
+  // #5: saveSettings pre-builds TunnelPlan with `next` before disconnecting or arming untrusted Wi-Fi.
+  func testSaveSettingsPreBuildsPlanBeforeDisconnectingKillSwitch() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let original = model.settings
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#SaveSettings%20Node")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var strict = original; strict.includeAllNetworks = true; strict.onDemandEnabled = true; strict.connectOnUntrustedWiFi = false
+    if strict != model.settings { try await model.saveSettings(strict) }
+    let tunnel = try await fixtureTunnel(model, on: node)
+    tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    model.vpn.allowSimulatorConnect = true
+    addTeardownBlock { @MainActor in
+      model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
+      if model.settings != original { try? await model.saveSettings(original) }
+      try? await model.delete(group)
+    }
+    let stopsBefore = tunnel.session.stops, savedPlanBefore = model.vpn.savedPlan
+    // Missing Keychain credential passes validate() but fails inside makePlan()/compile().
+    var broken = strict
+    broken.inboundAuthEnabled = true; broken.inboundCredentialRef = "missing.keychain.ref.\(UUID().uuidString)"
+    broken.connectOnUntrustedWiFi = true
+    do { try await model.saveSettings(broken); XCTFail("saveSettings succeeded with missing inbound credentials") } catch {}
+    XCTAssertEqual(tunnel.session.stops, stopsBefore, "failing saveSettings disconnected active kill-switch tunnel")
+    XCTAssertTrue(model.vpn.connected)
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "failing saveSettings disabled On Demand")
+    XCTAssertEqual(model.settings, strict)
+    XCTAssertEqual(model.vpn.savedPlan, savedPlanBefore)
+  }
+
+  // R1-1: saveSettings rechecks connection state after makePlan suspends so an On Demand transition
+  // from waiting to connected reconnects with the new plan (keeping On Demand and savedPlan) and a
+  // transition to connecting aborts with .busy without stopping or disarming anything.
+  func testSaveSettingsRechecksStateWhenOnDemandConnectsDuringMakePlan() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let original = model.settings
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#SaveSuspend%20Node")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var base = original; base.onDemandEnabled = true; base.includeAllNetworks = false; base.connectOnUntrustedWiFi = false
+    if base != model.settings { try await model.saveSettings(base) }
+    let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: node.id))
+    tunnel.session.fixtureStatus = .disconnected
+    tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    model.vpn.manager = tunnel; model.vpn.allowSimulatorConnect = true
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
+
+    let server = try IOSAssetFixtureServer { _ in .data(fixtureGeosite(category: "TEST", count: 1)) }
+    let profile = #"{"Name":"SaveSuspendProfile","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ProxySites":["geosite:test"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#
+    addTeardownBlock { @MainActor in
+      server.stop()
+      model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
+      if model.settings != original { try? await model.saveSettings(original) }
+      try? await model.delete(group)
+      model.reload()
+      for routing in model.routingProfiles where routing.name == "SaveSuspendProfile" {
+        try? await model.editRouting { _ = try $0.delete(id: routing.id) }
+      }
+    }
+
+    // 1. On Demand transitions from waiting (.disconnected) to .connected while makePlan suspends.
+    try model.store?.routing.importProvider(profile, subscriptionID: group.id)
+    var suspendedCount = 0
+    model.store?.routing.prepareRoutingAssets = { req in
+      let prepared = try await server.prepare(req)
+      await MainActor.run {
+        suspendedCount += 1
+        tunnel.session.fixtureStatus = .connected
+      }
+      try await model.vpn.refreshProvider()
+      return prepared
+    }
+    let stopsBefore = tunnel.session.stops, startsBefore = tunnel.session.starts
+    var changed = base; changed.disconnectOnSleep.toggle()
+    try await model.saveSettings(changed)
+    XCTAssertEqual(suspendedCount, 1, "makePlan did not suspend in prepareRoutingAssets")
+    XCTAssertEqual(model.settings, changed)
+    XCTAssertTrue(model.vpn.connected, "saveSettings left tunnel disconnected after On Demand connected mid-save")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "saveSettings erased On Demand after waiting-to-connected transition")
+    XCTAssertEqual(tunnel.session.stops, stopsBefore + 1)
+    XCTAssertEqual(tunnel.session.starts, startsBefore + 1)
+    let expectedPlan = try await model.makePlan(nodeID: node.id)
+    XCTAssertEqual(model.vpn.savedPlan, expectedPlan, "saveSettings erased or failed to persist new plan")
+
+    // 2. On Demand transitions from waiting (.disconnected) to .connecting while makePlan suspends -> .busy, untouched.
+    tunnel.session.fixtureStatus = .disconnected
+    tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    try await model.vpn.refreshProvider()
+    try model.store?.routing.importProvider(
+      profile.replacingOccurrences(of: "geosite.dat", with: "geosite2.dat"),
+      subscriptionID: group.id)
+    model.store?.routing.prepareRoutingAssets = { req in
+      let prepared = try await server.prepare(req)
+      await MainActor.run {
+        suspendedCount += 1
+        tunnel.session.fixtureStatus = .connecting
+      }
+      try await model.vpn.refreshProvider()
+      return prepared
+    }
+    let stopsBeforeBusy = tunnel.session.stops, savedBeforeBusy = model.vpn.savedPlan
+    var changed2 = changed; changed2.disconnectOnSleep.toggle()
+    do {
+      try await model.saveSettings(changed2)
+      XCTFail("saveSettings succeeded while tunnel transitioned to connecting")
+    } catch {
+      XCTAssertEqual(error as? IOSAppError, .busy)
+    }
+    XCTAssertEqual(suspendedCount, 2)
+    XCTAssertEqual(tunnel.session.stops, stopsBeforeBusy, "busy saveSettings stopped connecting tunnel")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "busy saveSettings disarmed On Demand")
+    XCTAssertEqual(model.vpn.savedPlan, savedBeforeBusy, "busy saveSettings erased savedPlan")
+    XCTAssertEqual(model.settings, changed)
+  }
+
+  // #6: Crashed core (reasserting + protectedFailure, !bridgeLost) live-restarts up to 2x/10m when Recovery is off
+  // (including under Kill Switch), skips quarantined/bridgeLost/reconciliation/Recovery-on, and connect() recovers it.
+  func testStoppedCoreLiveRestartsWithinBudgetAndConnectRecoversFailedProvider() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    var clock = 1_000.0
+    model.coreRestartNow = { clock }; model.coreRestarts = CoreRestartBudget()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#CoreRestart%20Node")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
+    if strict != model.settings { try await model.saveSettings(strict) }
+    var recoveryOff = originalPrefs; recoveryOff.automation.enabled = false
+    try model.savePreferences(recoveryOff)
+    let tunnel = try await fixtureTunnel(model, on: node)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    model.vpn.allowSimulatorConnect = true
+    addTeardownBlock { @MainActor in
+      model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      try? await model.delete(group)
+    }
+
+    func crashCore() async throws {
+      tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "protectedFailure"; tunnel.session.bridgeLost = false
+      try await model.vpn.refreshProvider(); XCTAssertTrue(model.vpn.failed)
+    }
+    let stopsBefore = tunnel.session.stops, switchesBefore = tunnel.session.switches
+
+    // 1st and 2nd crashes within 10m live-restart via switchPlan under Kill Switch with 0 stops.
+    try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 1); XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    clock += 60; try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 2); XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    // 3rd crash within 10m stops at budget.
+    clock += 60; try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 2, "third crash bypassed 2-per-10m budget")
+    XCTAssertTrue(model.vpn.failed)
+
+    // Explicit connect() live-restarts failed core when bridge is intact; falls back to disconnect+connect on bridgeLost.
+    await model.connect()
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 3); XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "protectedFailure"; tunnel.session.bridgeLost = true
+    try await model.vpn.refreshProvider()
+    let startsBeforeConnect = tunnel.session.starts
+    await model.connect()
+    XCTAssertEqual(tunnel.session.stops, stopsBefore + 1); XCTAssertEqual(tunnel.session.starts, startsBeforeConnect + 1)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    // Past 10m window: skip quarantinedFailClosed, bridgeLost, runtimeReconciliationRequired, and Recovery on.
+    clock += 700
+    let switchesBeforeSkips = tunnel.session.switches
+    tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "quarantinedFailClosed"; tunnel.session.bridgeLost = false
+    try await model.vpn.refreshProvider(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.switches, switchesBeforeSkips)
+
+    tunnel.session.providerState = "protectedFailure"; tunnel.session.bridgeLost = true
+    try await model.vpn.refreshProvider(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.switches, switchesBeforeSkips)
+
+    tunnel.session.bridgeLost = false; try await model.vpn.refreshProvider()
+    try model.store?.beginSelectionPublication(); try model.store?.rollbackPublication(recoveringAfterInterruption: true)
+    await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.switches, switchesBeforeSkips)
+    try model.store?.finishRuntimeReconciliation()
+
+    var recoveryOn = model.preferences
+    recoveryOn.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id,
+      nodeIDs: [node.id], targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(recoveryOn)
+    await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.switches, switchesBeforeSkips)
+  }
+
+  // R1-3: On live-switch error during failed-core connect(), a "restored" reply with the previous plan B's
+  // digest must not persist candidate plan A; connect() must fall through to disconnect+connect.
+  func testExplicitConnectDoesNotPersistCandidatePlanOnRestoredOtherDigest() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Candidate%20A\nsocks://127.0.0.1:1081#Saved%20B")
+    let nodeA = try XCTUnwrap(group.nodes.first), nodeB = try XCTUnwrap(group.nodes.last)
+    try await model.select(nodeA)
+    var recoveryOff = originalPrefs; recoveryOff.automation.enabled = false
+    try model.savePreferences(recoveryOff)
+    var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
+    if strict != model.settings { try await model.saveSettings(strict) }
+    let planA = try await model.makePlan(nodeID: nodeA.id)
+    let planB = try await model.makePlan(nodeID: nodeB.id)
+    let digestA = IOSAppModel.planDigest(planA), digestB = IOSAppModel.planDigest(planB)
+    XCTAssertNotEqual(digestA, digestB)
+    XCTAssertTrue(IOSVPNController.canSwitchLive(from: planB, to: planA))
+
+    let tunnel = FixtureTunnel(plan: planB)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    model.vpn.manager = tunnel
+    addTeardownBlock { @MainActor in
+      model.vpn.allowSimulatorConnect = false
+      await model.disconnect(); model.vpn.manager = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      try? await model.delete(group)
+    }
+
+    func prepareRestoredFailure(runningDigest: String) async throws {
+      tunnel.setPlan(planB)
+      (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+      tunnel.session.running = runningDigest
+      tunnel.session.reply = "restored"
+      tunnel.session.bridgeLost = false
+      tunnel.session.fixtureStatus = .reasserting
+      tunnel.session.providerState = "protectedFailure"
+      tunnel.session.onSwitchCount = { _ in
+        tunnel.session.providerState = "connected"
+        tunnel.session.fixtureStatus = .connected
+      }
+      try await model.vpn.refreshProvider()
+      XCTAssertTrue(model.vpn.status == .reasserting && model.vpn.failed)
+    }
+
+    // 1. Provider replies "restored" and becomes healthy with B's digest: A must never be persisted on that evidence.
+    model.vpn.allowSimulatorConnect = false
+    try await prepareRestoredFailure(runningDigest: digestB)
+    let switches1 = tunnel.session.switches, stops1 = tunnel.session.stops
+    await model.connect()
+    XCTAssertEqual(tunnel.session.switches, switches1 + 1)
+    XCTAssertEqual(tunnel.session.stops, stops1 + 1, "connect() accepted rolled-back B digest instead of falling through")
+    XCTAssertEqual(model.vpn.savedPlan, planB, "connect() persisted candidate plan A on restored B digest evidence")
+
+    // 2. With simulator connect allowed, connect() falls through to disconnect+connect and starts A fresh.
+    model.vpn.allowSimulatorConnect = true
+    try await prepareRestoredFailure(runningDigest: digestB)
+    let switches2 = tunnel.session.switches, stops2 = tunnel.session.stops, starts2 = tunnel.session.starts
+    await model.connect()
+    XCTAssertEqual(tunnel.session.switches, switches2 + 1)
+    XCTAssertEqual(tunnel.session.stops, stops2 + 1)
+    XCTAssertEqual(tunnel.session.starts, starts2 + 1)
+    XCTAssertEqual(model.vpn.savedPlan, planA)
+    XCTAssertTrue(model.vpn.providerReady)
+
+    // 3. Contrast: when provider is healthy with A's own digest on error path, live recovery succeeds with 0 stops.
+    try await prepareRestoredFailure(runningDigest: digestA)
+    let stops3 = tunnel.session.stops, starts3 = tunnel.session.starts
+    await model.connect()
+    XCTAssertEqual(tunnel.session.stops, stops3, "matching candidate digest unexpectedly fell through to disconnect")
+    XCTAssertEqual(tunnel.session.starts, starts3)
+    XCTAssertEqual(model.vpn.savedPlan, planA)
+    XCTAssertTrue(model.vpn.providerReady)
+  }
+
+  // #7: Failed bridge restart after disconnect restores On Demand, retries once, re-arms On Demand,
+  // sets bridgeRestartFailed without misreporting unexpected disconnect, and retries on next tick.
+  func testFailedBridgeRestartRestoresOnDemandAndRetriesOnNextTick() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    model.resetBridgeRestarts()
+    var openOnDemand = originalSettings; openOnDemand.includeAllNetworks = false; openOnDemand.onDemandEnabled = true
+    if openOnDemand != model.settings { try await model.saveSettings(openOnDemand) }
+    var recoveryOff = originalPrefs; recoveryOff.automation.enabled = false
+    try model.savePreferences(recoveryOff)
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#BridgeFail%20Node")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: node.id))
+    tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    model.vpn.manager = tunnel; model.vpn.allowSimulatorConnect = true
+    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
+    XCTAssertTrue(established)
+    addTeardownBlock { @MainActor in
+      model.resetBridgeRestarts(); model.vpn.allowSimulatorConnect = false
+      await model.disconnect(); model.vpn.manager = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      try? await model.delete(group)
+    }
+
+    model.noteUnexpectedDisconnect()
+    tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "protectedFailure"
+    tunnel.session.bridgeLost = true; tunnel.session.failStart = true
+    try await model.vpn.refreshProvider()
+
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertEqual(tunnel.session.startAttempts, 2, "expected initial connect + 1 retry after disconnect")
+    XCTAssertTrue(model.bridgeRestartFailed); XCTAssertTrue(model.vpn.failed)
+    XCTAssertEqual(model.vpn.stateLabel, String(localized: "Connection needs attention"))
+    XCTAssertEqual(model.vpn.status, .disconnected)
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "On Demand must remain armed after failed bridge restart")
+    XCTAssertTrue(model.canAutoRestartBridge())
+
+    model.notice = nil; model.noteUnexpectedDisconnect()
+    XCTAssertNil(model.notice, "noteUnexpectedDisconnect must not misreport while bridgeRestartFailed is set")
+
+    tunnel.session.failStart = false
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertFalse(model.bridgeRestartFailed); XCTAssertFalse(model.vpn.failed)
+    XCTAssertTrue(model.vpn.providerReady)
+    XCTAssertEqual(model.vpn.stateLabel, String(localized: "Connected"))
+
+    // With Recovery enabled, a failed bridge restart wakes recovery immediately (schedules retry).
+    model.resetBridgeRestarts()
+    var rec = model.preferences
+    rec.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id,
+      nodeIDs: [node.id], targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(rec)
+    _ = model.recovery.pathChanged("bridge-wake", available: true, now: ProcessInfo.processInfo.systemUptime)
+    tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "protectedFailure"
+    tunnel.session.bridgeLost = true; tunnel.session.failStart = true
+    try await model.vpn.refreshProvider()
+    await model.restartLostBridgeIfNeeded(requireForeground: false)
+    XCTAssertTrue(model.bridgeRestartFailed)
+    XCTAssertNotNil(model.recovery.retryAt, "failed bridge restart did not wake recovery")
+    // R1-2: A due recoverIfNeeded() retry that fails with Kill Switch off must keep On Demand enabled.
+    model.foreground = true
+    defer { model.foreground = false }
+    let attemptsBeforeRecovery = tunnel.session.startAttempts
+    model.recovery.rearm(now: ProcessInfo.processInfo.systemUptime - 60)
+    _ = model.recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime - 60, jitter: 0)
+    await model.recoverIfNeeded()
+    XCTAssertEqual(tunnel.session.startAttempts, attemptsBeforeRecovery + 1, "due recoverIfNeeded() did not attempt connect")
+    XCTAssertTrue(tunnel.isOnDemandEnabled, "failed recovery retry after bridgeRestartFailed disarmed On Demand")
+    XCTAssertTrue(model.bridgeRestartFailed, "failed recovery retry cleared bridgeRestartFailed")
+    XCTAssertNotNil(model.vpn.savedPlan)
+    // Explicit Stop cancellation during a recovery retry must not re-arm On Demand.
+    tunnel.pauseSave = true
+    model.recovery.rearm(now: ProcessInfo.processInfo.systemUptime - 60)
+    _ = model.recovery.scheduleRetry(now: ProcessInfo.processInfo.systemUptime - 60, jitter: 0)
+    let recoveryTask = Task { await model.recoverIfNeeded() }
+    while tunnel.pendingSave == nil { await Task.yield() }
+    let stopTask = Task { await model.disconnect() }
+    await Task.yield()
+    tunnel.resumeSave(error: IOSAppError.providerUnavailable)
+    await recoveryTask.value
+    await stopTask.value
+    XCTAssertFalse(tunnel.isOnDemandEnabled, "explicit Stop cancellation re-armed On Demand")
+    XCTAssertFalse(model.bridgeRestartFailed, "disconnect() must clear bridgeRestartFailed")
+  }
+
+  // #8: Interrupted routing edit restores pre-edit checkpoint on relaunch; mid-switch bridgeLost
+  // and kill-switch rollback in commitRouting, publish, and replaceAutomatically keep reconciliation pending.
+  func testRoutingJournalingAndBridgeLostReconciliationSemantics() async throws {
+    let model = IOSAppModel()
+    await model.start(); restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Reconcile%20A\nsocks://127.0.0.1:1081#Reconcile%20B")
+    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
+    try await model.select(first)
+    var strict = originalSettings
+    strict.includeAllNetworks = true; strict.onDemandEnabled = true
+    strict.excludedRoutes = []; strict.includedRoutes = ["0.0.0.0/0", "::/0"]
+    if strict != model.settings { try await model.saveSettings(strict) }
+
+    let profileJSON = try JSONSerialization.data(withJSONObject: [
+      "Name": "JournalTestProfile", "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
+      "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8", "DirectSites": ["full:journal.example"],
+    ])
+    try await model.editRouting { _ = try $0.importContent(String(decoding: profileJSON, as: UTF8.self), selectedSubscriptionID: nil) }
+    model.reload()
+    let profileID = try XCTUnwrap(model.routingProfiles.first(where: { $0.name == "JournalTestProfile" })?.id)
+    let tunnel = try await fixtureTunnel(model, on: first)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    addTeardownBlock { @MainActor in
+      await model.disconnect(); model.vpn.manager = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      model.reload()
+      for routing in model.routingProfiles where routing.name == "JournalTestProfile" {
+        try? await model.editRouting { _ = try $0.delete(id: routing.id) }
+      }
+      try? await model.delete(group)
+    }
+
+    func resetHealthy() async throws {
+      try model.store?.finishRuntimeReconciliation()
+      tunnel.session.bridgeLost = false; tunnel.session.providerState = "connected"; tunnel.session.fixtureStatus = .connected
+      try await model.vpn.refreshProvider()
+    }
+
+    // 1. Interrupted routing edit journals routing checkpoint (selection: false) and restores on relaunch.
+    tunnel.pauseSave = true
+    let editTask = Task { try await model.editRouting { _ = try $0.assign(subscriptionID: group.id, profileID: profileID) } }
+    while tunnel.pendingSave == nil { await Task.yield() }
+    let copyDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-routing-journal-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: copyDir) }
+    try FileManager.default.copyItem(at: try XCTUnwrap(model.directory), to: copyDir)
+    let reopened = try SubscriptionStore(directory: copyDir, routing: RoutingStore(directory: copyDir.appendingPathComponent("Routing", isDirectory: true)))
+    XCTAssertNil((reopened.routing.snapshot()["assignments"] as? [String: String])?[group.id])
+    XCTAssertTrue(reopened.runtimeReconciliationRequired)
+    tunnel.resumeSave(); try await editTask.value
+
+    // 2. commitRouting (automatic): mid-switch bridgeLost under kill switch keeps reconciliation pending.
+    tunnel.session.switchBridgeLost = true
+    do {
+      try await AutomaticPublication.$active.withValue(true) {
+        try await model.editRouting { _ = try $0.assign(subscriptionID: group.id, profileID: nil) }
+      }
+      XCTFail("commitRouting with mid-switch bridgeLost succeeded")
+    } catch IOSAppError.bridgeLost {}
+    XCTAssertEqual(model.store?.runtimeReconciliationRequired, true)
+    try await resetHealthy()
+
+    // 3. commitRouting (automatic): rollback hitting bridgeLost under kill switch keeps reconciliation pending.
+    tunnel.failNextSave = true; tunnel.session.reply = "switched"; tunnel.session.switches = 0
+    tunnel.session.onSwitchCount = { if $0 == 2 { tunnel.session.switchBridgeLost = true } }
+    do {
+      try await AutomaticPublication.$active.withValue(true) {
+        try await model.editRouting { _ = try $0.assign(subscriptionID: group.id, profileID: nil) }
+      }
+      XCTFail("commitRouting with save error succeeded")
+    } catch {}
+    tunnel.session.onSwitchCount = nil
+    XCTAssertEqual(model.store?.runtimeReconciliationRequired, true)
+    try await resetHealthy()
+
+    // 4. publish (automatic): mid-switch bridgeLost under kill switch keeps reconciliation pending.
+    tunnel.session.switchBridgeLost = true
+    let editedConfig = "{\"outbounds\":[{\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":1082}]}}]}"
+    do {
+      try await AutomaticPublication.$active.withValue(true) {
+        try await model.replaceNodeConfig(first, text: editedConfig)
+      }
+      XCTFail("publish with mid-switch bridgeLost succeeded")
+    } catch IOSAppError.bridgeLost {}
+    XCTAssertEqual(model.store?.runtimeReconciliationRequired, true)
+    try await resetHealthy()
+
+    // 5. replaceAutomatically: rollback hitting bridgeLost under kill switch keeps reconciliation pending.
+    var rec = model.preferences
+    rec.automation = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: group.id,
+      nodeIDs: [first.id, second.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: ""),
+                .init(id: "b", url: "https://b.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try model.savePreferences(rec)
+    tunnel.session.switches = 0
+    tunnel.session.onSwitchCount = { if $0 == 2 { tunnel.session.switchBridgeLost = true } }
+    do {
+      try await model.replaceAutomatically(second)
+      XCTFail("replaceAutomatically with rollback bridgeLost succeeded")
+    } catch { XCTAssertEqual(error as? AutomationFailure, .providerFailure) }
+    tunnel.session.onSwitchCount = nil
+    XCTAssertEqual(model.store?.runtimeReconciliationRequired, true)
+    try model.store?.finishRuntimeReconciliation()
+  }
+
+  // #9: Physical path signature ignores .other (utun) and .loopback, treats .vpnInactive as available,
+  // and does not trigger recovery.pathChanged or commands.invalidateAutomatic() when own VPN appears.
+  func testPhysicalPathFilteringIgnoresOwnVPNAndTreatsVPNInactiveAsAvailable() async throws {
+    // The simulator's own path updates would race the snapshots fed here.
+    let model = IOSAppModel(watchesNetworkPath: false)
+    await model.start()
+
+    let wifi = IOSAppModel.PhysicalInterface(index: 12, type: .wifi, name: "en0")
+    let utun = IOSAppModel.PhysicalInterface(index: 25, type: .other, name: "utun3")
+    let lo = IOSAppModel.PhysicalInterface(index: 1, type: .loopback, name: "lo0")
+    let cellular = IOSAppModel.PhysicalInterface(index: 14, type: .cellular, name: "pdp_ip0")
+
+    XCTAssertTrue(IOSAppModel.PhysicalPathSnapshot.isAvailable(status: .satisfied, vpnInactive: false))
+    XCTAssertTrue(IOSAppModel.PhysicalPathSnapshot.isAvailable(status: .unsatisfied, vpnInactive: true))
+    XCTAssertFalse(IOSAppModel.PhysicalPathSnapshot.isAvailable(status: .unsatisfied, vpnInactive: false))
+
+    let wifiOnly = IOSAppModel.PhysicalPathSnapshot(available: true, supportsIPv4: true, supportsIPv6: true,
+                                                    interfaces: [wifi], gateways: ["192.0.2.1"])
+    let wifiPlusVPN = IOSAppModel.PhysicalPathSnapshot(available: true, supportsIPv4: true, supportsIPv6: true,
+                                                       interfaces: [wifi, utun, lo], gateways: ["192.0.2.1"])
+    let down = IOSAppModel.PhysicalPathSnapshot(available: false, supportsIPv4: false, supportsIPv6: false, interfaces: [])
+    XCTAssertEqual(wifiOnly.signature, wifiPlusVPN.signature, ".other and .loopback must not alter physical signature")
+
+    // Seed all 3 dedicated monitors (wifi, cellular, wired).
+    XCTAssertFalse(model.applyPhysicalPath(wifiOnly, monitorIndex: 0, now: 100))
+    XCTAssertFalse(model.applyPhysicalPath(down, monitorIndex: 1, now: 100))
+    XCTAssertTrue(model.applyPhysicalPath(down, monitorIndex: 2, now: 100))
+    XCTAssertTrue(model.recovery.online)
+    XCTAssertEqual(model.networkInfo["Status"], String(localized: "Available"))
+    XCTAssertEqual(model.networkInfo["Interfaces"], "Wi-Fi (en0)")
+
+    let epochAfterInitial = model.recovery.epoch
+    // Own VPN appearing (utun + loopback) must NOT trigger recovery.pathChanged or cancel automatic work.
+    var entered = false
+    var autoCancelled = false
+    let autoTask = Task {
+      _ = await model.perform(automatic: true, reportError: false) {
+        entered = true
+        do { try await Task.sleep(for: .seconds(5)) }
+        catch is CancellationError { autoCancelled = true; throw CancellationError() }
+      }
+    }
+    while !entered { await Task.yield() }
+    XCTAssertFalse(model.applyPhysicalPath(wifiPlusVPN, monitorIndex: 0, now: 105))
+    XCTAssertEqual(model.recovery.epoch, epochAfterInitial, "own VPN interface triggered network change")
+    XCTAssertFalse(autoCancelled, "own VPN interface invalidated automatic work")
+    XCTAssertEqual(model.networkInfo["Interfaces"], "Wi-Fi (en0)")
+
+    // Real physical handoff (cellular comes up) DOES trigger pathChanged and invalidate automatic work.
+    let cellUp = IOSAppModel.PhysicalPathSnapshot(available: true, supportsIPv4: true, supportsIPv6: false,
+                                                  interfaces: [cellular], gateways: ["198.51.100.1"])
+    XCTAssertTrue(model.applyPhysicalPath(cellUp, monitorIndex: 1, now: 110))
+    await autoTask.value
+    XCTAssertTrue(autoCancelled, "real physical handoff did not invalidate automatic work")
+    XCTAssertNotEqual(model.recovery.epoch, epochAfterInitial, "real physical handoff did not trigger pathChanged")
+  }
+
+  // #10: noteTransferCheck skips verdicts during store.publicationInProgress, drops stale replies
+  // whose non-empty configurationDigest is in rolledBackPlanDigests and != savedPlan, still applies
+  // matching/omitted/legitimately diverged digests, and clears tracking on disconnect and re-persist.
+  func testNoteTransferCheckDropsStaleRolledBackDigestAndGuardsPublication() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Digest%20A\nsocks://127.0.0.1:1081#Digest%20B")
+    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
+    try await model.select(first)
+    let planA = try await model.makePlan(nodeID: first.id)
+    let planB = try await model.makePlan(nodeID: second.id)
+    let digestA = IOSAppModel.planDigest(planA)
+    let digestB = IOSAppModel.planDigest(planB)
+    XCTAssertNotEqual(digestA, digestB)
+
+    let tunnel = try await fixtureTunnel(model, on: first)
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+      try? await model.delete(group)
+    }
+
+    // Roll back a failed select(second) so digestB is recorded in rolledBackPlanDigests.
+    tunnel.session.reply = "restored"
+    do {
+      try await model.select(second)
+      XCTFail("refused select succeeded")
+    } catch IOSAppError.switchFailed {}
+    XCTAssertTrue(model.rolledBackPlanDigests.contains(digestB), "rolled-back candidate digest was not recorded")
+    XCTAssertFalse(model.rolledBackPlanDigests.contains(digestA), "restored plan digest stayed in rolledBackPlanDigests")
+
+    // 1. Stale reply carrying rolled-back digestB is dropped and does not pull healthAt forward.
+    _ = model.recovery.pathChanged("digest-test", available: true, now: 100)
+    model.recovery.scheduleHealth(now: 100, jitter: 0)
+    let scheduledHealth = try XCTUnwrap(model.recovery.healthAt)
+    XCTAssertGreaterThan(scheduledHealth, 110)
+    tunnel.session.running = digestB
+    tunnel.session.transferStalled = true
+    try await model.vpn.refreshProvider()
+    model.noteTransferCheck(now: 105)
+    XCTAssertEqual(model.recovery.healthAt, scheduledHealth, "stale rolled-back digest pulled healthAt forward")
+
+    // 2. While store.publicationInProgress is true, even a matching digest verdict is skipped.
+    tunnel.session.running = digestA
+    try await model.vpn.refreshProvider()
+    try model.store?.beginSelectionPublication()
+    model.noteTransferCheck(now: 106)
+    XCTAssertEqual(model.recovery.healthAt, scheduledHealth, "verdict applied during store.publicationInProgress")
+    try model.store?.rollbackPublication()
+
+    // 3. Matching digestA applies the stall verdict and pulls healthAt to now.
+    model.noteTransferCheck(now: 107)
+    XCTAssertEqual(model.recovery.healthAt, 107, "matching digest did not apply transfer stall")
+
+    // 4. Omitted digest ("") and legitimately diverged digest (not in rolledBackPlanDigests) still apply.
+    model.recovery.scheduleHealth(now: 110, jitter: 0)
+    tunnel.session.generation += 1
+    tunnel.session.running = ""
+    try await model.vpn.refreshProvider()
+    model.noteTransferCheck(now: 112)
+    XCTAssertEqual(model.recovery.healthAt, 112, "omitted digest did not apply transfer stall")
+
+    model.recovery.scheduleHealth(now: 120, jitter: 0)
+    tunnel.session.generation += 1
+    tunnel.session.running = IOSAppModel.planDigest(Data("legit-diverged".utf8))
+    try await model.vpn.refreshProvider()
+    model.noteTransferCheck(now: 122)
+    XCTAssertEqual(model.recovery.healthAt, 122, "legitimately diverged digest did not apply transfer stall")
+
+    // 5. Re-persisting planB removes digestB from rolledBackPlanDigests; disconnect clears all digests.
+    try await model.vpn.persist(planB, settings: model.settings, allowOnDemand: true)
+    XCTAssertFalse(model.rolledBackPlanDigests.contains(digestB), "persist did not remove re-persisted digest")
+    model.noteRolledBackPlan(planB, restored: planA)
+    XCTAssertTrue(model.rolledBackPlanDigests.contains(digestB))
+    await model.disconnect()
+    XCTAssertTrue(model.rolledBackPlanDigests.isEmpty, "disconnect did not clear rolledBackPlanDigests")
   }
 
   // 5.5: iOS saveSettings policyOnly fast-path updates On Demand / monitoring without tearing down
@@ -2769,6 +3564,67 @@ final class ElarniTests: XCTestCase {
     try await model.delete(group)
   }
 
+  // R1-4: Shortcuts ConnectIntent / ConnectionIntents.set(true) refreshes a reasserting provider and
+  // routes failed-core recovery through model.connect() after the automatic core restart budget is spent.
+  func testConnectIntentRecoversFailedCoreAfterBudgetExhausted() async throws {
+    let app = IOSAppModel.shared, model = IOSAppModel()
+    IOSAppModel.shared = model
+    defer { IOSAppModel.shared = app }
+    await model.start(); restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    var clock = 2_000.0
+    model.coreRestartNow = { clock }; model.coreRestarts = CoreRestartBudget()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#IntentRecover%20Node")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
+    if strict != model.settings { try await model.saveSettings(strict) }
+    var recoveryOff = originalPrefs; recoveryOff.automation.enabled = false
+    try model.savePreferences(recoveryOff)
+    let tunnel = try await fixtureTunnel(model, on: node)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    model.vpn.allowSimulatorConnect = true
+    addTeardownBlock { @MainActor in
+      model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      try? await model.delete(group)
+    }
+
+    func crashCore() async throws {
+      tunnel.session.fixtureStatus = .reasserting
+      tunnel.session.providerState = "protectedFailure"
+      tunnel.session.bridgeLost = false
+      try await model.vpn.refreshProvider()
+      XCTAssertTrue(model.vpn.failed)
+    }
+
+    // Exhaust the 2-per-10m automatic core restart budget, leaving the 3rd crash in reasserting protectedFailure.
+    try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    clock += 60; try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    clock += 60; try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
+    XCTAssertEqual(model.vpn.status, .reasserting)
+    XCTAssertTrue(model.vpn.failed)
+
+    let switchesBefore = tunnel.session.switches, stopsBefore = tunnel.session.stops
+    _ = try await ConnectIntent().perform()
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 1, "ConnectIntent skipped failed-core live recovery")
+    XCTAssertEqual(tunnel.session.stops, stopsBefore, "ConnectIntent stopped kill-switch tunnel instead of live switch")
+    XCTAssertTrue(model.vpn.providerReady)
+    XCTAssertFalse(model.vpn.failed)
+
+    // Healthy connected and non-failed reasserting states stay idempotent.
+    _ = try await ConnectIntent().perform()
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 1)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
+    tunnel.session.fixtureStatus = .reasserting
+    tunnel.session.providerState = "connecting"
+    try await model.vpn.refreshProvider()
+    _ = try await ConnectIntent().perform()
+    XCTAssertEqual(tunnel.session.switches, switchesBefore + 1)
+    XCTAssertEqual(tunnel.session.stops, stopsBefore)
+  }
+
   // A publish while iOS is still connecting is refused as busy. Its rollback must
   // not leave runtime reconciliation pending, or every later switch is refused.
   func testPublishWhileConnectingDoesNotBlockLaterSwitch() async throws {
@@ -3317,6 +4173,28 @@ final class ElarniTests: XCTestCase {
     try await model.delete(source)
   }
 
+  func testServerConfigEditOfUnrefreshedRemoteSubscriptionIsRefused() async throws {
+    let fixture = try CatalogFixture(); defer { fixture.remove() }
+    let store = try fixture.store()
+    let config: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
+    let payload: [String: Any] = [
+      "version": 1,
+      "subscriptions": [[
+        "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub",
+        "fallbackHosts": [], "fetchOptions": [:],
+        "nodes": [["id": "fresh-1", "name": "Fresh", "format": "xrayProfile", "config": config, "groupOverrides": [:], "ipPreference": NSNull()]],
+      ]],
+      "routes": [], "assignments": [:],
+    ]
+    _ = try await store.beginBackupRestore(payload)
+    try store.finishBackupRestore()
+    let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
+    let nodeID = try XCTUnwrap((groups.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String)
+    let edit = #"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1082}]},"tag":"proxy"}]}"#
+    do { _ = try await store.replaceNodeConfig(nodeID: nodeID, content: edit); XCTFail("an unrefreshed remote server was edited") }
+    catch { XCTAssertEqual(error as? NodeConfigRefusal, .refreshRequired, "\(error)") }
+  }
+
   func testLegacyUUIDRoutingPlanAndReductionText() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-ios-migration-\(UUID())", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -3511,6 +4389,10 @@ final class ElarniTests: XCTestCase {
           headers += "Profile-Title: Northwind\r\n"
         } else if request.contains("/shrink") {
           body = (connections.failing ? "" : "socks://127.0.0.1:1080#Shrink%20First\n") + "socks://127.0.0.1:1081#Shrink%20Second\n"
+        } else if request.contains("/telegram-only") {
+          body = connections.failing
+            ? "tg://proxy?server=198.51.100.1&port=443&secret=00000000000000000000000000000000\n"
+            : "socks://127.0.0.1:1080#Protected%20Node\n"
         } else if request.contains("/meta") {
           body = #"{"sId":"fixture","enabled":true,"subUrl":"http://127.0.0.1:\#(connections.port)/raw"}"#
         }
@@ -4158,6 +5040,65 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(SubscriptionDetailView.actionTitle("billing"), "Billing")
   }
 
+  func testRoutesDefaultDraftDoesNotAutosaveEnforcementOffBeforeSave() throws {
+    var saved = IOSTunnelSettings()
+    saved.includedRoutes = ["10.0.0.0/8"]
+    saved.enforceRoutes = true
+    try saved.validate()
+
+    var draft = saved
+    draft.includedRoutes = ["0.0.0.0/0", "::/0"]
+
+    // Typing a /0 route must not flip switches in the switch-only autosave path.
+    let switchOnly = ConnectionEditor.merge(kind: .routes, saved: saved, draft: draft, base: saved, typed: false)
+    XCTAssertEqual(switchOnly, saved)
+    XCTAssertTrue(switchOnly.enforceRoutes)
+    XCTAssertEqual(switchOnly.includedRoutes, ["10.0.0.0/8"])
+
+    // Saving commits /0 with enforceRoutes cleared so validation succeeds.
+    let committed = ConnectionEditor.merge(kind: .routes, saved: saved, draft: draft, base: saved, typed: true)
+    XCTAssertEqual(committed.includedRoutes, ["0.0.0.0/0", "::/0"])
+    XCTAssertFalse(committed.enforceRoutes)
+    XCTAssertNoThrow(try committed.validate())
+  }
+
+  @MainActor
+  func testLogsOffPushesLevelOnConnectingToConnectedWithoutPolling() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let logs = try XCTUnwrap(model.logsDirectory)
+    try? FileManager.default.removeItem(at: logs)
+    defer { try? FileManager.default.removeItem(at: logs) }
+
+    try model.setLogLevel("debug")
+    let tunnel = FixtureTunnel(plan: Data("{}".utf8))
+    tunnel.session.fixtureStatus = .connecting
+    model.vpn.manager = tunnel
+    defer { model.vpn.manager = nil }
+    try await model.vpn.refreshProvider()
+    XCTAssertFalse(model.vpn.connected)
+
+    // Selecting Off while connecting writes Off to disk and does not message the provider yet.
+    try model.setLogLevel("none")
+    XCTAssertEqual(tunnel.session.logReads, [])
+    XCTAssertFalse(LogsView.shouldPoll(level: "none"))
+
+    // Transitioning .connecting -> .connected delivers Off automatically via the VPN status observer
+    // even when LogsView has already been dismissed, without continued polling.
+    tunnel.session.fixtureStatus = .connected
+    NotificationCenter.default.post(name: .NEVPNStatusDidChange, object: tunnel.connection)
+    for _ in 0..<50 where tunnel.session.logReads.isEmpty {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertTrue(model.vpn.connected)
+    XCTAssertEqual(tunnel.session.logReads, [0])
+
+    // Subsequent status notifications do not re-poll once delivered.
+    NotificationCenter.default.post(name: .NEVPNStatusDidChange, object: tunnel.connection)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(tunnel.session.logReads, [0])
+  }
+
   func testNetworkPathInterfaceNamesAndLocalizedSort() {
     XCTAssertEqual(IOSAppModel.interfaceTypeName(.wifi), "Wi-Fi")
     XCTAssertEqual(IOSAppModel.interfaceTypeName(.cellular), "Cellular")
@@ -4195,6 +5136,656 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(IOSAppModel.gatewaysText([]), "None")
     let gateway = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
     XCTAssertEqual(IOSAppModel.gatewaysText([gateway]), "\(gateway)")
+  }
+
+  // Catch-22 in ConnectionEditor switch auto-save:
+  // Trap A: flipping HTTP inbound ON when socksPort == httpPort waits for the user to edit HTTP port.
+  // Trap B: editing Included routes (or SOCKS port) and flipping the switch ON saves the valid full draft.
+  func testConnectionEditorSwitchSavePlanAvoidsCatch22Traps() {
+    // Trap A: matching ports while HTTP inbound was off -> turning HTTP inbound ON waits instead of snapping off.
+    var matchingPorts = IOSTunnelSettings()
+    matchingPorts.socksPort = 10891
+    matchingPorts.httpPort = 10891
+    matchingPorts.httpInboundEnabled = false
+    var trapADraft = matchingPorts
+    trapADraft.httpInboundEnabled = true
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .connection, saved: matchingPorts, draft: trapADraft, base: matchingPorts),
+      .waitForEdit
+    )
+
+    // Once the user edits HTTP port (or SOCKS port) to differ, switch auto-save commits the valid full draft.
+    var fixedPortsDraft = trapADraft
+    fixedPortsDraft.httpPort = 10892
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .connection, saved: matchingPorts, draft: fixedPortsDraft, base: matchingPorts),
+      .fullDraft(fixedPortsDraft)
+    )
+
+    // Trap B: default /0 routes edited to a specific subnet, then Enforce tunnel routes flipped ON -> saves full draft.
+    let defaultRoutes = IOSTunnelSettings()
+    var trapBDraft = defaultRoutes
+    trapBDraft.includedRoutes = ["10.0.0.0/8"]
+    trapBDraft.enforceRoutes = true
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .routes, saved: defaultRoutes, draft: trapBDraft, base: defaultRoutes),
+      .fullDraft(trapBDraft)
+    )
+
+    // Flipping Enforce tunnel routes ON while /0 is still present waits for the user to edit Included routes.
+    var enforceOnlyDraft = defaultRoutes
+    enforceOnlyDraft.enforceRoutes = true
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .routes, saved: defaultRoutes, draft: enforceOnlyDraft, base: defaultRoutes),
+      .waitForEdit
+    )
+
+    // Normal switch flip still saves switches only without prematurely committing unrelated typed edits.
+    var muxAndTyping = IOSTunnelSettings()
+    muxAndTyping.muxEnabled = true
+    muxAndTyping.tlsFingerprint = "firefox"
+    var expectedSwitchesOnly = IOSTunnelSettings()
+    expectedSwitchesOnly.muxEnabled = true
+    XCTAssertEqual(
+      ConnectionEditor.switchSavePlan(kind: .advanced, saved: IOSTunnelSettings(), draft: muxAndTyping, base: IOSTunnelSettings()),
+      .switchesOnly(expectedSwitchesOnly)
+    )
+
+    // No switch change returns nil.
+    var typedOnly = IOSTunnelSettings()
+    typedOnly.socksPort = 10895
+    XCTAssertNil(
+      ConnectionEditor.switchSavePlan(kind: .connection, saved: IOSTunnelSettings(), draft: typedOnly, base: IOSTunnelSettings())
+    )
+  }
+
+  // Hidden invalid fields must not lock the Back button when the feature is turned off or switched away.
+  func testHiddenInvalidSettingsFieldsDoNotBlockValidationWhenDisabled() throws {
+    // 1. Fragmentation turned OFF after typing invalid packets/length/interval keeps saved valid values.
+    var savedFrag = IOSTunnelSettings()
+    savedFrag.fragmentationEnabled = true
+    savedFrag.fragmentPackets = "tlshello"
+    savedFrag.fragmentLength = "100-200"
+    savedFrag.fragmentInterval = "0-1"
+    var fragDraft = savedFrag
+    fragDraft.fragmentPackets = "bad"
+    fragDraft.fragmentLength = "0-0"
+    fragDraft.fragmentInterval = "5000"
+    XCTAssertThrowsError(try ConnectionEditor.merge(kind: .advanced, saved: savedFrag, draft: fragDraft, base: savedFrag, typed: true).validate())
+    fragDraft.fragmentationEnabled = false
+    let fragOff = ConnectionEditor.merge(kind: .advanced, saved: savedFrag, draft: fragDraft, base: savedFrag, typed: true)
+    try fragOff.validate()
+    XCTAssertFalse(fragOff.fragmentationEnabled)
+    XCTAssertEqual(fragOff.fragmentPackets, "tlshello")
+    XCTAssertEqual(fragOff.fragmentLength, "100-200")
+    XCTAssertEqual(fragOff.fragmentInterval, "0-1")
+    // Valid fragment edits made before turning off are still kept.
+    fragDraft.fragmentLength = "50-100"
+    let fragOffPartial = ConnectionEditor.merge(kind: .advanced, saved: savedFrag, draft: fragDraft, base: savedFrag, typed: true)
+    try fragOffPartial.validate()
+    XCTAssertEqual(fragOffPartial.fragmentLength, "50-100")
+
+    // 2. HTTP inbound turned OFF after typing httpPort = 0 keeps saved valid httpPort.
+    var savedHTTP = IOSTunnelSettings()
+    savedHTTP.httpInboundEnabled = true
+    savedHTTP.httpPort = 10891
+    var httpDraft = savedHTTP
+    httpDraft.httpPort = 0
+    XCTAssertThrowsError(try ConnectionEditor.merge(kind: .connection, saved: savedHTTP, draft: httpDraft, base: savedHTTP, typed: true).validate())
+    httpDraft.httpInboundEnabled = false
+    let httpOff = ConnectionEditor.merge(kind: .connection, saved: savedHTTP, draft: httpDraft, base: savedHTTP, typed: true)
+    try httpOff.validate()
+    XCTAssertFalse(httpOff.httpInboundEnabled)
+    XCTAssertEqual(httpOff.httpPort, 10891)
+
+    // 3. Server tests switched from Proxy to Direct TCP / Direct ICMP after invalid URL, status, or HEAD+body.
+    let model = IOSAppModel()
+    let savedPrefs = IOSPreferences()
+    for mode in ["tcp", "icmp"] {
+      var badURL = savedPrefs
+      badURL.probeURL = "not-a-url"
+      XCTAssertThrowsError(try model.validatePreferences(PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badURL, base: savedPrefs)))
+      badURL.probeMode = mode
+      let mergedURL = PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badURL, base: savedPrefs)
+      try model.validatePreferences(mergedURL)
+      XCTAssertEqual(mergedURL.probeMode, mode)
+      XCTAssertEqual(mergedURL.probeURL, savedPrefs.probeURL)
+
+      var badStatus = savedPrefs
+      badStatus.probeExpectedStatus = 0
+      badStatus.probeMode = mode
+      let mergedStatus = PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badStatus, base: savedPrefs)
+      try model.validatePreferences(mergedStatus)
+      XCTAssertEqual(mergedStatus.probeExpectedStatus, savedPrefs.probeExpectedStatus)
+
+      var badHead = savedPrefs
+      badHead.probeMethod = "HEAD"
+      badHead.probeExpectedBody = "ok"
+      XCTAssertThrowsError(try model.validatePreferences(PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badHead, base: savedPrefs)))
+      badHead.probeMode = mode
+      let mergedHead = PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: badHead, base: savedPrefs)
+      try model.validatePreferences(mergedHead)
+      XCTAssertEqual(mergedHead.probeMethod, savedPrefs.probeMethod)
+      XCTAssertEqual(mergedHead.probeExpectedBody, savedPrefs.probeExpectedBody)
+    }
+    // Valid HTTP edits made before switching away from Proxy are still preserved.
+    var validHTTP = savedPrefs
+    validHTTP.probeURL = "https://example.com/204"
+    validHTTP.probeMode = "tcp"
+    let mergedValid = PreferencesEditor.merge(kind: .tests, saved: savedPrefs, draft: validHTTP, base: savedPrefs)
+    try model.validatePreferences(mergedValid)
+    XCTAssertEqual(mergedValid.probeMode, "tcp")
+    XCTAssertEqual(mergedValid.probeURL, "https://example.com/204")
+  }
+
+  // Routing refresh refreshes both geofiles and ManagedSources on the profile.
+  func testRefreshRoutingDataRefreshesGeofilesAndManagedSources() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let payload: [String: Any] = [
+      "Name": "Managed refresh fixture",
+      "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
+      "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8",
+      "ManagedSources": [
+        ["id": "src-1", "url": "https://127.0.0.1:1/domains.txt", "destination": "block", "matchMode": "subdomains"],
+      ],
+    ]
+    let encoded = try JSONSerialization.data(withJSONObject: payload).base64EncodedString()
+    try await model.importInput("happ://routing/add/" + encoded)
+    model.reload()
+    let profile = try XCTUnwrap(model.routingProfiles.first { $0.name == "Managed refresh fixture" })
+    XCTAssertEqual(profile.raw["geofileStatus"] as? String, "pending")
+    XCTAssertNil(profile.managedError)
+    var refreshError: Error?
+    do {
+      try await model.refreshRoutingData(profile)
+    } catch {
+      refreshError = error
+    }
+    model.reload()
+    let updated = model.routingProfiles.first { $0.id == profile.id }
+    try await model.editRouting { _ = try $0.delete(id: profile.id) }
+    model.reload()
+    XCTAssertNotNil(refreshError, "Loopback managed source without approval must fail refresh")
+    let verified = try XCTUnwrap(updated)
+    XCTAssertEqual(verified.raw["geofileStatus"] as? String, "ready", "geofiles were not refreshed")
+    XCTAssertEqual(verified.managedError, "authorization", "managed source was not refreshed by refreshRoutingData")
+  }
+
+  private func makeStorageFixture() throws -> (dir: URL, defaults: UserDefaults, cleanup: () -> Void) {
+    let id = UUID().uuidString
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-reset-\(id)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let suite = "elarni.ios.reset.\(id)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defaults.removePersistentDomain(forName: suite)
+    return (dir, defaults, {
+      try? FileManager.default.removeItem(at: dir)
+      defaults.removePersistentDomain(forName: suite)
+    })
+  }
+
+  private func asideFiles(in dir: URL, stem: String) -> [String] {
+    ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+      .filter { $0.hasPrefix("\(stem).unreadable-") && $0.hasSuffix(".json") }
+  }
+
+  private func seedStorage(dir: URL, defaults: UserDefaults) async throws -> String {
+    let seed = IOSAppModel(storageDirectory: dir, userDefaults: defaults)
+    await seed.start()
+    XCTAssertTrue(seed.loaded)
+    try await seed.importInput("socks://127.0.0.1:1080#Kept")
+    try await seed.importInput(#"{"Name":"Before","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
+    var nextSettings = seed.settings; nextSettings.socksPort = 10990
+    try await seed.saveSettings(nextSettings)
+    var nextPrefs = seed.preferences; nextPrefs.theme = "dark"
+    try seed.savePreferences(nextPrefs)
+    return try XCTUnwrap(seed.subscriptions.first?.id)
+  }
+
+  func testResetStorageCorruptSubscriptionsSetsAsideOnlyCatalog() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("subscriptions-v1.json"))
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("refresh-transaction-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(model.storageResettable)
+    XCTAssertEqual(model.recentIssues.last?.code, "storage_corrupt")
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertTrue(model.subscriptions.isEmpty)
+    XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
+    XCTAssertEqual(model.settings.socksPort, 10990)
+    XCTAssertEqual(model.preferences.theme, "dark")
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "subscriptions-v1").count, 1)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "refresh-transaction-v1").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir.appendingPathComponent("Routing"), stem: "routing-v1").isEmpty)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "ios-settings").isEmpty)
+    XCTAssertEqual(model.notice, "Elarni was reset. Restore a backup or add a subscription.")
+  }
+
+  func testResetStorageCorruptRoutingKeepsSubscriptions() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let routingDir = fixture.dir.appendingPathComponent("Routing", isDirectory: true)
+    try Data("{bad".utf8).write(to: routingDir.appendingPathComponent("routing-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(model.storageResettable)
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertTrue(model.routingProfiles.isEmpty)
+    XCTAssertEqual(asideFiles(in: routingDir, stem: "routing-v1").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+  }
+
+  func testResetStorageCorruptRoutingBesideJournalReplaysInterruptedEdit() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let routingDir = fixture.dir.appendingPathComponent("Routing", isDirectory: true)
+    let routing = try RoutingStore(directory: routingDir)
+    let store = try SubscriptionStore(directory: fixture.dir, routing: routing, secretAccess: IOSAppModel.defaultSecretAccess())
+    try store.beginRoutingPublication()
+    let journalURL = fixture.dir.appendingPathComponent("refresh-transaction-v1.json")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: journalURL.path))
+    try Data("{bad".utf8).write(to: routingDir.appendingPathComponent("routing-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertEqual(asideFiles(in: routingDir, stem: "routing-v1").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "refresh-transaction-v1").isEmpty)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: journalURL.path))
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
+    let reopened = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await reopened.start()
+    XCTAssertTrue(reopened.loaded)
+    XCTAssertEqual(reopened.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(reopened.routingProfiles.map(\.name), ["Before"])
+  }
+
+  func testResetStorageCorruptIOSSettingsAndPreferencesPreserveCatalog() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    var invalid = IOSTunnelSettings(); invalid.socksPort = 0
+    try JSONEncoder().encode(invalid).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
+    let settingsModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await settingsModel.start()
+    XCTAssertEqual(settingsModel.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(settingsModel.storageResettable)
+    await settingsModel.resetStorage()
+    XCTAssertTrue(settingsModel.loaded)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-settings").count, 1)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    XCTAssertEqual(settingsModel.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(settingsModel.routingProfiles.map(\.name), ["Before"])
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-preferences.json"))
+    let prefsModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await prefsModel.start()
+    XCTAssertEqual(prefsModel.storageFailure?.code, "storage_corrupt")
+    await prefsModel.resetStorage()
+    XCTAssertTrue(prefsModel.loaded)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-preferences").count, 1)
+    XCTAssertEqual(prefsModel.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(prefsModel.routingProfiles.map(\.name), ["Before"])
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-recovery.json"))
+    let recoveryModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await recoveryModel.start()
+    XCTAssertEqual(recoveryModel.storageFailure?.code, "storage_corrupt")
+    await recoveryModel.resetStorage()
+    XCTAssertTrue(recoveryModel.loaded)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "ios-recovery").count, 1)
+    XCTAssertEqual(recoveryModel.subscriptions.map(\.id), [subID])
+  }
+
+  func testResetStorageRefusesHealthyAndUnavailableStorage() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let healthy = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await healthy.start()
+    XCTAssertTrue(healthy.loaded)
+    XCTAssertNil(healthy.storageFailure)
+    XCTAssertFalse(healthy.storageResettable)
+    await healthy.resetStorage()
+    XCTAssertEqual(healthy.subscriptions.map(\.id), [subID])
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
+    XCTAssertEqual(chmod(catalogURL.path, 0o000), 0)
+    defer { _ = chmod(catalogURL.path, 0o644) }
+    let unavailable = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await unavailable.start()
+    XCTAssertFalse(unavailable.loaded)
+    XCTAssertEqual(unavailable.storageFailure?.code, "storage_unavailable")
+    XCTAssertFalse(unavailable.storageResettable)
+    XCTAssertEqual(unavailable.recentIssues.last?.code, "storage_unavailable")
+    await unavailable.resetStorage()
+    XCTAssertFalse(unavailable.loaded)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: catalogURL.path))
+  }
+
+  func testResetStorageDisconnectsActiveVPNAndClearsSavedPlan() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("subscriptions-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    let tunnel = FixtureTunnel(plan: Data("plan".utf8))
+    model.vpn.manager = tunnel
+    try await model.vpn.refreshProvider()
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertTrue(model.storageResettable)
+    XCTAssertTrue(model.vpn.active)
+    XCTAssertNotNil(model.vpn.savedPlan)
+    await model.resetStorage()
+    XCTAssertEqual(tunnel.session.stops, 1)
+    XCTAssertFalse(model.vpn.active)
+    XCTAssertNil(model.vpn.savedPlan)
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "subscriptions-v1").count, 1)
+  }
+
+  func testResetStorageCorruptJournalPreservesValidSubscriptions() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
+    let savedCatalog = try Data(contentsOf: catalogURL)
+    let journalBytes = Data("{bad".utf8)
+    try journalBytes.write(to: fixture.dir.appendingPathComponent("refresh-transaction-v1.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(model.storageResettable)
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(model.routingProfiles.map(\.name), ["Before"])
+    XCTAssertTrue(FileManager.default.fileExists(atPath: catalogURL.path))
+    XCTAssertEqual(try Data(contentsOf: catalogURL), savedCatalog)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    let movedJournal = asideFiles(in: fixture.dir, stem: "refresh-transaction-v1")
+    XCTAssertEqual(movedJournal.count, 1)
+    XCTAssertEqual(try Data(contentsOf: fixture.dir.appendingPathComponent(movedJournal[0])), journalBytes)
+  }
+
+  func testResetStoragePropagatesVPNLoadErrorBeforeRenaming() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
+    let corruptBytes = Data("{bad".utf8)
+    try corruptBytes.write(to: catalogURL)
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    let plan = Data("plan".utf8)
+    let tunnel = FixtureTunnel(plan: plan)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier = model.vpn.extensionID
+    var loadCalls = 0
+    model.vpn.loadPreferences = {
+      loadCalls += 1
+      if loadCalls == 1 { throw IOSAppError.providerUnavailable }
+      return [tunnel]
+    }
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertTrue(model.storageResettable)
+    XCTAssertEqual(loadCalls, 0)
+    await model.resetStorage()
+    XCTAssertEqual(loadCalls, 1)
+    XCTAssertFalse(model.loaded)
+    XCTAssertTrue(model.storageResettable)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertNotNil(model.errorMessage)
+    XCTAssertEqual(model.recentIssues.last?.code, "provider_unavailable")
+    XCTAssertNil(model.notice)
+    XCTAssertEqual(try Data(contentsOf: catalogURL), corruptBytes)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+    XCTAssertEqual(tunnel.session.stops, 0)
+    XCTAssertEqual(tunnel.session.fixtureStatus, .connected)
+    XCTAssertEqual((tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data, plan)
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertEqual(tunnel.session.stops, 1)
+    XCTAssertFalse(model.vpn.active)
+    XCTAssertNil(model.vpn.savedPlan)
+    XCTAssertEqual(asideFiles(in: fixture.dir, stem: "subscriptions-v1").count, 1)
+    XCTAssertEqual(model.notice, "Elarni was reset. Restore a backup or add a subscription.")
+  }
+
+  func testResetStorageSkipsTeardownWhenStorageBecomesHealthy() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let subID = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    try TunnelCommandCoordinator(defaults: fixture.defaults).persist(.connected)
+    try Data("{bad".utf8).write(to: fixture.dir.appendingPathComponent("ios-preferences.json"))
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    let plan = Data("plan".utf8)
+    let tunnel = FixtureTunnel(plan: plan)
+    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier = model.vpn.extensionID
+    model.vpn.loadPreferences = { [tunnel] }
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(model.storageResettable)
+    var repaired = model.preferences
+    repaired.theme = "light"
+    try model.savePreferences(repaired)
+    await model.resetStorage()
+    XCTAssertTrue(model.loaded)
+    XCTAssertNil(model.storageFailure)
+    XCTAssertFalse(model.storageResettable)
+    XCTAssertNil(model.notice)
+    XCTAssertEqual(TunnelCommandCoordinator(defaults: fixture.defaults).intent, .connected)
+    XCTAssertEqual(tunnel.session.stops, 0)
+    XCTAssertTrue(model.vpn.active)
+    XCTAssertEqual(model.vpn.savedPlan, plan)
+    XCTAssertEqual(model.subscriptions.map(\.id), [subID])
+    XCTAssertEqual(model.preferences.theme, "light")
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "ios-preferences").isEmpty)
+  }
+
+  func testResetStorageRefusesUnreadableConnectionIntent() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+    let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
+    let corruptBytes = Data("{bad".utf8)
+    try corruptBytes.write(to: catalogURL)
+    fixture.defaults.set(Data("corrupt intent".utf8), forKey: "ElarniConnectionIntentV1")
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertFalse(model.loaded)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertTrue(model.storageResettable)
+    await model.resetStorage()
+    XCTAssertFalse(model.loaded)
+    XCTAssertTrue(model.storageResettable)
+    XCTAssertEqual(model.storageFailure?.code, "storage_corrupt")
+    XCTAssertNotNil(model.errorMessage)
+    XCTAssertEqual(model.recentIssues.last?.code, "connection_intent_unreadable")
+    XCTAssertNil(model.notice)
+    XCTAssertEqual(try Data(contentsOf: catalogURL), corruptBytes)
+    XCTAssertTrue(asideFiles(in: fixture.dir, stem: "subscriptions-v1").isEmpty)
+  }
+
+  func testIOSProbeModeSpacingLegacyKeysAndDeadline() async throws {
+    // 1. prepareProbe forwards "mode" so libXray budgets doubleModeGap (500 ms) on op.ctx.
+    let prepare = IOSAppModel.prepareProbePayload(["timeout": 5, "mode": "double"], operationID: "op-1")
+    XCTAssertEqual(prepare["mode"] as? String, "double")
+    XCTAssertEqual(prepare["timeout"] as? Int, 5)
+
+    // 2. activeHealth records and respects probeStarts spacing across targets.
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let originalSettings = model.settings, originalPrefs = model.preferences
+    let group = try await importLocal(model, [
+      "vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=example.com#Pacing%201",
+      "vless://22222222-2222-2222-2222-222222222222@192.0.2.2:443?security=tls&sni=example.org#Pacing%202",
+    ].joined(separator: "\n"))
+    let node = try XCTUnwrap(group.nodes.first)
+    try await model.select(node)
+    var strict = model.settings
+    strict.includeAllNetworks = true; strict.excludedRoutes = []; strict.includedRoutes = ["0.0.0.0/0", "::/0"]
+    try await model.saveSettings(strict)
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil; model.vpn.loadPreferences = nil
+      try? model.savePreferences(originalPrefs)
+      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
+      for source in model.subscriptions where source.id == group.id { try? await model.delete(source) }
+    }
+    let tunnel = try await fixtureTunnel(model, on: node)
+    var prefs = model.preferences
+    prefs.automation = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: group.id,
+      nodeIDs: group.nodes.map(\.id), targets: [
+        AutomationConfiguration.Target(id: "t1", url: "https://one.invalid/204", expectedStatus: 204, expectedBody: ""),
+        AutomationConfiguration.Target(id: "t2", url: "https://two.invalid/204", expectedStatus: 204, expectedBody: ""),
+      ])
+    try model.savePreferences(prefs)
+    var clock = 10.0, stateQueries = 0, probeTimes: [Double] = []
+    model.probeNow = { clock }
+    model.probeSleep = { clock += $0 }
+    tunnel.session.onStateQuery = {
+      stateQueries += 1
+      // A slow provider state reply before target 1's native ping must not consume its spacing window.
+      if stateQueries == 2 { clock += 0.6 }
+    }
+    model.probeReplyOverride = { _ in
+      probeTimes.append(clock)
+      throw IOSProbeFailure(code: "timeout", stage: "target_request", cleanupPending: false, receivedHTTP: false)
+    }
+    do { try await model.activeHealth(node); XCTFail("expected endpointFailure") }
+    catch AutomationFailure.endpointFailure {}
+    XCTAssertEqual(probeTimes.count, 2)
+    XCTAssertGreaterThanOrEqual(probeTimes[0], 10.6 - 1e-6)
+    XCTAssertGreaterThanOrEqual(probeTimes[1] - probeTimes[0], 0.5 - 1e-6)
+    XCTAssertGreaterThanOrEqual(model.probeStarts.earliestStart(model.pacingKeys(for: node)), probeTimes[1] + 0.5 - 1e-6)
+
+    // 3. Post-sleep deadline recheck aborts without stamping probeStarts when overslept past deadline.
+    let keys = model.pacingKeys(for: node)
+    let earliestBefore = model.probeStarts.earliestStart(keys)
+    model.probeSleep = { _ in clock += 20.0 } // oversleep past deadline
+    do {
+      try await model.spaceProbe(node, deadline: clock + 11.0, budget: 10.0)
+      XCTFail("expected deadline failure after oversleeping")
+    } catch AutomationFailure.deadline {}
+    XCTAssertEqual(model.probeStarts.earliestStart(keys), earliestBefore, accuracy: 1e-6)
+
+    // 4. Legacy profile without persisted probeKeys resolves full address + SNI pacing keys.
+    let fixture = try CatalogFixture()
+    defer { fixture.remove() }
+    let store = try fixture.store()
+    let sid = try await store.registerProfiles("vless://11111111-1111-1111-1111-111111111111@192.0.2.1:443?security=tls&sni=example.com#Legacy")
+    _ = try await store.refresh(id: sid)
+    let file = fixture.directory.appendingPathComponent("subscriptions-v1.json")
+    var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    var subs = try XCTUnwrap(json["subscriptions"] as? [[String: Any]])
+    var nodes = try XCTUnwrap(subs[0]["nodes"] as? [[String: Any]])
+    nodes[0].removeValue(forKey: "probeKeys"); nodes[0]["probeKey"] = "example.com"
+    subs[0]["nodes"] = nodes; json["subscriptions"] = subs
+    try JSONSerialization.data(withJSONObject: json).write(to: file)
+    let legacyStore = try fixture.store()
+    let rawNode = try XCTUnwrap(((legacyStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first)
+    let legacyNode = ServerNode(raw: rawNode, subscriptionID: sid)
+    XCTAssertEqual(legacyNode.probeKeys, [probeFingerprint("example.com")])
+    XCTAssertEqual(model.pacingKeys(for: legacyNode, in: legacyStore), [probeFingerprint("example.com"), probeFingerprint("192.0.2.1")])
+  }
+
+  func testSubscriptionDetailDeviceIDTaskKeyInvalidation() {
+    func sub(format: String = "source", host: String = "", fetch: Double? = 1000, rev: String? = "r1", local: Bool = false, salt: String? = nil) -> ServerSubscription {
+      var raw: [String: Any] = ["id": "sub-1", "isLocal": local, "format": format, "fetchOptions": host.isEmpty ? [:] : ["httpHost": host]]
+      if let fetch { raw["lastSuccessfulFetch"] = fetch }
+      if let rev { raw["publishedRevision"] = rev }
+      if let salt { raw["deviceSalt"] = salt }
+      return ServerSubscription(raw: raw)
+    }
+    let missing = SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: nil)
+    let base = SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub())
+    XCTAssertNotEqual(missing, base, "nil to loaded transition must trigger reload")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-2", source: sub()), "sourceID change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(format: "json")), "format change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(host: "cdn.example")), "httpHost change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(fetch: 2000)), "lastRefresh change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(rev: "r2")), "publishedRevision change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(salt: "salt-2")), "deviceSalt change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(), version: 1), "learned version change")
+    XCTAssertNotEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub(), retryCount: 1), "retry counter")
+    XCTAssertEqual(base, SubscriptionDetailView.deviceIDTaskKey(sourceID: "sub-1", source: sub()), "identical inputs stay stable")
+  }
+
+  func testSubscriptionDetailDeviceIDRefreshesWhenAccountPageLearnsActiveFormatHost() async throws {
+    let queue = DispatchQueue(label: "ios-device-id-account-fixture"), params = NWParameters.tcp
+    params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    let server = try NWListener(using: params)
+    var serverPort: UInt16 = 0
+    server.newConnectionHandler = { peer in
+      peer.start(queue: queue)
+      peer.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+        let path = (data.flatMap { String(data: $0, encoding: .utf8) } ?? "").split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+        let (body, type) = path.hasPrefix("/feed.json")
+          ? ("{\"outbounds\":[{\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":1080}]}}]}", "application/json")
+          : path.hasPrefix("/feed.raw") ? ("socks://127.0.0.1:1080#NodeA", "text/plain")
+          : ("{\"sId\":\"s1\",\"enabled\":true,\"subUrl\":\"http://127.0.0.1:\(serverPort)/feed.raw\",\"subJsonUrl\":\"http://127.0.0.1:\(serverPort)/feed.json\"}", "application/json")
+        let reply = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        peer.send(content: Data(reply.utf8), completion: .contentProcessed { _ in peer.cancel() })
+      }
+    }
+    let port: UInt16 = try await withCheckedThrowingContinuation { c in
+      server.stateUpdateHandler = { if case .ready = $0 { server.stateUpdateHandler = nil; c.resume(returning: server.port!.rawValue) } else if case .failed(let e) = $0 { server.stateUpdateHandler = nil; c.resume(throwing: e) } }
+      server.start(queue: queue)
+    }
+    serverPort = port; defer { server.cancel() }
+    let model = IOSAppModel(); await model.start()
+    let beforeIDs = Set(model.subscriptions.map(\.id))
+    try await model.importInput("http://127.0.0.1:\(port)/feed?format=info")
+    let id = try XCTUnwrap(model.subscriptions.first(where: { !beforeIDs.contains($0.id) })?.id)
+    do {
+      for _ in 0..<6 { guard let c = model.approval?.challenge else { break }; try await model.refresh(id, challenge: c, explicitImport: true) }
+      try await model.refresh(id, format: "json")
+      for _ in 0..<6 { guard let c = model.approval?.challenge else { break }; try await model.refresh(id, challenge: c) }
+      model.reload()
+      let initial = try XCTUnwrap(model.subscriptions.first(where: { $0.id == id })), idA = try model.deviceID(subscriptionID: id)
+      XCTAssertEqual(initial.format, "json")
+      let refreshBefore = initial.lastRefresh, revisionBefore = initial.raw["publishedRevision"] as? String
+      var release: CheckedContinuation<Void, Never>?, entered = false, observedID: String?, copyLatest: (() -> Void)?
+      model.accountPageLoader = { store, subID in
+        await withCheckedContinuation { c in Task { @MainActor in entered = true; release = c } }
+        return try store.accountPage(subscriptionID: subID, info: ["enabled": true, "formatLinks": ["json": "https://host-b.example/feed.json"]])
+      }
+      let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+      let prev = scene.windows.first(where: \.isKeyWindow), window = UIWindow(windowScene: scene)
+      defer { window.isHidden = true; prev?.makeKeyAndVisible() }
+      window.rootViewController = UIHostingController(rootView: NavigationStack {
+        SubscriptionDetailView(sourceID: id) { observedID = $0; copyLatest = $1 }
+      }.environment(model))
+      window.makeKeyAndVisible()
+      let tA = ProcessInfo.processInfo.systemUptime
+      while (observedID != idA || !entered) && ProcessInfo.processInfo.systemUptime - tA < 5 { try await Task.sleep(for: .milliseconds(20)) }
+      XCTAssertEqual(observedID, idA); copyLatest?(); XCTAssertEqual(UIPasteboard.general.string, idA)
+      release?.resume()
+      let tB = ProcessInfo.processInfo.systemUptime
+      while observedID == idA && ProcessInfo.processInfo.systemUptime - tB < 5 { try await Task.sleep(for: .milliseconds(20)) }
+      let after = try XCTUnwrap(model.subscriptions.first(where: { $0.id == id })), idB = try model.deviceID(subscriptionID: id)
+      XCTAssertEqual(after.lastRefresh, refreshBefore); XCTAssertEqual(after.raw["publishedRevision"] as? String, revisionBefore)
+      XCTAssertNotEqual(idA, idB); XCTAssertEqual(observedID, idB); copyLatest?(); XCTAssertEqual(UIPasteboard.general.string, idB)
+      if let s = model.subscriptions.first(where: { $0.id == id }) { try await model.delete(s) }
+    } catch { if let s = model.subscriptions.first(where: { $0.id == id }) { try? await model.delete(s) }; throw error }
   }
 }
 
@@ -4309,9 +5900,21 @@ private final class FixtureTunnel: NETunnelProviderManager {
   override var connection: NEVPNConnection { session }
   // What the system answers a save with; a refused one keeps what it had.
   var saveError: Error?
+  var failNextSave = false
+  var pauseSave = false
+  var pendingSave: ((Error?) -> Void)?
   var removeError: Error?
   var removed: (() -> Void)?
-  override func saveToPreferences(completionHandler: ((Error?) -> Void)? = nil) { completionHandler?(saveError) }
+  func resumeSave(error: Error? = nil) {
+    let handler = pendingSave
+    pendingSave = nil
+    handler?(error)
+  }
+  override func saveToPreferences(completionHandler: ((Error?) -> Void)? = nil) {
+    if failNextSave { failNextSave = false; completionHandler?(IOSAppError.providerUnavailable); return }
+    if pauseSave { pauseSave = false; pendingSave = completionHandler; return }
+    completionHandler?(saveError)
+  }
   override func loadFromPreferences(completionHandler: @escaping (Error?) -> Void) { completionHandler(nil) }
   override func removeFromPreferences(completionHandler: ((Error?) -> Void)? = nil) {
     if removeError == nil { removed?() }
@@ -4327,9 +5930,13 @@ private final class FixtureSession: NETunnelProviderSession {
   var alwaysSwitchBridgeLost = false
   var failStateQuery = false
   var failStart = false
+  var transferStalled = false
+  var transferPassed = false
   var reply = "switched"
   var liveness: String?
   var switches = 0
+  var onSwitchCount: ((Int) -> Void)?
+  var startAttempts = 0
   var starts = 0
   var stops = 0
   var generation: UInt64 = 1
@@ -4342,9 +5949,11 @@ private final class FixtureSession: NETunnelProviderSession {
   var adopted: Data?
   // The digest of the plan the fixture runs, as the extension reports it; empty leaves it out.
   var running = ""
+  var onStateQuery: (() -> Void)?
   override var status: NEVPNStatus { fixtureStatus }
   override var connectedDate: Date? { nil }
   override func startTunnel(options: [String: Any]? = nil) throws {
+    startAttempts += 1
     if failStart { throw IOSAppError.providerUnavailable }
     starts += 1
     generation += 1
@@ -4354,9 +5963,9 @@ private final class FixtureSession: NETunnelProviderSession {
   }
   override func stopVPNTunnel() { stops += 1; fixtureStatus = .disconnected }
   override func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)? = nil) throws {
-    if failStateQuery && messageData == Data("state".utf8) {
-      responseHandler?(nil)
-      return
+    if messageData == Data("state".utf8) {
+      onStateQuery?()
+      if failStateQuery { responseHandler?(nil); return }
     }
     var response: [String: Any] = [
       "state": providerState,
@@ -4366,6 +5975,8 @@ private final class FixtureSession: NETunnelProviderSession {
       "generation": generation,
       "liveness": liveness.map { $0 as Any } ?? NSNull(),
     ]
+    if transferStalled { response["transferStalled"] = true }
+    if transferPassed { response["transferPassed"] = true }
     if !running.isEmpty { response["configurationDigest"] = running }
     if let failover { response["failover"] = failover }
     if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "adopt" {
@@ -4379,6 +5990,7 @@ private final class FixtureSession: NETunnelProviderSession {
       response = ["code": adoptReply, "digest": envelope?["digest"] ?? ""]
     } else if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "switch" {
       switches += 1
+      onSwitchCount?(switches)
       if switchBridgeLost || alwaysSwitchBridgeLost {
         switchBridgeLost = false
         bridgeLost = true
@@ -4386,7 +5998,13 @@ private final class FixtureSession: NETunnelProviderSession {
         fixtureStatus = .reasserting
         response = ["code": "quarantined"]
       } else {
-        if reply == "switched", !running.isEmpty { running = (request["envelope"] as? [String: Any])?["digest"] as? String ?? "" }
+        if reply == "switched" {
+          if !running.isEmpty { running = (request["envelope"] as? [String: Any])?["digest"] as? String ?? "" }
+          if !bridgeLost {
+            providerState = "connected"
+            fixtureStatus = .connected
+          }
+        }
         response = ["code": reply, "digest": (request["envelope"] as? [String: Any])?["digest"] ?? ""]
       }
     } else if let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any], request["operation"] as? String == "logs" {

@@ -40,6 +40,8 @@ struct RoutingView: View {
   private var shown: RoutingProfile? { model.routingProfiles.first { $0.id == model.routingViewedID } ?? assigned }
   private var viewing: Bool { subscription != nil && shown != nil && shown?.id != assignedID }
   private var active: RoutingProfile? { shown?.enabled == true ? shown : nil }
+  private var noProfiles: Bool { model.routingProfiles.isEmpty }
+  private var profileInactive: Bool { active == nil }
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
   /// Full Xray configurations with their own routing graph delegate Proxy outcomes to the server config.
   private var serverRouting: Bool { model.selected?.serverRouting == true }
@@ -68,6 +70,7 @@ struct RoutingView: View {
         dnsCard
         Text("iPhone routes by domain and IP. Rules for desktop apps do not apply here.")
           .font(.footnote).foregroundStyle(AppPalette.secondary).padding(.horizontal, 4)
+          .opacity(stopStep == nil && noProfiles ? routingDimmed : 1)
       }
       .padding(.horizontal, 16).padding(.vertical, 8)
       .animation(.easeInOut(duration: 0.15), value: stopStep)
@@ -249,6 +252,16 @@ struct RoutingView: View {
   /// list; a check on the one shown, In use on the one the subscription runs.
   private var picker: some View {
     Menu {
+      if let subscription {
+        Toggle(isOn: Binding(get: { shown == nil }, set: { _ in unassign(subscription) })) {
+          Text("No custom routing")
+          if assignedID == nil { Text("In use") }
+        }
+        .toggleStyle(.automatic)
+        .disabled(model.busy)
+        .accessibilityIdentifier("routing.profile.none")
+        Divider()
+      }
       let groups = pickerGroups
       ForEach(groups.indices, id: \.self) { index in
         if groups.count > 1 {
@@ -264,7 +277,7 @@ struct RoutingView: View {
         if let shown {
           VStack(alignment: .leading, spacing: 2) {
             Text(shown.name).font(.headline).foregroundStyle(AppPalette.text).lineLimit(1)
-            Text(problem(shown) ?? line(shown)).font(.caption).foregroundStyle(AppPalette.secondary).lineLimit(1)
+            Text(line(shown)).font(.caption).foregroundStyle(AppPalette.secondary).lineLimit(1)
           }
           .opacity(shown.enabled ? 1 : 0.55)
           Spacer(minLength: 4)
@@ -344,10 +357,21 @@ struct RoutingView: View {
     return [profile.enabled ? String(localized: "In use") : String(localized: "routing.profile.off", defaultValue: "Off")]
   }
 
+  private func unassign(_ source: ServerSubscription) {
+    guard model.assignments[source.id] != nil else {
+      model.routingViewedID = nil
+      return
+    }
+    model.launch {
+      try await model.editRouting { _ = try $0.assign(subscriptionID: source.id, profileID: nil) }
+      model.routingViewedID = nil
+    }
+  }
+
   /// Why a profile's lists may be out of date.
   private func problem(_ profile: RoutingProfile) -> String? {
-    if profile.raw["geofileError"] is String { return String(localized: "Download needs attention") }
-    if (profile.raw["managedStatus"] as? [[String: Any]] ?? []).contains(where: { $0["error"] is String }) { return String(localized: "Managed lists need attention") }
+    if profile.geofileError != nil { return String(localized: "Download needs attention") }
+    if profile.managedError != nil { return String(localized: "Managed lists need attention") }
     return nil
   }
 
@@ -355,8 +379,8 @@ struct RoutingView: View {
     VStack(alignment: .leading, spacing: 6) {
       Text(problem).font(.subheadline.weight(.semibold))
       HStack(spacing: 16) {
-        if profile.raw["geofileError"] is String {
-          Button("Refresh routing data") { model.launch { try await model.refreshAssets(profile) } }.disabled(model.busy)
+        if profile.geofileError != nil || profile.managedError != nil {
+          Button("Refresh routing data") { model.launch { try await model.refreshRoutingData(profile) } }.disabled(model.busy)
         }
         Button("Profile details") { details = profile.id }
       }
@@ -411,7 +435,8 @@ struct RoutingView: View {
   // MARK: The steps
 
   private var networkStep: some View {
-    RoutingStep(number: 1, title: String(localized: "Network routes"), stop: stopStep == 1, dim: stopStep != nil && stopStep != 1,
+    RoutingStep(number: 1, title: String(localized: "Network routes"), stop: stopStep == 1,
+                dim: (stopStep != nil && stopStep != 1) || (stopStep == nil && noProfiles),
                 identifier: "routing.step.network", open: { routes = true }) {
       EmptyView()
     } content: {
@@ -430,7 +455,8 @@ struct RoutingView: View {
 
   private var rulesStep: some View {
     let subtitle = subscription == nil || viewing ? nil : String(localized: "For \(subscription!.name)")
-    return RoutingStep(number: 2, title: String(localized: "Rules"), subtitle: subtitle, stop: stopStep == 2, dim: stopStep != nil && stopStep != 2,
+    return RoutingStep(number: 2, title: String(localized: "Rules"), subtitle: subtitle, stop: stopStep == 2,
+                       dim: (stopStep != nil && stopStep != 2) || (stopStep == nil && profileInactive),
                        identifier: "routing.step.rules", open: rulesOpen) {
       EmptyView()
     } content: {
@@ -513,7 +539,8 @@ struct RoutingView: View {
   }
 
   private var otherStep: some View {
-    RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3, dim: stopStep != nil && stopStep != 3,
+    RoutingStep(number: 3, title: String(localized: "Everything else"), stop: stopStep == 3,
+                dim: (stopStep != nil && stopStep != 3) || (stopStep == nil && profileInactive),
                 identifier: "routing.step.other") {
       outcomeTag(fallback)
     } content: {
@@ -544,6 +571,7 @@ struct RoutingView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
     .padding(.leading, 36)
+    .opacity(profileInactive ? routingDimmed : 1)
     .accessibilityElement(children: .contain).accessibilityIdentifier("routing.dns")
   }
 
@@ -610,7 +638,7 @@ struct RoutingView: View {
   @ToolbarContentBuilder private var toolbar: some ToolbarContent {
     ToolbarItem(placement: .topBarTrailing) {
       Button("Refresh routing data", systemImage: "arrow.clockwise") {
-        if let shown { model.launch { try await model.refreshAssets(shown) } }
+        if let shown { model.launch { try await model.refreshRoutingData(shown) } }
       }
       .disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
     }
@@ -629,6 +657,11 @@ struct RoutingView: View {
         }
         Button("New profile", systemImage: "plus") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }
         if let shown {
+          if let subscription, shown.id == assignedID {
+            Divider()
+            Button(String(localized: "Stop using for \(subscription.name)"), systemImage: "xmark.circle") { unassign(subscription) }
+              .accessibilityIdentifier("routing.unassign")
+          }
           if shown.owner != nil {
             Divider()
             Button("Reset to subscription version", systemImage: "arrow.uturn.backward") { resetting = true }

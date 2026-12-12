@@ -1,3 +1,4 @@
+import 'cidr.dart';
 import 'country_names.dart';
 import 'routing_explain.dart';
 import 'strings.dart';
@@ -231,6 +232,10 @@ RuleMeaning? chipMeaning(
 
 const _discoveryRoutes = ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'];
 const _hideVpnIconRoutes = ['0.0.0.0/8', '::/128'];
+const _desktopRequiredV4 = ['198.18.0.0/15', '198.51.100.252/30'];
+const _desktopRequiredV6 = ['fc00::/18', 'fd76:6f75:7465::/126'];
+const _macosRequiredV4 = ['198.18.0.0/15'];
+const _macosRequiredV6 = ['fc00::/18', '2001:2::1/128'];
 
 /// Effective VPN network routes for `routingCheck`, matching Desktop's tunnel
 /// route table. Returns `null` outside VPN mode (Windows/Linux with TUN off).
@@ -242,7 +247,7 @@ NetworkRoutes? effectiveRoutes(
   if (desktopCore && !settings.xrayTunEnabled) return null;
   final keepDiscovery =
       desktopCore ? settings.blockWithoutVPN : settings.includeAllNetworks;
-  final excluded = [
+  final rawExcluded = [
     ...settings.excludedRoutes,
     if (!keepDiscovery) ..._discoveryRoutes,
     if (settings.hideVPNIcon && !linux) ..._hideVpnIconRoutes,
@@ -251,14 +256,49 @@ NetworkRoutes? effectiveRoutes(
       settings.includeAllNetworks ||
       (desktopCore && settings.blockWithoutVPN) ||
       settings.includedRoutes.toSet().containsAll(const ['0.0.0.0/0', '::/0']);
-  final routesIPv6 = settings.includedRoutes.any((r) => r.contains(':'));
+  final baseIncluded =
+      desktopCore && (settings.includeAllNetworks || settings.blockWithoutVPN)
+          ? const ['0.0.0.0/0', '::/0']
+          : settings.includedRoutes;
+  final parsedIncluded = [
+    for (final route in baseIncluded)
+      if (CidrPrefix.tryParse(route) case final parsed?) parsed,
+  ];
+  final parsedExcluded = [
+    for (final route in rawExcluded)
+      if (CidrPrefix.tryParse(route) case final parsed?) parsed,
+  ];
+  final routesIPv6 = hasUncoveredCidr(
+    parsedIncluded.where((prefix) => prefix.isIPv6),
+    parsedExcluded,
+  );
+  final required = [
+    ...(desktopCore ? _desktopRequiredV4 : _macosRequiredV4),
+    if (routesIPv6) ...(desktopCore ? _desktopRequiredV6 : _macosRequiredV6),
+  ];
+  final protected = [
+    for (final route in required)
+      if (CidrPrefix.tryParse(route) case final parsed?) parsed,
+  ];
+  final excluded = <String>[];
+  final seenExcluded = <String>{};
+  for (final entry in rawExcluded) {
+    final parsed = CidrPrefix.tryParse(entry);
+    if (parsed == null || !protected.any(parsed.overlaps)) {
+      if (seenExcluded.add(entry)) excluded.add(entry);
+      continue;
+    }
+    for (final kept in subtractCidrs([parsed], protected)) {
+      final formatted = kept.format();
+      if (seenExcluded.add(formatted)) excluded.add(formatted);
+    }
+  }
   final included = includeAll
       ? const ['0.0.0.0/0', '::/0']
-      : [
-          ...settings.includedRoutes,
-          '198.18.0.0/15',
-          if (routesIPv6) 'fc00::/18',
-          if (routesIPv6 && !desktopCore) '2001:2::1/128',
-        ];
-  return NetworkRoutes(included: included, excluded: excluded, includeAll: includeAll);
+      : <String>{...settings.includedRoutes, ...required}.toList();
+  return NetworkRoutes(
+    included: included,
+    excluded: excluded,
+    includeAll: includeAll,
+  );
 }

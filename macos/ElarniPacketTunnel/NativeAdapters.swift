@@ -23,19 +23,23 @@ private struct CompiledEndpoint: Sendable {
   /// The keychain entries of the servers it was given as tunnels of their own (the compile's "candidate"), in their order.
   var candidates: [String] = []
 
-  /// The names only servers that stand in for the plan's own are reached by: the tunnel starts without
-  /// one of them, as a closed outbound.
+  /// The names only servers that stand in for the plan's own or only per-app routing uses are
+  /// reached by: the tunnel starts without one of them, as a closed outbound.
   var standInHosts: Set<String> {
     autoreleasepool {
-      guard let failover, let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]],
-            let data = config.data(using: .utf8),
+      guard let data = config.data(using: .utf8),
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let outbounds = object["outbounds"] as? [[String: Any]]
       else { return [] }
-      var standIns = Set(named.dropFirst().compactMap { $0["tag"] as? String })
+      var standIns = PreparedXray.perAppOnlyOutboundTags(config: object)
+      if let failover,
+         let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
+        standIns.formUnion(named.dropFirst().compactMap { $0["tag"] as? String })
+      }
       for set in (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? [] {
         standIns.formUnion(set["members"] as? [String] ?? [])
       }
+      guard !standIns.isEmpty else { return [] }
       var hosts: Set<String> = [], needed: Set<String> = []
       for endpoint in endpoints where endpoint.physical {
         // "/outbounds/<index>/…"
@@ -142,7 +146,7 @@ private struct CompiledEndpoint: Sendable {
   /// The configuration with its addresses resolved, and what its core changes servers by: a
   /// server that has no address is a closed outbound there, and the core is not told of it.
   func prepared(plan: TunnelPlan, resolved: [String: String], unavailable: [String], pin: Bool,
-                pinHosts: [String]) throws -> (config: String, failover: PreparedFailover?) {
+                pinHosts: [String]) throws -> (config: String, failover: PreparedFailover?, perAppTargetUnresolved: Bool) {
     try autoreleasepool {
       guard let data = config.data(using: .utf8),
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -156,7 +160,8 @@ private struct CompiledEndpoint: Sendable {
           selected: plan.secretRef, backups: backups, candidates: candidates, order: asked.servers, targets: asked.targets,
           transfers: ProviderTransferCheck.targets)
       }
-      return (String(decoding: rewritten, as: UTF8.self), selector)
+      return (String(decoding: rewritten, as: UTF8.self), selector,
+              PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable))
     }
   }
 }
@@ -657,7 +662,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }
     if let source, let current = lock.withLock({ started }), current.source == source {
       return PreparedXray(config: current.config, addresses: addresses.sorted(),
-                          memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: current.failover)
+                          memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: current.failover,
+                          perAppTargetUnresolved: current.perAppTargetUnresolved)
     }
     // The same inputs resolved to other addresses: compile again, as a first start does.
     let base: CompiledEndpoint
@@ -665,7 +671,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     let prepared = try base.prepared(plan: plan, resolved: resolved, unavailable: unavailable, pin: pin, pinHosts: pinHosts.sorted())
     return PreparedXray(
       config: prepared.config, addresses: addresses.sorted(),
-      memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: prepared.failover
+      memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: prepared.failover,
+      perAppTargetUnresolved: prepared.perAppTargetUnresolved
     )
   }
 

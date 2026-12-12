@@ -274,7 +274,8 @@ func TestRulesAskAboutLinksAgainInTheBackground(t *testing.T) {
 
 	var asked atomic.Int32
 	release := make(chan struct{})
-	ruleRealPath = func(string) (string, bool) { asked.Add(1); <-release; return v2, false }
+	started := make(chan struct{}, 16)
+	ruleRealPath = func(string) (string, bool) { asked.Add(1); started <- struct{}{}; <-release; return v2, false }
 	ruleLinksFresh = 0 // every answer is stale
 	var wrong atomic.Int32
 	done := make(chan struct{})
@@ -299,6 +300,13 @@ func TestRulesAskAboutLinksAgainInTheBackground(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		close(release)
 		t.Fatal("routing decisions waited for the disk")
+	}
+	// The background ask may start only after the decisions are done; it then waits for the disk.
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the stale answer was not asked again in the background")
 	}
 	if wrong.Load() != 0 || asked.Load() != 1 {
 		t.Fatalf("while the disk was asked: %d wrong answers of 800, asked %d times; want the answer that stands and one ask", wrong.Load(), asked.Load())

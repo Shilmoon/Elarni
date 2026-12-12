@@ -47,11 +47,11 @@ extension _HomeController on _ElarniHomeState {
       _listenerSaid = null;
   }
 
-  /// Whether [error] says the desktop core's catalog could not be read or
-  /// saved; then the core is asked why, which words the message.
+  /// Whether [error] says the saved catalog could not be read or saved; then
+  /// the backend (the desktop core, or macOS's own) is asked why, which words
+  /// the message.
   bool _storageFailed(Object error) {
-    if (!widget.desktopCore ||
-        error is! PlatformException ||
+    if (error is! PlatformException ||
         supportIssueCode(error.code) != 'storage_unavailable')
       return false;
     _checkStorage(error.code);
@@ -60,17 +60,15 @@ extension _HomeController on _ElarniHomeState {
 
   // Each failed load asks once, not once per page it failed for.
   void _checkStorage([String? failed]) {
-    if (!widget.desktopCore) return;
     _storageCheck ??= _refreshStorage(
       failed: failed,
     ).whenComplete(() => _storageCheck = null);
   }
 
-  /// Asks the desktop core why its catalog did not load, shows that failure's
+  /// Asks the backend why its catalog did not load, shows that failure's
   /// text, with Reset where it applies, and returns its code; null once the
   /// catalog loads. [failed] is the code a command just failed with.
   Future<String?> _refreshStorage({String? failed}) async {
-    if (!widget.desktopCore) return null;
     var status = const <String, Object?>{};
     try {
       status = await widget.tunnelControl.storageStatus();
@@ -92,7 +90,7 @@ extension _HomeController on _ElarniHomeState {
     return code;
   }
 
-  // The core keeps the unreadable file beside the new, empty catalog.
+  // The backend keeps the unreadable file beside the new, empty catalog.
   Future<void> _resetStorage() async {
     if (_busy) return;
     final confirmed = await _showEditorDialog<bool>(
@@ -351,11 +349,12 @@ extension _HomeController on _ElarniHomeState {
   }
 
   // Only Windows and Linux have a local-proxy mode; with the VPN on, the
-  // listeners always need a login.
+  // listeners always need a login, and System proxy mode forces auth off.
   bool get _openLocalProxy =>
       widget.desktopCore &&
       _settingsLoaded &&
       !_settings.xrayTunEnabled &&
+      !_settings.systemProxy &&
       !_settings.inboundAuthEnabled;
 
   // Only while it blocks: the connection failed and the guard, or on macOS
@@ -742,12 +741,19 @@ extension _HomeController on _ElarniHomeState {
           });
         }
         final bound = _pingTimeout.clamp(5, 7);
+        final isProxy =
+            _pingProtocol == 'proxy' || _pingProtocol == 'activeProxy';
+        final bulkTimeout = isProxy && _pingMode == 'double'
+            ? Duration(seconds: max(7, bound + 1))
+            : isProxy && bound == 7
+            ? const Duration(seconds: 7, milliseconds: 500)
+            : const Duration(seconds: 7);
         final watch = Stopwatch()..start();
         try {
           final result = await _measureNode(
             nodeId,
             timeout: bound,
-          ).timeout(const Duration(seconds: 7));
+          ).timeout(bulkTimeout);
           if (mounted && run == _pingRun) {
             _set(() {
               _pingResults[nodeId] = result;
@@ -1019,12 +1025,22 @@ extension _HomeController on _ElarniHomeState {
       _stateAvailable && _state == TunnelState.connected && _windowShown;
 
   bool get _hiddenCalm =>
-      !widget.desktopCore &&
       !_windowShown &&
       _stateAvailable &&
       !_busy &&
-      (_state == TunnelState.connected || _state == TunnelState.disconnected) &&
+      (_state == TunnelState.connected ||
+          _state == TunnelState.disconnected ||
+          widget.desktopCore && _state == TunnelState.prepared) &&
       (_liveness == null || _liveness == 'ok');
+
+  /// A visible macOS window that is calmly disconnected falls back to polling
+  /// every 5 s; `setStateListener` still delivers status changes immediately.
+  bool get _disconnectedCalm =>
+      !widget.desktopCore &&
+      _windowShown &&
+      _stateAvailable &&
+      !_busy &&
+      _state == TunnelState.disconnected;
 
   void _configureMonitoring() {
     _monitorTimer?.cancel();
@@ -1134,8 +1150,24 @@ extension _HomeController on _ElarniHomeState {
       }
     }
     final draft = _perAppDraft;
-    if (_routingTab != 1) return true;
-    if (draft == null || !draft.dirty) return true;
+    if (_routingTab != 1 || draft == null) return true;
+    if (draft.hasUnsavedTextEdit) {
+      if (forQuit) {
+        await widget.quitGate?.beginConfirming();
+        if (!mounted) return true;
+      }
+      try {
+        final discard = await _confirmRouting(
+          l10n.discardRoutingChanges,
+          l10n.discardRoutingChangesMessage(l10n.perAppRouting),
+          l10n.discard,
+        );
+        if (!discard) return false;
+      } finally {
+        if (forQuit) widget.quitGate?.confirming = false;
+      }
+    }
+    if (!draft.dirty) return true;
     return await draft.save?.call() ?? true;
   }
 
@@ -1155,6 +1187,10 @@ extension _HomeController on _ElarniHomeState {
       _routingTab = _routingEditing?.back;
       _routingEditing = null;
     }
+    if (_page == DesktopPage.routing && _routingTab == 1) {
+      _perAppDraft?.resetView();
+      _perAppSubView = false;
+    }
     _page = page;
     _detailsPanel = null;
     // Why a route change was refused is said on the tab it was made on.
@@ -1169,9 +1205,14 @@ extension _HomeController on _ElarniHomeState {
     }
     _set(() {
       if (_routingTab == 3) _routingEditing = null;
+      if (_routingTab == 1) {
+        _perAppDraft?.resetView();
+        _perAppSubView = false;
+      }
       _routingTab = index;
       _routesNotice = null;
     });
+    if (_routingScroll.hasClients) _routingScroll.jumpTo(0);
   }
 
   /// [settings] with the network route checkboxes as flipped and not saved yet.

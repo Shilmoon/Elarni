@@ -43,12 +43,16 @@ func TestFallbackRoutesAreTheTunnelsRoutesOnlyWithTheKillSwitch(t *testing.T) {
 	if tunnel[0] == fallback[0] {
 		t.Fatal("the fallback routes share the tunnel's list")
 	}
-	// Excluded routes stay on the physical network, the LAN and the user's exclusions alike.
+	// Excluded routes stay on the physical network, except protected tunnel DNS subnets.
 	block.ExcludedRoutes = []string{"192.168.0.0/16", "198.51.100.0/24", "fd00::/8"}
 	if tunnel, err = share.WindowsRoutes(block); err != nil {
 		t.Fatal(err)
 	}
+	protected := prefixes("198.51.100.252/30", "fd76:6f75:7465::/126")
 	for _, prefix := range fallbackRoutes(tunnel, true) {
+		if slices.Contains(protected, prefix) {
+			continue
+		}
 		for _, excluded := range prefixes(block.ExcludedRoutes...) {
 			if prefix.Overlaps(excluded) {
 				t.Errorf("fallback route %s covers the excluded %s", prefix, excluded)

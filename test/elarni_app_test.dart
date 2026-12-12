@@ -3275,6 +3275,7 @@ void main() {
     WidgetTester tester, {
     String phase = 'connected',
     bool windows = false,
+    bool linux = false,
     List<Map<Object?, Object?>>? statuses,
   }) async {
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -3292,7 +3293,7 @@ void main() {
       messenger.setMockMethodCallHandler(DesktopIntegration.channel, null);
     });
     final control = FakeTunnelControl()..phase = phase;
-    await pumpApp(tester, control, windows: windows);
+    await pumpApp(tester, control, windows: windows, linux: linux);
     setLifecycle(tester, AppLifecycleState.hidden);
     await tester.pump();
     return control;
@@ -3439,14 +3440,123 @@ void main() {
     expect(control.subscriptionReads, reads + 1);
   });
 
-  testWidgets('hidden Windows window still reads state every 1 s', (
+  for (final (linux, phase) in [(false, 'connected'), (true, 'connected'), (false, 'prepared'), (true, 'prepared')])
+    testWidgets(
+      'hidden ${linux ? 'Linux' : 'Windows'} window in $phase calms polling, reacts to stateListener, and refreshes on reveal',
+      (tester) async {
+        final statuses = <Map<Object?, Object?>>[];
+        final control = await pumpHidden(tester, phase: phase, windows: !linux, linux: linux, statuses: statuses);
+        final stateBefore = control.stateReads, autoBefore = control.automationReads;
+        await pumpSeconds(tester, 30);
+        expect(control.stateReads - stateBefore, inInclusiveRange(2, 4));
+        expect(control.automationReads, autoBefore);
+        await pumpSeconds(tester, 30);
+        expect(control.automationReads, autoBefore + 1);
+        final pushed = control.stateReads;
+        final nextPhase = phase == 'connected' ? 'disconnected' : 'connected';
+        control.phase = nextPhase;
+        control.stateListener!();
+        await tester.pump();
+        expect(control.stateReads, pushed + 1);
+        expect(statuses.last, containsPair('state', nextPhase));
+        final before = (control.stateReads, control.automationReads, control.subscriptionReads);
+        setLifecycle(tester, AppLifecycleState.resumed);
+        await tester.pump();
+        expect(
+          (control.stateReads, control.automationReads, control.subscriptionReads),
+          (before.$1 + 1, before.$2 + 1, before.$3 + 1),
+        );
+      },
+    );
+
+  testWidgets(
+    'reordered subscription and automation maps trigger zero macOS rebuilds',
+    (tester) async {
+      var flip = false;
+      final control = _ReorderingPollControl(() {
+        flip = !flip;
+        return flip;
+      });
+      await pumpApp(tester, control);
+      final initialSubs = control.subscriptionReads;
+      final initialAuto = control.automationReads;
+      var rebuilds = 0;
+      debugOnRebuildDirtyWidget = (element, _) {
+        if (element.widget is ElarniHome) rebuilds++;
+      };
+      try {
+        await pumpSeconds(tester, 15);
+        expect(control.subscriptionReads, greaterThan(initialSubs));
+        expect(control.automationReads, greaterThan(initialAuto));
+        expect(rebuilds, 0);
+
+        // An actual value change still triggers a rebuild.
+        control.nodeName = 'Tokyo';
+        await pumpSeconds(tester, 5);
+        await tester.pump();
+        expect(rebuilds, greaterThan(0));
+      } finally {
+        debugOnRebuildDirtyWidget = null;
+      }
+    },
+  );
+
+  testWidgets('sidebar brand icon decodes at bounded Retina cache dimensions', (
     tester,
   ) async {
-    final control = await pumpHidden(tester, windows: true);
-    final reads = control.stateReads;
-    await pumpSeconds(tester, 10);
-    expect(control.stateReads - reads, 10);
+    final control = FakeTunnelControl();
+    await pumpApp(tester, control);
+    final images = tester
+        .widgetList<Image>(find.byType(Image))
+        .where((widget) {
+          final provider = widget.image;
+          return provider is ResizeImage &&
+              provider.imageProvider is AssetImage &&
+              (provider.imageProvider as AssetImage).assetName ==
+                  'assets/branding/elarni-app-icon.png';
+        })
+        .toList();
+    expect(images, hasLength(1));
+    final resized = images.single.image as ResizeImage;
+    expect(resized.width, 84);
+    expect(resized.height, 84);
   });
+
+  testWidgets(
+    'visible disconnected macOS window polls state every 5 s and reacts to stateChanged at once',
+    (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
+        call,
+      ) async {
+        return call.method == 'getPreferences' ? '{}' : null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          DesktopIntegration.channel,
+          null,
+        ),
+      );
+      final control = FakeTunnelControl()..phase = 'disconnected';
+      await pumpApp(tester, control);
+      final reads = control.stateReads;
+      await pumpSeconds(tester, 4);
+      expect(control.stateReads, reads);
+      await tester.pump(const Duration(seconds: 1));
+      expect(control.stateReads, reads + 1);
+
+      // Platform push still delivers state changes immediately between 5 s polls.
+      control.phase = 'connected';
+      control.stateListener!();
+      await tester.pump();
+      expect(control.stateReads, reads + 2);
+
+      // Connected visible macOS window resumes 1 s state polling.
+      final connectedReads = control.stateReads;
+      await pumpSeconds(tester, 3);
+      expect(control.stateReads - connectedReads, 3);
+    },
+  );
 
   for (final linux in [false, true])
     testWidgets(
@@ -4165,19 +4275,25 @@ void main() {
     Finder toastReset() => find.widgetWithText(TextButton, 'Reset');
     Finder resetTile() => find.text('Reset Elarni');
 
-    for (final (code, linux, text) in [
-      ('storage_busy', false, busy),
-      ('storage_corrupt', false, corrupt),
-      ('storage_corrupt', true, corrupt),
-      ('storage_unavailable', false, unavailableWindows),
-      ('storage_unavailable', true, unavailableLinux),
-      ('storage_conflict', true, unavailableLinux),
+    // macOS reports its own catalog with the same codes (TunnelMethodChannel).
+    for (final (code, platform, text) in [
+      ('storage_busy', 'Windows', busy),
+      ('storage_corrupt', 'Windows', corrupt),
+      ('storage_corrupt', 'Linux', corrupt),
+      ('storage_corrupt', 'macOS', corrupt),
+      ('storage_unavailable', 'Windows', unavailableWindows),
+      ('storage_unavailable', 'Linux', unavailableLinux),
+      ('storage_unavailable', 'macOS', unavailableWindows),
+      ('storage_conflict', 'Linux', unavailableLinux),
     ]) {
-      testWidgets('$code says what it is on ${linux ? 'Linux' : 'Windows'}', (
-        tester,
-      ) async {
+      testWidgets('$code says what it is on $platform', (tester) async {
         final control = _UnreadableStore(code);
-        await pumpApp(tester, control, windows: !linux, linux: linux);
+        await pumpApp(
+          tester,
+          control,
+          windows: platform == 'Windows',
+          linux: platform == 'Linux',
+        );
         expect(find.text(text), findsOneWidget);
         expect(
           find.textContaining('restore an encrypted backup'),
@@ -4199,54 +4315,59 @@ void main() {
       });
     }
 
-    testWidgets('Reset asks first, then starts empty', (tester) async {
-      final control = _UnreadableStore('storage_corrupt');
-      await pumpApp(tester, control, windows: true);
-      Finder dialogButton(String label) => find.descendant(
-        of: find.byType(AlertDialog),
-        matching: find.ancestor(
-          of: find.text(label),
-          matching: find.byWidgetPredicate(
-            (widget) => widget is ButtonStyleButton,
+    for (final windows in [true, false]) {
+      final platform = windows ? '' : ' on macOS';
+      testWidgets('Reset asks first, then starts empty$platform', (
+        tester,
+      ) async {
+        final control = _UnreadableStore('storage_corrupt');
+        await pumpApp(tester, control, windows: windows);
+        Finder dialogButton(String label) => find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.ancestor(
+            of: find.text(label),
+            matching: find.byWidgetPredicate(
+              (widget) => widget is ButtonStyleButton,
+            ),
           ),
-        ),
-      );
-      await tester.tap(toastReset());
-      await tester.pumpAndSettle();
-      expect(find.text('Reset Elarni?'), findsOneWidget);
-      expect(
-        find.text(
-          'Elarni’s saved data on this computer cannot be read. Reset keeps '
-          'the unreadable file and starts with an empty list: subscriptions, '
-          'servers and settings must be restored from a backup or added '
-          'again. Providers that count devices will see this computer as a '
-          'new device.',
-        ),
-        findsOneWidget,
-      );
-      await tester.tap(dialogButton('Cancel'));
-      await tester.pumpAndSettle();
-      expect(control.resetStorageCalls, 0);
-      expect(find.byType(AlertDialog), findsNothing);
+        );
+        await tester.tap(toastReset());
+        await tester.pumpAndSettle();
+        expect(find.text('Reset Elarni?'), findsOneWidget);
+        expect(
+          find.text(
+            'Elarni’s saved data on this computer cannot be read. Reset keeps '
+            'the unreadable file and starts with an empty list: subscriptions, '
+            'servers and settings must be restored from a backup or added '
+            'again. Providers that count devices will see this computer as a '
+            'new device.',
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(dialogButton('Cancel'));
+        await tester.pumpAndSettle();
+        expect(control.resetStorageCalls, 0);
+        expect(find.byType(AlertDialog), findsNothing);
 
-      await openSettings(tester);
-      await selectCategory(tester, SettingsCategory.backup);
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Reset'));
-      await tester.pumpAndSettle();
-      final reads = control.subscriptionReads;
-      await tester.tap(dialogButton('Reset'));
-      await tester.pumpAndSettle();
-      expect(control.resetStorageCalls, 1);
-      expect(control.subscriptionReads, greaterThan(reads));
-      expect(
-        find.text('Elarni was reset. Restore a backup or add a subscription.'),
-        findsOneWidget,
-      );
-      expect(resetTile(), findsNothing);
-      expect(toastReset(), findsNothing);
-      expect(find.text(corrupt), findsNothing);
-      expect(tester.takeException(), isNull);
-    });
+        await openSettings(tester);
+        await selectCategory(tester, SettingsCategory.backup);
+        await tester.tap(find.widgetWithText(OutlinedButton, 'Reset'));
+        await tester.pumpAndSettle();
+        final reads = control.subscriptionReads;
+        await tester.tap(dialogButton('Reset'));
+        await tester.pumpAndSettle();
+        expect(control.resetStorageCalls, 1);
+        expect(control.subscriptionReads, greaterThan(reads));
+        expect(
+          find.text('Elarni was reset. Restore a backup or add a subscription.'),
+          findsOneWidget,
+        );
+        expect(resetTile(), findsNothing);
+        expect(toastReset(), findsNothing);
+        expect(find.text(corrupt), findsNothing);
+        expect(tester.takeException(), isNull);
+      });
+    }
 
     testWidgets('a failed Reset shows its own storage text', (tester) async {
       final control = _UnreadableStore('storage_corrupt')
@@ -5184,6 +5305,29 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('port editor and HTTP inbound toggle display per_app_proxy_own_port with app name', (tester) async {
+    final control = FakeTunnelControl()
+      ..onUpdate = (_) => Future.error(
+        PlatformException(code: 'per_app_proxy_own_port', details: ['C:/Apps/Telegram/telegram.exe']),
+      );
+    await pumpApp(tester, control);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await tester.pumpAndSettle();
+    const expected = "Setting could not be applied. telegram.exe: the proxy address is Elarni's own proxy port. Use the other app's port.";
+    await reveal(tester, find.text('HTTP inbound'));
+    await tester.tap(find.text('HTTP inbound'));
+    await tester.pumpAndSettle();
+    expect(find.text(expected), findsOneWidget);
+    await reveal(tester, find.text('SOCKS5 and HTTP ports'));
+    await tester.tap(find.text('SOCKS5 and HTTP ports'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.widgetWithText(FilledButton, 'Save')));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: find.byType(AlertDialog), matching: find.text(expected)), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
 }
 
 // A desktop core whose catalog does not load: every read fails with [code]
@@ -5264,5 +5408,76 @@ final class _DeletingControl extends FakeTunnelControl {
   Future<SubscriptionSnapshot> deleteSubscription(String id) async {
     deleted.add(id);
     return snapshot;
+  }
+}
+
+/// Emits equivalent subscription and automation maps with alternating key order,
+/// matching Swift's per-instance Dictionary hashing on macOS/iOS.
+final class _ReorderingPollControl extends FakeTunnelControl {
+  _ReorderingPollControl(this.nextFlip);
+  final bool Function() nextFlip;
+  String nodeName = 'Frankfurt';
+
+  @override
+  Future<SubscriptionSnapshot> subscriptions() async {
+    subscriptionReads++;
+    final reversed = nextFlip();
+    final node = reversed
+        ? <String, Object?>{
+            'security': 'tls',
+            'transport': 'tcp',
+            'protocol': 'VLESS',
+            'name': nodeName,
+            'id': 'a',
+            'selected': true,
+          }
+        : <String, Object?>{
+            'id': 'a',
+            'name': nodeName,
+            'protocol': 'VLESS',
+            'transport': 'tcp',
+            'security': 'tls',
+            'selected': true,
+          };
+    final group = reversed
+        ? <String, Object?>{
+            'nodes': [node],
+            'status': 'ready',
+            'name': 'Provider',
+            'id': 'sub-1',
+            'nextRefreshAt': null,
+          }
+        : <String, Object?>{
+            'id': 'sub-1',
+            'name': 'Provider',
+            'status': 'ready',
+            'nextRefreshAt': null,
+            'nodes': [node],
+          };
+    final map = reversed
+        ? <String, Object?>{'subscriptions': [group], 'selectedNodeId': 'a'}
+        : <String, Object?>{'selectedNodeId': 'a', 'subscriptions': [group]};
+    return SubscriptionSnapshot.fromMap(map);
+  }
+
+  @override
+  Future<Map<String, Object?>> automationStatus() async {
+    automationReads++;
+    final reversed = nextFlip();
+    return reversed
+        ? <String, Object?>{
+            'healthAgeSeconds': 5.0,
+            'healthNodeID': 'a',
+            'status': 'healthy',
+            'policySupported': true,
+            'enabled': true,
+          }
+        : <String, Object?>{
+            'enabled': true,
+            'policySupported': true,
+            'status': 'healthy',
+            'healthNodeID': 'a',
+            'healthAgeSeconds': 5.0,
+          };
   }
 }

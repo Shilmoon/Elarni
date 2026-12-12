@@ -1326,7 +1326,16 @@ class _ListPickerState extends State<_ListPicker> {
                   : _request.error != null
                   ? Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.checkUnreadable, key: const Key('routing-list-error'), style: subtle))
                   : read
-                  ? ListView(children: sections)
+                  ? sections.isEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Text(
+                              l10n.noMatchingLists,
+                              key: const Key('routing-list-empty'),
+                              style: subtle,
+                            ),
+                          )
+                        : ListView(children: sections)
                   : Padding(padding: const EdgeInsets.only(top: 8), child: Text(l10n.listsNotRead)),
             ),
           ],
@@ -1834,15 +1843,27 @@ List<ChangeLine> describeChanges(
   // The downloaded lists of [profile] with [id]'s as [before] had it, or
   // without it when [before] had none.
   void putBack(Map<String, dynamic> profile, String id) {
-    final items = [
-      for (final item in sources(profile))
-        if ('${item['id']}' != id) item,
-    ];
+    final current = sources(profile);
     final at = sources(before).indexWhere((item) => '${item['id']}' == id);
-    if (at >= 0) {
-      items.insert(at.clamp(0, items.length), {...sources(before)[at]});
+    final currentAt = current.indexWhere((item) => '${item['id']}' == id);
+    final List<Map> items;
+    if (at >= 0 && currentAt >= 0) {
+      items = [...current];
+      items[currentAt] = {...sources(before)[at]};
+    } else {
+      items = [
+        for (final item in current)
+          if ('${item['id']}' != id) item,
+      ];
+      if (at >= 0) {
+        items.insert(at.clamp(0, items.length), {...sources(before)[at]});
+      }
     }
-    profile['ManagedSources'] = items;
+    if (items.isEmpty && !before.containsKey('ManagedSources')) {
+      profile.remove('ManagedSources');
+    } else {
+      profile['ManagedSources'] = items;
+    }
   }
 
   for (final MapEntry(key: id, value: source) in newSources.entries) {
@@ -1886,6 +1907,43 @@ List<ChangeLine> describeChanges(
         ),
       );
     }
+  }
+  final oldOrder = [
+    for (final id in oldSources.keys)
+      if (newSources.containsKey(id)) id,
+  ];
+  final newOrder = [
+    for (final id in newSources.keys)
+      if (oldSources.containsKey(id)) id,
+  ];
+  if ([
+    for (var i = 0; i < oldOrder.length; i++) oldOrder[i] != newOrder[i],
+  ].any((changed) => changed)) {
+    lines.add(
+      ChangeLine(
+        '~',
+        l10n.changeManagedOrder,
+        undo((profile) {
+          final current = sources(profile);
+          final byId = {for (final item in current) '${item['id']}': item};
+          final restored = [
+            for (final id in oldOrder)
+              if (byId[id] case final item?) item,
+          ];
+          var cursor = 0;
+          final placed = <String>{};
+          profile['ManagedSources'] = [
+            for (final item in current)
+              if (oldSources.containsKey('${item['id']}') &&
+                  placed.add('${item['id']}') &&
+                  cursor < restored.length)
+                restored[cursor++]
+              else
+                item,
+          ];
+        }),
+      ),
+    );
   }
   // Sets [keys] of a copy of [after] as [before] has them.
   Map<String, dynamic> Function() reset(Iterable<String> keys) =>

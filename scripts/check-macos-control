@@ -17,7 +17,7 @@ framework="$flutter_root/bin/cache/artifacts/engine/darwin-x64/FlutterMacOS.xcfr
 mkdir -p .build/checks
 swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   -import-objc-header macos/Runner/ElarniRunnerBridge.h \
-  -I .build/libxray-macos-arm64 -F "$framework" -framework FlutterMacOS \
+  -F "$framework" -framework FlutterMacOS \
   -Xlinker -rpath -Xlinker "$framework" \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker macos/Checks/NativeControlInfo.plist \
   macos/Runner/AppDelegate.swift macos/Runner/MainFlutterWindow.swift macos/Runner/TunnelMethodChannel.swift \
@@ -27,14 +27,14 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
   macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
   macos/Runner/CatalogImportPanels.swift \
+  macos/Runner/CatalogStorage.swift \
   macos/Runner/ProfileTitle.swift macos/Runner/ProbeProcess.swift \
+  macos/Runner/DiagnosticLog.swift \
   macos/ElarniPacketTunnel/ProviderDebugFaults.swift \
-  macos/ElarniPacketTunnel/DiagnosticLog.swift \
   macos/Checks/NativeControlChecks.swift \
-  .build/libxray-macos-arm64/libXray.a .build/rust-macos/current/libelarni_domain.a \
-  .build/rust-macos/current/libelarni_shadowquic.a \
-  -framework SystemConfiguration -lresolv -o .build/checks/native-control
-.build/checks/native-control
+  .build/rust-macos/current/libelarni_domain.a \
+  -o .build/checks/native-control
+.build/checks/native-control .build/libxray-macos-arm64/elarni-core
 "$flutter_root/bin/dart" compile exe macos/Checks/HeadlessTransportFixture.dart \
   -o .build/checks/headless-sandbox-probe
 python3 macos/Checks/headless_sandbox_checks.py .build/checks/headless-sandbox-probe
