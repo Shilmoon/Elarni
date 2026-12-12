@@ -59,6 +59,8 @@ starts the Windows emulator and adb through `scripts/android-windows-host/`. The
 own address, which the tests get as `hostAddress`: the emulator's `10.0.2.2` is the Windows loopback, and UDP sent
 there does not reach WSL. WSL's interface needs an MTU of 1500 for the QUIC peers: WSL copies the smallest MTU of the
 host's adapters (1280 beside Tailscale), and the script then stops and names the command, which a restart of WSL undoes.
+There it starts each emulator once the one before it has booted, as cold starts side by side hung there, and on a
+restart it also stops the stalled start's qemu, which outlives an emulator stopped from WSL.
 
 CI runs the acceptance on `main` and on a manually started "Development checks" run, not on a
 pull request. The Linux server runs it, and shares it with the PC when the PC's runner is idle: API 36 there on

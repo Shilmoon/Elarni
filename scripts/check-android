@@ -34,6 +34,8 @@ parser.add_argument('--test-method', help='Run one instrumentation method in the
 parser.add_argument('--sleep-minutes', type=float, default=0.25,
                     help='How long the vpn suite leaves the screen off in Doze; release acceptance uses 10.')
 parser.add_argument('--shard', help=argparse.SUPPRESS)  # INDEX/COUNT, set by the parent run for instances of one AVD
+# Seconds an emulator start may take to boot, between checks, and before a restart; tests shorten them.
+parser.add_argument('--startup-waits', default='300,2,5', help=argparse.SUPPRESS)
 args = parser.parse_args()
 if not args.serial and not args.avd:
     parser.error('name an emulator with --serial or boot one with --avd')
@@ -115,45 +117,98 @@ def build():
             raise RuntimeError('Building the Android Go test binaries failed')
 
 def boot(avds):
-    """Start each AVD read-only (so one AVD can run several times) on a free port; return the serials once booted."""
+    """Start each AVD read-only (so one AVD can run several times) on a free port; return the serials once booted.
+
+    Each start has the whole allowance from its own launch; one that exits or does not boot in it is restarted once.
+    On a Windows host, cold starts beside other starting emulators hung for good in most CI runs, and every start
+    beside booted ones succeeded: there each emulator starts once the one before it has booted."""
+    allowance, poll, pause = (float(value) for value in args.startup_waits.split(','))
     used = set(re.findall(r'^emulator-(\d+)', run(adb, 'devices', capture=True), re.M))
     ports = (port for port in range(5554, 5682, 2) if str(port) not in used)
-    def launch(avd, port):
-        out.mkdir(parents=True, exist_ok=True)
-        with open(out / f'emulator-{port}.log', 'a') as log:
-            # Without a host GPU (Linux CI), gfxstream's software Vulkan doubled each emulator's memory.
-            gpu = ['-gpu', 'swiftshader_indirect'] if sys.platform.startswith('linux') else []
-            return subprocess.Popen([emulator, '-avd', avd, '-port', str(port), '-read-only', '-no-snapshot',
-                              '-no-window', '-no-audio', '-no-boot-anim', *gpu], env=env, stdout=log, stderr=subprocess.STDOUT,
-                             start_new_session=True)
-    def booted(serial, minutes):
-        deadline = time.monotonic() + 60 * minutes
-        while time.monotonic() < deadline:
-            if subprocess.run([adb, '-s', serial, 'shell', 'getprop', 'sys.boot_completed'], env=env,
-                              capture_output=True, text=True).stdout.strip() == '1':
-                return True
-            time.sleep(2)
-        return False
-    started, processes = [], []
-    for avd in avds:
-        port = next(ports)
-        (out / f'emulator-{port}.log').unlink(missing_ok=True)
-        processes.append(launch(avd, port))
-        started.append(f'emulator-{port}')
-    for index, (avd, serial) in enumerate(zip(avds, started)):
-        if booted(serial, 5):
-            continue
-        # A cold boot beside other emulators on a loaded host sometimes hangs for good; a second start succeeds.
-        print(f'{serial} did not boot in 5 minutes; restarting it once', flush=True)
+    avd_of = {f'emulator-{next(ports)}': avd for avd in avds}
+    starts = {}  # serial: (process, launch time, size of its log before this start)
+    logs = {}
+    out.mkdir(parents=True, exist_ok=True)
+    def launch(serial):
+        # Publish each log atomically. Keep our own handle even if another run replaces the path.
+        if serial not in logs:
+            logs[serial] = tempfile.NamedTemporaryFile(dir=out, delete=False)
+            os.replace(logs[serial].name, out / f'emulator-{serial[9:]}.log')
+        log = logs[serial]
+        offset = log.seek(0, os.SEEK_END)
+        # Without a host GPU (Linux CI), gfxstream's software Vulkan doubled each emulator's memory.
+        gpu = ['-gpu', 'swiftshader_indirect'] if sys.platform.startswith('linux') else []
+        starts[serial] = (subprocess.Popen([emulator, '-avd', avd_of[serial], '-port', serial[9:], '-read-only', '-no-snapshot',
+                                            '-no-window', '-no-audio', '-no-boot-anim', *gpu], env=env, stdout=log,
+                                           stderr=subprocess.STDOUT, start_new_session=True),
+                          time.monotonic(), offset)
+    def stop(serial):
+        process, _, offset = starts.pop(serial)
         # The emulator leads its own session, so this also stops its qemu child and frees the port.
-        os.killpg(processes[index].pid, 9)
-        processes[index].wait()
-        time.sleep(5)
-        processes[index] = launch(avd, int(serial[9:]))
-        if not booted(serial, 5):
-            raise SystemExit(f'{serial} did not boot after a restart; see {out}/emulator-{serial[9:]}.log')
-    print(f'Booted {", ".join(f"{avd} as {serial}" for avd, serial in zip(avds, started))}', flush=True)
-    return started
+        try:
+            os.killpg(process.pid, 9)
+        except ProcessLookupError:
+            pass  # the session already ended
+        process.wait()
+        if windows_host:
+            # Not on Windows, where qemu outlives the emulator killed from WSL: hung starts stayed for days. This start's
+            # part of its log names its qemu.
+            log = logs[serial]
+            log.seek(offset)
+            found = re.findall(rb'detection is enabled for process: (\d+)', log.read())
+            if found:
+                # A filtered taskkill succeeds if the process has already gone.
+                subprocess.run([tools / 'taskkill', '/F', '/FI', f'PID eq {int(found[-1])}', '/FI', 'IMAGENAME eq qemu-system-x86_64-headless.exe'],
+                               env=env, stdout=subprocess.DEVNULL, check=True, timeout=min(60, allowance))
+    def booted(serial, remaining):
+        if remaining <= 0:
+            return False
+        try:
+            result = subprocess.run([adb, '-s', serial, 'shell', 'getprop', 'sys.boot_completed'], env=env,
+                                    capture_output=True, text=True, timeout=min(remaining, 5))
+        except subprocess.TimeoutExpired:
+            return False
+        return result.returncode == 0 and result.stdout.strip() == '1'
+    waiting, starting, restarted = list(avd_of), [], set()
+    try:
+        while waiting or starting:
+            while waiting and not (windows_host and starting):
+                starting.append(waiting.pop(0))
+                launch(starting[-1])
+            time.sleep(poll)
+            for serial in list(starting):
+                process, launched, _ = starts[serial]
+                if process.poll() is None and booted(serial, launched + allowance - time.monotonic()):
+                    starting.remove(serial)
+                    continue
+                if process.poll() is not None:
+                    problem = f'exited with code {process.returncode} before it booted'
+                elif time.monotonic() - launched > allowance:
+                    problem = f'did not boot in {allowance / 60:g} minutes'
+                else:
+                    continue
+                if serial in restarted:
+                    raise SystemExit(f'{serial} {problem} after a restart; see {out}/emulator-{serial[9:]}.log')
+                # A cold boot beside other emulators on a loaded host sometimes hangs for good; a second start succeeds.
+                print(f'{serial} {problem}; restarting it once', flush=True)
+                stop(serial)
+                restarted.add(serial)
+                starting.remove(serial)
+                waiting.insert(0, serial)
+                time.sleep(pause)
+    except BaseException:
+        # Nothing stops these emulators once this run ends without them.
+        for serial in list(starts):
+            try:
+                stop(serial)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f'Could not stop {serial}: {error}', file=sys.stderr)
+        raise
+    finally:
+        for log in logs.values():
+            log.close()
+    print(f'Booted {", ".join(f"{avd} as {serial}" for serial, avd in avd_of.items())}', flush=True)
+    return list(avd_of)
 
 # Build before booting: the builds and two emulators together overran CI's 8 GB container.
 built = bool(args.avd) and not args.skip_build
