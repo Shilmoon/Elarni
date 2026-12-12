@@ -36,6 +36,10 @@ if os.environ.get('FAKE_QEMU'):
     qemu = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)
     note('qemu', qemu.pid)
     print(f'INFO         | Storing crashdata in: C:\\Temp, detection is enabled for process: {qemu.pid}', flush=True)
+    if os.environ.get('FAKE_REPLACE_LOG') and not attempt:
+        log = Path('.build/android-development') / f'emulator-{port}.log'
+        log.unlink()
+        log.write_text('detection is enabled for process: 2000000000')
 (state / f'avd-{port}').write_text(avd)
 if behavior != 'hang':
     time.sleep(float(os.environ.get('FAKE_LISTED_AFTER', '0.2')))
@@ -98,6 +102,11 @@ import os, re, sys
 from pathlib import Path
 with open(Path(os.environ['FAKE_STATE']) / 'taskkill', 'a') as calls:
     calls.write(' '.join(sys.argv[1:]) + '\n')
+if os.environ.get('FAKE_KILL_FAILED'):
+    sys.exit(5)
+if os.environ.get('FAKE_KILL_TIMEOUT') and len(Path(calls.name).read_text().splitlines()) == 2:
+    import time
+    time.sleep(3)
 for value in sys.argv[1:]:
     if (pid := re.fullmatch(r'PID eq (\d+)', value)):
         try:
@@ -227,6 +236,31 @@ class EmulatorStartup(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertGreaterEqual(self.at('launch', 5556), self.at('booted', 5554), output)
         self.assertGreaterEqual(self.at('launch', 5558), self.at('booted', 5556), output)
+
+    def test_windows_cleanup_keeps_its_own_log(self):
+        code, output, _ = self.check('5554=hang,boot', avds=('Elarni_API_36_16K',), windows=True,
+                                     waits='1.5,0.05,0.05', FAKE_QEMU='1', FAKE_REPLACE_LOG='1')
+        self.assertEqual(code, 0, output)
+        calls = (self.directory / 'state/taskkill').read_text()
+        self.assertIn(f'PID eq {self.events("qemu")[0][3]} ', calls)
+        self.assertNotIn('2000000000', calls)
+
+    def test_windows_cleanup_failure_blocks_restart(self):
+        code, output, _ = self.check('5554=hang,boot', avds=('Elarni_API_36_16K',), windows=True,
+                                     waits='1.5,0.05,0.05', FAKE_QEMU='1', FAKE_KILL_FAILED='1')
+        self.assertNotEqual(code, 0, output)
+        self.assertIn('taskkill', output)
+        self.assertEqual(len(self.events('launch')), 1, output)
+
+    def test_windows_cleanup_timeout_still_stops_the_remaining_launch(self):
+        # The first kill is the retry of 5556. Cleanup of 5554 times out, then 5556 must still be stopped.
+        code, output, _ = self.check('5556=hang', windows=True, waits='1.5,0.05,0.05',
+                                     FAKE_QEMU='1', FAKE_KILL_TIMEOUT='1')
+        self.assertNotEqual(code, 0, output)
+        self.assertIn('timed out', output)
+        self.assertIn('after a restart', output)
+        self.assertEqual(len((self.directory / 'state/taskkill').read_text().splitlines()), 3)
+        self.assertFalse(alive(self.events('qemu')[-1][3]), output)
 
     def test_a_windows_host_stops_the_qemu_a_hung_start_leaves_and_restarts_it_before_the_next_start(self):
         # Killing the emulator from WSL left its qemu running on Windows: hung starts stayed for days, 318 MB each.
