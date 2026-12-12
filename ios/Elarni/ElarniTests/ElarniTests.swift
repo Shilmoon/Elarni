@@ -3495,8 +3495,9 @@ final class ElarniTests: XCTestCase {
   }
 
   // Off <-> Standard is policy-only: while connected, reconnecting or still connecting, with the user's On Demand off,
-  // the provider neither stops nor starts and its plan stays; only the unconditional Connect rule comes and goes. A
-  // preference save that fails keeps the previous level and rule.
+  // the provider neither stops nor starts and its plan stays; only the unconditional Connect rule comes and goes. So
+  // it is over a tunnel that went down by itself while the app wants to be connected: Standard arms the rule over the
+  // same plan. A preference save that fails keeps the previous level and rule.
   func testProtectionLevelOffStandardChangesOnlyOnDemand() async throws {
     let model = IOSAppModel()
     await model.start(); restoreSavedState(of: model)
@@ -3526,7 +3527,7 @@ final class ElarniTests: XCTestCase {
       return tunnel.isOnDemandEnabled && rules.count == 1 && rules.first?.action == .connect
         && rules.first?.interfaceTypeMatch == .any && rules.first?.ssidMatch == nil
     }
-    for status in [NEVPNStatus.connected, .reasserting, .connecting] {
+    for status in [NEVPNStatus.connected, .reasserting, .connecting, .disconnected] {
       tunnel.session.fixtureStatus = status
       try await model.vpn.refreshProvider()
       tunnel.isOnDemandEnabled = false; tunnel.onDemandRules = nil
@@ -3593,6 +3594,10 @@ final class ElarniTests: XCTestCase {
       let counts = [tunnel.session.startAttempts, tunnel.session.stops], plan = model.vpn.savedPlan
       tunnel.session.fixtureStatus = .connected
       try await model.vpn.refreshProvider()
+      // A save the system refuses leaves the connection to be taken over again: the next attempt installs the rule.
+      tunnel.failNextSave = true
+      await model.adoptUntrustedWiFiConnection()
+      XCTAssertEqual(tunnel.onDemandRules?.map(\.action), [.ignore, .connect, .ignore], "\(level): a refused save changed the rule")
       await model.adoptUntrustedWiFiConnection()
       XCTAssertEqual(TunnelCommandCoordinator().intent, .connected, "\(level): the app did not take the connection over")
       let rules = tunnel.onDemandRules ?? []

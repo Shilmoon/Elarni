@@ -5750,6 +5750,23 @@ struct NativeControlChecks {
     guard armed(), manager.fixtureSession.fixtureStatus == .disconnected else {
       throw Failure(message: "turning the rule off and on after a Stop did not arm it again")
     }
+    // Under failure protection the takeover installs the unconditional Connect rule. A save the system refuses
+    // leaves the connection to be taken over again, so the next reconciliation installs it.
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["protectOnFailure": true])
+    guard armed() else { throw Failure(message: "protectOnFailure changed the armed untrusted Wi-Fi rule while stopped") }
+    let wifiRules = manager.onDemandRules
+    manager.fixtureSession.fixtureStatus = .connected
+    manager.failNextSave = true
+    _ = try? await messenger.call("state")
+    // The system kept the rules it had.
+    manager.onDemandRules = wifiRules; manager.isOnDemandEnabled = true
+    let retried = try await messenger.call("state")
+    guard retried["connectionIntent"] as? String == "connected", connectRuleOnly(manager) else {
+      throw Failure(message: "a takeover whose first save was refused kept the Wi-Fi rule under protectOnFailure: intent \(retried["connectionIntent"] ?? "none"), rules \(manager.onDemandRules?.map(\.action.rawValue) ?? [])")
+    }
+    _ = try await messenger.call("disconnect")
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["protectOnFailure": false])
     _ = try await messenger.call("updateTunnelSettings", arguments: ["connectOnUntrustedWiFi": false])
     guard !manager.isOnDemandEnabled else { throw Failure(message: "turning the rule off left On Demand on") }
     print("PASS Connect on untrusted Wi-Fi arms On Demand while stopped, takes over its connection and pauses after a Stop")

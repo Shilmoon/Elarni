@@ -283,10 +283,13 @@ extension TunnelMethodChannel {
     if armed {
       // On Demand connected an untrusted Wi-Fi network; that connection is the app's from now on.
       if [.connected, .connecting, .reasserting].contains(selected.connection.status) {
-        try commands.persist(.connected)
+        // The rule is saved before the intent, as it reads once the app wants to be connected (recovery then
+        // replaces the Wi-Fi rule): a save that fails leaves the connection to be taken over again.
         try await setOnDemand(selected,
           enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
-          retainingProtection: settingsStore.current.retainsProtection, untrustedWiFi: untrustedWiFiArmed)
+          retainingProtection: settingsStore.current.retainsProtection,
+          untrustedWiFi: untrustedWiFiArmed && !automationConfiguration.enabled)
+        try commands.persist(.connected)
       } else {
         try await setOnDemand(selected, enabled: false, untrustedWiFi: true)
       }

@@ -683,14 +683,15 @@ final class IOSAppModel {
 
   /// On Demand connected an untrusted Wi-Fi network; that connection is the app's from now on. Under failure
   /// protection or the user's On Demand its profile then carries the unconditional Connect rule a Connect installs,
-  /// instead of the Wi-Fi rule; a Stop removes it.
+  /// instead of the Wi-Fi rule; a Stop removes it. The rule is saved before the intent: an attempt that does not
+  /// save it leaves the connection to be taken over again.
   func adoptUntrustedWiFiConnection() async {
     guard vpn.connected, commands.intent != .connected, untrustedWiFiArmed, !busy else { return }
-    do { try commands.persist(.connected) } catch { return }
-    guard settings.onDemandEnabled || settings.retainsProtection else { return }
+    guard settings.onDemandEnabled || settings.retainsProtection else { try? commands.persist(.connected); return }
     try? await commands.perform(automatic: true) { [self] in
-      guard commands.intent == .connected, vpn.connected, let plan = vpn.savedPlan else { return }
+      guard vpn.connected, commands.intent != .connected, untrustedWiFiArmed, let plan = vpn.savedPlan else { return }
       try await vpn.persist(plan, settings: settings, allowOnDemand: true)
+      try commands.persist(.connected)
     }
   }
 
@@ -1474,8 +1475,11 @@ final class IOSAppModel {
           || next.connectOnUntrustedWiFi != previous.connectOnUntrustedWiFi
           || next.trustedWiFiNetworks != previous.trustedWiFiNetworks
           || next.retainsProtection != previous.retainsProtection
+        // Failure protection keeps On Demand while the app wants to be connected, also over a tunnel that went down
+        // by itself and left no rule to wait behind.
+        let protectedWaiting = !vpn.active && commands.intent == .connected && next.retainsProtection
         let nextPlan: Data?
-        if onDemandChanged, !vpn.active, waiting || nextOnDemandWaiting, let id = selectedID {
+        if onDemandChanged, !vpn.active, waiting || nextOnDemandWaiting || protectedWaiting, let id = selectedID {
           nextPlan = try await makePlan(nodeID: id, settings: next)
         } else {
           nextPlan = nil
@@ -1490,7 +1494,7 @@ final class IOSAppModel {
           if onDemandChanged {
             if vpn.active, let existingPlan = currentPlan {
               try await vpn.persist(existingPlan, settings: next, allowOnDemand: commands.intent == .connected)
-            } else if onDemandWaiting, let nextPlan {
+            } else if onDemandWaiting || protectedWaiting, let nextPlan {
               try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
             } else if !vpn.active {
               try await vpn.clearSavedPlan()
@@ -1500,9 +1504,15 @@ final class IOSAppModel {
         } catch {
           settings = previous
           try Task.checkCancellation()
-          if onDemandChanged, vpn.active || isWaiting, let currentPlan {
-            do { try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected) }
-            catch { throw IOSAppError.switchRestoreFailed }
+          if onDemandChanged, vpn.active || isWaiting || protectedWaiting {
+            do {
+              if let currentPlan {
+                try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected)
+              } else if protectedWaiting, !vpn.active {
+                // No plan was saved before: the rule this change armed goes with the plan it was armed over.
+                try await vpn.clearSavedPlan()
+              }
+            } catch { throw IOSAppError.switchRestoreFailed }
           }
           throw error
         }
