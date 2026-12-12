@@ -22,6 +22,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- For contributors: the Android per-app targets UI test waits for the reopened editor to list its apps before picking one, so a slow app list no longer fails it.
 - For contributors: CI restarts a stalled iPhone simulator once after two minutes on the self-hosted Mac or ten minutes on GitHub runners. Shutdown has a two-minute limit. Only the selected CI device is restarted, and failed tests are never retried.
 - Desktop: resolved routing, settings, and dialog UX bugs — added "Stop using" unassign action on the Routing tab, refreshed managed domain lists alongside geofiles and added move-up/down reordering with undo, fixed duplicate-key crashes in Routing overview, showed inline errors in modal dialogs (routing JSON, server config, rename, share, and trusted Wi-Fi) without leaving stale banners, added actionable update controls in Settings > General > Updates that undo "Not now" dismissal, returned to the main Per-App screen on validation failure from sub-views, allowed turning Kill switch off while in Local proxy only mode without losing it across mode switches, removed the false open-proxy Home banner in System proxy mode, added a Copy username button with accurate Proxy login help text, displayed desktop preference errors in General and Server tests settings, and made Trusted Wi-Fi networks always editable before enabling auto-connect.
 - iOS and macOS: duplicating a routing profile now updates `"Name"` inside the stored profile JSON so subsequent edits preserve `"<Name> Copy"`.
