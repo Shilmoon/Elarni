@@ -5756,6 +5756,18 @@ struct NativeControlChecks {
     guard armed() else { throw Failure(message: "protectOnFailure changed the armed untrusted Wi-Fi rule while stopped") }
     let wifiRules = manager.onDemandRules
     manager.fixtureSession.fixtureStatus = .connected
+    // Two reads overlap one save the system then refuses: the second sees the rule on the cached manager before
+    // the system confirms it, and must not take the connection over on it.
+    manager.pauseSave = true
+    let saving = Task { try await messenger.call("state") }
+    while manager.pendingSave == nil { await Task.yield() }
+    _ = try await messenger.call("state")
+    manager.resumeSave(NSError(domain: NEVPNErrorDomain, code: 5))
+    _ = try? await saving.value
+    manager.onDemandRules = wifiRules; manager.isOnDemandEnabled = true
+    guard TunnelCommandCoordinator(defaults: defaults).intent != .connected else {
+      throw Failure(message: "a read that overlapped a refused takeover save took the connection over without its Connect rule")
+    }
     manager.failNextSave = true
     _ = try? await messenger.call("state")
     // The system kept the rules it had.
@@ -6346,7 +6358,7 @@ final class SwitchManager: NETunnelProviderManager {
     if pauseSave { pendingSave = completionHandler; pauseSave = false }
     else { completionHandler?(nil) }
   }
-  func resumeSave() { let callback = pendingSave; pendingSave = nil; callback?(nil) }
+  func resumeSave(_ error: Error? = nil) { let callback = pendingSave; pendingSave = nil; callback?(error) }
   override func loadFromPreferences(completionHandler: @escaping (Error?) -> Void) { completionHandler(nil) }
   var removed: (() -> Void)?
   var removeError: Error?

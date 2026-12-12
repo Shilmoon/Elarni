@@ -11,6 +11,8 @@ import ServiceManagement
 final class TunnelMethodChannel {
   let channel: FlutterMethodChannel
   var manager: NETunnelProviderManager?
+  /// On Demand writes the system has not confirmed yet (setOnDemand); the cached manager already shows their rules.
+  var onDemandWrites = 0
   /// True after `loadAllOwnedManagers()` confirmed no Elarni VPN profile exists, avoiding repeated
   /// preferences reads during idle polls until configuration changes or a local mutation runs.
   var managerMissing = false

@@ -289,6 +289,9 @@ extension TunnelMethodChannel {
           enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
           retainingProtection: settingsStore.current.retainsProtection,
           untrustedWiFi: untrustedWiFiArmed && !automationConfiguration.enabled)
+        // Reads overlap: the cached manager shows a rule another read is still saving. That read, or the next
+        // one, takes the connection over once the system has confirmed the rule.
+        guard onDemandWrites == 0 else { return }
         try commands.persist(.connected)
       } else {
         try await setOnDemand(selected, enabled: false, untrustedWiFi: true)
@@ -322,6 +325,8 @@ extension TunnelMethodChannel {
       if !configurationChanged && policyMatches() { return }
       selected.onDemandRules = rules.isEmpty ? nil : rules
       selected.isOnDemandEnabled = !rules.isEmpty
+      onDemandWrites += 1
+      defer { onDemandWrites -= 1 }
       try await save(selected)
       try await reload(selected)
       try Task.checkCancellation()
