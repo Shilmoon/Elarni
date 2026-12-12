@@ -291,7 +291,7 @@ private final class ScannerController: UIViewController, AVCaptureMetadataOutput
   private var stopped = false // Main thread, including permission callbacks.
   private var delivered = false
   override func viewDidLoad() {
-    super.viewDidLoad(); view.backgroundColor = .black
+    super.viewDidLoad(); view.backgroundColor = UIColor(AppPalette.shadow)
     AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
       DispatchQueue.main.async {
         guard let self, !self.stopped else { return }

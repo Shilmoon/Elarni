@@ -37,6 +37,9 @@ ThemeData elarniTheme({
         errorContainer: ElarniPalette.dangerBackground.of(brightness),
         onErrorContainer: ElarniPalette.danger.of(brightness),
       );
+  final disabled = scheme.onSurface.withValues(
+    alpha: ElarniPalette.disabledOpacity,
+  );
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(8));
   OutlineInputBorder fieldBorder(Color color, [double width = 1]) =>
       OutlineInputBorder(
@@ -57,6 +60,7 @@ ThemeData elarniTheme({
         : '.AppleSystemUIFont',
     colorScheme: scheme,
     scaffoldBackgroundColor: surface,
+    disabledColor: disabled,
     visualDensity: VisualDensity.standard,
   );
   final titleLarge = base.textTheme.titleLarge?.copyWith(
@@ -127,14 +131,14 @@ ThemeData elarniTheme({
     iconButtonTheme: IconButtonThemeData(
       style: IconButton.styleFrom(
         foregroundColor: scheme.onSurfaceVariant,
-        disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
+        disabledForegroundColor: disabled,
         minimumSize: const Size(40, 40),
         iconSize: 21,
         shape: shape,
       ).copyWith(
         iconColor: WidgetStateProperty.resolveWith(
           (states) => states.contains(WidgetState.disabled)
-              ? scheme.onSurface.withValues(alpha: 0.38)
+              ? disabled
               : scheme.onSurfaceVariant,
         ),
       ),

@@ -47,12 +47,10 @@ enum Palette {
   static let onAccent = adaptive(0xffffff, 0xffffff)
   /// Text and icons on the accent tint.
   static let onTint = adaptive(0xffffff, 0x10151d)
-  /// Shadows and scrims; the opacity is set where it is used.
+  /// Shadows, scrims and the camera view behind the QR scanner; shadows set their opacity where they are used.
   static let shadow = adaptive(0x000000, 0x000000)
   /// QR code background, white in both themes.
   static let paper = adaptive(0xffffff, 0xffffff)
-  /// iPhone Favorite swipe action, under onAccent.
-  static let favorite = adaptive(0x8c5000, 0xa65f00)
   /// Connected state.
   static let connected = adaptive(0x24b83e, 0x24b83e)
   /// Success text: fast servers, proxied routes.

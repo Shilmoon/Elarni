@@ -802,6 +802,23 @@ void main() {
       findsOneWidget,
     );
     expect(find.byType(OverlapBadge), findsOneWidget);
+    // A rule without a prefix keeps its own fill, apart from the overlap amber.
+    final plain = find.byKey(const ValueKey('routing-chip:lkfl2.nalog.ru'));
+    final plainFill = tester
+        .widget<Material>(
+          find.descendant(of: plain, matching: find.byType(Material)).first,
+        )
+        .color;
+    expect(
+      plainFill,
+      Theme.of(
+        tester.element(plain),
+      ).colorScheme.tertiaryContainer.withValues(alpha: 0.45),
+    );
+    expect(
+      plainFill,
+      isNot(statusToneColors(tester.element(plain), StatusTone.warning).$2),
+    );
     await tester.tap(youtube);
     await tester.pumpAndSettle();
     final details = find.byKey(const Key('routing-overlap-details'));

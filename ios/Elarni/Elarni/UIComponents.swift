@@ -7,6 +7,11 @@ extension Palette {
   static func accentHex(_ name: String) -> Accent { accent(name) }
   static var surface: Color { groupedRow }
   static var inset: Color { groupedBackground }
+  /// The Favorite swipe action under white text: warning in the light theme, its background in the dark one,
+  /// where the warning text color is too light for white.
+  static let favoriteFill = Color(uiColor: UIColor { traits in
+    UIColor(traits.userInterfaceStyle == .dark ? warningBackground : warning).resolvedColor(with: traits)
+  })
 }
 
 struct ElarniBrand: View {
@@ -34,7 +39,7 @@ private struct AppActionTint: ViewModifier {
   @Environment(\.isEnabled) private var enabled
   var role: ButtonRole?
   private var color: Color {
-    if !enabled { return AppPalette.secondary.opacity(0.6) }
+    if !enabled { return AppPalette.text.opacity(AppPalette.disabledOpacity) }
     return role == .destructive ? AppPalette.danger : appTint(model.preferences.accent)
   }
   func body(content: Content) -> some View {
@@ -105,7 +110,7 @@ struct AppPrimaryButtonStyle: ButtonStyle {
   @Environment(\.isEnabled) private var enabled
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .foregroundStyle(enabled ? AppPalette.onAccent : AppPalette.secondary)
+      .foregroundStyle(enabled ? AppPalette.onAccent : AppPalette.text.opacity(AppPalette.disabledOpacity))
       .background(enabled ? appFill(model.preferences.accent) : AppPalette.field, in: RoundedRectangle(cornerRadius: 8))
       .opacity(configuration.isPressed ? 0.8 : 1)
       .contentShape(RoundedRectangle(cornerRadius: 8))

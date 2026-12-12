@@ -50,12 +50,10 @@ internal object Palette {
     val onAccent = PaletteColor(Color(0xFFFFFFFF), Color(0xFFFFFFFF))
     /** Text and icons on the accent tint. */
     val onTint = PaletteColor(Color(0xFFFFFFFF), Color(0xFF10151D))
-    /** Shadows and scrims; the opacity is set where it is used. */
+    /** Shadows, scrims and the camera view behind the QR scanner; shadows set their opacity where they are used. */
     val shadow = PaletteColor(Color(0xFF000000), Color(0xFF000000))
     /** QR code background, white in both themes. */
     val paper = PaletteColor(Color(0xFFFFFFFF), Color(0xFFFFFFFF))
-    /** iPhone Favorite swipe action, under onAccent. */
-    val favorite = PaletteColor(Color(0xFF8C5000), Color(0xFFA65F00))
     /** Connected state. */
     val connected = PaletteColor(Color(0xFF24B83E), Color(0xFF24B83E))
     /** Success text: fast servers, proxied routes. */

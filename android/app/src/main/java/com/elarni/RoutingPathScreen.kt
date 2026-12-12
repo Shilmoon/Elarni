@@ -111,7 +111,6 @@ private fun joined(items: List<String>) = if (items.size <= 3) items.joinToStrin
 internal fun actionName(action: PathAction) = when (action) {
     PathAction.Block -> tr(R.string.rule_group_block); PathAction.Direct -> tr(R.string.rule_group_direct); PathAction.Proxy -> tr(R.string.rule_group_proxy)
 }
-@Composable internal fun dark() = LocalDarkTheme.current
 // Block, Direct and Proxy keep their colours whatever the accent, so a group reads at a glance; the word says it too.
 @Composable internal fun outcomeColors(action: PathAction): Pair<Color, Color> = when (action) {
     PathAction.Block -> Palette.dangerBackground.current to Palette.danger.current

@@ -4981,6 +4981,12 @@ final class ElarniTests: XCTestCase {
                          luminance(UIColor(AppPalette.inset).resolvedColor(with: dark)))
     XCTAssertGreaterThan(luminance(UIColor(AppPalette.surface).resolvedColor(with: light)),
                          luminance(UIColor(AppPalette.inset).resolvedColor(with: light)))
+    // The Favorite swipe fill comes from the warning roles and carries white text in both themes.
+    XCTAssertEqual(hex(AppPalette.favoriteFill, light), hex(AppPalette.warning, light))
+    XCTAssertEqual(hex(AppPalette.favoriteFill, dark), hex(AppPalette.warningBackground, dark))
+    for traits in [light, dark] {
+      XCTAssertGreaterThanOrEqual(contrast(white, UIColor(AppPalette.favoriteFill).resolvedColor(with: traits)), 4.5)
+    }
   }
 
   func testOnlyADeniedCameraOffersSettings() {

@@ -71,7 +71,7 @@ import org.json.JSONObject
 // A settings row with the value and its menu on the trailing edge, like the iPhone's menu pickers.
 @Composable fun ChoiceField(title: String, selected: String, choices: List<String>, labels: List<String> = choices, enabled: Boolean = true, change: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = Palette.DISABLED_OPACITY)
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(enabled = enabled, role = Role.DropdownList) { open = true },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = if (enabled) MaterialTheme.colorScheme.onSurface else tint)
@@ -102,7 +102,7 @@ import org.json.JSONObject
 @Composable fun SettingsTile(title: String, summary: String = "", icon: String = "", enabled: Boolean = true, titleColor: Color = MaterialTheme.colorScheme.onSurface,
     iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp),
     leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
-    val alpha = if (enabled) 1f else 0.38f
+    val alpha = if (enabled) 1f else Palette.DISABLED_OPACITY
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .then(modifier).then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -910,7 +910,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     var menuOpen by remember { mutableStateOf(false) }
     val top = if (index == 0) 18.dp else 0.dp
     val bottom = if (index == count - 1) 18.dp else 0.dp
-    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = Palette.DISABLED_OPACITY)
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(top, top, bottom, bottom)).background(MaterialTheme.colorScheme.surfaceContainer)) {
         if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant)
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag(tag).clickable(enabled = enabled, role = if (showPicker) Role.DropdownList else Role.Button) { menuOpen = true }
@@ -1354,10 +1354,10 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
                                     val canUp = position > 0
                                     val canDown = position < backups.lastIndex
                                     IconButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }, enabled = canUp) {
-                                        RouteIcon("collapse", tr(R.string.move_group_up), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else 0.38f), 20.dp)
+                                        RouteIcon("collapse", tr(R.string.move_group_up), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else Palette.DISABLED_OPACITY), 20.dp)
                                     }
                                     IconButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }, enabled = canDown) {
-                                        RouteIcon("expand", tr(R.string.move_group_down), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else 0.38f), 20.dp)
+                                        RouteIcon("expand", tr(R.string.move_group_down), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else Palette.DISABLED_OPACITY), 20.dp)
                                     }
                                 }
                                 IconButton({ setBackups(backups - id) }) {

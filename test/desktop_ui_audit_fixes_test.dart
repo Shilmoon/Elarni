@@ -37,7 +37,14 @@ void main() {
     final resolvedEnabled = theme.iconButtonTheme.style!.iconColor!.resolve(
       const <WidgetState>{},
     )!;
-    expect(resolvedDisabled.a, lessThan(0.5));
+    // The palette's disabled role: text at its disabled opacity, as theme.disabledColor.
+    expect(
+      resolvedDisabled,
+      theme.colorScheme.onSurface.withValues(
+        alpha: ElarniPalette.disabledOpacity,
+      ),
+    );
+    expect(theme.disabledColor, resolvedDisabled);
     expect(resolvedEnabled.a, 1.0);
 
     await tester.pumpWidget(

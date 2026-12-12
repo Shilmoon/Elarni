@@ -21,8 +21,9 @@ SOURCES = {
 SYSTEM = r'(?:red|orange|green|blue|gray|grey|yellow|pink|purple|teal|mint|indigo|cyan|brown|black|white|accentColor)'
 LITERALS = {
     '.dart': re.compile(r'\bColor\(\s*0x|\bColor\.from(?:ARGB|RGBO)\b|\bColors\.(?!transparent\b)[a-z]'),
-    '.swift': re.compile(r'Color\((?:red|white|hue|hex|displayP3|\.sRGB)\b|UIColor\((?:red|white|hue|displayP3)\b'
-                         rf'|\b(?:Color|UIColor)\.{SYSTEM}\b|[(:,?]\s*\.{SYSTEM}\b|\b0x[0-9a-fA-F]{{6}}\b'),
+    '.swift': re.compile(r'Color\(\s*(?:red|white|hue|hex|displayP3|\.sRGB)\b|UIColor\(\s*(?:red|white|hue|displayP3)\b'
+                         rf'|\b(?:Color|UIColor)\.{SYSTEM}\b|(?:[(:,?=]|\breturn)\s*\.{SYSTEM}\b|\baccentColor\b(?!\s*\()'
+                         r'|\b0x[0-9a-fA-F]{6}\b'),
     '.kt': re.compile(r'\bColor\(\s*0x|\bColor\.(?!Transparent\b|Unspecified\b|TRANSPARENT\b)[A-Z][A-Za-z]*\b'),
 }
 
@@ -31,11 +32,43 @@ def generated():
     return {path.resolve() for path in palette.outputs()}
 
 
+def code_only(suffix, text):
+    """The text with comments and string contents blanked; newlines stay, so offsets keep their line."""
+    quotes = '"\'' if suffix in ('.dart', '.kt') else '"'
+    out, index, length = [], 0, len(text)
+    while index < length:
+        char = text[index]
+        if text.startswith('//', index) or text.startswith('/*', index):
+            end = text.find('\n' if char == '/' and text[index + 1] == '/' else '*/', index + 2)
+            end = length if end < 0 else end + (0 if text[index + 1] == '/' else 2)
+        elif char in quotes:
+            delimiter = char * 3 if text.startswith(char * 3, index) else char
+            end = index + len(delimiter)
+            while end < length and not text.startswith(delimiter, end):
+                if text[end] == '\n' and len(delimiter) == 1:
+                    break
+                end += 2 if text[end] == '\\' else 1
+            end = min(length, end + len(delimiter))
+            out.append(delimiter)
+            out.append(''.join(c if c == '\n' else ' ' for c in text[index + len(delimiter):max(index + len(delimiter), end - len(delimiter))]))
+            out.append(delimiter if end - index >= 2 * len(delimiter) else '')
+            index = end
+            continue
+        else:
+            out.append(char)
+            index += 1
+            continue
+        out.append(''.join(c if c == '\n' else ' ' for c in text[index:end]))
+        index = end
+    return ''.join(out)
+
+
 def literals(suffix, name, text):
+    lines = text.splitlines()
     found = []
-    for number, line in enumerate(text.splitlines(), 1):
-        if LITERALS[suffix].search(line.split('//', 1)[0]):
-            found.append(f'{name}:{number}: {line.strip()}')
+    for match in LITERALS[suffix].finditer(code_only(suffix, text)):
+        number = text.count('\n', 0, match.start()) + 1
+        found.append(f'{name}:{number}: {lines[number - 1].strip()}')
     return found
 
 
@@ -74,15 +107,22 @@ class PaletteTest(unittest.TestCase):
 
     def test_each_language_pattern_catches_a_literal(self):
         samples = {
-            '.dart': ['const Color(0xff24b83e)', 'Colors.black.withValues(alpha: .3)', 'Color.fromARGB(1, 2, 3, 4)'],
+            '.dart': ['const Color(0xff24b83e)', 'Colors.black.withValues(alpha: .3)', 'Color.fromARGB(1, 2, 3, 4)',
+                      'const Color(\n  0xff24b83e,\n)', "Text('https://example.com', style: TextStyle(color: Colors.red))"],
             '.swift': ['.foregroundStyle(.red)', 'Color.orange', 'AppPalette.adaptive(0xfde2e1, 0x4a2322)',
-                       'x ? .green : .gray', '.tint(.accentColor)', 'context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)'],
-            '.kt': ['Color(0xFF24B83E)', 'contentColor = Color.White'],
+                       'x ? .green : .gray', '.tint(.accentColor)', 'context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)',
+                       '.tint(\n  .orange\n)', 'Text("https://example.com").foregroundStyle(.red)', 'let tint: Color = .accentColor',
+                       'return .blue', '/* note */ Color.red'],
+            '.kt': ['Color(0xFF24B83E)', 'contentColor = Color.White', 'Color(\n    0xFF24B83E\n)',
+                    'Text("https://example.com", color = Color.Red)'],
         }
         allowed = {
-            '.dart': ['selectedColors.fill', 'Colors.transparent', 'ElarniPalette.danger.of(brightness)'],
-            '.swift': ['AppPalette.danger', 'Color.clear', '.foregroundStyle(.secondary)', '.tint(.primary)'],
-            '.kt': ['Color.Transparent', 'Color.Unspecified', 'android.graphics.Color.TRANSPARENT', 'Palette.onAccent.current'],
+            '.dart': ['selectedColors.fill', 'Colors.transparent', 'ElarniPalette.danger.of(brightness)',
+                      "// Colors.red in a comment", "Text('Color(0xff000000) is a string')"],
+            '.swift': ['AppPalette.danger', 'Color.clear', '.foregroundStyle(.secondary)', '.tint(.primary)',
+                       '/* .red */ AppPalette.danger', 'Text("Use .red here")', '#"raw"#', '.accentColor(appTint(name))'],
+            '.kt': ['Color.Transparent', 'Color.Unspecified', 'android.graphics.Color.TRANSPARENT', 'Palette.onAccent.current',
+                    '"Color(0xFF000000)"', "'x'"],
         }
         for suffix in LITERALS:
             for line in samples[suffix]:
