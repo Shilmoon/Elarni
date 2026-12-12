@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod client_input;
 pub mod compiler;
+mod direct_sources;
 pub mod ffi;
 pub mod geodata;
 pub mod model;
@@ -41,3 +42,6 @@ mod subscription_tests;
 
 #[cfg(test)]
 mod client_input_tests;
+
+#[cfg(test)]
+mod direct_sources_tests;
