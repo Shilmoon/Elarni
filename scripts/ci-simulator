@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Start or stop the simulator a CI job runs the iPhone tests on, waiting a bounded time.
+
+  ci-simulator boot UDID       boot the device and wait until it is ready
+  ci-simulator shutdown UDID   shut the device down
+
+A device can stay "Booted" while bootstatus waits on its System App for good (PR #375 waited 84 minutes). After a
+startup that runs out of time, the device is shut down and started once more; a second timeout, or a failure, fails.
+Only the given device is touched: nothing is erased, deleted or shut down besides it. Hosted runners booted a new
+device in 79-160 s, the Mac in 4-12 s; ELARNI_SIMULATOR_START_SECONDS and ..._STOP_SECONDS change the budgets."""
+import os
+import subprocess
+import sys
+import time
+
+
+def simctl(*args, seconds, quiet=False):
+    """True when xcrun simctl succeeds, False when it fails, None when it outlives its time and is killed."""
+    try:
+        done = subprocess.run(['xcrun', 'simctl', *args], timeout=max(seconds, 0.1),
+                              stderr=subprocess.DEVNULL if quiet else None)
+    except subprocess.TimeoutExpired:
+        return None
+    return done.returncode == 0
+
+
+def start(udid, seconds):
+    """Whether the device became ready within seconds (None: it did not finish in time)."""
+    deadline = time.monotonic() + seconds
+    # A device that is already booted refuses "boot"; bootstatus tells whether it is ready.
+    if simctl('boot', udid, seconds=seconds, quiet=True) is None:
+        return None
+    return simctl('bootstatus', udid, '-b', seconds=deadline - time.monotonic())
+
+
+def boot(udid, start_seconds, stop_seconds):
+    ready = start(udid, start_seconds)
+    if ready is None:
+        print(f'::warning::Simulator {udid} was not ready after {start_seconds:g} s; shutting it down to start it once more',
+              flush=True)
+        if simctl('shutdown', udid, seconds=stop_seconds) is None:
+            print(f'::error::Simulator {udid} did not shut down within {stop_seconds:g} s')
+            return 1
+        ready = start(udid, start_seconds)
+    if ready:
+        return 0
+    reason = f'was not ready after {start_seconds:g} s twice' if ready is None else 'failed to boot'
+    print(f'::error::Simulator {udid} {reason}')
+    return 1
+
+
+def shutdown(udid, stop_seconds):
+    done = simctl('shutdown', udid, seconds=stop_seconds)
+    if done is None:
+        print(f'::warning::Simulator {udid} did not shut down within {stop_seconds:g} s')
+    return 0 if done else 1
+
+
+def main(argv):
+    if len(argv) != 2 or argv[0] not in ('boot', 'shutdown'):
+        sys.exit('usage: scripts/ci-simulator boot|shutdown SIMULATOR-UDID')
+    start_seconds = float(os.environ.get('ELARNI_SIMULATOR_START_SECONDS', 600))
+    stop_seconds = float(os.environ.get('ELARNI_SIMULATOR_STOP_SECONDS', 120))
+    if argv[0] == 'boot':
+        return boot(argv[1], start_seconds, stop_seconds)
+    return shutdown(argv[1], stop_seconds)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

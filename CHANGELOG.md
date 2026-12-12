@@ -55,6 +55,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows and Linux: running manual server tests while connected no longer blocks liveness, transfer-stall, scheduled-refresh, or failover checks (active recovery preempts in-flight bulk probes), and sleep cancels a manual test still waiting to start instead of letting it run afterwards; idle background polling and hidden-window polling now slow to 10–30 s and react immediately to state transitions.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 - For contributors: the hourly runner health check now also fails, naming them, when the Mac's runner or the runner in WSL is offline or unregistered.
+- For contributors: CI's iPhone simulator step no longer waits without end for a simulator that reports Booted but never becomes ready (a pull request waited 84 minutes): after 10 minutes it shuts down only the CI simulator and starts it once more, then fails, and the cleanup shutdown gives up after 2 minutes (`scripts/ci-simulator`).
 
 ## 0.7.0 - 2026-12-08
 
