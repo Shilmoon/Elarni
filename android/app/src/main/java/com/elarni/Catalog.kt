@@ -260,11 +260,13 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
     /** What [added], the subscription an import was adding, keeps when its first download fails: its id, link and names as
      *  [addSource] stored them, and no server or anything else a download or a review brought (a redirect, an approved chain,
-     *  a schedule or risks). Null when [addSource] would refuse the link, or this catalog has the subscription or its link
-     *  already: a failure neither replaces a stored subscription nor brings back a deleted one. */
+     *  a schedule or risks). Null when [addSource] would refuse the link, or the download always would (a port outside
+     *  1-65535), or this catalog has the subscription or its link already: a failure neither replaces a stored subscription
+     *  nor brings back a deleted one. */
     internal fun failedImport(added: JSONObject): JSONObject? {
         val id = added.string("id"); val url = added.string("url")
-        if (id.isEmpty() || safeURL(url) == null || sources.any { it.string("id") == id || it.string("url") == url }) return null
+        if (id.isEmpty() || safeURL(url) == null || URI(url).port.let { it != -1 && it !in 1..65535 } ||
+            sources.any { it.string("id") == id || it.string("url") == url }) return null
         return obj("id" to id, "url" to url, "name" to added.string("name", URI(url).host), "importedName" to added.opt("importedName"),
             "shareLink" to added.opt("shareLink"), "format" to "source", "status" to "pending", "nodes" to JSONArray(), "links" to obj("source" to url))
     }

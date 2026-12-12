@@ -112,6 +112,15 @@ struct SubscriptionChecks {
       let added = try candidate.register(urlText: "https://example.org/added")
       try expect(added != restored, "the new URL matched the unreadable subscription")
       try expect(candidate.register(urlText: "https://example.org/added") == added, "a readable duplicate was added again")
+      // A port the feed download refuses adds nothing to retry.
+      let count = (candidate.snapshot()["subscriptions"] as! [[String: Any]]).count
+      for bad in ["https://example.org:0/feed", "https://example.org:65536/feed"] {
+        do {
+          _ = try candidate.register(urlText: bad)
+          throw Failure(message: "\(bad) was registered")
+        } catch SubscriptionError.invalidURL {}
+      }
+      try expect((candidate.snapshot()["subscriptions"] as! [[String: Any]]).count == count, "an unfetchable port was kept")
     }
 
     try check("a snapshot past the 4096-name location cache cap keeps every node's domain location") {

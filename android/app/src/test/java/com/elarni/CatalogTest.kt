@@ -48,8 +48,9 @@ class CatalogTest {
         // A subscription stored meanwhile, by its id or its link, stays as it is.
         assertNull(Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "other", "url" to url))))).failedImport(added))
         assertNull(Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to id, "url" to "https://provider.example/other"))))).failedImport(added))
-        // A link addSource refuses, or no id, keeps nothing.
-        for (bad in listOf(added.copy().put("url", "ftp://provider.example/sub"), added.copy().put("url", "https://u@provider.example/sub"), added.copy().put("id", "")))
+        // A link addSource refuses, one whose port the download always refuses, or no id, keeps nothing.
+        for (bad in listOf(added.copy().put("url", "ftp://provider.example/sub"), added.copy().put("url", "https://u@provider.example/sub"),
+            added.copy().put("url", "https://provider.example:0/sub"), added.copy().put("url", "https://provider.example:65536/sub"), added.copy().put("id", "")))
             assertNull(Catalog(obj("subscriptions" to JSONArray())).failedImport(bad))
     }
 
