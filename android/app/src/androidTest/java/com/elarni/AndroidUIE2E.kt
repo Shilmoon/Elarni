@@ -153,7 +153,8 @@ class AndroidUIE2E {
         call("reject")
         snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
         snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults()))
+        // Defaults hold no Custom DNS; a draft one test saved would outlive the merge.
+        call("settings", obj("settings" to Settings.defaults().put("customDNS", JSONObject.NULL)))
         // Home remembers its closed groups; each test starts with all of them open.
         ui.activity.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE).edit().remove("closedGroups").commit()
         // The QR screen's live scanner needs the camera. A grant leaves the app running; a revoke would end it.
@@ -282,9 +283,13 @@ class AndroidUIE2E {
         assertTrue(snapshot().routes.isEmpty())
         ui.onNodeWithTag("settings-custom-dns").performScrollTo().assert(hasText("203.0.113.53 · UDP, 1.1.1.1 · UDP", substring = true))
 
-        // Another choice keeps the resolvers as a draft; the Routing tab says which DNS is in force and opens the same editor.
-        call("settings", obj("settings" to obj("profileDNSMode" to "default")))
+        // Back on Settings > DNS, the previous source is one pick away, and the resolvers stay as a draft.
+        click("DNS override")
+        click("Provider profile")
+        click("Save")
+        ui.waitUntil(5000) { snapshot().settings.string("profileDNSMode") == "inherit" }
         assertEquals("203.0.113.53", customDns()?.string("RemoteDNSIP"))
+        // The Routing tab says which DNS is in force and opens the same editor.
         call("settings", obj("settings" to obj("profileDNSMode" to "custom")))
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-dns"))

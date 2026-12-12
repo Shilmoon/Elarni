@@ -48,7 +48,8 @@ class AndroidE2E {
         emptyBackup?.let { if (left > 8) call("restore", obj("text" to it, "password" to EMPTY_BACKUP_PASSWORD)) }
         snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
         snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults()))
+        // Defaults hold no Custom DNS; a draft one test saved would outlive the merge.
+        call("settings", obj("settings" to Settings.defaults().put("customDNS", JSONObject.NULL)))
         if (emptyBackup == null) emptyBackup = call("backup", obj("password" to EMPTY_BACKUP_PASSWORD)).getString("text")
         // The transfer check's targets are public CDNs; no test here checks transfers.
         TransferCheck.targets = JSONArray()

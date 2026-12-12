@@ -278,6 +278,11 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     // What the draft started from: a save sends only the edits made here, so a setting changed elsewhere since, such as Home's sort, stays.
     val base = remember(section, activity.interaction) { activity.interaction.fields("settings-$section-base") { values.toMap() } }
     fun edited(key: String) = values[key] != base[key]
+    // A setting saved elsewhere while this page is open, such as Custom DNS's Save choosing it, is where an unedited
+    // field starts from, so picking the earlier value again is an edit to save.
+    LaunchedEffect(current) {
+        current.forEach { (key, value) -> if (key in values && !edited(key) && base[key] != value) { base[key] = value; values[key] = value } }
+    }
     var localError by remember { mutableStateOf<String?>(null) }
     var routesOpen by rememberSaveable { mutableStateOf(false) }
     var askOpenProxy by rememberSaveable { mutableStateOf(false) }
