@@ -895,6 +895,45 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(standardNote.exists)
   }
 
+  // Strict with a rule that goes Direct: Settings, the Routing page and Home warn. Switch to Standard on Home saves the
+  // level, and the warnings go.
+  @MainActor
+  func testStrictWithADirectRuleWarnsAndOffersStandard() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    importClipboard(app, text: #"{"Name":"Direct rules","DirectSites":["domain:example.com"],"RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
+    XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
+    app.buttons["routing.use"].tap()
+    XCTAssertTrue(element("routing.viewing").waitForNonExistence(timeout: 10))
+    XCTAssertFalse(element("routing.strictWarning").exists)
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "Apps & routes")
+    let killSwitch = app.buttons["killSwitch"]
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    killSwitch.tap()
+    menuChoice(app, "Strict", forward: true)
+    XCTAssertTrue(element("strictDirectWarning").waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["Apps & routes"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(element("routing.strictWarning").waitForExistence(timeout: 10))
+    app.tabBars.buttons["Home"].tap()
+    let home = element("home.strictDirectWarning")
+    XCTAssertTrue(home.waitForExistence(timeout: 10))
+    let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Home - Strict with Direct"; image.lifetime = .keepAlways; add(image)
+    app.buttons["home.switchToStandard"].tap()
+    XCTAssertTrue(home.waitForNonExistence(timeout: 10))
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(element("routing.strictWarning").waitForNonExistence(timeout: 10))
+    app.tabBars.buttons["Settings"].tap()
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Standard"), killSwitch.label)
+  }
+
   @MainActor
   func testDesktopSettingsCategoriesAndQRImagePlacement() throws {
     executionTimeAllowance = 600
