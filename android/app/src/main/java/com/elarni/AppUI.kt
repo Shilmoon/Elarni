@@ -450,6 +450,13 @@ private val LocalReselect = compositionLocalOf { 0 }
                                     Text(if (status == "saving") tr(R.string.saving) else tr(R.string.saved), Modifier.padding(horizontal = 16.dp).testTag("save-status"),
                                         style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
+                                // Every subscription with a link, from Home as on the iPhone; pull and the freshness line do the same.
+                                if (detail.isEmpty() && page == "home") catalog.sources.filter { it.has("url") }.map { it.string("id") }.takeIf { it.isNotEmpty() }?.let { remote ->
+                                    IconButton({ activity.refreshAll(remote) }, Modifier.testTag("refresh-all-subscriptions"), enabled = !state.loading && !state.busy,
+                                        colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.primary)) {
+                                        RouteIcon("refresh", tr(R.string.refresh_all_subscriptions), LocalContentColor.current)
+                                    }
+                                }
                                 if (detail.isEmpty() && (page == "home" || page == "sources")) ImportMenu(activity, !state.loading && !state.busy) { navigate("scanQR") }
                                 if (detail.isEmpty() && page == "routing" && !state.loading) {
                                     ImportMenu(activity, !state.busy) { navigate("scanQR") }

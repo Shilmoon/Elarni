@@ -25,7 +25,7 @@ struct ContentView: View {
   private var tabView: some View {
     @Bindable var model = model
     return TabView(selection: $model.selectedTab) {
-      NavigationStack { HomeView(importActions: ImportActions(paste: importClipboard, scan: { camera = true }, file: { file = true })).toolbar { importToolbar; brandToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Home", systemImage: "house") }.tag(0)
+      NavigationStack { HomeView(importActions: ImportActions(paste: importClipboard, scan: { camera = true }, file: { file = true })).toolbar { refreshAllToolbar; importToolbar; brandToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Home", systemImage: "house") }.tag(0)
       NavigationStack { SubscriptionsView().toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Subscriptions", systemImage: "tray.full") }.tag(2)
       NavigationStack { RoutingView().toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Routing", systemImage: "arrow.triangle.branch") }.tag(3)
       NavigationStack { SettingsView() }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Settings", systemImage: "gearshape") }.tag(4)
@@ -68,6 +68,16 @@ struct ContentView: View {
         Button("Scan QR code", systemImage: "qrcode.viewfinder") { camera = true }
       } label: { HStack(spacing: 5) { Image(systemName: "square.and.arrow.down"); Text("Import") }.font(.subheadline.weight(.medium)) }
       .accessibilityIdentifier("import").disabled(!model.loaded || model.busy || readingClipboard)
+    }
+  }
+  // Every subscription with a link, from Home, beside Import; a pull does the same.
+  @ToolbarContentBuilder private var refreshAllToolbar: some ToolbarContent {
+    if model.subscriptions.contains(where: { !$0.local }) {
+      ToolbarItem(placement: .topBarTrailing) {
+        Button("Refresh all subscriptions", systemImage: "arrow.clockwise") { Task { await model.refreshAll() } }
+          .labelStyle(.iconOnly).accessibilityIdentifier("refreshAllSubscriptions")
+          .disabled(!model.loaded || model.busy || model.refreshingAll)
+      }
     }
   }
   private func importText(_ text: String) { model.launch { try await model.importInput(text) } }

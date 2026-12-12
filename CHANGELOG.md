@@ -18,6 +18,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Added
 
+- Home has a Refresh all subscriptions button on every platform: in the Servers header on macOS, Windows and Linux, and in the top bar beside Import on iPhone and Android. It shows once a subscription has a link.
 - macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
 
 ### Fixed

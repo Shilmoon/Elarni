@@ -6456,6 +6456,16 @@
         }
       }
     },
+    "Refresh all subscriptions" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновить все подписки"
+          }
+        }
+      }
+    },
     "Refresh list" : {
       "localizations" : {
         "ru" : {

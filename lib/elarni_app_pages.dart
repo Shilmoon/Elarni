@@ -3363,6 +3363,16 @@ extension _HomePages on _ElarniHomeState {
                   style: Theme.of(context).textTheme.titleLarge,
                 ),
               ),
+              // The Subscriptions page's button, where the servers are used.
+              if (_subscriptions.subscriptions.any((group) => !group.isLocal))
+                IconButton(
+                  key: const Key('home-refresh-all-subscriptions'),
+                  tooltip: l10n.refreshAllSubscriptions,
+                  onPressed: _busy || _refreshingAll
+                      ? null
+                      : _refreshAllSubscriptions,
+                  icon: const Icon(CupertinoIcons.arrow_clockwise, size: 20),
+                ),
               if (widget.desktop.available) _serverSortMenu(enabled: !empty),
               _serverLocationMenu(enabled: !empty),
             ],

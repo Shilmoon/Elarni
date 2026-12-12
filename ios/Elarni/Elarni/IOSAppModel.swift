@@ -792,8 +792,14 @@ final class IOSAppModel {
     if result.warning != nil || approval?.subscriptionID == id { approval = result.warning }
   }
 
+  /// A pass over every subscription runs, from Home's button or a pull; a second one starts nothing.
+  private(set) var refreshingAll = false
+
   /// Pull to refresh stops at a subscription that needs approval, as on Android.
   func refreshAll() async {
+    guard !refreshingAll else { return }
+    refreshingAll = true
+    defer { refreshingAll = false }
     for source in subscriptions where !source.local {
       _ = await perform { try await self.refresh(source.id) }
       if approval != nil { return }
