@@ -7,7 +7,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Changed
 
 - For contributors: CI keeps the Swift and iPhone part and the macOS release build on the Mac's runner while it is online, even busy, instead of sending them to slow hosted macOS runners; the macOS checks still go to a hosted runner while the Mac is busy, and the run logs the runner list it routed by.
-- For contributors: a pull request's Windows checks also run on a native Windows runner on the LAN PC, sharing the label `elarni-windows-pr` with the Windows VM, while that runner is online and the PC's WSL runner is idle; `main`, manual, fork and hosted runs keep their runners. A busy PC runner leaves the API 36 emulators to the server, its jobs trim only their own temporary folder and keep 30 GB free, the hourly runner health check watches it, and `scripts/check_android_offload.py` no longer counts its jobs as work on the server.
+- For contributors: when the PC is online and WSL is idle, Windows PR builds and script, Flutter and Rust checks can run on the PC under a limited account. Go and shared desktop tests run separately on the Windows VM or a hosted Windows runner if the VM is offline. Main, manual, fork and hosted runs keep their runners. A busy PC runner leaves the API 36 emulators to the server, its jobs trim only their own temporary folder and keep 30 GB free, the hourly runner health check watches it, and `scripts/check_android_offload.py` no longer counts its jobs as work on the server.
 
 ### Fixed
 

@@ -179,17 +179,17 @@ class ChangedFilesRouting(WorkflowStep):
                                log=result.stdout + result.stderr)
 
     def test_an_idle_mac_takes_the_three_apple_parts(self):
-        self.assertEqual(self.changes().routes, {'windows': POOL, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
+        self.assertEqual(self.changes().routes, {'windows': POOL, 'windows-desktop': WINDOWS, 'macos': MAC, 'macos-release': MAC, 'apple': MAC})
 
     def test_a_busy_mac_keeps_swift_ios_and_release_and_leaves_the_macos_checks_to_hosted_runners(self):
         outputs = self.changes(runners=fleet(busy={'elarni-mac'}))
-        self.assertEqual(outputs.routes, {'windows': POOL, 'macos': 'macos-15', 'macos-release': MAC, 'apple': MAC})
+        self.assertEqual(outputs.routes, {'windows': POOL, 'windows-desktop': WINDOWS, 'macos': 'macos-15', 'macos-release': MAC, 'apple': MAC})
         self.assertIn('elarni-mac: busy', outputs.log)
 
     def test_an_offline_or_unregistered_mac_sends_every_apple_part_to_hosted_runners(self):
         for status in ('offline', 'absent'):
             with self.subTest(status):
-                self.assertEqual(self.changes(runners=fleet(mac=status)).routes, {'windows': POOL, **HOSTED_APPLE})
+                self.assertEqual(self.changes(runners=fleet(mac=status)).routes, {'windows': POOL, 'windows-desktop': WINDOWS, **HOSTED_APPLE})
 
     def test_without_a_runner_list_every_job_keeps_its_fallback(self):
         refused, untokened = self.changes(event='push', runners=REFUSED), self.changes(event='push', token='')
@@ -246,7 +246,7 @@ class ChangedFilesRouting(WorkflowStep):
         busy = fleet(busy={'elarni-mac'})
         for files, expected in ((('ios/Elarni/Elarni/Info.plist',), {'macos': 'macos-15', 'apple': MAC}),
                                 (('macos/Runner/AppDelegate.swift',), {'macos': 'macos-15', 'macos-release': MAC, 'apple': MAC}),
-                                (('windows/runner/main.cpp',), {'windows': POOL}),
+                                (('windows/runner/main.cpp',), {'windows': POOL, 'windows-desktop': WINDOWS}),
                                 (('android/app/build.gradle.kts',), {})):
             with self.subTest(files[0]):
                 self.assertEqual(self.changes(files=files, runners=busy).routes, expected)
@@ -259,6 +259,25 @@ class ChangedFilesRouting(WorkflowStep):
                 outputs = self.changes(runners=runners)
                 self.assertEqual(outputs.routes['windows'], POOL)
                 self.assertIn('elarni-windows-pr', outputs.log)
+
+    def test_windows_go_and_desktop_always_run_once_outside_the_limited_pool(self):
+        for case, options, runner in (
+            ('idle', {}, WINDOWS), ('busy VM', {'runners': fleet(busy={'elarni-windows-vm'})}, WINDOWS),
+            ('offline VM', {'runners': fleet(windows='offline')}, 'windows-2022'),
+            ('busy WSL', {'runners': fleet(busy={'elarni-linux-wsl'})}, WINDOWS),
+            ('main', {'event': 'push'}, WINDOWS), ('manual', {'event': 'workflow_dispatch'}, WINDOWS),
+            ('fork', {'fork': True}, 'windows-2022'), ('hosted', {'hosted': True}, 'windows-2022')):
+            with self.subTest(case):
+                matrix = json.loads(self.changes(**options).matrix)
+                windows = [row for row in matrix if row['os'] == 'windows-2022']
+                self.assertEqual([row['runner'] for row in windows if row.get('go')], [runner])
+                self.assertEqual([row['job'] for row in windows if row.get('checks')], ['windows'])
+                self.assertEqual([row['job'] for row in windows if row.get('release')], ['windows'])
+                self.assertEqual([row['job'] for row in matrix if row.get('go') and row not in windows], ['macos'])
+                self.assertEqual(len({row['part'] for row in windows}), len(windows))
+        steps = {step.get('name'): step for step in job_steps('checks.yml', 'checks')}
+        self.assertEqual(steps['Go checks']['if'], 'matrix.go')
+        self.assertEqual(steps['Shared desktop integration']['if'], "matrix.go && runner.os != 'macOS'")
 
     def test_otherwise_windows_keeps_the_vm(self):
         for case, runners in (('busy WSL', fleet(busy={'elarni-linux-wsl'})), ('offline WSL', fleet(wsl='offline')),
