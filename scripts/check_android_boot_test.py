@@ -75,6 +75,10 @@ if command == 'emu kill' and running('listed', port):
 elif command == 'emu avd name':
     print(avd)
 elif 'sys.boot_completed' in command:
+    if os.environ.get('FAKE_STUCK_PROBE') and not (state / 'stuck-probe').exists():
+        import time
+        (state / 'stuck-probe').touch()
+        time.sleep(3)
     print('1' if running('booted', port) else '')
 elif 'ro.build.version.sdk' in command:
     print('30' if avd == 'Elarni_API_30' else '36')
@@ -186,6 +190,12 @@ class EmulatorStartup(unittest.TestCase):
         for port in (5554, 5558):
             self.assertLess(self.at('launch', port, 1) - self.at('launch', port), 3 * 1.5, output)
         self.assertIn('Booted Elarni_API_36_16K as emulator-5554, Elarni_API_36_16K as emulator-5556, Elarni_API_36_16K as emulator-5558', output)
+
+    def test_a_stalled_adb_probe_cannot_extend_the_launch_allowance(self):
+        code, output, _ = self.check('', avds=('Elarni_API_30',), waits='1.5,0.05,0.05', FAKE_STUCK_PROBE='1')
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.events('launch')), 2, output)
+        self.assertIn('restarting it once', output)
 
     def test_a_start_that_exits_is_restarted_without_waiting_out_its_allowance(self):
         code, output, seconds = self.check('5554=exit,boot', avds=('Elarni_API_30',), waits='60,0.05,0.05')

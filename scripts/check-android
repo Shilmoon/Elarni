@@ -131,12 +131,13 @@ def boot(avds):
         out.mkdir(parents=True, exist_ok=True)
         log_path = out / f'emulator-{serial[9:]}.log'
         with open(log_path, 'a') as log:
+            offset = log.tell()  # the child can write its PID before Popen returns
             # Without a host GPU (Linux CI), gfxstream's software Vulkan doubled each emulator's memory.
             gpu = ['-gpu', 'swiftshader_indirect'] if sys.platform.startswith('linux') else []
             starts[serial] = (subprocess.Popen([emulator, '-avd', avd_of[serial], '-port', serial[9:], '-read-only', '-no-snapshot',
                                                 '-no-window', '-no-audio', '-no-boot-anim', *gpu], env=env, stdout=log,
                                                stderr=subprocess.STDOUT, start_new_session=True),
-                              time.monotonic(), log_path.stat().st_size)
+                              time.monotonic(), offset)
     def stop(serial):
         process, _, offset = starts.pop(serial)
         # The emulator leads its own session, so this also stops its qemu child and frees the port.
@@ -152,9 +153,15 @@ def boot(avds):
             if found:
                 subprocess.run([tools / 'taskkill', '/F', '/FI', f'PID eq {int(found[-1])}', '/FI', 'IMAGENAME eq qemu-system-x86_64-headless.exe'],
                                env=env, capture_output=True, timeout=60)
-    def booted(serial):
-        return subprocess.run([adb, '-s', serial, 'shell', 'getprop', 'sys.boot_completed'], env=env,
-                              capture_output=True, text=True).stdout.strip() == '1'
+    def booted(serial, remaining):
+        if remaining <= 0:
+            return False
+        try:
+            result = subprocess.run([adb, '-s', serial, 'shell', 'getprop', 'sys.boot_completed'], env=env,
+                                    capture_output=True, text=True, timeout=min(remaining, 5))
+        except subprocess.TimeoutExpired:
+            return False
+        return result.returncode == 0 and result.stdout.strip() == '1'
     for serial in avd_of:
         (out / f'emulator-{serial[9:]}.log').unlink(missing_ok=True)
     waiting, starting, restarted = list(avd_of), [], set()
@@ -166,7 +173,7 @@ def boot(avds):
             time.sleep(poll)
             for serial in list(starting):
                 process, launched, _ = starts[serial]
-                if booted(serial):
+                if process.poll() is None and booted(serial, launched + allowance - time.monotonic()):
                     starting.remove(serial)
                     continue
                 if process.poll() is not None:
