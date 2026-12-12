@@ -14,6 +14,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - macOS and iOS: saved subscriptions, routing profiles, or settings that can no longer be read now say why and offer Reset (on Home / in the message and in Settings › Backup and repair), which keeps the unreadable file under a new name and starts empty, as on Windows and Linux.
 - Routing page (desktop and Android): while the app list is in use, the Apps step shows the mode and the number of apps, lists the apps by where their traffic goes, and a line after it says which apps go on to the rules.
 - For contributors: CI keeps the Swift and iPhone part and the macOS release build on the Mac's runner while it is online, even busy, instead of sending them to slow hosted macOS runners; the macOS checks still go to a hosted runner while the Mac is busy, and the run logs the runner list it routed by.
+- For contributors: when the PC is online and WSL is idle, Windows PR builds and script, Flutter and Rust checks can run on the PC under a limited account. Go and shared desktop tests run separately on the Windows VM or a hosted Windows runner if the VM is offline. Main, manual, fork and hosted runs keep their runners. A busy PC runner leaves the API 36 emulators to the server, its jobs trim only their own temporary folder and keep 30 GB free, the hourly runner health check watches it, and `scripts/check_android_offload.py` no longer counts its jobs as work on the server.
 
 ### Added
 

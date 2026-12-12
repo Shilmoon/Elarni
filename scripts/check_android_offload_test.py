@@ -116,6 +116,20 @@ class Decision(unittest.TestCase):
         github = FakeGitHub(runners=[*IDLE, mac, wsl], runs=runs, jobs=jobs)
         self.assertEqual(github.ci(), [])
 
+    def test_the_pcs_windows_runner_and_its_jobs_leave_the_server_free_but_a_queued_pool_job_does_not(self):
+        # The pull requests' Windows pool (elarni-windows-pr) is the server's VM and the PC's runner: a job the PC
+        # runs leaves the server free; one no runner took yet may still go to the VM.
+        labels = [{'name': 'self-hosted'}, {'name': 'elarni-windows-pc'}, {'name': 'elarni-windows-pr'}]
+        pc = dict(runner('elarni-windows-pc', busy=True), labels=labels)
+        vm = dict(runner('elarni-windows-vm'), labels=[{'name': 'self-hosted'}, {'name': 'elarni-windows'}, {'name': 'elarni-windows-pr'}])
+        runs = [{'databaseId': 7, 'workflowName': 'Development checks', 'status': 'in_progress'}]
+        on_pc = dict(job('windows-2022 checks and release', 'in_progress', 'self-hosted', 'elarni-windows-pr'), runner_name='elarni-windows-pc')
+        self.assertEqual(FakeGitHub(runners=[runner('elarni-linux-server'), vm, pc], runs=runs, jobs={7: [on_pc]}).ci(), [])
+        for waiting in (dict(on_pc, status='queued', runner_name=None), dict(on_pc, runner_name='elarni-windows-vm')):
+            with self.subTest(waiting['status']):
+                github = FakeGitHub(runners=[runner('elarni-linux-server'), vm, pc], runs=runs, jobs={7: [waiting]})
+                self.assertEqual(github.ci(), [f"Development checks run 7 job windows-2022 checks and release ({waiting['status']})"])
+
     def test_a_queued_self_hosted_job_keeps_the_run_here_while_the_runners_are_idle(self):
         github = FakeGitHub(runs=[{'databaseId': 7, 'workflowName': 'Development checks', 'status': 'queued'}],
                             jobs={7: [job('macos-15 checks', 'queued', 'macos-15'),

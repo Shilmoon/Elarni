@@ -58,14 +58,14 @@ jobs:
           # (runner-health.yml). Without it (Dependabot's runs get no secrets) every job keeps its default runner.
           RUNNERS_TOKEN: ${{ secrets.RUNNER_HEALTH_TOKEN }}
           # The matrix of the "checks" job; "job" is the name scripts/check-changed gives each part.
-          # One Windows VM: tests and release candidate share a job, which saves a checkout and setup per run.
+          # The Windows row splits only for the PR pool. Go and shared desktop tests require an administrator.
           # Hosted macOS runners are separate machines, so the parts overlap.
           # The iPhone app needs Xcode 26.4 or newer, which runs only on macOS 26. The Swift checks run beside it:
           # with them the checks part took 18 minutes and was the last job of a pull request; now each part takes
           # about 12.
           MATRIX: >-
-            [{"job": "windows", "os": "windows-2022", "part": "checks and release", "checks": true, "release": true},
-             {"job": "macos", "os": "macos-15", "part": "checks", "checks": true},
+            [{"job": "windows", "os": "windows-2022", "part": "checks and release", "checks": true, "go": true, "release": true},
+             {"job": "macos", "os": "macos-15", "part": "checks", "checks": true, "go": true},
              {"job": "macos-release", "os": "macos-15", "part": "release", "release": true},
              {"job": "apple", "os": "macos-26", "part": "swift and ios", "swift": true, "ios": true}]
           # Upstream :latest server-core compatibility checks always run on ephemeral GitHub-hosted runners,
@@ -104,20 +104,27 @@ jobs:
           # no Docker, scripts/check-linux-container runs them natively) when it is idle, else to whichever runner
           # labelled elarni-linux frees first; the Linux release part needs the server's Docker and KVM
           # (elarni-linux-docker). Forks and ELARNI_HOSTED runs read no runner list and use none of them.
+          # The Windows build and non-admin checks go to the VM (elarni-windows), except on PRs while the native
+          # Windows runner on the LAN PC (elarni-windows-pc, a limited account of its own) is online, busy or not, the
+          # runner in WSL on that PC is idle, and the VM, in any state, shares the pool label elarni-windows-pr with
+          # the PC: then the first of the two to free takes them. The PC's Windows jobs and the API 36 emulators WSL
+          # runs on it are kept apart: a busy WSL keeps pull requests on the VM, and a busy PC leaves the emulators of
+          # main and manual runs to the server.
           # The list is a snapshot: runners are not reserved, and a job waits for the runner chosen here even when
-          # another frees first. A job queued for a runner that went offline stays queued until the runner is back;
-          # to move it, cancel the run and re-run all its jobs (this step reads the list again; set ELARNI_HOSTED=true
-          # first if the runner still shows online). Jobs already queued never move to another runner.
-          online='' idle=''
+          # another frees first; runs that start together can all pick the PC. A job queued for a runner that went
+          # offline stays queued until the runner is back; to move it, cancel the run and re-run all its jobs (this
+          # step reads the list again; set ELARNI_HOSTED=true first if the runner still shows online). Jobs already
+          # queued never move to another runner.
+          online='' idle='' runners=''
           if [ "$FORK" = true ] || [ "$HOSTED" = true ]; then
             echo 'Runner list not read: GitHub-hosted runners only'
           elif [ -z "$RUNNERS_TOKEN" ]; then
             echo 'Runner list not read: no RUNNER_HEALTH_TOKEN; every job takes its fallback runner'
           elif runners=$(GH_TOKEN=$RUNNERS_TOKEN gh api "repos/$GITHUB_REPOSITORY/actions/runners" \
-                 --jq '.runners[] | select(.status == "online") | "\(if .busy then "busy" else "idle" end)\t\([.labels[].name] | join(","))\t\(.name)"'); then
-            echo 'Online self-hosted runners (state, labels, name):'
+                 --jq '.runners[] | "\(if .status != "online" then "offline" elif .busy then "busy" else "idle" end)\t\([.labels[].name] | join(","))\t\(.name)"'); then
+            echo 'Self-hosted runners (state, labels, name):'
             printf '%s\n' "$runners"
-            online=$(printf '%s\n' "$runners" | awk -F '\t' '{ gsub(",", "\n", $2); print $2 }')
+            online=$(printf '%s\n' "$runners" | awk -F '\t' '$1 != "offline" { gsub(",", "\n", $2); print $2 }')
             idle=$(printf '%s\n' "$runners" | awk -F '\t' '$1 == "idle" { gsub(",", "\n", $2); print $2 }')
           else
             echo '::warning::Could not list the self-hosted runners; every job takes its fallback runner'
@@ -128,22 +135,49 @@ jobs:
           if printf '%s\n' "$idle" | grep -qx elarni-mac; then mac=idle
           elif printf '%s\n' "$online" | grep -qx elarni-mac; then mac=busy; fi
           echo "elarni-mac: ${mac:-offline, unregistered or not listed}"
+          # How the listed runners with every label given stand: idle when one is, else busy when one is online, else
+          # offline when one is listed; nothing when none is.
+          standing() {
+            printf '%s\n' "$runners" | awk -F '\t' -v want="$*" '
+              { n = split(want, label, " "); for (i = 1; i <= n; i++) if (!index("," $2 ",", "," label[i] ",")) next; seen[$1] = 1 }
+              END { if ("idle" in seen) print "idle"; else if ("busy" in seen) print "busy"; else if ("offline" in seen) print "offline" }'
+          }
+          pc=$(standing elarni-windows-pc)
+          pc_pool=$(standing elarni-windows-pc elarni-windows-pr)
+          vm_pool=$(standing elarni-windows elarni-windows-pr)
+          desktop_runner=null
+          windows_runner='["self-hosted","elarni-windows"]'
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && { [ "$pc_pool" = idle ] || [ "$pc_pool" = busy ]; } &&
+             [ -n "$vm_pool" ] && [ "$(standing elarni-linux-native)" = idle ]; then
+            # check-tests go and check-windows both run elarni-core's admin-only Windows tests.
+            # Keep those on the VM, or a hosted Windows worker if the VM is offline.
+            desktop_runner=$windows_runner
+            if [ "$vm_pool" = offline ]; then desktop_runner='"windows-2022"'; fi
+            windows_runner='["self-hosted","elarni-windows-pr"]'
+          fi
+          echo "elarni-windows-pc: ${pc:-unregistered or not listed}; Windows build: $windows_runner, separate Go and desktop: $desktop_runner"
           # The Android emulators of main and manual runs are shared with the PC when its runner is idle: it has the
           # label elarni-android-windows-host while the emulators on its Windows host are set up (android/README.md).
           # It takes API 36 (the "android emulators" job) and the server keeps API 30; otherwise the server runs both.
+          # A busy native Windows runner on the PC (a pull request's Windows part) also leaves both to the server.
           pc_emulators=false
           if { [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; } &&
-             printf '%s\n' "$idle" | grep -qx elarni-android-windows-host; then pc_emulators=true; fi
+             printf '%s\n' "$idle" | grep -qx elarni-android-windows-host && [ "$pc" != busy ]; then pc_emulators=true; fi
           {
             echo "linux=$linux"
             echo "linux_runner=$linux_runner"
             echo "pc_emulators=$pc_emulators"
             echo "matrix=$(jq -c --arg jobs "$jobs" --argjson external "$( [ "$FORK" = true ] || [ "$HOSTED" = true ] && echo true || echo false)" \
-              --arg mac "$mac" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
-                | .runner = (if .job == "windows" and ($external | not) then ["self-hosted", "elarni-windows"]
+              --arg mac "$mac" --argjson windows "$windows_runner" --argjson desktop "$desktop_runner" \
+              '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
+                | .runner = (if .job == "windows" and ($external | not) then $windows
                              elif (.job == "apple" or .job == "macos-release") and $mac != "" then ["self-hosted", "elarni-mac"]
                              elif .job == "macos" and $mac == "idle" then ["self-hosted", "elarni-mac"]
-                             else .os end)]' <<< "$MATRIX")"
+                             else .os end)
+                | if .job == "windows" and $desktop != null and ($external | not) then
+                    {job: "windows-desktop", os: .os, part: "Go and desktop", go: true, runner: $desktop},
+                    (.go = false)
+                  else . end]' <<< "$MATRIX")"
             echo "server_cores=$(jq -c --arg jobs "$jobs" '[.[] | select(.job as $job | $jobs | split(" ") | index($job))]' <<< "$SERVER_CORES_MATRIX")"
             echo "ios_ui=$ios_ui"
           } | tee -a "$GITHUB_OUTPUT"
@@ -383,11 +417,12 @@ jobs:
     name: ${{ matrix.os }} ${{ matrix.part }}
     needs: changes
     if: needs.changes.outputs.matrix != '[]'
-    # Windows runs on the self-hosted VM on the Linux server (scripts/windows-ci-vm), which keeps its own caches;
-    # pull requests from forks, and ELARNI_HOSTED runs, use the GitHub-hosted image, as in the linux job. Self-hosted
-    # runners keep their build outputs between jobs.
-    # The changes job names each part's runner: the self-hosted Windows VM, the Mac's runner for the Apple parts
-    # (while it is online; the macOS checks only while it is idle), or else the hosted image.
+    # Windows runs on the self-hosted VM on the Linux server (scripts/windows-ci-vm), which keeps its own caches, and
+    # a pull request's also on the LAN PC's native runner; pull requests from forks, and ELARNI_HOSTED runs, use the
+    # GitHub-hosted image, as in the linux job. Self-hosted runners keep their build outputs between jobs.
+    # The changes job names each part's runner: the self-hosted Windows VM or the pool it shares with the PC, the
+    # Mac's runner for the Apple parts (while it is online; the macOS checks only while it is idle), or else the
+    # hosted image.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -419,9 +454,15 @@ jobs:
       - name: Install the Rust toolchain selected by the repository
         run: rustup show
       - name: Free disk space on the Windows VM
-        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+        if: runner.environment == 'self-hosted' && runner.os == 'Windows' && runner.name == 'elarni-windows-vm'
         # Nothing else trims the caches the VM keeps between jobs; its then 64 GB disk filled up on 2026-11-26.
         run: python scripts/free-runner-disk --below 8
+      - name: Free disk space on the self-hosted Windows PC
+        # The owner's PC (and any other self-hosted Windows runner): as on the Mac, only the job's own temporary
+        # folder is trimmed, and its build outputs go well before the disk, which also holds WSL and the Android
+        # emulators, runs short for the owner.
+        if: runner.environment == 'self-hosted' && runner.os == 'Windows' && runner.name != 'elarni-windows-vm'
+        run: python scripts/free-runner-disk --below 30 --temp "$RUNNER_TEMP"
       - name: Free disk space on the self-hosted Mac
         # The owner's own Mac: its temporary folder is left alone (the job's is trimmed instead), and its build
         # outputs go before the disk runs short for the owner.
@@ -480,10 +521,10 @@ jobs:
         if: matrix.checks
         run: sh scripts/check-tests rust
       - name: Go checks
-        if: matrix.checks
+        if: matrix.go
         run: sh scripts/check-tests go
       - name: Shared desktop integration
-        if: matrix.checks && runner.os != 'macOS'
+        if: matrix.go && runner.os != 'macOS'
         run: python scripts/check-windows
       - name: Restore cbindgen
         if: runner.os == 'macOS'
