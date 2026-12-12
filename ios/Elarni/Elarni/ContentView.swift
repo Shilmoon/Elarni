@@ -193,8 +193,7 @@ struct HomeView: View {
             Label { Text(warning) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
               .accessibilityIdentifier("home.strictDirectWarning")
             AppActionRow("Switch to Standard", systemImage: "shield.lefthalf.filled") {
-              var next = model.settings; next.killSwitch = .standard
-              model.launch { try await model.saveSettings(next); model.answerStrictDirect() }
+              model.launch { try await model.saveSettings { $0.killSwitch = .standard }; model.answerStrictDirect() }
             }
             .disabled(model.busy).accessibilityIdentifier("home.switchToStandard")
             AppActionRow("Dismiss", systemImage: "xmark.circle") { model.answerStrictDirect() }
