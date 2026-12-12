@@ -2720,6 +2720,42 @@ for line in sys.stdin:
     }
   });
 
+  test('addSubscription adds only what the shared reader calls a subscription', () async {
+    await prepare();
+    List<String> ids(SubscriptionSnapshot snapshot) => [for (final group in snapshot.subscriptions) group.id];
+    final before = ids(await backend.control.subscriptions());
+    final routes = (await backend.control.routingProfiles()).profiles.length;
+    // A root http link is an HTTP proxy; a server's or a routing link is not a subscription either.
+    for (final text in [
+      'http://127.0.0.1:8080',
+      'vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Server',
+      'happ://routing/onadd/e30=',
+      'not a link',
+    ]) {
+      await expectLater(
+        backend.control.addSubscription(text),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'not_subscription_url')),
+        reason: text,
+      );
+    }
+    expect(ids(await backend.control.subscriptions()), before);
+    expect((await backend.control.routingProfiles()).profiles, hasLength(routes));
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => feed.close(force: true));
+    feed.listen((request) async {
+      request.response.write('socks://127.0.0.1:1085#Typed');
+      await request.response.close();
+    });
+    // Typed with spaces around it, and again: one subscription.
+    final added = await backend.control.addSubscription('  http://127.0.0.1:${feed.port}/feed  ');
+    final id = added.snapshot.subscriptions.singleWhere((group) => !before.contains(group.id)).id;
+    await backend.control.refreshSubscription(id, challenge: added.warning!.challenge);
+    final again = await backend.control.addSubscription('http://127.0.0.1:${feed.port}/feed');
+    final typed = again.snapshot.subscriptions.singleWhere((group) => !before.contains(group.id));
+    expect(typed.id, id);
+    expect(typed.nodes.single.name, 'Typed');
+  });
+
   test('headless deleteNode, deleteNodes and deleteSubscription rewrite per-app targets to routing', () async {
     await prepare();
     final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

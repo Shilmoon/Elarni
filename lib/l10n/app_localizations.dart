@@ -7741,6 +7741,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Set an update feed address above to turn on automatic updates.'**
   String get autoUpdateNeedsFeed;
+
+  /// No description provided for @enterSubscriptionUrl.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter subscription URL'**
+  String get enterSubscriptionUrl;
+
+  /// No description provided for @subscriptionUrlLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Subscription URL'**
+  String get subscriptionUrlLabel;
+
+  /// No description provided for @addSubscriptionAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Add'**
+  String get addSubscriptionAction;
+
+  /// No description provided for @enterSubscriptionLink.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter the subscription link your provider gave you.'**
+  String get enterSubscriptionLink;
+
+  /// No description provided for @notSubscriptionLink.
+  ///
+  /// In en, this message translates to:
+  /// **'This is not a subscription link. A link without a path is an HTTP proxy, and a server\'s link goes in through Import.'**
+  String get notSubscriptionLink;
+
+  /// No description provided for @invalidSubscriptionUrl.
+  ///
+  /// In en, this message translates to:
+  /// **'This is not a valid link. Use the https:// or http:// address your provider gave you.'**
+  String get invalidSubscriptionUrl;
 }
 
 class _AppLocalizationsDelegate

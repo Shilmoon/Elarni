@@ -100,7 +100,7 @@ your user. Nothing listens on the network.
 | `systemInfo`, `routeTable` | None |
 | `setLaunchAtLogin` | `enabled` (boolean); controls desktop login registration. Optional `hidden` (boolean, Windows and Linux) starts the app at login with only its tray icon; without it the current choice stays. Returns what `systemInfo` does: `launchAtLoginStatus` and, on Windows and Linux, `launchHidden`. macOS ignores `hidden`. Not exposed by the Linux standalone service: manage it with systemd. |
 | `importClientProfiles` | `content` (profile text or subscription URL); imports always use supplied text, without a picker/camera. |
-| `addSubscription` | `url` |
+| `addSubscription` | `url`; only a subscription link. A server's link, an HTTP proxy link (no path) or a routing link fails with `not_subscription_url`: import those with `importClientProfiles`. |
 | `refreshSubscription` | `id`, optional `challenge`, `format` |
 | `selectNode` | `id` |
 | `setNodeFavorite` | `nodeId`, `favorite` (boolean) |

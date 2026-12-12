@@ -271,6 +271,13 @@ final class SubscriptionStore {
       name: input.name.flatMap(usableDisplayText))
   }
 
+  /// A link the user typed or pasted as a subscription's (Enter subscription URL, addSubscription): only what the shared
+  /// reader calls a subscription comes in, so a server's link, an HTTP proxy or a routing link never comes in as one.
+  func registerSubscription(urlText: String) throws -> String {
+    guard try normalizeClientInput(urlText).kind == "subscription" else { throw SubscriptionError.notSubscriptionURL }
+    return try register(urlText: urlText)
+  }
+
   private func joinIndex() -> Int? {
     catalog.subscriptions.firstIndex(where: { $0.isLocal == true && $0.metadata?.hideURL != true })
   }
@@ -2889,6 +2896,8 @@ struct RefreshSelection {
 enum SubscriptionError: Error, Equatable {
   case invalidCatalog
   case invalidURL
+  /// Text entered as a subscription's link that the shared reader takes for something else, such as an HTTP proxy.
+  case notSubscriptionURL
   case invalidFeed
   case incompatibleProfile(String)
   /// A VLESS or Trojan server without TLS, REALITY or VLESS encryption on a public address.

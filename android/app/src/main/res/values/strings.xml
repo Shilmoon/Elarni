@@ -1149,4 +1149,9 @@
     <string name="used_only_with_system_vpn">Turn on System VPN in Settings &gt; Connection to use these settings.</string>
     <string name="auto_update_needs_feed">Set an update feed address above to turn on automatic updates.</string>
     <string name="included_routes_overridden">Overridden while Capture all IP routes is on.</string>
+    <string name="enter_subscription_url">Enter subscription URL</string>
+    <string name="subscription_url">Subscription URL</string>
+    <string name="add_action">Add</string>
+    <string name="enter_the_subscription_link">Enter the subscription link your provider gave you.</string>
+    <string name="not_a_subscription_link">This is not a subscription link. A link without a path is an HTTP proxy, and a server\'s link goes in through Import.</string>
 </resources>

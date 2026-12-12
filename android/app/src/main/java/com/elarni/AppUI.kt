@@ -27,6 +27,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -73,6 +75,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -239,11 +244,41 @@ private val LocalReselect = compositionLocalOf { 0 }
             RouteIcon("import", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.import_action))
         }
         AppMenu(open, { open = false }) {
+            DropdownMenuItem({ Text(tr(R.string.enter_subscription_url)) }, { open = false; activity.interaction.subscriptionURL = "" })
             DropdownMenuItem({ Text(tr(R.string.import_from_clipboard)) }, { open = false; activity.paste() })
             DropdownMenuItem({ Text(tr(R.string.open_file)) }, { open = false; activity.pick("import") })
             DropdownMenuItem({ Text(tr(R.string.scan_qr_code)) }, { open = false; scan() })
         }
     }
+}
+
+/** Enter subscription URL: the typed link comes in only as a subscription ("addSubscription"), never as a server or a routing
+ *  profile, and the clipboard stays as it is. A refusal stays under the field with the draft; a review or a saved subscription
+ *  closes the dialog, as does a first download that fails, which opens the subscription it kept. */
+@Composable private fun SubscriptionURLDialog(activity: MainActivity) {
+    val interaction = activity.interaction
+    val text = interaction.subscriptionURL ?: return
+    var error by remember { mutableStateOf<String?>(null) }
+    var pending by remember { mutableStateOf(false) }
+    fun submit() {
+        if (pending) return
+        if (text.isBlank()) { error = tr(R.string.enter_the_subscription_link); return }
+        pending = true; error = null
+        activity.run("addSubscription", obj("url" to text), failed = { failure ->
+            pending = false
+            if (failure?.source != null) interaction.subscriptionURL = null else error = errorMessage(failure?.code ?: "operation_failed")
+        }) { pending = false; interaction.subscriptionURL = null }
+    }
+    AlertDialog(onDismissRequest = { if (!pending) interaction.subscriptionURL = null }, title = { Text(tr(R.string.enter_subscription_url)) },
+        text = {
+            OutlinedTextField(text, { interaction.subscriptionURL = it; error = null }, Modifier.fillMaxWidth().testTag("subscription-url-field"),
+                enabled = !pending, singleLine = true, label = { Text(tr(R.string.subscription_url)) }, placeholder = { Text("https://") },
+                isError = error != null, supportingText = error?.let { { Text(it) } },
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }))
+        },
+        confirmButton = { TextButton(::submit, enabled = !pending) { Text(tr(R.string.add_action)) } },
+        dismissButton = { TextButton({ interaction.subscriptionURL = null }, enabled = !pending) { Text(tr(R.string.cancel)) } })
 }
 
 @Composable private fun QRImportScreen(activity: MainActivity, busy: Boolean) {
@@ -572,6 +607,7 @@ private val LocalReselect = compositionLocalOf { 0 }
             confirmButton = { TextButton({ confirmation = null; value.action() },
                 colors = if (value.destructive) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()) { Text(value.button) } },
             dismissButton = { TextButton({ confirmation = null }) { Text(tr(R.string.cancel)) } }) }
+        SubscriptionURLDialog(activity)
         activity.interaction.linkImport?.let { link -> AlertDialog(onDismissRequest = { activity.interaction.linkImport = null }, title = { Text(tr(R.string.import_this_link)) }, text = { Text(tr(R.string.a_link_wants_to_add_profiles)) },
             confirmButton = { TextButton({ activity.interaction.linkImport = null; activity.interaction.incoming = link }) { Text(tr(R.string.import_action)) } }, dismissButton = { TextButton({ activity.interaction.linkImport = null }) { Text(tr(R.string.cancel)) } }) }
         if (activity.interaction.linkConnect) AlertDialog(onDismissRequest = { activity.interaction.linkConnect = false }, title = { Text(tr(R.string.connect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_connect)) },
@@ -847,6 +883,7 @@ fun updatedAgo(seconds: Double): String = when {
                     OnboardingStep(1, tr(R.string.get_a_subscription_link_or_qr))
                     OnboardingStep(2, tr(R.string.add_it_here)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton({ activity.interaction.subscriptionURL = "" }, enabled = !state.busy) { Text(tr(R.string.enter_subscription_url)) }
                             OutlinedButton({ activity.paste() }, enabled = !state.busy) { Text(tr(R.string.import_from_clipboard)) }
                             OutlinedButton({ navigate("scanQR", "") }, enabled = !state.busy) { Text(tr(R.string.scan_qr_code)) }
                             OutlinedButton({ activity.pick("import") }, enabled = !state.busy) { Text(tr(R.string.open_file)) }
@@ -1100,6 +1137,7 @@ internal fun protocolParts(node: JSONObject): List<String> {
             Text(tr(R.string.no_subscriptions), style = MaterialTheme.typography.titleLarge)
             Text(tr(R.string.import_a_provider_link_or_local), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton({ activity.interaction.subscriptionURL = "" }, enabled = !busy) { Text(tr(R.string.enter_subscription_url)) }
                 OutlinedButton({ activity.paste() }, enabled = !busy) { Text(tr(R.string.import_from_clipboard)) }
                 OutlinedButton({ navigate("scanQR", "") }, enabled = !busy) { Text(tr(R.string.scan_qr_code)) }
                 OutlinedButton({ activity.pick("import") }, enabled = !busy) { Text(tr(R.string.open_file)) }
@@ -1972,6 +2010,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     "unsupported_profile" -> R.string.this_profile_could_not_be_imported
     "invalid_input" -> R.string.check_the_entered_value_and_try_again
     "invalid_target" -> R.string.check_the_entered_host_or_address
+    "not_subscription_url" -> R.string.not_a_subscription_link
     "no_share_link" -> R.string.a_chosen_server_has_no_share
     "unencrypted_server" -> R.string.this_server_has_no_encryption
     "connection_failed" -> R.string.the_connection_could_not_start_check

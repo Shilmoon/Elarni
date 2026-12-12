@@ -1698,6 +1698,35 @@ class AndroidUIE2E {
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
         ui.onNode(hasText("first-download.invalid")).assertExists()
     }
+    // Enter subscription URL leaves the clipboard alone, keeps the draft under a refusal, and adds the typed link as a subscription.
+    @Test fun enterSubscriptionURLKeepsTheDraftAndAddsOnlyASubscription() {
+        ui.runOnIdle { ui.activity.copy("vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Clipboard%20server") }
+        click("Enter subscription URL")
+        ui.onNodeWithTag("subscription-url-field").performTextInput("http://127.0.0.1:8080")
+        click("Add")
+        ui.waitUntil(10_000) { ui.onAllNodes(hasText("This is not a subscription link", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("subscription-url-field").assert(hasText("http://127.0.0.1:8080"))
+        assertTrue(snapshot().sources.isEmpty())
+        ui.onNodeWithTag("subscription-url-field").performTextReplacement("https://typed-link.invalid/feed")
+        click("Add")
+        // Its first download fails: the dialog closes and the subscription it kept opens.
+        ui.waitUntil(15_000) { ui.onAllNodes(hasText("Refresh: ", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("subscription-url-field").assertDoesNotExist()
+        assertEquals(listOf("https://typed-link.invalid/feed"), snapshot().sources.map { it.string("url") })
+        assertTrue(snapshot().nodes.isEmpty())
+        assertNull(ui.activity.interaction.subscriptionURL)
+        // Cancel leaves nothing behind.
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.onNode(hasText("Home") and hasClickAction()).performClick()
+        // The import menu offers it beside Home's own button for a catalog with no servers.
+        ui.onNodeWithContentDescription("Import profiles").performClick()
+        ui.onNode(hasText("Enter subscription URL") and hasAnyAncestor(isPopup())).performClick()
+        ui.onNodeWithTag("subscription-url-field").performTextInput("https://another.invalid/feed")
+        click("Cancel")
+        ui.onNodeWithTag("subscription-url-field").assertDoesNotExist()
+        assertNull(ui.activity.interaction.subscriptionURL)
+        assertEquals(1, snapshot().sources.size)
+    }
     @Test fun providerRoutingNoteSitsInsideItsAssignment() {
         HTTPFixture().use { feed ->
             val profile = obj("Name" to "Provider routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
