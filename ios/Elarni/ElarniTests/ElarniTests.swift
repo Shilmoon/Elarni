@@ -3798,9 +3798,9 @@ final class ElarniTests: XCTestCase {
     let (model, tunnel, cleanup) = try await makeSaveFixture(.strict); defer { cleanup() }
     let strict = model.settings
     let saves: [(String, (Page<IOSTunnelSettings>) -> Void)] = [
-      ("the auto-save", { ConnectionEditor.saveSwitches(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding) }),
-      ("Save", { ConnectionEditor.save(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding, leaving: false) }),
-      ("the save on leaving", { ConnectionEditor.save(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding, leaving: true) }),
+      ("the auto-save", { ConnectionEditor.saveSwitches(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding, flight: $0.flightBinding) }),
+      ("Save", { ConnectionEditor.save(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding, flight: $0.flightBinding, leaving: false) }),
+      ("the save on leaving", { ConnectionEditor.save(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding, flight: $0.flightBinding, leaving: true) }),
       ("a General switch", { _ in model.launchShown { try await model.saveSettings { $0.hideVPNIcon = true } } }),
     ]
     for (name, save) in saves {
@@ -3830,28 +3830,35 @@ final class ElarniTests: XCTestCase {
   }
 
   // A level picked again during its own save: the draft is back on what the page started from, so the auto-save the
-  // pick starts finds nothing to save. The save in flight ends by saving it, behind the auto-save and behind Save.
+  // pick starts finds nothing to save. The save in flight ends by saving it, behind the auto-save and behind Save,
+  // also when the page was left meanwhile with one more change: that save waits for the one in flight too.
   func testALevelPickedAgainDuringItsSaveIsSaved() async throws {
     let (model, tunnel, cleanup) = try await makeSaveFixture(.strict); defer { cleanup() }
     let strict = model.settings
     let saves: [(String, (Page<IOSTunnelSettings>) -> Void)] = [
-      ("the auto-save", { ConnectionEditor.saveSwitches(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding) }),
-      ("Save", { ConnectionEditor.save(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding, leaving: false) }),
+      ("the auto-save", { ConnectionEditor.saveSwitches(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding, flight: $0.flightBinding) }),
+      ("Save", { ConnectionEditor.save(model, kind: .routes, value: $0.valueBinding, base: $0.baseBinding, flight: $0.flightBinding, leaving: false) }),
     ]
-    for (name, save) in saves {
+    for (name, save, left) in saves.flatMap({ save in [false, true].map { (save.0, save.1, $0) } }) {
       let page = Page(strict)
       page.value.killSwitch = .off
       tunnel.pauseSave = true
       save(page)
       while tunnel.pendingSave == nil { await Task.yield() }
       page.value.killSwitch = .strict
-      ConnectionEditor.saveSwitches(model, kind: .routes, value: page.valueBinding, base: page.baseBinding)
+      ConnectionEditor.saveSwitches(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, flight: page.flightBinding)
+      if left {
+        page.value.hideVPNIcon = true
+        ConnectionEditor.save(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, flight: page.flightBinding, leaving: true)
+      }
       XCTAssertEqual(model.settings.killSwitch, .off, "\(name): Off is not on its way")
       tunnel.resumeSave(); await settled(model)
       XCTAssertEqual([model.settings.includeAllNetworks, model.settings.protectOnFailure == true], [true, true], "\(name) left Off saved")
+      XCTAssertEqual(model.settings.hideVPNIcon == true, left, name)
       XCTAssertEqual(page.value.killSwitch, .strict, name)
       XCTAssertEqual(page.base.killSwitch, .strict, name)
       XCTAssertNil(ConnectionEditor.switchSavePlan(kind: .routes, saved: model.settings, draft: page.value, base: page.base), name)
+      try await model.saveSettings(strict)
     }
   }
 
@@ -3862,8 +3869,12 @@ final class ElarniTests: XCTestCase {
     let off = model.settings
     for leaving in [true, false] {
       let page = Page(off); page.value.killSwitch = .strict
-      tunnel.failNextSave = true
-      ConnectionEditor.save(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, leaving: leaving)
+      tunnel.pauseSave = true
+      ConnectionEditor.save(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, flight: page.flightBinding, leaving: leaving)
+      while tunnel.pendingSave == nil { await Task.yield() }
+      // Back on the page before the save is through: the settings hold Strict by then, the base stays on what is saved.
+      ConnectionEditor.refresh(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, flight: page.flightBinding)
+      tunnel.resumeSave(error: IOSAppError.providerUnavailable)
       await settled(model)
       XCTAssertEqual(model.settings, off, "leaving: \(leaving)")
       XCTAssertEqual(page.value.killSwitch, leaving ? .off : .strict)
@@ -3875,6 +3886,53 @@ final class ElarniTests: XCTestCase {
     }
   }
 
+  // A page opened while a save that was refused later was on its way shows that save's level. A save of the page with
+  // one more change made during it saves neither that level nor shows it: it was not picked here.
+  func testAPageSaveDoesNotCarryWhatWasNotChangedOnThePage() async throws {
+    let (model, tunnel, cleanup) = try await makeSaveFixture(.strict); defer { cleanup() }
+    var opened = model.settings; opened.killSwitch = .standard
+    let page = Page(opened); page.value.muxEnabled.toggle()
+    tunnel.pauseSave = true
+    ConnectionEditor.save(model, kind: .advanced, value: page.valueBinding, base: page.baseBinding, flight: page.flightBinding, leaving: false)
+    while tunnel.pendingSave == nil { await Task.yield() }
+    page.value.sniffingEnabled.toggle()
+    tunnel.resumeSave(); await settled(model)
+    XCTAssertEqual(model.settings.killSwitch, .strict)
+    XCTAssertEqual([model.settings.muxEnabled, model.settings.sniffingEnabled], [page.value.muxEnabled, page.value.sniffingEnabled])
+    XCTAssertEqual(page.value, model.settings)
+    XCTAssertEqual(page.base, model.settings)
+  }
+
+  // Favorites first flipped back while its save waits: that save ends by saving the flip, with nobody on the page.
+  // Left with one more change meanwhile, the page's save waits for it and saves both.
+  func testAFavoritesFirstFlipDuringItsSaveIsSaved() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    for left in [false, true] {
+      let page = Page(model.preferences), last = page.value.favoritesFirst ?? true
+      page.value.favoritesFirst = !last
+      PreferencesEditor.saveSwitch(model, kind: .general, value: page.valueBinding, base: page.baseBinding, flight: page.flightBinding)
+      page.value.favoritesFirst = last
+      if left {
+        page.value.serverOrder = page.value.serverOrder == "name" ? "provider" : "name"
+        PreferencesEditor.save(model, kind: .general, value: page.valueBinding, base: page.baseBinding, flight: page.flightBinding, leaving: true)
+      }
+      await settled(model)
+      XCTAssertEqual(model.preferences.favoritesFirst, last, "left: \(left)")
+      XCTAssertEqual(model.preferences.serverOrder, page.value.serverOrder)
+      XCTAssertEqual(page.base, model.preferences)
+    }
+  }
+
+  // A refused recovery save puts the switch back on what the page opened with, so a refused edit of the plan alone
+  // leaves it; a switch flipped again since stays.
+  func testARefusedRecoverySaveKeepsASwitchThatWasNotFlipped() {
+    XCTAssertTrue(RecoveryEditor.refusedSwitch(true, sent: true, opened: true))
+    XCTAssertFalse(RecoveryEditor.refusedSwitch(true, sent: true, opened: false))
+    XCTAssertFalse(RecoveryEditor.refusedSwitch(false, sent: true, opened: true))
+  }
+
   // Preferences the same: a pin saved while a page's save waited stays.
   func testAQueuedPreferencesSaveKeepsWhatWasSavedMeanwhile() async throws {
     let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
@@ -3882,7 +3940,7 @@ final class ElarniTests: XCTestCase {
     await model.start()
     let page = Page(model.preferences)
     page.value.serverOrder = page.value.serverOrder == "name" ? "provider" : "name"
-    PreferencesEditor.save(model, kind: .general, value: page.valueBinding, base: page.baseBinding, leaving: false)
+    PreferencesEditor.save(model, kind: .general, value: page.valueBinding, base: page.baseBinding, flight: page.flightBinding, leaving: false)
     var pinned = model.preferences; pinned.pinned.append("pinned-meanwhile")
     try model.savePreferences(pinned)
     await settled(model)
@@ -6385,12 +6443,13 @@ private final class ProbeConnections: @unchecked Sendable {
   }
 }
 
-// A settings page's draft and what it started from, as the page keeps them.
+// A settings page's draft, what it started from and its save in the queue, as the page keeps them.
 @MainActor private final class Page<Value> {
-  var value: Value, base: Value
+  var value: Value, base: Value, flight = PageSave.idle
   init(_ saved: Value) { value = saved; base = saved }
   var valueBinding: Binding<Value> { Binding(get: { self.value }, set: { self.value = $0 }) }
   var baseBinding: Binding<Value> { Binding(get: { self.base }, set: { self.base = $0 }) }
+  var flightBinding: Binding<PageSave> { Binding(get: { self.flight }, set: { self.flight = $0 }) }
 }
 
 // Every OS preference call is overridden; the fixture never saves a VPN profile.
