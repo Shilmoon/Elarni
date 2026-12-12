@@ -812,6 +812,39 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(app.staticTexts["No log lines yet. The core records them while it runs."].waitForExistence(timeout: 5))
   }
 
+  // Settings › DNS opens Custom DNS with nothing imported: its Save stores the resolvers and chooses them, and the
+  // Routing tab's DNS card says which DNS is in force.
+  @MainActor
+  func testCustomDNSWorksWithoutAServerOrProfile() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "DNS")
+    let open = app.buttons["settings.customDNS"]
+    XCTAssertTrue(open.waitForExistence(timeout: 5))
+    reveal(open, in: app)
+    open.tap()
+    XCTAssertTrue(app.navigationBars["Custom DNS"].waitForExistence(timeout: 5))
+    // Its scope is said before Save, and it has no rules or other tabs.
+    XCTAssertTrue(app.descendants(matching: .any)["routing.editor.customScope"].exists)
+    XCTAssertFalse(app.segmentedControls["routing.editor.section"].exists)
+    let remote = app.descendants(matching: .any)["routing.editor.dns.Remote"].textFields.firstMatch
+    XCTAssertTrue(remote.waitForExistence(timeout: 5))
+    remote.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+    let saved = remote.value as? String ?? ""
+    remote.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: saved.count) + "9.9.9.9")
+    app.buttons["routing.editor.save"].tap()
+    XCTAssertTrue(app.navigationBars["Custom DNS"].waitForNonExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["9.9.9.9 · UDP, 1.1.1.1 · UDP"].waitForExistence(timeout: 5))
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(app.staticTexts["Custom DNS, chosen in Settings → DNS."].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.descendants(matching: .any)["routing.dns.customSummary"].exists)
+    XCTAssertTrue(app.buttons["routing.dns.custom"].exists)
+    XCTAssertFalse(app.buttons["routing.dns.editProfile"].exists)
+  }
+
   @MainActor
   func testSettingsRejectInvalidPortAndRetainSavedValue() throws {
     continueAfterFailure = false

@@ -1030,6 +1030,12 @@
     <string name="routing_dns_no_sites">Ни для каких сайтов: список сайтов для него пуст</string>
     <string name="routing_dns_from_settings">1.1.1.1, выбран в Настройки → DNS.</string>
     <string name="routing_dns_no_profile">Из конфигурации сервера, иначе 1.1.1.1.</string>
+    <string name="routing_dns_custom">Свой DNS, выбран в Настройки → DNS.</string>
+    <string name="edit_profile_dns">Изменить DNS профиля</string>
+    <string name="custom_dns">Свой DNS</string>
+    <string name="custom_dns_help">Ваши DNS-серверы для всех серверов и профилей маршрутизации, пока выше выбран свой DNS. Профиль маршрутизации не нужен.</string>
+    <string name="custom_dns_scope">Используется для всех серверов и профилей маршрутизации, пока в Настройки → DNS выбран свой DNS. Сохранение выбирает его; правила и назначения профилей не меняются.</string>
+    <string name="custom_dns_not_set">Ещё не настроен</string>
     <string name="profile_from_subscription">Из подписки</string>
     <string name="profile_custom">Свой</string>
     <string name="profile_edited">Изменён</string>

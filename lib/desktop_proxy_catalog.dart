@@ -934,7 +934,11 @@ extension _ProxyCatalog on DesktopProxy {
     ..remove('onDemandEnabled')
     ..remove('connectOnUntrustedWiFi')
     ..remove('trustedWiFiNetworks')
-    ..remove('disconnectOnSleep');
+    ..remove('disconnectOnSleep')
+    // A Custom DNS draft changes the tunnel only while it is chosen.
+    ..removeWhere(
+      (key, _) => key == 'customDNS' && settings.profileDNSMode != 'custom',
+    );
 
   void _validateSettings(TunnelSettings settings) {
     if (!settings.validFragmentation) throw desktopError('invalid_settings');
@@ -969,9 +973,24 @@ extension _ProxyCatalog on DesktopProxy {
           'ipv6',
           'automatic',
         }.contains(settings.profilePreferredIP) ||
-        !{'inherit', 'default', 'routing'}.contains(settings.profileDNSMode) ||
+        !{
+          'inherit',
+          'default',
+          'routing',
+          'custom',
+        }.contains(settings.profileDNSMode) ||
         !settings.validTrustedWiFi)
       throw desktopError('invalid_settings');
+    // Custom DNS is saved only as the tunnel reads it, so a refused draft
+    // leaves the working settings as they are.
+    if (settings.customDNS case final custom?) {
+      try {
+        _domainRequest('customDns', {'customDns': custom});
+      } on PlatformException catch (error) {
+        if (error.code == 'native_unavailable') rethrow;
+        throw desktopError('invalid_settings');
+      }
+    }
     final included = _canonicalRoutes(settings.includedRoutes);
     final excluded = _canonicalRoutes(settings.excludedRoutes);
     final baseIncluded =

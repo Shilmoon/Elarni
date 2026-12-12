@@ -976,6 +976,12 @@
     <string name="routing_dns_no_sites">Used for no site: its site list is empty</string>
     <string name="routing_dns_from_settings">1.1.1.1, chosen in Settings → DNS.</string>
     <string name="routing_dns_no_profile">From the server’s configuration, else 1.1.1.1.</string>
+    <string name="routing_dns_custom">Custom DNS, chosen in Settings → DNS.</string>
+    <string name="edit_profile_dns">Edit profile DNS</string>
+    <string name="custom_dns">Custom DNS</string>
+    <string name="custom_dns_help">Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile.</string>
+    <string name="custom_dns_scope">Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.</string>
+    <string name="custom_dns_not_set">Not set up yet</string>
     <string name="profile_from_subscription">Subscription</string>
     <string name="profile_custom">Custom</string>
     <string name="profile_edited">Edited</string>

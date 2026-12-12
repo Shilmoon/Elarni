@@ -1282,6 +1282,7 @@ final class TunnelSettings {
     this.preferredIP = 'ipv4',
     this.profilePreferredIP = 'inherit',
     this.profileDNSMode = 'inherit',
+    this.customDNS,
     this.httpInboundEnabled = false,
     this.socksPort = 10890,
     this.httpPort = 10891,
@@ -1330,6 +1331,10 @@ final class TunnelSettings {
     profileDNSMode:
         value['profileDNSMode'] as String? ??
         (value['useDNSFromJSON'] == false ? 'default' : 'inherit'),
+    customDNS: switch (value['customDNS']) {
+      final Map fields => Map<String, Object?>.from(fields),
+      _ => null,
+    },
     httpInboundEnabled: value['httpInboundEnabled'] as bool? ?? false,
     socksPort: value['socksPort'] as int? ?? 10890,
     httpPort: value['httpPort'] as int? ?? 10891,
@@ -1415,6 +1420,11 @@ final class TunnelSettings {
   final String preferredIP;
   final String profilePreferredIP;
   final String profileDNSMode;
+
+  /// Settings > DNS's own resolvers: a routing profile's DNS fields, as the
+  /// domain's `customDns` checked them. Used for every server while
+  /// [profileDNSMode] is `custom`, and kept as it is under another choice.
+  final Map<String, Object?>? customDNS;
   final bool httpInboundEnabled;
   final int socksPort;
   final int httpPort;
@@ -1594,6 +1604,7 @@ final class TunnelSettings {
         ? null
         : profilePreferredIP,
     'profileDNSMode': profileDNSMode,
+    'customDNS': customDNS,
     'httpInboundEnabled': httpInboundEnabled,
     'socksPort': socksPort,
     'httpPort': httpPort,
@@ -1638,6 +1649,7 @@ final class TunnelSettings {
     String? preferredIP,
     String? profilePreferredIP,
     String? profileDNSMode,
+    Map<String, Object?>? customDNS,
     bool? httpInboundEnabled,
     int? socksPort,
     int? httpPort,
@@ -1681,6 +1693,7 @@ final class TunnelSettings {
     preferredIP: preferredIP ?? this.preferredIP,
     profilePreferredIP: profilePreferredIP ?? this.profilePreferredIP,
     profileDNSMode: profileDNSMode ?? this.profileDNSMode,
+    customDNS: customDNS ?? this.customDNS,
     httpInboundEnabled: httpInboundEnabled ?? this.httpInboundEnabled,
     socksPort: socksPort ?? this.socksPort,
     httpPort: httpPort ?? this.httpPort,

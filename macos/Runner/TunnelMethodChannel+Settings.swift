@@ -257,6 +257,9 @@ struct AppTunnelSettings: Codable, Equatable {
   var preferredIP = "ipv4"
   var profilePreferredIP: String?
   var profileDNSMode: String?
+  /// Settings > DNS's own resolvers as the domain's checked JSON text; in force only while profileDNSMode
+  /// is "custom", and kept as a draft under another choice.
+  var customDNS: String?
   var httpInboundEnabled = false
   var socksPort = 10_890
   var httpPort = 10_891
@@ -297,6 +300,17 @@ struct AppTunnelSettings: Codable, Equatable {
     self.init()
     var arguments = arguments
     if base != nil { arguments.removeValue(forKey: "inboundCredentialRef") }
+    // Custom DNS arrives as fields and is saved only as the tunnel reads it. An update with anything
+    // else, such as text from headless control, is refused rather than read as no resolvers; only a
+    // load (no base) reads the stored text.
+    switch arguments["customDNS"] {
+    case let fields as [String: Any]:
+      guard let text = RoutingDomainDecoder.customDNSText(fields) else { throw RunnerTunnelError.invalidSettings }
+      arguments["customDNS"] = text
+    case .none, is NSNull: break
+    case is String where base == nil: break
+    default: throw RunnerTunnelError.invalidSettings
+    }
     let merged = (base ?? Self.defaults).planMap.merging(arguments) { _, supplied in supplied }
     guard let data = try? JSONSerialization.data(withJSONObject: merged),
           let value = try? JSONDecoder().decode(Self.self, from: data) else {
@@ -365,7 +379,7 @@ struct AppTunnelSettings: Codable, Equatable {
           !allowLAN || inboundAuthEnabled,
           ["ipv4", "ipv6", "automatic"].contains(preferredIP),
           profilePreferredIP == nil || ["ipv4", "ipv6", "automatic"].contains(profilePreferredIP!),
-          profileDNSMode == nil || ["inherit", "routing", "default"].contains(profileDNSMode!),
+          profileDNSMode == nil || ["inherit", "routing", "default", "custom"].contains(profileDNSMode!),
           tlsFingerprint == nil || ["server", "chrome", "firefox", "safari", "random", "randomized"].contains(tlsFingerprint!),
           (memoryLimitMB == 0 || (51...4096).contains(memoryLimitMB)),
           (30...3_600).contains(idleTimeoutSeconds),
@@ -512,6 +526,7 @@ struct AppTunnelSettings: Codable, Equatable {
 
   var channelMap: [String: Any] {
     var map = planMap
+    map["customDNS"] = RoutingDomainDecoder.customDNSFields(customDNS)
     map.removeValue(forKey: "inboundCredentialRef")
     map["inboundCredentialsConfigured"] = inboundCredentialRef != nil
     return map
@@ -526,6 +541,8 @@ struct AppTunnelSettings: Codable, Equatable {
     map.removeValue(forKey: "trustedWiFiNetworks")
     // The channel adds them with each server's keychain entry.
     map.removeValue(forKey: "perAppTargets")
+    // A Custom DNS draft changes the tunnel only while it is chosen.
+    if profileDNSMode != "custom" { map.removeValue(forKey: "customDNS") }
     return map
   }
 
@@ -536,7 +553,7 @@ struct AppTunnelSettings: Codable, Equatable {
   }
 
   var compilerRuntime: [String: Any] {
-    [
+    var runtime: [String: Any] = [
       "fragmentationEnabled": fragmentationEnabled,
       "fragmentPackets": fragmentPackets ?? "tlshello",
       "fragmentLength": fragmentLength ?? "100-200",
@@ -554,6 +571,10 @@ struct AppTunnelSettings: Codable, Equatable {
       "perAppMode": perAppMode ?? "off",
       "perAppProcesses": perAppProcesses ?? [],
     ]
+    if profileDNSMode == "custom", let custom = RoutingDomainDecoder.customDNSFields(customDNS) {
+      runtime["customDns"] = custom
+    }
+    return runtime
   }
 
   private static func validCIDR(_ value: String) -> Bool { canonicalCIDR(value) != nil }

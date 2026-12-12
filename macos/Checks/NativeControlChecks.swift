@@ -110,6 +110,36 @@ struct NativeControlChecks {
       throw Failure(message: "a saved 40-50 MB limit did not migrate, or a valid one was lost")
     }
     print("PASS a 40-50 MB memory limit is refused when picked and migrated when saved")
+    // Custom DNS is stored as the tunnel reads it, reaches the compiler only while chosen, and a refused draft is not saved.
+    do {
+      let fields: [String: Any] = ["RemoteDNSType": "DoU", "RemoteDNSIP": "203.0.113.53", "DomesticDNSType": "DoU",
+                                   "DomesticDNSIP": "203.0.113.54", "FakeDNS": "false"]
+      let draft = try AppTunnelSettings(arguments: ["customDNS": fields], base: .defaults)
+      let chosen = try AppTunnelSettings(arguments: ["profileDNSMode": "custom"], base: draft)
+      let reloaded = try JSONDecoder().decode(AppTunnelSettings.self, from: JSONEncoder().encode(chosen))
+      guard (draft.channelMap["customDNS"] as? [String: Any])?["RemoteDNSIP"] as? String == "203.0.113.53",
+            draft.compilerRuntime["customDns"] == nil, draft.connectionPlanMap["customDNS"] == nil,
+            (chosen.compilerRuntime["customDns"] as? [String: Any])?["DomesticDNSIP"] as? String == "203.0.113.54",
+            chosen.connectionPlanMap["customDNS"] != nil, reloaded == chosen,
+            try JSONDecoder().decode(AppTunnelSettings.self, from: JSONEncoder().encode(AppTunnelSettings.defaults)).customDNS == nil else {
+        throw Failure(message: "Custom DNS was not kept as a draft, or reached the tunnel while not chosen")
+      }
+      var refused = fields; refused["DomesticDNSDomains"] = ["geosite:cn"]
+      // An update with fields the tunnel cannot read, or with no fields at all (text, a list), is refused.
+      for update in [refused, "invalid", ["RemoteDNSIP"]] as [Any] {
+        do {
+          _ = try AppTunnelSettings(arguments: ["customDNS": update, "profileDNSMode": "custom"], base: chosen)
+          throw Failure(message: "Custom DNS update \(update) was accepted")
+        } catch RunnerTunnelError.invalidSettings {}
+      }
+      // A load reads the stored text, and an update without the key keeps it.
+      let loaded = try AppTunnelSettings(arguments: chosen.planMap)
+      guard loaded.customDNS == chosen.customDNS,
+            try AppTunnelSettings(arguments: ["muxEnabled": true], base: chosen).customDNS == chosen.customDNS else {
+        throw Failure(message: "saved Custom DNS was lost on load or by an unrelated update")
+      }
+    }
+    print("PASS Custom DNS is kept as a draft and reaches the compiler only while chosen")
     // Regression: non-byte-aligned CIDR prefixes (e.g. 172.16.0.0/12, fc00::/7) previously trapped
     // in masked() because `0xff << (8 - remaining)` overflowed UInt8.
     let maskedRoutes = try AppTunnelSettings(arguments: [

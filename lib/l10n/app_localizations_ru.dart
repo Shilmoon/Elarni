@@ -1071,6 +1071,29 @@ class AppLocalizationsRu extends AppLocalizations {
   String get routingDnsNoProfile => 'Из конфигурации сервера, иначе 1.1.1.1.';
 
   @override
+  String get customDns => 'Свой DNS';
+
+  @override
+  String get customDnsHelp =>
+      'Ваши DNS-серверы для всех серверов и профилей маршрутизации, пока выше выбран свой DNS. Профиль маршрутизации не нужен.';
+
+  @override
+  String get customDnsScope =>
+      'Используется для всех серверов и профилей маршрутизации, пока в Настройки → DNS выбран свой DNS. Сохранение выбирает его; правила и назначения профилей не меняются.';
+
+  @override
+  String get customDnsNotSet => 'Ещё не настроен';
+
+  @override
+  String get setUp => 'Настроить';
+
+  @override
+  String get routingDnsCustom => 'Свой DNS, выбран в Настройки → DNS.';
+
+  @override
+  String get editProfileDns => 'Изменить DNS профиля';
+
+  @override
   String routingProfilesCount(int count, int enabled) {
     String _temp0 = intl.Intl.pluralLogic(
       count,

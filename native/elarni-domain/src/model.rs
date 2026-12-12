@@ -115,6 +115,8 @@ pub enum ProfileDnsMode {
     Inherit,
     Routing,
     Default,
+    /// Settings > DNS's own resolvers ([RuntimeOptions::custom_dns]), app-wide while chosen.
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -193,6 +195,11 @@ pub struct RuntimeOptions {
     pub use_dns_from_json: bool,
     #[serde(default)]
     pub profile_dns_mode: ProfileDnsMode,
+    /// Custom DNS: a routing profile's DNS fields (RemoteDNSType, RemoteDNSIP, DomesticDNSType,
+    /// DomesticDNSIP, DomesticDNSDomains, DnsHosts, FakeDNS...), read as a routing profile reads
+    /// them. In force only while `profile_dns_mode` is `custom`; kept as a draft otherwise.
+    #[serde(default)]
+    pub custom_dns: Option<serde_json::Value>,
     /// The SOCKS inbound's UDP client is the Apple packet bridge, which opens one association per app
     /// socket: the core serves each association as one socket with one public port for all its
     /// destinations. Other SOCKS clients (proxy-only mode) keep the stock UDP handling.
@@ -234,6 +241,7 @@ impl Default for RuntimeOptions {
             inbound_auth: None,
             use_dns_from_json: true,
             profile_dns_mode: ProfileDnsMode::Inherit,
+            custom_dns: None,
             udp_socket_flows: false,
             failover_servers: Vec::new(),
             failover_candidates: Vec::new(),

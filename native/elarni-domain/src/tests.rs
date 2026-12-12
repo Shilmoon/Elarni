@@ -390,6 +390,10 @@ fn compile_request() -> CompileRequest {
     }
 }
 
+pub(crate) fn compile_request_for_tests() -> CompileRequest {
+    compile_request()
+}
+
 fn compiled(request: &CompileRequest) -> Value {
     serde_json::from_slice(&compile_xray_config(request).unwrap()).unwrap()
 }
@@ -1915,6 +1919,8 @@ fn rejects_geodata_forms_xray_cannot_read() {
         ("BlockSites", "ext:custom.dat"),
         ("BlockSites", "ext-site::ads"),
         ("BlockSites", "dotless:a.b"),
+        // Xray wraps a dotless rule's text in a regexp, which a stray bracket breaks.
+        ("BlockSites", "dotless:("),
         ("DirectIp", "ext:custom.dat"),
         ("DirectIp", "ext::RU"),
         ("DirectIp", "ext-ip:custom.dat:!"),
@@ -2202,4 +2208,80 @@ fn a_new_server_in_an_array_is_no_routing_profile() {
         "the object alone reads as a profile"
     );
     assert!(decode_routing(&json!([server]).to_string()).is_err());
+}
+
+// Settings > DNS checks Custom DNS with the domain before saving it, as the tunnel reads it: DNS
+// fields only, valid resolvers and hosts, and sites that name no geodata list.
+#[test]
+fn custom_dns_is_checked_as_the_tunnel_reads_it() {
+    let handle = FfiHandle::new();
+    let check = |custom: Value| {
+        let request =
+            json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": custom}});
+        handle.request(request.to_string().as_bytes())
+    };
+    let valid = json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "https://dns.example/dns-query",
+        "RemoteDNSIP": "192.0.2.53", "DomesticDNSType": "DoU", "DomesticDNSIP": "192.0.2.54",
+        "DomesticDNSDomains": ["domain:example.cn", "full:nas.example"], "DnsHosts": {"nas.home": "192.0.2.10"},
+        "FakeDNS": "true"});
+    let (status, response) = check(valid.clone());
+    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
+    assert_eq!(response.unwrap()["customDns"], valid);
+    // Each refusal changes one field of the valid payload, so nothing else could be why.
+    let with = |changes: Value| {
+        let mut custom = valid.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            custom[key] = value.clone();
+        }
+        custom
+    };
+    for invalid in [
+        // Each resolver needs its address, as a routing profile's does.
+        json!({}),
+        with(json!({"RemoteDNSDomain": "not a url"})),
+        with(json!({"DomesticDNSIP": "dns.example"})),
+        with(json!({"DnsHosts": {"nas.home": "not an address"}})),
+        // Everything the compiler refuses: a broken pattern, a dotless rule with a dot, a DoH URL
+        // with a fragment, a fixed address against a bootstrap one, one host with two bootstraps.
+        with(json!({"DomesticDNSDomains": ["regexp:["]})),
+        with(json!({"DomesticDNSDomains": ["dotless:a.b"]})),
+        with(json!({"RemoteDNSDomain": "https://dns.example/dns-query#part"})),
+        with(json!({"DnsHosts": {"dns.example": "192.0.2.99"}})),
+        with(
+            json!({"DomesticDNSType": "DoH", "DomesticDNSDomain": "https://dns.example/dns-query", "DomesticDNSIP": "192.0.2.99"}),
+        ),
+        // No profile's geodata files stand behind Custom DNS, in its sites or its fixed names.
+        with(json!({"DomesticDNSDomains": ["geosite:cn"]})),
+        with(json!({"DomesticDNSDomains": ["EXT:custom.dat:cn"]})),
+        with(json!({"DomesticDNSDomains": ["ext-site:missing.dat:test"]})),
+        with(json!({"DomesticDNSDomains": ["Ext-Domain:missing.dat:test"]})),
+        with(json!({"DomesticDNSDomains": ["!geosite:cn"]})),
+        with(json!({"DnsHosts": {"geosite:": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"geosite:cn": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"ext:custom.dat:cn": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"regexp:[": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"dotless:a.b": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"dotless:(": "192.0.2.1"}})),
+        with(json!({"DomesticDNSDomains": ["dotless:("]})),
+        // Fixed names reach Xray in lower case, so they are checked in it.
+        with(json!({"DnsHosts": {"Dotless:a.b": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"REGEXP:[": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"GeoSite:cn": "192.0.2.1"}})),
+        with(json!({"DirectSites": ["domain:example.cn"]})),
+        json!(["RemoteDNSIP"]),
+    ] {
+        let (status, response) = check(invalid.clone());
+        assert_eq!(status, ELARNI_STATUS_PARSE_ERROR, "{invalid}");
+        assert_eq!(response.unwrap()["code"], "invalidDns", "{invalid}");
+    }
+    // Fixed names that are patterns still pass when the tunnel reads them.
+    let patterns = with(
+        json!({"DnsHosts": {"domain:nas.home": "192.0.2.10", "regexp:^nas[0-9]+\\.home$": "192.0.2.11"}}),
+    );
+    assert_eq!(check(patterns.clone()).0, ELARNI_STATUS_OK, "{patterns}");
+    let unknown = json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": {}, "other": 1}});
+    assert_eq!(
+        handle.request(unknown.to_string().as_bytes()).0,
+        ELARNI_STATUS_INVALID_ARGUMENT
+    );
 }

@@ -12,10 +12,29 @@ data class SettingField(val key: String, val title: String, val initial: Any,
 
 /**
  * DNS is one choice, profileDNSMode, as on the other platforms: the provider profile's DNS ("inherit"), 1.1.1.1
- * ("default") or the routing profile's ("routing"). The core's useDNSFromJSON flag follows from it. Kept apart from
+ * ("default"), the routing profile's ("routing") or Settings > DNS's own resolvers ("custom", saved in customDNS and kept
+ * as a draft under another choice). The core's useDNSFromJSON flag follows from it. Kept apart from
  * [Settings], whose titles need the application, so unit tests can call it.
  */
 object DnsChoice {
+    /** The routing profile's DNS keys Custom DNS keeps, as the domain's customDns check takes them. */
+    val CUSTOM_FIELDS = listOf("RemoteDNSType", "RemoteDNSDomain", "RemoteDNSIP", "DomesticDNSType", "DomesticDNSDomain", "DomesticDNSIP",
+        "DomesticDNSDomains", "DnsHosts", "FakeDNS")
+    /** What Custom DNS opens with before it is set up: 1.1.1.1 over UDP for both resolvers, as a new routing profile. */
+    val CUSTOM_DEFAULTS: JSONObject get() = obj("RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU",
+        "DomesticDNSIP" to "1.1.1.1", "FakeDNS" to "false")
+    /** Only the Custom DNS keys of [value]. */
+    fun customFields(value: JSONObject) = JSONObject().apply { CUSTOM_FIELDS.forEach { key -> if (value.has(key)) put(key, value.get(key)) } }
+    /** Custom DNS's resolvers in a line ("1.1.1.1 · UDP", or each one when they differ), as the Routing tab's DNS card names them. */
+    fun customSummary(custom: JSONObject): String {
+        fun resolver(role: String): String {
+            val doh = custom.optString("${role}DNSType") == "DoH"
+            val host = if (doh) runCatching { java.net.URI(custom.optString("${role}DNSDomain")).host }.getOrNull().orEmpty() else ""
+            return "${host.ifEmpty { custom.optString("${role}DNSIP") }} · ${if (doh) "DoH" else "UDP"}"
+        }
+        return listOf(resolver("Remote"), resolver("Domestic")).distinct().joinToString(", ")
+    }
+
     /** Every save and load: the flag says whether the mode uses a profile's DNS. */
     fun derive(value: JSONObject) {
         (value.opt("profileDNSMode") as? String)?.let { value.put("useDNSFromJSON", it != "default") }
@@ -283,7 +302,7 @@ object Settings {
         SettingField("updateFeedURL", tr(R.string.update_feed), if (BuildConfig.DEBUG) "" else UpdateCheck.ELARNI_RELEASES, "General", detail = tr(R.string.leave_empty_to_turn_the_check)),
         SettingField("autoUpdate", tr(R.string.install_updates_automatically), true, "General", detail = tr(R.string.elarni_downloads_a_new_release_on)),
         SettingField("allowExternalControl", tr(R.string.let_other_apps_control_the_connection), false, "General", detail = tr(R.string.automation_apps_such_as_tasker_can)),
-        SettingField("profileDNSMode", tr(R.string.dns_override), "inherit", "DNS", listOf("inherit", "default", "routing")),
+        SettingField("profileDNSMode", tr(R.string.dns_override), "inherit", "DNS", listOf("inherit", "default", "routing", "custom")),
         SettingField("bootstrapDNS", tr(R.string.bootstrap_dns_server), DEFAULT_BOOTSTRAP_DNS, "DNS", detail = tr(R.string.numeric_ipv4_or_ipv6_address_used)),
         SettingField("sniffingEnabled", tr(R.string.traffic_sniffing), true, "Advanced"),
         SettingField("fragmentationEnabled", tr(R.string.tls_fragmentation), false, "Advanced"),
@@ -314,7 +333,11 @@ object Settings {
     private val preferenceKeys = setOf("theme", "accent", "sort", "favoritesFirst", "expiryReminders", "subscriptionAutoUpdateHours",
         "onDemandEnabled", "disconnectOnSleep", "monitoringEnabled", "launchAtBoot", "logLevel", "updateFeedURL", "autoUpdate", "allowExternalControl",
         "connectOnUntrustedWiFi", "trustedWiFiNetworks") + fields.filter { it.section == "Server tests" }.map { it.key }
-    fun runtime(value: JSONObject) = value.copy().apply { preferenceKeys.forEach(::remove) }
+    fun runtime(value: JSONObject) = value.copy().apply {
+        preferenceKeys.forEach(::remove)
+        // A Custom DNS draft changes the tunnel only while it is chosen.
+        if (optString("profileDNSMode") != "custom") remove("customDNS")
+    }
     fun probeArgs(value: JSONObject, ids: List<String>) = obj("ids" to JSONArray(ids),
         "protocol" to value.string("probeMode", "proxy"), "timeout" to value.optInt("probeTimeout", 5),
         "url" to value.string("probeURL", "https://www.gstatic.com/generate_204"), "method" to value.string("probeMethod", "GET"),
@@ -348,6 +371,13 @@ object Settings {
                 field.initial is String && item !is String || field.choices.isNotEmpty() && item !in field.choices) throw AppFailure("invalid_settings")
         }
         DnsChoice.derive(value)
+        // Custom DNS is saved only as the tunnel reads it, so a refused draft leaves the working settings as they are.
+        when (val custom = value.opt("customDNS")) {
+            null, JSONObject.NULL -> value.remove("customDNS")
+            is JSONObject -> value.put("customDNS", runCatching { Native.domain("customDns", obj("customDns" to custom)).getJSONObject("customDns") }
+                .getOrElse { throw AppFailure("invalid_settings") })
+            else -> throw AppFailure("invalid_settings")
+        }
         fun range(key: String, lower: Int, upper: Int) {
             if (value.getInt(key) !in lower..upper) throw AppFailure("invalid_settings")
         }

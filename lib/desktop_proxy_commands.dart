@@ -1126,6 +1126,11 @@ extension _ProxyCommands on DesktopProxy {
               'enabled': false,
             };
         case 'updateTunnelSettings':
+          // Custom DNS is fields or nothing: anything else, such as text from
+          // headless control, would read as no resolvers.
+          if (args['customDNS'] case final custom? when custom is! Map) {
+            throw desktopError('invalid_settings');
+          }
           final settings = TunnelSettings.fromMap(args);
           candidate.data['settings'] = settings
               .copyWith(
