@@ -61,6 +61,18 @@ void main() {
       proxy.request('updateTunnelSettings', kept.copyWith(profileDNSMode: 'mine').toMap()),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_settings')),
     );
+    // An update (such as headless control's settings) whose Custom DNS is not
+    // fields is refused, not read as none.
+    for (final malformed in <Object>['invalid', ['RemoteDNSIP'], 1]) {
+      await expectLater(
+        proxy.request('updateTunnelSettings', {...kept.toMap(), 'customDNS': malformed}),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_settings')),
+        reason: '$malformed',
+      );
+    }
+    final unchanged = TunnelSettings.fromMap(await proxy.request('tunnelSettings'));
+    expect(unchanged.customDNS, custom);
+    expect(unchanged.profileDNSMode, other.profileDNSMode);
   });
 
   test('settings without Custom DNS read as before and round-trip it', () {

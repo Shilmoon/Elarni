@@ -300,10 +300,16 @@ struct AppTunnelSettings: Codable, Equatable {
     self.init()
     var arguments = arguments
     if base != nil { arguments.removeValue(forKey: "inboundCredentialRef") }
-    // Custom DNS arrives as fields and is saved only as the tunnel reads it.
-    if let fields = arguments["customDNS"] as? [String: Any] {
+    // Custom DNS arrives as fields and is saved only as the tunnel reads it. An update with anything
+    // else, such as text from headless control, is refused rather than read as no resolvers; only a
+    // load (no base) reads the stored text.
+    switch arguments["customDNS"] {
+    case let fields as [String: Any]:
       guard let text = RoutingDomainDecoder.customDNSText(fields) else { throw RunnerTunnelError.invalidSettings }
       arguments["customDNS"] = text
+    case .none, is NSNull: break
+    case is String where base == nil: break
+    default: throw RunnerTunnelError.invalidSettings
     }
     let merged = (base ?? Self.defaults).planMap.merging(arguments) { _, supplied in supplied }
     guard let data = try? JSONSerialization.data(withJSONObject: merged),

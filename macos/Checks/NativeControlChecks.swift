@@ -125,10 +125,19 @@ struct NativeControlChecks {
         throw Failure(message: "Custom DNS was not kept as a draft, or reached the tunnel while not chosen")
       }
       var refused = fields; refused["DomesticDNSDomains"] = ["geosite:cn"]
-      do {
-        _ = try AppTunnelSettings(arguments: ["customDNS": refused, "profileDNSMode": "custom"], base: draft)
-        throw Failure(message: "Custom DNS with a list the tunnel cannot read was accepted")
-      } catch RunnerTunnelError.invalidSettings {}
+      // An update with fields the tunnel cannot read, or with no fields at all (text, a list), is refused.
+      for update in [refused, "invalid", ["RemoteDNSIP"]] as [Any] {
+        do {
+          _ = try AppTunnelSettings(arguments: ["customDNS": update, "profileDNSMode": "custom"], base: chosen)
+          throw Failure(message: "Custom DNS update \(update) was accepted")
+        } catch RunnerTunnelError.invalidSettings {}
+      }
+      // A load reads the stored text, and an update without the key keeps it.
+      let loaded = try AppTunnelSettings(arguments: chosen.planMap)
+      guard loaded.customDNS == chosen.customDNS,
+            try AppTunnelSettings(arguments: ["muxEnabled": true], base: chosen).customDNS == chosen.customDNS else {
+        throw Failure(message: "saved Custom DNS was lost on load or by an unrelated update")
+      }
     }
     print("PASS Custom DNS is kept as a draft and reaches the compiler only while chosen")
     // Regression: non-byte-aligned CIDR prefixes (e.g. 172.16.0.0/12, fc00::/7) previously trapped
