@@ -1682,7 +1682,7 @@ final class ElarniTests: XCTestCase {
     await model.recoverIfNeeded()
     XCTAssertEqual(tunnel.session.stops, stopsBefore, "non-live recovery retry disconnected kill-switch tunnel")
     XCTAssertTrue(tunnel.isOnDemandEnabled, "non-live recovery retry disabled On Demand")
-    XCTAssertNotEqual(model.recoveryStatus, String(localized: "Recovery requires the kill switch and no bypass routes."))
+    XCTAssertNotEqual(model.recoveryStatus, String(localized: "Recovery requires the Strict kill switch and no bypass routes."))
 
     // 4. Failed plan build (makePlan throws) leaves active kill-switch tunnel and On Demand completely untouched.
     tunnel.setPlan(basePlan)
@@ -3717,6 +3717,124 @@ final class ElarniTests: XCTestCase {
       do { try await vpn.connect(plan, settings: settings); XCTFail("\(level): the start succeeded") } catch {}
       XCTAssertFalse(tunnel.isOnDemandEnabled, "\(level): a failed start the user asked for kept On Demand")
     }
+  }
+
+  // The kill switch's level is derived from both fields, a legacy Strict record whatever protectOnFailure says; picking
+  // a level writes both as one choice.
+  func testKillSwitchLevelDerivesFromBothFieldsAndWritesBoth() {
+    for (all, protect, level) in [(false, nil, "off"), (false, false, "off"), (false, true, "standard"),
+                                  (true, nil, "strict"), (true, false, "strict"), (true, true, "strict")] as [(Bool, Bool?, String)] {
+      var settings = IOSTunnelSettings(); settings.includeAllNetworks = all; settings.protectOnFailure = protect
+      XCTAssertEqual(settings.killSwitch.rawValue, level, "(\(all), \(String(describing: protect)))")
+    }
+    var settings = IOSTunnelSettings(); settings.includeAllNetworks = true; settings.protectOnFailure = false
+    settings.killSwitch = .strict
+    XCTAssertTrue(settings.includeAllNetworks); XCTAssertEqual(settings.protectOnFailure, true)
+    settings.killSwitch = .standard
+    XCTAssertFalse(settings.includeAllNetworks); XCTAssertEqual(settings.protectOnFailure, true)
+    settings.killSwitch = .off
+    XCTAssertFalse(settings.includeAllNetworks); XCTAssertNil(settings.protectOnFailure)
+  }
+
+  // The editor treats both fields as one choice: a draft back on its saved level is not dirty (nil and false alike),
+  // a merge and a revert carry both fields, and a level saved elsewhere since stays when this page did not change it.
+  func testKillSwitchLevelIsOneChoiceInTheRoutesEditor() {
+    func merged(_ saved: IOSTunnelSettings, _ draft: IOSTunnelSettings, base: IOSTunnelSettings) -> IOSTunnelSettings {
+      ConnectionEditor.merge(kind: .routes, saved: saved, draft: draft, base: base, typed: true)
+    }
+    var legacy = IOSTunnelSettings(); legacy.includeAllNetworks = true
+    var draft = legacy; draft.killSwitch = .standard; draft.killSwitch = .strict
+    XCTAssertEqual(merged(legacy, draft, base: legacy), legacy, "Strict picked again left the draft dirty")
+    XCTAssertNil(ConnectionEditor.switchSavePlan(kind: .routes, saved: legacy, draft: draft, base: legacy))
+    var offFalse = IOSTunnelSettings(); offFalse.protectOnFailure = false
+    draft = offFalse; draft.killSwitch = .standard; draft.killSwitch = .off
+    XCTAssertEqual(merged(offFalse, draft, base: offFalse), offFalse, "Off picked again left the draft dirty")
+    // Each pick carries both fields.
+    let off = IOSTunnelSettings()
+    for level in [IOSTunnelSettings.KillSwitch.standard, .strict] {
+      draft = off; draft.killSwitch = level
+      let next = merged(off, draft, base: off)
+      XCTAssertEqual([next.includeAllNetworks, next.protectOnFailure == true], [level == .strict, true], "\(level)")
+    }
+    var strict = off; strict.killSwitch = .strict
+    draft = strict; draft.killSwitch = .off
+    let toOff = merged(strict, draft, base: strict)
+    XCTAssertFalse(toOff.includeAllNetworks); XCTAssertNil(toOff.protectOnFailure)
+    XCTAssertEqual(ConnectionEditor.switchSavePlan(kind: .routes, saved: strict, draft: draft, base: strict), .switchesOnly(toOff))
+    // A concurrent save: another page saved Standard since; this page picked Strict, or picked nothing.
+    var standard = off; standard.killSwitch = .standard
+    draft = off; draft.killSwitch = .strict
+    XCTAssertEqual(merged(standard, draft, base: off).killSwitch, .strict)
+    XCTAssertEqual(merged(standard, off, base: off), standard)
+    // A refused save puts both fields back as they were, unless the level was picked again since.
+    var sent = legacy; sent.killSwitch = .off
+    let reverted = ConnectionEditor.revertSwitches(sent, sent: sent, base: legacy, kind: .routes)
+    XCTAssertEqual(reverted.includeAllNetworks, true); XCTAssertNil(reverted.protectOnFailure)
+    var repicked = sent; repicked.killSwitch = .standard
+    XCTAssertEqual(ConnectionEditor.revertSwitches(repicked, sent: sent, base: legacy, kind: .routes), repicked)
+  }
+
+  // The warning names what goes Direct in the order given, a possible source marked; it shows for Strict alone and only
+  // with something known to go Direct.
+  func testStrictDirectWarningNamesTheSourcesOnlyForStrict() {
+    let sources = [DirectSource(id: .profileOwn, certainty: .certain), DirectSource(id: .rules, certainty: .possible),
+                   DirectSource(id: .defaultRoute, certainty: .certain), DirectSource(id: .dns, certainty: .certain),
+                   DirectSource(id: .perApp, certainty: .certain)]
+    var settings = IOSTunnelSettings(); settings.killSwitch = .strict
+    XCTAssertEqual(settings.strictDirectWarning(sources),
+      "In Strict mode iOS blocks Direct connections. Going Direct now: the provider profile’s own rules, " +
+      "routing rules (possibly), the default route, DNS, per-app rules. " +
+      "Standard removes the system-level block and keeps Direct working.")
+    XCTAssertNil(settings.strictDirectWarning(nil))
+    XCTAssertNil(settings.strictDirectWarning([]))
+    for level in [IOSTunnelSettings.KillSwitch.standard, .off] {
+      settings.killSwitch = level
+      XCTAssertNil(settings.strictDirectWarning(sources), "\(level)")
+    }
+  }
+
+  // After the update: Strict with something going Direct says so on Home once the answer is known, beside any other
+  // notice, until it is answered; only the answer marks it seen. Not known shows and marks nothing; another level takes
+  // it away unmarked.
+  func testStrictDirectNoticeStaysUntilItIsAnswered() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    XCTAssertTrue(model.loaded)
+    var strict = model.settings; strict.killSwitch = .strict
+    try await model.saveSettings(strict)
+    await model.noteStrictDirect()
+    XCTAssertNil(model.strictDirectNotice, "a notice without a selected server")
+    XCTAssertFalse(fixture.defaults.bool(forKey: IOSAppModel.strictDirectNoticeKey), "marked while not known")
+    try await model.importInput("socks://127.0.0.1:1080#Strict%20Direct")
+    let node = try XCTUnwrap(model.selected)
+    try await model.editRouting { _ = try $0.importContent(#"{"Name":"Strict Direct","DirectSites":["domain:example.com"],"# +
+      #""RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#, selectedSubscriptionID: nil) }
+    model.reload()
+    let profile = try XCTUnwrap(model.routingProfiles.first { $0.name == "Strict Direct" }?.id)
+    try await model.editRouting { _ = try $0.assign(subscriptionID: node.subscriptionID, profileID: profile) }
+    let sources = await model.directSources()
+    let expected = try XCTUnwrap(model.settings.strictDirectWarning(sources), "\(String(describing: sources))")
+    model.notice = "Another notice"
+    await model.noteStrictDirect()
+    XCTAssertEqual(model.strictDirectNotice, expected)
+    XCTAssertEqual(model.notice, "Another notice")
+    XCTAssertFalse(fixture.defaults.bool(forKey: IOSAppModel.strictDirectNoticeKey), "marked before it was answered")
+    // Another level takes it away; back on Strict it is said again.
+    var standard = model.settings; standard.killSwitch = .standard
+    try await model.saveSettings(standard)
+    await model.noteStrictDirect()
+    XCTAssertNil(model.strictDirectNotice)
+    var again = model.settings; again.killSwitch = .strict
+    try await model.saveSettings(again)
+    await model.noteStrictDirect()
+    XCTAssertEqual(model.strictDirectNotice, expected)
+    XCTAssertFalse(fixture.defaults.bool(forKey: IOSAppModel.strictDirectNoticeKey))
+    model.answerStrictDirect()
+    XCTAssertNil(model.strictDirectNotice)
+    XCTAssertTrue(fixture.defaults.bool(forKey: IOSAppModel.strictDirectNoticeKey))
+    await model.noteStrictDirect()
+    XCTAssertNil(model.strictDirectNotice, "the notice showed after it was answered")
   }
 
   // Stop frees route models and asset revisions that nothing names. The files

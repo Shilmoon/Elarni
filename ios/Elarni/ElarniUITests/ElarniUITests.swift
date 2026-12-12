@@ -840,6 +840,19 @@ final class ElarniSettingsUITests: XCTestCase {
     // The page title says so: "Saving…", then "Saved" for a moment.
     XCTAssertTrue(app.navigationBars["Advanced"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
     XCTAssertEqual(mux.value as? String, "1")
+    // The kill switch's level is a menu that saves itself, as a switch does; the footnote follows the level.
+    settingsCategory(app, "Apps & routes")
+    let killSwitch = app.buttons["killSwitch"]
+    let offNote = app.staticTexts["If the VPN fails, traffic goes outside the tunnel."]
+    let standardNote = app.staticTexts["If the VPN fails, traffic the tunnel’s routes cover is blocked. Direct rules work."]
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Off"), killSwitch.label)
+    XCTAssertTrue(offNote.exists)
+    killSwitch.tap()
+    menuChoice(app, "Standard", forward: true)
+    XCTAssertTrue(app.navigationBars["Apps & routes"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
+    XCTAssertTrue(standardNote.waitForExistence(timeout: 5))
+    XCTAssertFalse(offNote.exists)
     // Back saves a picked value and a typed field.
     settingsCategory(app, "Server tests")
     app.buttons["probeTimeout"].tap()
@@ -876,6 +889,10 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(app.buttons["themePicker"].label.contains("Dark"))
     settingsCategory(app, "Connection")
     XCTAssertEqual(port.value as? String, "10890")
+    settingsCategory(app, "Apps & routes")
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Standard"), killSwitch.label)
+    XCTAssertTrue(standardNote.exists)
   }
 
   @MainActor
@@ -901,7 +918,7 @@ final class ElarniSettingsUITests: XCTestCase {
     for (category, content) in [
       ("General", "Connection recovery"), ("Appearance", "themePicker"),
       ("Connection", "SOCKS port"), ("DNS", "DNS settings"),
-      ("Apps & routes", "Kill switch"), ("Advanced", "Fragmentation"),
+      ("Apps & routes", "killSwitch"), ("Advanced", "Fragmentation"),
       ("Server tests", "Test type"), ("Backup and repair", "Create encrypted backup"),
       ("System info", "Operating system"), ("Route table", "Configured included routes")
     ] {

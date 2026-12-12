@@ -40,6 +40,9 @@ struct ContentView: View {
     .toolbarBackground(AppPalette.inset, for: .navigationBar, .tabBar)
     .preferredColorScheme(model.preferences.theme == "system" ? nil : model.preferences.theme == "dark" ? .dark : .light)
     .task { await model.start(); model.setForeground(scenePhase == .active) }
+    // After the update: Strict with something going Direct (IOSAppModel.noteStrictDirect), asked again when the answer
+    // may change.
+    .task(id: model.directSourcesKey()) { await model.noteStrictDirect() }
     .onChange(of: scenePhase) { _, phase in model.setForeground(phase == .active) }
     .confirmationDialog("Import this link?", isPresented: Binding(get: { model.incomingText != nil }, set: { if !$0 { model.incomingText = nil } }), titleVisibility: .visible, presenting: model.incomingText) { value in
       Button("Import") { importText(value) }
@@ -185,6 +188,18 @@ struct HomeView: View {
           }
         }
         if let notice = model.notice { Section { Text(notice); AppActionRow("Dismiss", systemImage: "xmark.circle") { model.notice = nil } } }
+        if let warning = model.strictDirectNotice {
+          Section {
+            Label { Text(warning) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
+              .accessibilityIdentifier("home.strictDirectWarning")
+            AppActionRow("Switch to Standard", systemImage: "shield.lefthalf.filled") {
+              var next = model.settings; next.killSwitch = .standard
+              model.launch { try await model.saveSettings(next); model.answerStrictDirect() }
+            }
+            .disabled(model.busy).accessibilityIdentifier("home.switchToStandard")
+            AppActionRow("Dismiss", systemImage: "xmark.circle") { model.answerStrictDirect() }
+          }
+        }
         if model.settings.monitoringEnabled && model.vpn.connected { TrafficSection() }
 #if ELARNI_RECORDING
         if model.settings.recordDiagnostics == true {
