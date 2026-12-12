@@ -3,9 +3,9 @@
 //! first, where each DNS resolver's own lookups go, and what a typed rule means. Every decision
 //! is made here; the apps only render and localize the data.
 //!
-//! Ported from the desktop app's `lib/rule_check.dart`, `lib/routing_overview.dart`,
-//! `lib/routing_rules_editor.dart` and `lib/profile_lists.dart`, which stay the behavioural
-//! specification. The profile is read with [decode_routing], as the compiler runs it, and rule
+//! Ported from the desktop app's former Dart routing logic (`rule_check.dart`, `profile_lists.dart`
+//! and the rule helpers of `routing_overview.dart` and `routing_rules_editor.dart`); this module is
+//! now the behavioural specification. The profile is read with [decode_routing], as the compiler runs it, and rule
 //! prefixes are case-sensitive, as Xray's rule parser (common/geodata/rule_parser.go) and this
 //! crate's own `punycode_site` read them.
 

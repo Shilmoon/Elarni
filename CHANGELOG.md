@@ -6,20 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
-- For contributors: deleted retired Dart `lib/idna_nfc.dart` table, completing the desktop
-  routing explain migration to `elarni-domain` and removal of the retired Dart routing, geodata,
-  and IDNA modules (`rule_check.dart`, `geodata.dart`, `profile_lists.dart`, `idna_nfc.dart`).
-- For contributors: deleted retired Dart `lib/geodata.dart` and `lib/profile_lists.dart` modules
-  now superseded by Rust `elarni-domain` geodata indexing and `RoutingExplainClient`.
-- For contributors: deleted retired Dart `lib/rule_check.dart` and legacy helpers in
-  `lib/routing_overview.dart` (`RoutingRules`, `ruleLabel`, `ruleText`, `ruleName`, `_brands`,
-  `resolverRoute` re-export, `overlapWords`, and the legacy `OverlapBadge(Overlap)` constructor).
-- For contributors: deleted retired Dart `lib/rule_check.dart` and legacy helpers in
-  `lib/routing_overview.dart` (`RoutingRules`, `ruleLabel`, `ruleText`, `ruleName`, `_brands`,
-  `resolverRoute` re-export, `overlapWords`, and the legacy `OverlapBadge(Overlap)` constructor).
-- For contributors: removed retired Dart unit tests (`test/rule_check_test.dart`,
-  `test/geodata_test.dart`) whose coverage now lives in Rust `elarni-domain` (`routing_explain_tests.rs`,
-  `geodata_tests.rs`) and `test/routing_explain_test.dart`.
+- For contributors: the retired Dart routing modules are gone (`rule_check.dart`, `geodata.dart`, `profile_lists.dart`, `idna_nfc.dart`, their tests, and the legacy `RoutingRules`/`ruleLabel`/`ruleName` helpers in `routing_overview.dart`); routing explain and geodata indexing live in Rust `elarni-domain`, covered by `routing_explain_tests.rs`, `geodata_tests.rs` and `test/routing_explain_test.dart`.
 - For contributors: the full iPhone suite (`scripts/check-ios <simulator>`, on `main` and manual runs) runs its test classes on two clones of the simulator at once, except on GitHub-hosted runners, so its tests take about 10.5 instead of 19 minutes on the self-hosted Mac. The UI tests are split into two classes of about equal length, and the check also fails when a test ran more than once. The unit-only run on pull requests is unchanged.
 - Android's Per-app routing page now uses a three-segment mode switch with a live summary card and a single grouped list of apps, moving search, presets, and Recent connections into an Add apps bottom sheet and Package & profile tools into a top-bar menu; the Routing tab also dims the steps beneath "No routing profiles" while keeping Network routes and Apps clickable.
 - Windows VPN mode now processes uploads and downloads in parallel and batches large transfers. When one app is slow to receive the last bytes of a download, other downloads sharing the connection can still finish.
