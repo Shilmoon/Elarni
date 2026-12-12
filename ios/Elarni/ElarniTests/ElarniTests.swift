@@ -3992,6 +3992,66 @@ final class ElarniTests: XCTestCase {
     model.errorMessage = nil
   }
 
+  // A switch that saves itself with the typed fields it needs has them on their way too: one of them typed back
+  // meanwhile is a change, and the page left then saves it.
+  func testAFieldTypedBackBehindAFullDraftAutoSaveIsSaved() async throws {
+    let (model, tunnel, cleanup) = try await makeSaveFixture(.off); defer { cleanup() }
+    var ports = model.settings; ports.socksPort = 10891; ports.httpPort = 10891; ports.httpInboundEnabled = false
+    try await model.saveSettings(ports)
+    let page = Page(model.settings)
+    page.value.socksPort = 10890; page.value.httpInboundEnabled = true
+    tunnel.pauseSave = true
+    ConnectionEditor.saveSwitches(model, kind: .connection, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding)
+    while tunnel.pendingSave == nil { await Task.yield() }
+    page.value.httpPort = 10892; page.value.socksPort = 10891
+    ConnectionEditor.save(model, kind: .connection, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding, leaving: true)
+    tunnel.resumeSave(); await settled(model)
+    XCTAssertEqual([model.settings.socksPort, model.settings.httpPort], [10891, 10892])
+    XCTAssertTrue(model.settings.httpInboundEnabled)
+    XCTAssertEqual(page.base, model.settings)
+  }
+
+  // A switch that joined the queue to be saved alone is not saved with typed fields when its turn finds it cannot
+  // be saved alone any more: the saves behind it were compared with the switch alone. It stays in the draft.
+  func testASwitchSaveTakesNoTypedFieldsItDidNotJoinTheQueueWith() async throws {
+    let (model, tunnel, cleanup) = try await makeSaveFixture(.off); defer { cleanup() }
+    var ports = model.settings; ports.socksPort = 10890; ports.httpPort = 10891; ports.httpInboundEnabled = false
+    try await model.saveSettings(ports)
+    let page = Page(model.settings)
+    tunnel.pauseSave = true
+    model.launchShown { try await model.saveSettings { $0.killSwitch = .strict } }
+    while tunnel.pendingSave == nil { await Task.yield() }
+    model.launchShown { try await model.saveSettings { $0.socksPort = 10891 } }
+    page.value.httpPort = 10892; page.value.httpInboundEnabled = true
+    ConnectionEditor.saveSwitches(model, kind: .connection, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding)
+    tunnel.resumeSave(); await settled(model)
+    XCTAssertEqual([model.settings.socksPort, model.settings.httpPort], [10891, 10891])
+    XCTAssertFalse(model.settings.httpInboundEnabled)
+    XCTAssertEqual(page.value.httpPort, 10892)
+    XCTAssertTrue(page.value.httpInboundEnabled)
+    XCTAssertTrue(ConnectionEditor.dirty(model, kind: .connection, value: page.value, base: page.base, queued: page.queued))
+  }
+
+  // A page opened while a level was on its way shows it. The level refused, the page's own switch save shows what
+  // is saved in the fields it did not change.
+  func testASwitchSaveShowsWhatIsSavedInWhatThePageDidNotChange() async throws {
+    let (model, tunnel, cleanup) = try await makeSaveFixture(.off); defer { cleanup() }
+    let first = Page(model.settings); first.value.killSwitch = .strict
+    tunnel.pauseSave = true
+    ConnectionEditor.saveSwitches(model, kind: .routes, value: first.valueBinding, base: first.baseBinding, queued: first.queuedBinding)
+    while tunnel.pendingSave == nil { await Task.yield() }
+    let second = Page(model.settings)
+    XCTAssertEqual(second.value.killSwitch, .strict)
+    second.value.hideVPNIcon = true
+    ConnectionEditor.saveSwitches(model, kind: .routes, value: second.valueBinding, base: second.baseBinding, queued: second.queuedBinding)
+    tunnel.resumeSave(error: IOSAppError.providerUnavailable); await settled(model)
+    XCTAssertEqual(model.settings.killSwitch, .off)
+    XCTAssertEqual(model.settings.hideVPNIcon, true)
+    XCTAssertEqual(second.value, model.settings)
+    XCTAssertEqual(second.base, model.settings)
+    model.errorMessage = nil
+  }
+
   // A refused Save keeps its draft for another try, also when a later save of the page, which does not carry what
   // was refused, goes through.
   func testARefusedSaveStaysInTheDraftBehindALaterSave() async throws {
@@ -4018,6 +4078,34 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(RecoveryEditor.refusedSwitch(true, sent: true, opened: true))
     XCTAssertFalse(RecoveryEditor.refusedSwitch(true, sent: true, opened: false))
     XCTAssertFalse(RecoveryEditor.refusedSwitch(false, sent: true, opened: true))
+  }
+
+  // Recovery turned on and off again before its save ran: the save going through leaves the switch as flipped last,
+  // and the page has that to save.
+  func testARecoverySwitchFlippedBackDuringItsSaveIsKept() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Recovery")
+    try await model.select(group.nodes[0])
+    let on = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [group.nodes[0].id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    var off = on; off.enabled = false
+    let plan = RecoveryEditor.PlanEdits(backups: [], fastest: false, ownAddress: false, url1: "", status1: 204, body1: "")
+    let page = Page(off), opened = Page<RecoveryEditor.Edits?>(.init(enabled: false, plan: plan)), queue = Page(RecoveryEditor.Edits(enabled: false, plan: plan))
+    let save: (AutomationConfiguration) -> Void = {
+      RecoveryEditor.save(model, automation: $0, sent: .init(enabled: $0.enabled, plan: plan), value: page.valueBinding,
+                          opened: opened.valueBinding, queued: queue.queuedBinding, putBack: true)
+    }
+    page.value.enabled = true; save(on)
+    page.value.enabled = false
+    XCTAssertEqual(RecoveryEditor.ahead(opened.value, queue.queued)?.enabled, true)
+    await settled(model)
+    XCTAssertTrue(model.preferences.automation.enabled)
+    XCTAssertEqual([page.value.enabled, opened.value?.enabled == true, queue.queued == nil], [false, true, true])
+    save(off); await settled(model)
+    XCTAssertFalse(model.preferences.automation.enabled)
+    XCTAssertEqual([page.value.enabled, opened.value?.enabled == false, queue.queued == nil], [false, true, true])
   }
 
   // Preferences the same: a pin saved while a page's save waited stays.
@@ -5703,6 +5791,15 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(committed.includedRoutes, ["0.0.0.0/0", "::/0"])
     XCTAssertFalse(committed.enforceRoutes)
     XCTAssertNoThrow(try committed.validate())
+
+    // A save of another field that ends while the /0 route is being typed leaves the switch alone as well: nothing
+    // then saves enforcement off.
+    var sent = saved; sent.excludedRoutes = ["10.1.0.0/16"]
+    var typing = sent; typing.includedRoutes = ["0.0.0.0/0", "::/0"]
+    let rebased = ConnectionEditor.rebased(typing, kind: .routes, next: sent, sent: sent, base: saved)
+    XCTAssertTrue(rebased.enforceRoutes)
+    XCTAssertEqual(rebased.includedRoutes, ["0.0.0.0/0", "::/0"])
+    XCTAssertEqual(ConnectionEditor.merge(kind: .routes, saved: sent, draft: rebased, base: sent, typed: false), sent)
   }
 
   @MainActor

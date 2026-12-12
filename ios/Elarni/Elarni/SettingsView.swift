@@ -106,7 +106,7 @@ struct PreferencesEditor: View {
   /// The page once `next` is saved: what was changed on it since the save was asked for, or is not saved, stays; the
   /// rest shows what is saved.
   static func rebased(_ page: IOSPreferences, kind: Kind, next: IOSPreferences, sent: IOSPreferences, base: IOSPreferences) -> IOSPreferences {
-    merge(kind: kind, saved: merge(kind: kind, saved: next, draft: page, base: sent), draft: page, base: base)
+    merge(kind: kind, saved: merge(kind: kind, saved: next, draft: page, base: sent, saving: false), draft: page, base: base, saving: false)
   }
   /// The page with a refused Favorites first put back as `base` has it, unless it was flipped again since.
   static func revertSwitch(_ page: IOSPreferences, sent: IOSPreferences, base: IOSPreferences) -> IOSPreferences {
@@ -128,27 +128,32 @@ struct PreferencesEditor: View {
     model.launchShown({
       let next = merge(kind: kind, saved: model.preferences, draft: sent, base: from)
       try model.savePreferences(next)
-      let was = base.wrappedValue, rebase = { rebased($0, kind: kind, next: next, sent: sent, base: was) }
-      value.wrappedValue = rebase(value.wrappedValue); base.wrappedValue = next
-      QueuedSaves.end(queued, rest: rebase)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
       done()
     }, failed: {
       let reverted = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue, undo: revertSwitch)
       if leaving { value.wrappedValue = reverted }
     })
   }
+  /// `next` is saved: the draft, the base and the saves behind this one show it, apart from what `rebased` keeps.
+  static func saved(_ next: IOSPreferences, kind: Kind, sent: IOSPreferences, value: Binding<IOSPreferences>, base: Binding<IOSPreferences>,
+                    queued: Binding<QueuedSaves<IOSPreferences>?>) {
+    let was = base.wrappedValue, rebase = { rebased($0, kind: kind, next: next, sent: sent, base: was) }
+    value.wrappedValue = rebase(value.wrappedValue); base.wrappedValue = next
+    QueuedSaves.end(queued, rest: rebase)
+  }
   /// The Favorites-first switch, once it has been left alone for the pause.
   static func saveSwitch(_ model: IOSAppModel, kind: Kind, value: Binding<IOSPreferences>, base: Binding<IOSPreferences>,
                          queued: Binding<QueuedSaves<IOSPreferences>?>) {
-    let sent = value.wrappedValue.favoritesFirst
+    let sent = value.wrappedValue
     var page = queued.wrappedValue?.page ?? base.wrappedValue
-    guard kind == .general, sent != page.favoritesFirst else { return }
-    page.favoritesFirst = sent
+    guard kind == .general, sent.favoritesFirst != page.favoritesFirst else { return }
+    page.favoritesFirst = sent.favoritesFirst
     QueuedSaves.add(page, to: queued)
     model.launchShown({
-      var next = model.preferences; next.favoritesFirst = sent
-      try model.savePreferences(next); base.wrappedValue.favoritesFirst = sent
-      QueuedSaves.end(queued)
+      var next = model.preferences; next.favoritesFirst = sent.favoritesFirst
+      try model.savePreferences(next)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
     }, failed: {
       value.wrappedValue = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue, undo: revertSwitch)
     })
@@ -253,12 +258,13 @@ struct PreferencesEditor: View {
 
   /// The saved preferences with the fields edited on this page carried over.
   /// When Server tests switches away from Proxy, invalid hidden HTTP fields keep their saved valid values
-  /// so leaving the page is never locked.
+  /// so leaving the page is never locked. `saving: false` carries a draft as typed, with those fields too.
   static func merge(
     kind: Kind,
     saved: IOSPreferences,
     draft value: IOSPreferences,
-    base: IOSPreferences
+    base: IOSPreferences,
+    saving: Bool = true
   ) -> IOSPreferences {
     var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSPreferences, Value>) { carry(key, from: value, since: base, to: &next) }
@@ -275,7 +281,7 @@ struct PreferencesEditor: View {
       carry(\.probeVariant, from: value, since: base, to: &withHTTP)
       carry(\.probeExpectedStatus, from: value, since: base, to: &withHTTP)
       carry(\.probeExpectedBody, from: value, since: base, to: &withHTTP)
-      if next.probeMode == "proxy" || validProxyProbe(withHTTP) {
+      if !saving || next.probeMode == "proxy" || validProxyProbe(withHTTP) {
         next = withHTTP
       }
     }
@@ -329,7 +335,10 @@ struct ConnectionEditor: View {
     saved: IOSTunnelSettings,
     draft value: IOSTunnelSettings,
     base: IOSTunnelSettings,
-    typed: Bool
+    typed: Bool,
+    // Off for a draft carried as typed: what a save leaves out or turns off (a port not in use, enforcement over
+    // routes that cannot be enforced) stays as the page has it.
+    saving: Bool = true
   ) -> IOSTunnelSettings {
     var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSTunnelSettings, Value>) { carry(key, from: value, since: base, to: &next) }
@@ -339,17 +348,17 @@ struct ConnectionEditor: View {
     switch kind {
     case .connection:
       take(\.profilePreferredIP); take(\.preferredIP); take(\.socksPort)
-      if next.httpInboundEnabled || (1...65535).contains(value.httpPort) { take(\.httpPort) }
+      if !saving || next.httpInboundEnabled || (1...65535).contains(value.httpPort) { take(\.httpPort) }
     case .dns: take(\.profileDNSMode)
     case .routes:
       take(\.includedRoutes); take(\.excludedRoutes)
-      if next.includeAllNetworks || next.includedRoutes.contains(where: { $0.hasSuffix("/0") }) {
+      if saving, next.includeAllNetworks || next.includedRoutes.contains(where: { $0.hasSuffix("/0") }) {
         next.enforceRoutes = false
       }
     case .advanced:
-      if next.fragmentationEnabled || IOSTunnelSettings.validFragmentPackets(value.fragmentPackets) { take(\.fragmentPackets) }
-      if next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentLength, low: 1, high: 65535) { take(\.fragmentLength) }
-      if next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentInterval, low: 0, high: 1000) { take(\.fragmentInterval) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validFragmentPackets(value.fragmentPackets) { take(\.fragmentPackets) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentLength, low: 1, high: 65535) { take(\.fragmentLength) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentInterval, low: 0, high: 1000) { take(\.fragmentInterval) }
       take(\.tlsFingerprint)
       take(\.idleTimeoutSeconds); take(\.tcpMaxConnections); take(\.udpMaxConnections)
     }
@@ -394,7 +403,7 @@ struct ConnectionEditor: View {
   /// The page once `next` is saved: what was changed on it since the save was asked for, or is not saved (a save
   /// ahead was refused), stays; the rest shows what is saved.
   static func rebased(_ page: IOSTunnelSettings, kind: Kind, next: IOSTunnelSettings, sent: IOSTunnelSettings, base: IOSTunnelSettings) -> IOSTunnelSettings {
-    merge(kind: kind, saved: merge(kind: kind, saved: next, draft: page, base: sent, typed: true), draft: page, base: base, typed: true)
+    merge(kind: kind, saved: merge(kind: kind, saved: next, draft: page, base: sent, typed: true, saving: false), draft: page, base: base, typed: true, saving: false)
   }
   /// What the switch auto-save would commit. With saves of the page in the queue, what they leave it as stands for
   /// what is saved.
@@ -415,14 +424,19 @@ struct ConnectionEditor: View {
     model.launchShown({
       let next = merge(kind: kind, saved: model.settings, draft: sent, base: from, typed: true)
       try await model.saveSettings(next)
-      let was = base.wrappedValue, rebase = { rebased($0, kind: kind, next: next, sent: sent, base: was) }
-      value.wrappedValue = rebase(value.wrappedValue); base.wrappedValue = next
-      QueuedSaves.end(queued, rest: rebase)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
       done()
     }, failed: {
       let reverted = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
       if leaving { value.wrappedValue = reverted }
     })
+  }
+  /// `next` is saved: the draft, the base and the saves behind this one show it, apart from what `rebased` keeps.
+  static func saved(_ next: IOSTunnelSettings, kind: Kind, sent: IOSTunnelSettings, value: Binding<IOSTunnelSettings>, base: Binding<IOSTunnelSettings>,
+                    queued: Binding<QueuedSaves<IOSTunnelSettings>?>) {
+    let was = base.wrappedValue, rebase = { rebased($0, kind: kind, next: next, sent: sent, base: was) }
+    value.wrappedValue = rebase(value.wrappedValue); base.wrappedValue = next
+    QueuedSaves.end(queued, rest: rebase)
   }
   /// Back on the page with nothing pending or on its way: it shows what is saved now. Not with a save of the page in
   /// the queue: the settings hold what is being saved by then, and a refused save puts the draft back from the base.
@@ -443,27 +457,24 @@ struct ConnectionEditor: View {
       if queued.wrappedValue == nil, model.saveStatus == .saving { model.saveStatus = nil }
       return
     }
-    QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: false), to: queued)
-    // The base then has the switches this save carried.
-    let advance: @MainActor () -> Void = {
-      base.wrappedValue = merge(kind: kind, saved: base.wrappedValue, draft: sent, base: from, typed: false)
-    }
+    // Whether the switches go with the typed fields they need is settled now: the saves behind this one are
+    // compared with what it leaves the page as.
+    var full = false
+    if case .fullDraft = plan { full = true }
+    QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: full), to: queued)
     model.launchShown({
-      var rest: (IOSTunnelSettings) -> IOSTunnelSettings = { $0 }
+      var next: IOSTunnelSettings?
       switch switchSavePlan(kind: kind, saved: model.settings, draft: sent, base: from) {
-      case .switchesOnly(let next):
-        try await model.saveSettings(next)
-        advance()
-      case .fullDraft(let next):
-        try await model.saveSettings(next)
-        let was = base.wrappedValue
-        rest = { rebased($0, kind: kind, next: next, sent: sent, base: was) }
-        value.wrappedValue = rest(value.wrappedValue); base.wrappedValue = next
+      case .switchesOnly(let switches): next = switches
+      case .fullDraft(let draft) where full: next = draft
       // A save ahead of this one saved the same switches.
-      case nil: advance()
-      case .waitForEdit: break
+      case nil: next = model.settings
+      // Not savable the way this save joined the queue: the switches stay in the draft.
+      case .fullDraft, .waitForEdit: break
       }
-      QueuedSaves.end(queued, rest: rest)
+      guard let next else { QueuedSaves.end(queued); return }
+      try await model.saveSettings(next)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
     }, failed: {
       value.wrappedValue = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
     })
@@ -807,7 +818,7 @@ struct RecoveryEditor: View {
   @State private var status1: Int
   @State private var body1: String
   private let initialTargets: [AutomationConfiguration.Target]
-  private struct PlanEdits: Equatable {
+  struct PlanEdits: Equatable {
     var backups: [String]
     var fastest: Bool
     var ownAddress: Bool
@@ -815,7 +826,7 @@ struct RecoveryEditor: View {
     var status1: Int
     var body1: String
   }
-  private struct Edits: Equatable {
+  struct Edits: Equatable {
     var enabled: Bool
     var plan: PlanEdits
   }
@@ -827,7 +838,10 @@ struct RecoveryEditor: View {
   }
   // What the page opened with, moved along by each save: leaving saves only when the page differs from it.
   @State private var opened: Edits?
-  private var dirty: Bool { opened != nil && edits != opened }
+  @State private var queued: QueuedSaves<Edits>?
+  private var dirty: Bool { opened != nil && edits != Self.ahead(opened, queued) }
+  /// What the page is compared with: what its last save in the command queue leaves it as, or what it opened with.
+  static func ahead(_ opened: Edits?, _ queued: QueuedSaves<Edits>?) -> Edits? { queued?.page ?? opened }
   private var draftEdited: Bool { opened.map { edits.plan != $0.plan } ?? false }
   private var valid: Bool { (try? model.validatePreferences(updated)) != nil }
   private var typedTarget: AutomationConfiguration.Target {
@@ -863,17 +877,32 @@ struct RecoveryEditor: View {
   }
   /// `stay` is the switch saving itself with the page as it stands: the page stays open, and a refused switch goes back.
   private func save(leaving: Bool, stay: Bool = false) {
-    let automation = updated.automation, sent = edits
+    Self.save(model, automation: updated.automation, sent: edits, value: $value, opened: $opened, queued: $queued, putBack: stay || leaving) {
+      if !leaving && !stay { dismiss() }
+    }
+  }
+  /// Saves the page, `sent`, as `automation`. `putBack`: a refused switch goes back. Nobody sees the save of a page
+  /// being left refused, and the switch would save itself again on return.
+  static func save(_ model: IOSAppModel, automation: AutomationConfiguration, sent: Edits, value: Binding<AutomationConfiguration>,
+                   opened: Binding<Edits?>, queued: Binding<QueuedSaves<Edits>?>, putBack: Bool, done: @escaping @MainActor () -> Void = {}) {
+    QueuedSaves.add(sent, to: queued)
     model.launchShown({
       // Over the preferences saved when this save's turn comes: a pin or a list order saved while it waited stays.
       var next = model.preferences; next.automation = automation
       try model.savePreferences(next)
-      value = automation
-      opened = sent
-      if !leaving && !stay { dismiss() }
+      // A switch flipped since the save was asked for stays as flipped: the page has it to save.
+      let enabled = value.wrappedValue.enabled
+      value.wrappedValue = automation
+      if enabled != sent.enabled { value.wrappedValue.enabled = enabled }
+      opened.wrappedValue = sent
+      QueuedSaves.end(queued)
+      done()
     }, failed: {
-      // Nobody sees the save of a page being left refused, and the switch would save itself again on return.
-      if stay || leaving, let opened { value.enabled = Self.refusedSwitch(value.enabled, sent: sent.enabled, opened: opened.enabled) }
+      QueuedSaves.end(queued)
+      // A save of the page behind this one carries the whole page again: the switch goes back after the last one.
+      if putBack, queued.wrappedValue == nil, let was = opened.wrappedValue {
+        value.wrappedValue.enabled = refusedSwitch(value.wrappedValue.enabled, sent: sent.enabled, opened: was.enabled)
+      }
     })
   }
   /// The switch after a refused save: as the page opened with it, unless it was flipped again since.
@@ -1003,7 +1032,7 @@ struct RecoveryEditor: View {
     .onAppear { if opened == nil { opened = edits } }
     .task(id: value.enabled) {
       // Recovery turned on before its servers are chosen cannot be saved yet: the switch then waits with the rest of the page.
-      guard let opened, value.enabled != opened.enabled, valid else { return }
+      guard let ahead = Self.ahead(opened, queued), value.enabled != ahead.enabled, valid else { return }
       model.saveStatus = .saving
       try? await Task.sleep(for: autoApplyDelay)
       guard !Task.isCancelled else { return }
