@@ -71,7 +71,12 @@ struct PreferencesEditor: View {
   private var valid: Bool { (try? model.validatePreferences(updatedPreferences)) != nil }
   private func save(leaving: Bool) {
     let next = updatedPreferences, sent = value
-    model.launchShown { try model.savePreferences(next); base = sent; if !inline && !leaving { dismiss() } }
+    model.launchShown {
+      try model.savePreferences(next)
+      if value == sent { value = next }
+      base = next
+      if !inline && !leaving { dismiss() }
+    }
   }
   var body: some View {
     AppForm {
@@ -132,10 +137,13 @@ struct PreferencesEditor: View {
         if value.probeMode == "proxy" {
           Section("HTTP request") {
             Picker("HTTP method", selection: $value.probeMethod) { Text("Proxy GET").tag("GET"); Text("Proxy HEAD").tag("HEAD") }
+              .onChange(of: value.probeMethod) { _, method in if method == "HEAD" { value.probeExpectedBody = "" } }
             Picker("Test mode", selection: $value.probeVariant) { Text("Default").tag("default"); Text("Double").tag("double"); Text("Keep-alive").tag("keepalive") }
             InlineField(title: "Test URL", prompt: "https://", text: $value.probeURL).keyboardType(.URL)
             NumberField(title: "Expected status", value: $value.probeExpectedStatus)
-            InlineField(title: "Expected response body", prompt: "Any", text: $value.probeExpectedBody)
+            InlineField(title: "Expected response body", prompt: value.probeMethod == "HEAD" ? "Not used" : "Any", text: $value.probeExpectedBody)
+              .disabled(value.probeMethod == "HEAD")
+              .opacity(value.probeMethod == "HEAD" ? 0.45 : 1)
           }.textInputAutocapitalization(.never).autocorrectionDisabled()
         }
         Section { AppActionRow("Open server list", systemImage: "list.bullet") { model.selectedTab = 0 } }
@@ -156,7 +164,31 @@ struct PreferencesEditor: View {
     }
   }
   private var updatedPreferences: IOSPreferences {
-    var next = model.preferences
+    Self.merge(kind: kind, saved: model.preferences, draft: value, base: base)
+  }
+
+  /// Whether the HTTP request fields of a proxy server test can be saved together.
+  static func validProxyProbe(_ preferences: IOSPreferences) -> Bool {
+    ["GET", "HEAD"].contains(preferences.probeMethod) &&
+      (preferences.probeMethod != "HEAD" || preferences.probeExpectedBody.isEmpty) &&
+      (try? AutomationConfiguration.Target(
+        id: "manual",
+        url: preferences.probeURL,
+        expectedStatus: preferences.probeExpectedStatus,
+        expectedBody: preferences.probeExpectedBody
+      ).validate()) != nil
+  }
+
+  /// The saved preferences with the fields edited on this page carried over.
+  /// When Server tests switches away from Proxy, invalid hidden HTTP fields keep their saved valid values
+  /// so leaving the page is never locked.
+  static func merge(
+    kind: Kind,
+    saved: IOSPreferences,
+    draft value: IOSPreferences,
+    base: IOSPreferences
+  ) -> IOSPreferences {
+    var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSPreferences, Value>) { carry(key, from: value, since: base, to: &next) }
     switch kind {
     case .general:
@@ -164,8 +196,16 @@ struct PreferencesEditor: View {
     case .appearance:
       take(\.theme); take(\.accent)
     case .tests:
-      take(\.probeMode); take(\.probeTimeout); take(\.probeURL); take(\.probeMethod); take(\.probeVariant)
-      take(\.probeExpectedStatus); take(\.probeExpectedBody)
+      take(\.probeMode); take(\.probeTimeout)
+      var withHTTP = next
+      carry(\.probeURL, from: value, since: base, to: &withHTTP)
+      carry(\.probeMethod, from: value, since: base, to: &withHTTP)
+      carry(\.probeVariant, from: value, since: base, to: &withHTTP)
+      carry(\.probeExpectedStatus, from: value, since: base, to: &withHTTP)
+      carry(\.probeExpectedBody, from: value, since: base, to: &withHTTP)
+      if next.probeMode == "proxy" || validProxyProbe(withHTTP) {
+        next = withHTTP
+      }
     }
     return next
   }
@@ -189,7 +229,12 @@ struct ConnectionEditor: View {
   @State private var editingDNS: RoutingProfile?
   @State private var advancedRoutesOpen = false
   init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
-  private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] {
+  enum SwitchSavePlan: Equatable {
+    case switchesOnly(IOSTunnelSettings)
+    case fullDraft(IOSTunnelSettings)
+    case waitForEdit
+  }
+  static func switches(for kind: Kind) -> [WritableKeyPath<IOSTunnelSettings, Bool>] {
     switch kind {
     case .connection: [\.httpInboundEnabled, \.inboundAuthEnabled, \.allowLAN]
     case .dns: [\.resolveServer]
@@ -197,42 +242,108 @@ struct ConnectionEditor: View {
     case .advanced: [\.fragmentationEnabled, \.muxEnabled, \.sniffingEnabled, \.monitoringEnabled]
     }
   }
+  private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] { Self.switches(for: kind) }
   private var flipped: [Bool?] { switches.map { Optional(value[keyPath: $0]) } + [value.recordDiagnostics, value.hideVPNIcon] }
   /// The saved settings with the switches flipped here and, with `typed`, what was typed or picked here.
-  private func merged(typed: Bool) -> IOSTunnelSettings {
-    var next = model.settings
+  /// Hidden fields of a turned-off feature keep their saved valid values when the hidden draft is invalid,
+  /// so turning a feature off never locks leaving the page.
+  static func merge(
+    kind: Kind,
+    saved: IOSTunnelSettings,
+    draft value: IOSTunnelSettings,
+    base: IOSTunnelSettings,
+    typed: Bool
+  ) -> IOSTunnelSettings {
+    var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSTunnelSettings, Value>) { carry(key, from: value, since: base, to: &next) }
-    switches.forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon)
+    switches(for: kind).forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon)
     guard typed else { return next }
     switch kind {
-    case .connection: take(\.profilePreferredIP); take(\.preferredIP); take(\.socksPort); take(\.httpPort)
+    case .connection:
+      take(\.profilePreferredIP); take(\.preferredIP); take(\.socksPort)
+      if next.httpInboundEnabled || (1...65535).contains(value.httpPort) { take(\.httpPort) }
     case .dns: take(\.profileDNSMode)
-    case .routes: take(\.includedRoutes); take(\.excludedRoutes)
+    case .routes:
+      take(\.includedRoutes); take(\.excludedRoutes)
+      if next.includeAllNetworks || next.includedRoutes.contains(where: { $0.hasSuffix("/0") }) {
+        next.enforceRoutes = false
+      }
     case .advanced:
-      take(\.fragmentPackets); take(\.fragmentLength); take(\.fragmentInterval); take(\.tlsFingerprint)
+      if next.fragmentationEnabled || IOSTunnelSettings.validFragmentPackets(value.fragmentPackets) { take(\.fragmentPackets) }
+      if next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentLength, low: 1, high: 65535) { take(\.fragmentLength) }
+      if next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentInterval, low: 0, high: 1000) { take(\.fragmentInterval) }
+      take(\.tlsFingerprint)
       take(\.idleTimeoutSeconds); take(\.tcpMaxConnections); take(\.udpMaxConnections)
     }
     return next
+  }
+  /// Decides what the switch auto-save should commit, or `nil` when no switch changed relative to `saved`.
+  static func switchSavePlan(
+    kind: Kind,
+    saved: IOSTunnelSettings,
+    draft value: IOSTunnelSettings,
+    base: IOSTunnelSettings
+  ) -> SwitchSavePlan? {
+    let onlySwitches = merge(kind: kind, saved: saved, draft: value, base: base, typed: false)
+    guard onlySwitches != saved else { return nil }
+    if (try? onlySwitches.validate()) != nil { return .switchesOnly(onlySwitches) }
+    let full = merge(kind: kind, saved: saved, draft: value, base: base, typed: true)
+    let keepsFlips = switches(for: kind).allSatisfy { full[keyPath: $0] == onlySwitches[keyPath: $0] }
+    if keepsFlips, (try? full.validate()) != nil { return .fullDraft(full) }
+    return .waitForEdit
+  }
+  private func merged(typed: Bool) -> IOSTunnelSettings {
+    Self.merge(kind: kind, saved: model.settings, draft: value, base: base, typed: typed)
   }
   private var dirty: Bool { merged(typed: true) != model.settings }
   private var valid: Bool { (try? merged(typed: true).validate()) != nil }
   private func save(leaving: Bool) {
     let next = merged(typed: true), sent = value
-    model.launchShown { try await model.saveSettings(next); base = sent; if !inline && !leaving { dismiss() } }
-  }
-  /// The flipped switches alone, once they have been left alone for the pause; a refused one goes back.
-  private func saveSwitches() {
-    let next = merged(typed: false), sent = value
-    model.launchShown({
+    model.launchShown {
       try await model.saveSettings(next)
-      for key in switches { base[keyPath: key] = sent[keyPath: key] }
-      base.recordDiagnostics = sent.recordDiagnostics
-      base.hideVPNIcon = sent.hideVPNIcon
-    }, failed: {
+      if value == sent {
+        value = next
+      } else if kind == .routes && next.enforceRoutes != sent.enforceRoutes {
+        value.enforceRoutes = next.enforceRoutes
+      }
+      base = next
+      if !inline && !leaving { dismiss() }
+    }
+  }
+  /// The flipped switches once they have been left alone for the pause. If the switches alone conflict with an
+  /// unedited companion field (e.g. HTTP port matching SOCKS port, or default /0 routes), save the full valid draft
+  /// when the user already fixed it, or wait for the user to finish editing instead of snapping the switch back off.
+  private func saveSwitches() {
+    guard let plan = Self.switchSavePlan(kind: kind, saved: model.settings, draft: value, base: base) else {
+      if model.saveStatus == .saving { model.saveStatus = nil }
+      return
+    }
+    let sent = value
+    let revertSwitches: @MainActor () -> Void = {
       for key in switches where value[keyPath: key] == sent[keyPath: key] { value[keyPath: key] = base[keyPath: key] }
       if value.recordDiagnostics == sent.recordDiagnostics { value.recordDiagnostics = base.recordDiagnostics }
       if value.hideVPNIcon == sent.hideVPNIcon { value.hideVPNIcon = base.hideVPNIcon }
-    })
+    }
+    switch plan {
+    case .waitForEdit:
+      if model.saveStatus == .saving { model.saveStatus = nil }
+    case .switchesOnly(let next):
+      model.launchShown({
+        try await model.saveSettings(next)
+        for key in switches { base[keyPath: key] = sent[keyPath: key] }
+        base.recordDiagnostics = sent.recordDiagnostics
+        base.hideVPNIcon = sent.hideVPNIcon
+      }, failed: revertSwitches)
+    case .fullDraft(let next):
+      model.launchShown({
+        try await model.saveSettings(next)
+        if value == sent { value = next }
+        base = next
+      }, failed: revertSwitches)
+    }
+  }
+  private var enforceRoutesBlocked: Bool {
+    value.includeAllNetworks || value.includedRoutes.contains(where: { $0.hasSuffix("/0") })
   }
   // Its own builder keeps the body within what the type checker solves in time.
   @ViewBuilder private var routeSections: some View {
@@ -244,10 +355,12 @@ struct ConnectionEditor: View {
             .font(.footnote).foregroundStyle(AppPalette.secondary)
         }
       }
+      .onChange(of: value.includeAllNetworks) { _, on in if on { value.enforceRoutes = false } }
     }
     Section {
       DisclosureGroup("Advanced network routes", isExpanded: $advancedRoutesOpen) {
-        Toggle("Enforce tunnel routes", isOn: $value.enforceRoutes)
+        Toggle("Enforce tunnel routes", isOn: Binding(get: { enforceRoutesBlocked ? false : value.enforceRoutes }, set: { value.enforceRoutes = $0 }))
+          .disabled(enforceRoutesBlocked)
         Toggle("Hide VPN icon", isOn: Binding(get: { value.hideVPNIcon == true }, set: { value.hideVPNIcon = $0 ? true : nil }))
           .accessibilityIdentifier("hideVPNIcon")
         LinesEditor(title: "Included routes", text: Binding(get: { value.includedRoutes.joined(separator: "\n") }, set: { value.includedRoutes = lines($0) }))
@@ -299,9 +412,9 @@ struct ConnectionEditor: View {
         Section {
           Toggle("Fragmentation", isOn: $value.fragmentationEnabled)
           if value.fragmentationEnabled {
-            TextField("Packets (tlshello or range)", text: $value.fragmentPackets)
-            TextField("Length range", text: $value.fragmentLength)
-            TextField("Interval range (ms)", text: $value.fragmentInterval)
+            InlineField(title: "Packets", prompt: "tlshello or range", text: $value.fragmentPackets)
+            InlineField(title: "Length range", prompt: "100-200", text: $value.fragmentLength)
+            InlineField(title: "Interval range (ms)", prompt: "0-1", text: $value.fragmentInterval)
           }
           Toggle("Default VLESS mux", isOn: $value.muxEnabled)
           Picker("TLS fingerprint", selection: Binding(get: { value.tlsFingerprint ?? "server" }, set: { value.tlsFingerprint = $0 == "server" ? nil : $0 })) {
@@ -313,8 +426,8 @@ struct ConnectionEditor: View {
           Text("Which browser the connection looks like. Choose another if a network blocks it.")
         }.textInputAutocapitalization(.never).autocorrectionDisabled()
         Section {
-          Picker("Connection idle timeout (seconds)", selection: $value.idleTimeoutSeconds) {
-            ForEach(Array(Set([30, 60, 120, 300, 600, 1800, 3600, value.idleTimeoutSeconds])).sorted(), id: \.self) { Text("\($0)").tag($0) }
+          Picker("Idle timeout", selection: $value.idleTimeoutSeconds) {
+            ForEach(Array(Set([30, 60, 120, 300, 600, 1800, 3600, value.idleTimeoutSeconds])).sorted(), id: \.self) { Text("\($0) s").tag($0) }
           }
           Picker("TCP max connections", selection: $value.tcpMaxConnections) {
             ForEach(Array(Set([64, 128, 256, 512, 1024, 2048, 4096, value.tcpMaxConnections])).sorted(), id: \.self) { Text("\($0)").tag($0) }
@@ -337,7 +450,11 @@ struct ConnectionEditor: View {
     // Back on this page with nothing pending: show what is saved now.
     .onAppear { if !dirty { value = model.settings; base = value } }
     .task(id: flipped) {
-      guard merged(typed: false) != model.settings else { return }
+      guard let plan = Self.switchSavePlan(kind: kind, saved: model.settings, draft: value, base: base),
+            plan != .waitForEdit else {
+        if model.saveStatus == .saving { model.saveStatus = nil }
+        return
+      }
       model.saveStatus = .saving
       try? await Task.sleep(for: autoApplyDelay)
       guard !Task.isCancelled else { return }
@@ -624,9 +741,16 @@ struct RecoveryEditor: View {
   var body: some View {
     AppForm {
       Section {
-        Toggle("Restore the connection automatically", isOn: $value.enabled).accessibilityIdentifier("recoveryEnabled")
+        Toggle("Restore the connection automatically", isOn: $value.enabled)
+          .disabled(!value.enabled && model.selected == nil)
+          .accessibilityIdentifier("recoveryEnabled")
       } footer: {
-        if value.enabled {
+        if !value.enabled && model.selected == nil {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("Select a server on Home before turning on connection recovery.")
+            recoveryFooter
+          }
+        } else if value.enabled {
           Text("Stop always cancels it.")
         } else {
           VStack(alignment: .leading, spacing: 8) {
@@ -677,7 +801,13 @@ struct RecoveryEditor: View {
           if hasBackups {
             Text("If none works, Elarni stops and tells you").foregroundStyle(AppPalette.secondary)
           }
-        } header: { Text("If the connection drops") } footer: {
+        } header: {
+          HStack {
+            Text("If the connection drops")
+            Spacer()
+            if hasBackups { EditButton().textCase(nil) }
+          }
+        } footer: {
           if hasBackups {
             Text("Servers may come from any subscription. Choosing another server by hand makes it the primary and keeps these backups. When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.")
           }
@@ -715,7 +845,7 @@ struct RecoveryEditor: View {
         } header: { Text("How the connection is checked") } footer: { recoveryFooter }
       }
       if dirty && !valid { InvalidDraftNote() }
-    }.toolbar { ToolbarItem(placement: .topBarTrailing) { EditButton() } }
+    }
     .draftPage("Connection recovery", dirty: dirty, valid: valid, cancel: { opened = edits; dismiss() }) { leaving in save(leaving: leaving) }
     .onAppear { if opened == nil { opened = edits } }
     .task(id: value.enabled) {
@@ -739,6 +869,10 @@ struct RecoveryEditor: View {
     }
   }
   private func target(url: Binding<String>, status: Binding<Int>, body: Binding<String>) -> some View {
-    Group { TextField("HTTP or HTTPS URL", text: url).keyboardType(.URL); NumberField(title: "Expected status", value: status); TextField("Expected body (optional)", text: body, axis: .vertical) }.textInputAutocapitalization(.never).autocorrectionDisabled()
+    Group {
+      StackedField(title: "Test URL", prompt: "https://", text: url).keyboardType(.URL)
+      NumberField(title: "Expected status", value: status)
+      StackedField(title: "Expected response body", prompt: "Optional", text: body, axis: .vertical)
+    }.textInputAutocapitalization(.never).autocorrectionDisabled()
   }
 }

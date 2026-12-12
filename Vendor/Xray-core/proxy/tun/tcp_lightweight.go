@@ -32,8 +32,8 @@ const (
 	// tcpLargeWindow is the same for a tun that takes and gives segments that are larger than its MTU: those are
 	// few, and a way with a longer round trip, as a router has to what is behind it, is not held back by it
 	tcpLargeWindow = 1 << 20
-	// tcpWindowShift makes them fit the 16 bits of a window
-	tcpWindowShift = 5
+	// tcpWindowShift makes them fit the 16 bits of a window (up to 4 MiB - 64 B)
+	tcpWindowShift = 6
 	// tcpHeld is how many segments wait for one that was lost before them,
 	// and of how many parts what the system says it has is known
 	tcpHeld = 1024
@@ -172,8 +172,8 @@ type tcpConn struct {
 
 	sndUna, sndNxt uint32
 	sndWnd         uint32
-	// sndQueue is what was sent and is not acknowledged
-	sndQueue buf.MultiBuffer
+	// sndQueue is what was sent and is not acknowledged; sndBacking keeps its array for reuse when empty
+	sndQueue, sndBacking buf.MultiBuffer
 	// sndBase is the sequence number of the first byte of sndQueue
 	sndBase uint32
 	sndFin  bool
@@ -363,6 +363,13 @@ func (c *tcpConn) write(h, payload []byte) {
 	t := h[c.ipSize:]
 	binary.BigEndian.PutUint16(t[16:], transportChecksum(h[:c.ipSize], protoTCP, t, payload))
 	_ = c.stack.tun.WritePacket(h, payload)
+}
+
+// writeParts completes the headers h with the checksum of a multi-slice segment and writes it directly.
+func (c *tcpConn) writeParts(h []byte, parts [][]byte, size int) {
+	t := h[c.ipSize:]
+	binary.BigEndian.PutUint16(t[16:], transportChecksumParts(h[:c.ipSize], protoTCP, t, parts, size))
+	_ = c.stack.parts.WritePacketParts(h, parts)
 }
 
 // send writes a segment to the tun. c.mu is held
@@ -622,7 +629,7 @@ func (c *tcpConn) acknowledge(s segment) {
 	// Unless the way to the system is what holds it back: that takes what the acknowledgments say has left it,
 	// and what is sent as they come does not come to it all at once
 	limit := min(c.sndWnd, uint32(c.window))
-	enough := limit / 2
+	enough := min(limit/4, max(uint32(c.mss)*4, 32<<10))
 	if c.cwnd < limit {
 		enough = uint32(c.mss)
 	}
@@ -850,6 +857,9 @@ func (c *tcpConn) release() {
 		c.sndQueue = c.sndQueue[1:]
 		c.sndBase = end
 	}
+	if len(c.sndQueue) == 0 && c.sndBacking != nil {
+		c.sndQueue = c.sndBacking[:0]
+	}
 }
 
 // hold keeps a segment that is not the next one. c.mu is held
@@ -1070,7 +1080,7 @@ func (c *tcpConn) abort(err error) {
 	for _, b := range c.sndQueue[:len(c.sndQueue)-c.writing] {
 		b.Release()
 	}
-	c.sndQueue = nil
+	c.sndQueue, c.sndBacking = nil, nil
 	c.readable.Broadcast()
 	c.writable.Broadcast()
 	c.stack.remove(c)
@@ -1147,11 +1157,14 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	}
 	// what is written is in sndQueue until it is acknowledged, and is not released before all of it is sent
 	c.sndQueue = append(c.sndQueue, mb...)
+	if cap(c.sndQueue) <= 256 && cap(c.sndQueue) > cap(c.sndBacking) {
+		c.sndBacking = c.sndQueue[:0]
+	}
 	c.writing = len(mb)
-	// a segment is one part of a Buffer, or as much as there is to send if the tun splits it by itself
+	// a segment is one part of a Buffer, or several parts if the tun writes or splits multi-slice payloads
 	var room [tcpParts][]byte
 	parts := room[:0:1]
-	if c.stack.segmenter != nil {
+	if c.stack.segmenter != nil || c.stack.parts != nil {
 		parts = room[:0]
 	}
 	for end := c.sndNxt + size; c.sndNxt != end; {
@@ -1200,6 +1213,8 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			t := h[c.ipSize:]
 			binary.BigEndian.PutUint16(t[16:], ^checksum(pseudoSum(h[:c.ipSize], protoTCP, len(t)+n)))
 			_ = s.WriteSegment(h, p, c.mss)
+		} else if c.stack.parts != nil && len(p) > 1 {
+			c.writeParts(h, p, n)
 		} else {
 			c.write(h, p[0])
 		}

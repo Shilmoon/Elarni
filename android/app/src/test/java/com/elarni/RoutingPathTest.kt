@@ -323,6 +323,36 @@ class RoutingPathTest {
         assertTrue("Until the check comes, the step is unknown", find("example.org")!!.let { it.pending && it.step == null })
     }
 
+    // The Apps step's lanes, as the desktop's appLanes sorts them (test/routing_overview_test.dart).
+    @Test fun theAppsStepSortsTheListedAppsIntoLanesByTarget() {
+        fun lanes(apps: PathApps) = apps.lanes().map { Triple(it.target, it.apps, it.others) }
+        // Only selected: apps without a target follow the rules first, then each own target by its first app, the apps outside the list last.
+        val only = PathApps(true, "proxyOnly", listOf("a", "b", "c", "d", "e"), mapOf("b" to "node:de", "c" to "direct", "d" to "block", "e" to "node:de"))
+        assertEquals(listOf(Triple("routing", listOf("a"), false), Triple("node:de", listOf("b", "e"), false), Triple("block", listOf("d"), false),
+            Triple("direct", listOf("c"), true)), lanes(only))
+        // Bypass selected: direct is the list's own target and the apps outside it follow the rules.
+        assertEquals(listOf(Triple("direct", listOf(iterm), false), Triple("node:de", listOf(discord), false), Triple("routing", listOf(telegram), true)), lanes(apps))
+        // An empty default lane is left out; the others' lane is always there and last, empty of listed apps.
+        assertEquals(listOf(Triple("proxy:socks5://127.0.0.1:1080", listOf("a"), false), Triple("direct", emptyList<String>(), true)),
+            lanes(PathApps(true, "proxyOnly", listOf("a"), mapOf("a" to "proxy:socks5://127.0.0.1:1080"))))
+        assertEquals(listOf(Triple("block", listOf(iterm), false), Triple("routing", emptyList<String>(), true)),
+            lanes(PathApps(true, "bypass", listOf(iterm), mapOf(iterm to "block"))))
+        // An empty target is the list's default.
+        assertEquals(listOf(Triple("direct", listOf(iterm), false), Triple("routing", emptyList<String>(), true)),
+            lanes(PathApps(true, "bypass", listOf(iterm), mapOf(iterm to ""))))
+    }
+
+    // The row after step 2: which listed apps go on to the rules, and which leave the path there.
+    @Test fun theForkSplitsTheListedAppsByWhetherTheyFollowTheRules() {
+        assertEquals(listOf(telegram), apps.followers); assertEquals(listOf(iterm, discord), apps.leavers)
+        val only = PathApps(true, "proxyOnly", listOf("a", "b", "c"), mapOf("b" to "node:de", "c" to "direct"))
+        assertEquals(listOf("a"), only.followers); assertEquals(listOf("b", "c"), only.leavers)
+        val own = only.copy(targets = mapOf("a" to "block", "b" to "node:de", "c" to "direct"))
+        assertTrue(own.followers.isEmpty()); assertEquals(listOf("a", "b", "c"), own.leavers)
+        val all = apps.copy(targets = mapOf(iterm to "routing", telegram to "routing", discord to "routing"))
+        assertEquals(listOf(iterm, telegram, discord), all.followers); assertTrue(all.leavers.isEmpty())
+    }
+
     @Test fun aRuleIsNamedByItsValueOrNameButNeverInverted() {
         assertEquals(PathNamed(PathAction.Proxy, "geosite:youtube"), named("youtube"))
         // By the rule's own value without its prefix: "google" is in geosite:google@cn, checked first.

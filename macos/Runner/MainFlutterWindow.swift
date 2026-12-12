@@ -9,6 +9,9 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
   private var tunnelChannel: TunnelMethodChannel?
   private var desktopChannel: FlutterMethodChannel?
   private var statusItem: NSStatusItem?
+  private var statusItemVisibility: NSKeyValueObservation?
+  /// Set in Settings: a closed window takes Elarni out of the Dock until the window opens again.
+  static let hideDockWhenClosedKey = "hideDockWhenClosed"
   private let statusLabel = NSMenuItem(title: "Elarni", action: nil, keyEquivalent: "")
   private let connectItem = NSMenuItem(title: String(localized: "Connect"), action: #selector(desktopConnect), keyEquivalent: "")
   private let disconnectItem = NSMenuItem(title: String(localized: "Disconnect"), action: #selector(desktopDisconnect), keyEquivalent: "")
@@ -133,6 +136,12 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     let quit = NSMenuItem(title: String(localized: "Quit Elarni"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     quit.target = NSApp; menu.addItem(quit)
     item.menu = menu
+    // A Cmd-drag out of the menu bar removes the icon and Settings brings it back; the system keeps
+    // the choice across launches.
+    item.behavior = .removalAllowed
+    statusItemVisibility = item.observe(\.isVisible) { [weak self] _, _ in
+      DispatchQueue.main.async { self?.appPresenceChanged() }
+    }
     installDesktopChannel(messenger: messenger)
   }
 
@@ -192,6 +201,14 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         self.connectItem.isEnabled = arguments["canConnect"] as? Bool == true
         self.disconnectItem.isEnabled = arguments["canDisconnect"] as? Bool == true
         result(nil)
+      case "getAppPresence":
+        result(self.appPresence())
+      case "setAppPresence":
+        if let shown = arguments["menuBarIcon"] as? Bool { self.statusItem?.isVisible = shown }
+        if let hide = arguments["hideDockWhenClosed"] as? Bool {
+          UserDefaults.standard.set(hide, forKey: Self.hideDockWhenClosedKey)
+        }
+        result(self.appPresence())
       case "requestNotifications":
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { allowed, _ in
           DispatchQueue.main.async { result(allowed) }
@@ -217,7 +234,38 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     }
   }
 
-  @objc private func desktopShow() {
+  private func appPresence() -> [String: Bool] {
+    ["menuBarIcon": statusItem?.isVisible == true,
+     "hideDockWhenClosed": UserDefaults.standard.bool(forKey: Self.hideDockWhenClosedKey)]
+  }
+
+  private func appPresenceChanged() {
+    desktopChannel?.invokeMethod("appPresence", arguments: appPresence())
+  }
+
+  // A close only hides the window. With the Settings choice on, Elarni leaves the Dock too and runs on
+  // in the menu bar.
+  override func close() {
+    super.close()
+    if NSApp.activationPolicy() == .regular, UserDefaults.standard.bool(forKey: Self.hideDockWhenClosedKey) {
+      NSApp.setActivationPolicy(.accessory)
+    }
+  }
+
+  // Any way the window comes back brings the Dock icon and the app menu back with it, such as a link
+  // that asks for confirmation.
+  override func becomeKey() {
+    super.becomeKey()
+    returnToDock()
+  }
+
+  private func returnToDock() {
+    if NSApp.activationPolicy() == .accessory { NSApp.setActivationPolicy(.regular) }
+  }
+
+  // The Dock icon comes back before the app activates, so the app menu shows at once.
+  @objc func desktopShow() {
+    returnToDock()
     deminiaturize(nil); makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
   }
 

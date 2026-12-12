@@ -141,6 +141,7 @@ struct HomeView: View {
   @State private var details: ServerNode?
   @State private var share: SharedText?
   @State private var list = ServerListCache()
+  @State private var confirmingReset = false
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   // Compact, so servers show on the first screen; Troubleshooting and recovery live in Settings.
   var body: some View {
@@ -161,10 +162,28 @@ struct HomeView: View {
         .refreshable { await model.refreshAll() }
         .sheet(item: $details) { node in NavigationStack { ServerDetailView(nodeID: node.id) } }
         .sheet(item: $share) { ShareView(item: $0) }
+        .resetStorageDialog(isPresented: $confirmingReset, model: model)
     }
   }
   @ViewBuilder private func connectionSections(scroll: ScrollViewProxy) -> some View {
         connectionSection(scroll: scroll)
+        if !model.loaded, let failure = model.storageFailure {
+          Section {
+            VStack(alignment: .leading, spacing: 6) {
+              Label(failure.resettable ? String(localized: "Saved data can no longer be read") : String(localized: "Saved data is unavailable"),
+                    systemImage: "exclamationmark.triangle.fill")
+                .font(.headline).foregroundStyle(AppPalette.warning)
+              Text(failure.resettable
+                ? String(localized: "Reset Elarni to keep the unreadable file under a new name and start empty, or open Settings › Backup and repair.")
+                : String(localized: "Elarni could not read its saved data on this device. Reopen the app or check available storage, then try again."))
+                .font(.footnote).foregroundStyle(AppPalette.secondary)
+            }.padding(.vertical, 2)
+            if model.storageResettable {
+              AppActionRow("Reset Elarni", systemImage: "arrow.counterclockwise", role: .destructive) { confirmingReset = true }
+                .disabled(model.busy).accessibilityIdentifier("resetStorageBanner")
+            }
+          }
+        }
         if let notice = model.notice { Section { Text(notice); AppActionRow("Dismiss", systemImage: "xmark.circle") { model.notice = nil } } }
         if model.settings.monitoringEnabled && model.vpn.connected { TrafficSection() }
 #if ELARNI_RECORDING
@@ -253,8 +272,12 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 8) {
           // The filters take the place of a "Servers" title, which VoiceOver still reads.
           HStack(spacing: 8) {
-            if dynamicTypeSize.isAccessibilitySize { serverFilter.pickerStyle(.menu); Spacer() }
-            else { serverFilter.pickerStyle(.segmented) }
+            if dynamicTypeSize.isAccessibilitySize {
+              serverFilter.pickerStyle(.menu).disabled(model.nodes.isEmpty).opacity(model.nodes.isEmpty ? 0.45 : 1)
+              Spacer()
+            } else {
+              serverFilter.pickerStyle(.segmented).disabled(model.nodes.isEmpty).opacity(model.nodes.isEmpty ? 0.45 : 1)
+            }
             Button { model.testServers(shown) } label: {
               Image(systemName: "waveform.path.ecg").frame(width: 44, height: 44)
             }.buttonStyle(.plain).accessibilityLabel("Test visible servers").disabled(model.busy || shown.isEmpty)
@@ -477,6 +500,7 @@ struct ServerRow: View {
 struct ServerDetailView: View {
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.openURL) private var openURL
   let nodeID: String
   @State private var share: SharedText?
   @State private var config: LoadedConfig?
@@ -497,7 +521,9 @@ struct ServerDetailView: View {
       if let node = model.nodes.first(where: { $0.id == nodeID }) {
         Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transport); LabeledContent("Security", value: Self.securityLabel(node.security)) }
         Section {
-          Picker("IP type", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }
+          if node.format != "telegram" {
+            Picker("IP type", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }
+          }
           Toggle("Favorite", isOn: Binding(get: { node.favorite }, set: { _ in model.launch { try model.setFavorite(node) } }))
           if let date = node.lastSuccess { LabeledContent(node.successCurrent ? String(localized: "Last successful test") : String(localized: "Success with older settings")) { Text(date, style: .relative) } }
         }
@@ -524,9 +550,15 @@ struct ServerDetailView: View {
           }
         }
         Section {
-          AppActionRow("Use server", systemImage: "checkmark.circle") { model.launch { try await model.select(node); dismiss() } }
-          AppActionRow("Test server", systemImage: "waveform.path.ecg") { model.testServers([node]) }
-          if node.format != "telegram" { AppActionRow("Check exit", systemImage: "globe") { model.checkExit(node) } }
+          if node.format == "telegram" {
+            AppActionRow("Open in Telegram", systemImage: "paperplane") {
+              do { openURL(try model.telegramURL(node)) } catch { model.show(error) }
+            }
+          } else {
+            AppActionRow("Use server", systemImage: "checkmark.circle") { model.launch { try await model.select(node); dismiss() } }
+            AppActionRow("Test server", systemImage: "waveform.path.ecg") { model.testServers([node]) }
+            AppActionRow("Check exit", systemImage: "globe") { model.checkExit(node) }
+          }
           AppActionRow("Share", systemImage: "square.and.arrow.up") { do { share = SharedText(title: node.name, text: try model.share(id: node.id, subscription: false)) } catch { model.show(error) } }
           // Refused where sharing is: a provider that hides its servers, or one not refreshed since it could say so.
           if node.format == "xrayProfile" {
@@ -539,6 +571,8 @@ struct ServerDetailView: View {
             AppActionRow(local ? String(localized: "Delete server") : String(localized: "Hide server"), systemImage: local ? "trash" : "eye.slash", role: .destructive) { deleting = true }
           }
         }.disabled(model.busy)
+      } else {
+        AppEmptyState(title: "Server unavailable", systemImage: "server.rack", message: "This server is no longer in your list.")
       }
     }
     .alert("Rename server", isPresented: $renaming) {
@@ -569,8 +603,10 @@ struct ServerConfigView: View {
   let nodeID: String
   let original: String
   @State private var text: String
+  @State private var discarding = false
   init(nodeID: String, original: String) { self.nodeID = nodeID; self.original = original; _text = State(initialValue: original) }
   private var node: ServerNode? { model.nodes.first { $0.id == nodeID } }
+  private var dirty: Bool { text != original }
   // A local group has no refresh to replace the edit.
   private var footer: String {
     let rule = String(localized: "The configuration must be one Xray server.")
@@ -588,12 +624,19 @@ struct ServerConfigView: View {
       }.padding().background(AppPalette.inset)
         .navigationTitle("Configuration").navigationBarTitleDisplayMode(.inline)
         .toolbar {
-          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { if dirty { discarding = true } else { dismiss() } } }
           ToolbarItem(placement: .confirmationAction) {
             Button("Save") { if let node { model.launch { try await model.replaceNodeConfig(node, text: text); dismiss() } } }
-              .appConfirmButton().disabled(text == original || model.busy || node == nil).accessibilityIdentifier("server-config-save")
+              .appConfirmButton().disabled(!dirty || model.busy || node == nil).accessibilityIdentifier("server-config-save")
           }
-        }.interactiveDismissDisabled(model.busy).appErrors()
+        }
+        .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
+          Button("Discard", role: .destructive) { dismiss() }
+          Button("Cancel", role: .cancel) {}
+        } message: {
+          Text("Changes to \(node?.name ?? String(localized: "Configuration")) are not saved yet.")
+        }
+        .interactiveDismissDisabled(dirty || model.busy).appErrors()
     }
   }
 }

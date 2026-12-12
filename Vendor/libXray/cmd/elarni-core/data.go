@@ -15,11 +15,14 @@ import (
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/core"
 )
 
 func dataRequest(method string, payload json.RawMessage) (any, error, bool) {
 	switch method {
+	case "xrayVersion":
+		return map[string]string{"version": xray.XrayVersion()}, nil, true
 	case "validateConfig":
 		var request struct {
 			ConfigJSON string `json:"configJSON"`

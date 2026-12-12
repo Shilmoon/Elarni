@@ -139,4 +139,77 @@ class UiLabelsTest {
         assertEquals(listOf("vless", "ws", "tls"), protocolParts(node("vless", "ws", "tls")))
         assertEquals(listOf("tuic", "QUIC", "TLS"), protocolParts(node("tuic", "raw")))
     }
+
+    @Test fun errorMessageResSeparatesInvalidInputFromUnsupportedProfileAndMapsInvalidTarget() {
+        assertEquals(R.string.this_profile_could_not_be_imported, errorMessageRes("unsupported_profile"))
+        assertEquals(R.string.check_the_entered_value_and_try_again, errorMessageRes("invalid_input"))
+        assertNotEquals(errorMessageRes("unsupported_profile"), errorMessageRes("invalid_input"))
+        assertEquals(R.string.check_the_entered_host_or_address, errorMessageRes("invalid_target"))
+        assertEquals(R.string.this_approval_expired_or_the_catalog, errorMessageRes("approval_expired"))
+        assertNull(errorMessageRes("unknown_future_error"))
+    }
+
+    @Test fun nameValidationErrorResMapsBlankControlAndOversizedNames() {
+        assertEquals(R.string.enter_a_name, nameValidationErrorRes(""))
+        assertEquals(R.string.enter_a_name, nameValidationErrorRes("   "))
+        assertEquals(R.string.name_contains_invalid_characters, nameValidationErrorRes("Server\t1"))
+        assertEquals(R.string.name_too_long, nameValidationErrorRes("a".repeat(1025)))
+        assertNull(nameValidationErrorRes("My Server"))
+    }
+
+    @Test fun toggledRouteAssignmentUnassignsWhenAlreadyAssignedAndRoutingShownTracksSubscriptionId() {
+        assertEquals("", toggledRouteAssignment("route-1", "route-1"))
+        assertEquals("route-1", toggledRouteAssignment("route-2", "route-1"))
+        assertEquals("route-1", toggledRouteAssignment("", "route-1"))
+
+        val catalog = Catalog(obj(
+            "selectedNodeId" to "n1",
+            "subscriptions" to org.json.JSONArray(listOf(obj("id" to "s1", "name" to "Main", "nodes" to org.json.JSONArray(listOf(obj("id" to "n1", "name" to "DE")))))),
+            "profiles" to org.json.JSONArray(listOf(obj("id" to "r1", "name" to "Custom", "enabled" to true))),
+            "assignments" to obj("s1" to "r1"),
+        ))
+        val before = RoutingShown(catalog, "")
+        assertEquals("s1", before.subscriptionId)
+        assertEquals("r1", before.assignedId)
+        assertEquals("r1", before.shown?.string("id"))
+
+        catalog.assignRouting("s1", null)
+        val after = RoutingShown(catalog, "")
+        assertEquals("s1", after.subscriptionId)
+        assertNull(after.assignedId)
+        assertNull(after.shown)
+    }
+
+    @Test fun deviceIDCacheKeyTracksFormatLinksAndFetchAndRetriesTransientFailures() {
+        fun source(format: String = "json", jsonLink: String = "https://a.example/sub.json", fetch: Any? = 1000.0) = obj(
+            "url" to "https://a.example/sub", "format" to format, "deviceSalt" to "s1",
+            "links" to obj("source" to "https://a.example/sub", "json" to jsonLink),
+            "fetchOptions" to obj("httpHost" to "cdn.example"), "lastSuccessfulFetch" to fetch,
+        )
+        val base = deviceIDCacheKey("sub-1", "inst-1", source())
+        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(jsonLink = "https://b.example/sub.json")))
+        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(fetch = 2000.0)))
+        assertNotEquals(base, deviceIDCacheKey("sub-1", "inst-1", source(format = "source")))
+        assertEquals(base, deviceIDCacheKey("sub-1", "inst-1", source()))
+
+        val cache = DeviceIDCache()
+        var calls = 0
+        var failing = true
+        var current = "aaaa00001111"
+        fun resolve(key: DeviceIDCacheKey) = cache.resolve(key) {
+            calls++
+            if (failing) throw IllegalStateException("transient")
+            current
+        }
+        assertNull(resolve(base))
+        failing = false
+        assertEquals("aaaa00001111", resolve(base))
+        assertEquals(2, calls)
+        assertEquals("aaaa00001111", resolve(base))
+        assertEquals(2, calls)
+        current = "bbbb00002222"
+        val moved = deviceIDCacheKey("sub-1", "inst-1", source(jsonLink = "https://b.example/sub.json"))
+        assertEquals("bbbb00002222", resolve(moved))
+        assertEquals(3, calls)
+    }
 }

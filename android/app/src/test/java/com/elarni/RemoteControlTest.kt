@@ -175,6 +175,64 @@ class RemoteControlTest {
         assertEquals(MainActivity.ImportDestination.DIRECT, MainActivity.importDestination("import", confirm = false))
         assertEquals(MainActivity.ImportDestination.DIRECT, MainActivity.importDestination("qr", confirm = false))
         assertEquals(MainActivity.ImportDestination.RESTORE, MainActivity.importDestination("restore", confirm = false))
+        assertEquals(MainActivity.ImportDestination.PER_APP, MainActivity.importDestination("perApp", confirm = false))
+    }
+
+    @Test fun postImportTabStaysHomeOnDuplicateServerAndJumpsToRoutingOnlyOnRoutingChange() {
+        fun catalogWith(
+            nodeIds: List<String> = listOf("n1"),
+            routes: List<JSONObject> = listOf(obj("id" to "r1", "name" to "Rules", "enabled" to true, "edited" to false, "profile" to obj("Name" to "Rules", "GlobalProxy" to "true"))),
+            assignments: JSONObject = obj("s1" to "r1"),
+        ): Catalog = Catalog(obj(
+            "subscriptions" to JSONArray(listOf(obj(
+                "id" to "s1",
+                "name" to "Local profiles",
+                "nodes" to JSONArray(nodeIds.map { id -> obj("id" to id, "configurationRevision" to "rev-$id") }),
+            ))),
+            "profiles" to JSONArray(routes),
+            "assignments" to assignments,
+        ))
+
+        val base = catalogWith()
+        val beforeSources = MainActivity.sourcesSnapshot(base)
+        val beforeRouting = MainActivity.routingSnapshot(base)
+
+        // Re-importing a duplicate local server leaves both sources and routing unchanged -> stays on Home.
+        val duplicateServer = catalogWith()
+        assertEquals("home", MainActivity.postImportTab(beforeSources, MainActivity.sourcesSnapshot(duplicateServer), beforeRouting, MainActivity.routingSnapshot(duplicateServer)))
+
+        // Importing a new server changes sources -> goes to Home.
+        val addedServer = catalogWith(nodeIds = listOf("n1", "n2"))
+        assertEquals("home", MainActivity.postImportTab(beforeSources, MainActivity.sourcesSnapshot(addedServer), beforeRouting, MainActivity.routingSnapshot(addedServer)))
+
+        // Importing a subscription with a bundled routing profile changes both -> goes to Home.
+        val subWithRouting = catalogWith(
+            nodeIds = listOf("n1", "n2"),
+            routes = listOf(
+                obj("id" to "r1", "name" to "Rules", "enabled" to true, "edited" to false, "profile" to obj("Name" to "Rules", "GlobalProxy" to "true")),
+                obj("id" to "r2", "name" to "Provider", "enabled" to true, "edited" to false, "profile" to obj("Name" to "Provider", "GlobalProxy" to "true")),
+            ),
+        )
+        assertEquals("home", MainActivity.postImportTab(beforeSources, MainActivity.sourcesSnapshot(subWithRouting), beforeRouting, MainActivity.routingSnapshot(subWithRouting)))
+
+        // Importing a new standalone routing profile changes only routing -> goes to Routing.
+        val addedRouting = catalogWith(
+            routes = listOf(
+                obj("id" to "r1", "name" to "Rules", "enabled" to true, "edited" to false, "profile" to obj("Name" to "Rules", "GlobalProxy" to "true")),
+                obj("id" to "r2", "name" to "Work", "enabled" to true, "edited" to false, "profile" to obj("Name" to "Work", "GlobalProxy" to "false")),
+            ),
+        )
+        assertEquals("routing", MainActivity.postImportTab(beforeSources, MainActivity.sourcesSnapshot(addedRouting), beforeRouting, MainActivity.routingSnapshot(addedRouting)))
+
+        // Updating an existing routing profile's rules changes only routing -> goes to Routing.
+        val updatedRouting = catalogWith(
+            routes = listOf(obj("id" to "r1", "name" to "Rules", "enabled" to true, "edited" to false, "profile" to obj("Name" to "Rules", "GlobalProxy" to "false"))),
+        )
+        assertEquals("routing", MainActivity.postImportTab(beforeSources, MainActivity.sourcesSnapshot(updatedRouting), beforeRouting, MainActivity.routingSnapshot(updatedRouting)))
+
+        // Importing elarni://routing/off changes only assignments -> goes to Routing.
+        val routingOff = catalogWith(assignments = JSONObject())
+        assertEquals("routing", MainActivity.postImportTab(beforeSources, MainActivity.sourcesSnapshot(routingOff), beforeRouting, MainActivity.routingSnapshot(routingOff)))
     }
 
     @Test fun broadcastDispatchHandsOffDurablyBeforeFinishingWhenContended() = runBlocking {

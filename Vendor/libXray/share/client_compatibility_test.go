@@ -331,13 +331,24 @@ func TestClientJSONArraysRetainWholeProfiles(t *testing.T) {
 }
 
 func TestProviderDNSThatAsksTheSystemResolverIsReported(t *testing.T) {
-	// Xray answers "localhost", and a DNS block without servers, from the system resolver outside the tunnel.
+	// Xray answers "localhost" (including bracketed/whitespace/empty-fragment spellings
+	// normalized by net.ParseAddress and url.Parse), "+local" direct-dial schemes, and a DNS
+	// block without servers from outside the tunnel.
 	const outbounds = `"outbounds":[{"protocol":"vless","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}}]`
 	for dns, want := range map[string]bool{
-		`"dns":{"servers":["localhost","1.1.1.1"]},`:                                 true,
-		`"dns":{"servers":[{"address":"LocalHost","domains":["geosite:private"]}]},`: true,
-		`"dns":{"hosts":{"example.com":"192.0.2.1"}},`:                               true,
-		`"dns":{"servers":["1.1.1.1",{"address":"https://dns.example/dns-query"}]},`: false,
+		`"dns":{"servers":["localhost","1.1.1.1"]},`:                                   true,
+		`"dns":{"servers":["[localhost]","1.1.1.1"]},`:                                 true,
+		`"dns":{"servers":[" localhost ","1.1.1.1"]},`:                                 true,
+		`"dns":{"servers":["[ localhost# ]","1.1.1.1"]},`:                              true,
+		`"dns":{"servers":[{"address":"LocalHost","domains":["geosite:private"]}]},`:   true,
+		`"dns":{"servers":[{"address":"[localhost]","domains":["geosite:private"]}]},`: true,
+		`"dns":{"servers":[{"address":" localhost ","domains":["geosite:private"]}]},`: true,
+		`"dns":{"servers":["tcp+local://192.0.2.54"]},`:                                true,
+		`"dns":{"servers":["[https+local://dns.example/dns-query]"]},`:                 true,
+		`"dns":{"servers":[{"address":" https+local://dns.example/dns-query "}]},`:     true,
+		`"dns":{"hosts":{"example.com":"192.0.2.1"}},`:                                 true,
+		`"dns":{"servers":["1.1.1.1",{"address":"https://dns.example/dns-query"}]},`:   false,
+		`"dns":{"servers":["1.1.1.1",{"address":"tcp://192.0.2.55"}]},`:                false,
 		`"dns":null,`: false,
 		``:            false,
 	} {

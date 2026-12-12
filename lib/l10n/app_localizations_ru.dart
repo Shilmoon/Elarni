@@ -866,6 +866,62 @@ class AppLocalizationsRu extends AppLocalizations {
   String get perAppAllFollowRules => 'Все приложения следуют правилам ниже.';
 
   @override
+  String get routingByRules => 'По правилам';
+
+  @override
+  String get allOtherApps => 'Все остальные приложения';
+
+  @override
+  String routingForkOnly(int count, String apps) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Дальше идут только $apps.',
+      one: 'Дальше идёт только $apps.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String routingForkOnlyCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Дальше идут только $count приложений из списка.',
+      few: 'Дальше идут только $count приложения из списка.',
+      one: 'Дальше идёт только $count приложение из списка.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get routingForkOthersStop =>
+      'Остальные приложения до правил не доходят.';
+
+  @override
+  String get routingForkNone =>
+      'Дальше не идёт ни одно приложение: у каждого выбранного своя цель.';
+
+  @override
+  String routingForkExcept(String apps) {
+    return 'Дальше идут все приложения, кроме $apps.';
+  }
+
+  @override
+  String routingForkExceptCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Дальше идут все приложения, кроме $count выбранных.',
+      one: 'Дальше идут все приложения, кроме $count выбранного.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get routingForkAll => 'Дальше идут все приложения.';
+
+  @override
   String get routingNoServer =>
       'Выберите сервер, чтобы увидеть, какие правила он использует.';
 
@@ -932,6 +988,11 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String routingUseFor(String subscription) {
     return 'Использовать для «$subscription»';
+  }
+
+  @override
+  String routingStopUsingFor(String subscription) {
+    return 'Не использовать для «$subscription»';
   }
 
   @override
@@ -1571,6 +1632,24 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get perAppTargetGone =>
       'Сервер, через который направлено приложение, пропал из подписки. Выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String get perAppTargetChainedKept =>
+      'Сервер, через который направлено приложение, теперь подключается через другой сервер и не может быть целью приложения. Подключение работает с прежними настройками; выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String perAppTargetChainedKeptNamed(String apps) {
+    return '$apps в «Маршрутизации приложений»: сервер теперь подключается через другой сервер и не может быть целью приложения. Подключение работает с прежними настройками; выберите другой сервер в «Маршрутизации приложений».';
+  }
+
+  @override
+  String get perAppTargetChained =>
+      'Сервер, через который направлено приложение, теперь подключается через другой сервер и не может быть целью приложения. Выберите для этого приложения другой сервер в «Маршрутизации приложений».';
+
+  @override
+  String perAppTargetChainedNamed(String apps) {
+    return '$apps в «Маршрутизации приложений»: сервер теперь подключается через другой сервер и не может быть целью приложения. Выберите другой сервер в «Маршрутизации приложений».';
+  }
 
   @override
   String get perAppTargetUnresolved =>
@@ -2256,6 +2335,20 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get startHiddenInTray => 'Запускать свёрнутым в трей';
+
+  @override
+  String get showMenuBarIcon => 'Значок в строке меню';
+
+  @override
+  String get showMenuBarIconHelp =>
+      'Значок можно убрать и перетаскиванием из строки меню с зажатой клавишей Command (⌘). Включите, чтобы вернуть его.';
+
+  @override
+  String get hideDockWhenClosed => 'Убирать из Dock при закрытии окна';
+
+  @override
+  String get hideDockWhenClosedHelp =>
+      'Elarni продолжает работать в строке меню и возвращается в Dock, когда окно открывается. Если значок в строке меню тоже выключен, откройте Elarni снова из папки «Программы» или через Spotlight.';
 
   @override
   String get windowsWifiLocationHelp =>
@@ -3744,8 +3837,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Задайте учётные данные для подключений SOCKS5 и HTTP.';
 
   @override
+  String get copyUsername => 'Копировать логин';
+
+  @override
+  String get copyPassword => 'Копировать пароль';
+
+  @override
   String get proxyCredentialsStored =>
-      'Хранятся в защищённом хранилище вашей учётной записи. Сохранённые учётные данные никогда не показываются.';
+      'Хранятся в защищённом хранилище вашей учётной записи. Сохранение заменит текущие данные.';
 
   @override
   String get useValidRanges =>
@@ -4521,6 +4620,9 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String get changeManagedOrder => 'Изменён порядок загружаемых списков';
+
+  @override
   String changeFallback(String choice) {
     return 'Всё остальное: $choice';
   }
@@ -4770,4 +4872,14 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get clearCheck => 'Очистить';
+
+  @override
+  String get noMatchingLists => 'Подходящих списков нет.';
+
+  @override
+  String get recoverySelectServerFirst => 'Сначала выберите сервер.';
+
+  @override
+  String get autoUpdateNeedsFeed =>
+      'Укажите адрес ленты обновлений выше, чтобы включить автообновление.';
 }

@@ -2570,6 +2570,221 @@ for line in sys.stdin:
     expect((await backend.control.tunnelSettings()).toMap(), before.toMap());
   });
 
+  // A refresh that turns a per-app server into a chained server publishes
+  // without rolling back, keeps the running tunnel while connected, emits its
+  // notice, and refuses subsequent edits or connects naming the app.
+  test('a refresh that chains a per-app server publishes while disconnected and connected, keeps the tunnel, and notices', () async {
+    final port = Uri.parse(profile).port;
+    CatalogMap serverJson(String remarks, String id, {bool chained = false}) => {
+      'remarks': remarks,
+      'outbounds': [
+        {
+          'tag': 'proxy', 'protocol': 'vless',
+          'settings': {'vnext': [{'address': '127.0.0.1', 'port': port, 'users': [{'id': id, 'encryption': 'none'}]}]},
+          if (chained) 'streamSettings': {'sockopt': {'dialerProxy': 'hop'}},
+        },
+        if (chained) {'tag': 'hop', 'protocol': 'freedom'},
+      ],
+    };
+    var chained = false, dropOther = false;
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => feed.close(force: true));
+    feed.listen((request) async {
+      request.response.write(jsonEncode([
+        serverJson('Fixture', userID),
+        serverJson('Pinned', '00000000-0000-4000-8000-000000000002', chained: chained),
+        if (!dropOther) serverJson('Other', '00000000-0000-4000-8000-000000000003'),
+        serverJson('ChainedB', '00000000-0000-4000-8000-000000000004', chained: true),
+      ]));
+      await request.response.close();
+    });
+    final feedUrl = 'http://127.0.0.1:${feed.port}/feed';
+    final added = await backend.control.addSubscription(feedUrl);
+    final subId = added.snapshot.subscriptions.single.id;
+    final nodes = (await backend.control.refreshSubscription(subId, challenge: added.warning!.challenge)).snapshot.subscriptions.single.nodes;
+    final pinned = nodes.singleWhere((node) => node.name == 'Pinned').id;
+    final other = nodes.singleWhere((node) => node.name == 'Other').id;
+    final chainedB = nodes.singleWhere((node) => node.name == 'ChainedB').id;
+    await backend.control.selectNode(nodes.singleWhere((node) => node.name == 'Fixture').id);
+    final settings = (await backend.control.tunnelSettings()).copyWith(
+      xrayTunEnabled: true, perAppMode: 'bypass', perAppProcesses: ['fixture.exe'], perAppTargets: {'fixture.exe': 'node:$pinned'},
+    );
+    await backend.control.updateTunnelSettings(settings);
+    final notices = <String>[];
+    backend.control.setImportListener((notice) { if (notice != null) notices.add(notice); });
+    final chainedError = throwsA(isA<PlatformException>()
+      .having((e) => e.code, 'code', 'per_app_target_chained')
+      .having((e) => e.details, 'details', ['fixture.exe']));
+    try {
+      // Disconnected refresh turning the per-app target chained publishes and notices once, naming the app.
+      chained = true;
+      await backend.control.refreshSubscription(subId);
+      expect(listenerNotice(notices.single), allOf(contains('fixture.exe'), contains('connects through another server')));
+      await backend.control.refreshSubscription(subId);
+      expect(notices, hasLength(1));
+      await expectLater(backend.control.connect(), chainedError);
+
+      // Disconnected edit preserves unrelated saves, but rejects A->B chained retargeting even with an unrelated missing target.
+      await backend.control.updateTunnelSettings(settings.copyWith(excludedRoutes: ['203.0.113.0/24']));
+      await backend.control.updateTunnelSettings(settings);
+      await expectLater(backend.control.updateTunnelSettings(settings.copyWith(perAppTargets: {'fixture.exe': 'node:$chainedB'})), chainedError);
+      await expectLater(backend.control.updateTunnelSettings(settings.copyWith(perAppProcesses: ['gone.exe', 'fixture.exe'], perAppTargets: {'gone.exe': 'node:missing-id', 'fixture.exe': 'node:$chainedB'})), chainedError);
+
+      // Re-importing the existing subscription URL while disconnected routes through refresh handling & notices.
+      for (final reimport in [() => backend.control.importClientProfiles(content: feedUrl), () => backend.control.addSubscription(feedUrl)]) {
+        chained = false; await backend.control.refreshSubscription(subId); notices.clear();
+        chained = true; await reimport();
+        expect(listenerNotice(notices.single), contains('fixture.exe'));
+      }
+
+      // Refresh that both drops one target and chains another preserves both notices while disconnected.
+      chained = false; await backend.control.refreshSubscription(subId);
+      final both = settings.copyWith(perAppProcesses: ['other.exe', 'fixture.exe'], perAppTargets: {'other.exe': 'node:$other', 'fixture.exe': 'node:$pinned'});
+      await backend.control.updateTunnelSettings(both);
+      notices.clear(); dropOther = true; chained = true;
+      await backend.control.refreshSubscription(subId);
+      expect(listenerNotice(notices.single), allOf(contains('gone from its subscription'), contains('fixture.exe')));
+
+      // Unchain, connect, then chain via refresh / re-import / combined missing+chained while connected: keeps running tunnel.
+      dropOther = false; chained = false;
+      final other2 = (await backend.control.refreshSubscription(subId)).snapshot.subscriptions.single.nodes.singleWhere((n) => n.name == 'Other').id;
+      final both2 = both.copyWith(perAppTargets: {'other.exe': 'node:$other2', 'fixture.exe': 'node:$pinned'});
+      await backend.control.updateTunnelSettings(both2);
+      notices.clear();
+      final events = File.fromUri(temporary.uri.resolve('vpn-chained-refresh-events'));
+      await useStub('''
+import json, socket, subprocess, sys
+listeners = []
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method in ('runVPN', 'reloadVPN', 'stopVPN'):
+        with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
+    if method == 'runVPN':
+        for inbound in json.loads(request['payload']['configJSON'])['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                s = socket.socket(); s.bind(('127.0.0.1', inbound['port'])); s.listen(32); listeners.append(s)
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    elif method in ('reloadVPN', 'stopVPN'):
+        if method == 'stopVPN':
+            for s in listeners: s.close()
+            listeners.clear()
+        print(json.dumps({'success': True, 'data': {}}), flush=True)
+    else:
+        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        child.stdin.write(line); child.stdin.flush()
+        print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close(); child.wait(timeout=10); break
+''');
+      await backend.control.connect();
+      expect(await events.readAsLines(), ['runVPN']);
+      chained = true;
+      await backend.control.refreshSubscription(subId);
+      expect(await backend.control.state(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+      expect(listenerNotice(notices.single), allOf(contains('fixture.exe'), contains('keeps the old settings')));
+
+      // Non-refresh restart edit fails naming the app before stopping the tunnel.
+      await expectLater(backend.control.updateTunnelSettings(both2.copyWith(excludedRoutes: ['203.0.113.0/24'])), chainedError);
+      expect(await backend.control.state(), 'connected');
+      expect(await events.readAsLines(), ['runVPN']);
+
+      // Connected re-import of existing subscription URL & connected combined missing+chained keep tunnel and preserve notices.
+      for (final (drop, action, expected) in [
+        (false, () => backend.control.importClientProfiles(content: feedUrl), contains('keeps the old settings')),
+        (true, () => backend.control.refreshSubscription(subId), contains('gone from its subscription')),
+      ]) {
+        dropOther = false; chained = false; await backend.control.refreshSubscription(subId); notices.clear();
+        final eventCount = (await events.readAsLines()).length;
+        dropOther = drop; chained = true; await action();
+        expect(await backend.control.state(), 'connected');
+        expect(await events.readAsLines(), hasLength(eventCount));
+        expect(listenerNotice(notices.single), allOf(contains('fixture.exe'), expected));
+        if (!drop) {
+          // While fixture.exe is already blocked (restart == false), dropping other.exe still emits missing-target notice.
+          notices.clear(); dropOther = true;
+          await backend.control.refreshSubscription(subId);
+          expect(await backend.control.state(), 'connected');
+          expect(await events.readAsLines(), hasLength(eventCount));
+          expect(listenerNotice(notices.single), contains('gone from its subscription'));
+          dropOther = false; chained = false;
+          final other3 = (await backend.control.refreshSubscription(subId)).snapshot.subscriptions.single.nodes.singleWhere((n) => n.name == 'Other').id;
+          await backend.control.updateTunnelSettings(both2.copyWith(perAppTargets: {'other.exe': 'node:$other3', 'fixture.exe': 'node:$pinned'}));
+        }
+      }
+      await backend.control.disconnect();
+      await backend.control.updateTunnelSettings(settings);
+      await expectLater(backend.control.connect(), chainedError);
+    } finally {
+      backend.control.setImportListener(null);
+    }
+  });
+
+  test('headless deleteNode, deleteNodes and deleteSubscription rewrite per-app targets to routing', () async {
+    await prepare();
+    final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => feed.close(force: true));
+    feed.listen((request) async {
+      request.response.write('socks://127.0.0.1:1085#Other');
+      await request.response.close();
+    });
+    final added = await backend.control.addSubscription('http://127.0.0.1:${feed.port}/feed');
+    final subBId = added.snapshot.subscriptions.firstWhere((g) => !g.isLocal).id;
+    final subB = (await backend.control.refreshSubscription(
+      subBId,
+      challenge: added.warning!.challenge,
+    )).snapshot.subscriptions.firstWhere((g) => g.id == subBId);
+    final subA = (await backend.control.importClientProfiles(
+      content: 'socks://127.0.0.1:1081#S1\nsocks://127.0.0.1:1082#S2\nsocks://127.0.0.1:1083#S3',
+    )).snapshot.subscriptions.firstWhere((g) => g.isLocal);
+    final n = subA.nodes.map((node) => node.id).toList();
+    final otherId = subB.nodes.single.id;
+    await backend.control.selectNode(n[0]);
+    await backend.control.updateTunnelSettings(
+      (await backend.control.tunnelSettings()).copyWith(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['a.exe', 'b.exe', 'c.exe', 'd.exe', 'e.exe'],
+        perAppTargets: {'a.exe': 'node:${n[1]}', 'b.exe': 'node:${n[2]}', 'c.exe': 'node:${n[3]}', 'd.exe': 'node:${n[0]}', 'e.exe': 'node:$otherId'},
+      ),
+    );
+    await backend.control.deleteNode(n[1]);
+    expect((await backend.control.tunnelSettings()).perAppTargets['a.exe'], 'routing');
+    await expectLater(backend.control.deleteNodes([n[2], n[0]]), throwsA(isA<PlatformException>()));
+    expect((await backend.control.tunnelSettings()).perAppTargets['b.exe'], 'node:${n[2]}');
+    await backend.control.deleteNodes([n[2], n[3]]);
+    expect((await backend.control.tunnelSettings()).perAppTargets, {
+      'a.exe': 'routing', 'b.exe': 'routing', 'c.exe': 'routing', 'd.exe': 'node:${n[0]}', 'e.exe': 'node:$otherId',
+    });
+    await backend.control.deleteSubscription(subB.id);
+    expect((await backend.control.tunnelSettings()).perAppTargets['e.exe'], 'routing');
+  });
+
+  test('settings reject per-app proxy on own SOCKS or enabled HTTP port with per_app_proxy_own_port', () async {
+    await prepare();
+    final base = (await backend.control.tunnelSettings()).copyWith(
+      xrayTunEnabled: true, httpInboundEnabled: false, perAppMode: 'bypass', perAppProcesses: ['z.exe', 'a.exe'],
+    );
+    await expectLater(
+      backend.control.updateTunnelSettings(base.copyWith(perAppTargets: {
+        'z.exe': 'proxy:socks5://127.0.0.1:${base.socksPort}',
+        'a.exe': 'proxy:http://127.0.0.1:${base.socksPort}',
+      })),
+      throwsA(isA<PlatformException>()
+          .having((e) => e.code, 'code', 'per_app_proxy_own_port')
+          .having((e) => e.details, 'details', ['z.exe', 'a.exe'])),
+    );
+    final saved = await backend.control.updateTunnelSettings(
+      base.copyWith(perAppTargets: {'a.exe': 'proxy:http://127.0.0.1:${base.httpPort}'}),
+    );
+    await expectLater(
+      backend.control.updateTunnelSettings(saved.copyWith(httpInboundEnabled: true)),
+      throwsA(isA<PlatformException>()
+          .having((e) => e.code, 'code', 'per_app_proxy_own_port')
+          .having((e) => e.details, 'details', ['a.exe'])),
+    );
+  });
+
   // A crashed Windows helper leaves its kill switch, which lets the next
   // helper through: clearing it before the reconnect let traffic out until the
   // new tunnel was up.
@@ -2711,14 +2926,17 @@ for line in sys.stdin:
           await Future<void>.delayed(const Duration(milliseconds: 20));
         }
         expect((await events.readAsLines()).length, reached);
-        await backend.handleSleep(true);
-        await gate.delete();
-        await expectLater(
+        // Sleep can end the probe before the gate opens: the expectation
+        // listens first, or the error would be uncaught.
+        final cancelled = expectLater(
           ping,
           throwsA(
             isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
           ),
         );
+        await backend.handleSleep(true);
+        await gate.delete();
+        await cancelled;
         await backend.handleSleep(false);
         expect(await backend.control.state(), 'failed');
         await backend.control.connect();
@@ -11415,6 +11633,312 @@ sys.exit(child.wait())
     );
   });
 
+  test(
+    'connect prepares pending geofiles after restoring a backup and reports missing assets offline',
+    () async {
+      final os = FakeSystemProxy();
+      final proxyBackup = File.fromUri(
+        temporary.uri.resolve('restored-system-proxy.json'),
+      );
+      await backend.dispose();
+      backend = createBackend(systemProxy: SystemProxySession(os, proxyBackup));
+      final assets = '${coreEnvironment['LOCALAPPDATA']}/Elarni/assets';
+      final preparations = File.fromUri(
+        temporary.uri.resolve('restored-assets'),
+      );
+      final offline = File.fromUri(
+        temporary.uri.resolve('restored-assets-offline'),
+      );
+      // Only geofile downloads are simulated: the stub writes a real protobuf
+      // geosite.dat containing TEST so Xray actually validates geosite:test
+      // and fails to start if no asset revision is provided.
+      await useStub('''
+import json, os, subprocess, sys, threading, uuid
+def pb_bytes(num, payload):
+    return bytes([(num << 3) | 2, len(payload)]) + payload
+def geosite_test():
+    domain = pb_bytes(2, bytes([8, 3]) + pb_bytes(2, b'example.com'))
+    return pb_bytes(1, pb_bytes(1, b'TEST') + domain)
+line = sys.stdin.readline()
+request = json.loads(line)
+if request['method'] == 'prepareRoutingAssets':
+    with open(${jsonEncode(preparations.path)}, 'a') as log: print(request['payload']['previous'], file=log)
+    if os.path.exists(${jsonEncode(offline.path)}):
+        print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
+        sys.exit()
+    revision = uuid.uuid4().hex + uuid.uuid4().hex
+    target_dir = os.path.join(${jsonEncode(assets)}, revision)
+    os.makedirs(target_dir, exist_ok=True)
+    with open(os.path.join(target_dir, 'geosite.dat'), 'wb') as out:
+        out.write(geosite_test())
+    print(json.dumps({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
+    sys.exit()
+child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+child.stdin.write(line.encode())
+child.stdin.flush()
+def forward_eof():
+    sys.stdin.read()
+    child.stdin.close()
+threading.Thread(target=forward_eof, daemon=True).start()
+sys.exit(child.wait())
+''');
+      await prepare();
+      final settings = (await backend.control.tunnelSettings()).copyWith(
+        systemProxyEnabled: true,
+        blockWithoutVPN: true,
+      );
+      await backend.control.updateTunnelSettings(settings);
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(feed.close);
+      feed.listen((request) async {
+        request.response.write(profile);
+        await request.response.close();
+      });
+      final added = await backend.control.addSubscription(
+        'http://127.0.0.1:${feed.port}/feed',
+      );
+      final remoteId = added.snapshot.subscriptions.last.id;
+      await backend.control.refreshSubscription(
+        remoteId,
+        challenge: added.warning!.challenge,
+      );
+      final localId =
+          (await backend.control.subscriptions()).subscriptions.first.id;
+      CatalogMap geoRoute(String name, String path) => {
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DirectSites': ['geosite:test'],
+        'Geositeurl': 'https://fixture.invalid/$path.dat',
+        'UseChunkFiles': 'true',
+      };
+      final firstRoute = (await backend.control.importRouting(
+        jsonEncode(geoRoute('First geo route', 'first')),
+      )).profiles.single.id;
+      final secondRoute = (await backend.control.importRouting(
+        jsonEncode(geoRoute('Second geo route', 'second')),
+      )).profiles.singleWhere((p) => p.name == 'Second geo route').id;
+      await backend.control.assignRoutingProfile(localId, firstRoute);
+      await backend.control.assignRoutingProfile(remoteId, secondRoute);
+      final password = 'synthetic backup password';
+      await backend.control.exportCatalogBackup(password);
+      final backupFile = File.fromUri(
+        temporary.uri.resolve('geo-backup.json'),
+      );
+      await backupFile.writeAsString(savedBackup!);
+      pickedPath = backupFile.path;
+      final restored = await backend.control.restoreCatalogBackup(password);
+      // Restored routes start pending with no prepared asset revision.
+      final restoredRoutes = await backend.control.routingProfiles();
+      expect(
+        restoredRoutes.profiles.every((p) => p.geofileStatus == 'pending'),
+        isTrue,
+      );
+      final restoredRemote = restored.subscriptions.singleWhere(
+        (s) => !s.isLocal,
+      );
+      final restoredRemoteNode = restoredRemote.nodes.single.id;
+      // Refreshing the subscription (like a user refreshing after backup
+      // restore) must not leave Connect failing with connection_failed.
+      final review = await backend.control.refreshSubscription(
+        restoredRemote.id,
+      );
+      if (review.warning != null) {
+        await backend.control.refreshSubscription(
+          restoredRemote.id,
+          challenge: review.warning!.challenge,
+        );
+      }
+      // Offline: Connect reports assets_missing (not connection_failed),
+      // records geofileStatus == failed, transitions to failed, and arms the
+      // system-proxy kill switch.
+      await offline.create();
+      await expectLater(
+        backend.control.connect(),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'assets_missing'),
+        ),
+      );
+      expect(await backend.control.state(), 'failed');
+      expect(os.current, {'port': settings.httpPort});
+      expect(
+        (await backend.control.routingProfiles()).profiles
+            .singleWhere((p) => p.name == 'First geo route')
+            .geofileStatus,
+        'failed',
+      );
+      // Back online: Connect retries preparing the failed route without waiting
+      // for the background schedule, and Xray starts with the prepared geosite.
+      await offline.delete();
+      expect(await backend.control.connect(), 'connected');
+      expect(
+        (await backend.control.routingProfiles()).profiles
+            .singleWhere((p) => p.name == 'First geo route')
+            .geofileStatus,
+        'ready',
+      );
+      await checkSocks(
+        (await backend.control.tunnelSettings()).socksPort,
+        target.port,
+      );
+      // Switching while connected to another restored server whose route still
+      // has pending geofiles: offline refuses with assets_missing without
+      // dropping the working tunnel; online prepares and switches.
+      await offline.create();
+      await expectLater(
+        backend.control.selectNode(restoredRemoteNode),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'assets_missing'),
+        ),
+      );
+      expect(await backend.control.state(), 'connected');
+      await checkSocks(
+        (await backend.control.tunnelSettings()).socksPort,
+        target.port,
+      );
+      await offline.delete();
+      final switched = await backend.control.selectNode(restoredRemoteNode);
+      expect(switched.state, 'connected');
+      expect(
+        (await backend.control.routingProfiles()).profiles
+            .singleWhere((p) => p.name == 'Second geo route')
+            .geofileStatus,
+        'ready',
+      );
+      await checkSocks(
+        (await backend.control.tunnelSettings()).socksPort,
+        target.port,
+      );
+    },
+  );
+
+  test(
+    'recovery skips servers whose routing profile lacks geofiles and lands on a ready backup',
+    () async {
+      await backend.dispose();
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        coreFailover: false,
+      );
+      await useStub('''
+import json, subprocess, sys, threading
+line = sys.stdin.readline()
+request = json.loads(line)
+if request['method'] == 'prepareRoutingAssets':
+    print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
+    sys.exit()
+child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+child.stdin.write(line.encode())
+child.stdin.flush()
+def forward_eof():
+    sys.stdin.read()
+    child.stdin.close()
+threading.Thread(target=forward_eof, daemon=True).start()
+sys.exit(child.wait())
+''');
+      await prepare();
+      final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(feed.close);
+      feed.listen((request) async {
+        final name = request.uri.path.replaceFirst('/', '');
+        request.response.write(
+          Uri.parse(profile).replace(fragment: name).toString(),
+        );
+        await request.response.close();
+      });
+      Future<({String source, String node})> addFeed(String name) async {
+        final added = await backend.control.addSubscription(
+          'http://127.0.0.1:${feed.port}/$name',
+        );
+        final sourceId = added.snapshot.subscriptions.last.id;
+        final refreshed = await backend.control.refreshSubscription(
+          sourceId,
+          challenge: added.warning!.challenge,
+        );
+        final nodeId = refreshed.snapshot.subscriptions
+            .singleWhere((s) => s.id == sourceId)
+            .nodes
+            .single
+            .id;
+        return (source: sourceId, node: nodeId);
+      }
+
+      final readyBackup = (await backend.control.subscriptions())
+          .subscriptions
+          .single
+          .nodes
+          .single
+          .id;
+      final primary = await addFeed('Primary');
+      final skippedBackup = await addFeed('SkippedBackup');
+      CatalogMap offlineRoute(String name) => {
+        'Name': name,
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+        'DirectSites': ['geosite:test'],
+        'Geositeurl': 'https://fixture.invalid/$name.dat',
+        'UseChunkFiles': 'true',
+      };
+      final r1 = (await backend.control.importRouting(
+        jsonEncode(offlineRoute('unprepared-1')),
+      )).profiles.single.id;
+      final r2 = (await backend.control.importRouting(
+        jsonEncode(offlineRoute('unprepared-2')),
+      )).profiles.singleWhere((p) => p.name == 'unprepared-2').id;
+      await backend.control.assignRoutingProfile(primary.source, r1);
+      await backend.control.assignRoutingProfile(skippedBackup.source, r2);
+      await backend.control.selectNode(primary.node);
+      await backend.control.configureAutomation(
+        AutomationConfiguration(
+          enabled: true,
+          policy: AutomationSelectionPolicy.orderedFallback,
+          subscriptionId: primary.source,
+          nodeIds: [primary.node, skippedBackup.node, readyBackup],
+          targets: [
+            AutomationTarget(
+              id: 'fixture',
+              url: 'http://127.0.0.1:${target.port}/fixture',
+              expectedStatus: 200,
+              expectedBody: body,
+            ),
+          ],
+        ),
+      );
+      await backend.dispose();
+      storedCatalog!['committed'] = {
+        ...catalogMap(storedCatalog!['committed']),
+        'connectionIntent': true,
+      };
+      backend = createBackend(
+        automationProbeSeconds: 2,
+        automationRetrySeconds: 1,
+        coreFailover: false,
+      );
+      for (var i = 0; i < 150; i++) {
+        if (await backend.control.state() == 'connected' &&
+            (await backend.control.subscriptions()).selectedNodeId ==
+                readyBackup) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(await backend.control.state(), 'connected');
+      expect(
+        (await backend.control.subscriptions()).selectedNodeId,
+        readyBackup,
+      );
+      await checkSocks(
+        (await backend.control.tunnelSettings()).socksPort,
+        target.port,
+      );
+    },
+  );
+
   // The VPN's FakeDNS answers system lookups from 198.18.0.0/15, which the
   // download refuses as private; through the listener it resolves in the tunnel.
   test('geofiles download through the running VPN listener', () async {
@@ -12172,7 +12696,7 @@ else:
   Future<File> useManagedListCore(String name) async {
     final log = File.fromUri(temporary.uri.resolve(name));
     await useStub('''
-import json, subprocess, sys, threading, time
+import json, os, subprocess, sys, threading, time
 line = sys.stdin.readline()
 request = json.loads(line)
 method = request['method']
@@ -12185,7 +12709,9 @@ if method == 'fetchSubscription':
     url = request['payload']['url']
     if 'hang' in url:
         time.sleep(60)
-    if 'broken' in url:
+    if 'approve' in url and os.path.exists(${jsonEncode(log.path)} + '.gate'):
+        print(json.dumps({'success': True, 'data': {'warning': {'riskCodes': ['privateTarget']}}}), flush=True)
+    elif 'broken' in url and not os.path.exists(${jsonEncode(log.path)} + '.fix'):
         print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
     else:
         print(json.dumps({'success': True, 'data': {'body': url.split('/')[2] + '\\n'}}), flush=True)
@@ -12308,6 +12834,130 @@ sys.exit(child.wait())
       await checkSocks(
         (await backend.control.tunnelSettings()).socksPort,
         target.port,
+      );
+    },
+  );
+
+  test(
+    'connect skips approval-required managed list without resetting backoff',
+    () async {
+      await backend.dispose();
+      backend = createBackend(refreshInterval: const Duration(hours: 1));
+      final log = await useManagedListCore('managed-connect-approval');
+      final gate = File('${log.path}.gate')..createSync();
+      await prepare();
+      final routeId = await importManagedRoute(['approve']);
+      expect(await backend.control.connect(), 'connected');
+      expect(log.readAsLinesSync(), [
+        'fetch https://approve.example/list',
+        'run',
+      ]);
+      final first = storedRoute(routeId);
+      expect(first['managedError'], 'approval_required');
+      final backoff = first['nextManagedRefreshAt']! as num;
+      expect(backoff, greaterThan(nowSeconds() + 30));
+
+      expect(await backend.control.disconnect(), 'disconnected');
+      expect(await backend.control.connect(), 'connected');
+      expect(log.readAsLinesSync(), [
+        'fetch https://approve.example/list',
+        'run',
+        'run',
+      ]);
+      expect(storedRoute(routeId)['nextManagedRefreshAt'], backoff);
+
+      await gate.delete();
+      final refreshed = await backend.control.refreshManagedLists(routeId);
+      expect(refreshed.profiles.single.managedError, isNull);
+      expect(catalogMap(storedRoute(routeId)['lists']).keys, ['approve']);
+    },
+  );
+
+  test('connect skips approval-required sibling after fetch_failed without resetting backoff', () async {
+    await backend.dispose();
+    backend = createBackend(refreshInterval: const Duration(hours: 1));
+    final log = await useManagedListCore('managed-connect-mixed-approval');
+    File('${log.path}.gate').createSync();
+    await prepare();
+    final routeId = await importManagedRoute(['broken', 'approve']);
+    final expected = ['fetch https://broken.example/list', 'fetch https://approve.example/list', 'run'];
+    expect(await backend.control.connect(), 'connected');
+    expect(log.readAsLinesSync(), expected);
+    final backoff = storedRoute(routeId)['nextManagedRefreshAt']! as num;
+    expect(storedRoute(routeId)['managedError'], 'fetch_failed');
+    expect(storedRoute(routeId)['managedApprovalRequired'], ['https://approve.example/list']);
+    expect(backoff, greaterThan(nowSeconds() + 30));
+    expect(await backend.control.disconnect(), 'disconnected');
+    expect(await backend.control.connect(), 'connected');
+    expect(log.readAsLinesSync(), expected..addAll(['fetch https://broken.example/list', 'run']));
+    final secondBackoff = storedRoute(routeId)['nextManagedRefreshAt']! as num;
+    expect(secondBackoff, backoff);
+    File('${log.path}.fix').createSync();
+    expect(await backend.control.disconnect(), 'disconnected');
+    expect(await backend.control.connect(), 'connected');
+    expect(log.readAsLinesSync(), expected..addAll(['fetch https://broken.example/list', 'run']));
+    expect(catalogMap(storedRoute(routeId)['lists']).keys, ['broken']);
+    expect(storedRoute(routeId)['nextManagedRefreshAt'], backoff);
+  });
+
+  test(
+    'changed geofile URL refreshes on rule edit or other-file refresh',
+    () async {
+      final calls = File.fromUri(temporary.uri.resolve('geo-url-calls'));
+      final offline = File.fromUri(temporary.uri.resolve('geo-url-offline'));
+      await useStub('''
+import json, os, subprocess, sys, uuid
+line = sys.stdin.readline()
+request = json.loads(line)
+if request['method'] == 'prepareRoutingAssets':
+    p = request['payload']
+    with open(${jsonEncode(calls.path)}, 'a') as out:
+        out.write(json.dumps({'refresh': p['refresh'], 'file': p['file'], 'files': p['files']}) + '\\n')
+    if os.path.exists(${jsonEncode(offline.path)}):
+        print(json.dumps({'success': False, 'error': 'fetch_failed'}), flush=True)
+        sys.exit()
+    rev = uuid.uuid4().hex + uuid.uuid4().hex
+    geos = [{'name': k, 'source': v, 'bytes': 10, 'originalBytes': 10, 'originalSha256': '0'*64, 'updatedAt': 1.0} for k, v in sorted(p['files'].items())]
+    print(json.dumps({'success': True, 'data': {'assetRevision': rev, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': geos, 'skippedGeodata': []}}), flush=True)
+    sys.exit()
+elif request['method'] == 'retireRoutingAssets':
+    print(json.dumps({'success': True, 'data': {}}), flush=True)
+    sys.exit()
+child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+child.stdin.write(line); child.stdin.flush()
+print(child.stdout.readline(), end='', flush=True)
+child.stdin.close(); child.wait(timeout=10)
+''');
+      await prepare();
+      String routeJson(String geoip, List<String> sites) => jsonEncode({
+        'Name': 'Geo URL refresh', 'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU', 'DomesticDNSIP': '8.8.8.8', 'DirectSites': sites,
+        'Geoipurl': geoip, 'Geositeurl': 'https://fixture.invalid/site.dat',
+      });
+      final id = (await backend.control.importRouting(
+        routeJson('https://fixture.invalid/ip-a.dat', ['geosite:a']),
+      )).profiles.single.id;
+      CatalogMap lastCall() => catalogMap(jsonDecode(calls.readAsLinesSync().last));
+
+      await offline.create();
+      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-b.dat', ['geosite:a']));
+      await offline.delete();
+      final beforePlain = calls.readAsLinesSync().length;
+      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-b.dat', ['geosite:a', 'full:plain.example']));
+      expect(calls.readAsLinesSync().length, beforePlain + 1);
+      expect(lastCall()['refresh'], isTrue);
+      expect(lastCall()['file'], 'geoip');
+      expect(catalogList(storedRoute(id)['geofiles']).firstWhere((e) => e['name'] == 'geoip')['source'], 'https://fixture.invalid/ip-b.dat');
+
+      await offline.create();
+      await backend.control.updateRoutingProfile(id, routeJson('https://fixture.invalid/ip-c.dat', ['geosite:a', 'full:plain.example']));
+      await offline.delete();
+      await backend.control.refreshRoutingGeofiles(id, file: 'geosite');
+      expect(lastCall()['refresh'], isTrue);
+      expect(lastCall()['file'], '');
+      expect(
+        catalogList(storedRoute(id)['geofiles']).firstWhere((e) => e['name'] == 'geoip')['source'],
+        'https://fixture.invalid/ip-c.dat',
       );
     },
   );

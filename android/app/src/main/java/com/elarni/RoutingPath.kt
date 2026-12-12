@@ -253,12 +253,27 @@ object RoutingExplain {
     fun check(request: JSONObject, read: (JSONObject) -> JSONObject): PathCheck? = try { check(read(request)) } catch (_: AppFailure) { null }
 }
 
+/** A lane of the Apps step: the listed [apps] the list sends to [target]; [others] on the lane of the apps outside the list. */
+data class PathAppLane(val target: String, val apps: List<String>, val others: Boolean)
+
 /** The per-app settings as the check reads them. */
 data class PathApps(val tun: Boolean, val mode: String, val processes: List<String>, val targets: Map<String, String>) {
     /** Whether per-app routing has a list of apps, in use or not. */
     val listed get() = (mode == "bypass" || mode == "proxyOnly") && processes.isNotEmpty()
     /** Where the list sends [app]'s connections: "direct", "block", "routing", "node:<id>" or "proxy:<url>". */
     fun target(app: String) = targets[app]?.takeIf(String::isNotEmpty) ?: if (mode == "bypass") "direct" else "routing"
+    /** The listed apps by target, as the desktop's appLanes: the list's default target first, then each other target in the
+     *  order of its first app, then the target of the apps outside the list, a lane that is always there. Empty lanes are left out. */
+    fun lanes(): List<PathAppLane> {
+        val first = if (mode == "bypass") "direct" else "routing"
+        val outside = if (mode == "bypass") "routing" else "direct"
+        val byTarget = processes.groupBy(::target)
+        return (listOf(first) + byTarget.keys.filter { it != first && it != outside }).mapNotNull { target -> byTarget[target]?.let { PathAppLane(target, it, false) } } +
+            PathAppLane(outside, byTarget[outside].orEmpty(), true)
+    }
+    /** The listed apps that go on to the rules, and those whose own target keeps them from the rules. */
+    val followers get() = processes.filter { target(it) == "routing" }
+    val leavers get() = processes.filter { target(it) != "routing" }
     /** The listed apps [text] names, by the app's name ([label]) or its package. */
     fun named(text: String, label: (String) -> String): List<String> =
         if (!listed) emptyList() else processes.filter { PerAppList.matches(label(it), it, text) }

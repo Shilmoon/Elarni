@@ -11,11 +11,13 @@ import ServiceManagement
 extension TunnelMethodChannel {
   @MainActor
   func prepareSelectedConnection() async throws {
+    invalidateManagerCache()
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared {
       let store = try subscriptionStore()
-      guard store.selectedNodeID() != nil else { throw RunnerTunnelError.notPrepared }
+      guard let nodeID = store.selectedNodeID() else { throw RunnerTunnelError.notPrepared }
+      try await store.routing.prepareAssets(subscriptionID: try store.subscriptionID(nodeID: nodeID))
       try await synchronizeSelectedPlan(store)
       return
     }
@@ -25,7 +27,8 @@ extension TunnelMethodChannel {
           let plan = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
           ["xrayOutbound", "xrayProfile"].contains(plan["outboundFormat"] as? String ?? "") else { return }
     let store = try subscriptionStore()
-    guard store.selectedNodeID() != nil else { throw RunnerTunnelError.notPrepared }
+    guard let nodeID = store.selectedNodeID() else { throw RunnerTunnelError.notPrepared }
+    try await store.routing.prepareAssets(subscriptionID: try store.subscriptionID(nodeID: nodeID))
     // A cancelled switch may have saved its candidate without committing selection.
     try await synchronizeSelectedPlan(store)
   }
@@ -34,6 +37,8 @@ extension TunnelMethodChannel {
     try Task.checkCancellation()
     guard commands.intent == .connected else { throw RunnerTunnelError.connectionIntentRequired }
     try settingsStore.current.validateRoutePolicy()
+    try settingsStore.current.validate()
+    invalidateManagerCache()
     let selected = try await loadManager()
 #if DEBUG
     if options != nil, selected.connection.status != .disconnected { throw RunnerTunnelError.invalidState }
@@ -129,6 +134,7 @@ extension TunnelMethodChannel {
       debugStopIdentity = (instance, generation)
     }
 #endif
+    invalidateManagerCache()
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared {
@@ -141,6 +147,7 @@ extension TunnelMethodChannel {
 #endif
       try commands.requireReadableIntent()
       rolledBackPlanDigests.removeAll()
+      perAppUnresolvedNotified = nil
       return
     }
     try await prepareProviderStop(selected)
@@ -150,6 +157,7 @@ extension TunnelMethodChannel {
     catch { suspensionFailed = true }
     try await disconnectAndWait(selected, since: stopRequestedAt)
     rolledBackPlanDigests.removeAll()
+    perAppUnresolvedNotified = nil
     if suspensionFailed { throw RunnerTunnelError.onDemandSuspensionFailed }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
@@ -158,6 +166,7 @@ extension TunnelMethodChannel {
   @MainActor
   func repairTunnel() async throws {
     guard commands.intent == .disconnected else { throw RunnerTunnelError.invalidState }
+    invalidateManagerCache()
     bridgeRestartFailed = false
     let stopRequestedAt = Date()
     let matching = try await loadAllOwnedManagers()
@@ -192,8 +201,11 @@ extension TunnelMethodChannel {
     coreFailover = nil
     observedProviderStatus = .disconnected
     rolledBackPlanDigests.removeAll()
+    perAppUnresolvedNotified = nil
+    let generation = currentManagerCacheGeneration()
     let remaining = try await loadAllOwnedManagers()
     guard remaining.isEmpty else { throw firstError ?? RunnerTunnelError.invalidState }
+    if currentManagerCacheGeneration() == generation { managerMissing = true }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
     await reclaimRoutingFiles()
@@ -208,6 +220,7 @@ extension TunnelMethodChannel {
   @MainActor
   func removeSavedPlan() async throws {
     guard commands.intent == .disconnected else { throw RunnerTunnelError.invalidState }
+    invalidateManagerCache()
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { return }
@@ -613,6 +626,7 @@ extension TunnelMethodChannel {
   @MainActor
   func persistPlan(_ plan: Data) async throws {
     try Task.checkCancellation()
+    invalidateManagerCache()
     let planDigest = Data(SHA256.hash(data: plan))
     let selected: NETunnelProviderManager
     do { selected = try await loadManager() }
@@ -721,6 +735,7 @@ extension TunnelMethodChannel {
   @MainActor
   func fullRestartProvider(_ selected: NETunnelProviderManager, plan: Data? = nil) async throws {
     try settingsStore.current.validateRoutePolicy()
+    try settingsStore.current.validate()
     providerRestartDepth += 1
     defer { providerRestartDepth -= 1 }
     try await stopForRestart(selected)
@@ -758,14 +773,21 @@ extension TunnelMethodChannel {
       if cached.connection.status != .invalid { return cached }
       manager = nil
     }
+    if managerMissing { throw RunnerTunnelError.notPrepared }
+    let generation = currentManagerCacheGeneration()
     let matching = try await loadAllOwnedManagers()
     guard matching.count <= 1 else { throw RunnerTunnelError.invalidState }
-    guard let selected = matching.first else { throw RunnerTunnelError.notPrepared }
+    guard let selected = matching.first else {
+      if currentManagerCacheGeneration() == generation { managerMissing = true }
+      throw RunnerTunnelError.notPrepared
+    }
     manager = selected
+    invalidateManagerCache()
     return selected
   }
   private func save(_ manager: NETunnelProviderManager) async throws {
     try Task.checkCancellation()
+    invalidateManagerCache()
     try await withCheckedThrowingContinuation {
       (continuation: CheckedContinuation<Void, Error>) in
       manager.saveToPreferences { error in
@@ -897,7 +919,7 @@ extension TunnelMethodChannel {
     let nodeID = try store.nodeID(secretRef: secretRef)
     let baseSettings = overrideSettings ?? settingsStore.current
     let settings = baseSettings.applyingIPPreference(try store.ipPreference(nodeID: nodeID))
-    let routesIPv6 = settings.includedRoutes.contains { $0.contains(":") }
+    let routesIPv6 = settings.routesIPv6
     var plan: [String: Any] = [
       "schemaVersion": 1,
       "secretRef": secretRef,

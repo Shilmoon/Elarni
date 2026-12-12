@@ -159,8 +159,8 @@ func TestLinuxWithoutIPv6RejectsTunnelledIPv6InsteadOfLeaking(t *testing.T) {
 		t.Fatalf("guard without IPv6 = %v", got)
 	}
 	got = guarded(true, &share.WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8", "2001:db8::/32"}, EnforceRoutes: true})
-	// The FakeDNS ranges join every custom list, so the guard covers them too.
-	if fmt.Sprint(got) != "[10.0.0.0/8 198.18.0.0/15 2001:db8::/32 fc00::/18]" {
+	// The FakeDNS and tunnel DNS ranges join every custom list, so the guard covers them too.
+	if fmt.Sprint(got) != "[10.0.0.0/8 198.18.0.0/15 198.51.100.252/30 2001:db8::/32 fc00::/18 fd76:6f75:7465::/126]" {
 		t.Fatalf("enforced guard without IPv6 = %v", got)
 	}
 }
@@ -2404,7 +2404,8 @@ func TestLinuxPhysicalPathFollowsTheMarkedRoute(t *testing.T) {
 		t.Skip("no IPv4 route on this host:", err)
 	}
 	path := linuxPhysicalPath(0x52562ee1) // no rule matches the mark, so the main table answers
-	if want := (linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), routes[0].Src.String(), routes[0].Table}); path[0] != want || want.link == 0 {
+	want := linuxRoute{routes[0].LinkIndex, routes[0].Gw.String(), linuxStableLinkAddresses(routes[0].LinkIndex, netlink.FAMILY_V4, routes[0].Src), routes[0].Table}
+	if path[0] != want || want.link == 0 {
 		t.Fatalf("marked path %+v, want %+v", path[0], want)
 	}
 }

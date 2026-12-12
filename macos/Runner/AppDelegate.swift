@@ -56,10 +56,11 @@ class AppDelegate: FlutterAppDelegate {
     return false
   }
 
-  // A Dock click brings the closed window back.
+  // A Dock click brings the closed window back, as does opening Elarni again while a close took it
+  // out of the Dock.
   override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     guard ProcessInfo.processInfo.environment["ELARNI_HEADLESS"] != "1" else { return false }
-    if !flag { mainFlutterWindow?.makeKeyAndOrderFront(nil) }
+    if !flag { (mainFlutterWindow as? MainFlutterWindow)?.desktopShow() }
     return true
   }
 

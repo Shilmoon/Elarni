@@ -92,6 +92,7 @@ private fun settingName(label: String) = when (label) {
     "domainsUsingDirectDns" -> tr(R.string.domains_using_direct_dns); "keepDomainIdentity" -> tr(R.string.keep_domain_identity)
     "staticDnsHosts" -> tr(R.string.static_dns_hosts); "resolveDomainsForRouting" -> tr(R.string.resolve_domains_for_routing)
     "reduceRoutingDataSize" -> tr(R.string.reduce_routing_data_size); "geoipUrl" -> tr(R.string.geoip_url); "geositeUrl" -> tr(R.string.geosite_url)
+    "managedSourcesOrder" -> tr(R.string.downloaded_lists_order)
     else -> label
 }
 /** A change in words, as the desktop's change list says it; [name] names a rule. */
@@ -175,12 +176,22 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 /** A row of choices with one chosen, such as DoH | UDP. A longer label ("Дополнительно" on a phone) fits by narrower
  *  padding, then by a smaller size down to 12 sp, before it is cut. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun <T> Segments(choices: List<Pair<T, String>>, selected: T?, enabled: Boolean, tag: String, modifier: Modifier = Modifier, pick: (T) -> Unit) {
+@Composable internal fun <T> Segments(
+    choices: List<Pair<T, String>>,
+    selected: T?,
+    enabled: Boolean,
+    tag: String,
+    modifier: Modifier = Modifier,
+    descriptions: Map<T, String> = emptyMap(),
+    pick: (T) -> Unit,
+) {
     val largest = MaterialTheme.typography.labelLarge.fontSize
     SingleChoiceSegmentedButtonRow(modifier.heightIn(min = 48.dp)) {
         choices.forEachIndexed { index, (value, label) ->
+            val description = descriptions[value]
             SegmentedButton(selected = value == selected, onClick = { if (value != selected) pick(value) }, enabled = enabled, shape = SegmentedButtonDefaults.itemShape(index, choices.size),
-                modifier = Modifier.testTag("$tag:$value"), contentPadding = PaddingValues(horizontal = 4.dp), icon = {}) {
+                modifier = Modifier.testTag("$tag:$value").then(if (description == null) Modifier else Modifier.semantics { contentDescription = description }),
+                contentPadding = PaddingValues(horizontal = 4.dp), icon = {}) {
                 Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, autoSize = TextAutoSize.StepBased(12.sp, largest, 0.5.sp))
             }
         }
@@ -513,7 +524,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             TextButton({ replace(suggestion) }, Modifier.testTag("routing-chip-use-domain"), enabled = !busy) { Text(tr(R.string.use_rule, suggestion)) }
         }
         overlap?.let { OverlapBox(it, nameOf) }
-        Segments(PathAction.entries.map { it to actionName(it) }, action, !busy, "routing-chip-move", Modifier.fillMaxWidth(), move)
+        Segments(PathAction.entries.map { it to actionName(it) }, action, !busy, "routing-chip-move", Modifier.fillMaxWidth(), pick = move)
         TextButton(remove, Modifier.testTag("routing-chip-remove"), enabled = !busy, colors = ButtonDefaults.textButtonColors(contentColor = scheme.error)) { Text(tr(R.string.remove)) }
     }
 }
@@ -735,7 +746,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             OutlinedTextField(draft.string("Name"), { update(draft.set("Name", it)) }, Modifier.fillMaxWidth().testTag("routing-name"), label = { Text(tr(R.string.profile_name)) }, singleLine = true)
         }
         EditorSection(tr(R.string.network_lists_title), help = tr(R.string.network_lists_help)) {
-            Column(Modifier.selectableGroup()) {
+            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(Triple("AsIs", R.string.strategy_as_is, null), Triple("IPIfNonMatch", R.string.strategy_if_no_match, R.string.strategy_if_no_match_note),
                     Triple("IPOnDemand", R.string.strategy_on_demand, null)).forEach { (value, label, note) ->
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(value == strategy, enabled = !busy, role = Role.RadioButton) { update(draft.set("DomainStrategy", value)) }
@@ -763,12 +774,23 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 key(source.string("id")) {
                     fun change(key: String, value: String) = update(draft.sources(sources.mapIndexed { at, item -> if (at == index) item.copy().put(key, value) else item }))
                     if (index > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                    val url = source.string("url").trim()
+                    val canUp = !busy && index > 0
+                    val canDown = !busy && index < sources.lastIndex
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) { EditorField(tr(R.string.list_url), source.string("url"), "routing-source-url:$index") { change("url", it) } }
+                        Text(if (url.isEmpty()) tr(R.string.routing_downloaded_list) else listName(url), Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        IconButton({ update(draft.shiftSource(index, -1)) }, Modifier.testTag("routing-source-up:$index"), enabled = canUp) {
+                            RouteIcon("collapse", tr(R.string.move_group_up), scheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else 0.38f), 18.dp)
+                        }
+                        IconButton({ update(draft.shiftSource(index, 1)) }, Modifier.testTag("routing-source-down:$index"), enabled = canDown) {
+                            RouteIcon("expand", tr(R.string.move_group_down), scheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else 0.38f), 18.dp)
+                        }
                         IconButton({ update(draft.sources(sources.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-source-remove:$index"), enabled = !busy) {
                             RouteIcon("close", tr(R.string.remove_list), scheme.onSurfaceVariant, 18.dp)
                         }
                     }
+                    EditorField(tr(R.string.list_url), source.string("url"), "routing-source-url:$index") { change("url", it) }
                     ChoiceField(tr(R.string.sites_go_to), source.string("destination"), listOf("block", "direct", "proxy", "dns"),
                         listOf(tr(R.string.block), tr(R.string.direct), tr(R.string.proxy), tr(R.string.direct_dns)), enabled = !busy) { change("destination", it) }
                     ChoiceField(tr(R.string.match), source.string("matchMode"), listOf("exact", "subdomains"), listOf(tr(R.string.exact_domains), tr(R.string.include_subdomains)), enabled = !busy) {

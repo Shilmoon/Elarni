@@ -46,6 +46,7 @@
     <string name="discard_changes">Отменить изменения</string>
     <string name="keep_editing">Продолжить редактирование</string>
     <string name="an_app_in_per_app_routing_is">Приложение в «Маршрутизации приложений» направлено через сервер, который подключается через другой сервер. Такой сервер не может быть целью приложения. Выберите для этого приложения другой сервер в «Маршрутизации приложений».</string>
+    <string name="per_app_target_unresolved">Не удалось найти по адресу сервер, через который направлено приложение. У этого приложения нет сети, пока вы не переподключитесь или не выберете для него другой сервер в «Маршрутизации приложений».</string>
     <string name="none_of_the_apps_chosen_for_the_vpn">Ни одно из приложений, выбранных для VPN, не установлено. Выберите приложения в «Маршрутизации приложений» или выключите её.</string>
     <string name="android_s_block_connections_without_vpn">В Android включена «Блокировка соединений без VPN». Приложения, которые маршрутизация приложений оставляет вне VPN, теперь идут через Elarni, и он отправляет их напрямую.</string>
     <string name="block_connections_without_vpn_is_off">«Блокировка соединений без VPN» выключена. Маршрутизация приложений снова оставляет свои приложения вне VPN.</string>
@@ -54,6 +55,8 @@
     <string name="some_settings_are_invalid_check_port">Некоторые настройки недопустимы. Проверьте номера портов, диапазоны, адреса DNS и обязательные данные для входа.</string>
     <string name="the_connection_could_not_start_check">Не удалось начать подключение. Проверьте сервер, сеть, порты прокси и файлы маршрутизации и повторите.</string>
     <string name="this_profile_could_not_be_imported">Не удалось импортировать профиль. Проверьте ссылку или конфигурацию целиком и попробуйте снова.</string>
+    <string name="check_the_entered_value_and_try_again">Проверьте введённое значение и повторите попытку.</string>
+    <string name="check_the_entered_host_or_address">Укажите корректные имена хостов или адреса (до 8 запасных хостов) и повторите попытку.</string>
     <string name="this_server_has_no_encryption">У этого сервера нет шифрования: ни TLS, ни REALITY, ни шифрования VLESS. Elarni принимает такой сервер только в частной сети.</string>
     <string name="elarni_cannot_read_its_saved_data">Elarni не может прочитать сохранённые данные на этом устройстве. Сбросьте Elarni, затем восстановите резервную копию или снова добавьте подписки.</string>
     <string name="elarni_could_not_open_or_save_its">Elarni не удалось открыть или сохранить зашифрованные данные. Имеющиеся данные сохранены. Перезапустите Elarni. Если это не помогает, начать заново можно только очистив хранилище Elarni в настройках Android › Приложения: серверы и настройки будут удалены.</string>
@@ -213,6 +216,9 @@
     <string name="name">Название</string>
     <string name="rename_subscription">Переименовать подписку</string>
     <string name="rename_server">Переименовать сервер</string>
+    <string name="enter_a_name">Введите название.</string>
+    <string name="name_too_long">Название должно быть не длиннее 1024 символов.</string>
+    <string name="name_contains_invalid_characters">Название не может содержать управляющие символы.</string>
     <string name="close">Закрыть</string>
     <string name="show_again">Показать снова</string>
     <string name="hidden_servers_2">Скрытые серверы</string>
@@ -504,6 +510,7 @@
     <string name="local_proxy_2_2">Локальный прокси</string>
     <string name="export_draft_profile">Экспорт черновика профиля</string>
     <string name="load_into_draft">Загрузить в черновик</string>
+    <string name="load_from_file">Загрузить из файла</string>
     <string name="use_a_valid_android_per_app">Используйте корректный профиль приложений Android. Профили других платформ несовместимы.</string>
     <string name="android_per_app_profile_json">JSON профиля приложений Android</string>
     <string name="use_package_list">Использовать список пакетов</string>
@@ -518,21 +525,30 @@
     <string name="the_system_on_this_phone_keeps">Система этого телефона не даёт Elarni прочитать установленные приложения. Разрешите это в настройках приложения Elarni и вернитесь сюда.</string>
     <string name="open_app_settings">Открыть настройки приложения</string>
     <string name="no_apps_match_your_search">Нет приложений по вашему запросу.</string>
-    <string name="show_more">Показать ещё</string>
-    <string name="installed_apps">Установленные приложения</string>
     <string name="each_app_can_connect_directly_follow">Для каждого приложения: напрямую, по правилам, блокировать, сервер или локальный прокси.</string>
     <string name="apps_in_a_work_profile_or_private_space">Приложения в рабочем профиле и личном пространстве не входят в этот VPN: Android даёт каждому профилю свой.</string>
     <string name="follow_routing_rules">По правилам маршрутизации</string>
     <string name="other_apps">Другие приложения</string>
-    <string name="traffic">Трафик</string>
+    <string name="all_other_apps">Все остальные приложения</string>
     <string name="local_proxy_2">Локальный прокси…</string>
     <string name="app_not_installed">Не установлено на этом устройстве, поэтому правило ни к чему не применяется.</string>
     <string name="shares_one_rule_with">Общее правило с %1$s: Android запускает их как одно приложение.</string>
     <string name="traffic_as_set_for">Трафик: %1$s, как задано для %2$s.</string>
-    <string name="selected_apps">Выбранные приложения · %1$s</string>
+    <string name="selected_apps">Приложения в списке · %1$s</string>
+    <string name="add_apps_title">Добавить приложения</string>
+    <string name="add_apps_action">Добавить</string>
+    <string name="no_apps_listed_yet">В списке пока нет приложений.</string>
+    <string name="remove_from_list">Убрать из списка</string>
+    <string name="per_app_mode_bypass">В обход</string>
+    <string name="per_app_mode_only_listed">Только список</string>
+    <string name="per_app_summary_bypass">Приложения из списка подключаются напрямую, мимо VPN.</string>
+    <string name="per_app_summary_bypass_other">Все остальные приложения идут по вашим правилам маршрутизации.</string>
+    <string name="per_app_summary_only">Только приложения из списка используют VPN и идут по вашим правилам маршрутизации.</string>
+    <string name="per_app_summary_only_other">Все остальные приложения подключаются напрямую.</string>
+    <string name="per_app_summary_off">Выкл. Все приложения идут по вашим правилам маршрутизации.</string>
+    <string name="per_app_summary_off_kept">Список сохраняется на случай, когда вы снова включите этот режим.</string>
     <string name="loading_app_list">Загрузка списка приложений…</string>
     <string name="search_installed_apps">Поиск установленных приложений</string>
-    <string name="mode">Режим</string>
     <string name="bypass_listed_apps">Выбранные приложения в обход</string>
     <string name="only_listed_apps">Только выбранные приложения</string>
     <string name="server">Сервер · %1$s</string>
@@ -541,11 +557,8 @@
     <string name="local_proxy">Локальный прокси · %1$s</string>
     <string name="couldn_t_load_installed_apps_reopen">Не удалось загрузить установленные приложения. Откройте этот экран снова, чтобы повторить.</string>
     <string name="these_apps_connect_directly_but_they">Эти приложения идут напрямую, но всё равно видят, что VPN включён.</string>
-    <string name="added">Добавлено</string>
-    <string name="installed">Установлено</string>
-    <string name="not_installed">Не установлено</string>
+    <string name="installed">Установленные</string>
     <string name="russian_apps">Российские приложения</string>
-    <string name="presets">Наборы</string>
     <string name="password">Пароль</string>
     <string name="username">Имя пользователя</string>
     <string name="enter_valid_numbers_and_cidr_routes">Перед сохранением введите допустимые числа и маршруты CIDR.</string>
@@ -608,7 +621,6 @@
     <string name="follow_system">Как в системе</string>
     <string name="light">Светлая</string>
     <string name="dark">Тёмная</string>
-    <string name="close_2">%1$s · Закрыть</string>
     <string name="not_set">Не задано</string>
     <string name="that_is_elarni_s_own_proxy">Это собственный порт прокси Elarni. Укажите порт другого приложения.</string>
     <string name="use_only_the_address_and_port">Укажите только адрес и порт, без логина и пути.</string>
@@ -807,12 +819,6 @@
         <item quantity="many">Добавить %d приложений</item>
         <item quantity="other">Добавить %d приложения</item>
     </plurals>
-    <plurals name="showing_apps">
-        <item quantity="one">Показано %1$d из %2$d приложения</item>
-        <item quantity="few">Показано %1$d из %2$d приложений</item>
-        <item quantity="many">Показано %1$d из %2$d приложений</item>
-        <item quantity="other">Показано %1$d из %2$d приложений</item>
-    </plurals>
     <plurals name="per_app_target_missing_named">
         <item quantity="one">%1$d приложение в «Маршрутизации приложений» (%2$s) использует сервер, которого больше нет. Выберите для него другую цель в «Маршрутизации приложений».</item>
         <item quantity="few">%1$d приложения в «Маршрутизации приложений» (%2$s) используют серверы, которых больше нет. Выберите для каждого другую цель в «Маршрутизации приложений».</item>
@@ -824,6 +830,18 @@
         <item quantity="few">%1$d приложения в «Маршрутизации приложений» (%2$s) остались без серверов: их больше нет в подписке. Выберите для каждого другую цель в «Маршрутизации приложений».</item>
         <item quantity="many">%1$d приложений в «Маршрутизации приложений» (%2$s) остались без серверов: их больше нет в подписке. Выберите для каждого другую цель в «Маршрутизации приложений».</item>
         <item quantity="other">%1$d приложения в «Маршрутизации приложений» (%2$s) остались без серверов: их больше нет в подписке. Выберите для каждого другую цель в «Маршрутизации приложений».</item>
+    </plurals>
+    <plurals name="per_app_target_chained_named">
+        <item quantity="one">%1$d приложение в «Маршрутизации приложений» (%2$s) направлено через сервер, который подключается через другой сервер и не может быть целью приложения. Выберите для него другой сервер в «Маршрутизации приложений».</item>
+        <item quantity="few">%1$d приложения в «Маршрутизации приложений» (%2$s) направлены через серверы, которые подключаются через другой сервер и не могут быть целью приложения. Выберите для каждого другой сервер в «Маршрутизации приложений».</item>
+        <item quantity="many">%1$d приложений в «Маршрутизации приложений» (%2$s) направлены через серверы, которые подключаются через другой сервер и не могут быть целью приложения. Выберите для каждого другой сервер в «Маршрутизации приложений».</item>
+        <item quantity="other">%1$d приложения в «Маршрутизации приложений» (%2$s) направлены через серверы, которые подключаются через другой сервер и не могут быть целью приложения. Выберите для каждого другой сервер в «Маршрутизации приложений».</item>
+    </plurals>
+    <plurals name="per_app_target_server_chained">
+        <item quantity="one">%1$d приложение в «Маршрутизации приложений» (%2$s) направлено через сервер, который теперь подключается через другой сервер и не может быть целью приложения. Выберите для него другой сервер в «Маршрутизации приложений».</item>
+        <item quantity="few">%1$d приложения в «Маршрутизации приложений» (%2$s) направлены через серверы, которые теперь подключаются через другой сервер и не могут быть целью приложения. Выберите для каждого другой сервер в «Маршрутизации приложений».</item>
+        <item quantity="many">%1$d приложений в «Маршрутизации приложений» (%2$s) направлены через серверы, которые теперь подключаются через другой сервер и не могут быть целью приложения. Выберите для каждого другой сервер в «Маршрутизации приложений».</item>
+        <item quantity="other">%1$d приложения в «Маршрутизации приложений» (%2$s) направлены через серверы, которые теперь подключаются через другой сервер и не могут быть целью приложения. Выберите для каждого другой сервер в «Маршрутизации приложений».</item>
     </plurals>
     <plurals name="backup_restored_per_app_targets">
         <item quantity="one">%1$d приложение (%2$s) шло через сервер, которого нет в копии или который в ней скрыт. Теперь оно следует правилам маршрутизации.</item>
@@ -929,6 +947,29 @@
     <string name="routing_step_apps">Приложения</string>
     <string name="routing_step_rules">Правила</string>
     <string name="routing_step_other">Всё остальное</string>
+    <string name="routing_by_rules">По правилам</string>
+    <plurals name="routing_fork_only">
+        <item quantity="one">Дальше идёт только %1$s.</item>
+        <item quantity="few">Дальше идут только %1$s.</item>
+        <item quantity="many">Дальше идут только %1$s.</item>
+        <item quantity="other">Дальше идут только %1$s.</item>
+    </plurals>
+    <string name="routing_fork_only_rest">Остальные приложения до правил не доходят.</string>
+    <plurals name="routing_fork_only_count">
+        <item quantity="one">Дальше идёт только %1$d приложение из списка.</item>
+        <item quantity="few">Дальше идут только %1$d приложения из списка.</item>
+        <item quantity="many">Дальше идут только %1$d приложений из списка.</item>
+        <item quantity="other">Дальше идут только %1$d приложений из списка.</item>
+    </plurals>
+    <string name="routing_fork_none">Дальше не идёт ни одно приложение: у каждого выбранного своя цель.</string>
+    <string name="routing_fork_except">Дальше идут все приложения, кроме %1$s.</string>
+    <plurals name="routing_fork_except_count">
+        <item quantity="one">Дальше идут все приложения, кроме %1$d выбранного.</item>
+        <item quantity="few">Дальше идут все приложения, кроме %1$d выбранных.</item>
+        <item quantity="many">Дальше идут все приложения, кроме %1$d выбранных.</item>
+        <item quantity="other">Дальше идут все приложения, кроме %1$d выбранных.</item>
+    </plurals>
+    <string name="routing_fork_all">Дальше идут все приложения.</string>
     <string name="network_routes">Сетевые маршруты</string>
     <string name="network_routes_all">Все адреса идут в VPN.</string>
     <string name="network_routes_all_addresses">Все адреса</string>
@@ -1005,6 +1046,7 @@
     <string name="routing_viewing_off">Вы смотрите «%1$s». Для «%2$s» выбран «%3$s», но он выключен.</string>
     <string name="routing_viewing_none">Вы смотрите «%1$s». У «%2$s» сейчас нет своей маршрутизации.</string>
     <string name="routing_use_for">Использовать для «%1$s»</string>
+    <string name="routing_stop_using_for">Не использовать для «%1$s»</string>
     <string name="routing_turn_on_and_use_for">Включить и использовать для «%1$s»</string>
     <string name="routing_back_to_current">Вернуться к текущему</string>
     <string name="routing_view_profile_hint">Выберите профиль, чтобы увидеть его правила</string>
@@ -1145,6 +1187,7 @@
     <string name="list_files_title">Файлы списков</string>
     <string name="reduce_routing_data_help">Применяется при обновлении данных маршрутизации. Сохраняет полные подходящие записи и оригиналы; при сбое используются полные файлы.</string>
     <string name="downloaded_lists">Скачиваемые списки доменов</string>
+    <string name="downloaded_lists_order">Порядок скачиваемых списков</string>
     <string name="downloaded_lists_none">Нет. Список по ссылке добавляет свои сайты в группу.</string>
     <string name="sites_go_to">Сайты идут в</string>
     <string name="add_list">Добавить список</string>
@@ -1176,4 +1219,10 @@
         <item quantity="other">%1$d изменений</item>
     </plurals>
     <string name="help_for">Справка: %1$s</string>
+    <string name="recovery_select_server_first">Сначала выберите сервер на главной, чтобы включить восстановление подключения.</string>
+    <string name="head_no_response_body">Не используется для запросов HEAD.</string>
+    <string name="system_vpn_always_needs_login">Системный VPN всегда требует логин прокси. Открытым может быть только режим локального прокси.</string>
+    <string name="used_only_with_system_vpn">Включите системный VPN в разделе «Настройки &gt; Подключение», чтобы использовать эти настройки.</string>
+    <string name="auto_update_needs_feed">Укажите адрес ленты обновлений выше, чтобы включить автообновление.</string>
+    <string name="included_routes_overridden">Переопределено, пока включён захват всех IP-маршрутов.</string>
 </resources>

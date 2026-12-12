@@ -109,7 +109,7 @@ void registerShippedNotices() {
 
 bool _sameJson(Object? a, Object? b) {
   try {
-    return jsonEncode(a) == jsonEncode(b);
+    return canonicalJsonEncode(a) == canonicalJsonEncode(b);
   } on Object {
     return false;
   }
@@ -245,11 +245,12 @@ class _ElarniAppState extends State<ElarniApp> {
   @override
   void initState() {
     super.initState();
-    // Windows and Linux replace themselves through the core; macOS links the
-    // page, and so does a recording build, which a release would end.
+    // Every desktop platform reads the update feed through the core; Windows
+    // and Linux also replace themselves, except recording builds.
     desktop
       ..onQuit = widget.onQuit
       ..beforeQuit = widget.quitGate?.allows
+      ..feedControl = control
       ..updateControl = widget.desktopCore && !recordingBuild ? control : null
       ..addListener(_desktopChanged);
     unawaited(desktop.load());
@@ -595,6 +596,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   // The subscription whose details panel is open, by ID.
   String? _detailsPanel;
   final _subscriptionsScroll = ScrollController();
+  final _routingScroll = ScrollController();
   final _subscriptionFooter = GlobalKey();
   SettingsCategory _settingsCategory = SettingsCategory.general;
   // The Routing page's view: null for the path a connection takes, with the
@@ -648,7 +650,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     _adoptPingSettings();
     _wasWindowShown = _windowShown;
     // The rates are read only while the window is shown; returning from hidden
-    // on macOS refreshes state, recovery and servers at once.
+    // refreshes state, recovery and servers at once.
     _lifecycle = AppLifecycleListener(
       onStateChange: (_) {
         if (!mounted) return;
@@ -656,7 +658,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         final revealed = shown && !_wasWindowShown;
         _wasWindowShown = shown;
         _followMonitoring();
-        if (revealed && !widget.desktopCore) {
+        if (revealed) {
           unawaited(_refreshState(queue: true));
           unawaited(_refreshAutomation());
           unawaited(_refreshSubscriptions());
@@ -675,15 +677,21 @@ class _ElarniHomeState extends State<ElarniHome> {
       if (mounted) unawaited(_refreshState(queue: true));
     });
     _load(pingOnLoad: true);
-    // A hidden macOS window reads a calm connection every 10 s because each
-    // read wakes the tunnel extension; the platform tells status changes.
+    // A hidden window reads a calm connection every 10 s; a visible calmly
+    // disconnected macOS window polls every 5 s as a fallback. The backend
+    // pushes status changes as they happen.
     _localStateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (mounted && !_busy && timer.tick % 60 == 0) {
         unawaited(widget.desktop.remindExpiring(_subscriptions));
       }
+      final statePeriod = _hiddenCalm
+          ? 10
+          : _disconnectedCalm
+          ? 5
+          : 1;
       if (mounted &&
           !_busy &&
-          (!_hiddenCalm || timer.tick % 10 == 0) &&
+          timer.tick % statePeriod == 0 &&
           // Unreadable cosmetic preferences must not stop connection status.
           (widget.desktop.hostAvailable ||
               widget.desktopCore && _state == TunnelState.connected))
@@ -725,6 +733,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     _nodeSearch.dispose();
     _settingsSearch.dispose();
     _subscriptionsScroll.dispose();
+    _routingScroll.dispose();
     widget.tunnelControl.setImportListener(null);
     widget.tunnelControl.setStateListener(null);
     _pingURL.dispose();
@@ -933,7 +942,9 @@ class _ElarniHomeState extends State<ElarniHome> {
     }
     _perAppDraft?.rebase(perAppSettings);
     final routes = _withRouteChecks(_settings);
-    final routesEditable = !_busy && _settingsLoaded;
+    final routesInactive =
+        widget.desktopCore && _settingsLoaded && !_settings.xrayTunEnabled;
+    final routesEditable = !_busy && _settingsLoaded && !routesInactive;
     const routeRowPadding = EdgeInsets.symmetric(horizontal: 4);
     Widget routeToggle(
       String title,
@@ -972,8 +983,10 @@ class _ElarniHomeState extends State<ElarniHome> {
         final paused = !shown.xrayTunEnabled;
         final settings = paused ? edited.copyWith(perAppMode: 'off') : edited;
         final routeError = settings.routeEnforcementError;
-        if (routeError != null)
+        if (routeError != null) {
+          _perAppDraft?.returnToSelected?.call();
           throw FormatException(routeEnforcementText(routeError));
+        }
         // The editor, which keeps the draft, says why, and only it: a known
         // cause as the window would word it, else that trying again may help.
         ConnectionIssue? issue;
@@ -995,7 +1008,10 @@ class _ElarniHomeState extends State<ElarniHome> {
       },
       onShowNetworkRoutes: () => unawaited(_openRoutingTab(2)),
       onSubView: (open) {
-        if (_perAppSubView != open) setState(() => _perAppSubView = open);
+        if (_perAppSubView != open) {
+          setState(() => _perAppSubView = open);
+          if (_routingScroll.hasClients) _routingScroll.jumpTo(0);
+        }
       },
     );
     // The rules are those of the chosen server's subscription.
@@ -1069,80 +1085,109 @@ class _ElarniHomeState extends State<ElarniHome> {
         }
       },
     );
-    Widget networkRoutes() => Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Align(
-          alignment: AlignmentDirectional.centerStart,
-          child: DefaultTextStyle.merge(
-            style: elarniTitleStyle(context),
-            child: ElarniHelpLabel(
-              l10n.networkRoutes,
-              // Windows and Linux use the routes in one connection mode only.
-              help: widget.desktopCore
-                  ? '${l10n.networkRoutesHelp} '
-                        '${l10n.networkRoutesInMode(l10n.systemWideVpn)}'
-                  : l10n.networkRoutesHelp,
+    Widget networkRoutes() {
+      final warnTone = statusToneColors(context, StatusTone.warning);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: DefaultTextStyle.merge(
+              style: elarniTitleStyle(context),
+              child: ElarniHelpLabel(
+                l10n.networkRoutes,
+                // Windows and Linux use the routes in one connection mode only.
+                help: widget.desktopCore
+                    ? '${l10n.networkRoutesHelp} '
+                          '${l10n.networkRoutesInMode(l10n.systemWideVpn)}'
+                    : l10n.networkRoutesHelp,
+              ),
             ),
           ),
-        ),
-        const SizedBox(height: 8),
-        for (final included in [true, false])
-          ElarniSelectTile(
-            contentPadding: routeRowPadding,
-            title: Text(included ? l10n.includedRoutes : l10n.excludedRoutes),
-            subtitle: Text(switch (included
-                ? routes.includedRoutes
-                : routes.excludedRoutes) {
-              [] => l10n.none,
-              final list => list.join(', '),
-            }),
-            onTap: routesEditable
-                ? () => unawaited(_editRoutes(included: included))
-                : null,
-            trailing: OutlinedButton(
-              onPressed: routesEditable
-                  ? () => unawaited(_editRoutes(included: included))
-                  : null,
-              child: Text(l10n.edit),
+          if (routesInactive) ...[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('network-routes-needs-vpn-mode'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: warnTone.$2,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                l10n.networkRoutesInMode(l10n.systemWideVpn),
+                style: TextStyle(color: warnTone.$1, fontSize: 13),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Opacity(
+            opacity: routesInactive ? 0.55 : 1,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final included in [true, false])
+                  ElarniSelectTile(
+                    contentPadding: routeRowPadding,
+                    title: Text(
+                      included ? l10n.includedRoutes : l10n.excludedRoutes,
+                    ),
+                    subtitle: Text(switch (included
+                        ? routes.includedRoutes
+                        : routes.excludedRoutes) {
+                      [] => l10n.none,
+                      final list => list.join(', '),
+                    }),
+                    onTap: routesEditable
+                        ? () => unawaited(_editRoutes(included: included))
+                        : null,
+                    trailing: OutlinedButton(
+                      onPressed: routesEditable
+                          ? () => unawaited(_editRoutes(included: included))
+                          : null,
+                      child: Text(l10n.edit),
+                    ),
+                  ),
+                const Divider(height: 24),
+                routeToggle(
+                  l10n.enforceTunnelRoutes,
+                  routes.enforceRoutes,
+                  (routes, value) => routes.copyWith(enforceRoutes: value),
+                  help: widget.desktopCore
+                      ? l10n.enforceRoutesDesktopHelp
+                      : l10n.enforceRoutesMacHelp,
+                ),
+                if (widget.desktopCore)
+                  routeToggle(
+                    l10n.includeAllNetworks,
+                    routes.includeAllNetworks,
+                    (routes, value) =>
+                        routes.copyWith(includeAllNetworks: value),
+                    help: l10n.includeAllNetworksHelp,
+                  ),
+                if (!widget.linux)
+                  ElarniSwitchTile(
+                    contentPadding: routeRowPadding,
+                    title: ElarniHelpLabel(
+                      l10n.compatibilityRouteExclusions,
+                      help: l10n.compatibilityRouteExclusionsHelp,
+                    ),
+                    value: routes.hideVPNIcon,
+                    onChanged: routesEditable ? _toggleHideVPNIcon : null,
+                  ),
+              ],
             ),
           ),
-        const Divider(height: 24),
-        routeToggle(
-          l10n.enforceTunnelRoutes,
-          routes.enforceRoutes,
-          (routes, value) => routes.copyWith(enforceRoutes: value),
-          help: widget.desktopCore
-              ? l10n.enforceRoutesDesktopHelp
-              : l10n.enforceRoutesMacHelp,
-        ),
-        if (widget.desktopCore)
-          routeToggle(
-            l10n.includeAllNetworks,
-            routes.includeAllNetworks,
-            (routes, value) => routes.copyWith(includeAllNetworks: value),
-            help: l10n.includeAllNetworksHelp,
-          ),
-        if (!widget.linux)
-          ElarniSwitchTile(
-            contentPadding: routeRowPadding,
-            title: ElarniHelpLabel(
-              l10n.compatibilityRouteExclusions,
-              help: l10n.compatibilityRouteExclusionsHelp,
+          if (_routesNotice case final notice?)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Semantics(
+                liveRegion: true,
+                child: Text(notice, key: const Key('network-routes-notice')),
+              ),
             ),
-            value: routes.hideVPNIcon,
-            onChanged: routesEditable ? _toggleHideVPNIcon : null,
-          ),
-        if (_routesNotice case final notice?)
-          Padding(
-            padding: const EdgeInsets.only(top: 12),
-            child: Semantics(
-              liveRegion: true,
-              child: Text(notice, key: const Key('network-routes-notice')),
-            ),
-          ),
-      ],
-    );
+        ],
+      );
+    }
     // "Launch app at login" shows it on, and "Start hidden in the tray" can change, alike.
     final loginOn = const [
       'enabled',
@@ -1180,7 +1225,9 @@ class _ElarniHomeState extends State<ElarniHome> {
           label: l10n.edit,
           title: Text(l10n.connectionRecovery),
           subtitle: Text(
-            _automation['enabled'] != true
+            _selectedNode == null
+                ? l10n.recoverySelectServerFirst
+                : _automation['enabled'] != true
                 ? l10n.recoveryOffSummary
                 : _automation['policy'] == 'fixed'
                 ? l10n.recoveryFixedSummary
@@ -1204,17 +1251,17 @@ class _ElarniHomeState extends State<ElarniHome> {
               ? l10n.untrustedWifiDesktopHelp
               : l10n.untrustedWifiMacHelp,
         ),
-        if (_settings.connectOnUntrustedWiFi) ...[
-          action(
-            label: l10n.edit,
-            title: Text(l10n.trustedWifiNetworks),
-            subtitle: Text(
-              _settings.trustedWiFiNetworks.isEmpty
-                  ? l10n.noTrustedWifi
-                  : _settings.trustedWiFiNetworks.join(', '),
-            ),
-            onPressed: _busy ? null : _editTrustedWiFi,
+        action(
+          label: l10n.edit,
+          title: Text(l10n.trustedWifiNetworks),
+          subtitle: Text(
+            _settings.trustedWiFiNetworks.isEmpty
+                ? l10n.noTrustedWifi
+                : _settings.trustedWiFiNetworks.join(', '),
           ),
+          onPressed: _busy ? null : _editTrustedWiFi,
+        ),
+        if (_settings.connectOnUntrustedWiFi) ...[
           if (_automation['wifi'] == 'locationDenied')
             ListTile(subtitle: Text(l10n.windowsWifiLocationHelp)),
           if (_automation['wifi'] == 'nameUnreadable')
@@ -1248,6 +1295,28 @@ class _ElarniHomeState extends State<ElarniHome> {
                   ),
           ),
         if (_systemError != null) errorNotice(_systemError!),
+        // macOS: the host keeps both, as a Cmd-drag out of the menu bar
+        // removes the icon.
+        if (widget.desktop.appPresence case final presence?) ...[
+          ElarniSwitchTile(
+            title: ElarniHelpLabel(
+              l10n.showMenuBarIcon,
+              help: l10n.showMenuBarIconHelp,
+            ),
+            value: presence.menuBarIcon,
+            onChanged: (value) =>
+                widget.desktop.setAppPresence(menuBarIcon: value),
+          ),
+          ElarniSwitchTile(
+            title: ElarniHelpLabel(
+              l10n.hideDockWhenClosed,
+              help: l10n.hideDockWhenClosedHelp,
+            ),
+            value: presence.hideDockWhenClosed,
+            onChanged: (value) =>
+                widget.desktop.setAppPresence(hideDockWhenClosed: value),
+          ),
+        ],
         toggle(
           l10n.disconnectOnSleep,
           _settings.disconnectOnSleep,
@@ -1322,13 +1391,10 @@ class _ElarniHomeState extends State<ElarniHome> {
                       : widget.desktop.updateFeedURL,
                 ),
                 if (widget.desktop.updateFeedURL.isNotEmpty &&
-                    widget.desktop.updateChecked != null)
+                    widget.desktop.updateChecked != null &&
+                    widget.desktop.availableUpdate == null)
                   Text(
-                    widget.desktop.availableUpdate != null
-                        ? l10n.updateAvailable(
-                            widget.desktop.availableUpdate!.version,
-                          )
-                        : widget.desktop.updateChecked!.read
+                    widget.desktop.updateChecked!.read
                         ? l10n.upToDate
                         : l10n.feedUnreadable,
                   ),
@@ -1337,6 +1403,7 @@ class _ElarniHomeState extends State<ElarniHome> {
             label: l10n.edit,
             onPressed: widget.desktop.saving ? null : _editUpdateFeed,
           ),
+          ?_settingsUpdateTile(context),
           // Only where the core can replace this install.
           if (widget.desktop.updateSupport != null)
             ElarniSwitchTile(
@@ -1344,12 +1411,19 @@ class _ElarniHomeState extends State<ElarniHome> {
                 l10n.autoUpdate,
                 help: l10n.autoUpdateHelp,
               ),
-              value: widget.desktop.autoUpdate,
-              onChanged: widget.desktop.saving
+              subtitle: widget.desktop.updateFeedURL.isEmpty
+                  ? Text(l10n.autoUpdateNeedsFeed)
+                  : null,
+              value:
+                  widget.desktop.updateFeedURL.isNotEmpty &&
+                  widget.desktop.autoUpdate,
+              onChanged:
+                  widget.desktop.saving || widget.desktop.updateFeedURL.isEmpty
                   ? null
                   : (value) => _saveDesktop(autoUpdate: value),
             ),
         ],
+        if (widget.desktop.error != null) errorNotice(widget.desktop.error!),
       ],
       SettingsCategory.appearance: () => [
         ElarniSelectTile(
@@ -1473,7 +1547,8 @@ class _ElarniHomeState extends State<ElarniHome> {
               _busy ||
                   widget.desktopCore &&
                       !_settings.xrayTunEnabled &&
-                      !_settings.systemProxy
+                      !_settings.systemProxy &&
+                      !_settings.blockWithoutVPN
               ? null
               : (value) {
                   final next = widget.desktopCore
@@ -1612,16 +1687,27 @@ class _ElarniHomeState extends State<ElarniHome> {
           trailing: Wrap(
             spacing: 4,
             children: [
+              if (_inboundLogin['username'] case final username?)
+                TextButton(
+                  key: const Key('proxy-copy-username'),
+                  onPressed: () =>
+                      Clipboard.setData(ClipboardData(text: username)),
+                  child: Text(l10n.copyUsername),
+                ),
               if (_inboundLogin['password'] case final password?) ...[
                 TextButton(
                   onPressed: () =>
                       _set(() => _showInboundPassword = !_showInboundPassword),
                   child: Text(_showInboundPassword ? l10n.hide : l10n.show),
                 ),
-                TextButton(
-                  onPressed: () =>
-                      Clipboard.setData(ClipboardData(text: password)),
-                  child: Text(l10n.copy),
+                Tooltip(
+                  message: l10n.copyPassword,
+                  child: TextButton(
+                    key: const Key('proxy-copy-password'),
+                    onPressed: () =>
+                        Clipboard.setData(ClipboardData(text: password)),
+                    child: Text(l10n.copy),
+                  ),
                 ),
               ],
               OutlinedButton(
@@ -1737,17 +1823,22 @@ class _ElarniHomeState extends State<ElarniHome> {
                   _settings.copyWith(fragmentationEnabled: value),
                 ),
         ),
-        action(
-          label: l10n.edit,
-          title: Text(l10n.fragmentationOptions),
-          subtitle: Text(
-            l10n.fragmentationSummary(
-              _settings.fragmentPackets,
-              _settings.fragmentLength,
-              _settings.fragmentInterval,
+        Opacity(
+          opacity: _settings.fragmentationEnabled ? 1 : 0.45,
+          child: action(
+            label: l10n.edit,
+            title: Text(l10n.fragmentationOptions),
+            subtitle: Text(
+              l10n.fragmentationSummary(
+                _settings.fragmentPackets,
+                _settings.fragmentLength,
+                _settings.fragmentInterval,
+              ),
             ),
+            onPressed: _busy || !_settings.fragmentationEnabled
+                ? null
+                : _editFragmentation,
           ),
-          onPressed: _busy ? null : _editFragmentation,
         ),
         toggle(
           l10n.enableDefaultVlessMux,
@@ -1871,6 +1962,14 @@ class _ElarniHomeState extends State<ElarniHome> {
             l10n.restoreBackup,
             help: l10n.restoreBackupHelp,
           ),
+          subtitle:
+              !{
+                TunnelState.disconnected,
+                TunnelState.prepared,
+                TunnelState.failed,
+              }.contains(_state)
+              ? Text(l10n.restoreBackupHelp)
+              : null,
           onPressed:
               _busy ||
                   !{
@@ -1961,6 +2060,16 @@ class _ElarniHomeState extends State<ElarniHome> {
       ],
       SettingsCategory.routes: () => [
         if (_routesError != null) errorNotice(_routesError!),
+        if (_routeTable == null && _routesError == null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+            child: Text(
+              _routesBusy ? l10n.refreshingEllipsis : l10n.routeTableHelp,
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
         if (_routeTable != null)
           SizedBox(
             height: 320,
@@ -2116,6 +2225,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           label: l10n.open,
           onPressed: () => setState(() => _page = DesktopPage.home),
         ),
+        if (widget.desktop.error != null) errorNotice(widget.desktop.error!),
       ],
     };
     // As the shell and the settings, a narrow window keeps its width for content.
@@ -2333,22 +2443,45 @@ class _ElarniHomeState extends State<ElarniHome> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 // Defaults shown before a load name no mode.
-                                if (_settingsLoaded &&
+                                if (!_perAppSubView &&
+                                    _settingsLoaded &&
                                     !_settings.xrayTunEnabled) ...[
-                                  Text(
-                                    // macOS has no connection mode, only the
-                                    // Xray TUN switch.
-                                    widget.desktopCore
-                                        ? l10n.perAppNeedsVpnMode(
-                                            l10n.systemWideVpn,
-                                          )
-                                        : l10n.perAppNeedsXrayTun,
-                                    key: const Key('per-app-needs-vpn-mode'),
-                                    style: TextStyle(
-                                      color: Theme.of(
+                                  Builder(
+                                    builder: (context) {
+                                      final warnTone = statusToneColors(
                                         context,
-                                      ).colorScheme.onSurfaceVariant,
-                                    ),
+                                        StatusTone.warning,
+                                      );
+                                      return Container(
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 10,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: warnTone.$2,
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          // macOS has no connection mode, only the
+                                          // Xray TUN switch.
+                                          widget.desktopCore
+                                              ? l10n.perAppNeedsVpnMode(
+                                                  l10n.systemWideVpn,
+                                                )
+                                              : l10n.perAppNeedsXrayTun,
+                                          key: const Key(
+                                            'per-app-needs-vpn-mode',
+                                          ),
+                                          style: TextStyle(
+                                            color: warnTone.$1,
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                      );
+                                    },
                                   ),
                                   const SizedBox(height: 16),
                                 ],
@@ -2358,6 +2491,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                           ),
                       ],
                       narrowPage: narrowPage,
+                      controller: _routingScroll,
                       // The path lists the profiles, as Subscriptions does.
                       caption:
                           _routingTab == null && _routing.profiles.isNotEmpty

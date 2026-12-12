@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'connection_diagnostics.dart';
 import 'per_app_routing.dart' show perAppRuleName;
 import 'platform_services.dart';
@@ -45,6 +47,12 @@ final class ConnectionIssue {
             error.code,
             l10n.issuePerAppTargetChainedNamed(apps),
             l10n.issuePerAppTargetChainedRemedy,
+          );
+        case 'per_app_proxy_own_port':
+          return ConnectionIssue(
+            error.code,
+            l10n.perAppTargetOwnPort(apps),
+            '',
           );
       }
     }
@@ -157,6 +165,7 @@ final class ConnectionIssue {
         l10n.issuePerAppTargetChained,
         l10n.issuePerAppTargetChainedRemedy,
       ),
+      'per_app_proxy_own_port' => (l10n.proxyIsOwnPort, ''),
       'assets_missing' => (
         l10n.issueAssetsMissing,
         l10n.issueAssetsMissingRemedy,
@@ -217,6 +226,14 @@ String? failureText(String code) => switch (code) {
 /// What the desktop backend's notice code says. macOS sends text it worded
 /// itself through the same listener, which is shown as it is.
 String listenerNotice(String value) {
+  if (value.contains('\n')) {
+    final parts = value.split('\n'), out = [for (final p in parts) _listenerNoticeLine(p)];
+    return out.indexed.any((e) => e.$2 != parts[e.$1]) ? out.join(' ') : value;
+  }
+  return _listenerNoticeLine(value);
+}
+
+String _listenerNoticeLine(String value) {
   const unsetProxy = 'system_proxy_not_set:';
   if (value.startsWith(unsetProxy)) {
     final port = int.tryParse(value.substring(unsetProxy.length));
@@ -230,6 +247,20 @@ String listenerNotice(String value) {
     if (value.startsWith(prefix) && value.length > prefix.length)
       return text(value.substring(prefix.length));
   }
+  for (final (prefix, text) in [
+    ('per_app_target_chained_kept:', l10n.perAppTargetChainedKeptNamed),
+    ('per_app_target_chained:', l10n.perAppTargetChainedNamed),
+  ]) {
+    if (value.startsWith(prefix)) {
+      final raw = value.substring(prefix.length);
+      try {
+        final decoded = raw.isEmpty ? null : jsonDecode(raw);
+        if (decoded is List && decoded.isNotEmpty && decoded.every((r) => r is String && r.isNotEmpty))
+          return text(decoded.cast<String>().map(perAppRuleName).toSet().join(', '));
+      } on Object {}
+      return value;
+    }
+  }
   return switch (value) {
     'links_failed' => l10n.clientLinksNotHandled,
     'link_failed' => l10n.clientLinkNotImported,
@@ -238,6 +269,8 @@ String listenerNotice(String value) {
     'scheduled_refresh_needs_review' => l10n.scheduledRefreshNeedsReview,
     'per_app_target_missing' => l10n.perAppTargetGoneKept,
     'per_app_target_gone' => l10n.perAppTargetGone,
+    'per_app_target_chained_kept' => l10n.perAppTargetChainedKept,
+    'per_app_target_chained' => l10n.perAppTargetChained,
     'per_app_target_unresolved' => l10n.perAppTargetUnresolved,
     'selected_server_replaced' => l10n.selectedServerReplaced,
     'managed_list_missing' => l10n.managedListMissing,

@@ -116,6 +116,7 @@ extension TunnelMethodChannel {
   /// that error names every rule routed through such a server. A catalog that cannot be read fails as it is.
   func connectionPlanSettings(_ settings: AppTunnelSettings,
                               store: @autoclosure () throws -> SubscriptionStore) throws -> [String: Any] {
+    try settings.validate()
     var map = settings.connectionPlanMap
     guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return map }
     var targets = settings.perAppTargets.filter { !$0.value.hasPrefix("node:") }
@@ -140,16 +141,67 @@ extension TunnelMethodChannel {
     var chained: Set<String> = []
     for (rule, node) in servers {
       guard let config = try? catalog.outbound(nodeID: node) else { continue }
-      // A profile's first outbound is the server, as the compiler takes it.
-      let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
-      let sockopt = (outbound?["streamSettings"] as? [String: Any])?["sockopt"] as? [String: Any]
-      // Any value but null, as the compiler judges it.
-      if let dialer = sockopt?["dialerProxy"], !(dialer is NSNull) { chained.insert(rule) }
+      if Self.outboundDialsThrough(config) { chained.insert(rule) }
     }
     guard chained.isEmpty else { throw RunnerTunnelError.perAppTargetChained(named(chained)) }
     map["perAppTargets"] = targets
     return map
   }
+
+  /// Whether `config`'s first outbound dials through another server, matching
+  /// `native/elarni-domain/src/compiler.rs`. Empty `""` and `null` are unchained;
+  /// non-null non-string values return `false` so the compiler rejects them as `unsupported_profile`.
+  static func outboundDialsThrough(_ config: [String: Any]) -> Bool {
+    let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
+    guard let stream = outbound?["streamSettings"] as? [String: Any] else { return false }
+    func dialer(_ sockopt: Any?) -> Any? { (sockopt as? [String: Any])?["dialerProxy"] }
+    func invalid(_ value: Any?) -> Bool {
+      guard let value else { return false }
+      return !(value is NSNull) && !(value is String)
+    }
+    func chained(_ value: Any?) -> Bool { (value as? String)?.isEmpty == false }
+    let sockopt = stream["sockopt"] as? [String: Any]
+    let mainDialer = dialer(sockopt)
+    let echDialer = dialer((stream["tlsSettings"] as? [String: Any])?["echSockopt"])
+    let download = downloadSettings(stream)
+    let downloadDialer = dialer(download?["sockopt"])
+    let downloadEchDialer = dialer((download?["tlsSettings"] as? [String: Any])?["echSockopt"])
+    if invalid(mainDialer) || invalid(echDialer) || invalid(downloadDialer) || invalid(downloadEchDialer) {
+      return false
+    }
+    if chained(mainDialer) || chained(echDialer) { return true }
+    let penetrate = (sockopt?["penetrate"] as? NSNumber)
+      .map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } == true
+    return (!penetrate && chained(downloadDialer)) || chained(downloadEchDialer)
+  }
+
+  private static func downloadSettings(_ stream: [String: Any]) -> [String: Any]? {
+    let rawMethod = stream["method"].flatMap { $0 is NSNull ? nil : $0 }
+    let rawNetwork = rawMethod ?? stream["network"]
+    let network = (rawNetwork as? String)?.lowercased() ?? "raw"
+    guard network == "xhttp" || network == "splithttp" else { return nil }
+    let key = stream["xhttpSettings"] is [String: Any] ? "xhttpSettings" : "splithttpSettings"
+    guard let transport = stream[key] as? [String: Any] else { return nil }
+    let rawExtra = transport["extra"].flatMap { $0 is NSNull ? nil : $0 }
+    let container = rawExtra != nil ? (rawExtra as? [String: Any]) : transport
+    return container?["downloadSettings"] as? [String: Any]
+  }
+
+  /// Per-app server targets whose server is missing or dials through another server.
+  func perAppBrokenTargets(store: SubscriptionStore) -> (missing: Set<String>, chained: Set<String>) {
+    let settings = settingsStore.current
+    guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return ([], []) }
+    var missing: Set<String> = [], chained: Set<String> = []
+    for (rule, target) in settings.perAppTargets where target.hasPrefix("node:") {
+      let node = String(target.dropFirst(5))
+      do { _ = try store.outboundRef(nodeID: node) }
+      catch SubscriptionError.notFound { missing.insert(rule); continue }
+      catch { continue }
+      if let config = try? store.outbound(nodeID: node), Self.outboundDialsThrough(config) { chained.insert(rule) }
+    }
+    return (missing, chained)
+  }
+
   @MainActor
   private func applyOnDemand(_ enabled: Bool, updatePlan: Bool = true) async throws {
     try Task.checkCancellation()
@@ -260,7 +312,18 @@ struct AppTunnelSettings: Codable, Equatable {
     if base == nil, (40...50).contains(memoryLimitMB) { memoryLimitMB = 0 }
     includedRoutes = included
     excludedRoutes = excluded
-    try validate()
+    try validate(requireEffectiveRoutes: base != nil)
+  }
+
+  private var effectiveExcludedRoutes: [String] {
+    excludedRoutes
+      + (includeAllNetworks ? [] : ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"])
+      + (hideVPNIcon ? ["0.0.0.0/8", "::/128"] : [])
+  }
+
+  var routesIPv6: Bool {
+    let ipv6 = includedRoutes.filter { $0.contains(":") }
+    return !ipv6.isEmpty && Self.hasEffectiveUserRoutes(included: ipv6, excluded: effectiveExcludedRoutes)
   }
 
   func validateRoutePolicy() throws {
@@ -277,7 +340,7 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
-  func validate() throws {
+  func validate(requireEffectiveRoutes: Bool = true) throws {
     func range(_ value: String, _ min: Int, _ max: Int) -> Bool {
       let parts = value.split(separator: "-", omittingEmptySubsequences: false)
       guard value.utf8.count <= 11, (1...2).contains(parts.count),
@@ -317,10 +380,14 @@ struct AppTunnelSettings: Codable, Equatable {
           Set(excludedRoutes).count == excludedRoutes.count,
           includedRoutes.allSatisfy(Self.validCIDR),
           excludedRoutes.allSatisfy(Self.validCIDR),
+          !requireEffectiveRoutes || Self.hasEffectiveUserRoutes(
+            included: includedRoutes.isEmpty ? ["0.0.0.0/0", "::/0"] : includedRoutes,
+            excluded: effectiveExcludedRoutes
+          ),
           perAppTargets.allSatisfy({ process, target in
             (perAppProcesses ?? []).contains(process) && (["direct", "routing", "block"].contains(target) ||
               target.hasPrefix("node:") && (6...133).contains(target.count) ||
-              target.hasPrefix("proxy:") && validProxy(String(target.dropFirst(6))))
+              target.hasPrefix("proxy:") && proxyPort(String(target.dropFirst(6))) != nil)
           }) else {
       throw RunnerTunnelError.invalidSettings
     }
@@ -337,19 +404,27 @@ struct AppTunnelSettings: Codable, Equatable {
           encodedSettings.count <= Self.maxSettingsPayloadBytes else {
       throw RunnerTunnelError.invalidSettings
     }
+    var seen: Set<String> = []
+    let ownPortRules = (perAppProcesses ?? []).filter { process in
+      guard seen.insert(process).inserted,
+            let target = perAppTargets[process], target.hasPrefix("proxy:"),
+            let port = proxyPort(String(target.dropFirst(6))) else { return false }
+      return port == socksPort || (httpInboundEnabled && port == httpPort)
+    }
+    guard ownPortRules.isEmpty else { throw RunnerTunnelError.perAppProxyOwnPort(ownPortRules) }
   }
 
-  /// A per-app proxy: SOCKS5 or HTTP on this Mac without a login, and none of Elarni's own listeners.
-  private func validProxy(_ text: String) -> Bool {
+  /// A per-app proxy's port when it is SOCKS5 or HTTP on this Mac without a login, else nil.
+  private func proxyPort(_ text: String) -> Int? {
     guard let url = URLComponents(string: text), let scheme = url.scheme?.lowercased(),
           ["socks", "socks5", "http"].contains(scheme),
           let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
           host.lowercased() == "localhost" || IPv4Address(host)?.isLoopback == true || IPv6Address(host)?.isLoopback == true,
           // HTTP defaults to port 80; SOCKS has no default.
           let port = url.port ?? (scheme == "http" ? 80 : nil), (1...65_535).contains(port),
-          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil, ["", "/"].contains(url.path),
-          port != socksPort, !httpInboundEnabled || port != httpPort else { return false }
-    return true
+          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil, ["", "/"].contains(url.path)
+    else { return nil }
+    return port
   }
 
   /// These settings after a restore renumbered servers ([nodeIDs] from the old IDs to the new ones). A
@@ -360,6 +435,18 @@ struct AppTunnelSettings: Codable, Equatable {
     result.perAppTargets = perAppTargets.mapValues { target in
       guard target.hasPrefix("node:") else { return target }
       return nodeIDs[String(target.dropFirst(5))].map { "node:" + $0 } ?? "routing"
+    }
+    return result
+  }
+
+  /// These settings after servers [nodeIDs] are deleted or hidden: apps routed through them follow
+  /// the routing rules instead of pointing at a server that is no longer available.
+  func routingPerAppServersInstead(_ nodeIDs: Set<String>) -> AppTunnelSettings {
+    guard !nodeIDs.isEmpty, !perAppTargets.isEmpty else { return self }
+    var result = self
+    result.perAppTargets = perAppTargets.mapValues { target in
+      guard target.hasPrefix("node:"), nodeIDs.contains(String(target.dropFirst(5))) else { return target }
+      return "routing"
     }
     return result
   }
@@ -503,6 +590,57 @@ struct AppTunnelSettings: Codable, Equatable {
     }
     return Data(bytes)
   }
+
+  private struct ParsedCIDR {
+    let bytes: [UInt8]
+    let bits: Int
+    init?(_ value: String) {
+      let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+      guard parts.count == 2, let bits = Int(parts[1]) else { return nil }
+      let raw = parts[0].contains(":")
+        ? IPv6Address(String(parts[0])).flatMap { AppTunnelSettings.masked($0.rawValue, prefix: bits) }
+        : IPv4Address(String(parts[0])).flatMap { AppTunnelSettings.masked($0.rawValue, prefix: bits) }
+      guard let raw else { return nil }
+      self.bytes = [UInt8](raw)
+      self.bits = bits
+    }
+    private init(bytes: [UInt8], bits: Int) { self.bytes = bytes; self.bits = bits }
+    func overlaps(_ other: ParsedCIDR) -> Bool {
+      guard bytes.count == other.bytes.count else { return false }
+      return (0..<min(bits, other.bits)).allSatisfy {
+        ((bytes[$0 / 8] ^ other.bytes[$0 / 8]) & (0x80 >> UInt8($0 % 8))) == 0
+      }
+    }
+    func covers(_ other: ParsedCIDR) -> Bool { bytes.count == other.bytes.count && bits <= other.bits && overlaps(other) }
+    func subtracting(_ removed: ParsedCIDR) -> [ParsedCIDR] {
+      guard overlaps(removed) else { return [self] }
+      if removed.covers(self) { return [] }
+      return (bits..<removed.bits).map { bit in
+        var sibling = [UInt8](repeating: 0, count: bytes.count)
+        for i in 0..<bit where (removed.bytes[i / 8] & (0x80 >> UInt8(i % 8))) != 0 {
+          sibling[i / 8] |= 0x80 >> UInt8(i % 8)
+        }
+        let flip: UInt8 = 0x80 >> UInt8(bit % 8)
+        if (removed.bytes[bit / 8] & flip) == 0 { sibling[bit / 8] |= flip }
+        return ParsedCIDR(bytes: sibling, bits: bit + 1)
+      }
+    }
+  }
+
+  private static func hasEffectiveUserRoutes(included: [String], excluded: [String]) -> Bool {
+    let parsedIncluded = included.compactMap(ParsedCIDR.init)
+    let parsedExcluded = excluded.compactMap(ParsedCIDR.init)
+    guard parsedIncluded.count == included.count, !parsedIncluded.isEmpty,
+          parsedExcluded.count == excluded.count else { return false }
+    func hasRemainder(_ prefix: ParsedCIDR, from start: Int) -> Bool {
+      for i in start..<parsedExcluded.count where prefix.overlaps(parsedExcluded[i]) {
+        let removed = parsedExcluded[i]
+        return !removed.covers(prefix) && prefix.subtracting(removed).contains { hasRemainder($0, from: i + 1) }
+      }
+      return true
+    }
+    return parsedIncluded.contains { hasRemainder($0, from: 0) }
+  }
 }
 final class TunnelSettingsStore {
   private static let key = "ElarniTunnelSettingsV1"
@@ -538,5 +676,13 @@ final class TunnelSettingsStore {
     try value.validate()
     defaults.set(try JSONEncoder().encode(value), forKey: Self.key)
     current = value
+  }
+
+  /// Restores original per-app server targets saved in a deletion journal on rollback or recovery.
+  func restorePerAppTargets(_ targets: [String: String]) throws {
+    var restored = current
+    let listed = Set(restored.perAppProcesses ?? [])
+    for (rule, target) in targets where listed.contains(rule) { restored.perAppTargets[rule] = target }
+    if restored != current { try save(restored) }
   }
 }

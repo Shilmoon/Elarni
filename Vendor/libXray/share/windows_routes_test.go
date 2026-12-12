@@ -82,8 +82,8 @@ func TestWindowsRoutesKeepEachIncludedPrefix(t *testing.T) {
 	}
 }
 
-// With FakeDNS every name resolves into 198.18.0.0/15 (and fc00::/18). A custom route list that
-// leaves the range out sends every connection by name to the physical network, where nothing answers.
+// With FakeDNS every name resolves into 198.18.0.0/15 (and fc00::/18), and the desktop TUN
+// answers DNS on 198.51.100.252/30 (and fd76:6f75:7465::/126). User exclusions cannot carve them out.
 func TestWindowsRoutesAlwaysCarryTheFakeDNSRanges(t *testing.T) {
 	has := func(routes []netip.Prefix, ip string) bool {
 		for _, p := range routes {
@@ -98,24 +98,85 @@ func TestWindowsRoutesAlwaysCarryTheFakeDNSRanges(t *testing.T) {
 		ipv4, ipv6 bool
 		count      int
 	}{
-		{&WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8"}}, true, false, 2},
-		{&WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8"}, EnforceRoutes: true}, true, false, 2},
-		// An IPv6 list gets the IPv6 range too.
-		{&WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8", "2001:db8::/32"}}, true, true, 4},
-		// A list that covers a range already gets no second route for it.
+		{&WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8"}}, true, false, 3},
+		{&WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8"}, EnforceRoutes: true}, true, false, 3},
+		// An IPv6 list gets the IPv6 FakeDNS and tunnel DNS ranges too.
+		{&WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8", "2001:db8::/32"}}, true, true, 6},
+		// A list that covers both IPv4 ranges already gets no extra route.
 		{&WindowsRoutePolicy{IncludedRoutes: []string{"198.0.0.0/8"}}, true, false, 1},
-		// The default list covers both ranges and gets no extra route (0: the count is not compared).
+		// The default list covers all four ranges and gets no extra route (0: count not compared).
 		{nil, true, true, 0},
-		// The user's exclusion still wins.
-		{&WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8"}, ExcludedRoutes: []string{"198.18.0.0/15"}}, false, false, 1},
+		// User exclusions overlapping FakeDNS or tunnel DNS do not remove them.
+		{&WindowsRoutePolicy{IncludedRoutes: []string{"10.0.0.0/8"}, ExcludedRoutes: []string{"198.18.0.0/15", "198.51.100.0/24"}}, true, false, 3},
 	} {
 		routes, err := WindowsRoutes(test.policy)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if has(routes, "198.18.3.4") != test.ipv4 || has(routes, "fc00::5") != test.ipv6 || test.count != 0 && len(routes) != test.count ||
-			slices.Contains(routes, fakeDNSPools[0]) != (test.count == 2 || test.count == 4) {
-			t.Errorf("policy %+v: routes %v, want the IPv4 range %v, the IPv6 range %v, %d routes", test.policy, routes, test.ipv4, test.ipv6, test.count)
+		if has(routes, "198.18.3.4") != test.ipv4 || has(routes, TunDNS4) != test.ipv4 ||
+			has(routes, "fc00::5") != test.ipv6 || has(routes, TunDNS6) != test.ipv6 ||
+			test.count != 0 && len(routes) != test.count ||
+			slices.Contains(routes, fakeDNSPools[0]) != (test.count == 3 || test.count == 6) {
+			t.Errorf("policy %+v: routes %v, want IPv4 %v, IPv6 %v, %d routes", test.policy, routes, test.ipv4, test.ipv6, test.count)
+		}
+	}
+}
+
+func TestWindowsRoutesProtectFakeDNSAndTunnelDNSAgainstExclusions(t *testing.T) {
+	has := func(routes []netip.Prefix, ip string) bool {
+		for _, p := range routes {
+			if p.Contains(netip.MustParseAddr(ip)) {
+				return true
+			}
+		}
+		return false
+	}
+	routes, err := WindowsRoutes(&WindowsRoutePolicy{
+		IncludedRoutes: []string{"0.0.0.0/0", "::/0"},
+		ExcludedRoutes: []string{"198.18.0.0/15", "fc00::/7", "198.51.100.0/24", "fd76:6f75:7465::/64"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantIn := range []string{"198.18.3.4", TunDNS4, "fc00::5", TunDNS6} {
+		if !has(routes, wantIn) {
+			t.Fatalf("protected address %s carved out by exclusions: %v", wantIn, routes)
+		}
+	}
+	for _, wantOut := range []string{"198.51.100.1", "fd00::1", "fd76:6f75:7465::100"} {
+		if has(routes, wantOut) {
+			t.Fatalf("non-protected excluded address %s still routed: %v", wantOut, routes)
+		}
+	}
+	// Excluding all IPv6 drops IPv6 FakeDNS and IPv6 tunnel DNS while keeping IPv4 protected.
+	for _, policy := range []*WindowsRoutePolicy{
+		{IncludedRoutes: []string{"0.0.0.0/0", "::/0"}, ExcludedRoutes: []string{"::/0"}},
+		{IncludedRoutes: []string{"10.0.0.0/8", "2001:db8::/32"}, ExcludedRoutes: []string{"2001:db8::/32"}},
+	} {
+		v4Only, err := WindowsRoutes(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !has(v4Only, "198.18.3.4") || !has(v4Only, TunDNS4) {
+			t.Fatalf("policy %+v lost IPv4 FakeDNS/DNS: %v", policy, v4Only)
+		}
+		for _, p := range v4Only {
+			if p.Addr().Is6() {
+				t.Fatalf("policy %+v kept IPv6 route %s after IPv6 was excluded", policy, p)
+			}
+		}
+	}
+}
+
+func TestWindowsRoutesRejectCompletelyExcludedIncludedRoutes(t *testing.T) {
+	for _, policy := range []*WindowsRoutePolicy{
+		{IncludedRoutes: []string{"10.0.0.0/8"}, ExcludedRoutes: []string{"10.0.0.0/8"}},
+		{IncludedRoutes: []string{"10.0.0.0/8"}, ExcludedRoutes: []string{"10.0.0.0/9", "10.128.0.0/9"}},
+		{IncludedRoutes: []string{"0.0.0.0/0", "::/0"}, ExcludedRoutes: []string{"0.0.0.0/0", "::/0"}},
+		{IncludedRoutes: []string{"10.0.0.0/8"}, ExcludedRoutes: []string{"0.0.0.0/0", "::/0"}, IncludeAllNetworks: true},
+	} {
+		if routes, err := WindowsRoutes(policy); err == nil || err.Error() != "invalid_routes" {
+			t.Fatalf("policy %+v: got (%v, %v), want invalid_routes", policy, routes, err)
 		}
 	}
 }

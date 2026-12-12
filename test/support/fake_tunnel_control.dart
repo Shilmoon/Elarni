@@ -568,12 +568,20 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Future<void> openUpdateLink(String url) async => openedUpdateLinks.add(url);
 
   /// The core's update replies; by default an install that cannot replace itself.
+  Map<String, Object?> checkUpdateValue = const {};
+  Object? checkUpdateError;
+  final checkedFeeds = <({String url, String? held})>[];
+  Future<void> Function()? onCheckUpdate;
   Map<String, Object?> updateStatusValue = const {'kind': ''};
   Object? updateStatusError;
   int updateStatusCalls = 0;
+  Future<void> Function()? onUpdateStatus;
   Map<String, Object?> downloadUpdateValue = const {};
   Object? downloadUpdateError;
   final downloadedAssets = <List<UpdateAsset>>[];
+  int discardUpdateCalls = 0;
+  Object? discardUpdateError;
+  Future<void> Function()? onDiscardUpdate;
 
   /// Runs before a download or install answers, so a test can hold it or
   /// read the preferences saved at that moment.
@@ -588,8 +596,17 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   Future<bool> Function()? onReserveIdleUpdate;
 
   @override
+  Future<Map<String, Object?>> checkUpdate(String url, {String? held}) async {
+    checkedFeeds.add((url: url, held: held));
+    await onCheckUpdate?.call();
+    if (checkUpdateError case final Object error) throw error;
+    return checkUpdateValue;
+  }
+
+  @override
   Future<Map<String, Object?>> updateStatus() async {
     updateStatusCalls++;
+    await onUpdateStatus?.call();
     if (updateStatusError case final Object error) throw error;
     return updateStatusValue;
   }
@@ -600,6 +617,13 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     await onDownloadUpdate?.call();
     if (downloadUpdateError case final Object error) throw error;
     return downloadUpdateValue;
+  }
+
+  @override
+  Future<void> discardUpdate() async {
+    discardUpdateCalls++;
+    await onDiscardUpdate?.call();
+    if (discardUpdateError case final Object error) throw error;
   }
 
   @override

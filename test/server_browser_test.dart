@@ -756,7 +756,13 @@ void main() {
         );
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final control = MetricsControl()..snapshot = countryFixture();
+        final fixture = countryFixture();
+        final control = MetricsControl()
+          ..snapshot = SubscriptionSnapshot(
+            selectedNodeId: fixture.selectedNodeId,
+            subscriptions: fixture.subscriptions,
+            signature: 'country-fixture',
+          );
         control.settings = control.settings.copyWith(monitoringEnabled: true);
         await tester.pumpWidget(
           ElarniApp(tunnelControl: control, windows: windows),
@@ -766,7 +772,7 @@ void main() {
         final initial = tester.widget(country);
         final reads = control.metricsReads;
         final stateReads = control.stateReads;
-        await tester.pump(const Duration(seconds: 4));
+        await tester.pump(const Duration(seconds: 5));
         await tester.pumpAndSettle();
         expect(control.metricsReads, greaterThan(reads));
         expect(control.stateReads, greaterThan(stateReads));
@@ -841,13 +847,19 @@ void main() {
         );
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final control = MetricsControl()..snapshot = countryFixture();
+        final fixture = countryFixture();
+        final control = MetricsControl()
+          ..snapshot = SubscriptionSnapshot(
+            selectedNodeId: fixture.selectedNodeId,
+            subscriptions: fixture.subscriptions,
+            signature: 'country-fixture',
+          );
         await tester.pumpWidget(
           ElarniApp(tunnelControl: control, windows: windows),
         );
         await tester.pumpAndSettle();
         final stateReads = control.stateReads;
-        await tester.pump(const Duration(seconds: 3));
+        await tester.pump(const Duration(seconds: 5));
         await tester.pumpAndSettle();
         expect(control.stateReads, greaterThan(stateReads));
         expect(tester.takeException(), isNull);

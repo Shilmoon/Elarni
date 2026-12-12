@@ -161,8 +161,13 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 				if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 					return nil, errors.New("invalid_assets")
 				}
-				stored = candidate
-				validators = readAssetSource(filepath.Join(previousDir, name+".source.json"), url)
+				source, ok := readAssetSourceFile(filepath.Join(previousDir, name+".source.json"))
+				if !ok || source.URL == "" || source.URL == url {
+					stored = candidate
+					if ok && source.URL == url {
+						validators = source.Validators
+					}
+				}
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return nil, errors.New("assets_unavailable")
 			}
@@ -244,11 +249,9 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 		if errOriginal != nil || errTarget != nil || !originalInfo.Mode().IsRegular() || !targetInfo.Mode().IsRegular() {
 			return nil, errors.New("assets_unavailable")
 		}
-		if validators != (Validators{}) {
-			source, _ := json.Marshal(assetSource{URL: url, Validators: validators})
-			if writeAssetFile(filepath.Join(stage, name+".source.json"), source) != nil {
-				return nil, errors.New("assets_unavailable")
-			}
+		source, _ := json.Marshal(assetSource{URL: url, Validators: validators})
+		if writeAssetFile(filepath.Join(stage, name+".source.json"), source) != nil {
+			return nil, errors.New("assets_unavailable")
 		}
 		kind := "domain"
 		if name == "geoip" {
@@ -301,7 +304,7 @@ func Prepare(ctx context.Context, root string, request PrepareRequest, fetch Fet
 	if reusePrevious {
 		// Retain the immutable revision when downloading/reducing produced identical data.
 		revision = request.Previous
-		// Only the validators may have changed; the core never reads them.
+		// Only the source URL or validators may have changed; the core never reads them.
 		for _, name := range []string{"geoip.source.json", "geosite.source.json"} {
 			if os.Rename(filepath.Join(stage, name), filepath.Join(previousDir, name)) != nil {
 				os.Remove(filepath.Join(previousDir, name))
@@ -361,10 +364,18 @@ type assetSource struct {
 	Validators
 }
 
-func readAssetSource(path, url string) Validators {
+func readAssetSourceFile(path string) (assetSource, bool) {
 	var source assetSource
 	data, err := readFileNoFollow(path, 16*1024)
-	if err != nil || json.Unmarshal(data, &source) != nil || source.URL != url {
+	if err != nil || json.Unmarshal(data, &source) != nil {
+		return assetSource{}, false
+	}
+	return source, true
+}
+
+func readAssetSource(path, url string) Validators {
+	source, ok := readAssetSourceFile(path)
+	if !ok || source.URL != url {
 		return Validators{}
 	}
 	return source.Validators
