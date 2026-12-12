@@ -239,13 +239,14 @@ fn resolver<'a>(address: &str, port: Option<u16>, inbound: Option<&'a str>) -> O
 
 /// Where the resolver at [address] answers plain DNS that a DNS outbound sends on to it (app/dns
 /// nameserver.go plainEndpoint): an IP address on the network the query came by, or the IP host
-/// of a tcp:// URL over TCP; nowhere for any other.
+/// of a tcp:// URL over TCP, on port 53 when the URL's is 0; nowhere for any other.
 fn plain(address: &str, port: Option<u16>) -> Vec<Query> {
     let Some(Asks::Routed(_, query, _)) = resolver(address, port, None) else {
         return Vec::new();
     };
     let tcp = Query {
         network: "tcp",
+        port: if query.port == 0 { 53 } else { query.port },
         ..query.clone()
     };
     let scheme = address.trim().get(..6).unwrap_or("");
