@@ -98,6 +98,15 @@ void main() {
           .onPressed,
       isNull,
     );
+    // A subscription stored while the dialog is open is not the typed link's:
+    // a refusal still stays in the dialog.
+    const other = SubscriptionGroup(
+      id: 'other',
+      name: 'Other',
+      status: 'ready',
+      nodes: [],
+    );
+    control.snapshot = const SubscriptionSnapshot(subscriptions: [other]);
     control.onAdd = () async =>
         throw PlatformException(code: 'not_subscription_url');
     await tester.enterText(field, '  http://127.0.0.1:8080  ');
@@ -112,12 +121,17 @@ void main() {
     expect(find.textContaining('This is not a subscription link'), findsNothing);
     await add();
     expect(find.textContaining('This is not a valid link'), findsOne);
-    expect(control.snapshot.subscriptions, isEmpty);
+    // A download that fails with nothing stored says so in the dialog too.
+    control.onAdd = () async => throw PlatformException(code: 'fetch_failed');
+    await tester.enterText(field, 'https://provider.example/feed');
+    await add();
+    expect(find.textContaining('Could not import'), findsOne);
+    expect(control.snapshot.subscriptions.map((group) => group.id), ['other']);
     // Cancel closes it with nothing added.
     await tester.tap(find.byKey(const Key('subscription-url-cancel')));
     await tester.pumpAndSettle();
     expect(field, findsNothing);
-    expect(control.addedURLs, hasLength(2));
+    expect(control.addedURLs, hasLength(3));
 
     // From the import menu: a failed first download keeps the subscription.
     await tester.tap(find.byKey(const Key('import-toggle')));
@@ -126,7 +140,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<TextField>(field).controller!.text, isEmpty);
     control.onAdd = () async {
-      control.snapshot = fixtureSubscriptions;
+      control.snapshot = SubscriptionSnapshot(
+        selectedNodeId: 'a',
+        subscriptions: [other, ...fixtureSubscriptions.subscriptions],
+      );
       throw PlatformException(code: 'fetch_failed');
     };
     await tester.enterText(field, 'https://provider.example/feed');

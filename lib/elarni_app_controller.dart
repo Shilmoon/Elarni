@@ -1685,21 +1685,20 @@ extension _HomeController on _ElarniHomeState {
     if (_busy) return;
     // Before the clipboard is read or a file is asked for.
     if (!await _leaveRoutingView() || !mounted || _busy) return;
-    final previousSubscriptions = {
+    var previousSubscriptions = {
       for (final group in _subscriptions.subscriptions) group.id,
     };
     // A typed subscription link is added by its dialog; what that returned
     // goes on as any import's result does.
-    final typed = source == 'url'
-        ? await _enterSubscriptionUrl(previousSubscriptions)
-        : null;
+    final typed = source == 'url' ? await _enterSubscriptionUrl() : null;
     if (!mounted || (source == 'url' && typed == null)) return;
+    if (typed != null) previousSubscriptions = typed.before;
     _set(() {
       _busy = _importing = true;
       _message = null;
     });
     try {
-      if (typed?.$2 case final error?) throw error;
+      if (typed?.error case final error?) throw error;
       final clipboard = source == 'clipboard'
           ? (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim()
           : null;
@@ -1709,7 +1708,7 @@ extension _HomeController on _ElarniHomeState {
         return;
       }
       final result =
-          typed?.$1 ??
+          typed?.result ??
           await widget.tunnelControl.importClientProfiles(
             source: source == 'clipboard' ? 'text' : source,
             content: clipboard,
@@ -1743,12 +1742,15 @@ extension _HomeController on _ElarniHomeState {
   /// Enter subscription URL: adds the link the user types as a subscription
   /// only, never as a server, an HTTP proxy or a routing profile. Null when the
   /// user cancels; otherwise what adding it returned, or the error of a first
-  /// download that failed after the subscription was kept. A link refused with
-  /// nothing added shows in the dialog, which keeps it.
-  Future<(SubscriptionOperationResult?, Object?)?> _enterSubscriptionUrl(
-    Set<String> previousSubscriptions,
-  ) async {
-    (SubscriptionOperationResult?, Object?)? outcome;
+  /// download that failed after the subscription was kept, with the
+  /// subscriptions stored [before] that add. A link refused with nothing added
+  /// shows in the dialog, which keeps it.
+  Future<
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+  >
+  _enterSubscriptionUrl() async {
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+    outcome;
     await showDialog<void>(
       context: context,
       builder: (context) => SubscriptionUrlDialog(
@@ -1758,31 +1760,49 @@ extension _HomeController on _ElarniHomeState {
             _message = null;
           });
           try {
-            outcome = (await widget.tunnelControl.addSubscription(url), null);
-            return null;
-          } on Object catch (error) {
-            if (!mounted) return null;
+            // What is stored as this add starts: a subscription added while
+            // the dialog was open is not the typed link's.
             await _refreshSubscriptions();
             if (!mounted) return null;
-            if (_subscriptions.subscriptions.any(
-              (group) => !previousSubscriptions.contains(group.id),
-            )) {
-              outcome = (null, error);
-              return null;
-            }
-            return switch (error) {
-              PlatformException(code: 'not_subscription_url') =>
-                l10n.notSubscriptionLink,
-              PlatformException(
-                code:
-                    'invalid_url' ||
-                    'invalid_input' ||
-                    'invalid_feed' ||
-                    'invalid_target',
-              ) =>
-                l10n.invalidSubscriptionUrl,
-              _ => _importFailure(error, added: false),
+            final before = {
+              for (final group in _subscriptions.subscriptions) group.id,
             };
+            try {
+              outcome = (
+                result: await widget.tunnelControl.addSubscription(url),
+                error: null,
+                before: before,
+              );
+              return null;
+            } on Object catch (error) {
+              // Refused before anything was stored: the link stays with its
+              // reason, whatever else the catalog gained meanwhile.
+              final refused = switch (error) {
+                PlatformException(code: 'not_subscription_url') =>
+                  l10n.notSubscriptionLink,
+                PlatformException(
+                  code: 'invalid_url' || 'invalid_input' || 'invalid_target',
+                ) =>
+                  l10n.invalidSubscriptionUrl,
+                PlatformException(code: 'input_too_large') =>
+                  l10n.importFileTooLarge,
+                _ => null,
+              };
+              if (refused != null || !mounted) return refused;
+              await _refreshSubscriptions();
+              if (!mounted) return null;
+              if (_subscriptions.subscriptions.any(
+                (group) => !before.contains(group.id),
+              )) {
+                outcome = (result: null, error: error, before: before);
+                return null;
+              }
+              return switch (error) {
+                PlatformException(code: 'invalid_feed') =>
+                  l10n.invalidSubscriptionUrl,
+                _ => _importFailure(error, added: false),
+              };
+            }
           } finally {
             if (mounted) _set(() => _busy = _importing = false);
           }
