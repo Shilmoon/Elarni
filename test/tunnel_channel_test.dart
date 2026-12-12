@@ -781,6 +781,16 @@ void main() {
       }),
       isNull,
     );
+    // An unknown certainty is not known on a source this version leaves out, too.
+    expect(
+      decodeDirectSources({
+        'schemaVersion': 1,
+        'sources': [
+          {'id': 'later', 'certainty': 'likely'},
+        ],
+      }),
+      isNull,
+    );
     expect(decodeDirectSources(const <String, Object?>{}), isNull);
   });
 

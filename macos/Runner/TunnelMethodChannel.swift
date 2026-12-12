@@ -30,6 +30,10 @@ final class TunnelMethodChannel {
   /// The last `directSources` answer by its request's digest, and how many requests reached the domain (checks).
   var directSourcesAnswer: (key: Data, answer: [String: Any])?
   var directSourcesRequests = 0
+  /// The domain's `directSources` answer to a request, nil when it refuses it (replaced in checks).
+  var directSourcesDomain: ([String: Any]) async -> [String: Any]? = {
+    try? await RoutingDomainDecoder.explain("directSources", payload: $0)
+  }
   private var deepLinkObserver: NSObjectProtocol?
   /// The channel the app's window created, which the Shortcuts actions drive (ConnectionIntents.swift).
   static weak var shared: TunnelMethodChannel?

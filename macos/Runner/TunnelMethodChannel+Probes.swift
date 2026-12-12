@@ -542,22 +542,21 @@ extension TunnelMethodChannel {
     return payload
   }
 
-  /// The domain's `directSources` answer for directSourcesRequest, or nil when it is not known: no selected server,
-  /// a catalog or keychain entry that cannot be read, or a request the domain refuses. The last answer is kept by
-  /// the request's digest, so the same request is not compiled again; nil is not kept.
+  /// The domain's `directSources` answer for directSourcesRequest, or nil when it is not known: a catalog that is
+  /// not open (asking does not open it: the first open sets a fresh install up), no selected server, a catalog or
+  /// keychain entry that cannot be read, a request the domain refuses, or an answer this version does not read.
+  /// The last answer is kept by the request's digest, so the same request is not compiled again; nil is not kept.
   func directSources() async -> [String: Any]? {
-    guard let store = try? subscriptionStore(), let request = try? directSourcesRequest(store: store),
+    guard let store = subscriptions, !store.publicationRecoveryRequired,
+          let request = try? directSourcesRequest(store: store),
           let body = try? JSONSerialization.data(withJSONObject: request, options: [.sortedKeys]) else { return nil }
     let key = Data(SHA256.hash(data: body))
     if let kept = directSourcesAnswer, kept.key == key { return kept.answer }
     directSourcesRequests += 1
-    let reply = try? await Task.detached { () throws -> Data? in
-      guard let payload = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
-      let reply = try RoutingDomainDecoder.requestStatus("directSources", payload: payload)
-      guard reply.status == ELARNI_STATUS_OK, let response = reply.response else { return nil }
-      return try JSONSerialization.data(withJSONObject: response)
-    }.value
-    guard let reply, let answer = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] else { return nil }
+    // As decodeDirectSources (lib/routing_explain.dart) reads it: another schema or an unknown certainty is not known.
+    guard let answer = await directSourcesDomain(request), answer["schemaVersion"] as? Int == 1,
+          let sources = answer["sources"] as? [[String: Any]],
+          sources.allSatisfy({ ["certain", "possible"].contains($0["certainty"] as? String) }) else { return nil }
     directSourcesAnswer = (key, answer)
     return answer
   }

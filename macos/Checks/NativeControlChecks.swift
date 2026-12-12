@@ -396,6 +396,7 @@ struct NativeControlChecks {
     await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
     await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
     await record("directSourcesCheck") { try await directSourcesCheck(defaults: defaults) }
+    await record("directSourcesFreshInstallCheck") { try await directSourcesFreshInstallCheck() }
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
 
@@ -942,6 +943,7 @@ struct NativeControlChecks {
       return (answer["sources"] as? [[String: Any]])?.compactMap { $0["id"] as? String }
     }
     func sorted(_ value: Any?) throws -> Data { try JSONSerialization.data(withJSONObject: value ?? NSNull(), options: [.sortedKeys, .fragmentsAllowed]) }
+    _ = try controller.subscriptionStore()
     guard try await ids() == nil else { throw Failure(message: "directSources answered without a selected server") }
     try store.commitSelection(nodeID: selected.node)
 
@@ -963,7 +965,6 @@ struct NativeControlChecks {
       throw Failure(message: "the fixture does not compile: \(String(describing: compiled.response))")
     }
     let expected = try JSONSerialization.jsonObject(with: Data(text.utf8))
-    _ = try controller.subscriptionStore()
     guard try sorted(store.compilePreview?(outbound, routes, "ipv6")) == sorted(expected) else {
       throw Failure(message: "the preview compile changed with the shared payload")
     }
@@ -1014,7 +1015,40 @@ struct NativeControlChecks {
     guard try await ids() == nil else { throw Failure(message: "an unreadable server was not \"not known\"") }
     keychain.values[reference] = saved
     guard try await ids()?.contains("perApp") == true else { throw Failure(message: "the answer did not come back") }
+    // An answer this version does not read (another schema, an unknown certainty) is not known, and not kept.
+    let unread: [[String: Any]] = [["schemaVersion": 2, "sources": [Any]()],
+      ["schemaVersion": 1, "sources": [["id": "later", "certainty": "likely"]]]]
+    for answer in unread {
+      controller.directSourcesAnswer = nil
+      controller.directSourcesDomain = { _ in answer }
+      let asked = controller.directSourcesRequests
+      guard try await messenger.callAny("directSources") == nil, try await messenger.callAny("directSources") == nil,
+            controller.directSourcesRequests == asked + 2 else {
+        throw Failure(message: "an answer this version does not read was given or kept: \(answer)")
+      }
+    }
     print("PASS directSources answers for the selected server's routing and per-app targets, keeps one answer, and says not known")
+  }
+
+  // Asking is advisory: before the catalog is open the answer is not known, and asking does not open it, since the
+  // first open gives a fresh install its listener login and saves the settings.
+  static func directSourcesFreshInstallCheck() async throws {
+    let suite = "com.elarni.direct-sources-checks.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-direct-sources-fresh-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.direct-sources-fresh-checks")
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    guard try await messenger.callAny("directSources") == nil, controller.subscriptions == nil,
+          defaults.data(forKey: "ElarniTunnelSettingsV1") == nil, keychain.values.isEmpty else {
+      throw Failure(message: "directSources opened the catalog of a fresh install: settings saved " +
+        "\(defaults.data(forKey: "ElarniTunnelSettingsV1") != nil), \(keychain.values.count) keychain entries")
+    }
+    print("PASS directSources does not open the catalog or set a fresh install up")
   }
 
   static func idlePerformanceAndCachingCheck(defaults: UserDefaults) async throws {

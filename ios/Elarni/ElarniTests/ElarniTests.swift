@@ -404,6 +404,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(decode(#"{"schemaVersion":1,"sources":[]}"#), [])
     XCTAssertNil(decode(#"{"schemaVersion":2,"sources":[]}"#))
     XCTAssertNil(decode(#"{"schemaVersion":1,"sources":[{"id":"rules","certainty":"likely"}]}"#))
+    XCTAssertNil(decode(#"{"schemaVersion":1,"sources":[{"id":"later","certainty":"likely"}]}"#))
   }
 
   // directSources answers for the selected server's routing, never one only viewed; one answer is kept, "not known" is nil.

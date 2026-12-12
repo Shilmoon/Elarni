@@ -84,11 +84,13 @@ List<DirectSource>? decodeDirectSources(Object? reply) {
   try {
     final map = _asMap(reply, 'directSources');
     map.checkSchema('directSources');
-    return [
-      for (final item in map.objs('sources'))
-        if (DirectSourceId.values.asNameMap()[item['id']] case final id?)
-          DirectSource(id, item.en('certainty', DirectCertainty.values)),
-    ];
+    final sources = <DirectSource>[];
+    for (final item in map.objs('sources')) {
+      final certainty = item.en('certainty', DirectCertainty.values);
+      final id = DirectSourceId.values.asNameMap()[item.str('id')];
+      if (id != null) sources.add(DirectSource(id, certainty));
+    }
+    return sources;
   } on FormatException {
     return null;
   }
