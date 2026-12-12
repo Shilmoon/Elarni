@@ -890,9 +890,10 @@ void main() {
       moreOrLessEquals(text('Server').left),
     );
     expect(text('Routing profile').left, moreOrLessEquals(table.left));
+    // With no routing profiles yet, New profile stands where the picker would.
     expect(
       tester
-          .getRect(find.byKey(const ValueKey('subscription-routing:acme')))
+          .getRect(find.byKey(const ValueKey('subscription-new-routing:acme')))
           .right,
       moreOrLessEquals(table.right),
     );

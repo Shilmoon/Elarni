@@ -516,6 +516,7 @@ struct RoutingAssignment: View {
   @Environment(IOSAppModel.self) private var model
   let sourceID: String
   var local = false
+  @State private var creating = false
   var body: some View {
     Picker("Routing profile", selection: Binding(get: { model.assignments[sourceID] ?? "" }, set: { value in
       model.launch { try await model.editRouting { _ = try $0.assign(subscriptionID: sourceID, profileID: value.isEmpty ? nil : value) } }
@@ -523,6 +524,12 @@ struct RoutingAssignment: View {
       Text(local ? String(localized: "App default") : String(localized: "Provider defaults")).tag("")
       ForEach(model.routingProfiles) { Text($0.name).tag($0.id) }
     }.disabled(model.busy || model.routingProfiles.isEmpty)
+      .sheet(isPresented: $creating) { NavigationStack { RoutingEditor(profile: nil, inSheet: true) } }
+    // Nothing to choose yet: New profile makes the first one, which the picker then offers.
+    if model.routingProfiles.isEmpty {
+      Button("New profile", systemImage: "plus") { creating = true }.disabled(model.busy)
+        .accessibilityIdentifier("subscription.newRoutingProfile")
+    }
   }
 }
 

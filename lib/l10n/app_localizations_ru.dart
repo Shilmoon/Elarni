@@ -2878,7 +2878,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get routingEmptyHelp =>
-      'Нажмите «Импорт», чтобы добавить файл, ссылку или QR-код маршрутизации.';
+      'Создайте его кнопкой «Новый профиль» или нажмите «Импорт», чтобы добавить файл, ссылку или QR-код маршрутизации.';
 
   @override
   String get noRoutingProfiles => 'Нет профилей маршрутизации';
@@ -4903,4 +4903,7 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get invalidSubscriptionUrl =>
       'Это неверная ссылка. Используйте адрес https:// или http://, который дал провайдер.';
+
+  @override
+  String get newRoutingProfile => 'Новый профиль';
 }

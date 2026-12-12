@@ -323,7 +323,10 @@ void main() {
         finder.evaluate().isNotEmpty &&
         view.contains(tester.getRect(finder).topLeft) &&
         view.contains(tester.getRect(finder).bottomRight);
-    final routing = find.byKey(const ValueKey('subscription-routing:daily'));
+    // No routing profile exists yet, so New profile stands for the picker.
+    final routing = find.byKey(
+      const ValueKey('subscription-new-routing:daily'),
+    );
     expect(inView(routing), isFalse);
     await menu(tester, 'daily', 'Routing profile');
     expect(inView(routing), isTrue);
