@@ -5732,6 +5732,96 @@ void main() {
       expect(find.text('Not saved'), findsNWidgets(2));
     });
 
+    testWidgets('a rule made the same as another saved rule pairs with that '
+        'rule, and Restore never lists a rule twice', (tester) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['curl', 'children:curl'],
+          perAppTargets: {'curl': 'block', 'children:curl': 'routing'},
+        ),
+        platform: 'linux',
+      );
+      Finder rowOf(String rule) => find.ancestor(
+        of: find.byKey(Key('per-app-target:$rule')),
+        matching: find.byType(ListTile),
+      );
+      await tester.tap(
+        find.descendant(
+          of: rowOf('children:curl'),
+          matching: find.byTooltip('Remove curl'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(of: rowOf('curl'), matching: find.text('Details')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('per-app-include-children')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      // The draft holds "children:curl": the saved "curl" goes, and the saved
+      // "children:curl" took the target "curl" had.
+      expect(
+        find.byKey(const Key('per-app-removed:children:curl')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('per-app-removed:curl')), findsOneWidget);
+      expect(summary(tester), 'Not saved: − curl · target of curl');
+      await tester.tap(find.byKey(const Key('per-app-restore:curl')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('per-app-restore:curl')), findsNothing);
+      expect(find.text('Selected apps · 2'), findsOneWidget);
+      expect(summary(tester), 'Not saved: target of curl');
+      await pick(tester, 'per-app-target:children:curl', 'Follow routing rules');
+      expect(bar, findsNothing);
+    });
+
+    testWidgets('a saved app the host does not list stays in Add apps when '
+        'unchecked', (tester) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['ghost.exe'],
+        ),
+        apps: [
+          {'name': 'Kettle', 'process': 'kettle.exe'},
+        ],
+      );
+      await _tapAll(tester, ['Add apps']);
+      expect(tagOf('ghost.exe', 'In list'), findsOneWidget);
+      await _tapAll(tester, ['ghost.exe']);
+      expect(tagOf('ghost.exe', 'Will be removed on save'), findsOneWidget);
+      expect(summary(tester), 'Not saved: − ghost.exe');
+      await _tapAll(tester, ['ghost.exe']);
+      expect(tagOf('ghost.exe', 'In list'), findsOneWidget);
+      expect(bar, findsNothing);
+    });
+
+    testWidgets('a saved target that names the mode\'s own reads as saved '
+        'again when chosen back', (tester) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['steam.exe'],
+          perAppTargets: {'steam.exe': 'direct'},
+        ),
+      );
+      const target = 'per-app-target:steam.exe';
+      await pick(tester, target, 'Block');
+      expect(select(tester, target).borderColor, isNotNull);
+      await pick(tester, target, 'Direct');
+      expect(select(tester, target).borderColor, isNull);
+      expect(bar, findsNothing);
+    });
+
     const reconnects =
         'Saving reconnects the apps whose route changes. Other apps keep '
         'their connections.';

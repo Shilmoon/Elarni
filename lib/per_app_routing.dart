@@ -742,6 +742,10 @@ class PerAppRoutingDraft {
   /// first, then calls it.
   Future<bool> Function()? save;
 
+  /// The save running now, which tells whether it saved; leaving the page
+  /// waits for it instead of asking.
+  Future<bool>? saving;
+
   /// Set by the editor while it is on screen: what the save bar says the
   /// edits change, which leaving the page asks about.
   String Function()? summary;
@@ -2245,11 +2249,16 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                     ? await _proxyTarget(targets[process])
                     : value;
                 if (target == null || !mounted) return;
+                // The saved target again stays as it was saved, though it
+                // names the mode's own.
+                final saved =
+                    draft._saved.perAppTargets[_changes().kept[process]];
                 setState(
                   () => targets = {
                     for (final MapEntry(:key, :value) in targets.entries)
                       if (key != process) key: value,
-                    if (target != _modeTarget) process: target,
+                    if (target != _modeTarget || target == saved)
+                      process: target,
                   },
                 );
               }
@@ -2275,7 +2284,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   /// heading then says it was saved.
   Future<bool> _save() async {
     final from = view;
-    final saved = await _operation(() async {
+    final saving = draft.saving = _operation(() async {
       final error = profile.validationErrorFor(
         draft.settings,
         name: _appName,
@@ -2287,6 +2296,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       }
       await widget.onSave(draft.applyTo(widget.settings));
     });
+    final saved = await saving;
+    if (identical(draft.saving, saving)) draft.saving = null;
     if (saved && mounted) {
       setState(() => _justSaved = true);
       if (from == _AppView.picker) _returnToSelected();
@@ -2305,11 +2316,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   /// where the saved list has it: before the saved rules after it and the
   /// rules the draft adds.
   void _restore(String rule) {
+    if (selections.contains(rule)) return;
     final saved = draft._saved.perAppProcesses;
     final at = saved.indexOf(rule);
+    final kept = _changes().kept;
     final next = List.of(selections);
     final index = next.indexWhere((listed) {
-      final place = saved.indexOf(draft._replaced[listed] ?? listed);
+      final place = saved.indexOf(kept[listed] ?? listed);
       return place > at || place < 0;
     });
     next.insert(index < 0 ? next.length : index, rule);
@@ -2320,16 +2333,21 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     };
   }
 
-  /// The saved rules and the draft's paired up: the same rule, or else one
-  /// for the same app, or the rule it replaced in Details. Draft rules left
-  /// over are added, saved ones left over are taken off.
+  /// The saved rules and the draft's paired up: the same rule first, then
+  /// the rule it replaced in Details, then one for the same app. Draft rules
+  /// left over are added, saved ones left over are taken off.
   ({Map<String, String> kept, List<String> added, List<String> removed})
   _changes() {
     final left = List.of(draft._saved.perAppProcesses);
     final kept = <String, String>{};
     for (final rule in selections) {
-      final origin = draft._replaced[rule] ?? rule;
-      if (left.remove(origin)) kept[rule] = origin;
+      if (left.remove(rule)) kept[rule] = rule;
+    }
+    for (final rule in selections) {
+      final origin = draft._replaced[rule];
+      if (!kept.containsKey(rule) && origin != null && left.remove(origin)) {
+        kept[rule] = origin;
+      }
     }
     final added = <String>[];
     final apps = {for (final saved in left) saved: identity(innerRule(saved))};
@@ -3115,9 +3133,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     // One row for an app: the list's entry and a saved rule for it, also one
     // with the programs it starts or of another version, are that app.
     String row(String rule) => identity(innerRule(rule));
+    final (:added, :removed, kept: _) = _changes();
     final catalog = <_RoutingApp>[];
     final rows = <String, int>{};
-    for (final app in [...apps, ...selections.map(_app)]) {
+    // A saved app taken off stays, though the host does not list it.
+    for (final app in [
+      ...apps,
+      ...selections.map(_app),
+      ...removed.map(_app),
+    ]) {
       final at = rows[row(app.process)];
       if (at == null) {
         rows[row(app.process)] = catalog.length;
@@ -3154,7 +3178,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         ? matches.where((app) => _groupOf(app) == shown).toList()
         : matches;
     final selected = selections.map(row).toSet();
-    final (:added, :removed, kept: _) = _changes();
     final addedRows = added.map(row).toSet();
     final removedRows = removed.map(row).toSet();
     return Column(
@@ -3605,18 +3628,26 @@ class PerAppSaveBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final warning = statusToneColors(context, StatusTone.warning).$1;
-    final text = Text.rich(
-      key: const Key('per-app-unsaved-summary'),
-      TextSpan(
-        children: [
-          TextSpan(
-            text: l10n.perAppUnsaved,
-            style: TextStyle(color: warning, fontWeight: FontWeight.w700),
-          ),
-          TextSpan(text: ' $summary'),
-        ],
+    // At most three lines, so the buttons stay on screen; the full text is
+    // in the tooltip and, as of any text, the semantics.
+    final text = Tooltip(
+      message: '${l10n.perAppUnsaved} $summary',
+      excludeFromSemantics: true,
+      child: Text.rich(
+        key: const Key('per-app-unsaved-summary'),
+        TextSpan(
+          children: [
+            TextSpan(
+              text: l10n.perAppUnsaved,
+              style: TextStyle(color: warning, fontWeight: FontWeight.w700),
+            ),
+            TextSpan(text: ' $summary'),
+          ],
+        ),
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 13),
       ),
-      style: const TextStyle(fontSize: 13),
     );
     final costLine = cost == null
         ? null

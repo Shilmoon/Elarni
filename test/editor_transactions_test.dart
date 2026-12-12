@@ -192,6 +192,57 @@ void main() {
     );
 
     testWidgets(
+      'leaving while a per-app save runs waits for it: saved leaves without asking, refused stays with the reason ($windows)',
+      (tester) async {
+        final control = RejectableEditors()..reject = false;
+        final quitGate = QuitGate();
+        await mount(tester, control, quitGate: quitGate);
+        final asked = find.text('Save changes?');
+        final page = find.byKey(const Key('per-app-routing-mode'));
+        await openPerAppRouting(tester);
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Example Browser'));
+        await tester.pumpAndSettle();
+        var running = control.pending = Completer<void>();
+        await tester.tap(find.byKey(const Key('per-app-save')));
+        await tester.pump();
+        expect(control.writes, 1);
+        // Another page waits for the save and asks nothing; saved, it leaves.
+        await tester.tap(find.byKey(const Key('nav-settings')));
+        await tester.pump();
+        expect(asked, findsNothing);
+        running.complete();
+        await tester.pumpAndSettle();
+        expect(asked, findsNothing);
+        expect(page, findsNothing);
+        expect(control.writes, 1);
+        expect(control.settings.perAppProcesses, ['browser.exe']);
+        // A quit waits the same way; refused, the page stays with the reason.
+        await openPerAppRouting(tester);
+        await tester.tap(find.byTooltip('Remove Example Browser'));
+        await tester.pumpAndSettle();
+        control.reject = true;
+        running = control.pending = Completer<void>();
+        await tester.tap(find.byKey(const Key('per-app-save')));
+        await tester.pump();
+        expect(control.writes, 2);
+        final quit = quitGate.allows();
+        await tester.pump();
+        expect(asked, findsNothing);
+        running.complete();
+        await tester.pumpAndSettle();
+        expect(await quit, isFalse);
+        expect(asked, findsNothing);
+        expect(page, findsOneWidget);
+        expect(find.textContaining('draft is kept'), findsOneWidget);
+        expect(control.writes, 2);
+        expect(control.settings.perAppProcesses, ['browser.exe']);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
       'Import asks about the per-app edits first, and a refused Save keeps the page and imports nothing ($windows)',
       (tester) async {
         final control = RejectableEditors();

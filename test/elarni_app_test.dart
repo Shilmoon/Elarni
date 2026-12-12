@@ -4971,6 +4971,89 @@ void main() {
     expect(find.byKey(const Key('per-app-saved')), findsOneWidget);
   });
 
+  testWidgets('long unsaved app names leave the save bar and the leave '
+      'question their buttons in a narrow window', (tester) async {
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(xrayTunEnabled: true);
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(400, 1400));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Bypass selected'));
+    await tester.pumpAndSettle();
+    final names = [for (var i = 1; i <= 3; i++) '${'a' * 990}$i.exe'];
+    for (final label in [
+      'Add apps',
+      'Profile & executable tools',
+      'Edit executable rules',
+    ]) {
+      await tester.ensureVisible(find.text(label));
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    await tester.enterText(
+      fieldLabeled('Executable names or full paths'),
+      names.join('\n'),
+    );
+    for (final label in ['Update draft', 'Back to apps']) {
+      await tester.ensureVisible(find.text(label));
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    await tester.binding.setSurfaceSize(const Size(400, 700));
+    await tester.pumpAndSettle();
+    final screen = Offset.zero & const Size(400, 700);
+    void onScreen(List<String> keys) {
+      for (final key in keys) {
+        final button = find.byKey(Key(key));
+        expect(button.hitTestable(), findsOneWidget, reason: key);
+        expect(screen.contains(tester.getRect(button).bottomRight), isTrue);
+      }
+    }
+
+    // The full summary is in a tooltip and the semantics, the bar shows less.
+    final summary = find.byKey(const Key('per-app-unsaved-summary'));
+    final full = tester.widget<Text>(summary).textSpan!.toPlainText();
+    expect(full, contains(names.last));
+    expect(
+      tester
+          .widget<Tooltip>(
+            find.ancestor(of: summary, matching: find.byType(Tooltip)),
+          )
+          .message,
+      full,
+    );
+    final semantics = tester.ensureSemantics();
+    expect(tester.getSemantics(summary).label, contains(names.last));
+    semantics.dispose();
+    onScreen(['per-app-revert', 'per-app-save']);
+    await tester.tap(find.byKey(const Key('nav-home')));
+    await tester.pumpAndSettle();
+    onScreen([
+      'per-app-leave-stay',
+      'per-app-leave-discard',
+      'per-app-leave-save',
+    ]);
+    // The question's summary scrolls to its end rather than being cut off.
+    final asked = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(Scrollable),
+    );
+    expect(asked, findsOneWidget);
+    expect(
+      tester.state<ScrollableState>(asked).position.maxScrollExtent,
+      greaterThan(0),
+    );
+    await tester.tap(find.byKey(const Key('per-app-leave-stay')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('per-app-revert')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
+  });
+
   testWidgets('a narrow window gives the per-app editor the page width', (
     tester,
   ) async {

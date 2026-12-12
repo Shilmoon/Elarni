@@ -1152,6 +1152,9 @@ extension _HomeController on _ElarniHomeState {
     }
     final draft = _perAppDraft;
     if (_routingTab != 1 || draft == null) return true;
+    // A save running decides, and nothing is asked: saved, the page closes;
+    // refused, it stays, where the editor says why.
+    if (draft.saving case final running?) return await running;
     if (draft.hasUnsavedTextEdit) {
       if (forQuit) {
         await widget.quitGate?.beginConfirming();

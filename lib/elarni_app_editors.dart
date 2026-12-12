@@ -2347,7 +2347,10 @@ extension _HomeEditors on _ElarniHomeState {
     context: context,
     builder: (context) => AlertDialog(
       title: Text(l10n.perAppLeaveTitle),
-      content: summary.isEmpty ? null : Text(summary),
+      // Long app names can make it longer than the window.
+      content: summary.isEmpty
+          ? null
+          : SingleChildScrollView(child: Text(summary)),
       actionsAlignment: MainAxisAlignment.spaceBetween,
       actions: <Widget>[
         TextButton(
