@@ -5143,6 +5143,42 @@ void main() {
     }
   });
 
+  // The tag beside the name once took the row, leaving the name a letter a line.
+  testWidgets('a narrow picker keeps a tagged app name on one line', (
+    tester,
+  ) async {
+    const desktop = MethodChannel('com.elarni/desktop');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(desktop, (call) async {
+      if (call.method != 'routingApplications') return null;
+      return [
+        {'name': 'Discord', 'process': 'discord.exe'},
+        {'name': 'Steam', 'process': 'steam.exe'},
+      ];
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['discord.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(400, 900));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byTooltip('Remove Discord'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    expect(find.text('Will be removed on save'), findsOneWidget);
+    final rows = find.byType(CheckboxListTile);
+    double nameHeight(String app) => tester
+        .getSize(find.descendant(of: rows, matching: find.text(app)))
+        .height;
+    expect(nameHeight('Discord'), nameHeight('Steam'));
+  });
+
   // "No matching servers" offered a Clear search that did nothing.
   for (final status in ['pending', 'failed']) {
     testWidgets('Home says an empty $status subscription has no servers yet', (

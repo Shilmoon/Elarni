@@ -2450,15 +2450,14 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
   }
 
-  /// An app's name with [tag] after it, the name cut to fit.
+  /// An app's name with [tag] after it; a tag that does not fit goes under it.
   Widget _tagged(Widget name, Widget? tag) => tag == null
       ? name
-      : Row(
-          children: [
-            Flexible(child: name),
-            const SizedBox(width: 7),
-            tag,
-          ],
+      : Wrap(
+          spacing: 7,
+          runSpacing: 2,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [name, tag],
         );
 
   /// The faint background of a row the draft adds.
