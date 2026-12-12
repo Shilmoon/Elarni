@@ -1683,6 +1683,21 @@ class AndroidUIE2E {
             ui.onNode(hasText("Provider error", substring = true)).assertExists()
         }
     }
+    // A new subscription whose first download fails opens with its error, Download options and Refresh; it had no servers to keep.
+    @Test fun failedFirstDownloadOpensTheSubscriptionToRetry() {
+        ui.runOnIdle { ui.activity.copy("https://first-download.invalid/feed") }
+        click("Paste from clipboard")
+        ui.waitUntil(15_000) { ui.onAllNodes(hasText("Refresh: ", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        val source = snapshot().sources.single()
+        assertEquals(listOf("failed", "dns_failed"), listOf(source.string("status"), source.string("refreshError")))
+        ui.onNode(hasText("Refresh") and hasClickAction()).assertExists()
+        ui.onAllNodes(hasText("The last working servers were kept", substring = true)).assertCountEquals(0)
+        click("Download options")
+        ui.waitUntil(5000) { ui.onAllNodes(hasText("Download options")).fetchSemanticsNodes().isNotEmpty() }
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
+        ui.onNode(hasText("first-download.invalid")).assertExists()
+    }
     @Test fun providerRoutingNoteSitsInsideItsAssignment() {
         HTTPFixture().use { feed ->
             val profile = obj("Name" to "Provider routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
