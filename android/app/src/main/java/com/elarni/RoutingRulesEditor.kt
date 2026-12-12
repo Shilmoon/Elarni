@@ -691,8 +691,8 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                             val view = labels["sites" to site]
                             InputChip(true, { update(draft.dnsSites(sites - site)) }, { Text(view?.let(::ruleName) ?: site, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 Modifier.testTag("routing-dns-site:$site"), enabled = !busy,
-                                trailingIcon = { RouteIcon("close", tr(R.string.remove_name, view?.let { ruleLabelText(it.label) } ?: site), scheme.onSurfaceVariant, 16.dp) },
-                                colors = InputChipDefaults.inputChipColors(selectedContainerColor = scheme.surfaceContainerHigh))
+                                trailingIcon = { RouteIcon("close", tr(R.string.remove_name, view?.let { ruleLabelText(it.label) } ?: site), iconSize = 16.dp) },
+                                colors = InputChipDefaults.inputChipColors(selectedContainerColor = scheme.surfaceContainerHigh, selectedTrailingIconColor = scheme.onSurfaceVariant))
                         }
                     }
                     fun addSites() {

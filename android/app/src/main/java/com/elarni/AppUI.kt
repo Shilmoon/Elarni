@@ -732,7 +732,7 @@ fun updatedAgo(seconds: Double): String = when {
         .heightIn(min = 48.dp).padding(horizontal = 8.dp).testTag("subscription-freshness"),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            RouteIcon(if (hint) "pull" else "refresh", color = primary, iconSize = 16.dp)
+            RouteIcon(if (hint) "pull" else "refresh", color = tileInk(primary, enabled, MaterialTheme.colorScheme.onSurface), iconSize = 16.dp)
             Text(age, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
             // A text button is at least 58 dp wide, which left Cancel adrift of the line it belongs to.
             if (refreshing && cancel != null) Text(tr(R.string.cancel), Modifier.clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClick = cancel)

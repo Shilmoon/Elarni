@@ -1919,8 +1919,13 @@ class AndroidUIE2E {
             // Held downloads keep the update up while the test looks at it.
             first.stall = 4000; second.stall = 4000
             before = requests()
+            val importMenu = ui.onNodeWithContentDescription("Import profiles")
+            val importInk = ink(importMenu.assertIsEnabled())
             ui.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown() }
             ui.waitUntil(5000) { ui.onAllNodes(updating).fetchSemanticsNodes().isNotEmpty() }
+            // Import waits for the update, and its icon and label dim with it.
+            val busyInk = ink(importMenu.assertIsNotEnabled())
+            assertTrue("Disabled Import $busyInk is not lighter than enabled $importInk", busyInk.luminance() > importInk.luminance() + 0.1f)
             ui.onNode(strip).assertDoesNotExist()
             // Connect waits for the update; it used to turn into a second Stop.
             ui.onNode(hasText("Stop") and hasClickAction()).assertDoesNotExist()

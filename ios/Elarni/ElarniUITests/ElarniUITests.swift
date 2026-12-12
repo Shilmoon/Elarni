@@ -376,7 +376,7 @@ final class ElarniUITests: XCTestCase {
     let screen = app.screenshot().image
     let ink = [app.buttons["import"], refresh, app.buttons["routing.actions"]].map { darkestPixel(in: $0.frame, of: screen) }
     for color in ink.dropFirst() {
-      XCTAssertLessThan(zip(color, ink[0]).map { abs($0 - $1) }.max() ?? 0, 30, "toolbar ink differs: \(ink)")
+      XCTAssertLessThan(zip(color, ink[0]).map { abs($0 - $1) }.max() ?? 0, 6, "toolbar ink differs: \(ink)")
     }
     let network = element("routing.step.network"), rules = element("routing.step.rules"), other = element("routing.step.other")
     XCTAssertTrue(element("routing.chip.domain:ru").waitForExistence(timeout: 10), "the rules show no chips")

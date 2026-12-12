@@ -352,7 +352,7 @@ private struct ErrorPresentation: ViewModifier {
 extension View { func appErrors() -> some View { modifier(ErrorPresentation()) } }
 extension View {
   /// A toolbar icon in the label color, as the Import menu: a toolbar Button or Menu with an image takes the app tint.
-  func appToolbarIcon() -> some View { tint(.primary) }
+  func appToolbarIcon() -> some View { tint(AppPalette.text) }
 }
 func appTint(_ name: String) -> Color {
   let hex = AppPalette.accentHex(name)
