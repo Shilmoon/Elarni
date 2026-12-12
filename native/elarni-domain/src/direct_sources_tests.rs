@@ -783,6 +783,15 @@ fn a_dns_outbound_sends_a_resolvers_names_on_by_its_own_dialer() {
             expected,
         );
     }
+    // What is sent on to a tcp:// one with port 0 goes to port 53 (plainEndpoint).
+    let zero = json!({"address": "tcp://9.9.9.9:0", "domains": ["domain:example.cn"]});
+    let mut rule = to("tcp");
+    rule["port"] = json!(53);
+    let servers = json!(["1.1.1.1", zero]);
+    sees(
+        &hand(outbounds.clone(), json!([rule]), servers),
+        "dns:possible",
+    );
     // A resolver written as its address alone has no names of its own.
     let config = hand(outbounds, json!([to("udp")]), json!(["1.1.1.1", "9.9.9.9"]));
     sees(&config, "");
