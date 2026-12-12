@@ -823,7 +823,8 @@ pub(crate) fn custom_dns_route_model(
         || fields
             .get("DnsHosts")
             .and_then(Value::as_object)
-            .is_some_and(|hosts| hosts.keys().any(|name| site(name)))
+            // Xray gets each fixed name in lower case.
+            .is_some_and(|hosts| hosts.keys().any(|name| site(&name.to_ascii_lowercase())))
     {
         return Err(CompileError::InvalidDns);
     }
@@ -1910,7 +1911,9 @@ fn target_strategy(preferred_ip: PreferredIp) -> &'static str {
 pub(crate) fn unreadable_geodata(target: &str) -> bool {
     let target = target.trim_start_matches('!');
     if let Some(substring) = target.strip_prefix("dotless:") {
-        return substring.contains('.');
+        // Xray matches it with the regexp ^[^.]*<text>[^.]*$, which the text can break.
+        return substring.contains('.')
+            || invalid_regexp(&format!("regexp:^[^.]*{substring}[^.]*$"));
     }
     let code = if let Some(code) = target
         .strip_prefix("geoip:")

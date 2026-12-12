@@ -1919,6 +1919,8 @@ fn rejects_geodata_forms_xray_cannot_read() {
         ("BlockSites", "ext:custom.dat"),
         ("BlockSites", "ext-site::ads"),
         ("BlockSites", "dotless:a.b"),
+        // Xray wraps a dotless rule's text in a regexp, which a stray bracket breaks.
+        ("BlockSites", "dotless:("),
         ("DirectIp", "ext:custom.dat"),
         ("DirectIp", "ext::RU"),
         ("DirectIp", "ext-ip:custom.dat:!"),
@@ -2259,6 +2261,12 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
         with(json!({"DnsHosts": {"ext:custom.dat:cn": "192.0.2.1"}})),
         with(json!({"DnsHosts": {"regexp:[": "192.0.2.1"}})),
         with(json!({"DnsHosts": {"dotless:a.b": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"dotless:(": "192.0.2.1"}})),
+        with(json!({"DomesticDNSDomains": ["dotless:("]})),
+        // Fixed names reach Xray in lower case, so they are checked in it.
+        with(json!({"DnsHosts": {"Dotless:a.b": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"REGEXP:[": "192.0.2.1"}})),
+        with(json!({"DnsHosts": {"GeoSite:cn": "192.0.2.1"}})),
         with(json!({"DirectSites": ["domain:example.cn"]})),
         json!(["RemoteDNSIP"]),
     ] {
