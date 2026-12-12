@@ -4,8 +4,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- For contributors: CI keeps the Swift and iPhone part and the macOS release build on the Mac's runner while it is online, even busy, instead of sending them to slow hosted macOS runners; the macOS checks still go to a hosted runner while the Mac is busy, and the run logs the runner list it routed by.
+
 ### Fixed
 
+- For contributors: the hourly runner health check now also fails, naming them, when the Mac's runner or the runner in WSL is offline or unregistered.
 - macOS: fixed a crash when saving included or excluded network routes with a non-byte-aligned CIDR prefix (such as `172.16.0.0/12` or `fc00::/7`).
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 
