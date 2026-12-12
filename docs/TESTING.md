@@ -20,18 +20,25 @@ A pull request that changes only one platform's own folder (`android/`, `ios/`, 
 `windows/`, `linux/`) runs only the CI jobs it can affect; the list is `PLATFORM_JOBS` in
 `scripts/check-changed`. Any other code runs every job, and so does every commit on `main`.
 
-CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` from the ones that are
-online and idle (it lists them with the `RUNNER_HEALTH_TOKEN` secret):
+CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` from one list of the
+online runners, busy or idle (read with the `RUNNER_HEALTH_TOKEN` secret; without it, or when the list cannot
+be read, each job takes its fallback runner):
 
 | Runner | Labels | Takes |
 |---|---|---|
 | Linux server | `elarni-linux`, `elarni-linux-docker` | Linux checks in the Docker container when the WSL runner is busy; always the Linux and Android release builds and, on `main` and manual runs, the Android emulators (API 30 alone when the PC takes API 36) |
 | WSL on the LAN PC | `elarni-linux-native`, `elarni-android-windows-host` | Linux checks, natively (`ELARNI_LINUX_NATIVE` and `ELARNI_LINUX_NATIVE_LOCKS` in its `.env`; see `scripts/check-linux-container`). When idle on `main` and manual runs, with the second label: the API 36 Android emulators, which run on its Windows host (`ELARNI_ANDROID_WINDOWS_SDK`, `ANDROID_HOME` and `JAVA_HOME`, a JDK 17, in its `.env`; see `android/README.md`). Removing the label sends them back to the server |
 | Windows VM on the server | `elarni-windows` | Windows checks and release |
-| The owner's Mac | `elarni-mac` | when idle: the macOS checks and release build and the Swift and iPhone part (with the iPhone UI tests on `main` and manual runs); otherwise hosted macOS runners take them |
+| The owner's Mac | `elarni-mac` | while online, busy or not: the Swift and iPhone part (with the iPhone UI tests on `main` and manual runs) and the macOS release build, queued behind its current job; the macOS checks only when idle, else a hosted runner. Offline or unregistered: hosted macOS runners take all three |
 
 Pull requests from forks, and runs with the repository variable `ELARNI_HOSTED=true`, use only GitHub-hosted
 runners. A fork's run needs approval, and its own workflow file runs: check that it leaves `.github/` alone first.
+The runner list is a snapshot taken as the run starts: a job waits for the runner picked then, even when another
+frees first, and no runner is reserved. A job queued for a runner that went offline waits until it is back
+(`scripts/ci-wait` exits with code 3); to move it, cancel the run and re-run all its jobs, which reads the list
+again (set `ELARNI_HOSTED=true` first if the runner still shows online). Queued jobs never move by themselves.
+`runner-health.yml` fails every hour while `elarni-linux-server`, `elarni-windows-vm`, `elarni-linux-wsl` or
+`elarni-mac` is offline or unregistered, naming them; a busy runner counts as online.
 The iPhone UI tests and the Flutter tests on macOS run on `main` and manual runs, not on pull requests.
 
 ## Host checks

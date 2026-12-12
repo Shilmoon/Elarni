@@ -12,6 +12,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows: flush the DNS resolver cache in the background when the TUN starts so connecting and reconnecting report ready without waiting ~0.6–1.2 s on Windows' DNS Client service, while keeping the disconnect flush synchronous so FakeDNS answers do not linger.
 - macOS and iOS: saved subscriptions, routing profiles, or settings that can no longer be read now say why and offer Reset (on Home / in the message and in Settings › Backup and repair), which keeps the unreadable file under a new name and starts empty, as on Windows and Linux.
 - Routing page (desktop and Android): while the app list is in use, the Apps step shows the mode and the number of apps, lists the apps by where their traffic goes, and a line after it says which apps go on to the rules.
+- For contributors: CI keeps the Swift and iPhone part and the macOS release build on the Mac's runner while it is online, even busy, instead of sending them to slow hosted macOS runners; the macOS checks still go to a hosted runner while the Mac is busy, and the run logs the runner list it routed by.
 
 ### Added
 
@@ -52,6 +53,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: `SubscriptionStore(directory:)` now isolates its default `RoutingStore` under `<directory>/routing` instead of opening the TCC-protected App Group container (`group.com.elarni.mac`), and `macos/Checks/SubscriptionChecks.swift` passes explicit isolated routing stores, fixing `NSCocoaErrorDomain#257` failures on macOS 27.
 - Windows and Linux: running manual server tests while connected no longer blocks liveness, transfer-stall, scheduled-refresh, or failover checks (active recovery preempts in-flight bulk probes), and sleep cancels a manual test still waiting to start instead of letting it run afterwards; idle background polling and hidden-window polling now slow to 10–30 s and react immediately to state transitions.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
+- For contributors: the hourly runner health check now also fails, naming them, when the Mac's runner or the runner in WSL is offline or unregistered.
 
 ## 0.7.0 - 2026-12-08
 
