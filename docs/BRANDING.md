@@ -16,6 +16,11 @@ shields, padlocks, glow or motion to the logo.
 | Sage | `#8FA79B` | Supporting mark color; never body text on white |
 | Warm white | `#F5F6F1` | Reversed mark and brand presentation background |
 
+The apps' interface colors (surfaces, text, status colors, accents) live in
+`design/palette.json`; `python3 scripts/palette` writes them into the desktop,
+iPhone and Android code, and `scripts/palette_test.py` fails on a color written
+anywhere else.
+
 The interface uses native system typography and neutral surfaces. New
 preferences default to evergreen; blue, teal, purple and orange remain
 selectable accents. Dark-theme actions use an accessible lightening of the

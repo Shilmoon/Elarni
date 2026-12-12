@@ -100,6 +100,10 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('Vendor/tun2proxy/src/lib.rs')
         self.assertEqual(self.selection()[0], sorted(['rust', 'scripts'] + LINT) if DESKTOP else ['ios', 'rust', 'scripts', 'swift'])
 
+    def test_the_palette_source_runs_the_script_checks(self):
+        self.write('design/palette.json')
+        self.assertEqual(self.selection(), (['scripts'], ''))
+
     def test_the_shadowquic_client_runs_the_go_checks_that_start_it(self):
         for path in ('Vendor/shadowquic/shadowquic/src/lib.rs', 'native/elarni-shadowquic/src/lib.rs'):
             self.write(path)

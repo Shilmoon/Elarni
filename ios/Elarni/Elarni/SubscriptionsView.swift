@@ -15,7 +15,7 @@ struct SubscriptionsView: View {
               // A working provider shows only its server count; one that needs attention says why.
               Group {
                 if source.local { Text("\(count) · Local group") }
-                else if source.attention.needed { Text("\(count) · \(Text(source.statusText).fontWeight(.medium).foregroundStyle(source.attention.severe ? Color.red : AppPalette.warning))") }
+                else if source.attention.needed { Text("\(count) · \(Text(source.statusText).fontWeight(.medium).foregroundStyle(source.attention.severe ? AppPalette.danger : AppPalette.warning))") }
                 else { Text(count) }
               }.font(.subheadline).foregroundStyle(AppPalette.secondary)
               ProviderNoticeLines(notices: source.notices)
@@ -134,7 +134,7 @@ struct SubscriptionDetailView: View {
             HStack {
               Button("Copy", systemImage: "doc.on.doc", action: copyDeviceID).disabled(deviceID == nil)
               Spacer()
-              Button("Reset device ID", role: .destructive) { resettingDevice = true }.foregroundStyle(.red).disabled(model.busy)
+              Button("Reset device ID", role: .destructive) { resettingDevice = true }.foregroundStyle(AppPalette.danger).disabled(model.busy)
             }.buttonStyle(.borderless)
           }
           if source.metadata["routingEnabled"] as? Bool == false { LabeledContent("Provider routing", value: String(localized: "Disabled")) }
@@ -311,7 +311,7 @@ private struct SubscriptionMenu: ViewModifier {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(.red)
+          Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(AppPalette.danger)
         }.disabled(model.busy)
       }
       .alert(source.local ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {

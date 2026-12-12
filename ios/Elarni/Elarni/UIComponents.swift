@@ -1,38 +1,12 @@
 import SwiftUI
 
-// The desktop palette in lib/elarni_widgets.dart, resolved for iOS appearance.
-enum AppPalette {
-  struct AccentHex: Equatable {
-    let light: UInt32
-    let darkFill: UInt32
-    let darkTint: UInt32
-  }
-  static let accentNames = ["evergreen", "teal", "purple", "orange", "blue"]
-  static func accentHex(_ name: String) -> AccentHex {
-    switch name {
-    case "evergreen": AccentHex(light: 0x284d42, darkFill: 0x2f7a5e, darkTint: 0x7fdcb2)
-    case "teal": AccentHex(light: 0x006b60, darkFill: 0x00796b, darkTint: 0x5fd6c6)
-    case "purple": AccentHex(light: 0x5546e8, darkFill: 0x5546e8, darkTint: 0xa79cff)
-    case "orange": AccentHex(light: 0x8c5000, darkFill: 0xa65f00, darkTint: 0xf0a94a)
-    default: AccentHex(light: 0x006ef0, darkFill: 0x006ef0, darkTint: 0x6fb0ff)
-    }
-  }
-  static let surface = adaptive(0xffffff, 0x25272c)
-  static let inset = adaptive(0xf6f7f9, 0x18191c)
-  static let field = adaptive(0xe8eaf0, 0x34373e)
-  static let text = adaptive(0x111827, 0xf3f4f7)
-  static let secondary = adaptive(0x626a7c, 0xaeb3bf)
-  static let border = adaptive(0xdfe2e9, 0x3b3e45)
-  static let onAccent = adaptive(0xffffff, 0xffffff)
-  static let warning = adaptive(0x854d0e, 0xfde047)
-
-  static func adaptive(_ light: UInt32, _ dark: UInt32) -> Color {
-    Color(uiColor: UIColor { traits in uiColor(traits.userInterfaceStyle == .dark ? dark : light) })
-  }
-  static func uiColor(_ hex: UInt32) -> UIColor {
-    UIColor(red: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
-            blue: CGFloat(hex & 255) / 255, alpha: 1)
-  }
+// The shared palette (design/palette.json, generated into Shared/Palette.swift) under the names the iPhone screens use.
+typealias AppPalette = Palette
+extension Palette {
+  typealias AccentHex = Accent
+  static func accentHex(_ name: String) -> Accent { accent(name) }
+  static var surface: Color { groupedRow }
+  static var inset: Color { groupedBackground }
 }
 
 struct ElarniBrand: View {
@@ -61,7 +35,7 @@ private struct AppActionTint: ViewModifier {
   var role: ButtonRole?
   private var color: Color {
     if !enabled { return AppPalette.secondary.opacity(0.6) }
-    return role == .destructive ? .red : appTint(model.preferences.accent)
+    return role == .destructive ? AppPalette.danger : appTint(model.preferences.accent)
   }
   func body(content: Content) -> some View {
     content.foregroundStyle(color).tint(color)
@@ -150,11 +124,11 @@ struct ConnectionArtwork: View {
     Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: min(size, 82), weight: .regular))
   }
   var body: some View {
-    glyph.foregroundStyle(failed ? Color.red : warning ? AppPalette.warning : AppPalette.secondary.opacity(0.7))
+    glyph.foregroundStyle(failed ? AppPalette.danger : warning ? AppPalette.warning : AppPalette.secondary.opacity(0.7))
       .animation(reduceMotion ? nil : .linear(duration: 0.4), value: failed || warning)
       .overlay {
         if !failed {
-          glyph.foregroundStyle(Color(uiColor: AppPalette.uiColor(0x24b83e)))
+          glyph.foregroundStyle(AppPalette.connected)
             .mask {
               GeometryReader { geometry in
                 let diameter = hypot(geometry.size.width, geometry.size.height)
@@ -231,9 +205,9 @@ struct LatencyBadge: View {
   var label: String? = nil
   private var colors: (Color, Color) {
     switch milliseconds {
-    case ..<100: (AppPalette.adaptive(0x166534, 0x86efac), AppPalette.adaptive(0xdcfce7, 0x173b29))
-    case ..<300: (AppPalette.adaptive(0x854d0e, 0xfde047), AppPalette.adaptive(0xfef9c3, 0x453810))
-    default: (AppPalette.adaptive(0x991b1b, 0xfca5a5), AppPalette.adaptive(0xfee2e2, 0x492326))
+    case ..<100: (AppPalette.good, AppPalette.goodBackground)
+    case ..<300: (AppPalette.warning, AppPalette.warningBackground)
+    default: (AppPalette.danger, AppPalette.dangerBackground)
     }
   }
   var body: some View {
@@ -474,7 +448,7 @@ extension View {
 }
 /// The last row of a page whose draft cannot be saved as it stands.
 struct InvalidDraftNote: View {
-  var body: some View { Section { Text("A value on this page can’t be saved. Correct it, or tap Cancel to drop your changes.").font(.footnote).foregroundStyle(.red) } }
+  var body: some View { Section { Text("A value on this page can’t be saved. Correct it, or tap Cancel to drop your changes.").font(.footnote).foregroundStyle(AppPalette.danger) } }
 }
 struct NumberField: View {
   let title: LocalizedStringKey

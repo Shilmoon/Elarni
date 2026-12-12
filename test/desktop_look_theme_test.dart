@@ -6,7 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   ThemeData themeFor(Brightness brightness) => elarniTheme(
     brightness: brightness,
-    accent: const Color(0xff2563eb),
+    accent: ElarniPalette.accents['blue']!,
     windows: true,
   );
 

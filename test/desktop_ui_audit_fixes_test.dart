@@ -28,7 +28,7 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final theme = elarniTheme(
       brightness: Brightness.light,
-      accent: const Color(0xFF284D42),
+      accent: ElarniPalette.accents['evergreen']!,
       windows: true,
     );
     final resolvedDisabled = theme.iconButtonTheme.style!.iconColor!.resolve({

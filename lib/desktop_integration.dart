@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'elarni_palette.dart';
 import 'tunnel_channel.dart';
 import 'update_check.dart';
 import 'strings.dart';
@@ -15,12 +16,10 @@ enum UpdateStage { none, downloading, ready, installing, installed, failed }
 // platform's encrypted catalog; desktop controls call the existing tunnel owner.
 final class DesktopIntegration extends ChangeNotifier {
   static const channel = MethodChannel('com.elarni/desktop');
-  static const accents = <String, Color>{
-    'evergreen': Color(0xff284d42),
-    'blue': Color(0xff006ef0),
-    'teal': Color(0xff006b60),
-    'purple': Color(0xff5546e8),
-    'orange': Color(0xff8c5000),
+  // The order of the Settings menu.
+  static final accents = <String, PaletteAccent>{
+    for (final name in ['evergreen', 'blue', 'teal', 'purple', 'orange'])
+      name: ElarniPalette.accents[name]!,
   };
   static final languages = [
     'system',

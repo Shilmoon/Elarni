@@ -1,0 +1,43 @@
+{
+  "about": "Every color Elarni draws, for the desktop (Flutter), iPhone (SwiftUI) and Android (Compose) apps. Edit here, then run python3 scripts/palette; scripts/palette_test.py fails on a stale generated file or a color written outside it.",
+  "disabledOpacity": 0.38,
+  "colors": {
+    "page": {"light": "FFFFFF", "dark": "202124", "use": "Window, screen and dialog background"},
+    "raised": {"light": "F6F7F9", "dark": "25272C", "use": "Fields, bars and buttons that sit on the page"},
+    "groupedRow": {"light": "FFFFFF", "dark": "25272C", "use": "iPhone list rows and cards"},
+    "groupedBackground": {"light": "F6F7F9", "dark": "18191C", "use": "iPhone background behind list rows"},
+    "field": {"light": "E8EAF0", "dark": "34373E", "use": "Text fields, progress tracks, disabled fills"},
+    "tile": {"light": "F6F7F9", "dark": "303238", "use": "Android tiles and cards"},
+    "container": {"light": "F1F2F5", "dark": "292B30", "use": "Android navigation bar and sheets"},
+    "dim": {"light": "E8EAF0", "dark": "191A1D", "use": "Android dimmed surface"},
+    "lowest": {"light": "FFFFFF", "dark": "191A1D", "use": "Android lowest container"},
+    "bright": {"light": "FFFFFF", "dark": "3B3E45", "use": "Android menus in the dark theme"},
+    "inverse": {"light": "303238", "dark": "E8EAF0", "use": "Snackbars and the routing changes bar"},
+    "onInverse": {"light": "F3F4F7", "dark": "111827", "use": "Text on inverse"},
+    "text": {"light": "111827", "dark": "F3F4F7", "use": "Titles and body text"},
+    "secondary": {"light": "626A7C", "dark": "AEB3BF", "use": "Secondary text and action icons"},
+    "border": {"light": "DFE2E9", "dark": "3B3E45", "use": "Dividers, card and field borders"},
+    "outline": {"light": "747B89", "dark": "89909D", "use": "Android control edges (switch track, checkbox)"},
+    "onAccent": {"light": "FFFFFF", "dark": "FFFFFF", "use": "Text and icons on an accent fill"},
+    "onTint": {"light": "FFFFFF", "dark": "10151D", "use": "Text and icons on the accent tint"},
+    "shadow": {"light": "000000", "dark": "000000", "use": "Shadows and scrims; the opacity is set where it is used"},
+    "paper": {"light": "FFFFFF", "dark": "FFFFFF", "use": "QR code background, white in both themes"},
+    "favorite": {"light": "8C5000", "dark": "A65F00", "use": "iPhone Favorite swipe action, under onAccent"},
+    "connected": {"light": "24B83E", "dark": "24B83E", "use": "Connected state"},
+    "good": {"light": "166534", "dark": "86EFAC", "use": "Success text: fast servers, proxied routes"},
+    "goodBackground": {"light": "DCFCE7", "dark": "173B29", "use": "Behind good"},
+    "warning": {"light": "854D0E", "dark": "FDE047", "use": "Warnings, slow servers, overlapping rules"},
+    "warningBackground": {"light": "FEF9C3", "dark": "453810", "use": "Behind warning"},
+    "danger": {"light": "991B1B", "dark": "FCA5A5", "use": "Errors, blocked routes, delete"},
+    "dangerBackground": {"light": "FEE2E2", "dark": "492326", "use": "Behind danger"},
+    "info": {"light": "1D4ED8", "dark": "93C5FD", "use": "Neutral facts: direct routes"},
+    "infoBackground": {"light": "DBEAFE", "dark": "1E2F4F", "use": "Behind info"}
+  },
+  "accents": {
+    "evergreen": {"light": "284D42", "darkFill": "2F7A5E", "darkTint": "7FDCB2", "inverse": "89A69A"},
+    "teal": {"light": "006B60", "darkFill": "00796B", "darkTint": "5FD6C6", "inverse": "68DBCB"},
+    "purple": {"light": "5546E8", "darkFill": "5546E8", "darkTint": "A79CFF", "inverse": "D2BCFF"},
+    "orange": {"light": "8C5000", "darkFill": "A65F00", "darkTint": "F0A94A", "inverse": "FFB685"},
+    "blue": {"light": "205BB5", "darkFill": "006EF0", "darkTint": "6FB0FF", "inverse": "A8C7FF"}
+  }
+}

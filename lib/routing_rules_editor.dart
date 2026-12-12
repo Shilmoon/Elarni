@@ -1401,7 +1401,7 @@ class RuleChip extends StatelessWidget {
       color: selected
           ? scheme.secondaryContainer
           : warn
-          ? scheme.tertiaryContainer.withValues(alpha: 0.45)
+          ? statusToneColors(context, StatusTone.warning).$2
           : scheme.surfaceContainerLow,
       shape: RoundedRectangleBorder(
         side: BorderSide(

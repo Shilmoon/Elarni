@@ -20,7 +20,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -112,15 +111,15 @@ private fun joined(items: List<String>) = if (items.size <= 3) items.joinToStrin
 internal fun actionName(action: PathAction) = when (action) {
     PathAction.Block -> tr(R.string.rule_group_block); PathAction.Direct -> tr(R.string.rule_group_direct); PathAction.Proxy -> tr(R.string.rule_group_proxy)
 }
-@Composable internal fun dark() = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+@Composable internal fun dark() = LocalDarkTheme.current
 // Block, Direct and Proxy keep their colours whatever the accent, so a group reads at a glance; the word says it too.
-@Composable internal fun outcomeColors(action: PathAction): Pair<Color, Color> = if (dark()) when (action) {
-    PathAction.Block -> Color(0xFF4A2526) to Color(0xFFFCA5A5); PathAction.Direct -> Color(0xFF1E3A5F) to Color(0xFF93C5FD); PathAction.Proxy -> Color(0xFF14382A) to Color(0xFF86EFAC)
-} else when (action) {
-    PathAction.Block -> Color(0xFFFDE2E1) to Color(0xFFB42318); PathAction.Direct -> Color(0xFFDBEAFE) to Color(0xFF1D4ED8); PathAction.Proxy -> Color(0xFFD3F5E4) to Color(0xFF067647)
+@Composable internal fun outcomeColors(action: PathAction): Pair<Color, Color> = when (action) {
+    PathAction.Block -> Palette.dangerBackground.current to Palette.danger.current
+    PathAction.Direct -> Palette.infoBackground.current to Palette.info.current
+    PathAction.Proxy -> Palette.goodBackground.current to Palette.good.current
 }
-@Composable internal fun cautionColors() = if (dark()) Color(0xFF4A3A12) to Color(0xFFFFD88A) else Color(0xFFFFF0C2) to Color(0xFF6B4E00)
-@Composable private fun failureColors() = if (dark()) Color(0xFF492326) to Color(0xFFFCA5A5) else Color(0xFFFEE2E2) to Color(0xFF991B1B)
+@Composable internal fun cautionColors() = Palette.warningBackground.current to Palette.warning.current
+@Composable private fun failureColors() = Palette.dangerBackground.current to Palette.danger.current
 
 @Composable internal fun PathTag(label: String, colors: Pair<Color, Color>, icon: String? = null, modifier: Modifier = Modifier) {
     Row(modifier.background(colors.first, RoundedCornerShape(50)).padding(start = if (icon == null) 8.dp else 7.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),

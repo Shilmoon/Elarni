@@ -10,8 +10,8 @@ class ThemeAccentTest {
     private val lightAccents = mapOf(
         "evergreen" to Color(0xFF284D42),
         "teal" to Color(0xFF006B60),
-        "purple" to Color(0xFF65429E),
-        "orange" to Color(0xFF944600),
+        "purple" to Color(0xFF5546E8),
+        "orange" to Color(0xFF8C5000),
         "blue" to Color(0xFF205BB5),
     )
 

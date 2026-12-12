@@ -408,8 +408,8 @@ struct HomeView: View {
         .accessibilityLabel("\(node.name) details").accessibilityIdentifier("details.\(node.name)")
     }
     .listRowBackground(AppPalette.surface.overlay(appTint(model.preferences.accent).opacity(model.selectedID == node.id ? 0.12 : 0)))
-    .swipeActions(edge: .trailing, allowsFullSwipe: false) { Button("Details", systemImage: "info.circle") { details = node }.tint(.accentColor) }
-    .swipeActions(edge: .leading) { Button(node.favorite ? String(localized: "Remove favorite") : String(localized: "Favorite"), systemImage: "star") { model.launch { try model.setFavorite(node) } }.tint(.orange) }
+    .swipeActions(edge: .trailing, allowsFullSwipe: false) { Button("Details", systemImage: "info.circle") { details = node }.tint(appFill(model.preferences.accent)) }
+    .swipeActions(edge: .leading) { Button(node.favorite ? String(localized: "Remove favorite") : String(localized: "Favorite"), systemImage: "star") { model.launch { try model.setFavorite(node) } }.tint(AppPalette.favorite) }
   }
   private func countryTitle(_ group: ServerListCache.Country) -> some View {
     Text(group.location?.name ?? String(localized: "Other locations")).font(.headline).foregroundStyle(AppPalette.text)

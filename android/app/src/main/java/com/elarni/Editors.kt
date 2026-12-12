@@ -842,8 +842,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                             val dark = LocalDarkTheme.current
                             Text(tr(R.string.these_apps_connect_directly_but_they),
                                 Modifier.fillMaxWidth().testTag("per-app-russian-note").clip(RoundedCornerShape(12.dp))
-                                    .background(if (dark) Color(0xFF453810) else Color(0xFFFEF9C3)).padding(12.dp),
-                                color = if (dark) Color(0xFFFDE047) else Color(0xFF854D0E), style = MaterialTheme.typography.bodyMedium)
+                                    .background(Palette.warningBackground.of(dark)).padding(12.dp),
+                                color = Palette.warning.of(dark), style = MaterialTheme.typography.bodyMedium)
                         }
                         Button({
                             val russianChipSelected = offeredPresets.firstOrNull { it.first == "russian" }?.third?.all { it in pendingSet } == true
