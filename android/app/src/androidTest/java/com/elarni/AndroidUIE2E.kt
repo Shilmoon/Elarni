@@ -1898,6 +1898,7 @@ class AndroidUIE2E {
             for (feed in listOf(first, second)) call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
             ui.waitUntil(5000) { ui.onAllNodes(button).fetchSemanticsNodes().isNotEmpty() }
             ui.onNode(button).assert(hasContentDescription("Refresh all subscriptions")).assertIsEnabled()
+            capture("home-refresh-all")
             first.body += "\nsocks://127.0.0.1:18102#Germany%20Tapped"
             second.body += "\nsocks://127.0.0.1:18104#Sweden%20Tapped"
             // A held download keeps the update up while the test looks at the button.

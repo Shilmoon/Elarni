@@ -74,8 +74,9 @@ struct ContentView: View {
   @ToolbarContentBuilder private var refreshAllToolbar: some ToolbarContent {
     if model.subscriptions.contains(where: { !$0.local }) {
       ToolbarItem(placement: .topBarTrailing) {
+        // In Import's color: a toolbar button takes the app tint, the Import menu does not.
         Button("Refresh all subscriptions", systemImage: "arrow.clockwise") { Task { await model.refreshAll() } }
-          .labelStyle(.iconOnly).accessibilityIdentifier("refreshAllSubscriptions")
+          .labelStyle(.iconOnly).tint(.primary).accessibilityIdentifier("refreshAllSubscriptions")
           .disabled(!model.loaded || model.busy || model.refreshingAll)
       }
     }

@@ -3371,6 +3371,9 @@ extension _HomePages on _ElarniHomeState {
                   onPressed: _busy || _refreshingAll
                       ? null
                       : _refreshAllSubscriptions,
+                  // The menus beside it draw in the icon theme's color, not
+                  // the icon button theme's.
+                  color: IconTheme.of(context).color,
                   icon: const Icon(CupertinoIcons.arrow_clockwise, size: 20),
                 ),
               if (widget.desktop.available) _serverSortMenu(enabled: !empty),

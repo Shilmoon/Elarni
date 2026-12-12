@@ -1426,10 +1426,27 @@ void main() {
       final button = find.byKey(const Key('home-refresh-all-subscriptions'));
       expect(button, findsOneWidget);
       expect(find.byTooltip('Refresh all subscriptions'), findsOneWidget);
+      // It sits beside the sort and location menus, in their color (the sort
+      // menu needs the desktop preferences, which a test has none of).
+      Color? iconColor(Finder control) => tester
+          .widget<RichText>(
+            find.descendant(of: control, matching: find.byType(RichText)),
+          )
+          .text
+          .style
+          ?.color;
+      final menuColor = iconColor(find.byKey(const Key('server-location')));
+      expect(menuColor, isNotNull);
+      expect(iconColor(button), menuColor);
       await tester.tap(button);
       await tester.pump();
       expect(control.gates, hasLength(1));
       expect(tester.widget<IconButton>(button).onPressed, isNull);
+      // Turned off, it dims as the other icon buttons do, once the color
+      // change has played.
+      await tester.pump(kThemeChangeDuration);
+      final scheme = Theme.of(tester.element(button)).colorScheme;
+      expect(iconColor(button), scheme.onSurface.withValues(alpha: 0.38));
       control.gates.single.complete();
       await tester.pump();
       await tester.pump();

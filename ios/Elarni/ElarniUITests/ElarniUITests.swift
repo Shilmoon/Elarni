@@ -192,6 +192,7 @@ final class ElarniUITests: XCTestCase {
     XCTAssertLessThan(refresh.frame.maxX, app.buttons["import"].frame.minX)
     // The import's own work ends before the button takes a tap.
     wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: refresh)], timeout: 10)
+    let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "home-refresh-all"; shot.lifetime = .keepAlways; add(shot)
     let downloads = feed.requests
     feed.body = "socks://127.0.0.1:1080#Feed%20First\nsocks://127.0.0.1:1082#Feed%20Second\n"
     refresh.tap()
