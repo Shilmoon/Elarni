@@ -324,6 +324,8 @@ final class RoutingDraftTests: XCTestCase {
     draft.setDNSField(2, \.ip, "127.0.0.3")
     draft.setDNSScope(2, true)
     draft.moveDNSList(id, to: 2)
+    draft.setDNSField(1, \.ip, "127.0.0.3")
+    draft.setDNSSites(1, ["full:corp.example"])
     let before = draft.composed()
     draft.setDNSField(2, \.ip, "127.0.0.4")
     draft.sources.removeAll { $0["id"] as? String == id }

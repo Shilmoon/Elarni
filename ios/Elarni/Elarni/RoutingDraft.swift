@@ -478,17 +478,27 @@ enum RoutingChanges {
             var rows = lookups["Resolvers"] as? [[String: Any]],
             !rows.contains(where: { ($0["Lists"] as? [String] ?? []).contains(key) }) else { return }
       let oldRow = previous[owner]
-      let matches = rows.indices.filter { index in
-        let row = rows[index]
-        return row["Domains"] != nil && row["Type"] as? String == oldRow.type &&
-          (row["IP"] as? String ?? "") == oldRow.ip && (row["Url"] as? String ?? "") == oldRow.url
+      // A sibling that did not change cannot be the edited owner, even
+      // when the two resolvers previously had the same address.
+      var available = rows.indices.filter { rows[$0]["Domains"] != nil }
+      func endpoint(_ index: Int, _ row: DNSRow) -> Bool {
+        rows[index]["Type"] as? String == row.type &&
+          (rows[index]["IP"] as? String ?? "") == row.ip && (rows[index]["Url"] as? String ?? "") == row.url
       }
-      let same = rows.indices.filter {
-        rows[$0]["Domains"] as? [String] == oldRow.domains &&
-          (rows[$0]["Lists"] as? [String] ?? []) == oldRow.lists.filter { $0 != key }
+      for sibling in previous.indices where sibling != owner {
+        let row = previous[sibling]
+        let unchanged = available.filter {
+          endpoint($0, row) && rows[$0]["Domains"] as? [String] == row.domains &&
+            (rows[$0]["Lists"] as? [String] ?? []) == row.lists
+        }
+        if unchanged.count == 1 { available.removeAll { $0 == unchanged[0] } }
       }
-      let exact = matches.filter { same.contains($0) }
-      let candidates = !exact.isEmpty ? exact : (matches.isEmpty ? same : matches)
+      let matches = available.filter { endpoint($0, oldRow) }
+      let possible = matches.isEmpty ? available : matches
+      let related = possible.filter { (rows[$0]["Lists"] as? [String] ?? []) == oldRow.lists.filter { $0 != key } }
+      let scoped = related.isEmpty ? possible : related
+      let same = scoped.filter { rows[$0]["Domains"] as? [String] == oldRow.domains }
+      let candidates = same.isEmpty ? scoped : same
       guard let index = candidates.contains(owner) ? owner : candidates.first else { return }
       var lists = rows[index]["Lists"] as? [String] ?? []
       lists.insert(key, at: min(oldRow.lists.firstIndex(of: key) ?? lists.count, lists.count))

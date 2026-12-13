@@ -356,9 +356,17 @@ object RoutingChanges {
             val index = previous.indexOfFirst { id in it.lists }
             val original = previous.getOrNull(index) ?: return
             val rows = optJSONObject("DnsLookups")?.optJSONArray("Resolvers") ?: return
-            fun matches(row: JSONObject) = row.has("Domains") && row.string("Type") == original.type &&
-                row.string("IP") == original.ip && row.string("Url") == original.url
-            val candidates = (0 until rows.length()).map(rows::getJSONObject).filter(::matches)
+            fun endpoint(row: JSONObject, old: DnsRow) = row.string("Type") == old.type &&
+                row.string("IP") == old.ip && row.string("Url") == old.url
+            val available = (0 until rows.length()).map(rows::getJSONObject).filter { it.has("Domains") }.toMutableList()
+            // Keep unchanged siblings out of the candidates even when they shared the owner's old endpoint.
+            for ((position, old) in previous.withIndex()) {
+                if (position == index || old.general) continue
+                val unchanged = available.singleOrNull { endpoint(it, old) &&
+                    it.strings("Domains") == old.domains && it.strings("Lists") == old.lists }
+                if (unchanged != null) available.remove(unchanged)
+            }
+            val candidates = available.filter { endpoint(it, original) }.ifEmpty { available }
             val related = candidates.filter { it.strings("Lists") == original.lists - id }.ifEmpty { candidates }
             val scoped = related.filter { it.strings("Domains") == original.domains }.ifEmpty { related }
             val owner = rows.optJSONObject(index)?.takeIf { it in scoped } ?: scoped.firstOrNull() ?: return
