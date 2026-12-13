@@ -1318,10 +1318,10 @@ class Repository(private val app: ElarniApplication) {
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
-            "saveRouting" -> { candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty()) }
+            "saveRouting" -> { candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true) }
             "duplicateRouting" -> {
                 val profile = candidate.route(id).getJSONObject("profile").copy()
-                candidate.importRouting(profile.put("Name", profile.string("Name", "Routing profile") + " copy").toString(), forceNew = true)
+                candidate.importRouting(profile.put("Name", profile.string("Name", "Routing profile") + " copy").toString(), forceNew = true, own = true)
             }
             "assignRouting" -> {
                 val route = args.string("routeId")

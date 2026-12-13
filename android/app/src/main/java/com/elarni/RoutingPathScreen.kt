@@ -427,7 +427,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     LazyColumn(state = tabListState(), contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp)) {
         item(key = "check") {
             Box(Modifier.alpha(if (noProfiles && query.isEmpty()) FADED else 1f)) {
-                CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback)
+                CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback, settings.optBoolean("useDNSFromJSON", true))
             }
         }
         item(key = "profile") {
@@ -534,7 +534,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 
 /** The field above the path that checks a site, an address or an app, and the one answer: where the path stops. */
 @Composable private fun CheckField(query: String, change: (String) -> Unit, found: PathFound?, overview: PathOverview?, apps: PathApps, label: (String) -> String,
-    targetTag: @Composable (String) -> Unit, serverRouting: Boolean, fallback: PathAction) {
+    targetTag: @Composable (String) -> Unit, serverRouting: Boolean, fallback: PathAction, profileDns: Boolean) {
     val scheme = MaterialTheme.colorScheme
     val hint = tr(R.string.routing_check_hint_apps)
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -592,6 +592,8 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             if (site != null) {
                 when (site.note) { "addressNext" -> Line(tr(R.string.check_address_next)); "addressFirst" -> Line(tr(R.string.check_address_first)) }
                 if (site.unchecked.isNotEmpty()) Line(tr(R.string.check_unchecked, site.unchecked.joinToString(", ") { name(it) }))
+                // How the name is looked up, when the profile's DNS is in use.
+                if (profileDns) site.dns?.let { Text(checkDnsText(it, overview?.dns), Modifier.testTag("routing-check-dns"), style = MaterialTheme.typography.bodySmall, color = subtle) }
             }
             if ((found.siteStep != null && found.siteStep != 1 || found.named != null && app == null) && apps.tun && apps.listed && apps.mode == "proxyOnly")
                 Line(tr(R.string.check_only_listed_apps))
@@ -809,6 +811,28 @@ private fun problemOf(route: JSONObject) = when {
     }
 }
 
+/** What resolver [index] of [resolvers] is asked for, under its address: nothing to say for the first asked for every name. */
+private fun resolverCaption(resolvers: List<PathResolver>, index: Int): String? {
+    val resolver = resolvers[index]
+    return when (resolver.answers) {
+        // A site list set but empty leaves it no site, and the core skips it as a fallback too.
+        "none" -> tr(R.string.routing_dns_no_sites)
+        "sites" -> (resolver.sites.map(::ruleName) + resolver.lists.map(::listName)).takeIf { it.isNotEmpty() }?.let { tr(R.string.routing_dns_for, joined(it)) }
+        // A later one asked for every name stands in for those before it.
+        else -> when (resolvers.take(index).count { it.answers == "all" }) { 0 -> null; 1 -> tr(R.string.routing_dns_second); else -> tr(R.string.routing_dns_later) }
+    }
+}
+
+/** How a checked name is looked up, in one line: the fixed address that answers it, else the network (System DNS) and the
+ *  resolvers asked in turn, named as [view] lists them. */
+internal fun checkDnsText(dns: PathDnsCheck, view: PathDns?): String {
+    dns.fixed?.let { return tr(R.string.check_dns_fixed, it.address, it.name) }
+    val servers = view?.resolvers.orEmpty()
+    val names = dns.resolvers.joinToString(" → ") { index -> servers.getOrNull(index)?.host?.takeIf(String::isNotEmpty) ?: tr(R.string.dns_resolver_number, index + 1) }
+    return listOfNotNull(dns.system?.let { tr(R.string.check_dns_system, it, names) } ?: tr(R.string.check_dns_resolvers, names),
+        tr(R.string.check_dns_fake).takeIf { dns.fake }, tr(R.string.check_dns_uncertain).takeIf { dns.uncertain }).joinToString(" ")
+}
+
 /** The profile's DNS: one fact a row, with where each resolver's own lookups go. */
 @Composable private fun Dns(fromProfile: Boolean, overview: PathOverview?, loading: Boolean) {
     var hostsOpen by rememberSaveable { mutableStateOf(false) }
@@ -825,19 +849,20 @@ private fun problemOf(route: JSONObject) = when {
             Text(label, Modifier.width(96.dp).padding(end = 8.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
             Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
         }
-    val second = dns.second
-    val directNames = second?.let { it.sites.map(::ruleName) + it.lists.map(::listName) } ?: emptyList()
+    dns.system?.let { names ->
+        Fact(tr(R.string.dns_system_title), "routing-dns-system") {
+            Text(joined(names), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(tr(R.string.dns_system_only), style = MaterialTheme.typography.bodySmall, color = subtle)
+        }
+    }
     Fact(tr(R.string.routing_dns_lookups), "routing-dns-lookups") {
         dns.resolvers.forEachIndexed { index, resolver ->
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.testTag("routing-dns-server-$index"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("${resolver.host} · ${if (resolver.type == "DoH") "DoH" else "UDP"}", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 resolver.route?.let { Outcome(it, compact = true) }
             }
-            if (index == 1 && directNames.isNotEmpty()) Text(tr(R.string.routing_dns_for, joined(directNames)), style = MaterialTheme.typography.bodySmall, color = subtle)
+            resolverCaption(dns.resolvers, index)?.let { Text(it, Modifier.testTag("routing-dns-caption-$index"), style = MaterialTheme.typography.bodySmall, color = subtle) }
         }
-        // A site list set but empty leaves it no site, and the core skips it as a fallback too.
-        if (dns.resolvers.size > 1 && directNames.isEmpty() && second != null)
-            Text(tr(if (second.answers == "fallback") R.string.routing_dns_second else R.string.routing_dns_no_sites), style = MaterialTheme.typography.bodySmall, color = subtle)
     }
     if (dns.hosts.isNotEmpty()) Fact(tr(R.string.dns_fixed_addresses), "routing-dns-hosts") {
         Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button) { hostsOpen = !hostsOpen }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {

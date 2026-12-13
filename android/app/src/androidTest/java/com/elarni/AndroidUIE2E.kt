@@ -2262,7 +2262,7 @@ class AndroidUIE2E {
         click("DNS")
         // A DoH resolver's own address is its bootstrap IP.
         ui.onNodeWithText("Bootstrap IP").assertExists()
-        ui.onNodeWithTag("routing-dns-ip:Remote").performScrollTo().performTextClearance()
+        ui.onNodeWithTag("routing-dns-ip:0").performScrollTo().performTextClearance()
         saveRoutingEditor()
         ui.waitUntil(5000) { snapshot().route(id).mapObject("profile").let { it.string("RemoteDNSIP").isEmpty() && it.string("RemoteDns").isEmpty() } }
     }
@@ -2469,7 +2469,7 @@ class AndroidUIE2E {
                 node("routing-changes-discard").performClick()
                 ui.waitUntil(5000) { !has("routing-changes-bar") }
                 node("routing-editor-section:dns").performClick()
-                ui.waitUntil(5000) { has("routing-dns:Remote") }
+                ui.waitUntil(5000) { has("routing-dns:0") }
                 capture("editor-dns-$language")
                 node("routing-editor-section:advanced").performClick()
                 ui.waitUntil(5000) { has("routing-name") }

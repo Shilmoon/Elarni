@@ -262,7 +262,14 @@ class Automation(saved: JSONObject) {
             model.keys().forEach { key ->
                 when (key) {
                     "rules" -> model.objects(key).forEach { collect(it, if (it.string("action") in setOf("direct", "block")) skipped else needed) }
-                    "dnsPolicy" -> model.optJSONObject(key)?.let { policy -> policy.keys().forEach { collect(policy.get(it), if (it == "domesticDomains") skipped else needed) } } ?: collect(model.get(key))
+                    // A resolver's own sites, as the domestic resolver's, only choose who answers a name.
+                    "dnsPolicy" -> model.optJSONObject(key)?.let { policy -> policy.keys().forEach { name ->
+                        when (name) {
+                            "domesticDomains" -> collect(policy.get(name), skipped)
+                            "lookups" -> policy.objects(name).forEach { lookup -> lookup.keys().forEach { collect(lookup.get(it), if (it == "domains") skipped else needed) } }
+                            else -> collect(policy.get(name), needed)
+                        }
+                    } } ?: collect(model.get(key))
                     else -> collect(model.get(key))
                 }
             }
