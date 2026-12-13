@@ -593,7 +593,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 when (site.note) { "addressNext" -> Line(tr(R.string.check_address_next)); "addressFirst" -> Line(tr(R.string.check_address_first)) }
                 if (site.unchecked.isNotEmpty()) Line(tr(R.string.check_unchecked, site.unchecked.joinToString(", ") { name(it) }))
                 // How the name is looked up, when the profile's DNS is in use.
-                if (profileDns) site.dns?.let { Text(checkDnsText(it, overview?.dns), Modifier.testTag("routing-check-dns"), style = MaterialTheme.typography.bodySmall, color = subtle) }
+                site.dns?.takeIf { it.fixed != null || (profileDns && it.resolvers.isNotEmpty()) }?.let { Text(checkDnsText(it, overview?.dns), Modifier.testTag("routing-check-dns"), style = MaterialTheme.typography.bodySmall, color = subtle) }
             }
             if ((found.siteStep != null && found.siteStep != 1 || found.named != null && app == null) && apps.tun && apps.listed && apps.mode == "proxyOnly")
                 Line(tr(R.string.check_only_listed_apps))

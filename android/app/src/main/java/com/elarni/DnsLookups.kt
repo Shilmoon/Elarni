@@ -13,7 +13,7 @@ import org.json.JSONObject
  *  resolver has as its own, else only these sites and its [lists]' (ManagedSources ids). [stash] holds its sites while it
  *  answers every name, back when it answers only some. */
 data class DnsRow(val type: String?, val url: String = "", val ip: String = "", val domains: List<String>? = null,
-    val lists: List<String> = emptyList(), val stash: List<String> = emptyList()) {
+    val lists: List<String> = emptyList(), val stash: List<String> = emptyList(), val pending: String = "") {
     val general get() = domains == null
 
     fun toJson(): JSONObject = JSONObject().apply {

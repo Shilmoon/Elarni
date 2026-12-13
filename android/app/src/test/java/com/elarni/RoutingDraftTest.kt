@@ -221,6 +221,36 @@ class RoutingDraftTest {
         assertEquals(listOf("nas.home.arpa"), RoutingDraft.decode(draft.system(listOf("nas.home.arpa")).encode()).dns.system)
     }
 
+    @Test fun explicitDnsScopeSurvivesEmptyListsAndUndoRestoresTheOwner() {
+        val draft = RoutingDraft.open(JSONObject(profile)).dnsScope(1,true).addSource("https://lists.example/a.txt","dns")!!
+        assertTrue(draft.compose(strict = true).has("DomesticDNSDomains"))
+        val id = draft.dnsRows[1].lists.single()
+        val three = draft.addDnsRow()!!.dnsRow(2) { it.copy(ip = "127.0.0.3") }.dnsScope(2,true).moveDnsList(id,2)
+        val before = three.compose()
+        val after = three.sources(three.sources.filterNot { it.string("id") == id }).compose()
+        val restored = RoutingChanges.describe(before, after).single { it.kind == ChangeKind.Removed }.revert()
+        assertEquals(listOf(id), RoutingDraft.load(restored).dnsRows[2].lists)
+    }
+
+    @Test fun rejectBlankResolversAndNewMalformedFixedNames() {
+        val draft = RoutingDraft.open(JSONObject(profile))
+        for (row in listOf(DnsRow("DoU"), DnsRow("DoH", ip = "127.0.0.1"))) {
+            assertThrows(AppFailure::class.java) { draft.dnsRow(1) { row }.compose(strict = true) }
+        }
+        assertThrows(AppFailure::class.java) { draft.hosts(listOf("a..lan" to "127.0.0.1")).compose(strict = true) }
+        val original = JSONObject(profile).put("DnsHosts",obj("bad!name" to "127.0.0.1"))
+        assertTrue(RoutingDraft.open(original).compose(strict = true).getJSONObject("DnsHosts").has("bad!name"))
+    }
+
+    @Test fun unsubmittedSitesStayWithTheResolver() {
+        val draft = RoutingDraft.open(JSONObject(profile)).dnsScope(1,true)
+            .dnsRow(1) { it.copy(pending = "private.lan") }.moveDnsRow(1,-1)
+        val moved = RoutingDraft.decode(draft.encode())
+        assertEquals("private.lan", moved.dnsRows.first().pending)
+        assertEquals("", moved.dnsRows.last().pending)
+        assertEquals("private.lan", RoutingDraft.load(moved.moveDnsRow(0,1).compose(), moved).dnsRows.last().pending)
+    }
+
     @Test fun wildcardHostsAreNamesAndExactOnesStayDistinct() {
         val draft = RoutingDraft.open(JSONObject(profile))
         val hosts = draft.hosts(listOf("*.internal.lan" to "192.0.2.11", "db.internal.lan" to "192.0.2.10", "*.dev.internal.lan" to "192.0.2.12")).compose(strict = true)

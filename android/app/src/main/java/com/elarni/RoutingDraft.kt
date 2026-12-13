@@ -39,16 +39,19 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
          *  resolvers kept while they answered every name stay kept. */
         fun load(composed: JSONObject, previous: RoutingDraft? = null) =
             RoutingDraft(composed.copy(), hostRows(composed, sorted = false), stashed(DnsLookups.read(composed), previous?.dns))
-        /** Each resolver keeps its own sites, else the ones the same row of [previous] kept. */
+        /** Only carry unsaved sites to the same resolver, even when Undo changes row order. */
         private fun stashed(dns: DnsLookupsDraft, previous: DnsLookupsDraft?) =
-            dns.copy(rows = dns.rows.mapIndexed { index, row -> row.copy(stash = row.domains ?: previous?.rows?.getOrNull(index)?.stash ?: emptyList()) })
+            dns.copy(rows = dns.rows.map { row ->
+                val old = previous?.rows?.singleOrNull { it.type == row.type && it.ip == row.ip && it.url == row.url }
+                row.copy(stash = row.domains ?: old?.stash.orEmpty(), pending = old?.pending.orEmpty())
+            })
         fun decode(text: String): RoutingDraft {
             val value = JSONObject(text)
             val hosts = value.optJSONArray("hosts")?.let { rows -> (0 until rows.length()).map { rows.getJSONArray(it).let { row -> row.optString(0) to row.optString(1) } } } ?: emptyList()
             val profile = value.getJSONObject("profile")
             val dns = value.optJSONObject("dns")?.let { saved ->
                 DnsLookupsDraft(saved.objects("rows").map { row ->
-                    DnsRow(row.opt("type") as? String, row.string("url"), row.string("ip"), row.optJSONArray("domains")?.let { row.strings("domains") }, row.strings("lists"), row.strings("stash"))
+                    DnsRow(row.opt("type") as? String, row.string("url"), row.string("ip"), row.optJSONArray("domains")?.let { row.strings("domains") }, row.strings("lists"), row.strings("stash"), row.string("pending"))
                 }, saved.optJSONArray("system")?.let { saved.strings("system") }, saved.optBoolean("domesticDomainsAbsent"))
             } ?: stashed(DnsLookups.read(profile), null)
             return RoutingDraft(profile, hosts, dns)
@@ -65,7 +68,7 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     fun encode(): String = obj("profile" to profile, "hosts" to JSONArray(hosts.map { JSONArray(listOf(it.first, it.second)) }), "dns" to JSONObject().apply {
         put("rows", JSONArray(dns.rows.map { row ->
             JSONObject().put("type", row.type).put("url", row.url).put("ip", row.ip).put("domains", row.domains?.let { JSONArray(it) })
-                .put("lists", JSONArray(row.lists)).put("stash", JSONArray(row.stash))
+                .put("lists", JSONArray(row.lists)).put("stash", JSONArray(row.stash)).put("pending", row.pending)
         }))
         put("system", dns.system?.let { JSONArray(it) }); put("domesticDomainsAbsent", dns.domesticDomainsAbsent)
     }).toString()
@@ -150,7 +153,8 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     fun dnsScope(index: Int, on: Boolean): RoutingDraft {
         val row = dnsRows.getOrNull(index) ?: return this
         if (on == !row.general) return this
-        return rows { set(index, if (on) row.copy(domains = row.stash) else row.copy(domains = null, stash = row.domains.orEmpty(), lists = emptyList())) }
+        val next = rows { set(index, if (on) row.copy(domains = row.stash) else row.copy(domains = null, stash = row.domains.orEmpty(), lists = emptyList())) }
+        return dns(next.dns.copy(domesticDomainsAbsent = false))
     }
     fun dnsSites(index: Int, sites: List<String>): RoutingDraft {
         val row = dnsRows.getOrNull(index)?.takeUnless { it.general } ?: return this
@@ -195,12 +199,16 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
      *  the resolvers as [DnsLookups.write] puts them. [strict] refuses a [dnsProblem], and hosts without a name or an
      *  address, a name twice (ignoring case and a final dot) or a "*." name that is none (AppFailure "invalid_input"). */
     fun compose(strict: Boolean = false): JSONObject {
+        if (strict && dns.rows.any { if (it.type == "DoH") it.url.isBlank() else it.type == "DoU" && it.ip.isBlank() }) {
+            throw AppFailure("invalid_input")
+        }
         if (strict && dnsProblem() != null) throw AppFailure("invalid_input")
         val value = profile.copy()
         LIST_KEYS.forEach { value.put(it, JSONArray(value.strings(it).map(String::trim).filter(String::isNotEmpty).distinct())) }
         val map = JSONObject(); val seen = mutableSetOf<String>()
         hosts.forEach { (host, address) ->
-            if (strict && (address.isBlank() || DnsLookups.hostKey(host)?.let(seen::add) != true)) throw AppFailure("invalid_input")
+            val key = if (profile.mapObject("DnsHosts").has(host.trim())) DnsLookups.hostKey(host) else DnsLookups.nameKey(host)
+            if (strict && (address.isBlank() || key?.let(seen::add) != true)) throw AppFailure("invalid_input")
             map.put(host.trim(), address.trim())
         }
         value.put("DnsHosts", map)
@@ -338,6 +346,15 @@ object RoutingChanges {
                 else -> current.add(at.coerceIn(0, current.size), sources(before)[at].copy())
             }
             put("ManagedSources", JSONArray(current))
+            val original = DnsLookups.read(before).rows.singleOrNull { id in it.lists } ?: return
+            val rows = optJSONObject("DnsLookups")?.optJSONArray("Resolvers") ?: return
+            val owner = (0 until rows.length()).map(rows::getJSONObject).singleOrNull {
+                it.has("Domains") && it.string("Type") == original.type && it.string("IP") == original.ip &&
+                    it.string("Url") == original.url
+            } ?: return
+            if ((0 until rows.length()).none { id in rows.getJSONObject(it).strings("Lists") }) {
+                owner.put("Lists", JSONArray(owner.strings("Lists") + id))
+            }
         }
         fun JSONObject.restoreSourceOrder() {
             val current = sources(this)

@@ -679,7 +679,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             colors = InputChipDefaults.inputChipColors(selectedContainerColor = scheme.surfaceContainerHigh))
 
     @Composable fun Resolver(index: Int, row: DnsRow) {
-        var siteAdd by rememberSaveable(index) { mutableStateOf("") }
+        val siteAdd = row.pending
         val lastGeneral = row.general && generals == 1
         val earlier = rows.take(index).count(DnsRow::general)
         val caption = when {
@@ -740,10 +740,9 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                         }
                     }
                 }
-                Adder(siteAdd, { siteAdd = it }, tr(R.string.dns_add_site_hint), "routing-dns-add:$index") {
+                Adder(siteAdd, { text -> update(draft.dnsRow(index) { it.copy(pending = text) }) }, tr(R.string.dns_add_site_hint), "routing-dns-add:$index") {
                     val added = siteAdd.split(Regex("\\s+")).filter(String::isNotEmpty)
-                    if (added.isNotEmpty()) update(draft.dnsSites(index, sites + added.filter { it !in sites }))
-                    siteAdd = ""
+                    update(draft.dnsSites(index, sites + added.filter { it !in sites }).dnsRow(index) { it.copy(pending = "") })
                 }
             }
         }
@@ -768,7 +767,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     val next = names.toMutableList(); val keys = names.mapNotNull(DnsLookups::nameKey).toMutableSet()
                     for (item in add.split(Regex("[\\s,]+")).filter(String::isNotEmpty)) {
                         val key = DnsLookups.nameKey(item)
-                        if (key == null) { update(draft.system(next)); add = item; invalid = item; return@Adder }
+                        if (key == null) { invalid = item; return@Adder }
                         if (keys.add(key)) next += item.trim()
                     }
                     update(draft.system(next)); add = ""; invalid = null
