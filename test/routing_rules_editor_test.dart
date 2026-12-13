@@ -158,6 +158,11 @@ void main() {
     };
     Map row(String ip,List<String> lists,[List<String> domains=const []]) =>
         {'Type':'DoU','IP':ip,'Domains':domains,if(lists.isNotEmpty)'Lists':lists};
+    final sibling=row('127.0.0.2',[],['x']);
+    final original=profile([sibling,row('127.0.0.2',['c'],['y'])],['c']);
+    final moved=profile([row('127.0.0.2',[],['y','z']),sibling],[]);
+    final result=describeChanges(original,moved).firstWhere((change)=>change.toString().contains('lists.example')).revert();
+    expect(result,profile([row('127.0.0.2',['c'],['y','z']),sibling],['c']));
     for(final duplicate in [false,true]) {
       final first=row('127.0.0.2',['a']);
       final ip=duplicate?'127.0.0.2':'127.0.0.3';

@@ -1912,16 +1912,27 @@ List<ChangeLine> describeChanges(
     if (owner < 0 || rows.any((row) => (row['Lists'] as List?)?.contains(id) ?? false)) return;
     final old = previous[owner] as Map;
     final others = [...?old['Lists'] as List?]..remove(id);
-    final matches = rows.whereType<Map>().where((row) =>
-        row['Domains'] is List && row['Type'] == old['Type'] &&
+    // Exclude unchanged siblings first. The owner itself may have moved
+    // and had its address or sites edited since the profile was opened.
+    final scoped = rows.whereType<Map>().where((row) => row['Domains'] is List).toList();
+    for (final sibling in previous.whereType<Map>()) {
+      if (identical(sibling, old)) continue;
+      final unchanged = scoped.where((row) =>
+          row['Type'] == sibling['Type'] && row['IP'] == sibling['IP'] && row['Url'] == sibling['Url'] &&
+          listEquals(row['Domains'] as List, sibling['Domains'] as List?) &&
+          listEquals(row['Lists'] as List?, sibling['Lists'] as List?)).toList();
+      if (unchanged.length == 1) scoped.remove(unchanged.single);
+    }
+    if (scoped.isEmpty) return;
+    final matches = scoped.where((row) => row['Type'] == old['Type'] &&
         row['IP'] == old['IP'] && row['Url'] == old['Url']).toList();
-    final sameLists = matches.where((row) =>
+    final possible = matches.isEmpty ? scoped : matches;
+    final sameLists = possible.where((row) =>
         listEquals((row['Lists'] as List?) ?? const [], others)).toList();
-    final candidates = sameLists.isEmpty ? matches : sameLists;
+    final candidates = sameLists.isEmpty ? possible : sameLists;
     final sameSites = candidates.where((row) =>
         listEquals(row['Domains'] as List, old['Domains'] as List)).toList();
     final owners = sameSites.isEmpty ? candidates : sameSites;
-    if (owners.isEmpty) return;
     final target = owner < rows.length && owners.contains(rows[owner]) ? rows[owner] as Map : owners.first;
     final lists = [...?target['Lists'] as List?];
     lists.insert((old['Lists'] as List).indexOf(id).clamp(0, lists.length), id);
