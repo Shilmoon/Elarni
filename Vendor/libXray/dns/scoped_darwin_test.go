@@ -67,3 +67,22 @@ func TestScopedSystemDNSAnswersAQuestion(t *testing.T) {
 		t.Fatal("an ended question was answered")
 	}
 }
+
+// A name with a byte no host name has never reaches mDNSResponder: a NUL would cut it short to
+// another name.
+func TestScopedSystemDNSAsksOnlyForHostNames(t *testing.T) {
+	asked := false
+	exchange := scopedExchange{index: func() (int, error) { asked = true; return 0, nil }}
+	// One question, "evil\x00.internal.lan." A, on the wire.
+	query := []byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+		5, 'e', 'v', 'i', 'l', 0, 8, 'i', 'n', 't', 'e', 'r', 'n', 'a', 'l', 3, 'l', 'a', 'n', 0, 0, 1, 0, 1}
+	if _, err := exchange.Exchange(context.Background(), query); err == nil || asked {
+		t.Fatalf("a name with a NUL was asked: %v", err)
+	}
+	for name, want := range map[string]bool{"git.internal.lan.": true, "_ssh._tcp.nas.lan.": true, "a b.lan.": false, ".lan.": false, "a..lan.": false, "ä.lan.": false} {
+		if hostName(name) != want {
+			t.Errorf("hostName(%q) = %v", name, !want)
+		}
+	}
+}
+

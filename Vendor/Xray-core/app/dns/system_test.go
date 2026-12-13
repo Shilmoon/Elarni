@@ -94,20 +94,23 @@ var (
 func TestSystemDNSCoversItsNamesOnly(t *testing.T) {
 	s := mustSystem(t, 0, "nas.home.arpa", "*.internal.lan")
 	for name, want := range map[string]bool{
-		"nas.home.arpa":         true,
-		"NAS.Home.Arpa.":        true,
-		"a.nas.home.arpa":       false, // an exact name covers no name below it
-		"home.arpa":             false,
-		"git.internal.lan":      true,
-		"a.b.c.internal.lan":    true, // any depth
-		"GIT.Internal.LAN.":     true,
-		"internal.lan":          false, // the apex is not below itself
-		"xinternal.lan":         false, // a label boundary
-		"internal.lan.example":  false,
-		"example.com":           false,
-		"":                      false,
-		".internal.lan":         false,
-		"printer.internal.lan.": true,
+		"nas.home.arpa":          true,
+		"NAS.Home.Arpa.":         true,
+		"a.nas.home.arpa":        false, // an exact name covers no name below it
+		"home.arpa":              false,
+		"git.internal.lan":       true,
+		"a.b.c.internal.lan":     true, // any depth
+		"GIT.Internal.LAN.":      true,
+		"internal.lan":           false, // the apex is not below itself
+		"xinternal.lan":          false, // a label boundary
+		"internal.lan.example":   false,
+		"example.com":            false,
+		"":                       false,
+		".internal.lan":          false,
+		"printer.internal.lan.":  true,
+		"evil\x00.internal.lan":  false, // a NUL would cut the name short where a platform asks
+		"a b.internal.lan":       false,
+		"_ssh._tcp.internal.lan": true,
 	} {
 		if got := s.covers(name); got != want {
 			t.Errorf("covers(%q) = %v, want %v", name, got, want)

@@ -103,6 +103,13 @@ func (s *systemLookup) covers(domain string) bool {
 	if name == "" {
 		return false
 	}
+	// Only a host name's bytes: a name with any other (a NUL, a space) is no listed name, whatever
+	// it ends with, and a platform's resolver could read it as another name.
+	for i := 0; i < len(name); i++ {
+		if c := name[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
 	if _, ok := s.exact[name]; ok {
 		return true
 	}

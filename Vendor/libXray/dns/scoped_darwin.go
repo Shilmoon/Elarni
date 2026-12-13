@@ -92,7 +92,9 @@ func (e scopedExchange) Exchange(ctx context.Context, query []byte) ([]byte, err
 	if !ok {
 		return nil, errUnparsedQuery
 	}
-	if key.class != dnsmessage.ClassINET {
+	// mDNSResponder takes the name as a C string: a name with a byte a host name has no room for
+	// (a NUL would cut it short, to another name) is not asked.
+	if key.class != dnsmessage.ClassINET || !hostName(key.name) {
 		return nil, errNotAnsweredBySystem
 	}
 	index, err := e.index()
@@ -180,11 +182,15 @@ func queryScoped(ctx context.Context, index int, name string, qType dnsmessage.T
 		offset := 0
 		for i := 0; i < int(records.count); i++ {
 			length := int(records.lengths[i])
+			if offset+length > len(records.data) {
+				return scopedAnswer{}, errScopedQuery
+			}
 			if dnsmessage.Type(records.types[i]) == qType {
-				answer.answers = append(answer.answers, scopedRecord{
-					ttl:  uint32(records.ttls[i]),
-					data: C.GoBytes(unsafe.Pointer(&records.data[offset]), C.int(length)),
-				})
+				data := []byte{}
+				if length > 0 {
+					data = C.GoBytes(unsafe.Pointer(&records.data[offset]), C.int(length))
+				}
+				answer.answers = append(answer.answers, scopedRecord{ttl: uint32(records.ttls[i]), data: data})
 			}
 			offset += length
 		}
@@ -198,6 +204,21 @@ func queryScoped(ctx context.Context, index int, name string, qType dnsmessage.T
 		}
 		// Only a CNAME so far: the records of the name it points to come in a later batch.
 	}
+}
+
+// hostName reports whether name, in lower case with its final dot, has only the letters, digits,
+// hyphens and underscores of host names and service labels between its dots.
+func hostName(name string) bool {
+	if name == "" || name == "." || strings.HasPrefix(name, ".") || strings.Contains(name, "..") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 // physicalInterfaceIndex is the interface of the first default route that is no tunnel's: the
