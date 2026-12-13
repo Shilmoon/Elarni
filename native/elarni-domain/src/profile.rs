@@ -134,6 +134,7 @@ pub(crate) fn outbound_dns_view(
             if let Ok(url::Host::Domain(domain)) = url::Host::parse(bare) {
                 return domain;
             }
+            return bare.to_owned();
         }
         name
     };

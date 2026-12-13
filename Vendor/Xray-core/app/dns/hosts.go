@@ -175,7 +175,11 @@ func (h *StaticHosts) lookup(domain string, option dns.IPOption, maxDepth int) (
 	domain = strings.ToLower(domain)
 	if len(h.wildcards) > 0 {
 		domain = strings.TrimSuffix(domain, ".")
-		if ascii, err := idna.Lookup.ToASCII(domain); err == nil {
+		ascii, err := idna.Lookup.ToASCII(domain)
+		if err != nil && strings.Contains(domain, "_") {
+			ascii, err = idna.Punycode.ToASCII(domain)
+		}
+		if err == nil {
 			domain = ascii
 		}
 	}
