@@ -449,7 +449,9 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 }
             };
             match decode_routing(&payload.content).and_then(|import| {
-                if payload.keep_system_dns {
+                // Only the editor's visible JSON can grant permission. Encoded links
+                // pasted into the same field still go through import filtering.
+                if payload.keep_system_dns && payload.content.trim_start().starts_with('{') {
                     return Ok(import);
                 }
                 crate::routing::without_system_dns(import)

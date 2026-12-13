@@ -323,6 +323,9 @@ fn a_dns_list_names_one_resolver_with_sites_of_its_own() {
             {"id": "ads", "url": "https://lists.example/ads.txt", "destination": "block", "matchMode": "subdomains"}]);
         assert!(decoded(&profile).is_err(), "{resolvers}");
     };
+    // Deleting an owner cannot reassign its list or leave it unused.
+    refused(json!([{"Type":"DoU","IP":"127.0.0.1"}]));
+    refused(json!([{"Type":"DoU","IP":"127.0.0.1"},{"Type":"DoU","IP":"127.0.0.2","Domains":[]}]));
     // On a resolver asked for every name.
     refused(json!([{"Type": "DoU", "IP": "9.9.9.9", "Lists": ["corp"]}]));
     // Twice.
@@ -417,6 +420,20 @@ fn an_import_cannot_turn_on_system_dns_but_the_users_own_save_keeps_it() {
             .len(),
         3
     );
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&content);
+    for opaque in [encoded.clone(), format!("happ://routing/add/{encoded}")] {
+        let (status, result) = handle.call(
+            "decodeRouting",
+            json!({"content":opaque,"keepSystemDns":true}),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{result}");
+        assert!(
+            result["import"]["profile"]["DnsLookups"]
+                .get("SystemDomains")
+                .is_none()
+        );
+    }
     let (status, kept) = handle.call(
         "decodeRouting",
         json!({"content": content, "keepSystemDns": true}),
@@ -492,11 +509,18 @@ fn fixed_addresses_take_wildcards_beside_exact_names_and_rule_keys() {
         json!(["192.0.2.1"])
     );
     assert_eq!(config["dns"]["hosts"]["*.example"], json!(["10.9.9.9"]));
+    assert_eq!(
+        preview(&profile, "remote.example").fixed.unwrap().address,
+        "192.0.2.1"
+    );
 }
 
 #[test]
 fn fixed_address_names_with_stars_are_whole_wildcards_written_once() {
     for hosts in [
+        json!({"NAS.Home":"127.0.0.1","nas.home":"127.0.0.2"}),
+        json!({"*.lan":"127.0.0.1","full:*.lan":"127.0.0.2"}),
+        json!({"a..lan":"127.0.0.1"}),
         json!({"*": "10.0.0.1"}),
         json!({"a*.lan": "10.0.0.1"}),
         json!({"a.*.lan": "10.0.0.1"}),

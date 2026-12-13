@@ -191,9 +191,7 @@ impl RoutingRules {
 }
 
 impl RoutingRules {
-    /// The resolvers as the compiler asks them, each with its sites and DNS lists: a list goes to
-    /// the resolver that names it, else (as merge_managed_routing has it) to the first with
-    /// sites of its own, the domestic resolver of a profile without a list of resolvers.
+    /// Legacy DNS lists belong to Domestic. Versioned lists have explicit owners.
     fn read_resolvers(profile: &HappRoutingProfile, model: &RouteModel) -> Vec<ProfileResolver> {
         let Some(policy) = model.dns_policy.as_ref() else {
             return Vec::new();
@@ -223,24 +221,11 @@ impl RoutingRules {
                     .collect(),
             })
             .collect();
-        let named: HashSet<&str> = policy
-            .lookups
-            .iter()
-            .flat_map(|lookup| lookup.lists.iter().map(String::as_str))
-            .collect();
-        let home = if policy.lookups.is_empty() {
-            Some(1)
-        } else {
-            resolvers
-                .iter()
-                .position(|resolver| resolver.domains.is_some())
-        };
-        if let Some(home) = home.filter(|home| *home < resolvers.len()) {
-            for source in &dns_sources {
-                if !named.contains(source.id.as_str()) {
-                    resolvers[home].lists.push(source.url.clone());
-                }
-            }
+        if policy.lookups.is_empty()
+            && let Some(home) = resolvers.get_mut(1)
+        {
+            home.lists
+                .extend(dns_sources.iter().map(|source| source.url.clone()));
         }
         resolvers
     }
@@ -2406,8 +2391,20 @@ pub fn dns_check(rules: &RoutingRules, name: &str, entries: Lookup) -> DnsCheckV
         })
         .collect();
     // As the core does: an exact name, then the longest wildcard, then Xray's own rule keys.
-    let fixed = winning(named.iter().map(|(name, entry)| (name, *entry)), name)
-        .map(|(_, entry)| host(entry))
+    let bootstrap = rules.resolvers.iter().find_map(|resolver| {
+        let address = resolver.bootstrap_ips.first()?;
+        let url = url::Url::parse(&resolver.address).ok()?;
+        (url.scheme() == "https" && url.host_str() == Some(name)).then(|| HostView {
+            name: name.to_owned(),
+            address: address.clone(),
+            wildcard: false,
+        })
+    });
+    let fixed = bootstrap
+        .or_else(|| {
+            winning(named.iter().map(|(name, entry)| (name, *entry)), name)
+                .map(|(_, entry)| host(entry))
+        })
         .or_else(|| {
             rules
                 .hosts

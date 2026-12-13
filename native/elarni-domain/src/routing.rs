@@ -139,16 +139,11 @@ pub fn merge_managed_routing(
                 let existing = if policy.lookups.is_empty() {
                     policy.domestic_domains.get_or_insert_with(Vec::new)
                 } else {
-                    // The resolver that names the list, else the first with sites of its own: a
-                    // moved resolver keeps its lists.
-                    let Some(row) = policy
+                    let row = policy
                         .lookups
                         .iter()
                         .position(|row| row.lists.contains(&source.id))
-                        .or_else(|| policy.lookups.iter().position(|row| row.domains.is_some()))
-                    else {
-                        continue;
-                    };
+                        .ok_or(RoutingError::InvalidField("DnsLookups"))?;
                     policy.lookups[row].domains.get_or_insert_with(Vec::new)
                 };
                 existing.extend(domains);
@@ -790,28 +785,26 @@ impl HappRoutingProfile {
         if self.dns_hosts.len() > MAX_DNS_HOSTS {
             return Err(RoutingError::InvalidField("DnsHosts"));
         }
-        let mut wildcards = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         for (host, address) in &self.dns_hosts {
-            let legacy = crate::dns_names::has_rule_prefix(host)
-                || (host.is_ascii() && !host.contains('*') && !host.ends_with('.'));
+            let bare = host.strip_prefix("full:").unwrap_or(host);
+            let name = crate::dns_names::parse_dns_name(bare);
+            let legacy = crate::dns_names::has_rule_prefix(bare)
+                || (host.is_ascii()
+                    && !host.contains('*')
+                    && !host.ends_with('.')
+                    && !host.contains(".."));
             if address.parse::<IpAddr>().is_err()
                 || (legacy && (host.is_empty() || host.len() > 253 || !host.is_ascii()))
-                || (!legacy && crate::dns_names::parse_dns_name(host).is_none())
+                || (!legacy && name.is_none())
             {
                 return Err(RoutingError::InvalidField("DnsHosts"));
             }
-            if !legacy {
-                wildcards.insert(host_key(host));
-            }
-        }
-        // A name written twice (in another case, with a final dot) would give one of two answers.
-        if !wildcards.is_empty() {
-            let mut seen = BTreeSet::new();
-            for host in self.dns_hosts.keys() {
-                let key = host_key(host);
-                if !seen.insert(key.clone()) && wildcards.contains(&key) {
-                    return Err(RoutingError::InvalidField("DnsHosts"));
-                }
+            let key = name.map_or_else(|| host_key(host), |name| name.key());
+            if let Some(previous) = seen.insert(key, address)
+                && (!legacy || previous != address)
+            {
+                return Err(RoutingError::InvalidField("DnsHosts"));
             }
         }
         let lists = [
@@ -885,6 +878,9 @@ impl HappRoutingProfile {
                     return invalid;
                 }
             }
+        }
+        if named != dns_lists {
+            return invalid;
         }
         if let Some(names) = &lookups.system_domains {
             let mut seen = BTreeSet::new();
