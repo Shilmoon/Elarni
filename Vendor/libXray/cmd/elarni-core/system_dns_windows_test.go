@@ -13,7 +13,9 @@ import (
 	"unsafe"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
 // An encryption entry counts when its key holds something: netsh dns delete encryption leaves the
@@ -55,6 +57,33 @@ func TestEncryptionEntriesAreKeysWithContent(t *testing.T) {
 	}
 	if servers, known := readEncryptionEntriesAt(registry.CURRENT_USER, path+`\absent`); !known || len(servers) != 0 {
 		t.Fatalf("no entries read as %v (known %v)", servers, known)
+	}
+}
+
+// Each Windows build reads the DNS settings of its own interfaces: one without the DoH and DoT
+// server properties (DNS_INTERFACE_SETTINGS3, from build 19645) has none to report, which is not
+// a failed read. A failed read would treat every network as encrypted (measured on Windows 10 19045).
+func TestInterfaceDNSPropertiesAreReadOnThisWindows(t *testing.T) {
+	adapters, err := winipcfg.GetAdaptersAddresses(windows.AF_UNSPEC, winipcfg.GAAFlagDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := 0
+	for _, adapter := range adapters {
+		if adapter.OperStatus != winipcfg.IfOperStatusUp || adapter.IfType == winipcfg.IfTypeSoftwareLoopback {
+			continue
+		}
+		guid, err := windows.GUIDFromString(adapter.AdapterName())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, known := interfaceDNSProperties(guid); !known {
+			t.Errorf("the DNS settings of %s (build %d) were not read", adapter.FriendlyName(), windows.RtlGetVersion().BuildNumber)
+		}
+		read++
+	}
+	if read == 0 {
+		t.Skip("no interface is up")
 	}
 }
 

@@ -297,9 +297,12 @@ type dnsInterfaceSettings3 struct {
 
 const (
 	dnsInterfaceSettingsVersion3 = 3
-	dnsSettingIPv6               = 0x0001
-	dnsSettingDoH                = 0x1000
-	dnsSettingDoHProfile         = 0x2000
+	// The first build with DNS_INTERFACE_SETTINGS3 (its Microsoft Learn page); before it Windows
+	// has no DoH or DoT server properties, and Windows 10 19045 refuses the version.
+	dnsInterfaceSettings3Build = 19645
+	dnsSettingIPv6             = 0x0001
+	dnsSettingDoH              = 0x1000
+	dnsSettingDoHProfile       = 0x2000
 )
 
 var (
@@ -310,8 +313,9 @@ var (
 
 // interfaceDNSProperties reports DoH or DoT server properties on P (IPv4 and IPv6).
 func interfaceDNSProperties(guid windows.GUID) (bool, bool) {
-	if procGetInterfaceDnsSettings.Find() != nil || procFreeInterfaceDnsSettings.Find() != nil {
-		// No per-interface DNS settings on this build; its encryption entries were read.
+	if procGetInterfaceDnsSettings.Find() != nil || procFreeInterfaceDnsSettings.Find() != nil ||
+		windows.RtlGetVersion().BuildNumber < dnsInterfaceSettings3Build {
+		// No DoH or DoT server properties on this build; its encryption entries were read.
 		return false, true
 	}
 	for _, flags := range []uint64{0, dnsSettingIPv6} {
