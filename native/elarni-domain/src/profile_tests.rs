@@ -6686,3 +6686,18 @@ fn wildcard_host_keys_participate_in_the_pattern_view() {
     assert!(crate::profile::exact_host_key("*.lan").is_none());
     assert!(crate::profile::exact_host_key("full:*.lan").is_none());
 }
+
+#[test]
+fn wildcard_view_keeps_canonical_exact_targets_distinct() {
+    let endpoints =
+        crate::profile::profile_endpoints(&json!({"outbounds":[node("proxy","edge.example")]}))
+            .unwrap();
+    let view = |ip: &str| {
+        crate::profile::outbound_dns_view(
+            &endpoints,
+            0,
+            &json!({"*.example":"127.0.0.1","edge.example.":ip}),
+        )
+    };
+    assert_ne!(view("127.0.0.2"), view("127.0.0.3"));
+}

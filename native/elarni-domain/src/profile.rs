@@ -123,6 +123,20 @@ pub(crate) fn outbound_dns_view(
     let Some(map) = dns_hosts.as_object() else {
         return OutboundDnsView::default();
     };
+    // With wildcard hosts, Xray canonicalizes exact names, including alias targets.
+    // Without wildcards the legacy full matcher still distinguishes a trailing dot.
+    let wildcards = map
+        .keys()
+        .any(|key| key.strip_prefix("full:").unwrap_or(key).starts_with("*."));
+    let canonical = |name: String| {
+        if wildcards {
+            let bare = name.strip_suffix('.').unwrap_or(&name);
+            if let Ok(url::Host::Domain(domain)) = url::Host::parse(bare) {
+                return domain;
+            }
+        }
+        name
+    };
     let mut patterns = BTreeMap::new();
     for (key, value) in map {
         if exact_host_key(key).is_none() {
@@ -135,12 +149,13 @@ pub(crate) fn outbound_dns_view(
     let mut exact = BTreeMap::new();
     let mut visited = BTreeSet::new();
     while let Some(name) = queue.pop() {
+        let name = canonical(name);
         if !visited.insert(name.clone()) {
             continue;
         }
         let mut matched: Vec<Value> = map
             .iter()
-            .filter(|(key, _)| exact_host_key(key).as_deref() == Some(name.as_str()))
+            .filter(|(key, _)| exact_host_key(key).map(canonical).as_deref() == Some(name.as_str()))
             .map(|(_, value)| normalize_host_value(value))
             .collect();
         if matched.is_empty() {

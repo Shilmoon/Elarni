@@ -702,3 +702,13 @@ func TestSystemDNSEmptyWildcard(t *testing.T) {
 		t.Fatalf("empty wildcard leaked: %v %v", network.questions(), err)
 	}
 }
+
+func TestIDNAliasWithWildcard(t *testing.T) {
+	hosts := mustHosts(t, map[string]string{"*.lan": "127.0.0.1", "xn--bcher-kva.lan": "127.0.0.2", "alias.test": "bücher.lan"})
+	for _, name := range []string{"alias.test", "bücher.lan", "xn--bcher-kva.lan"} {
+		got, err := hosts.Lookup(name, ipv4Only)
+		if err != nil || len(got) != 1 || got[0].IP().String() != "127.0.0.2" {
+			t.Errorf("%s: %v %v", name, got, err)
+		}
+	}
+}

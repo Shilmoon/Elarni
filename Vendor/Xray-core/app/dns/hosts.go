@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/dns"
+	"golang.org/x/net/idna"
 )
 
 // StaticHosts represents static domain-ip mapping in DNS server.
@@ -172,6 +173,12 @@ func (h *StaticHosts) lookupInternal(domain string) ([]net.Address, error) {
 
 func (h *StaticHosts) lookup(domain string, option dns.IPOption, maxDepth int) ([]net.Address, error) {
 	domain = strings.ToLower(domain)
+	if len(h.wildcards) > 0 {
+		domain = strings.TrimSuffix(domain, ".")
+		if ascii, err := idna.Lookup.ToASCII(domain); err == nil {
+			domain = ascii
+		}
+	}
 	switch addrs, err := h.lookupInternal(domain); {
 	case err != nil:
 		return nil, err
