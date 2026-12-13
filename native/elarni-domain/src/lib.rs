@@ -41,3 +41,6 @@ mod subscription_tests;
 
 #[cfg(test)]
 mod client_input_tests;
+
+#[cfg(test)]
+mod dns_legacy_tests;
