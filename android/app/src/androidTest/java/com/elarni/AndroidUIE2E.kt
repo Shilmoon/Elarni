@@ -2471,6 +2471,19 @@ class AndroidUIE2E {
                 node("routing-editor-section:dns").performClick()
                 ui.waitUntil(5000) { has("routing-dns:0") }
                 capture("editor-dns-$language")
+                // Add lookup › System DNS: a name list first, then the resolvers; removing it leaves the draft unchanged.
+                node("routing-dns-add-lookup").performScrollTo().performClick()
+                ui.waitUntil(5000) { has("routing-dns-add-system") }
+                node("routing-dns-add-system").performClick()
+                ui.waitUntil(5000) { has("routing-dns-system") }
+                node("routing-dns-system-add-field").performScrollTo().performTextReplacement("*.internal.lan")
+                node("routing-dns-system-add").performClick()
+                ui.waitUntil(5000) { has("routing-dns-system:*.internal.lan") }
+                dismissKeyboard()
+                node("routing-dns-system").performScrollTo()
+                capture("editor-dns-system-$language")
+                node("routing-dns-system-remove").performClick()
+                ui.waitUntil(5000) { !has("routing-dns-system") && !has("routing-changes-bar") }
                 node("routing-editor-section:advanced").performClick()
                 ui.waitUntil(5000) { has("routing-name") }
                 capture("editor-advanced-$language")

@@ -696,9 +696,12 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             Badge { Text("${index + 1}", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    FlowRow(Modifier.weight(1f).heightIn(min = 40.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                    // The caption, and the lookups' route on a line of its own under it, as on iOS.
+                    Column(Modifier.weight(1f).heightIn(min = 40.dp), verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
                         Text(caption, Modifier.testTag("routing-dns-caption:$index"), style = MaterialTheme.typography.bodyLarge)
-                        if (goes != null) { Text(tr(R.string.dns_lookups_go), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant); Outcome(goes, compact = true) }
+                        if (goes != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(tr(R.string.dns_lookups_go), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant); Outcome(goes, compact = true)
+                        }
                     }
                     Action("collapse", tr(R.string.dns_move_up), "routing-dns-up:$index", !busy && index > 0) { update(draft.moveDnsRow(index, -1)) }
                     Action("expand", tr(R.string.dns_move_down), "routing-dns-down:$index", !busy && index < rows.lastIndex) { update(draft.moveDnsRow(index, 1)) }
