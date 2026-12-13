@@ -1041,9 +1041,13 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	plain := dns.throughResolved
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: linuxResolverDial(network.Mark, func() bool { return plain })}
 	xnet.DefaultResolver = net.DefaultResolver
-	// Elarni: System DNS asks the network's resolvers as this worker's own lookups do: with the
-	// tunnel's mark, which the redirect lets through, and by systemd-resolved's routing domains.
-	libdns.UseNetResolverForSystemDNS(net.DefaultResolver)
+	// Ask only the current uplink. The bootstrap resolver's stub fallback
+	// would send a scoped lookup back into the tunnel.
+	scoped := &uplinkLookups{
+		directScopes: linuxDirectScopes, now: time.Now,
+		dial: (&net.Dialer{Control: linuxMarkControl(network.Mark)}).DialContext,
+	}
+	defer libdns.UseNetResolverForSystemDNS(&net.Resolver{PreferGo: true, Dial: scoped.dialer()})()
 	// Without protected routes the lookups that leave through another VPN's device are left to
 	// that VPN; the loop below follows those devices.
 	protected, err := linuxGuardedRoutes(network, command.Request.RoutePolicy)

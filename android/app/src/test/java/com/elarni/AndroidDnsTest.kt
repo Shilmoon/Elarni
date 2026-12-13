@@ -307,6 +307,17 @@ class AndroidDnsTest {
         assertEquals("After the reset nothing is given", 4, system.size)
     }
 
+    @Test fun changingNetworksReplacesSystemDnsEvenAtTheSameAddress() {
+        var active = 1L
+        val system = mutableListOf<String>()
+        val state = ResolverState(currentNetwork = { active }, readLink = { ResolverLink(listOf(address(1)), false, null) },
+            apply = {}, clear = {}, applySystem = system::add)
+        state.install(address(9), useDefault = true)
+        active = 2L
+        state.networkChanged()
+        assertEquals(listOf("192.0.2.1:53", "192.0.2.1:53"), system)
+    }
+
     // A list the core refuses for System DNS leaves it without servers rather than with the network that was left, and the
     // core's own resolver still gets its list.
     @Test fun aRefusedSystemDnsListLeavesItWithoutServers() {

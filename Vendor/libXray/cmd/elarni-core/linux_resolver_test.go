@@ -625,3 +625,15 @@ func TestUplinkConnOverTCPIsOnePlainConnection(t *testing.T) {
 		t.Fatalf("the question did not pass as it was: %v", err)
 	}
 }
+
+func TestScopedSystemDNSDoesNotUseCachedScopesOrStub(t *testing.T) {
+	f := newLookupFixture(t)
+	f.lookups.directScopes = func(context.Context) ([]resolvedScope, bool) { return f.lookups.routes.read() }
+	if _, err := f.ask(t, "127.0.0.53:53", 1, "intranet.example."); err != nil {
+		t.Fatal(err)
+	}
+	f.known = false
+	if _, err := f.ask(t, "127.0.0.53:53", 2, "intranet.example."); err == nil || len(f.dialed) != 0 {
+		t.Fatalf("stale resolver or stub: %v, %v", err, f.dialed)
+	}
+}

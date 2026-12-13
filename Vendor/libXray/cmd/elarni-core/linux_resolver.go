@@ -315,11 +315,14 @@ func keepFor(reply []byte) time.Duration {
 // back redirected. It goes to the resolvers systemd-resolved would ask for that name, with the
 // tunnel's own mark like any lookup of this process, which the redirect lets through.
 type uplinkLookups struct {
-	routes  resolvedRoutes
-	dial    func(ctx context.Context, network, address string) (net.Conn, error)
-	now     func() time.Time
-	mutex   sync.Mutex
-	answers map[string]uplinkAnswer // by the question, without its ID
+	// An opt-in network question must never fall back to the redirected stub
+	// or reuse a previous network's records or routing domains.
+	directScopes func(context.Context) ([]resolvedScope, bool)
+	routes       resolvedRoutes
+	dial         func(ctx context.Context, network, address string) (net.Conn, error)
+	now          func() time.Time
+	mutex        sync.Mutex
+	answers      map[string]uplinkAnswer // by the question, without its ID
 }
 
 // dialer is the Dial of a net.Resolver: a lookup that resolv.conf sends to the stub goes to the
@@ -445,7 +448,11 @@ func (c *uplinkConn) Write(query []byte) (int, error) {
 		message = query[min(2, len(query)):]
 	}
 	var resolvers []netip.AddrPort
-	if name, ok := questionName(message); ok {
+	if name, ok := questionName(message); ok && c.lookups.directScopes != nil {
+		if scopes, known := c.lookups.directScopes(c.ctx); known {
+			resolvers = resolvedServersFor(scopes, name)
+		}
+	} else if ok {
 		if c.packets {
 			c.question = string(message[2:])
 			if kept := c.lookups.kept(c.question); kept != nil {
@@ -456,6 +463,9 @@ func (c *uplinkConn) Write(query []byte) (int, error) {
 		resolvers = c.lookups.routes.servers(name, c.lookups.now())
 	}
 	if len(resolvers) == 0 {
+		if c.lookups.directScopes != nil {
+			return 0, errors.New("no direct DNS scope")
+		}
 		// No resolver is asked on a guess: systemd-resolved answers, through the tunnel.
 		conn, err := c.connect(c.stub)
 		if err != nil {

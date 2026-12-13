@@ -17,8 +17,8 @@ import (
 //   - Android: the physical network's own DNS servers, asked over protected sockets
 //     (SetSystemDNS). Not the core's resolver, which also asks the bootstrap server: a name
 //     only the network knows must not go to a public resolver in its place.
-//   - Windows and Linux: the process's resolver, which the desktop core binds to the physical
-//     network's resolvers (UseNetResolverForSystemDNS).
+//   - Windows and Linux local proxy: the OS resolver. Linux VPN uses a separate marked
+//     resolver. Never substitute the Windows tunnel bootstrap dialer for OS DNS policy.
 //   - Apple: the physical network's servers through mDNSResponder, scoped to that network's
 //     interface (UseScopedSystemDNS).
 
@@ -37,7 +37,7 @@ func (e netResolverExchange) Exchange(ctx context.Context, query []byte) ([]byte
 	if key.class != dnsmessage.ClassINET {
 		return nil, errNotAnsweredBySystem
 	}
-	return resolveViaFallback(ctx, e.resolver, query, key, id)
+	return resolveHost(ctx, e.resolver, key, id, key.name)
 }
 
 // UseNetResolverForSystemDNS makes r what System DNS asks. The returned function takes it off

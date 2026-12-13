@@ -146,3 +146,16 @@ func TestTheProcessResolverAsSystemDNS(t *testing.T) {
 		t.Fatal("the resolver stayed after it was taken off")
 	}
 }
+
+func TestSystemDNSRetriesAnOversizedUDPDatagramWithoutTC(t *testing.T) {
+	t.Cleanup(resetSystemDNS)
+	network := startFakeDNSWith(t, func(s *fakeDNS) { s.largeUDP = true; s.largeTCP = true; s.tcp = true })
+	if err := setSystemDNS(network.address(), nil, defaultStagger); err != nil {
+		t.Fatal(err)
+	}
+	response := askSystem(t, systemResolver(t), "large.ok.test.", 7)
+	var msg dnsmessage.Message
+	if err := msg.Unpack(response); err != nil || len(msg.Answers) != 90 || network.count("tcp large.ok.test.", dnsmessage.TypeA) != 1 {
+		t.Fatalf("incomplete answer after oversized datagram: %d records, %v", len(msg.Answers), err)
+	}
+}

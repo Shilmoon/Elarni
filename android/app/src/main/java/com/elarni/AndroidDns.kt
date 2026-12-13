@@ -133,7 +133,7 @@ internal class ResolverState<N>(
         val nextServers = androidResolverServers(bootstrap, useDefault,
             link?.dnsServers.orEmpty(), privateDns = link?.privateDnsActive == true, identified = identified)
         // First, and apart: System DNS never keeps asking a network that was left, whatever the core says to the list below.
-        reapplySystem(androidSystemServers(link?.dnsServers.orEmpty(), privateDns = link?.privateDnsActive == true, identified = identified))
+        reapplySystem(target != network, androidSystemServers(link?.dnsServers.orEmpty(), privateDns = link?.privateDnsActive == true, identified = identified))
         if (target == network && nextServers == servers) {
             privateDnsHost = nextHost
             this.bootstrap = bootstrap
@@ -150,8 +150,8 @@ internal class ResolverState<N>(
     }
 
     /** Gives System DNS [next] when it changed; a list the core refuses leaves System DNS without servers. */
-    private fun reapplySystem(next: String) {
-        if (next == systemServers) return
+    private fun reapplySystem(moved: Boolean, next: String) {
+        if (next == systemServers && (!moved || next.isEmpty())) return
         systemServers = runCatching { applySystem(next); next }.getOrElse { runCatching { applySystem("") }; "" }
     }
 }

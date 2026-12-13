@@ -14,6 +14,7 @@ enum { elarniMaxRecords = 64, elarniMaxData = 16384 };
 
 typedef struct {
 	int batchEnded;
+    int overflow;
 	int32_t error;
 	int count;
 	uint16_t types[elarniMaxRecords];
@@ -37,7 +38,9 @@ static void elarniQueryRecordReply(DNSServiceRef ref, DNSServiceFlags flags, uin
 		memcpy(records->data + records->used, rdata, rdlen);
 		records->used += rdlen;
 		records->count++;
-	}
+    } else if ((flags & kDNSServiceFlagsAdd) && rrclass == kDNSServiceClass_IN) {
+        records->overflow = 1;
+    }
 	if (!(flags & kDNSServiceFlagsMoreComing)) {
 		records->batchEnded = 1;
 	}
@@ -165,7 +168,10 @@ func queryScoped(ctx context.Context, index int, name string, qType dnsmessage.T
 			return scopedAnswer{}, err
 		}
 		ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, int(max(wait/time.Millisecond, 1)))
-		if err != nil && !errors.Is(err, unix.EINTR) {
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
 			return scopedAnswer{}, err
 		}
 		if ready == 0 {
@@ -173,6 +179,9 @@ func queryScoped(ctx context.Context, index int, name string, qType dnsmessage.T
 		}
 		records.batchEnded = 0
 		if status := C.DNSServiceProcessResult(ref); status != C.kDNSServiceErr_NoError {
+			return scopedAnswer{}, errScopedQuery
+		}
+		if records.overflow != 0 {
 			return scopedAnswer{}, errScopedQuery
 		}
 		if records.batchEnded == 0 {

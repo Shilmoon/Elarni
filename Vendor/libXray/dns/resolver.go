@@ -450,7 +450,8 @@ func queryUDP(ctx context.Context, dialer *net.Dialer, address string, query []b
 	if _, err := conn.Write(query); err != nil {
 		return nil, err
 	}
-	reply := make([]byte, maxUDPReply)
+	// One extra byte detects an oversized datagram even when the server omitted TC.
+	reply := make([]byte, maxUDPReply+1)
 	for {
 		n, err := conn.Read(reply)
 		if err != nil {
@@ -460,6 +461,9 @@ func queryUDP(ctx context.Context, dialer *net.Dialer, address string, query []b
 			return nil, err
 		}
 		if _, matched := replyTTL(key, id, reply[:n]); matched {
+			if n > maxUDPReply {
+				return truncatedStub(query, id), nil
+			}
 			return reply[:n], nil
 		}
 	}

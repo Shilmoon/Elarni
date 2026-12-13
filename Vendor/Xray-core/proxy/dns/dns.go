@@ -154,6 +154,21 @@ func fromHosts(client dns.Client, domain string) bool {
 	return ok && len(hosts.LookupHosts(domain)) != 0
 }
 
+// A forwarded wire message must not carry a second, unlisted question.
+func singleSystemQuestion(query []byte) bool {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(query)
+	if err != nil || header.Response || header.OpCode != 0 {
+		return false
+	}
+	q, err := parser.Question()
+	if err != nil || q.Class != dnsmessage.ClassINET {
+		return false
+	}
+	_, err = parser.Question()
+	return err == dnsmessage.ErrSectionDone
+}
+
 // parseQuery also returns the UDP payload size the query's OPT record announces, 0 without one.
 func parseQuery(b []byte) (id uint16, qType dnsmessage.Type, domain string, ednsSize uint16, ok bool) {
 	var parser dnsmessage.Parser
@@ -454,6 +469,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 			return
 		}
+		if ctx.Err() != nil || now.Err() != nil {
+			b.Release()
+			return
+		}
 		if err := forward(now, set, b, domain, id, ednsSize); err != nil {
 			errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", domain)
 		}
@@ -519,7 +538,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					go h.answerIPQuery(flow, now, id, qType, domain, inboundTag, asker, writer, timer, limit)
 				}
 			case RuleAction_Direct:
-				if lookup, ok := h.resolver(now).(dns.SystemLookup); ok && lookup.UsesSystemDNS(domain) {
+				if lookup, ok := h.resolver(now).(dns.SystemLookup); ok && lookup.UsesSystemDNS(domain) && singleSystemQuestion(b.Bytes()) {
 					go systemOrForward(lookup, now, set, b, domain, id, ednsSize)
 					continue
 				}

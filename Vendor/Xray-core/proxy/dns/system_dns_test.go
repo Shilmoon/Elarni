@@ -220,3 +220,22 @@ func TestALongSystemDNSAnswerIsTruncatedForUDP(t *testing.T) {
 		t.Fatalf("over TCP: truncated %v, %d answers, ID %#x", msg.Truncated, len(msg.Answers), msg.ID)
 	}
 }
+
+func TestOnlyOneQuestionMayGoToSystemDNS(t *testing.T) {
+	client := &systemClient{answer: func([]byte) ([]byte, bool) { return nil, false }}
+	_, upstream, link := systemHandler(t, client)
+	var q dnsmessage.Message
+	common.Must(q.Unpack(systemQueryFor("git.internal.lan.", dnsmessage.TypeTXT, 0x4050)))
+	other := q.Questions[0]
+	other.Name = dnsmessage.MustNewName("unlisted.example.")
+	q.Questions = append(q.Questions, other)
+	query, err := q.Pack()
+	common.Must(err)
+	link.send(query)
+	if got := upstream.query(t); !bytes.Equal(got, query) {
+		t.Fatal("ordinary forwarding changed")
+	}
+	if got := client.questions(); len(got) != 0 {
+		t.Fatalf("system received multiple questions: %v", got)
+	}
+}

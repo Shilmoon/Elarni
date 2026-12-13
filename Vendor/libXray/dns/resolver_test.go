@@ -39,6 +39,7 @@ type fakeDNS struct {
 	firstAt  map[string]time.Time
 	lame     bool
 	truncate bool
+	largeUDP bool
 	largeTCP bool
 	tcp      bool
 	tcpMute  bool
@@ -157,7 +158,7 @@ func (s *fakeDNS) reply(query []byte, prefix string) []byte {
 		reply, _ := builder.Finish()
 		return reply
 	}
-	if s.largeTCP && prefix == "tcp " && question.Type == dnsmessage.TypeA {
+	if ((s.largeTCP && prefix == "tcp ") || (s.largeUDP && prefix == "")) && question.Type == dnsmessage.TypeA {
 		builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, RecursionAvailable: true})
 		_ = builder.StartQuestions()
 		_ = builder.Question(question)
