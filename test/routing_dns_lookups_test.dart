@@ -33,6 +33,39 @@ Map<String, dynamic> roundTrip(
 }
 
 void main() {
+  test(
+    'saved system names are a snapshot and clearing a bootstrap removes aliases',
+    () {
+      final names = ['nas.lan'];
+      final profile = legacy({'RemoteDns': '127.0.0.1'});
+      final saved = roundTrip(profile, (draft) {
+        draft.system = names;
+        draft.rows.first.ip = '';
+      });
+      names.add('other.lan');
+      expect((saved['DnsLookups'] as Map)['SystemDomains'], ['nas.lan']);
+      expect(saved.containsKey('RemoteDns'), isFalse);
+    },
+  );
+  test('the original domestic row keeps implicit lists after a move', () {
+    final saved = roundTrip(
+      legacy({
+        'ManagedSources': [dnsList('a')],
+      }),
+      (draft) {
+        draft.rows.insert(0, draft.rows.removeLast());
+      },
+    );
+    expect(readDnsLookups(saved).rows.first.lists, ['a']);
+    expect(saved['DomesticDNSIP'], '198.51.100.53');
+  });
+  test('unknown resolver versions cannot be overwritten', () {
+    final profile = legacy({
+      'DnsLookups': {'Version': 2, 'Resolvers': []},
+    });
+    expect(() => roundTrip(profile), throwsFormatException);
+  });
+
   group('a legacy profile', () {
     test('without DomesticDNSDomains saves as it came', () {
       final profile = legacy();

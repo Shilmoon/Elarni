@@ -59,6 +59,9 @@ final class DnsLookupsDraft {
     required this.rows,
     this.system,
     this.domesticDomainsAbsent = false,
+    this.implicitOwner,
+    this.unsupported = false,
+    this.assigned = const {},
   });
 
   final List<DnsLookupRow> rows;
@@ -71,6 +74,9 @@ final class DnsLookupsDraft {
   /// and DNS lists exist, the second answers only the lists' sites
   /// ([placeDnsLookups]).
   final bool domesticDomainsAbsent;
+  final DnsLookupRow? implicitOwner;
+  final bool unsupported;
+  final Set<String> assigned;
 }
 
 /// The ids of [profile]'s downloaded lists whose sites a resolver answers.
@@ -90,7 +96,8 @@ DnsLookupsDraft readDnsLookups(Map<String, dynamic> profile) {
   final lists = dnsListIds(profile);
   if (profile['DnsLookups']
       case {'Version': 1, 'Resolvers': final List resolvers} &&
-          final Map lookups when resolvers.isNotEmpty) {
+          final Map lookups
+      when resolvers.isNotEmpty && resolvers.every((row) => row is Map)) {
     final rows = [
       for (final row in resolvers.whereType<Map>())
         DnsLookupRow(
@@ -109,6 +116,7 @@ DnsLookupsDraft readDnsLookups(Map<String, dynamic> profile) {
     _settleLists(rows, lists);
     return DnsLookupsDraft(
       rows: rows,
+      assigned: {for (final row in rows) ...row.lists},
       system: lookups['SystemDomains'] is List
           ? [for (final name in lookups['SystemDomains'] as List) '$name']
           : null,
@@ -133,7 +141,13 @@ DnsLookupsDraft readDnsLookups(Map<String, dynamic> profile) {
     ),
   ];
   _settleLists(rows, lists);
-  return DnsLookupsDraft(rows: rows, domesticDomainsAbsent: explicit is! List);
+  return DnsLookupsDraft(
+    rows: rows,
+    domesticDomainsAbsent: explicit is! List,
+    assigned: {for (final row in rows) ...row.lists},
+    implicitOwner: explicit is! List && lists.isNotEmpty ? rows[1] : null,
+    unsupported: profile['DnsLookups'] != null,
+  );
 }
 
 /// [draft]'s resolvers as the decoder reads them (`to_route_model`), copied,
@@ -142,7 +156,15 @@ DnsLookupsDraft readDnsLookups(Map<String, dynamic> profile) {
 /// sites alone.
 List<DnsLookupRow> placeDnsLookups(DnsLookupsDraft draft, List<String> ids) {
   final rows = [for (final row in draft.rows) row.copy()];
-  if (draft.domesticDomainsAbsent &&
+  if (draft.implicitOwner case final owner? when ids.isNotEmpty) {
+    final index = draft.rows.indexOf(owner);
+    if (index >= 0) {
+      rows[index].domains ??= [];
+      rows[index].lists = [...ids];
+    } else if (!ids.every((id) => rows.any((row) => row.lists.contains(id)))) {
+      throw const FormatException('Missing DNS list owner');
+    }
+  } else if (draft.domesticDomainsAbsent &&
       rows.length == 2 &&
       rows.every((row) => row.general) &&
       ids.isNotEmpty) {
@@ -175,7 +197,13 @@ void _settleLists(List<DnsLookupRow> rows, List<String> ids) {
 /// user did not change this way saves as it came; else as DnsLookups, with a
 /// Remote and Domestic pair older readers can use.
 void writeDnsLookups(Map<String, dynamic> profile, DnsLookupsDraft draft) {
+  if (draft.unsupported) throw const FormatException('Unsupported DNS lookups');
   final ids = dnsListIds(profile);
+  for (final id in draft.assigned.where(ids.contains)) {
+    if (!draft.rows.any((row) => !row.general && row.lists.contains(id))) {
+      throw const FormatException('Missing DNS list owner');
+    }
+  }
   final rows = placeDnsLookups(draft, ids);
   final system = draft.system;
   final legacy =
@@ -184,6 +212,8 @@ void writeDnsLookups(Map<String, dynamic> profile, DnsLookupsDraft draft) {
       rows[0].general &&
       (rows[1].general ? ids.isEmpty : rows[1].lists.length == ids.length);
   void role(String name, DnsLookupRow row) {
+    profile.remove('${name}DNSIp');
+    profile.remove('${name}Dns');
     if (row.type case final type?) {
       profile['${name}DNSType'] = type;
     } else {
@@ -211,13 +241,14 @@ void writeDnsLookups(Map<String, dynamic> profile, DnsLookupsDraft draft) {
   profile['DnsLookups'] = {
     'Version': 1,
     'Resolvers': [for (final row in rows) row.toJson()],
-    'SystemDomains': ?system,
+    if (system != null) 'SystemDomains': [...system],
   };
   // An older reader asks the first general resolver for everything, and the
   // second for no site of its own.
   final general = rows.where((row) => row.general).firstOrNull ?? rows.first;
   role('Remote', general);
-  role('Domestic', rows.length > 1 ? rows[1] : rows.first);
+  final owner = rows.where((row) => row.lists.isNotEmpty).firstOrNull;
+  role('Domestic', owner ?? (rows.length > 1 ? rows[1] : rows.first));
   profile['DomesticDNSDomains'] = <String>[];
 }
 
