@@ -19,15 +19,14 @@ import (
 //     only the network knows must not go to a public resolver in its place.
 //   - Windows and Linux: the process's resolver, which the desktop core binds to the physical
 //     network's resolvers (UseNetResolverForSystemDNS).
-//   - Apple: the system's resolver as the packet tunnel provider gets it, A and AAAA only.
+//   - Apple: the physical network's servers through mDNSResponder, scoped to that network's
+//     interface (UseScopedSystemDNS).
 
 var errNotAnsweredBySystem = errors.New("System DNS does not answer this type here")
 
 // netResolverExchange answers a whole query through the lookups of a *net.Resolver.
 type netResolverExchange struct {
 	resolver *net.Resolver
-	// addressesOnly answers A and AAAA only; every other type goes on to the name servers.
-	addressesOnly bool
 }
 
 func (e netResolverExchange) Exchange(ctx context.Context, query []byte) ([]byte, error) {
@@ -35,16 +34,16 @@ func (e netResolverExchange) Exchange(ctx context.Context, query []byte) ([]byte
 	if !ok {
 		return nil, errUnparsedQuery
 	}
-	if key.class != dnsmessage.ClassINET || e.addressesOnly && key.qtype != dnsmessage.TypeA && key.qtype != dnsmessage.TypeAAAA {
+	if key.class != dnsmessage.ClassINET {
 		return nil, errNotAnsweredBySystem
 	}
 	return resolveViaFallback(ctx, e.resolver, query, key, id)
 }
 
-// UseNetResolverForSystemDNS makes r what System DNS asks, for every type of question or for A and
-// AAAA only. The returned function takes it off again, unless another took its place.
-func UseNetResolverForSystemDNS(r *net.Resolver, addressesOnly bool) (remove func()) {
-	return features_dns.SetSystemResolver(netResolverExchange{resolver: r, addressesOnly: addressesOnly})
+// UseNetResolverForSystemDNS makes r what System DNS asks. The returned function takes it off
+// again, unless another took its place.
+func UseNetResolverForSystemDNS(r *net.Resolver) (remove func()) {
+	return features_dns.SetSystemResolver(netResolverExchange{resolver: r})
 }
 
 // configExchange asks a list of servers for System DNS: over UDP, and over TCP when the answer was

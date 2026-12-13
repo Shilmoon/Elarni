@@ -126,34 +126,23 @@ func TestSystemDNSAsksAgainOverTCPForAnAnswerCutShort(t *testing.T) {
 	}
 }
 
-// The process's resolver as System DNS (Windows, Linux) answers every type; on Apple A and AAAA
-// only, and every other type goes on to the name servers.
+// The process's resolver as System DNS (Windows, Linux) answers under the query's ID.
 func TestTheProcessResolverAsSystemDNS(t *testing.T) {
 	network := startFakeDNS(t)
 	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "udp", network.address())
 	}}
-	for _, addressesOnly := range []bool{false, true} {
-		remove := UseNetResolverForSystemDNS(resolver, addressesOnly)
-		reply := askSystem(t, systemResolver(t), "nas.ok.test.", 0x0909)
-		var parser dnsmessage.Parser
-		if header, err := parser.Start(reply); err != nil || header.ID != 0x0909 {
-			t.Fatalf("the reply has ID %#x: %v", header.ID, err)
-		}
-		if rcode, a := replyA(reply); rcode != dnsmessage.RCodeSuccess || a != [4]byte{192, 0, 2, 1} {
-			t.Fatalf("got %v %v", rcode, a)
-		}
-		builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 5, RecursionDesired: true})
-		_ = builder.StartQuestions()
-		_ = builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("nas.ok.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET})
-		txt, _ := builder.Finish()
-		_, err := systemResolver(t).Exchange(context.Background(), txt)
-		if addressesOnly != errors.Is(err, errNotAnsweredBySystem) {
-			t.Fatalf("addresses only %v: a TXT question gave %v", addressesOnly, err)
-		}
-		remove()
-		if resolver, _ := features_dns.CurrentSystemResolver(); resolver != nil {
-			t.Fatal("the resolver stayed after it was taken off")
-		}
+	remove := UseNetResolverForSystemDNS(resolver)
+	reply := askSystem(t, systemResolver(t), "nas.ok.test.", 0x0909)
+	var parser dnsmessage.Parser
+	if header, err := parser.Start(reply); err != nil || header.ID != 0x0909 {
+		t.Fatalf("the reply has ID %#x: %v", header.ID, err)
+	}
+	if rcode, a := replyA(reply); rcode != dnsmessage.RCodeSuccess || a != [4]byte{192, 0, 2, 1} {
+		t.Fatalf("got %v %v", rcode, a)
+	}
+	remove()
+	if resolver, _ := features_dns.CurrentSystemResolver(); resolver != nil {
+		t.Fatal("the resolver stayed after it was taken off")
 	}
 }

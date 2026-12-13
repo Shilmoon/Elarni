@@ -2,15 +2,11 @@
 
 package libXray
 
-import (
-	"net"
+import "github.com/xtls/libxray/dns"
 
-	"github.com/xtls/libxray/dns"
-)
-
-// Elarni: System DNS on Apple asks the system's resolver as the packet tunnel provider gets it
-// (getaddrinfo, through mDNSResponder), for A and AAAA only. The compile leaves System DNS out
-// where the kill switch holds every lookup in the tunnel (includeAllNetworks).
+// Elarni: System DNS on Apple asks the physical network's own DNS servers through mDNSResponder,
+// scoped to that network's interface, never the tunnel's DNS (dns/scoped_darwin.go). The compile
+// leaves System DNS out where the kill switch holds every lookup in the tunnel (includeAllNetworks).
 func init() {
-	dns.UseNetResolverForSystemDNS(&net.Resolver{PreferGo: false}, true)
+	dns.UseScopedSystemDNS()
 }

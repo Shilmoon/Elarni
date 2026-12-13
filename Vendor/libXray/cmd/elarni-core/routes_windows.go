@@ -134,7 +134,7 @@ func bindPhysicalRoutes() error {
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
 		// Elarni: System DNS asks the physical network's resolvers, as this resolver does.
-		libdns.UseNetResolverForSystemDNS(net.DefaultResolver, false)
+		libdns.UseNetResolverForSystemDNS(net.DefaultResolver)
 	})
 	watchPhysicalRoutes()
 	return nil

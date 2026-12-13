@@ -1043,7 +1043,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	xnet.DefaultResolver = net.DefaultResolver
 	// Elarni: System DNS asks the network's resolvers as this worker's own lookups do: with the
 	// tunnel's mark, which the redirect lets through, and by systemd-resolved's routing domains.
-	libdns.UseNetResolverForSystemDNS(net.DefaultResolver, false)
+	libdns.UseNetResolverForSystemDNS(net.DefaultResolver)
 	// Without protected routes the lookups that leave through another VPN's device are left to
 	// that VPN; the loop below follows those devices.
 	protected, err := linuxGuardedRoutes(network, command.Request.RoutePolicy)
