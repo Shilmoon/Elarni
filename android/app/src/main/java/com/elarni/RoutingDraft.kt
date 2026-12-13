@@ -163,7 +163,8 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     }
     fun dnsSites(index: Int, sites: List<String>): RoutingDraft {
         val row = dnsRows.getOrNull(index)?.takeUnless { it.general } ?: return this
-        return rows { set(index, row.copy(domains = sites, stash = sites)) }
+        val distinct = sites.distinct()
+        return rows { set(index, row.copy(domains = distinct, stash = distinct)) }
     }
     /** DNS list [id] is answered by resolver [to], which has sites of its own. */
     fun moveDnsList(id: String, to: Int): RoutingDraft {
@@ -358,10 +359,13 @@ object RoutingChanges {
             fun matches(row: JSONObject) = row.has("Domains") && row.string("Type") == original.type &&
                 row.string("IP") == original.ip && row.string("Url") == original.url
             val candidates = (0 until rows.length()).map(rows::getJSONObject).filter(::matches)
-            val owner = candidates.singleOrNull { it.strings("Domains") == original.domains }
-                ?: rows.optJSONObject(index)?.takeIf(::matches) ?: candidates.singleOrNull() ?: return
+            val related = candidates.filter { it.strings("Lists") == original.lists - id }.ifEmpty { candidates }
+            val scoped = related.filter { it.strings("Domains") == original.domains }.ifEmpty { related }
+            val owner = rows.optJSONObject(index)?.takeIf { it in scoped } ?: scoped.firstOrNull() ?: return
             if ((0 until rows.length()).none { id in rows.getJSONObject(it).strings("Lists") }) {
-                owner.put("Lists", JSONArray(owner.strings("Lists") + id))
+                val ids = owner.strings("Lists").toMutableList()
+                ids.add(original.lists.indexOf(id).coerceIn(0,ids.size),id)
+                owner.put("Lists", JSONArray(ids))
             }
         }
         fun JSONObject.restoreSourceOrder() {

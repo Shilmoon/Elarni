@@ -262,6 +262,20 @@ class RoutingDraftTest {
         assertThrows(AppFailure::class.java) { loaded.compose(strict = true) }
     }
 
+    @Test fun sameEndpointReorderKeepsRemainingListsAndSites() {
+        var draft = RoutingDraft.open(null).dnsScope(1,true)
+        for (name in listOf("a","b","c")) draft = draft.addSource("https://lists.example/$name","dns")!!
+        val ids = draft.dnsRows[1].lists
+        draft = draft.addDnsRow()!!.dnsRow(2) { it.copy(ip = draft.dnsRows[1].ip) }.dnsScope(2,true)
+            .moveDnsList(ids[1],2).moveDnsList(ids[2],2)
+        val moved = draft.moveDnsRow(2,-1).sources(draft.sources.dropLast(1))
+        val undo = RoutingChanges.describe(draft.compose(),moved.compose()).single { it.kind == ChangeKind.Removed }.revert()
+        assertEquals(ids.drop(1), RoutingDraft.load(undo).dnsRows[1].lists)
+        val pending = RoutingDraft.open(null).dnsScope(1,true).dnsSites(1,listOf("full:a.lan","full:a.lan"))
+            .dnsRow(1) { it.copy(pending = "private.lan") }
+        assertEquals("private.lan",RoutingDraft.load(pending.compose(),pending).dnsRows[1].pending)
+    }
+
     @Test fun wildcardHostsAreNamesAndExactOnesStayDistinct() {
         val draft = RoutingDraft.open(JSONObject(profile))
         val hosts = draft.hosts(listOf("*.internal.lan" to "192.0.2.11", "db.internal.lan" to "192.0.2.10", "*.dev.internal.lan" to "192.0.2.12")).compose(strict = true)
