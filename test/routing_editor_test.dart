@@ -539,6 +539,7 @@ void main() {
     ('an address that is not an IP', 'b.example', 'gateway.example'),
     ('a network instead of an address', 'b.example', '192.0.2.0/24'),
     ('a star inside a name', 'b.*.example', '192.0.2.2'),
+    ('an empty label', 'a..lan', '192.0.2.2'),
     ('a bare star', '*', '192.0.2.2'),
     ('the same name with a final dot', 'A.example.', '192.0.2.2'),
   ]) {
@@ -797,6 +798,10 @@ void main() {
       expect(saved, isNull);
       expect(find.text('System DNS needs at least one name.'), findsOneWidget);
       // A star inside a name is refused and stays in the field.
+      await type(tester, 'routing-field:dns-system-add', 'one.lan a.*.lan two.lan');
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-system-add')));
+      expect(find.text('one.lan a.*.lan two.lan'), findsOneWidget);
+      expect(find.byKey(const ValueKey('routing-dns-system:one.lan')), findsNothing);
       await type(tester, 'routing-field:dns-system-add', 'a.*.lan');
       await tapShown(tester, find.byKey(const ValueKey('routing-dns-system-add')));
       expect(find.textContaining('"a.*.lan" is not a site name'), findsOneWidget);

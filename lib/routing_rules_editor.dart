@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
@@ -1902,6 +1903,20 @@ List<ChangeLine> describeChanges(
     } else {
       profile['ManagedSources'] = items;
     }
+    // Restore the reference too. Missing references are otherwise assigned
+    // to the first scoped resolver when the editor reloads the profile.
+    final previous = (before['DnsLookups'] as Map?)?['Resolvers'] as List?;
+    final rows = (profile['DnsLookups'] as Map?)?['Resolvers'] as List?;
+    if (previous == null || rows == null) return;
+    final owner = previous.indexWhere((row) => (row['Lists'] as List?)?.contains(id) ?? false);
+    if (owner < 0 || rows.any((row) => (row['Lists'] as List?)?.contains(id) ?? false)) return;
+    final old = previous[owner] as Map;
+    bool same(Map row) => row['Domains'] is List && row['Type'] == old['Type'] &&
+        row['IP'] == old['IP'] && row['Url'] == old['Url'] &&
+        listEquals(row['Domains'] as List, old['Domains'] as List);
+    final target = owner < rows.length && same(rows[owner] as Map)
+        ? rows[owner] as Map : rows.whereType<Map>().where(same).firstOrNull;
+    if (target != null) target['Lists'] = [...?target['Lists'] as List?, id];
   }
 
   for (final MapEntry(key: id, value: source) in newSources.entries) {

@@ -423,7 +423,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       profile,
       DnsLookupsDraft(
         rows: [for (final row in _dnsRows) row.value],
-        system: _system,
+        system: _system?.toList(),
         domesticDomainsAbsent: _domesticDomainsAbsent,
       ),
     );
@@ -678,14 +678,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       final host = row.host.text.trim(), address = row.address.text.trim();
       // A rule ("domain:…") or a plain name as older profiles hold it; else
       // a name the native parser reads, wildcards included.
-      final legacy =
-          host.contains(':') ||
-          !(host.contains('*') ||
-              host.endsWith('.') ||
-              host.runes.any((rune) => rune > 0x7f));
-      final key = host.contains(':')
-          ? host.toLowerCase()
-          : dnsNameKey(host) ?? (legacy ? host.toLowerCase() : null);
+      final imported = (_baseline['DnsHosts'] as Map?)?.containsKey(host) ?? false;
+      final key = dnsNameKey(host) ?? (imported ? host.toLowerCase() : null);
       if (host.isEmpty ||
           key == null ||
           !hostnames.add(key) ||
@@ -843,7 +837,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           keep();
           row.domains = [
             ...current,
-            ...added.where((item) => !current.contains(item)),
+            ...added.toSet().where((item) => !current.contains(item)),
           ];
           row.add.clear();
         });
@@ -1003,6 +997,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                       ? null
                       : (value) => setState(() {
                           keep();
+                          _domesticDomainsAbsent = false;
                           if (value) {
                             row.domains = row.stash;
                           } else {
@@ -1091,14 +1086,13 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
 
     void addSystem(String text) {
-      final names = _system!;
+      final names = [..._system!];
       final keys = {for (final name in names) dnsNameKey(name)};
       for (final item in text.split(RegExp(r'[\s,]+'))) {
         if (item.isEmpty) continue;
         final key = dnsNameKey(item);
         if (key == null) {
           setState(() {
-            _systemAdd.text = item;
             _error = l10n.dnsNameInvalid(item);
           });
           return;
@@ -1106,6 +1100,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
         if (keys.add(key)) names.add(item.trim());
       }
       setState(() {
+        _system = names;
         _systemAdd.clear();
         _error = null;
       });

@@ -1011,7 +1011,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           ),
         // How the name is looked up, apart from where it goes; Settings'
         // own DNS replaces the profile's.
-        if (check.dns case final dns? when settings.useDNSFromJSON)
+        if (check.dns case final dns? when dns.fixed != null || (settings.useDNSFromJSON && dns.resolvers.isNotEmpty))
           Text(
             checkDnsText(dns, overview?.dns, systemDnsUnavailable: _systemDnsUnavailable),
             key: const Key('routing-check-dns'),

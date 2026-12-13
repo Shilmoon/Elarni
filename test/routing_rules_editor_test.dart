@@ -151,6 +151,23 @@ Future<void> _save(WidgetTester tester) async {
 }
 
 void main() {
+  test('undo restores the managed list on its original DNS resolver', () {
+    Map<String,dynamic> profile(bool owned, String? destination) => {
+      'ManagedSources':[if(destination!=null) {'id':'corp','destination':destination,'url':'https://lists.example/corp'}],
+      'DnsLookups':{'Version':1,'Resolvers':[
+        {'Type':'DoU','IP':'127.0.0.1'},
+        {'Type':'DoU','IP':'127.0.0.2','Domains':[]},
+        {'Type':'DoU','IP':'127.0.0.3','Domains':[],if(owned)'Lists':['corp']},
+      ]},
+    };
+    final before=profile(true,'dns');
+    for(final destination in [null,'block']) {
+      final changes=describeChanges(before,profile(false,destination));
+      final undo=changes.firstWhere((change)=>change.toString().contains('lists.example')).revert();
+      expect(undo,before);
+    }
+  });
+
   testWidgets('groups show in the order they run, each rule by its name', (
     tester,
   ) async {
