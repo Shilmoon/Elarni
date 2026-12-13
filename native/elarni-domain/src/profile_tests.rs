@@ -6680,3 +6680,9 @@ fn r2_2_15_ipv6_doh_bootstrap_strips_brackets() {
         .expect("missing IPv6 DoH bootstrap outbound");
     assert_eq!(bootstrap_ob["settings"]["redirect"], "[2001:db8::2]:443");
 }
+
+#[test]
+fn wildcard_host_keys_participate_in_the_pattern_view() {
+    assert!(crate::profile::exact_host_key("*.lan").is_none());
+    assert!(crate::profile::exact_host_key("full:*.lan").is_none());
+}

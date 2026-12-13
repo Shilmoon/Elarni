@@ -382,9 +382,18 @@ func (s *DNS) lookupIP(domain string, option dns.IPOption, record bool) (result 
 
 	// Elarni: System DNS for a name listed for it, before any name server; without a usable answer
 	// the lookup goes on as if the step were absent (system.go).
-	if ips, ttl, ok := s.system.lookupIP(domain, option); ok {
-		errors.LogInfo(s.ctx, "System DNS returning ", len(ips), " IP(s) for domain ", domain, " -> ", ips)
-		return ips, ttl, nil
+	if s.system != nil && s.system.covers(domain) {
+		ips, ttl, ok := s.system.lookupIP(s.ctx, domain, option)
+		if err := s.ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if s.system.currentPath() == nil {
+			return nil, 0, context.Canceled
+		}
+		if ok {
+			errors.LogInfo(s.ctx, "System DNS returning ", len(ips), " IP(s) for domain ", domain, " -> ", ips)
+			return ips, ttl, nil
+		}
 	}
 
 	// Name servers lookup

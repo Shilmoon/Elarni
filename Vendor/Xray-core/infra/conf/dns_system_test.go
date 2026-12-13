@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 
+	appdns "github.com/xtls/xray-core/app/dns"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/infra/conf"
 )
 
@@ -48,6 +50,42 @@ func TestInvalidSystemLookupNamesFailTheBuild(t *testing.T) {
 		}
 		if _, err := config.Build(); err == nil {
 			t.Errorf("built %s", section)
+		}
+	}
+}
+
+func TestCanonicalLookupKeys(t *testing.T) {
+	for _, section := range []string{
+		`{"hosts":{"*.lan":"127.0.0.1","*.LAN.":"127.0.0.2"}}`,
+		`{"systemLookup":{"domains":["*.bücher.lan","*.xn--bcher-kva.lan."]}}`,
+	} {
+		var c conf.DNSConfig
+		if err := json.Unmarshal([]byte(section), &c); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Build(); err == nil {
+			t.Errorf("accepted collision %s", section)
+		}
+	}
+	var c conf.DNSConfig
+	if err := json.Unmarshal([]byte(`{"systemLookup":{"domains":["*.bücher.lan"]},"hosts":{"*.bücher.lan":"127.0.0.1","db.xn--bcher-kva.lan.":"127.0.0.2"}}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	config, err := c.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := config.GetSystemLookup().Domains[0]; got != "*.xn--bcher-kva.lan" {
+		t.Errorf("system name %s", got)
+	}
+	hosts, err := appdns.NewStaticHosts(config.StaticHosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"app.xn--bcher-kva.lan": "127.0.0.1", "db.xn--bcher-kva.lan": "127.0.0.2"} {
+		got, err := hosts.Lookup(name, dns.IPOption{IPv4Enable: true})
+		if err != nil || len(got) != 1 || got[0].IP().String() != want {
+			t.Errorf("%s got %v, %v", name, got, err)
 		}
 	}
 }

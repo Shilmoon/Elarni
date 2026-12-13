@@ -60,7 +60,7 @@ pub(crate) type ServerIdentity = (Value, OutboundDnsView);
 /// (case-insensitively) without stripping trailing dots.
 pub(crate) fn exact_host_key(key: &str) -> Option<String> {
     let bare = key.strip_prefix("full:").unwrap_or(key);
-    if bare.contains(':') {
+    if bare.contains(':') || bare.starts_with("*.") {
         return None;
     }
     Some(bare.to_ascii_lowercase())

@@ -73,7 +73,10 @@ func NewStaticHosts(hosts []*Config_HostMapping) (*StaticHosts, error) {
 			if wildcards == nil {
 				wildcards = make(map[string][]net.Address)
 			}
-			wildcards[suffix] = append(wildcards[suffix], rep...)
+			if _, duplicate := wildcards[suffix]; duplicate {
+				return nil, errors.New("duplicate DNS wildcard ", suffix)
+			}
+			wildcards[suffix] = rep
 			continue
 		}
 		reps = append(reps, rep)

@@ -47,8 +47,10 @@ type systemLookup struct {
 }
 
 type systemKey struct {
-	name  string
-	qType dnsmessage.Type
+	path       context.Context
+	generation uint64
+	name       string
+	qType      dnsmessage.Type
 }
 
 type systemCall struct {
@@ -176,43 +178,37 @@ func (s *systemLookup) currentPath() context.Context {
 	return s.path
 }
 
-// exchange asks the network's resolver query, whose question is name and qType, within the step's
-// time. An answer from a network the device left while it was asked is not taken: the query is
-// asked once more of the network now, within what is left of the time.
-func (s *systemLookup) exchange(parent context.Context, query []byte, name string, qType dnsmessage.Type) ([]byte, []net.IP, uint32, bool) {
-	ctx, cancel := context.WithTimeout(parent, s.timeout)
-	defer cancel()
-	for attempt := 0; attempt < 2; attempt++ {
-		resolver, generation := dns.CurrentSystemResolver()
-		path := s.currentPath()
-		if resolver == nil || path == nil {
-			return nil, nil, 0, false
-		}
-		askCtx, askCancel := context.WithCancel(ctx)
-		stopPath := context.AfterFunc(path, askCancel)
-		reply, err := resolver.Exchange(askCtx, query)
-		stopPath()
-		askCancel()
-		moved := path.Err() != nil || dns.SystemResolverGeneration() != generation
-		if moved {
-			if ctx.Err() != nil {
-				return nil, nil, 0, false
-			}
-			errors.LogInfo(context.Background(), "System DNS: the network changed while ", name, " was asked, asking again")
-			continue
-		}
-		if err != nil {
-			errors.LogInfoInner(context.Background(), err, "System DNS: no answer for ", name, " type ", qType)
-			return nil, nil, 0, false
-		}
-		ips, ttl, ok := usableSystemAnswer(reply, name, qType)
-		if !ok {
-			errors.LogInfo(context.Background(), "System DNS: no usable answer for ", name, " type ", qType)
-			return nil, nil, 0, false
-		}
-		return reply, ips, ttl, true
+// A request and both of its address families must belong to one network.
+// After a move, retry the whole request once within the same deadline.
+type systemNetwork struct {
+	path       context.Context
+	resolver   dns.SystemResolver
+	generation uint64
+}
+
+func (s *systemLookup) network() systemNetwork {
+	resolver, gen := dns.CurrentSystemResolver()
+	return systemNetwork{s.currentPath(), resolver, gen}
+}
+
+func (n systemNetwork) current() bool {
+	return n.path != nil && n.path.Err() == nil && dns.SystemResolverGeneration() == n.generation
+}
+
+func (n systemNetwork) exchange(ctx context.Context, query []byte, name string, qType dnsmessage.Type) ([]byte, []net.IP, uint32, bool) {
+	if !n.current() || n.resolver == nil || ctx.Err() != nil {
+		return nil, nil, 0, false
 	}
-	return nil, nil, 0, false
+	ask, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(n.path, cancel)
+	defer stop()
+	reply, err := n.resolver.Exchange(ask, query)
+	if err != nil || ask.Err() != nil || !n.current() {
+		return nil, nil, 0, false
+	}
+	ips, ttl, ok := usableSystemAnswer(reply, name, qType)
+	return reply, ips, ttl, ok
 }
 
 // usableSystemAnswer reports whether reply answers the question name and qType with at least one
@@ -312,10 +308,26 @@ func systemQuery(domain string, qType dnsmessage.Type) ([]byte, error) {
 // lookupIP asks the network's resolver for the addresses of domain of the families option
 // enables, both at once. ok is false when domain is not listed or neither family was answered
 // with addresses.
-func (s *systemLookup) lookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, bool) {
+func (s *systemLookup) lookupIP(parent context.Context, domain string, option dns.IPOption) ([]net.IP, uint32, bool) {
 	if !s.covers(domain) {
 		return nil, 0, false
 	}
+	ctx, cancel := context.WithTimeout(parent, s.timeout)
+	defer cancel()
+	for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
+		network := s.network()
+		if network.path == nil || network.resolver == nil {
+			break
+		}
+		ips, ttl, ok := s.lookupFamilies(ctx, network, domain, option)
+		if network.current() {
+			return ips, ttl, ok
+		}
+	}
+	return nil, 0, false
+}
+
+func (s *systemLookup) lookupFamilies(ctx context.Context, network systemNetwork, domain string, option dns.IPOption) ([]net.IP, uint32, bool) {
 	types := make([]dnsmessage.Type, 0, 2)
 	if option.IPv4Enable {
 		types = append(types, dnsmessage.TypeA)
@@ -334,7 +346,7 @@ func (s *systemLookup) lookupIP(domain string, option dns.IPOption) ([]net.IP, u
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ips, ttl, ok := s.addresses(domain, qType)
+			ips, ttl, ok := s.addresses(ctx, network, domain, qType)
 			results[i] = result{ips, ttl, ok}
 		}()
 	}
@@ -360,17 +372,18 @@ func (s *systemLookup) lookupIP(domain string, option dns.IPOption) ([]net.IP, u
 
 // addresses asks the network's resolver for the addresses of domain of qType, or waits for the
 // answer to the same question asked already.
-func (s *systemLookup) addresses(domain string, qType dnsmessage.Type) ([]net.IP, uint32, bool) {
-	key := systemKey{name: systemName(domain), qType: qType}
+func (s *systemLookup) addresses(ctx context.Context, network systemNetwork, domain string, qType dnsmessage.Type) ([]net.IP, uint32, bool) {
+	key := systemKey{path: network.path, generation: network.generation, name: systemName(domain), qType: qType}
 	s.mu.Lock()
 	if call := s.calls[key]; call != nil {
 		s.mu.Unlock()
-		wait := time.NewTimer(s.timeout)
-		defer wait.Stop()
+
 		select {
 		case <-call.done:
 			return call.ips, call.ttl, call.ok
-		case <-wait.C:
+		case <-network.path.Done():
+			return nil, 0, false
+		case <-ctx.Done():
 			return nil, 0, false
 		}
 	}
@@ -387,7 +400,7 @@ func (s *systemLookup) addresses(domain string, qType dnsmessage.Type) ([]net.IP
 	if err != nil {
 		return nil, 0, false
 	}
-	_, call.ips, call.ttl, call.ok = s.exchange(context.Background(), query, domain, qType)
+	_, call.ips, call.ttl, call.ok = network.exchange(ctx, query, domain, qType)
 	return call.ips, call.ttl, call.ok
 }
 
@@ -403,19 +416,30 @@ func (s *DNS) SystemExchange(ctx context.Context, domain string, query []byte) (
 	}
 	var parser dnsmessage.Parser
 	header, err := parser.Start(query)
-	if err != nil {
+	if err != nil || header.Response || header.OpCode != 0 {
 		return nil, false
 	}
 	question, err := parser.Question()
-	if err != nil || systemName(question.Name.String()) != systemName(domain) {
+	if err != nil || question.Class != dnsmessage.ClassINET || systemName(question.Name.String()) != systemName(domain) {
 		return nil, false
 	}
-	reply, _, _, ok := s.system.exchange(ctx, query, domain, question.Type)
-	if !ok {
+	if _, err := parser.Question(); err != dnsmessage.ErrSectionDone {
 		return nil, false
 	}
-	// The asker matches the reply to its query by ID, whatever the network's resolver put there.
-	reply = append([]byte(nil), reply...)
-	binary.BigEndian.PutUint16(reply, header.ID)
-	return reply, true
+	ctx, cancel := context.WithTimeout(ctx, s.system.timeout)
+	defer cancel()
+	for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
+		network := s.system.network()
+		reply, _, _, ok := network.exchange(ctx, query, domain, question.Type)
+		if !network.current() {
+			continue
+		}
+		if !ok {
+			break
+		}
+		reply = append([]byte(nil), reply...)
+		binary.BigEndian.PutUint16(reply, header.ID)
+		return reply, true
+	}
+	return nil, false
 }

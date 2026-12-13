@@ -376,7 +376,7 @@ func TestClosingTheDNSEndsSystemDNS(t *testing.T) {
 	})
 	s := mustSystem(t, 10*time.Second, "*.internal.lan")
 	s.start()
-	go s.lookupIP("git.internal.lan", ipv4Only)
+	go s.lookupIP(t.Context(), "git.internal.lan", ipv4Only)
 	for len(network.questions()) == 0 {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -386,7 +386,7 @@ func TestClosingTheDNSEndsSystemDNS(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("closing did not end the question")
 	}
-	if _, _, ok := s.lookupIP("git.internal.lan", ipv4Only); ok {
+	if _, _, ok := s.lookupIP(t.Context(), "git.internal.lan", ipv4Only); ok {
 		t.Fatal("a closed System DNS answered")
 	}
 	if got := len(network.questions()); got != 1 {
@@ -607,5 +607,98 @@ func TestSystemDNSAskedForItselfGoesOnAfterItsTime(t *testing.T) {
 	}
 	if got := askedTypes(asked); len(got) == 0 {
 		t.Fatal("the name servers were not asked after the network's time was up")
+	}
+}
+
+func TestSystemDNSFamilyChange(t *testing.T) {
+	d, _ := systemDNS(t, []string{"host.lan"}, nil)
+	d.system.timeout = 3 * time.Second
+	started := make(chan struct{})
+	release := make(chan struct{})
+	onNetwork(t, func(_ context.Context, query []byte) ([]byte, error) {
+		var m dnsmessage.Message
+		common.Must(m.Unpack(query))
+		if m.Questions[0].Type == dnsmessage.TypeAAAA {
+			close(started)
+			<-release
+		}
+		return reply(query, dnsmessage.RCodeSuccess, "127.0.0.1", "::1"), nil
+	})
+	done := make(chan []string, 1)
+	go func() {
+		ips, _, _ := d.LookupIP("host.lan", dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+		done <- addresses(ips)
+	}()
+	<-started
+	// Wait for the old A answer to finish, including publication to any waiters.
+	resolver, _ := dns.CurrentSystemResolver()
+	timeout := time.After(time.Second)
+	for {
+		if len(resolver.(*networkResolver).questions()) == 2 {
+			d.system.mu.Lock()
+			pending := len(d.system.calls)
+			d.system.mu.Unlock()
+			if pending == 1 {
+				break
+			}
+		}
+		select {
+		case <-timeout:
+			close(release)
+			t.Fatal("no A completion")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	onNetwork(t, answering(dnsmessage.RCodeSuccess, "127.0.0.2", "::2"))
+	close(release)
+	if got := <-done; !slices.Equal(got, []string{"127.0.0.2", "::2"}) {
+		t.Fatalf("mixed networks: %v", got)
+	}
+}
+
+func TestSystemDNSCloseNoFallback(t *testing.T) {
+	started := make(chan struct{})
+	onNetwork(t, func(ctx context.Context, _ []byte) ([]byte, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	d, asked := systemDNS(t, []string{"host.lan"}, func(q []byte) []byte { return reply(q, dnsmessage.RCodeSuccess, "127.0.0.1") })
+	done := make(chan error, 1)
+	go func() { _, _, err := d.LookupIP("host.lan", ipv4Only); done <- err }()
+	<-started
+	d.Close()
+	err := <-done
+	if got := askedTypes(asked); len(got) != 0 || !go_errors.Is(err, context.Canceled) {
+		t.Fatalf("after close: %v, %v", got, err)
+	}
+}
+
+func TestSystemDNSOnlyOneQuestion(t *testing.T) {
+	calls := 0
+	onNetwork(t, func(context.Context, []byte) ([]byte, error) { calls++; return nil, nil })
+	d, _ := systemDNS(t, []string{"host.lan"}, nil)
+	m := dnsmessage.Message{}
+	for _, name := range []string{"host.lan.", "elsewhere.test."} {
+		m.Questions = append(m.Questions, dnsmessage.Question{Name: dnsmessage.MustNewName(name), Class: dnsmessage.ClassINET, Type: dnsmessage.TypeTXT})
+	}
+	q, err := m.Pack()
+	common.Must(err)
+	d.SystemExchange(t.Context(), "host.lan", q)
+	if calls != 0 {
+		t.Fatal("unlisted second question sent")
+	}
+}
+
+func TestSystemDNSEmptyWildcard(t *testing.T) {
+	network := onNetwork(t, answering(dnsmessage.RCodeSuccess, "127.0.0.1"))
+	d, asked := systemDNS(t, []string{"*.lan"}, nil)
+	rule, err := geodata.ParseDomainRule("*.lan", geodata.Domain_Full)
+	common.Must(err)
+	d.hosts, err = NewStaticHosts([]*Config_HostMapping{{Domain: rule}})
+	common.Must(err)
+	_, _, err = d.LookupIP("host.lan", ipv4Only)
+	if !go_errors.Is(err, dns.ErrEmptyResponse) || len(network.questions()) != 0 || len(askedTypes(asked)) != 0 {
+		t.Fatalf("empty wildcard leaked: %v %v", network.questions(), err)
 	}
 }
