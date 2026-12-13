@@ -67,7 +67,9 @@ final class DnsLookupsDraft {
   List<String>? system;
 
   /// The profile named a Remote and a Domestic resolver without
-  /// DomesticDNSDomains: its DNS lists alone gave the second its sites.
+  /// DomesticDNSDomains: while they are the only two, both answer every name
+  /// and DNS lists exist, the second answers only the lists' sites
+  /// ([placeDnsLookups]).
   final bool domesticDomainsAbsent;
 }
 
@@ -81,8 +83,9 @@ List<String> dnsListIds(Map<String, dynamic> profile) => [
 String _text(Object? value) =>
     value is String ? value : value?.toString() ?? '';
 
-/// [profile]'s resolvers: its DnsLookups, else its Remote and Domestic pair,
-/// as the decoder reads them (`to_route_model`).
+/// [profile]'s resolvers as stored: its DnsLookups, else its Remote and
+/// Domestic pair, a pair without DomesticDNSDomains as two resolvers for
+/// every name ([placeDnsLookups] gives the second the DNS lists).
 DnsLookupsDraft readDnsLookups(Map<String, dynamic> profile) {
   final lists = dnsListIds(profile);
   if (profile['DnsLookups']
@@ -116,30 +119,37 @@ DnsLookupsDraft readDnsLookups(Map<String, dynamic> profile) {
     final ip => ip,
   };
   final explicit = profile['DomesticDNSDomains'];
-  // The decoder gives the second resolver the DNS lists' sites: with them
-  // and no sites of its own, it answers only those.
-  final domains = explicit is List
-      ? [for (final site in explicit) '$site']
-      : lists.isEmpty
-      ? null
-      : <String>[];
-  return DnsLookupsDraft(
-    rows: [
-      DnsLookupRow(
-        type: profile['RemoteDNSType'] as String?,
-        url: _text(profile['RemoteDNSDomain']),
-        ip: ip('Remote'),
-      ),
-      DnsLookupRow(
-        type: profile['DomesticDNSType'] as String?,
-        url: _text(profile['DomesticDNSDomain']),
-        ip: ip('Domestic'),
-        domains: domains,
-        lists: domains == null ? [] : [...lists],
-      ),
-    ],
-    domesticDomainsAbsent: explicit is! List,
-  );
+  final rows = [
+    DnsLookupRow(
+      type: profile['RemoteDNSType'] as String?,
+      url: _text(profile['RemoteDNSDomain']),
+      ip: ip('Remote'),
+    ),
+    DnsLookupRow(
+      type: profile['DomesticDNSType'] as String?,
+      url: _text(profile['DomesticDNSDomain']),
+      ip: ip('Domestic'),
+      domains: explicit is List ? [for (final site in explicit) '$site'] : null,
+    ),
+  ];
+  _settleLists(rows, lists);
+  return DnsLookupsDraft(rows: rows, domesticDomainsAbsent: explicit is! List);
+}
+
+/// [draft]'s resolvers as the decoder reads them (`to_route_model`), copied,
+/// with [ids]' DNS lists placed: a Remote and Domestic pair without
+/// DomesticDNSDomains, both for every name, gives the second the lists'
+/// sites alone.
+List<DnsLookupRow> placeDnsLookups(DnsLookupsDraft draft, List<String> ids) {
+  final rows = [for (final row in draft.rows) row.copy()];
+  if (draft.domesticDomainsAbsent &&
+      rows.length == 2 &&
+      rows.every((row) => row.general) &&
+      ids.isNotEmpty) {
+    rows[1].domains = [];
+  }
+  _settleLists(rows, ids);
+  return rows;
 }
 
 /// Each of [ids] once, on the row that names it, else on the first row with
@@ -166,8 +176,7 @@ void _settleLists(List<DnsLookupRow> rows, List<String> ids) {
 /// Remote and Domestic pair older readers can use.
 void writeDnsLookups(Map<String, dynamic> profile, DnsLookupsDraft draft) {
   final ids = dnsListIds(profile);
-  final rows = [for (final row in draft.rows) row.copy()];
-  _settleLists(rows, ids);
+  final rows = placeDnsLookups(draft, ids);
   final system = draft.system;
   final legacy =
       system == null &&

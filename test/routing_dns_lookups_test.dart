@@ -56,10 +56,45 @@ void main() {
       final profile = legacy({
         'ManagedSources': [dnsList('a'), dnsList('b')],
       });
-      final second = readDnsLookups(profile).rows[1];
+      final draft = readDnsLookups(profile);
+      expect(draft.rows[1].general, isTrue, reason: 'stored as it came');
+      final second = placeDnsLookups(draft, ['a', 'b'])[1];
       expect(second.domains, isEmpty);
       expect(second.lists, ['a', 'b']);
       expect(roundTrip(profile), profile);
+      // Without the lists, it answers every name again.
+      expect(placeDnsLookups(draft, [])[1].general, isTrue);
+    });
+
+    test('with DNS lists and an explicit empty list stays explicit', () {
+      final profile = legacy({
+        'DomesticDNSDomains': <String>[],
+        'ManagedSources': [dnsList('a')],
+      });
+      expect(readDnsLookups(profile).domesticDomainsAbsent, isFalse);
+      expect(readDnsLookups(profile).rows[1].lists, ['a']);
+      expect(roundTrip(profile), profile);
+    });
+
+    test('an implicit second resolver keeps its lists beside a third', () {
+      final saved = roundTrip(
+        legacy({
+          'ManagedSources': [dnsList('a')],
+        }),
+        (draft) {
+          final placed = placeDnsLookups(draft, ['a']);
+          draft.rows
+            ..clear()
+            ..addAll(placed)
+            ..add(DnsLookupRow(type: 'DoU', ip: '203.0.113.53'));
+        },
+      );
+      expect(((saved['DnsLookups'] as Map)['Resolvers'] as List)[1], {
+        'Type': 'DoU',
+        'IP': '198.51.100.53',
+        'Domains': <String>[],
+        'Lists': ['a'],
+      });
     });
 
     test('with DNS lists and sites keeps both', () {

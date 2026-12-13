@@ -202,7 +202,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
     if (!identical(widget.explain, oldWidget.explain)) {
       _labels.clear();
-      for (final cancel in _pendingAdds.toList()) { cancel(notify: false); }
+      for (final cancel in _pendingAdds.toList()) {
+        cancel(notify: false);
+      }
     }
     _syncOverview(jsonEncode(_compose()), notify: false);
   }
@@ -512,28 +514,50 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   bool _addSource(String url, RuleAction action) {
     if (_sources.length >= _maxSources) return false;
-    setState(() => _sources.add((source: {..._newSource(), 'destination': action.name}, url: TextEditingController(text: url))));
+    setState(
+      () => _sources.add((
+        source: {..._newSource(), 'destination': action.name},
+        url: TextEditingController(text: url),
+      )),
+    );
     return true;
   }
 
-  PendingRuleAdd _submitRules(RuleAction action, List<String> items, bool Function() isInline) {
+  PendingRuleAdd _submitRules(
+    RuleAction action,
+    List<String> items,
+    bool Function() isInline,
+  ) {
     final client = widget.explain, files = _draftFiles;
     var cancelled = false;
     late final void Function({bool notify}) cancel;
     void finish({bool notify = true}) {
       if (_pendingAdds.remove(cancel) && notify && mounted) setState(() {});
     }
-    cancel = ({bool notify = true}) { cancelled = true; finish(notify: notify); };
+
+    cancel = ({bool notify = true}) {
+      cancelled = true;
+      finish(notify: notify);
+    };
     setState(() => _pendingAdds.add(cancel));
     final done = () async {
       try {
         final error = await classifyAndAddRules(
-          explain: client, files: files, action: action, items: items, fields: _fields, onAddSource: _addSource,
-          cancelled: () => cancelled || !mounted || !identical(widget.explain, client),
+          explain: client,
+          files: files,
+          action: action,
+          items: items,
+          fields: _fields,
+          onAddSource: _addSource,
+          cancelled: () =>
+              cancelled || !mounted || !identical(widget.explain, client),
         );
-        if (error != null && !cancelled && !isInline() && mounted) _error = error;
+        if (error != null && !cancelled && !isInline() && mounted)
+          _error = error;
         return error;
-      } finally { finish(); }
+      } finally {
+        finish();
+      }
     }();
     return (done: done, cancel: cancel);
   }
@@ -598,6 +622,17 @@ class _RoutingEditorState extends State<RoutingEditor> {
     },
   );
 
+  /// Makes [placed] (the resolvers as the decoder reads them) the stored
+  /// ones before their sites, lists or order change: a second resolver that
+  /// answers the DNS lists because the profile names no sites for it keeps
+  /// them once the resolvers change around it.
+  void _keepPlaced(List<DnsLookupRow> placed) {
+    for (final (index, row) in _dnsRows.indexed) {
+      row.domains = placed[index].domains;
+      row.lists = placed[index].lists;
+    }
+  }
+
   /// Why Save cannot write the DNS tab as it is; null when it can.
   String? _dnsProblem() {
     for (final (index, row) in _dnsRows.indexed) {
@@ -643,7 +678,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       final host = row.host.text.trim(), address = row.address.text.trim();
       // A rule ("domain:…") or a plain name as older profiles hold it; else
       // a name the native parser reads, wildcards included.
-      final legacy = host.contains(':') ||
+      final legacy =
+          host.contains(':') ||
           !(host.contains('*') ||
               host.endsWith('.') ||
               host.runes.any((rune) => rune > 0x7f));
@@ -667,12 +703,22 @@ class _RoutingEditorState extends State<RoutingEditor> {
   Widget _dns(DnsView? dns, {required bool unreadable}) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5);
-    final generals = _dnsRows.where((row) => row.domains == null).length;
     final dnsLists = {
       for (final row in _sources)
         if (row.source['destination'] == 'dns')
           '${row.source['id']}': row.url.text.trim(),
     };
+    // The resolvers as the decoder reads them, DNS lists placed; an edit of
+    // sites, lists or order keeps them so ([_keepPlaced]).
+    final placed = placeDnsLookups(
+      DnsLookupsDraft(
+        rows: [for (final row in _dnsRows) row.value],
+        domesticDomainsAbsent: _domesticDomainsAbsent,
+      ),
+      dnsLists.keys.toList(),
+    );
+    void keep() => _keepPlaced(placed);
+    final generals = placed.where((row) => row.general).length;
     String listName(String id) => switch (dnsLists[id]) {
       final url? when url.isNotEmpty => managedListName(url),
       _ => l10n.downloadedLists,
@@ -770,18 +816,16 @@ class _RoutingEditorState extends State<RoutingEditor> {
     Widget resolver(int index, _DnsRow row) {
       final type = row.type;
       final doh = type == 'DoH';
-      final sites = row.domains;
+      final sites = placed[index].domains;
+      final lists = placed[index].lists;
       final lastGeneral = sites == null && generals == 1;
-      final earlier = _dnsRows
-          .take(index)
-          .where((item) => item.domains == null)
-          .length;
+      final earlier = placed.take(index).where((item) => item.general).length;
       final caption = switch (sites) {
         null when earlier == 0 =>
           index == 0 ? l10n.dnsAskedFirst : l10n.dnsAskedForOthers,
         null when earlier == 1 => l10n.routingDnsSecond,
         null => l10n.routingDnsLater,
-        final sites when sites.isEmpty && row.lists.isEmpty =>
+        final sites when sites.isEmpty && lists.isEmpty =>
           l10n.routingDnsNoSites,
         _ => l10n.dnsAskedForSites,
       };
@@ -791,9 +835,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
           : null;
       final name = l10n.dnsResolverNumber(index + 1);
       void addSites(String text) {
-        final current = row.domains!;
-        final added = text.split(RegExp(r'\s+')).where((item) => item.isNotEmpty);
+        final current = sites!;
+        final added = text
+            .split(RegExp(r'\s+'))
+            .where((item) => item.isNotEmpty);
         setState(() {
+          keep();
           row.domains = [
             ...current,
             ...added.where((item) => !current.contains(item)),
@@ -803,8 +850,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       }
 
       final others = [
-        for (final (other, item) in _dnsRows.indexed)
-          if (other != index && item.domains != null) other,
+        for (final (other, item) in placed.indexed)
+          if (other != index && !item.general) other,
       ];
       return Row(
         key: ValueKey('routing-dns:$index'),
@@ -826,7 +873,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           runSpacing: 4,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            Text(caption, key: ValueKey('routing-dns-caption:$index')),
+                            Text(
+                              caption,
+                              key: ValueKey('routing-dns-caption:$index'),
+                            ),
                             if (goes != null)
                               Wrap(
                                 spacing: 6,
@@ -846,9 +896,13 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         CupertinoIcons.arrow_up,
                         index == 0
                             ? null
-                            : () => setState(
-                                () => _dnsRows.insert(index - 1, _dnsRows.removeAt(index)),
-                              ),
+                            : () => setState(() {
+                                keep();
+                                _dnsRows.insert(
+                                  index - 1,
+                                  _dnsRows.removeAt(index),
+                                );
+                              }),
                       ),
                       action(
                         ValueKey('routing-dns-down:$index'),
@@ -856,21 +910,26 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         CupertinoIcons.arrow_down,
                         index == _dnsRows.length - 1
                             ? null
-                            : () => setState(
-                                () => _dnsRows.insert(index + 1, _dnsRows.removeAt(index)),
-                              ),
+                            : () => setState(() {
+                                keep();
+                                _dnsRows.insert(
+                                  index + 1,
+                                  _dnsRows.removeAt(index),
+                                );
+                              }),
                       ),
                       action(
                         ValueKey('routing-dns-remove:$index'),
                         lastGeneral
                             ? l10n.dnsKeepOneGeneral
-                            : row.lists.isNotEmpty
+                            : lists.isNotEmpty
                             ? l10n.dnsMoveListsFirst
                             : l10n.dnsRemoveResolver,
                         CupertinoIcons.xmark,
-                        lastGeneral || row.lists.isNotEmpty
+                        lastGeneral || lists.isNotEmpty
                             ? null
                             : () => setState(() {
+                                keep();
                                 _dnsRows.remove(row);
                                 _removed.addAll(row.controllers);
                               }),
@@ -935,14 +994,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
                     l10n.dnsOnlySomeSites,
                     help: lastGeneral
                         ? l10n.dnsKeepOneGeneral
-                        : row.lists.isNotEmpty
+                        : lists.isNotEmpty
                         ? l10n.dnsMoveListsFirst
                         : l10n.dnsOnlySomeSitesHelp,
                   ),
                   value: sites != null,
-                  onChanged: lastGeneral || row.lists.isNotEmpty
+                  onChanged: lastGeneral || lists.isNotEmpty
                       ? null
                       : (value) => setState(() {
+                          keep();
                           if (value) {
                             row.domains = row.stash;
                           } else {
@@ -952,7 +1012,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         }),
                 ),
                 if (sites != null) ...[
-                  if (sites.isNotEmpty || row.lists.isNotEmpty)
+                  if (sites.isNotEmpty || lists.isNotEmpty)
                     chips([
                       for (final site in sites)
                         switch (_labels[(RuleField.sites, site)]) {
@@ -961,21 +1021,28 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             label: view == null ? site : ruleViewLabel(view),
                             detail: view == null ? null : ruleViewSize(view),
                             tooltip: site,
-                            onRemove: () => setState(
-                              () => row.domains = [...sites]..remove(site),
+                            onRemove: () => setState(() {
+                              keep();
+                              row.domains = [...sites]..remove(site);
+                            }),
+                            removeKey: ValueKey(
+                              'routing-dns-remove:$index:$site',
                             ),
-                            removeKey: ValueKey('routing-dns-remove:$index:$site'),
                           ),
                         },
-                      for (final id in row.lists)
+                      for (final id in lists)
                         MenuAnchor(
                           menuChildren: [
                             for (final other in others)
                               MenuItemButton(
                                 key: ValueKey('routing-dns-list-to:$id:$other'),
                                 onPressed: () => setState(() {
+                                  keep();
                                   row.lists = [...row.lists]..remove(id);
-                                  _dnsRows[other].lists = [..._dnsRows[other].lists, id];
+                                  _dnsRows[other].lists = [
+                                    ..._dnsRows[other].lists,
+                                    id,
+                                  ];
                                 }),
                                 child: Text(l10n.dnsListAnsweredBy(other + 1)),
                               ),
@@ -1094,7 +1161,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             label: name,
                             tooltip: name,
                             onRemove: () => setState(() => system.remove(name)),
-                            removeKey: ValueKey('routing-dns-system-remove:$name'),
+                            removeKey: ValueKey(
+                              'routing-dns-system-remove:$name',
+                            ),
                           ),
                       ]),
                     adder(
@@ -1115,9 +1184,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
           key: const Key('routing-dns-add-resolver'),
           onPressed: _dnsRows.length >= maxDnsLookups
               ? null
-              : () => setState(
-                  () => _dnsRows.add(_DnsRow(DnsLookupRow(type: 'DoU'))),
-                ),
+              : () => setState(() {
+                  keep();
+                  _dnsRows.add(_DnsRow(DnsLookupRow(type: 'DoU')));
+                }),
           child: Text(l10n.dnsAddResolver),
         ),
         MenuItemButton(
@@ -1167,7 +1237,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
               if (index > 0) const Divider(height: 24),
               KeyedSubtree(key: ObjectKey(row), child: resolver(index, row)),
             ],
-            if (dnsLists.isNotEmpty && !_dnsRows.any((row) => row.domains != null))
+            if (dnsLists.isNotEmpty && placed.every((row) => row.general))
               Padding(
                 padding: const EdgeInsets.only(top: 8),
                 child: Text(
@@ -1177,7 +1247,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
                 ),
               ),
             const SizedBox(height: 8),
-            Align(alignment: AlignmentDirectional.centerStart, child: addLookup),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: addLookup,
+            ),
           ],
         ),
         _Section(
@@ -1210,7 +1283,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         child: TextField(
                           key: ValueKey('routing-host:$index'),
                           controller: row.host,
-                          decoration: InputDecoration(hintText: l10n.dnsHostNameHint),
+                          decoration: InputDecoration(
+                            hintText: l10n.dnsHostNameHint,
+                          ),
                         ),
                       ),
                     ),
@@ -1516,7 +1591,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final overview = unreadable ? null : _overview.value;
     final changes = describeChanges(_baseline, draft, _ruleNameOf);
     // What Save would write, whether or not the change list names it.
-    widget.draft?.dirty = changes.isNotEmpty || !_sameJson(draft, _baseline) || _pendingAdds.isNotEmpty;
+    widget.draft?.dirty =
+        changes.isNotEmpty ||
+        !_sameJson(draft, _baseline) ||
+        _pendingAdds.isNotEmpty;
     final side = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

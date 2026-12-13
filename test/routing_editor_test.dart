@@ -880,6 +880,40 @@ void main() {
       expect(result['DomesticDNSDomains'], ['domain:corp.example']);
     });
 
+    testWidgets('a pair without DomesticDNSDomains keeps giving the second resolver the DNS lists', (tester) async {
+      Map<String, Object?> listed() => profile()
+        ..['ManagedSources'] = [
+          {'id': 'corp', 'url': 'https://lists.example/corp.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+        ];
+      String? saved;
+      await openEditor(tester, listed(), (result) => saved = result);
+      await section(tester, 'DNS');
+      // As the decoder reads it: the second answers the list's sites only.
+      expect(find.byKey(const ValueKey('routing-dns-list:1:corp')), findsOneWidget);
+      expect(tester.widget<ElarniSwitchTile>(find.byKey(const ValueKey('routing-dns-explicit:1'))).onChanged, isNull);
+      // A third resolver keeps the list where it was.
+      await addLookup(tester, 'routing-dns-add-resolver');
+      await type(tester, 'routing-dns-ip:2', '9.9.9.9');
+      final third = await save(tester, () => saved);
+      expect(((third['DnsLookups'] as Map)['Resolvers'] as List)[1], {
+        'Type': 'DoU',
+        'IP': '8.8.8.8',
+        'Domains': <String>[],
+        'Lists': ['corp'],
+      });
+
+      // The list removed under Advanced: the second answers every other site again, saved as it was.
+      saved = null;
+      await openEditor(tester, listed(), (result) => saved = result);
+      await section(tester, 'Advanced');
+      await tapShown(tester, find.byKey(const ValueKey('routing-source-remove:0')));
+      await section(tester, 'DNS');
+      expect(find.text('Used when the first fails or takes over 2 s'), findsOneWidget);
+      final removed = await save(tester, () => saved);
+      expect(removed.containsKey('DnsLookups'), isFalse);
+      expect(removed.containsKey('DomesticDNSDomains'), isFalse);
+    });
+
     testWidgets('a "*." fixed address saves as typed', (tester) async {
       String? saved;
       await openEditor(tester, profile(), (result) => saved = result);
