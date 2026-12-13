@@ -71,6 +71,10 @@ pub struct ProfileResolver {
     pub kind: DnsType,
     pub address: String,
     pub bootstrap_ips: Vec<String>,
+    /// Its own sites; None when it is asked for every name in turn.
+    pub domains: Option<Vec<String>>,
+    /// The links of the downloaded DNS lists whose sites it answers too.
+    pub lists: Vec<String>,
 }
 
 /// A routing profile as the explanations read it.
@@ -81,16 +85,14 @@ pub struct RoutingRules {
     /// The downloaded lists that route sites, in the profile's order: the core checks them
     /// after every rule of [groups] (merge_managed_routing).
     pub managed: Vec<ManagedList>,
-    /// The downloaded lists that give the second resolver its sites.
-    pub dns_lists: Vec<String>,
     /// Whether a connection no rule takes goes to the server.
     pub proxy_fallback: bool,
-    /// The resolvers in the order they are asked: remote, then domestic.
+    /// The resolvers in the order the core has them (remote, then domestic, or as listed).
     pub resolvers: Vec<ProfileResolver>,
-    /// The sites the second resolver answers; None when it answers none of its own and is
-    /// asked after the first one.
-    pub direct_dns_domains: Option<Vec<String>>,
-    /// Fixed addresses by name, as the compiler writes them (lowercase names, sorted).
+    /// The names the network's own resolver is asked for first, as the profile writes them.
+    pub system_names: Vec<String>,
+    /// Fixed addresses by name, as the compiler writes them (canonical names, "*." wildcards,
+    /// rule keys in lower case; sorted).
     pub hosts: Vec<(String, String)>,
     pub fake_dns: bool,
     pub domain_strategy: DomainStrategy,
@@ -123,10 +125,9 @@ impl RoutingRules {
         Self {
             groups: Vec::new(),
             managed: Vec::new(),
-            dns_lists: Vec::new(),
             proxy_fallback: true,
             resolvers: Vec::new(),
-            direct_dns_domains: None,
+            system_names: Vec::new(),
             hosts: Vec::new(),
             fake_dns: false,
             domain_strategy: DomainStrategy::IPIfNonMatch,
@@ -151,13 +152,9 @@ impl RoutingRules {
             });
         }
         let mut managed = Vec::new();
-        let mut dns_lists = Vec::new();
         for source in &profile.managed_sources {
             let action = match source.destination {
-                ManagedDestination::Dns => {
-                    dns_lists.push(source.url.clone());
-                    continue;
-                }
+                ManagedDestination::Dns => continue,
                 ManagedDestination::Block => RuleAction::Block,
                 ManagedDestination::Direct => RuleAction::Direct,
                 ManagedDestination::Proxy => RuleAction::Proxy,
@@ -167,30 +164,17 @@ impl RoutingRules {
                 url: source.url.clone(),
             });
         }
-        let resolvers = model
-            .dns_policy
-            .as_ref()
-            .map(|policy| {
-                [
-                    (profile.remote_dns_type, &policy.remote),
-                    (profile.domestic_dns_type, &policy.domestic),
-                ]
-                .into_iter()
-                .map(|(kind, resolver)| ProfileResolver {
-                    kind,
-                    address: resolver.address.clone(),
-                    bootstrap_ips: resolver.bootstrap_ips.clone(),
-                })
-                .collect()
-            })
-            .unwrap_or_default();
+        let resolvers = Self::read_resolvers(profile, model);
         Self {
             groups,
             managed,
-            dns_lists,
             proxy_fallback: profile.global_proxy,
             resolvers,
-            direct_dns_domains: profile.domestic_dns_domains.clone(),
+            system_names: profile
+                .dns_lookups
+                .as_ref()
+                .and_then(|lookups| lookups.system_domains.clone())
+                .unwrap_or_default(),
             hosts: model
                 .static_hosts
                 .iter()
@@ -203,6 +187,62 @@ impl RoutingRules {
             fake_dns: profile.fake_dns,
             domain_strategy: profile.domain_strategy,
         }
+    }
+}
+
+impl RoutingRules {
+    /// The resolvers as the compiler asks them, each with its sites and DNS lists: a list goes to
+    /// the resolver that names it, else (as merge_managed_routing has it) to the first with
+    /// sites of its own, the domestic resolver of a profile without a list of resolvers.
+    fn read_resolvers(profile: &HappRoutingProfile, model: &RouteModel) -> Vec<ProfileResolver> {
+        let Some(policy) = model.dns_policy.as_ref() else {
+            return Vec::new();
+        };
+        let dns_sources: Vec<_> = profile
+            .managed_sources
+            .iter()
+            .filter(|source| source.destination == ManagedDestination::Dns)
+            .collect();
+        let kinds: Vec<DnsType> = match &profile.dns_lookups {
+            Some(lookups) => lookups.resolvers.iter().map(|row| row.kind).collect(),
+            None => vec![profile.remote_dns_type, profile.domestic_dns_type],
+        };
+        let mut resolvers: Vec<ProfileResolver> = policy
+            .ordered()
+            .into_iter()
+            .zip(kinds)
+            .map(|(lookup, kind)| ProfileResolver {
+                kind,
+                address: lookup.address,
+                bootstrap_ips: lookup.bootstrap_ips,
+                domains: lookup.domains,
+                lists: dns_sources
+                    .iter()
+                    .filter(|source| lookup.lists.contains(&source.id))
+                    .map(|source| source.url.clone())
+                    .collect(),
+            })
+            .collect();
+        let named: HashSet<&str> = policy
+            .lookups
+            .iter()
+            .flat_map(|lookup| lookup.lists.iter().map(String::as_str))
+            .collect();
+        let home = if policy.lookups.is_empty() {
+            Some(1)
+        } else {
+            resolvers
+                .iter()
+                .position(|resolver| resolver.domains.is_some())
+        };
+        if let Some(home) = home.filter(|home| *home < resolvers.len()) {
+            for source in &dns_sources {
+                if !named.contains(source.id.as_str()) {
+                    resolvers[home].lists.push(source.url.clone());
+                }
+            }
+        }
+        resolvers
     }
 }
 
@@ -1893,8 +1933,17 @@ pub fn outside_vpn(address: IpAddr, routes: &NetworkRoutes) -> bool {
     !all && !routes.included.iter().any(holds)
 }
 
+/// The index of the resolver the compiler asks first for the names no resolver has as its own
+/// (compile_owned_config's primary): the first without sites of its own.
+pub fn primary_resolver(rules: &RoutingRules) -> Option<usize> {
+    rules
+        .resolvers
+        .iter()
+        .position(|resolver| resolver.domains.is_none())
+}
+
 /// Where the lookups of the resolver at [index] of [rules] go, as the compiler routes them
-/// (compile_owned_config): a first resolver asked over UDP takes the server when the server
+/// (compile_owned_config): the primary resolver asked over UDP takes the server when the server
 /// carries UDP, and a DoH resolver named by its host always takes it (forced); one at an address
 /// follows the rules, as Xray dials it at that address and no site rule takes an address. None
 /// while that cannot be told.
@@ -1908,7 +1957,7 @@ pub fn resolver_route(
     let udp = resolver.kind == DnsType::DoU;
     let host = resolver_host(resolver);
     let address = host.parse::<IpAddr>();
-    if udp && index == 0 && server_carries_udp {
+    if udp && Some(index) == primary_resolver(rules) && server_carries_udp {
         return (Some(RuleAction::Proxy), true);
     }
     if !udp && address.is_err() && !host.is_empty() {
@@ -2021,12 +2070,10 @@ pub struct GroupView {
     pub rules: Vec<RuleView>,
 }
 
-/// A resolver in the order the core asks them.
+/// A resolver in the order the core has them.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolverView {
-    /// "remote" (asked first) or "domestic".
-    pub role: &'static str,
     /// "DoH" or "DoU" (plain DNS over UDP).
     #[serde(rename = "type")]
     pub kind: DnsType,
@@ -2039,35 +2086,43 @@ pub struct ResolverView {
     pub route: Option<RuleAction>,
     /// Whether the compiler sends them through the server whatever the rules say.
     pub forced: bool,
+    /// Which names it is asked for.
+    pub answers: ResolverAnswers,
+    /// Its site rules, each as a group shows a rule.
+    pub sites: Vec<RuleView>,
+    /// Its downloaded DNS lists' links.
+    pub lists: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum SecondAnswers {
-    /// It answers what the first fails or does not answer in 2 s.
-    Fallback,
-    /// It answers its own sites (`sites`, `lists`) only.
+pub enum ResolverAnswers {
+    /// Every name no resolver has as its own, in turn: the next one is asked when it fails or
+    /// does not answer in time (2 s for the first).
+    All,
+    /// Its own sites (`sites`, `lists`) only; no later resolver is asked for them.
     Sites,
-    /// Its site list is set but empty: it is asked for no site.
+    /// Its site list is set but empty: it is asked for no name.
     None,
 }
 
-/// What the second resolver answers.
+/// The names the network's own resolver is asked for before the resolvers (System DNS).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SecondView {
-    pub answers: SecondAnswers,
-    /// Its site rules (DomesticDNSDomains), each as a group shows a rule.
-    pub sites: Vec<RuleView>,
-    /// Its downloaded lists' links.
-    pub lists: Vec<String>,
+pub struct SystemView {
+    /// As the profile writes them.
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostView {
+    /// A name, "*." and a suffix, or a rule key.
     pub name: String,
     pub address: String,
+    /// A "*." name: it answers the names under its suffix that no exact name or longer
+    /// wildcard answers.
+    pub wildcard: bool,
 }
 
 /// The profile's DNS.
@@ -2075,9 +2130,9 @@ pub struct HostView {
 #[serde(rename_all = "camelCase")]
 pub struct DnsView {
     pub resolvers: Vec<ResolverView>,
-    /// Null with fewer than two resolvers.
-    pub second: Option<SecondView>,
-    /// Fixed addresses (DnsHosts), lowercase names sorted.
+    /// Null when the network's resolver is asked for no name.
+    pub system: Option<SystemView>,
+    /// Fixed addresses (DnsHosts), names sorted.
     pub hosts: Vec<HostView>,
     pub fake_dns: bool,
 }
@@ -2176,38 +2231,33 @@ pub fn overview(
         .map(|(index, resolver)| {
             let (route, forced) =
                 resolver_route(rules, index, resolver, server_carries_udp, &lookup);
+            let sites: Vec<RuleView> = resolver
+                .domains
+                .iter()
+                .flatten()
+                .map(|text| rule_view(text, RuleField::Sites, lists))
+                .collect();
+            let answers = if !sites.is_empty() || !resolver.lists.is_empty() {
+                ResolverAnswers::Sites
+            } else if resolver.domains.is_none() {
+                ResolverAnswers::All
+            } else {
+                // A site list set but empty leaves it no site, and the core skips it as a
+                // fallback too (skipFallback).
+                ResolverAnswers::None
+            };
             ResolverView {
-                role: if index == 0 { "remote" } else { "domestic" },
                 kind: resolver.kind,
                 address: resolver.address.clone(),
                 host: resolver_host(resolver),
                 route,
                 forced,
+                answers,
+                sites,
+                lists: resolver.lists.clone(),
             }
         })
         .collect();
-    let second = (rules.resolvers.len() > 1).then(|| {
-        let sites: Vec<RuleView> = rules
-            .direct_dns_domains
-            .iter()
-            .flatten()
-            .map(|text| rule_view(text, RuleField::Sites, lists))
-            .collect();
-        let answers = if !sites.is_empty() || !rules.dns_lists.is_empty() {
-            SecondAnswers::Sites
-        } else if rules.direct_dns_domains.is_none() {
-            SecondAnswers::Fallback
-        } else {
-            // A site list set but empty leaves it no site, and the core skips it as a
-            // fallback too (skipFallback).
-            SecondAnswers::None
-        };
-        SecondView {
-            answers,
-            sites,
-            lists: rules.dns_lists.clone(),
-        }
-    });
     OverviewResponse {
         groups,
         managed: rules.managed.clone(),
@@ -2221,13 +2271,16 @@ pub fn overview(
             .then_some(rules.domain_strategy),
         dns: DnsView {
             resolvers,
-            second,
+            system: (!rules.system_names.is_empty()).then(|| SystemView {
+                names: rules.system_names.clone(),
+            }),
             hosts: rules
                 .hosts
                 .iter()
                 .map(|(name, address)| HostView {
                     name: name.clone(),
                     address: address.clone(),
+                    wildcard: name.starts_with("*."),
                 })
                 .collect(),
             fake_dns: rules.fake_dns,
@@ -2308,6 +2361,132 @@ pub struct CheckResponse {
     pub note: Option<CheckNote>,
     /// True when an earlier unread rule/list or a resolved-address check could change [action].
     pub uncertain: bool,
+    /// How the profile's DNS answers a name, told apart from where its connection goes; null for
+    /// an address, which no lookup precedes.
+    pub dns: Option<DnsCheckView>,
+}
+
+/// How the DNS answers a name, without asking anyone.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsCheckView {
+    /// The fixed address that answers it (an exact name before the longest "*." wildcard): no
+    /// lookup leaves the device and nothing below is asked.
+    pub fixed: Option<HostView>,
+    /// The System DNS name that covers it: the network's own resolver is asked first, and the
+    /// resolvers only when it has no answer; they then see the name.
+    pub system: Option<String>,
+    /// Fake DNS gives apps an address of its own before any resolver is asked.
+    pub fake: bool,
+    /// The resolvers asked when nothing above answers, by their index in the overview's list, in
+    /// order.
+    pub resolvers: Vec<usize>,
+    /// A list the check cannot read (or a downloaded DNS list) could change [resolvers].
+    pub uncertain: bool,
+}
+
+/// How [rules] answer a lookup of [name] (lower case, punycode).
+pub fn dns_check(rules: &RoutingRules, name: &str, entries: Lookup) -> DnsCheckView {
+    use crate::dns_names::{DnsName, parse_dns_name, winning};
+    let host = |(key, address): &(String, String)| HostView {
+        name: key.clone(),
+        address: address.clone(),
+        wildcard: key.starts_with("*."),
+    };
+    let named: Vec<(DnsName, &(String, String))> = rules
+        .hosts
+        .iter()
+        .filter_map(|entry| {
+            let key = entry.0.strip_prefix("full:").unwrap_or(&entry.0);
+            if entry.0.starts_with("full:") || !crate::dns_names::has_rule_prefix(&entry.0) {
+                parse_dns_name(key).map(|name| (name, entry))
+            } else {
+                None
+            }
+        })
+        .collect();
+    // As the core does: an exact name, then the longest wildcard, then Xray's own rule keys.
+    let fixed = winning(named.iter().map(|(name, entry)| (name, *entry)), name)
+        .map(|(_, entry)| host(entry))
+        .or_else(|| {
+            rules
+                .hosts
+                .iter()
+                .filter(|(key, _)| {
+                    crate::dns_names::has_rule_prefix(key) && !key.starts_with("full:")
+                })
+                .find(|(key, _)| site_matches(key, name, entries) == Some(true))
+                .map(host)
+        });
+    if fixed.is_some() {
+        return DnsCheckView {
+            fixed,
+            system: None,
+            fake: false,
+            resolvers: Vec::new(),
+            uncertain: false,
+        };
+    }
+    let system = rules
+        .system_names
+        .iter()
+        .find(|text| parse_dns_name(text).is_some_and(|parsed| parsed.matches(name)))
+        .cloned();
+    let mut uncertain = false;
+    let mut matched = Vec::new();
+    for (index, resolver) in rules.resolvers.iter().enumerate() {
+        let Some(domains) = &resolver.domains else {
+            if !resolver.lists.is_empty() {
+                uncertain = true;
+            }
+            continue;
+        };
+        let mut hit = false;
+        for rule in domains {
+            match site_matches(rule, name, entries) {
+                Some(true) => hit = true,
+                None => uncertain = true,
+                Some(false) => {}
+            }
+        }
+        if hit {
+            matched.push(index);
+        } else if !resolver.lists.is_empty() {
+            uncertain = true;
+        }
+    }
+    let primary = primary_resolver(rules);
+    let real_name = rules.fake_dns
+        && crate::compiler::FAKE_DNS_REAL_NAMES
+            .iter()
+            .any(|rule| site_matches(rule, name, entries) == Some(true));
+    let (resolvers, fake) = if real_name {
+        let mut order = matched;
+        if let Some(primary) = primary.filter(|primary| !order.contains(primary)) {
+            order.push(primary);
+        }
+        (order, false)
+    } else if !matched.is_empty() {
+        (matched, false)
+    } else {
+        (
+            rules
+                .resolvers
+                .iter()
+                .enumerate()
+                .filter(|(_, resolver)| resolver.domains.is_none() && resolver.lists.is_empty())
+                .map(|(index, _)| index)
+                .collect(),
+            rules.fake_dns,
+        )
+    };
+    DnsCheckView {
+        fixed: None,
+        system,
+        fake,
+        resolvers,
+        uncertain,
+    }
 }
 
 /// The check of [target] under [rules] with [lists].
@@ -2326,6 +2505,7 @@ pub fn check(
         unchecked: Vec::new(),
         note: None,
         uncertain: false,
+        dns: None,
     };
     let Some(target) = check_target(target) else {
         return empty(None, false);
@@ -2337,6 +2517,10 @@ pub fn check(
     }
     let lookup = |kind: ListKind, code: &str| lists.lookup(kind, code);
     let check = check_target_route(&target, rules, &lookup);
+    let dns = match &target {
+        Target::Name(name) => Some(dns_check(rules, name, &lookup)),
+        Target::Address(_) => None,
+    };
     CheckResponse {
         target: Some(target),
         outside_vpn: false,
@@ -2346,6 +2530,7 @@ pub fn check(
         unchecked: check.unchecked,
         note: check.note,
         uncertain: check.uncertain,
+        dns,
     }
 }
 

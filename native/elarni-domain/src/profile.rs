@@ -575,6 +575,10 @@ fn is_system_dns_address(address: &str) -> bool {
 
 fn without_system_resolver(dns: &Value) -> Value {
     let mut dns = dns.clone();
+    // Only the user's own routing profile asks the network's resolver first (System DNS).
+    if let Some(dns) = dns.as_object_mut() {
+        dns.remove("systemLookup");
+    }
     if let Some(servers) = dns.get_mut("servers").and_then(Value::as_array_mut) {
         servers.retain(|server| {
             !server

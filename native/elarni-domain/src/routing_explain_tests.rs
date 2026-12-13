@@ -19,10 +19,10 @@ use crate::geodata::{
 use crate::geodata_tests::{TempDir, cidr, domain, file, ip, networks_file, site, sites_file};
 use crate::routing::DomainStrategy;
 use crate::routing_explain::{
-    CheckNote, ListState, NetworkRoutes, Overlap, ProfileLists, RoutingRules, RuleAction,
-    RuleField, RuleGroup, RuleHit, RuleLabel, RuleMeaning, SecondAnswers, Target, check,
-    check_route, check_target, describe_rule, find_overlaps, is_inverted_rule, is_plain_rule,
-    list_items, overview, rule_label,
+    CheckNote, ListState, NetworkRoutes, Overlap, ProfileLists, ResolverAnswers, RoutingRules,
+    RuleAction, RuleField, RuleGroup, RuleHit, RuleLabel, RuleMeaning, Target, check, check_route,
+    check_target, describe_rule, find_overlaps, is_inverted_rule, is_plain_rule, list_items,
+    overview, rule_label,
 };
 
 use RuleAction::{Block, Direct, Proxy};
@@ -984,7 +984,6 @@ fn rule_groups_run_in_the_profile_order_each_list_by_name() {
     // the rules: 8.8.8.8 is in no list, 77.88.8.8 is in geoip:direct.
     let dns = &shown.dns;
     assert_eq!(dns.resolvers[0].host, "8.8.8.8");
-    assert_eq!(dns.resolvers[0].role, "remote");
     assert_eq!(
         (dns.resolvers[0].route, dns.resolvers[0].forced),
         (Some(Proxy), false)
@@ -994,10 +993,9 @@ fn rule_groups_run_in_the_profile_order_each_list_by_name() {
         (dns.resolvers[1].route, dns.resolvers[1].forced),
         (Some(Direct), false)
     );
-    assert_eq!(
-        dns.second.as_ref().unwrap().answers,
-        SecondAnswers::Fallback
-    );
+    assert_eq!(dns.resolvers[0].answers, ResolverAnswers::All);
+    assert_eq!(dns.resolvers[1].answers, ResolverAnswers::All);
+    assert_eq!(dns.system, None);
     assert_eq!(dns.hosts.len(), 1);
     assert_eq!(
         (dns.hosts[0].name.as_str(), dns.hosts[0].address.as_str()),
@@ -1062,8 +1060,8 @@ fn the_dns_card_says_where_each_resolvers_lookups_go() {
     assert_eq!(shown.dns.resolvers[0].host, "dns.google");
     assert_eq!(routes(&shown), [(Some(Proxy), true), (Some(Direct), false)]);
     // The second answers its own names instead of standing in for the first.
-    let second = shown.dns.second.as_ref().unwrap();
-    assert_eq!(second.answers, SecondAnswers::Sites);
+    let second = &shown.dns.resolvers[1];
+    assert_eq!(second.answers, ResolverAnswers::Sites);
     assert_eq!(second.sites[0].label, RuleLabel::Tld("ru".to_owned()));
     // A site list set but empty leaves the second no site at all.
     let shown = show(
@@ -1076,10 +1074,7 @@ fn the_dns_card_says_where_each_resolvers_lookups_go() {
         }),
         true,
     );
-    assert_eq!(
-        shown.dns.second.as_ref().unwrap().answers,
-        SecondAnswers::None
-    );
+    assert_eq!(shown.dns.resolvers[1].answers, ResolverAnswers::None);
     assert!(!shown.dns.fake_dns);
     // Without network rules, how names meet them is not said.
     assert_eq!(shown.network_note, Some(DomainStrategy::IPIfNonMatch));
@@ -1100,8 +1095,8 @@ fn a_dns_list_or_an_unread_list_leaves_the_route_untold_or_gives_sites() {
         }]}),
     );
     let shown = overview(&rules(&profile), &editor_lists(), true);
-    let second = shown.dns.second.as_ref().unwrap();
-    assert_eq!(second.answers, SecondAnswers::Sites);
+    let second = &shown.dns.resolvers[1];
+    assert_eq!(second.answers, ResolverAnswers::Sites);
     assert_eq!(second.lists, ["https://lists.example/dns.txt"]);
     assert!(shown.managed.is_empty());
     // A resolver whose address an unread list may hold has no route yet.
@@ -1679,26 +1674,19 @@ fn the_dns_tab_says_where_each_resolvers_lookups_go() {
         .map(|resolver| resolver.route)
         .collect();
     assert_eq!(routes, [Some(Proxy), Some(Direct)]);
-    assert_eq!(
-        shown.dns.second.as_ref().unwrap().answers,
-        SecondAnswers::Fallback
-    );
+    assert_eq!(shown.dns.resolvers[1].answers, ResolverAnswers::All);
     // With no site yet, the core never asks it.
     let empty = with(&profile, json!({"DomesticDNSDomains": []}));
     assert_eq!(
-        overview(&rules(&empty), &lists, true)
-            .dns
-            .second
-            .unwrap()
-            .answers,
-        SecondAnswers::None
+        overview(&rules(&empty), &lists, true).dns.resolvers[1].answers,
+        ResolverAnswers::None
     );
     let some = with(
         &profile,
         json!({"DomesticDNSDomains": ["domain:ru", "geosite:whitelist"]}),
     );
-    let second = overview(&rules(&some), &lists, true).dns.second.unwrap();
-    assert_eq!(second.answers, SecondAnswers::Sites);
+    let second = overview(&rules(&some), &lists, true).dns.resolvers[1].clone();
+    assert_eq!(second.answers, ResolverAnswers::Sites);
     assert_eq!(second.sites[0].label, RuleLabel::Tld("ru".to_owned()));
     assert_eq!(second.sites[1].list.as_ref().unwrap().count, Some(465));
 }
@@ -1754,14 +1742,14 @@ fn prefixes_are_read_as_the_core_reads_them() {
 
 // The JSON operations.
 
-struct Handle(*mut crate::ffi::ElarniHandle);
+pub(crate) struct Handle(*mut crate::ffi::ElarniHandle);
 
 impl Handle {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(elarni_handle_new())
     }
 
-    fn call(&self, operation: &str, payload: Value) -> (ElarniStatus, Value) {
+    pub(crate) fn call(&self, operation: &str, payload: Value) -> (ElarniStatus, Value) {
         let request =
             json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
         let mut output = ElarniBuffer::default();
@@ -1843,15 +1831,16 @@ fn ffi_routing_overview_reports_groups_dns_and_overlaps() {
     assert_eq!(response["domainStrategy"], "IPIfNonMatch");
     assert_eq!(response["networkNote"], "IPIfNonMatch");
     let dns = &response["dns"];
-    assert_eq!(dns["resolvers"][0]["role"], "remote");
     assert_eq!(dns["resolvers"][0]["type"], "DoH");
     assert_eq!(dns["resolvers"][0]["host"], "cloudflare-dns.com");
     assert_eq!(dns["resolvers"][0]["route"], "proxy");
     assert_eq!(dns["resolvers"][0]["forced"], true);
-    assert_eq!(dns["second"]["answers"], "fallback");
+    assert_eq!(dns["resolvers"][0]["answers"], "all");
+    assert_eq!(dns["resolvers"][1]["answers"], "all");
+    assert_eq!(dns["system"], Value::Null);
     assert_eq!(
         dns["hosts"],
-        json!([{"name": "router.lan", "address": "192.168.1.1"}])
+        json!([{"name": "router.lan", "address": "192.168.1.1", "wildcard": false}])
     );
     assert_eq!(dns["fakeDns"], false);
     // youtube.ru goes Direct first; www.google.cn goes Block first; 203.0.113.0/25 is in
@@ -1921,6 +1910,7 @@ fn ffi_routing_check_says_where_a_target_goes() {
             "unchecked": [],
             "note": null,
             "uncertain": false,
+            "dns": {"fixed": null, "system": null, "fake": false, "resolvers": [0, 1], "uncertain": false},
         })
     );
     // Unread files leave list rules unchecked; a name no rule takes may be in a downloaded list.

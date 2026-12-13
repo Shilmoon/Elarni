@@ -67,13 +67,16 @@ fn outbound(protocol: &str) -> Value {
     }
 }
 
-/// The legacy cases: (name, profile, managed lists, outbound protocol).
-fn cases() -> Vec<(
+/// A legacy case: name, profile, managed lists and outbound protocol.
+type Case = (
     &'static str,
     Value,
     Vec<(&'static str, &'static [&'static str])>,
     &'static str,
-)> {
+);
+
+/// The legacy cases.
+fn cases() -> Vec<Case> {
     let source = |destination: &str| {
         json!([{"id": "list-a", "url": "https://lists.example/a.txt", "destination": destination,
             "matchMode": "subdomains"}])

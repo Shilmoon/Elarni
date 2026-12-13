@@ -136,7 +136,21 @@ pub fn merge_managed_routing(
                     .dns_policy
                     .as_mut()
                     .ok_or(RoutingError::InvalidField("DNS"))?;
-                let existing = policy.domestic_domains.get_or_insert_with(Vec::new);
+                let existing = if policy.lookups.is_empty() {
+                    policy.domestic_domains.get_or_insert_with(Vec::new)
+                } else {
+                    // The resolver that names the list, else the first with sites of its own: a
+                    // moved resolver keeps its lists.
+                    let Some(row) = policy
+                        .lookups
+                        .iter()
+                        .position(|row| row.lists.contains(&source.id))
+                        .or_else(|| policy.lookups.iter().position(|row| row.domains.is_some()))
+                    else {
+                        continue;
+                    };
+                    policy.lookups[row].domains.get_or_insert_with(Vec::new)
+                };
                 existing.extend(domains);
                 *existing = deduplicate(existing);
                 continue;
@@ -160,11 +174,15 @@ pub fn validate_effective_targets(routes: &RouteModel) -> Result<(), RoutingErro
         .iter()
         .map(|rule| rule.domains.len() + rule.ips.len())
         .sum::<usize>()
-        + routes
-            .dns_policy
-            .as_ref()
-            .and_then(|policy| policy.domestic_domains.as_ref())
-            .map_or(0, Vec::len);
+        + routes.dns_policy.as_ref().map_or(0, |policy| {
+            policy.domestic_domains.as_ref().map_or(0, Vec::len)
+                + policy
+                    .lookups
+                    .iter()
+                    .map(|row| row.domains.as_ref().map_or(0, Vec::len))
+                    .sum::<usize>()
+                + policy.system_domains.len()
+        });
     if count > MAX_ROUTING_TARGETS
         || routes.rules.len() > 128
         || encoded_len(routes)? > 8 * 1024 * 1024
@@ -195,6 +213,50 @@ fn encoded_len(routes: &RouteModel) -> Result<usize, RoutingError> {
 pub enum DnsType {
     DoH,
     DoU,
+}
+
+/// The version of `DnsLookups` this reader understands; another is refused, not guessed at.
+pub const DNS_LOOKUPS_VERSION: u32 = 1;
+/// The most resolvers a profile lists, as the compiler takes them.
+pub const MAX_DNS_LOOKUPS: usize = 4;
+/// The most names the network's resolver is asked for first.
+pub const MAX_SYSTEM_DNS_NAMES: usize = 1_024;
+
+/// A profile's resolvers in the order they are asked, and the names asked of the network first.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsLookups {
+    #[serde(rename = "Version")]
+    pub version: u32,
+    #[serde(rename = "Resolvers")]
+    pub resolvers: Vec<DnsLookupRow>,
+    /// Exact names and "*." wildcards that the network's own resolver is asked for before the
+    /// resolvers; absent when none is. Only the user turns it on: an import leaves it out.
+    #[serde(
+        rename = "SystemDomains",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub system_domains: Option<Vec<String>>,
+}
+
+/// One resolver: DoH at its URL (with a bootstrap IP or none), or plain DNS at its IP. Without
+/// `Domains` it is asked for every name in turn; with them (also none) only for its sites and
+/// those of its downloaded DNS lists (`Lists`, ManagedSources ids), and no later one is asked
+/// for those.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsLookupRow {
+    #[serde(rename = "Type")]
+    pub kind: DnsType,
+    #[serde(rename = "Url", default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(rename = "IP", default, skip_serializing_if = "String::is_empty")]
+    pub ip: String,
+    #[serde(rename = "Domains", default, skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+    #[serde(rename = "Lists", default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -294,6 +356,15 @@ pub struct HappRoutingProfile {
         skip_serializing_if = "Option::is_none"
     )]
     pub domestic_dns_domains: Option<Vec<String>>,
+    /// The resolvers as an ordered list, and the names asked of the network first; when present
+    /// it replaces the Remote and Domestic fields, which then only hold a resolver for apps that
+    /// do not read it.
+    #[serde(
+        rename = "DnsLookups",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dns_lookups: Option<DnsLookups>,
     #[serde(rename = "Geoipurl", alias = "GeoipUrl", default)]
     pub geoip_url: String,
     #[serde(rename = "Geositeurl", alias = "GeositeUrl", default)]
@@ -443,6 +514,33 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
     })
 }
 
+/// [import] without the names asked of the network's own resolver
+/// ([HappRoutingProfile::without_system_dns]), its route model compiled again without them.
+pub fn without_system_dns(import: RoutingImport) -> Result<RoutingImport, RoutingError> {
+    match import {
+        RoutingImport::Add {
+            activate,
+            mut profile,
+            route_model,
+        } => {
+            if !profile.without_system_dns() {
+                return Ok(RoutingImport::Add {
+                    activate,
+                    profile,
+                    route_model,
+                });
+            }
+            let route_model = profile.to_route_model()?;
+            Ok(RoutingImport::Add {
+                activate,
+                profile,
+                route_model,
+            })
+        }
+        RoutingImport::Off => Ok(RoutingImport::Off),
+    }
+}
+
 /// Rewrites the profile's fixed-choice values to the spelling this client stores. Happ's default
 /// profile "fills in missing or incorrect parameters", and other clients and builders write the
 /// same choices in another letter case (`BLOCK_DIRECT_PROXY`, `doh`, `udp`). A DNS type this
@@ -549,16 +647,6 @@ impl HappRoutingProfile {
             }
         }
 
-        let remote_ip = preferred_ip(&self.remote_dns_ip, &self.legacy_remote_dns);
-        let domestic_ip = preferred_ip(&self.domestic_dns_ip, &self.legacy_domestic_dns);
-        let dns_servers = vec![
-            dns_server(self.remote_dns_type, &self.remote_dns_domain, remote_ip),
-            dns_server(
-                self.domestic_dns_type,
-                &self.domestic_dns_domain,
-                domestic_ip,
-            ),
-        ];
         let resolver = |address: &String, ip: &str, kind: DnsType| crate::model::DnsResolver {
             address: address.clone(),
             bootstrap_ips: if kind == DnsType::DoH && !ip.is_empty() {
@@ -567,22 +655,74 @@ impl HappRoutingProfile {
                 vec![]
             },
         };
-        let dns_policy = Some(crate::model::DnsPolicy {
-            remote: resolver(&dns_servers[0], remote_ip, self.remote_dns_type),
-            domestic: resolver(&dns_servers[1], domestic_ip, self.domestic_dns_type),
-            domestic_domains: self.domestic_dns_domains.as_ref().map(|domains| {
-                deduplicate(
-                    &domains
+        let sites = |domains: &Vec<String>| {
+            deduplicate(
+                &domains
+                    .iter()
+                    .map(|site| punycode_site(site))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (dns_servers, dns_policy) = if let Some(lookups) = &self.dns_lookups {
+            let rows: Vec<crate::model::DnsLookup> = lookups
+                .resolvers
+                .iter()
+                .map(|row| {
+                    let address = dns_server(row.kind, &row.url, &row.ip);
+                    let resolved = resolver(&address, &row.ip, row.kind);
+                    crate::model::DnsLookup {
+                        address,
+                        bootstrap_ips: resolved.bootstrap_ips,
+                        domains: row.domains.as_ref().map(sites),
+                        lists: row.lists.clone(),
+                    }
+                })
+                .collect();
+            let first = |row: &crate::model::DnsLookup| crate::model::DnsResolver {
+                address: row.address.clone(),
+                bootstrap_ips: row.bootstrap_ips.clone(),
+            };
+            (
+                rows.iter().map(|row| row.address.clone()).collect(),
+                crate::model::DnsPolicy {
+                    remote: first(&rows[0]),
+                    domestic: first(rows.get(1).unwrap_or(&rows[0])),
+                    domestic_domains: None,
+                    system_domains: lookups
+                        .system_domains
                         .iter()
-                        .map(|site| punycode_site(site))
-                        .collect::<Vec<_>>(),
-                )
-            }),
-        });
+                        .flatten()
+                        .filter_map(|name| crate::dns_names::parse_dns_name(name))
+                        .map(|name| name.key())
+                        .collect(),
+                    lookups: rows,
+                },
+            )
+        } else {
+            let remote_ip = preferred_ip(&self.remote_dns_ip, &self.legacy_remote_dns);
+            let domestic_ip = preferred_ip(&self.domestic_dns_ip, &self.legacy_domestic_dns);
+            let dns_servers = vec![
+                dns_server(self.remote_dns_type, &self.remote_dns_domain, remote_ip),
+                dns_server(
+                    self.domestic_dns_type,
+                    &self.domestic_dns_domain,
+                    domestic_ip,
+                ),
+            ];
+            let policy = crate::model::DnsPolicy {
+                remote: resolver(&dns_servers[0], remote_ip, self.remote_dns_type),
+                domestic: resolver(&dns_servers[1], domestic_ip, self.domestic_dns_type),
+                domestic_domains: self.domestic_dns_domains.as_ref().map(sites),
+                lookups: Vec::new(),
+                system_domains: Vec::new(),
+            };
+            (dns_servers, policy)
+        };
+        let dns_policy = Some(dns_policy);
         let static_hosts = self
             .dns_hosts
             .iter()
-            .map(|(host, address)| (host.to_ascii_lowercase(), vec![address.clone()]))
+            .map(|(host, address)| (host_key(host), vec![address.clone()]))
             .collect();
         Ok(RouteModel {
             rules,
@@ -619,14 +759,7 @@ impl HappRoutingProfile {
             validate_url(&source.url, "ManagedSources")?;
         }
         if self.domestic_dns_domains.as_ref().is_some_and(|domains| {
-            domains.len() > MAX_ROUTING_TARGETS
-                || domains.iter().any(|domain| {
-                    domain.is_empty()
-                        || domain.len() > 512
-                        || domain.chars().any(char::is_whitespace)
-                        || domain.parse::<IpAddr>().is_ok()
-                        || domain.contains('/')
-                })
+            domains.len() > MAX_ROUTING_TARGETS || domains.iter().any(|domain| !dns_site(domain))
         }) {
             return Err(RoutingError::InvalidField("DomesticDNSDomains"));
         }
@@ -651,16 +784,34 @@ impl HappRoutingProfile {
             preferred_ip(&self.domestic_dns_ip, &self.legacy_domestic_dns),
             "DomesticDNS",
         )?;
+        if let Some(lookups) = &self.dns_lookups {
+            self.validate_dns_lookups(lookups)?;
+        }
         if self.dns_hosts.len() > MAX_DNS_HOSTS {
             return Err(RoutingError::InvalidField("DnsHosts"));
         }
+        let mut wildcards = BTreeSet::new();
         for (host, address) in &self.dns_hosts {
-            if host.is_empty()
-                || host.len() > 253
-                || !host.is_ascii()
-                || address.parse::<IpAddr>().is_err()
+            let legacy = crate::dns_names::has_rule_prefix(host)
+                || (host.is_ascii() && !host.contains('*') && !host.ends_with('.'));
+            if address.parse::<IpAddr>().is_err()
+                || (legacy && (host.is_empty() || host.len() > 253 || !host.is_ascii()))
+                || (!legacy && crate::dns_names::parse_dns_name(host).is_none())
             {
                 return Err(RoutingError::InvalidField("DnsHosts"));
+            }
+            if !legacy {
+                wildcards.insert(host_key(host));
+            }
+        }
+        // A name written twice (in another case, with a final dot) would give one of two answers.
+        if !wildcards.is_empty() {
+            let mut seen = BTreeSet::new();
+            for host in self.dns_hosts.keys() {
+                let key = host_key(host);
+                if !seen.insert(key.clone()) && wildcards.contains(&key) {
+                    return Err(RoutingError::InvalidField("DnsHosts"));
+                }
             }
         }
         let lists = [
@@ -673,6 +824,13 @@ impl HappRoutingProfile {
         ];
         if lists.iter().map(|items| items.len()).sum::<usize>()
             + self.domestic_dns_domains.as_ref().map_or(0, Vec::len)
+            + self.dns_lookups.as_ref().map_or(0, |lookups| {
+                lookups
+                    .resolvers
+                    .iter()
+                    .map(|row| row.domains.as_ref().map_or(0, Vec::len))
+                    .sum::<usize>()
+            })
             > MAX_ROUTING_TARGETS
         {
             return Err(RoutingError::InvalidField("rules"));
@@ -693,6 +851,83 @@ impl HappRoutingProfile {
         }
         Ok(())
     }
+}
+
+impl HappRoutingProfile {
+    fn validate_dns_lookups(&self, lookups: &DnsLookups) -> Result<(), RoutingError> {
+        let invalid = Err(RoutingError::InvalidField("DnsLookups"));
+        if lookups.version != DNS_LOOKUPS_VERSION
+            || lookups.resolvers.is_empty()
+            || lookups.resolvers.len() > MAX_DNS_LOOKUPS
+            // Some resolver answers the names no other one takes.
+            || !lookups.resolvers.iter().any(|row| row.domains.is_none())
+        {
+            return invalid;
+        }
+        let dns_lists: BTreeSet<&String> = self
+            .managed_sources
+            .iter()
+            .filter(|source| source.destination == ManagedDestination::Dns)
+            .map(|source| &source.id)
+            .collect();
+        let mut named = BTreeSet::new();
+        for row in &lookups.resolvers {
+            validate_dns(row.kind, &row.url, &row.ip, "DnsLookups")?;
+            if row.domains.as_ref().is_some_and(|domains| {
+                domains.len() > MAX_ROUTING_TARGETS
+                    || domains.iter().any(|domain| !dns_site(domain))
+            }) {
+                return invalid;
+            }
+            for list in &row.lists {
+                // A list goes to one resolver that has sites of its own.
+                if row.domains.is_none() || !dns_lists.contains(list) || !named.insert(list) {
+                    return invalid;
+                }
+            }
+        }
+        if let Some(names) = &lookups.system_domains {
+            let mut seen = BTreeSet::new();
+            if names.is_empty() || names.len() > MAX_SYSTEM_DNS_NAMES {
+                return invalid;
+            }
+            for name in names {
+                match crate::dns_names::parse_dns_name(name) {
+                    Some(name) if seen.insert(name.clone()) => {}
+                    _ => return invalid,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Leaves out the names asked of the network's own resolver: only the user turns that on, so
+    /// an imported or refreshed profile cannot. Whether there were any.
+    pub fn without_system_dns(&mut self) -> bool {
+        self.dns_lookups
+            .as_mut()
+            .is_some_and(|lookups| lookups.system_domains.take().is_some())
+    }
+}
+
+/// A site rule of a resolver, as the compiler accepts one.
+fn dns_site(domain: &str) -> bool {
+    !(domain.is_empty()
+        || domain.len() > 512
+        || domain.chars().any(char::is_whitespace)
+        || domain.parse::<IpAddr>().is_ok()
+        || domain.contains('/'))
+}
+
+/// The key a `DnsHosts` name is compiled under: a name or "*." wildcard in its canonical
+/// form; a key with a rule prefix (Xray's syntax), or one that is no name, in lower case.
+pub(crate) fn host_key(host: &str) -> String {
+    if !crate::dns_names::has_rule_prefix(host)
+        && let Some(name) = crate::dns_names::parse_dns_name(host)
+    {
+        return name.key();
+    }
+    host.to_ascii_lowercase()
 }
 
 /// Xray reads a leading `!` like one before the code (`!geoip:ru` is

@@ -75,6 +75,10 @@ struct RequestEnvelope {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RoutingRequest {
     content: String,
+    /// The user's own profile (an editor's save, a backup the user restores): its System DNS
+    /// names stay. Anything else is an import, whose names the user has not chosen.
+    #[serde(default)]
+    keep_system_dns: bool,
 }
 
 #[derive(Deserialize)]
@@ -444,7 +448,12 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     );
                 }
             };
-            match decode_routing(&payload.content) {
+            match decode_routing(&payload.content).and_then(|import| {
+                if payload.keep_system_dns {
+                    return Ok(import);
+                }
+                crate::routing::without_system_dns(import)
+            }) {
                 Ok(import) => (
                     ELARNI_STATUS_OK,
                     json!({"schemaVersion": 1, "import": import}),

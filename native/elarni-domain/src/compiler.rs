@@ -852,9 +852,35 @@ pub(crate) fn compile_owned_config(
         .collect::<Result<serde_json::Map<String, Value>, _>>()?;
 
     let mut dns_bootstrap_outbounds = Vec::new();
+    // The resolver asked first for the names no resolver has as its own: it alone takes the
+    // server whatever the rules say, and Fake DNS asks it for the names that keep their address.
+    let mut primary = 0;
+    let mut system_domains = Vec::new();
     if let Some(policy) = &routes.dns_policy {
         dns_servers.clear();
-        for (index, resolver) in [&policy.remote, &policy.domestic].into_iter().enumerate() {
+        let lookups = policy.ordered();
+        if lookups.is_empty() || lookups.len() > crate::routing::MAX_DNS_LOOKUPS {
+            return Err(CompileError::InvalidDns);
+        }
+        primary = lookups
+            .iter()
+            .position(|lookup| lookup.domains.is_none())
+            .ok_or(CompileError::InvalidDns)?;
+        if policy.system_domains.len() > crate::routing::MAX_SYSTEM_DNS_NAMES
+            || policy.system_domains.iter().any(|name| {
+                crate::dns_names::parse_dns_name(name).is_none_or(|parsed| &parsed.key() != name)
+            })
+        {
+            return Err(CompileError::InvalidDns);
+        }
+        if !runtime.system_dns_unavailable {
+            system_domains.clone_from(&policy.system_domains);
+        }
+        for (index, lookup) in lookups.iter().enumerate() {
+            let resolver = &crate::model::DnsResolver {
+                address: lookup.address.clone(),
+                bootstrap_ips: lookup.bootstrap_ips.clone(),
+            };
             let url = url::Url::parse(&resolver.address).ok();
             if resolver.address.parse::<IpAddr>().is_err()
                 && !url.as_ref().is_some_and(|url| {
@@ -928,7 +954,7 @@ pub(crate) fn compile_owned_config(
                 routing_rules.insert(dns_bootstrap_outbounds.len() - 1, bootstrap_rule);
             }
             let mut server = json!({"address": resolver.address});
-            if index == 0 {
+            if index == primary {
                 // Xray waits 4 s for a stalled resolver before the next one or an answer.
                 server["timeoutMs"] = json!(2000);
                 // Like DoH above, the remote resolver's own UDP queries take the proxy whatever
@@ -981,7 +1007,7 @@ pub(crate) fn compile_owned_config(
                     }
                 }
             }
-            if let Some(domains) = &policy.domestic_domains {
+            if let Some(domains) = &lookup.domains {
                 if domains.len() > crate::routing::MAX_ROUTING_TARGETS
                     || domains.iter().any(|domain| {
                         domain.is_empty()
@@ -995,10 +1021,8 @@ pub(crate) fn compile_owned_config(
                 {
                     return Err(CompileError::InvalidDns);
                 }
-                if index == 1 {
-                    server["domains"] = json!(domains);
-                    server["skipFallback"] = json!(true);
-                }
+                server["domains"] = json!(domains);
+                server["skipFallback"] = json!(true);
             }
             dns_servers.push(server);
         }
@@ -1024,7 +1048,7 @@ pub(crate) fn compile_owned_config(
     if routes.fake_dns {
         // The first resolver again, for the names that keep their real address. It ends the query:
         // a name it cannot find is not found, not given a fake address by the next server.
-        let mut real = match &dns_servers[0] {
+        let mut real = match &dns_servers[primary] {
             Value::String(address) => json!({"address": address}),
             server => server.clone(),
         };
@@ -1167,7 +1191,7 @@ pub(crate) fn compile_owned_config(
             "servers": dns_servers,
             "hosts": static_hosts,
             "disableFallbackIfMatch": routes.dns_policy.as_ref()
-                .is_some_and(|policy| policy.domestic_domains.is_some()),
+                .is_some_and(|policy| policy.ordered().iter().any(|lookup| lookup.domains.is_some())),
             "useSystemHosts": false
         },
         "inbounds": inbounds,
@@ -1184,6 +1208,12 @@ pub(crate) fn compile_owned_config(
     });
     if routes.fake_dns {
         config["fakeDns"] = json!([{"ipPool": "198.18.0.0/15", "poolSize": 65535}]);
+    }
+    // Asked of the network's own resolver after the fixed addresses and before Fake DNS and the
+    // resolvers, for these names only; a name it cannot answer goes on as any other. It routes
+    // nothing: the connections to the answers follow the rules.
+    if !system_domains.is_empty() {
+        config["dns"]["systemLookup"] = json!({"domains": system_domains});
     }
     // The tunnel tells a dead server from an idle one by these counters.
     config["stats"] = json!({});
@@ -1754,7 +1784,7 @@ fn per_app_rule_identity(rule: &str, windows: bool) -> String {
 ///   special-use zones, a single-label name): with a fake address the connection goes to the server,
 ///   and with "not found" the system can still ask the LAN by mDNS, LLMNR or NetBIOS;
 /// - the carrier's Wi-Fi calling gateway.
-const FAKE_DNS_REAL_NAMES: [&str; 15] = [
+pub(crate) const FAKE_DNS_REAL_NAMES: [&str; 15] = [
     "full:dns.msftncsi.com",
     "domain:msftncsi.com",
     "domain:msftconnecttest.com",
