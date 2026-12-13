@@ -175,6 +175,31 @@ type DNSConfig struct {
 	DisableFallbackIfMatch bool                `json:"disableFallbackIfMatch"`
 	EnableParallelQuery    bool                `json:"enableParallelQuery"`
 	UseSystemHosts         bool                `json:"useSystemHosts"`
+	// Elarni: System DNS, the names asked of the network's resolver first (app/dns/system.go).
+	SystemLookup *SystemLookupConfig `json:"systemLookup"`
+}
+
+// SystemLookupConfig is the JSON of dns.Config_SystemLookup (Elarni).
+type SystemLookupConfig struct {
+	Domains   StringList `json:"domains"`
+	TimeoutMs uint64     `json:"timeoutMs"`
+}
+
+// Build implements Buildable.
+func (c *SystemLookupConfig) Build() (*dns.Config_SystemLookup, error) {
+	if len(c.Domains) == 0 {
+		return nil, errors.New("System DNS lists no names")
+	}
+	domains := make([]string, 0, len(c.Domains))
+	for _, domain := range c.Domains {
+		name := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+		label := strings.TrimPrefix(name, "*.")
+		if label == "" || strings.ContainsAny(label, "*:/ ") || strings.HasPrefix(label, ".") || strings.HasSuffix(label, ".") || strings.Contains(label, "..") || net.ParseAddress(label).Family().IsIP() {
+			return nil, errors.New("invalid System DNS name ", domain)
+		}
+		domains = append(domains, name)
+	}
+	return &dns.Config_SystemLookup{Domains: domains, TimeoutMs: c.TimeoutMs}, nil
 }
 
 type HostAddress struct {
@@ -392,6 +417,16 @@ func (c *DNSConfig) Build() (*dns.Config, error) {
 			return nil, errors.New("failed to build hosts").Base(err)
 		}
 		config.StaticHosts = append(config.StaticHosts, staticHosts...)
+	}
+	if c.SystemLookup != nil {
+		if c.Script != "" {
+			return nil, errors.New("DNS script cannot be used with systemLookup")
+		}
+		systemLookup, err := c.SystemLookup.Build()
+		if err != nil {
+			return nil, err
+		}
+		config.SystemLookup = systemLookup
 	}
 	if c.UseSystemHosts {
 		systemHosts, err := readSystemHosts()

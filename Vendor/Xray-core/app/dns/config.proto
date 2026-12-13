@@ -76,4 +76,15 @@ message Config {
   bool enableParallelQuery = 14;
 
   string script = 15;
+
+  // Elarni: System DNS. Names asked of the resolver of the network the device
+  // is on first, before the name servers. Only these names: an exact name, or
+  // "*.suffix" for every name below suffix (not suffix itself).
+  message SystemLookup {
+    repeated string domains = 1;
+    // How long the network's resolver gets to answer; 0 is the default.
+    uint64 timeout_ms = 2;
+  }
+
+  SystemLookup system_lookup = 100;
 }
