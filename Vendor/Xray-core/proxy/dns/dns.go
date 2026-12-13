@@ -524,9 +524,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					return err
 				}
 			case RuleAction_Hijack:
-				// LookupIP reconstructs a single IN query. Check the original
-				// packet before it can become a scoped network lookup.
-				if lookup, ok := h.resolver(now).(dns.SystemLookup); ok && lookup.UsesSystemDNS(domain) && !singleSystemQuestion(b.Bytes()) {
+				// LookupIP can follow an alias or retry with a different resolver.
+				// Validate the original question before its scope can change.
+				if (qType == dnsmessage.TypeA || qType == dnsmessage.TypeAAAA) && !singleSystemQuestion(b.Bytes()) {
 					b.Release()
 					if err := h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeFormatError); err != nil {
 						return err

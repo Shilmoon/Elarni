@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features/dns"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -265,5 +266,35 @@ func TestInvalidHijackedAddressQuestionsAreRejectedBeforeLookup(t *testing.T) {
 				t.Errorf("%s %s: got %v, %d answers", qt, invalid, reply.RCode, len(reply.Answers))
 			}
 		}
+	}
+}
+
+// A static alias can be outside the scope even though its target uses System DNS.
+type aliasSystemClient struct{ *systemClient }
+
+func (c aliasSystemClient) LookupIP(name string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if strings.TrimSuffix(name, ".") == "alias.example" {
+		name = "git.internal.lan."
+	}
+	if c.UsesSystemDNS(name) {
+		c.SystemExchange(context.Background(), name, systemQueryFor(name, dnsmessage.TypeA, 10))
+	}
+	return c.staticClient.LookupIP(name, option)
+}
+
+func TestMalformedAliasDoesNotReachSystemDNS(t *testing.T) {
+	client := aliasSystemClient{&systemClient{answer: func([]byte) ([]byte, bool) { return nil, false }}}
+	h := &Handler{client: client, timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Hijack}}}
+	query := systemQueryFor("alias.example.", dnsmessage.TypeA, 10)
+	query[2] |= 0x10 // nonstandard opcode
+	var reply dnsmessage.Message
+	common.Must(reply.Unpack(answerFor(t, h, net.Network_UDP, query)))
+	if got := client.questions(); len(got) != 0 || reply.RCode != dnsmessage.RCodeFormatError {
+		t.Fatalf("malformed alias: system queries %v, reply %v", got, reply.RCode)
+	}
+	query[2] &^= 0x10
+	answerFor(t, h, net.Network_UDP, query)
+	if got := client.questions(); len(got) != 1 || got[0] != "git.internal.lan." {
+		t.Fatalf("valid alias: system queries %v", got)
 	}
 }
