@@ -61,6 +61,8 @@ enum IOSAppError: LocalizedError, Equatable {
   case invalidRecovery, notificationPermission, cleanupFailed, serverUnresolvable, recordingEmpty, recordingFailed
   /// A failed download whose text names the provider.
   case refreshFailed(String)
+  /// The DNS tab cannot be saved as it is, and why.
+  case invalidDNS(String)
   var errorDescription: String? {
     switch self {
     case .nativeFailure: String(localized: "The configuration could not be processed. Check its format and values, then try again.")
@@ -81,7 +83,7 @@ enum IOSAppError: LocalizedError, Equatable {
     case .serverUnresolvable: String(localized: "Couldn’t confirm the switch. The server’s address could not be found. Check the address with your provider, or this network’s DNS.")
     case .recordingEmpty: String(localized: "Nothing is recorded yet. Turn on Record connection diagnostics, reproduce the problem, then export.")
     case .recordingFailed: String(localized: "The recording could not be updated. Check free storage and try again.")
-    case .refreshFailed(let message): message
+    case .refreshFailed(let message), .invalidDNS(let message): message
     }
   }
 }

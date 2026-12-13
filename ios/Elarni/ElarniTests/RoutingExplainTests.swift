@@ -67,7 +67,7 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(data.dns.resolvers.map(\.type), ["DoH", "DoU"])
     XCTAssertEqual(data.dns.resolvers[0].host, "dns.example")
     XCTAssertEqual(data.dns.resolvers[0].route, .proxy)
-    XCTAssertEqual(data.dns.second?.answers, "fallback")
+    XCTAssertEqual(data.dns.resolvers[1].answers, "all")
     XCTAssertEqual(data.dns.hosts, [HostView(name: "router.lan", address: "192.168.1.1")])
     XCTAssertTrue(data.dns.fakeDns)
 

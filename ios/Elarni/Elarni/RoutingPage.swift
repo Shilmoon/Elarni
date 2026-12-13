@@ -211,6 +211,8 @@ struct RoutingView: View {
       if data.note == "addressNext" { lines.append(String(localized: "No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that.")) }
       if data.note == "addressFirst" { lines.append(String(localized: "Network rules above are checked against its address first. Enter the address to check them.")) }
       if !data.unchecked.isEmpty { lines.append(String(localized: "Not checked, their contents are not read: \(data.unchecked.map(ruleName).joined(separator: ", "))")) }
+      // How the name is looked up, when the profile's DNS is in use.
+      if dnsFromProfile, let dns = data.dns { lines.append(RoutingWords.checkDNS(dns, rules?.dns)) }
       return lines
     default: return []
     }
@@ -596,7 +598,13 @@ struct RoutingView: View {
 
   @ViewBuilder private func dnsRows(_ overview: RoutingOverviewData) -> some View {
     let dns = overview.dns
-    let names = (dns.second?.sites.map(RoutingWords.name) ?? []) + (dns.second?.lists.map(RoutingWords.managedList) ?? [])
+    if let system = dns.system {
+      dnsRow(String(localized: "System DNS")) {
+        Text(RoutingWords.join(system.names)).lineLimit(2)
+        Text("Only these domains · DNS goes directly to your network").font(.caption).foregroundStyle(AppPalette.secondary)
+      }
+      .accessibilityElement(children: .combine).accessibilityIdentifier("routing.dns.system")
+    }
     dnsRow(String(localized: "Lookups")) {
       ForEach(Array(dns.resolvers.enumerated()), id: \.offset) { index, resolver in
         HStack(spacing: 6) {
@@ -604,14 +612,9 @@ struct RoutingView: View {
             .lineLimit(1).truncationMode(.middle)
           if let route = resolver.route { RuleTag(action: route, compact: true) }
         }
-        if index == 1 && dns.second?.answers == "sites" && !names.isEmpty {
-          Text(String(format: String(localized: "routing.dns.for %@", defaultValue: "For %@"), RoutingWords.join(names)))
-            .font(.caption).foregroundStyle(AppPalette.secondary)
+        if let caption = RoutingWords.resolverCaption(dns.resolvers, index) {
+          Text(caption).font(.caption).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.dns.caption.\(index)")
         }
-      }
-      if dns.resolvers.count > 1, names.isEmpty || dns.second?.answers != "sites" {
-        Text(dns.second?.answers == "none" ? String(localized: "Used for no site: its site list is empty") : String(localized: "Used when the first fails or takes over 2 s"))
-          .font(.caption).foregroundStyle(AppPalette.secondary)
       }
     }
     if !dns.hosts.isEmpty {

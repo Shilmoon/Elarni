@@ -184,7 +184,8 @@ final class RoutingStore {
     for entry in routes {
       guard let oldID = entry["id"] as? String, let enabled = entry["enabled"] as? Bool,
             let edited = entry["edited"] as? Bool, let raw = entry["profile"] as? [String: Any] else { throw RoutingStoreError.invalidImport }
-      let decoded = try RoutingDomainDecoder.decode(String(decoding: JSONSerialization.data(withJSONObject: raw), as: UTF8.self))
+      // The user's own backup keeps the names its System DNS asks the network for; a provider's original has none.
+      let decoded = try RoutingDomainDecoder.decode(String(decoding: JSONSerialization.data(withJSONObject: raw), as: UTF8.self), keepSystemDns: true)
       guard let profile = decoded.profile, let model = decoded.routeModel else { throw RoutingStoreError.invalidImport }
       var originalProfile: Data?, originalModel: Data?
       if let raw = entry["providerProfile"] as? [String: Any] {
@@ -232,9 +233,10 @@ final class RoutingStore {
   }
 
   /// A repeated import replaces the manual profile that has its name. `asNew` is the editor's "New profile",
-  /// whose drafts all start under one name: it takes a free name instead.
+  /// whose drafts all start under one name: it takes a free name instead, and keeps its System DNS names, which an
+  /// imported profile cannot bring.
   func importContent(_ content: String, selectedSubscriptionID: String?, asNew: Bool = false) throws -> [String: Any] {
-    let decoded = try RoutingDomainDecoder.decode(content)
+    let decoded = try RoutingDomainDecoder.decode(content, keepSystemDns: asNew)
     if decoded.action == "off" {
       guard let selectedSubscriptionID else { throw RoutingStoreError.noSelectedSubscription }
       assignByUser(selectedSubscriptionID, nil)
@@ -369,7 +371,8 @@ final class RoutingStore {
     guard let index = catalog.profiles.firstIndex(where: { $0.id == id }) else {
       throw RoutingStoreError.notFound
     }
-    let decoded = try RoutingDomainDecoder.decode(content)
+    // The editor's save: the user's own System DNS names stay.
+    let decoded = try RoutingDomainDecoder.decode(content, keepSystemDns: true)
     guard decoded.action == "add", let profile = decoded.profile,
           let routeModel = decoded.routeModel else {
       throw RoutingStoreError.invalidImport
@@ -1458,6 +1461,14 @@ final class RoutingStore {
     }
     if var dns = model["dnsPolicy"] as? [String: Any] {
       collect(dns.removeValue(forKey: "domesticDomains") ?? [], skippable: true)
+      // A resolver's own sites, as the direct one's: a list missing from the files only leaves it fewer names.
+      if let lookups = dns["lookups"] as? [[String: Any]] {
+        dns["lookups"] = lookups.map { lookup in
+          var lookup = lookup
+          collect(lookup.removeValue(forKey: "domains") ?? [], skippable: true)
+          return lookup
+        }
+      }
       model["dnsPolicy"] = dns
     }
     collect(model)
@@ -1553,8 +1564,10 @@ enum RoutingDomainDecoder {
     let routeModel: [String: Any]?
   }
 
-  static func decode(_ content: String) throws -> Result {
-    let response = try request("decodeRouting", payload: ["content": content])
+  /// `keepSystemDns` keeps the names a profile asks the network's own resolver for: only for the user's own saves, as
+  /// an imported or provider profile cannot send lookups outside the tunnel.
+  static func decode(_ content: String, keepSystemDns: Bool = false) throws -> Result {
+    let response = try request("decodeRouting", payload: ["content": content, "keepSystemDns": keepSystemDns])
     guard let decoded = response["import"] as? [String: Any],
           let action = decoded["action"] as? String else { throw RoutingStoreError.invalidImport }
     return Result(action: action, activate: decoded["activate"] as? Bool ?? false,

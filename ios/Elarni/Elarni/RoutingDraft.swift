@@ -31,7 +31,8 @@ struct RoutingDraft {
   static let flags: [String: Bool] = ["GlobalProxy": true, "UseChunkFiles": true, "FakeDNS": false]
 
   private(set) var profile: [String: Any] = [:]
-  var explicitDNS = false
+  /// The resolvers and System DNS names, written into the profile on Save (`DNSLookups.write`).
+  private(set) var dns = DNSLookupsDraft(rows: [])
   var hosts: [DNSHostDraft] = []
 
   init(_ profile: RoutingProfile?) { load(Self.draft(profile)) }
@@ -51,11 +52,16 @@ struct RoutingDraft {
     return object
   }
 
-  /// Shows `object` in the editor: as it opened, or as an undo leaves it.
+  /// Shows `object` in the editor: as it opened, or as an undo leaves it. A resolver keeps the sites it had while it
+  /// answered every name, as the same row did before.
   mutating func load(_ object: [String: Any]) {
+    let previous = dns.rows
     profile = object
     profile["FakeDNS"] = profile["FakeDNS"] ?? profile["FakeDns"] ?? "false"
-    explicitDNS = object["DomesticDNSDomains"] is [String]
+    dns = DNSLookups.read(object)
+    for index in dns.rows.indices {
+      dns.rows[index].stash = dns.rows[index].domains ?? (previous.indices.contains(index) ? previous[index].stash : [])
+    }
     hosts = (object["DnsHosts"] as? [String: String] ?? [:]).sorted { $0.key < $1.key }.map { DNSHostDraft(host: $0.key, address: $0.value) }
   }
 
@@ -187,27 +193,119 @@ struct RoutingDraft {
     sources = items
   }
 
+  // MARK: DNS lookups
+
+  /// The resolvers in the order the core asks them, their DNS lists placed as Save writes them.
+  var dnsRows: [DNSRow] { DNSLookups.place(dns, DNSLookups.listIDs(profile)) }
+
+  /// The names the network's own resolver is asked for first; nil turns System DNS off.
+  var system: [String]? {
+    get { dns.system }
+    set { dns.system = newValue }
+  }
+
+  /// Resolver `index`'s type or addresses, its sites as stored.
+  func dnsField(_ index: Int, _ key: WritableKeyPath<DNSRow, String>) -> String { dns.rows.indices.contains(index) ? dns.rows[index][keyPath: key] : "" }
+  mutating func setDNSField(_ index: Int, _ key: WritableKeyPath<DNSRow, String>, _ value: String) {
+    if dns.rows.indices.contains(index) { dns.rows[index][keyPath: key] = value }
+  }
+  mutating func setDNSType(_ index: Int, _ type: String) { if dns.rows.indices.contains(index) { dns.rows[index].type = type } }
+
+  /// `change` made to the resolvers as shown: a second resolver that answers the DNS lists' sites because the profile
+  /// names none for it keeps them once the resolvers change around it.
+  private mutating func editRows(_ change: (inout [DNSRow]) -> Void) {
+    var rows = dnsRows
+    change(&rows)
+    dns.rows = rows
+  }
+
+  /// One more resolver (DoU, no address yet), asked after the others; false when no more fit.
+  @discardableResult mutating func addDNSRow() -> Bool {
+    guard dns.rows.count < DNSLookups.maxRows else { return false }
+    editRows { $0.append(DNSRow(type: "DoU")) }
+    return true
+  }
+
+  /// Removes resolver `index`; its DNS lists go to the first resolver left with sites of its own.
+  mutating func removeDNSRow(_ index: Int) {
+    guard dns.rows.indices.contains(index), dns.rows.count > 1 else { return }
+    editRows { $0.remove(at: index) }
+  }
+
+  /// Moves resolver `index` by `step`: up is -1.
+  mutating func moveDNSRow(_ index: Int, by step: Int) {
+    guard dns.rows.indices.contains(index), dns.rows.indices.contains(index + step), step != 0 else { return }
+    editRows { $0.insert($0.remove(at: index), at: index + step) }
+  }
+
+  /// Resolver `index` answers only its sites (`on`) or every name no resolver has as its own; its sites stay kept
+  /// while off.
+  mutating func setDNSScope(_ index: Int, _ on: Bool) {
+    guard dnsRows.indices.contains(index), on == dnsRows[index].general else { return }
+    editRows { rows in
+      if on { rows[index].domains = rows[index].stash } else { rows[index].stash = rows[index].domains ?? []; rows[index].domains = nil; rows[index].lists = [] }
+    }
+  }
+
+  mutating func setDNSSites(_ index: Int, _ sites: [String]) {
+    guard dnsRows.indices.contains(index), !dnsRows[index].general else { return }
+    editRows { $0[index].domains = sites; $0[index].stash = sites }
+  }
+
+  /// DNS list `id` is answered by resolver `to`, which has sites of its own.
+  mutating func moveDNSList(_ id: String, to: Int) {
+    guard dnsRows.indices.contains(to), !dnsRows[to].general else { return }
+    editRows { rows in
+      for index in rows.indices { rows[index].lists.removeAll { $0 == id } }
+      rows[to].lists.append(id)
+    }
+  }
+
+  /// Why Save cannot write the resolvers and System DNS as they are; nil when it can. The decoder checks each
+  /// resolver's type and addresses.
+  var dnsProblem: String? {
+    if !dns.rows.contains(where: \.general) {
+      return String(localized: "Keep one resolver for every other site: add another before removing this one or giving it only some sites.")
+    }
+    guard let names = dns.system else { return nil }
+    if names.isEmpty { return String(localized: "System DNS needs at least one name.") }
+    if names.count > DNSLookups.maxSystemNames { return String(localized: "System DNS takes at most \(DNSLookups.maxSystemNames) names.") }
+    var seen = Set<String>()
+    if let bad = names.first(where: { name in DNSLookups.nameKey(name).map { !seen.insert($0).inserted } ?? true }) {
+      return String(localized: "“\(bad)” is not a site name: use one like nas.home.arpa or *.internal.lan.")
+    }
+    return nil
+  }
+
   // MARK: Save
 
-  /// The profile as Save writes it, before its checks.
+  /// The profile as Save writes it, before its checks: the resolvers' addresses and sites trimmed, their sites once each.
   func composed() -> [String: Any] {
     var saved = profile
     let entries = hosts.map { ($0.host.trimmingCharacters(in: .whitespacesAndNewlines), $0.address.trimmingCharacters(in: .whitespacesAndNewlines)) }
     saved["DnsHosts"] = Dictionary(entries, uniquingKeysWith: { first, _ in first })
     for alias in ["FakeDns", "RemoteDNSIp", "DomesticDNSIp", "RemoteDns", "DomesticDns"] { saved.removeValue(forKey: alias) }
-    if explicitDNS {
-      if !(saved["DomesticDNSDomains"] is [String]) { saved["DomesticDNSDomains"] = [String]() }
-    } else {
-      saved.removeValue(forKey: "DomesticDNSDomains")
+    var lookups = dns
+    lookups.rows = dns.rows.map { row in
+      var row = row
+      row.url = row.url.trimmingCharacters(in: .whitespacesAndNewlines)
+      row.ip = row.ip.trimmingCharacters(in: .whitespacesAndNewlines)
+      row.domains = row.domains.map { Elarni.lines($0.joined(separator: "\n")) }
+      return row
     }
+    lookups.system = dns.system?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    DNSLookups.write(&saved, lookups)
     return saved
   }
 
-  /// The profile Save writes; each DNS host needs a hostname, once, and an address. The store checks the rest.
+  /// The profile Save writes: a resolver for every other site, System DNS names that are names, and each DNS host with
+  /// a hostname (once, ignoring case and a final dot; a "*." name that is one) and an address. The store checks the rest.
   func validated() throws -> [String: Any] {
-    let entries = hosts.map { ($0.host.trimmingCharacters(in: .whitespacesAndNewlines), $0.address.trimmingCharacters(in: .whitespacesAndNewlines)) }
-    guard Set(entries.map { $0.0.lowercased() }).count == entries.count, entries.allSatisfy({ !$0.0.isEmpty && !$0.1.isEmpty }) else {
-      throw IOSAppError.invalidSettings
+    if let dnsProblem { throw IOSAppError.invalidDNS(dnsProblem) }
+    var seen = Set<String>()
+    for host in hosts {
+      guard let key = DNSLookups.hostKey(host.host), seen.insert(key).inserted,
+            !host.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw IOSAppError.invalidSettings }
     }
     return composed()
   }
@@ -230,6 +328,8 @@ struct RoutingChange: Identifiable {
 enum RoutingChanges {
   /// Keys whose changes are said rule by rule, not as a setting.
   private static let ruleKeys: Set<String> = ["BlockSites", "BlockIp", "DirectSites", "DirectIp", "ProxySites", "ProxyIp", "RouteOrder", "GlobalProxy", "ManagedSources"]
+  /// The keys a profile's resolvers are written in: with DnsLookups on either side, one change, undone together.
+  private static let dnsKeys = ["RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain", "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain", "DomesticDNSDomains", "DnsLookups"]
 
   static func settingLabel(_ key: String) -> String {
     switch key {
@@ -237,6 +337,7 @@ enum RoutingChanges {
     case "RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain": String(localized: "Remote DNS")
     case "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain": String(localized: "Direct DNS")
     case "DomesticDNSDomains": String(localized: "Domains using direct DNS")
+    case "DnsLookups": String(localized: "Lookups")
     case "FakeDNS": String(localized: "Keep domain identity for routing")
     case "DnsHosts": String(localized: "Static DNS hosts")
     case "DomainStrategy": String(localized: "Resolve domains for routing")
@@ -405,12 +506,13 @@ enum RoutingChanges {
     }
     // Settings changed, by their name: one name may cover several keys.
     var settings: [(String, [String])] = []
+    let lookups = before["DnsLookups"] != nil || after["DnsLookups"] != nil
     for key in Set(before.keys).union(after.keys).sorted() where !ruleKeys.contains(key) && !same(before[key], after[key]) {
-      let label = settingLabel(key)
+      let label = lookups && dnsKeys.contains(key) ? settingLabel("DnsLookups") : settingLabel(key)
       if let at = settings.firstIndex(where: { $0.0 == label }) { settings[at].1.append(key) } else { settings.append((label, [key])) }
     }
     for (label, keys) in settings {
-      lines.append(("~", String(localized: "\(label) changed"), reset(keys)))
+      lines.append(("~", String(localized: "\(label) changed"), reset(lookups && keys.contains(where: dnsKeys.contains) ? dnsKeys : keys)))
     }
     return lines.enumerated().map { RoutingChange(id: $0.offset, sign: $0.element.0, text: $0.element.1, revert: $0.element.2) }
   }
