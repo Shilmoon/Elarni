@@ -82,9 +82,21 @@ func SetDNS(controller DialerController, server string) error {
 	})
 }
 
-// ResetDNS restores the resolver that was active before SetDNS.
+// ResetDNS restores the resolver that was active before SetDNS, and leaves System DNS without one.
 func ResetDNS() {
 	dns.ResetDNS()
+}
+
+// SetSystemDNS makes the physical network's servers what System DNS asks (Elarni): comma-separated
+// numeric endpoints with ports, as SetDNS takes them, without the bootstrap server; "" leaves
+// System DNS without a resolver, so the names listed for it go to the profile's resolvers.
+func SetSystemDNS(controller DialerController, servers string) error {
+	if controller == nil {
+		return errors.New("dns dialer controller is nil")
+	}
+	return dns.SetSystemDNS(servers, func(fd uintptr) bool {
+		return controller.ProtectFd(int(fd))
+	})
 }
 
 // ProcessFinder -> implemented by apps to resolve UID from connection details.

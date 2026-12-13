@@ -544,3 +544,65 @@ func sameSet(a, b []string) bool {
 	slices.Sort(b)
 	return slices.Equal(a, b)
 }
+
+// The same question asked while it is being asked waits for that answer: the network is asked
+// once. A resolver that sends the question back through the tunnel so waits for itself only once.
+func TestSystemDNSAsksTheSameQuestionOnce(t *testing.T) {
+	release := make(chan struct{})
+	network := onNetwork(t, func(_ context.Context, query []byte) ([]byte, error) {
+		<-release
+		return reply(query, dnsmessage.RCodeSuccess, "10.1.0.1"), nil
+	})
+	d, _ := systemDNS(t, []string{"*.internal.lan"}, nil)
+	d.system.timeout = 5 * time.Second
+	done := make(chan []string, 3)
+	for range 3 {
+		go func() {
+			ips, _, _ := d.LookupIP("git.internal.lan", ipv4Only)
+			done <- addresses(ips)
+		}()
+	}
+	for len(network.questions()) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	for range 3 {
+		if got := <-done; !slices.Equal(got, []string{"10.1.0.1"}) {
+			t.Fatalf("got %v", got)
+		}
+	}
+	if got := network.questions(); len(got) != 1 {
+		t.Fatalf("the network was asked %v", got)
+	}
+}
+
+// A question the network's resolver sends back through the tunnel waits for the one it came from
+// until the time is up; then both go on to the name servers.
+func TestSystemDNSAskedForItselfGoesOnAfterItsTime(t *testing.T) {
+	var d *DNS
+	network := onNetwork(t, func(ctx context.Context, query []byte) ([]byte, error) {
+		ips, _, err := d.LookupIP("git.internal.lan", ipv4Only) // the question, back through the tunnel
+		if err != nil {
+			return nil, err
+		}
+		return reply(query, dnsmessage.RCodeSuccess, addresses(ips)...), nil
+	})
+	d, asked := systemDNS(t, []string{"*.internal.lan"}, func(query []byte) []byte {
+		return reply(query, dnsmessage.RCodeSuccess, "192.0.2.7")
+	})
+	started := time.Now()
+	ips, _, err := d.LookupIP("git.internal.lan", ipv4Only)
+	if err != nil || len(ips) != 1 {
+		t.Fatalf("got %v, %v", addresses(ips), err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("the lookup took %v", elapsed)
+	}
+	if got := network.questions(); len(got) != 1 {
+		t.Fatalf("the network was asked %v: a question that came back asked again", got)
+	}
+	if got := askedTypes(asked); len(got) == 0 {
+		t.Fatal("the name servers were not asked after the network's time was up")
+	}
+}

@@ -40,6 +40,22 @@ type systemLookup struct {
 	cancel context.CancelFunc
 	closed bool
 	stop   func()
+	// calls are the address questions being asked: one more for the same name and type waits for
+	// that answer. A platform whose resolver sends the question back through the tunnel so waits
+	// for itself at most once, until the time is up, instead of asking again and again.
+	calls map[systemKey]*systemCall
+}
+
+type systemKey struct {
+	name  string
+	qType dnsmessage.Type
+}
+
+type systemCall struct {
+	done chan struct{}
+	ips  []net.IP
+	ttl  uint32
+	ok   bool
 }
 
 func newSystemLookup(config *Config_SystemLookup) (*systemLookup, error) {
@@ -50,6 +66,7 @@ func newSystemLookup(config *Config_SystemLookup) (*systemLookup, error) {
 		exact:    make(map[string]struct{}),
 		suffixes: make(map[string]struct{}),
 		timeout:  defaultSystemLookupTimeout,
+		calls:    make(map[systemKey]*systemCall),
 	}
 	if config.TimeoutMs > 0 {
 		s.timeout = time.Duration(config.TimeoutMs) * time.Millisecond
@@ -310,11 +327,7 @@ func (s *systemLookup) lookupIP(domain string, option dns.IPOption) ([]net.IP, u
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			query, err := systemQuery(domain, qType)
-			if err != nil {
-				return
-			}
-			_, ips, ttl, ok := s.exchange(context.Background(), query, domain, qType)
+			ips, ttl, ok := s.addresses(domain, qType)
 			results[i] = result{ips, ttl, ok}
 		}()
 	}
@@ -336,6 +349,39 @@ func (s *systemLookup) lookupIP(domain string, option dns.IPOption) ([]net.IP, u
 		return nil, 0, false
 	}
 	return ips, ttl, true
+}
+
+// addresses asks the network's resolver for the addresses of domain of qType, or waits for the
+// answer to the same question asked already.
+func (s *systemLookup) addresses(domain string, qType dnsmessage.Type) ([]net.IP, uint32, bool) {
+	key := systemKey{name: systemName(domain), qType: qType}
+	s.mu.Lock()
+	if call := s.calls[key]; call != nil {
+		s.mu.Unlock()
+		wait := time.NewTimer(s.timeout)
+		defer wait.Stop()
+		select {
+		case <-call.done:
+			return call.ips, call.ttl, call.ok
+		case <-wait.C:
+			return nil, 0, false
+		}
+	}
+	call := &systemCall{done: make(chan struct{})}
+	s.calls[key] = call
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.calls, key)
+		s.mu.Unlock()
+		close(call.done)
+	}()
+	query, err := systemQuery(domain, qType)
+	if err != nil {
+		return nil, 0, false
+	}
+	_, call.ips, call.ttl, call.ok = s.exchange(context.Background(), query, domain, qType)
+	return call.ips, call.ttl, call.ok
 }
 
 // UsesSystemDNS implements dns.SystemLookup.

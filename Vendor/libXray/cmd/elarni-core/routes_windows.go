@@ -16,6 +16,7 @@ import (
 	"time"
 	"unsafe"
 
+	libdns "github.com/xtls/libxray/dns"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
@@ -132,6 +133,8 @@ func bindPhysicalRoutes() error {
 			return s.dns.Dial(ctx, network, address)
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
+		// Elarni: System DNS asks the physical network's resolvers, as this resolver does.
+		libdns.UseNetResolverForSystemDNS(net.DefaultResolver, false)
 	})
 	watchPhysicalRoutes()
 	return nil

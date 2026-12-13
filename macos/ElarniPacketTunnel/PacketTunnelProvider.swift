@@ -78,6 +78,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     )
 #endif
     super.init()
+    // System DNS asks the network's resolver for the names a route model lists for it. The kill switch
+    // (includeAllNetworks) holds every lookup in the tunnel, so the compile leaves the step out there.
+    (xray as? NativeXrayCore)?.systemDNSUnavailable = { [weak self] in
+      (self?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks ?? true
+    }
   }
 
   override func startTunnel(

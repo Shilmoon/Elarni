@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	libdns "github.com/xtls/libxray/dns"
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
@@ -1040,6 +1041,9 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	plain := dns.throughResolved
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: linuxResolverDial(network.Mark, func() bool { return plain })}
 	xnet.DefaultResolver = net.DefaultResolver
+	// Elarni: System DNS asks the network's resolvers as this worker's own lookups do: with the
+	// tunnel's mark, which the redirect lets through, and by systemd-resolved's routing domains.
+	libdns.UseNetResolverForSystemDNS(net.DefaultResolver, false)
 	// Without protected routes the lookups that leave through another VPN's device are left to
 	// that VPN; the loop below follows those devices.
 	protected, err := linuxGuardedRoutes(network, command.Request.RoutePolicy)

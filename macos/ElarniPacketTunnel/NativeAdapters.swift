@@ -182,13 +182,14 @@ private enum ElarniDomainCompiler {
     servers: [String: SecretValue],
     inboundCredentials: InboundCredentials?,
     routing: URL?,
+    systemDNSUnavailable: Bool,
     attempt: ProviderBoundaryAttempt
   ) throws -> CompiledEndpoint {
     ProviderBoundaryEvidence.begin(.domainCompile, attempt: attempt)
     do {
       let result = try autoreleasepool {
         try compileUnchecked(plan: plan, endpoint: &endpoint, servers: servers,
-          inboundCredentials: inboundCredentials, routing: routing)
+          inboundCredentials: inboundCredentials, routing: routing, systemDNSUnavailable: systemDNSUnavailable)
       }
       ProviderBoundaryEvidence.success(.domainCompile, attempt: attempt)
       return result
@@ -221,13 +222,17 @@ private enum ElarniDomainCompiler {
     endpoint: inout SecretValue,
     servers: [String: SecretValue],
     inboundCredentials: InboundCredentials?,
-    routing: URL?
+    routing: URL?,
+    systemDNSUnavailable: Bool
   ) throws -> CompiledEndpoint {
     guard elarni_abi_version() == ELARNI_ABI_VERSION else {
       throw NativeAdapterError.abiMismatch
     }
     let operation: String
     var runtime = compilerRuntime(plan.runtimeSettings)
+    // The kill switch holds every lookup in the tunnel: System DNS is left out, its names go to the
+    // profile's resolvers, and the route model keeps them for when it is off.
+    if systemDNSUnavailable { runtime["systemDnsUnavailable"] = true }
     if let inboundCredentials { runtime["inboundAuth"] = inboundCredentials.compilerMap }
     let perAppTargets = try plan.runtimeSettings.compilerPerAppTargets(servers: servers)
     if !perAppTargets.isEmpty { runtime["perAppTargets"] = perAppTargets }
@@ -531,6 +536,9 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   }
   /// Where the route models a plan names are kept (`TunnelPlan.routingContainer`).
   var routingContainer: @Sendable () -> URL? = { TunnelPlan.routingContainer }
+  /// Whether System DNS cannot be used: the kill switch (includeAllNetworks) holds every lookup in the tunnel.
+  /// The provider sets it.
+  var systemDNSUnavailable: @Sendable () -> Bool = { false }
 
   func prepare(
     plan: TunnelPlan,
@@ -541,6 +549,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   ) async throws -> PreparedXray {
     let endpointValue = endpoint
     let container = routingContainer()
+    let systemDNSUnavailable = systemDNSUnavailable()
     func compile() async throws -> CompiledEndpoint {
       let compiled = try await ProviderLifecycleRuntime.runBlocking {
         var endpointCopy = endpointValue
@@ -550,6 +559,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
           servers: servers,
           inboundCredentials: inboundCredentials,
           routing: container,
+          systemDNSUnavailable: systemDNSUnavailable,
           attempt: attempt
         )
       }
@@ -558,7 +568,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }
     // Xray's own TUN takes a descriptor the compile resolves each time.
     let inputs = plan.effectiveBackend == .xrayTun ? nil :
-      try Self.inputDigest(plan: plan, endpoint: endpoint, servers: servers, credentials: inboundCredentials)
+      try Self.inputDigest(plan: plan, endpoint: endpoint, servers: servers, credentials: inboundCredentials,
+                           systemDNSUnavailable: systemDNSUnavailable)
     var compiled: CompiledEndpoint?
     let manifest: (endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]], standInHosts: Set<String>,
                    preferences: [String: String], failed: Set<String>)
@@ -678,7 +689,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
 
   /// Everything the compile reads besides files the plan names by digest or revision.
   private static func inputDigest(plan: TunnelPlan, endpoint: SecretValue, servers: [String: SecretValue],
-                                  credentials: InboundCredentials?) throws -> Data {
+                                  credentials: InboundCredentials?, systemDNSUnavailable: Bool) throws -> Data {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     var digest = SHA256()
@@ -691,6 +702,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     for (ref, server) in servers.sorted(by: { $0.key < $1.key }) { add(Data(ref.utf8)); add(server.bytes) }
     add(credentials?.username ?? Data())
     add(credentials?.password ?? Data())
+    add(Data([systemDNSUnavailable ? 1 : 0]))
     return Data(digest.finalize())
   }
 
