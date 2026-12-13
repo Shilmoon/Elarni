@@ -1911,12 +1911,21 @@ List<ChangeLine> describeChanges(
     final owner = previous.indexWhere((row) => (row['Lists'] as List?)?.contains(id) ?? false);
     if (owner < 0 || rows.any((row) => (row['Lists'] as List?)?.contains(id) ?? false)) return;
     final old = previous[owner] as Map;
-    bool same(Map row) => row['Domains'] is List && row['Type'] == old['Type'] &&
-        row['IP'] == old['IP'] && row['Url'] == old['Url'] &&
-        listEquals(row['Domains'] as List, old['Domains'] as List);
-    final target = owner < rows.length && same(rows[owner] as Map)
-        ? rows[owner] as Map : rows.whereType<Map>().where(same).firstOrNull;
-    if (target != null) target['Lists'] = [...?target['Lists'] as List?, id];
+    final others = [...?old['Lists'] as List?]..remove(id);
+    final matches = rows.whereType<Map>().where((row) =>
+        row['Domains'] is List && row['Type'] == old['Type'] &&
+        row['IP'] == old['IP'] && row['Url'] == old['Url']).toList();
+    final sameLists = matches.where((row) =>
+        listEquals((row['Lists'] as List?) ?? const [], others)).toList();
+    final candidates = sameLists.isEmpty ? matches : sameLists;
+    final sameSites = candidates.where((row) =>
+        listEquals(row['Domains'] as List, old['Domains'] as List)).toList();
+    final owners = sameSites.isEmpty ? candidates : sameSites;
+    if (owners.isEmpty) return;
+    final target = owner < rows.length && owners.contains(rows[owner]) ? rows[owner] as Map : owners.first;
+    final lists = [...?target['Lists'] as List?];
+    lists.insert((old['Lists'] as List).indexOf(id).clamp(0, lists.length), id);
+    target['Lists'] = lists;
   }
 
   for (final MapEntry(key: id, value: source) in newSources.entries) {

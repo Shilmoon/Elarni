@@ -151,6 +151,24 @@ Future<void> _save(WidgetTester tester) async {
 }
 
 void main() {
+  test('DNS list undo follows independent site edits and reordered identical endpoints', () {
+    Map<String,dynamic> profile(List<Map> rows, List<String> ids) => {
+      'ManagedSources':[for(final id in ids) {'id':id,'destination':'dns','url':'https://lists.example/$id'}],
+      'DnsLookups':{'Version':1,'Resolvers':[{'Type':'DoU','IP':'127.0.0.1'},...rows]},
+    };
+    Map row(String ip,List<String> lists,[List<String> domains=const []]) =>
+        {'Type':'DoU','IP':ip,'Domains':domains,if(lists.isNotEmpty)'Lists':lists};
+    for(final duplicate in [false,true]) {
+      final first=row('127.0.0.2',['a']);
+      final ip=duplicate?'127.0.0.2':'127.0.0.3';
+      final before=profile([first,row(ip,['b','c'])],['a','b','c']);
+      final sites=duplicate?<String>[]:['full:site.example'];
+      final after=profile([row(ip,['b'],sites),first],['a','b']);
+      final undo=describeChanges(before,after).firstWhere((change)=>change.toString().contains('lists.example')).revert();
+      expect(undo,profile([row(ip,['b','c'],sites),first],['a','b','c']));
+    }
+  });
+
   test('undo restores the managed list on its original DNS resolver', () {
     Map<String,dynamic> profile(bool owned, String? destination) => {
       'ManagedSources':[if(destination!=null) {'id':'corp','destination':destination,'url':'https://lists.example/corp'}],
