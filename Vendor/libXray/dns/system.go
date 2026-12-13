@@ -14,9 +14,10 @@ import (
 // Elarni: System DNS (Xray-core features/dns/system.go) asks the resolver of the network the
 // device is on for the names a profile lists for it. What that resolver is differs by platform:
 //
-//   - Android: the physical network's own DNS servers, asked over protected sockets
-//     (SetSystemDNS). Not the core's resolver, which also asks the bootstrap server: a name
-//     only the network knows must not go to a public resolver in its place.
+//   - Android: the physical network's own resolver, DnsResolver.rawQuery on that Network, which
+//     applies its Private DNS (SetSystemDNSNetwork, network_system.go). Not the core's resolver,
+//     which also asks the bootstrap server: a name only the network knows must not go to a public
+//     resolver in its place.
 //   - Windows and Linux local proxy: the OS resolver. Linux VPN uses a separate marked
 //     resolver. Never substitute the Windows tunnel bootstrap dialer for OS DNS policy.
 //   - Apple: the physical network's servers through mDNSResponder, scoped to that network's

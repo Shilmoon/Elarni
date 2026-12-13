@@ -17,14 +17,6 @@ internal fun androidResolverServers(bootstrap: InetAddress, useDefault: Boolean,
     return ordered.distinct().joinToString(",", transform = ::endpoint)
 }
 
-/** The servers System DNS asks (the core's SetSystemDNS): the physical network's own, up to three, and never the bootstrap
- *  server, which knows none of the names only the network knows. None with Private DNS on ([privateDns]): Android sends the
- *  network's lookups over TLS, and these would go in plain text. None when the physical network is not reliably identified
- *  ([identified]): its servers may be another network's. Without servers the names listed for System DNS go to the profile's
- *  resolvers, as every other name does. */
-internal fun androidSystemServers(network: List<InetAddress>, privateDns: Boolean = false, identified: Boolean = true): String =
-    networkServers(network, privateDns, identified).joinToString(",", transform = ::endpoint)
-
 /** Up to three of the physical network's usable [network] servers, in numeric text; none with Private DNS or unidentified. */
 private fun networkServers(network: List<InetAddress>, privateDns: Boolean, identified: Boolean): List<String> =
     network.asSequence().filter { identified && !privateDns }
@@ -65,14 +57,17 @@ internal class ResolverState<N>(
     private val readLink: (N) -> ResolverLink?,
     private val apply: (String) -> Unit,
     private val clear: () -> Unit,
-    /** Gives System DNS the network's own servers ([androidSystemServers]), "" for none; [clear] removes them too. */
-    private val applySystem: (String) -> Unit = {},
+    /** Binds System DNS to the identified physical network's own resolver ([SystemDnsAsker]), null for none. */
+    private val applySystem: (N?) -> Unit = {},
 ) {
     private val resolverLock = Any()
     private var installed = false
     private var network: N? = null
     private var servers: String? = null
-    private var systemServers: String? = null
+    /** Whether System DNS was bound since [install], to [systemNetwork] with the DNS of [systemDns]. */
+    private var systemBound = false
+    private var systemNetwork: N? = null
+    private var systemDns: String? = null
     private var bootstrap: InetAddress? = null
     private var useDefault = true
     /** The strict Private DNS provider of the identified physical network the installed resolver follows, which apps ask
@@ -90,10 +85,13 @@ internal class ResolverState<N>(
     fun reset() = synchronized(resolverLock) {
         try { clear() }
         finally {
+            if (systemNetwork != null) runCatching { applySystem(null) }
             installed = false
             network = null
             servers = null
-            systemServers = null
+            systemBound = false
+            systemNetwork = null
+            systemDns = null
             bootstrap = null
             useDefault = true
             privateDnsHost = null
@@ -133,7 +131,7 @@ internal class ResolverState<N>(
         val nextServers = androidResolverServers(bootstrap, useDefault,
             link?.dnsServers.orEmpty(), privateDns = link?.privateDnsActive == true, identified = identified)
         // First, and apart: System DNS never keeps asking a network that was left, whatever the core says to the list below.
-        reapplySystem(target != network, androidSystemServers(link?.dnsServers.orEmpty(), privateDns = link?.privateDnsActive == true, identified = identified))
+        reapplySystem(target?.takeIf { link != null }, link)
         if (target == network && nextServers == servers) {
             privateDnsHost = nextHost
             this.bootstrap = bootstrap
@@ -149,11 +147,74 @@ internal class ResolverState<N>(
         return true
     }
 
-    /** Gives System DNS [next] when it changed; a list the core refuses leaves System DNS without servers. */
-    private fun reapplySystem(moved: Boolean, next: String) {
-        if (next == systemServers && (!moved || next.isEmpty())) return
-        systemServers = runCatching { applySystem(next); next }.getOrElse { runCatching { applySystem("") }; "" }
+    /** Binds System DNS to [next], the identified physical network, or none, when the network or its DNS ([link]: servers,
+     *  Private DNS mode or host) changed: a new binding ends the questions of the last one, so no answer of a network left or
+     *  of its earlier DNS is taken. A network that cannot be bound leaves System DNS without one. */
+    private fun reapplySystem(next: N?, link: ResolverLink?) {
+        val dns = link?.let { dnsSignature(it.dnsServers, it.privateDnsActive, it.privateDnsServer) }
+        if (systemBound && next == systemNetwork && (next == null || dns == systemDns)) return
+        systemBound = true
+        systemDns = dns
+        systemNetwork = runCatching { applySystem(next); next }.getOrElse { runCatching { applySystem(null) }; null }
     }
+}
+
+/** The resolver of one physical [network] as System DNS asks it (the core's SystemDNSNetwork): each question goes to
+ *  [query] (Android's DnsResolver.rawQuery on that Network, which applies the network's Private DNS) and is answered,
+ *  failed or cancelled once. [close] (another network, a DNS change of this one, the core's stop) cancels every open
+ *  question and fails any asked later without asking the network. Generic over [N] so JVM tests need no Android. */
+internal class SystemDnsAsker<N>(
+    private val network: N,
+    /** Sends a whole DNS message on the network; calls one of its callbacks once, and returns what cancels it. */
+    private val query: (N, ByteArray, (ByteArray) -> Unit, () -> Unit) -> (() -> Unit),
+    private val answer: (Long, ByteArray) -> Unit,
+    private val failed: (Long) -> Unit,
+) {
+    private val lock = Any()
+    /** The open questions and what cancels each; null until the network's query call returned it. */
+    private val open = HashMap<Long, (() -> Unit)?>()
+    /** Questions cancelled before their query call returned: cancelled on the network once it has. */
+    private val cancelledEarly = HashSet<Long>()
+    private var closed = false
+
+    fun ask(id: Long, question: ByteArray) {
+        val accepted = synchronized(lock) { if (!closed) open[id] = null; !closed }
+        if (!accepted) return failed(id)
+        val cancel = try {
+            query(network, question, { reply -> if (finish(id)) answer(id, reply) }, { if (finish(id)) failed(id) })
+        } catch (_: Exception) {
+            synchronized(lock) { cancelledEarly.remove(id) }
+            if (finish(id)) failed(id)
+            return
+        }
+        val cancelNow = synchronized(lock) {
+            when {
+                open.containsKey(id) -> { open[id] = cancel; false }
+                else -> cancelledEarly.remove(id)
+            }
+        }
+        if (cancelNow) cancel()
+    }
+
+    fun cancel(id: Long) {
+        val cancel = synchronized(lock) {
+            if (!open.containsKey(id)) return
+            open.remove(id).also { if (it == null) cancelledEarly += id }
+        }
+        cancel?.invoke()
+    }
+
+    fun close() {
+        val cancels = synchronized(lock) {
+            closed = true
+            open.forEach { (id, cancel) -> if (cancel == null) cancelledEarly += id }
+            open.values.filterNotNull().also { open.clear() }
+        }
+        cancels.forEach { it() }
+    }
+
+    /** Ends the open question [id]; false when it ended already (answered, failed or cancelled). */
+    private fun finish(id: Long): Boolean = synchronized(lock) { open.containsKey(id).also { if (it) open.remove(id) } }
 }
 
 /** The strict Private DNS provider Home names, which apps ask instead of the tunnel's DNS: only while connected in VPN mode,
