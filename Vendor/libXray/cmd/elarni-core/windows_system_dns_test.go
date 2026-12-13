@@ -1,0 +1,401 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	features_dns "github.com/xtls/xray-core/features/dns"
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+// Elarni: System DNS in the Windows VPN worker (windows_system_dns.go). The decisions have no
+// build tag, so these tests run on every platform; the Windows calls are faked.
+
+var lanServer = netip.MustParseAddr("192.0.2.53")
+
+// A network whose DNS Windows sends in plaintext, as every setting read shows.
+func plainFacts() windowsDNSFacts {
+	return windowsDNSFacts{index: 7, servers: []netip.Addr{lanServer}, native: true}
+}
+
+func TestWindowsDecidesPlaintextOnlyWhenEverySettingShowsIt(t *testing.T) {
+	linkLocal := netip.MustParseAddr("fe80::1").WithZone("7")
+	cases := []struct {
+		name  string
+		edit  func(*windowsDNSFacts)
+		plain bool
+	}{
+		{"every setting read shows plaintext", func(*windowsDNSFacts) {}, true},
+		{"the policy allows encryption the servers do not offer", func(f *windowsDNSFacts) { f.policy = 2 }, true},
+		{"the policy prohibits encryption", func(f *windowsDNSFacts) { f.policy = 1 }, true},
+		{"a setting could not be read", func(f *windowsDNSFacts) { f.unread = true }, false},
+		{"the policy requires encryption", func(f *windowsDNSFacts) { f.policy = 3 }, false},
+		{"the policy has a value not known", func(f *windowsDNSFacts) { f.policy = 4 }, false},
+		{"a server has an encryption entry", func(f *windowsDNSFacts) { f.encryptedServers = []netip.Addr{lanServer} }, false},
+		{"a link-local server has an encryption entry", func(f *windowsDNSFacts) {
+			f.servers = append(f.servers, linkLocal)
+			f.encryptedServers = []netip.Addr{netip.MustParseAddr("fe80::1")}
+		}, false},
+		{"the network has an encrypted DNS setting of its own", func(f *windowsDNSFacts) { f.interfaceEncryption = true }, false},
+		{"discovery can upgrade the servers", func(f *windowsDNSFacts) { f.discovery = true }, false},
+		{"the network has no servers", func(f *windowsDNSFacts) { f.servers = nil }, false},
+	}
+	for _, c := range cases {
+		facts := plainFacts()
+		c.edit(&facts)
+		if got := facts.plaintext(); got != c.plain {
+			t.Errorf("%s: plaintext %v, want %v", c.name, got, c.plain)
+		}
+	}
+}
+
+func TestWindowsSystemDNSChoosesHowToAsk(t *testing.T) {
+	encrypted := func(f *windowsDNSFacts) { f.encryptedServers = []netip.Addr{lanServer} }
+	cases := []struct {
+		name   string
+		edit   func(*windowsDNSFacts)
+		domain string
+		route  windowsDNSRoute
+		reason string
+	}{
+		{"plaintext: the network's servers over the worker's sockets", func(*windowsDNSFacts) {}, "nas.home.arpa", routeServers, ""},
+		{"plaintext with protected routes: the guard lets the worker out", func(f *windowsDNSFacts) { f.protected = true }, "nas.home.arpa", routeServers, ""},
+		{"a name under a name rule: Windows' own resolver", func(f *windowsDNSFacts) { f.rules = []string{".home.arpa"} }, "nas.home.arpa", routeNative, ""},
+		{"a name outside the name rules stays on the servers", func(f *windowsDNSFacts) { f.rules = []string{".corp.example"} }, "nas.home.arpa", routeServers, ""},
+		{"encrypted: Windows' own resolver", encrypted, "nas.home.arpa", routeNative, ""},
+		{"encrypted with protected routes: unavailable", func(f *windowsDNSFacts) { encrypted(f); f.protected = true }, "nas.home.arpa", routeNone, systemDNSEncryptedProtected},
+		{"encrypted without DnsQueryRaw: unavailable", func(f *windowsDNSFacts) { encrypted(f); f.native = false }, "nas.home.arpa", routeNone, systemDNSEncryptedNoNative},
+		{"an unread setting counts as encrypted", func(f *windowsDNSFacts) { f.unread = true; f.protected = true }, "nas.home.arpa", routeNone, systemDNSEncryptedProtected},
+		{"no physical network", func(f *windowsDNSFacts) { f.index = 0 }, "nas.home.arpa", routeNone, systemDNSNoNetwork},
+		{"a network without servers", func(f *windowsDNSFacts) { f.servers = nil }, "nas.home.arpa", routeNone, systemDNSNoNetwork},
+	}
+	for _, c := range cases {
+		facts := plainFacts()
+		c.edit(&facts)
+		route, reason := facts.route(c.domain)
+		if route != c.route || reason != c.reason {
+			t.Errorf("%s: route %v (%q), want %v (%q)", c.name, route, reason, c.route, c.reason)
+		}
+	}
+}
+
+func TestNameRulesCoverTheirNamespaces(t *testing.T) {
+	cases := []struct {
+		rules  []string
+		domain string
+		covers bool
+	}{
+		{[]string{".corp.example"}, "git.corp.example", true},
+		{[]string{".corp.example"}, "corp.example", true},
+		{[]string{".Corp.Example."}, "GIT.corp.example.", true},
+		{[]string{".corp.example"}, "notcorp.example", false},
+		{[]string{"host.corp.example"}, "host.corp.example", true},
+		// Wider than Windows' exact match: wider only ever sends a name to Windows' own resolver.
+		{[]string{"host.corp.example"}, "a.host.corp.example", true},
+		{[]string{"."}, "nas.home.arpa", true},
+		{[]string{"*.corp.example"}, "nas.home.arpa", true},
+		{[]string{".corp.example", ".lan"}, "nas.home.arpa", false},
+		{nil, "nas.home.arpa", false},
+	}
+	for _, c := range cases {
+		if got := nameRuleCovers(c.rules, c.domain); got != c.covers {
+			t.Errorf("%v covers %q: %v, want %v", c.rules, c.domain, got, c.covers)
+		}
+	}
+}
+
+// fakeWindowsDNS stands for Windows: the facts it reads, DnsQueryRaw and the network's servers.
+type fakeWindowsDNS struct {
+	mu          sync.Mutex
+	facts       windowsDNSFacts
+	reads       int
+	now         time.Time
+	native      func(ctx context.Context) ([]byte, error)
+	nativeAsked atomic.Int32
+	serverAsked atomic.Int32
+	opened      int
+	closed      int
+	registered  []features_dns.SystemResolver
+	removed     int
+}
+
+func (w *fakeWindowsDNS) systemDNS() *windowsSystemDNS {
+	return &windowsSystemDNS{
+		read: func() windowsDNSFacts {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.reads++
+			return w.facts
+		},
+		native: func(ctx context.Context, query []byte, index uint32) ([]byte, error) {
+			w.nativeAsked.Add(1)
+			if index != 7 {
+				return nil, errors.New("asked off the physical network")
+			}
+			if w.native != nil {
+				return w.native(ctx)
+			}
+			return answerFor(query, [4]byte{198, 51, 100, 13}), nil
+		},
+		servers: func(servers []netip.Addr) (features_dns.SystemResolver, func(), error) {
+			w.mu.Lock()
+			w.opened++
+			w.mu.Unlock()
+			return exchangeFunc(func(_ context.Context, query []byte) ([]byte, error) {
+					w.serverAsked.Add(1)
+					return answerFor(query, [4]byte{198, 51, 100, 11}), nil
+				}), func() {
+					w.mu.Lock()
+					w.closed++
+					w.mu.Unlock()
+				}, nil
+		},
+		register: func(r features_dns.SystemResolver) func() {
+			w.mu.Lock()
+			w.registered = append(w.registered, r)
+			w.mu.Unlock()
+			return func() {
+				w.mu.Lock()
+				w.removed++
+				w.mu.Unlock()
+			}
+		},
+		now: func() time.Time {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.now
+		},
+		ttl: 5 * time.Second,
+	}
+}
+
+func (w *fakeWindowsDNS) current(t *testing.T) features_dns.SystemResolver {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.registered) == 0 {
+		t.Fatal("no resolver registered")
+	}
+	return w.registered[len(w.registered)-1]
+}
+
+func (w *fakeWindowsDNS) set(edit func(*windowsDNSFacts), later time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	edit(&w.facts)
+	w.now = w.now.Add(later)
+}
+
+type exchangeFunc func(context.Context, []byte) ([]byte, error)
+
+func (f exchangeFunc) Exchange(ctx context.Context, query []byte) ([]byte, error) {
+	return f(ctx, query)
+}
+
+func windowsQuery(t *testing.T, name string) []byte {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x5151, RecursionDesired: true})
+	b.StartQuestions()
+	if err := b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}); err != nil {
+		t.Fatal(err)
+	}
+	query, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return query
+}
+
+func answerFor(query []byte, a [4]byte) []byte {
+	var p dnsmessage.Parser
+	header, err := p.Start(query)
+	if err != nil {
+		return nil
+	}
+	question, err := p.Question()
+	if err != nil {
+		return nil
+	}
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true, RecursionAvailable: true})
+	b.StartQuestions()
+	b.Question(question)
+	b.StartAnswers()
+	b.AResource(dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: a})
+	reply, _ := b.Finish()
+	return reply
+}
+
+func answeredA(t *testing.T, reply []byte) [4]byte {
+	t.Helper()
+	var p dnsmessage.Parser
+	if _, err := p.Start(reply); err != nil {
+		t.Fatal(err)
+	}
+	p.SkipAllQuestions()
+	answer, err := p.AnswerHeader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := p.AResource()
+	if err != nil || answer.Type != dnsmessage.TypeA {
+		t.Fatal(err)
+	}
+	return a.A
+}
+
+func exchangeWindows(t *testing.T, r features_dns.SystemResolver, name string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	return r.Exchange(ctx, windowsQuery(t, name))
+}
+
+func TestWindowsSystemDNSAsksTheNetworksServersWhenWindowsWouldSendPlaintext(t *testing.T) {
+	w := &fakeWindowsDNS{facts: plainFacts()}
+	stop := w.systemDNS().start()
+	defer stop()
+	reply, err := exchangeWindows(t, w.current(t), "nas.home.arpa.")
+	if err != nil || answeredA(t, reply) != [4]byte{198, 51, 100, 11} {
+		t.Fatalf("got %v", err)
+	}
+	if w.serverAsked.Load() != 1 || w.nativeAsked.Load() != 0 {
+		t.Fatalf("servers asked %d, Windows asked %d", w.serverAsked.Load(), w.nativeAsked.Load())
+	}
+}
+
+// When Windows encrypts the network's DNS, the network's servers are never asked in plaintext,
+// even when Windows' own resolver fails (the guard, a server down): the profile's chain answers.
+func TestWindowsSystemDNSNeverSendsPlaintextWhenWindowsEncrypts(t *testing.T) {
+	w := &fakeWindowsDNS{facts: plainFacts()}
+	w.facts.encryptedServers = []netip.Addr{lanServer}
+	w.native = func(context.Context) ([]byte, error) { return nil, errors.New("DNS server failure") }
+	stop := w.systemDNS().start()
+	defer stop()
+	if _, err := exchangeWindows(t, w.current(t), "nas.home.arpa."); err == nil {
+		t.Fatal("answered although Windows' resolver failed")
+	}
+	if w.nativeAsked.Load() != 1 || w.serverAsked.Load() != 0 || w.opened != 0 {
+		t.Fatalf("Windows asked %d, servers asked %d, server resolvers opened %d", w.nativeAsked.Load(), w.serverAsked.Load(), w.opened)
+	}
+	w.native = nil
+	reply, err := exchangeWindows(t, w.current(t), "nas.home.arpa.")
+	if err != nil || answeredA(t, reply) != [4]byte{198, 51, 100, 13} {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestWindowsSystemDNSAsksNothingWhereItIsUnavailable(t *testing.T) {
+	w := &fakeWindowsDNS{facts: plainFacts()}
+	w.facts.encryptedServers = []netip.Addr{lanServer}
+	w.facts.protected = true
+	s := w.systemDNS()
+	stop := s.start()
+	defer stop()
+	if _, err := exchangeWindows(t, w.current(t), "nas.home.arpa."); err == nil {
+		t.Fatal("answered where System DNS is unavailable")
+	}
+	if w.nativeAsked.Load() != 0 || w.serverAsked.Load() != 0 {
+		t.Fatalf("Windows asked %d, servers asked %d", w.nativeAsked.Load(), w.serverAsked.Load())
+	}
+	if got := s.unavailable(0); got != systemDNSEncryptedProtected {
+		t.Fatalf("reported %q", got)
+	}
+}
+
+// Windows' resolver that never answers ends with the caller's time.
+func TestWindowsSystemDNSEndsWithTheCallersTime(t *testing.T) {
+	w := &fakeWindowsDNS{facts: plainFacts()}
+	w.facts.interfaceEncryption = true
+	w.native = func(ctx context.Context) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	stop := w.systemDNS().start()
+	defer stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	if _, err := w.current(t).Exchange(ctx, windowsQuery(t, "nas.home.arpa.")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("took %v", elapsed)
+	}
+}
+
+// Nothing tells the worker that the network's DNS settings changed: it reads them again at most
+// once per TTL, and a change registers a new resolver, so the core drops what the one it replaced
+// still answers. The replaced one answers nothing more.
+func TestWindowsSystemDNSFollowsChangedSettings(t *testing.T) {
+	w := &fakeWindowsDNS{facts: plainFacts()}
+	stop := w.systemDNS().start()
+	defer stop()
+	first := w.current(t)
+	if _, err := exchangeWindows(t, first, "nas.home.arpa."); err != nil {
+		t.Fatal(err)
+	}
+	w.set(func(*windowsDNSFacts) {}, time.Second)
+	if _, err := exchangeWindows(t, first, "nas.home.arpa."); err != nil {
+		t.Fatal(err)
+	}
+	if w.reads != 1 {
+		t.Fatalf("read the settings %d times within the TTL", w.reads)
+	}
+	w.set(func(f *windowsDNSFacts) { f.encryptedServers = []netip.Addr{lanServer} }, 5*time.Second)
+	if _, err := exchangeWindows(t, first, "nas.home.arpa."); !errors.Is(err, errSystemDNSChanged) {
+		t.Fatalf("the replaced configuration gave %v", err)
+	}
+	second := w.current(t)
+	if second == first || w.closed != 1 {
+		t.Fatalf("no new resolver after the change (server resolvers closed: %d)", w.closed)
+	}
+	reply, err := exchangeWindows(t, second, "nas.home.arpa.")
+	if err != nil || answeredA(t, reply) != [4]byte{198, 51, 100, 13} {
+		t.Fatalf("got %v", err)
+	}
+	asked := w.serverAsked.Load()
+	if _, err := exchangeWindows(t, first, "nas.home.arpa."); !errors.Is(err, errSystemDNSChanged) || w.serverAsked.Load() != asked {
+		t.Fatalf("the replaced configuration answered: %v", err)
+	}
+	// The same settings read again change nothing.
+	w.set(func(*windowsDNSFacts) {}, 5*time.Second)
+	if _, err := exchangeWindows(t, second, "nas.home.arpa."); err != nil || len(w.registered) != 2 {
+		t.Fatalf("got %v with %d resolvers registered", err, len(w.registered))
+	}
+}
+
+func TestWindowsSystemDNSFollowsTheNetwork(t *testing.T) {
+	w := &fakeWindowsDNS{facts: plainFacts()}
+	s := w.systemDNS()
+	stop := s.start()
+	defer stop()
+	first := w.current(t)
+	w.set(func(f *windowsDNSFacts) { f.index = 9; f.servers = []netip.Addr{netip.MustParseAddr("198.51.100.1")} }, 0)
+	s.refresh()
+	if w.current(t) == first || w.closed != 1 {
+		t.Fatal("the network change kept the resolver")
+	}
+	w.set(func(f *windowsDNSFacts) { f.index = 0 }, 0)
+	if got := s.unavailable(0); got != systemDNSNoNetwork {
+		t.Fatalf("reported %q", got)
+	}
+}
+
+func TestStoppedWindowsSystemDNSIsRemoved(t *testing.T) {
+	w := &fakeWindowsDNS{facts: plainFacts()}
+	stop := w.systemDNS().start()
+	first := w.current(t)
+	stop()
+	if w.removed != 1 || w.closed != 1 {
+		t.Fatalf("removed %d, server resolvers closed %d", w.removed, w.closed)
+	}
+	w.set(func(f *windowsDNSFacts) { f.index = 9 }, time.Minute)
+	if _, err := exchangeWindows(t, first, "nas.home.arpa."); err == nil || len(w.registered) != 1 {
+		t.Fatalf("a stopped resolver answered (%v) or registered again (%d)", err, len(w.registered))
+	}
+}

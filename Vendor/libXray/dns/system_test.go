@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,14 +35,26 @@ func askSystem(t *testing.T, resolver features_dns.SystemResolver, name string, 
 	return reply
 }
 
-func TestSystemDNSAsksTheNetworksServersOverProtectedSockets(t *testing.T) {
-	t.Cleanup(resetSystemDNS)
-	network := startFakeDNS(t)
-	var protected atomic.Int32
-	if err := setSystemDNS(network.address(), func(uintptr) bool { protected.Add(1); return true }, defaultStagger); err != nil {
+func serverResolver(t *testing.T, servers string, control func(string, string, syscall.RawConn) error) features_dns.SystemResolver {
+	t.Helper()
+	resolver, closeResolver, err := NewServerSystemResolver(servers, control)
+	if err != nil {
 		t.Fatal(err)
 	}
-	reply := askSystem(t, systemResolver(t), "git.ok.test.", 0x4242)
+	t.Cleanup(closeResolver)
+	return resolver
+}
+
+// The Windows VPN worker's resolver for a network whose DNS Windows sends in plaintext.
+func TestAServerResolverAsksItsServersOverProtectedSockets(t *testing.T) {
+	network := startFakeDNS(t)
+	var protected atomic.Int32
+	reply := askSystem(t, serverResolver(t, network.address(), func(_, address string, _ syscall.RawConn) error {
+		if address == network.address() {
+			protected.Add(1)
+		}
+		return nil
+	}), "git.ok.test.", 0x4242)
 	var parser dnsmessage.Parser
 	header, err := parser.Start(reply)
 	if err != nil || header.ID != 0x4242 {
@@ -55,66 +68,42 @@ func TestSystemDNSAsksTheNetworksServersOverProtectedSockets(t *testing.T) {
 	}
 }
 
-// Another network's servers replace the list: the next question goes to them only.
-func TestSystemDNSFollowsTheNetwork(t *testing.T) {
-	t.Cleanup(resetSystemDNS)
-	before := startFakeDNS(t)
-	after := startFakeDNSWith(t, func(s *fakeDNS) { s.a = [4]byte{198, 51, 100, 9} })
-	if err := setSystemDNS(before.address(), nil, defaultStagger); err != nil {
-		t.Fatal(err)
+// A socket that cannot be prepared (bound to the network) is never used.
+func TestAServerResolverWithoutAProtectedSocketAsksNothing(t *testing.T) {
+	network := startFakeDNS(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	refuse := func(string, string, syscall.RawConn) error { return errors.New("no route on the network") }
+	if _, err := serverResolver(t, network.address(), refuse).Exchange(ctx, aQuery("git.ok.test.", 1)); err == nil {
+		t.Fatal("answered without a protected socket")
 	}
-	resolver := systemResolver(t)
-	if err := setSystemDNS(after.address(), nil, defaultStagger); err != nil {
-		t.Fatal(err)
-	}
-	if _, a := replyA(askSystem(t, resolver, "git.ok.test.", 1)); a != [4]byte{198, 51, 100, 9} {
-		t.Fatalf("got %v from the network left", a)
-	}
-	if before.count("git.ok.test.", dnsmessage.TypeA) != 0 {
-		t.Fatal("the network left was asked")
+	if network.count("git.ok.test.", dnsmessage.TypeA) != 0 {
+		t.Fatal("the server was asked over an unprotected socket")
 	}
 }
 
-// Without servers (Private DNS, no identified network) and after a reset, System DNS has no
-// resolver, and the one it had answers nothing more.
-func TestSystemDNSWithoutServersHasNoResolver(t *testing.T) {
-	t.Cleanup(resetSystemDNS)
+// A closed resolver (the network or its DNS changed) answers nothing more.
+func TestAClosedServerResolverAnswersNothing(t *testing.T) {
 	network := startFakeDNS(t)
-	if err := setSystemDNS(network.address(), nil, defaultStagger); err != nil {
+	resolver, closeResolver, err := NewServerSystemResolver(network.address(), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	old := systemResolver(t)
-	if err := setSystemDNS("", nil, defaultStagger); err != nil {
-		t.Fatal(err)
-	}
-	if resolver, _ := features_dns.CurrentSystemResolver(); resolver != nil {
-		t.Fatal("System DNS kept a resolver without servers")
-	}
-	if _, err := old.Exchange(context.Background(), aQuery("git.ok.test.", 1)); !errors.Is(err, errResolverClosed) {
-		t.Fatalf("the removed resolver gave %v", err)
-	}
-	if err := setSystemDNS(network.address(), nil, defaultStagger); err != nil {
-		t.Fatal(err)
-	}
-	resetSystemDNS()
-	if resolver, _ := features_dns.CurrentSystemResolver(); resolver != nil {
-		t.Fatal("System DNS kept a resolver after the reset")
+	closeResolver()
+	if _, err := resolver.Exchange(context.Background(), aQuery("git.ok.test.", 1)); !errors.Is(err, errResolverClosed) {
+		t.Fatalf("the closed resolver gave %v", err)
 	}
 	if network.count("git.ok.test.", dnsmessage.TypeA) != 0 {
 		t.Fatal("the network was asked")
 	}
-	if err := setSystemDNS("not an address", nil, defaultStagger); err == nil {
+	if _, _, err := NewServerSystemResolver("not an address", nil); err == nil {
 		t.Fatal("took a server that is no address")
 	}
 }
 
-func TestSystemDNSAsksAgainOverTCPForAnAnswerCutShort(t *testing.T) {
-	t.Cleanup(resetSystemDNS)
+func TestAServerResolverAsksAgainOverTCPForAnAnswerCutShort(t *testing.T) {
 	network := startFakeDNSWith(t, func(s *fakeDNS) { s.tcp, s.truncate = true, true })
-	if err := setSystemDNS(network.address(), nil, defaultStagger); err != nil {
-		t.Fatal(err)
-	}
-	reply := askSystem(t, systemResolver(t), "git.ok.test.", 3)
+	reply := askSystem(t, serverResolver(t, network.address(), nil), "git.ok.test.", 3)
 	if truncatedReply(reply) {
 		t.Fatal("the answer is still cut short")
 	}
@@ -147,13 +136,9 @@ func TestTheProcessResolverAsSystemDNS(t *testing.T) {
 	}
 }
 
-func TestSystemDNSRetriesAnOversizedUDPDatagramWithoutTC(t *testing.T) {
-	t.Cleanup(resetSystemDNS)
+func TestAServerResolverRetriesAnOversizedUDPDatagramWithoutTC(t *testing.T) {
 	network := startFakeDNSWith(t, func(s *fakeDNS) { s.largeUDP = true; s.largeTCP = true; s.tcp = true })
-	if err := setSystemDNS(network.address(), nil, defaultStagger); err != nil {
-		t.Fatal(err)
-	}
-	response := askSystem(t, systemResolver(t), "large.ok.test.", 7)
+	response := askSystem(t, serverResolver(t, network.address(), nil), "large.ok.test.", 7)
 	var msg dnsmessage.Message
 	if err := msg.Unpack(response); err != nil || len(msg.Answers) != 90 || network.count("tcp large.ok.test.", dnsmessage.TypeA) != 1 {
 		t.Fatalf("incomplete answer after oversized datagram: %d records, %v", len(msg.Answers), err)

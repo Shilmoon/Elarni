@@ -4,8 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
-	"sync"
-	"time"
+	"syscall"
 
 	features_dns "github.com/xtls/xray-core/features/dns"
 	"golang.org/x/net/dns/dnsmessage"
@@ -90,46 +89,16 @@ func (e configExchange) Exchange(ctx context.Context, query []byte) ([]byte, err
 	return reply, err
 }
 
-var systemDNS struct {
-	sync.Mutex
-	config *resolverConfig
-	remove func()
-}
-
-// setSystemDNS makes the comma-separated servers what System DNS asks, or gives the list in use
-// the new servers (another network); "" leaves System DNS without a resolver.
-func setSystemDNS(servers string, protect protectSocket, stagger time.Duration) error {
-	systemDNS.Lock()
-	defer systemDNS.Unlock()
-	if servers == "" {
-		resetSystemDNSLocked()
-		return nil
-	}
-	if systemDNS.config != nil {
-		return systemDNS.config.update(servers)
-	}
-	_, config, err := newConfigurableResolver(servers, protect, stagger)
+// NewServerSystemResolver gives a System DNS resolver that asks the comma-separated servers
+// (host:port) over UDP, and over TCP when the answer was cut short. control prepares each socket
+// as net.Dialer.Control does; a socket it fails is not used. closeResolver ends it: what it still
+// asks stops and it answers nothing more. The Windows VPN worker uses it for a network whose DNS
+// Windows itself sends in plaintext (cmd/elarni-core/windows_system_dns.go).
+func NewServerSystemResolver(servers string, control func(network, address string, c syscall.RawConn) error) (resolver features_dns.SystemResolver, closeResolver func(), err error) {
+	_, config, err := newConfigurableResolver(servers, nil, defaultStagger)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	systemDNS.config = config
-	systemDNS.remove = features_dns.SetSystemResolver(configExchange{config: config})
-	return nil
-}
-
-func resetSystemDNS() {
-	systemDNS.Lock()
-	defer systemDNS.Unlock()
-	resetSystemDNSLocked()
-}
-
-func resetSystemDNSLocked() {
-	if systemDNS.remove != nil {
-		systemDNS.remove()
-		systemDNS.remove = nil
-	}
-	if systemDNS.config != nil {
-		systemDNS.config.close()
-		systemDNS.config = nil
-	}
+	config.dialer.Control = control
+	return configExchange{config: config}, config.close, nil
 }

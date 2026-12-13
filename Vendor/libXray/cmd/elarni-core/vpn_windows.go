@@ -47,7 +47,9 @@ var vpnBroker struct {
 	assets  string // the revision of the child's last started tunnel, whose files it may still hold
 	metrics *xray.RuntimeMetrics
 	path    *uint64 // the child's path generation, once its running tunnel reported it
-	replies chan vpnReply
+	// Why System DNS is unavailable on the running tunnel ("" when it is available), once it said.
+	systemDNS *string
+	replies   chan vpnReply
 }
 
 type vpnRequest struct {
@@ -96,6 +98,9 @@ type vpnReply struct {
 	Failover *xray.FailoverStatus `json:"failover,omitempty"`
 	// The child's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
 	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
+	// Why System DNS is unavailable on this tunnel ("" when it is available; windows_system_dns.go),
+	// sent when it changed and first by each tunnel.
+	SystemDNS *string `json:"systemDNS,omitempty"`
 }
 
 // SHELLEXECUTEINFOW is pointer-aligned by Go on the supported Windows x64 build.
@@ -238,6 +243,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 	pipe, process, replies := vpnBroker.pipe, vpnBroker.process, vpnBroker.replies
 	vpnBroker.metrics = nil
 	vpnBroker.path = nil
+	vpnBroker.systemDNS = nil
 	vpnBroker.assets = "" // until the child confirms this start
 	vpnBroker.Unlock()
 	if pipe == nil {
@@ -382,6 +388,7 @@ func stopVPN(payload json.RawMessage) (any, error) {
 	pipe, replies := vpnBroker.pipe, vpnBroker.replies
 	vpnBroker.metrics = nil
 	vpnBroker.path = nil
+	vpnBroker.systemDNS = nil
 	vpnBroker.Unlock()
 	if pipe == nil {
 		return nil, errors.New("vpn_failed")
@@ -437,6 +444,7 @@ func connectVPN() error {
 	vpnBroker.assets = ""
 	vpnBroker.metrics = nil
 	vpnBroker.path = nil
+	vpnBroker.systemDNS = nil
 	vpnBroker.Unlock()
 	connected := make(chan error, 1)
 	go func() {
@@ -511,8 +519,9 @@ func readVPNReplies(pipe *os.File, replies chan<- vpnReply) {
 		if readFrame(pipe, &reply) != nil {
 			return
 		}
-		// Metrics, log lines, connections, the failover's status, the path generation and a tunnel loss are events, not replies.
-		event := reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil
+		// Metrics, log lines, connections, the failover's status, the path generation, System DNS's state
+		// and a tunnel loss are events, not replies.
+		event := reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil || reply.SystemDNS != nil
 		vpnBroker.Lock()
 		if vpnBroker.pipe == pipe && !vpnBroker.closed {
 			if reply.Metrics != nil || reply.Lost {
@@ -522,6 +531,11 @@ func readVPNReplies(pipe *os.File, replies chan<- vpnReply) {
 				vpnBroker.path = reply.PathGeneration
 			} else if reply.Lost {
 				vpnBroker.path = nil
+			}
+			if reply.SystemDNS != nil {
+				vpnBroker.systemDNS = reply.SystemDNS
+			} else if reply.Lost {
+				vpnBroker.systemDNS = nil
 			}
 			xray.AppendLogs(reply.Logs)
 			relayedConnections.add(reply.Connections)
@@ -563,6 +577,15 @@ func platformPathGeneration() (uint64, bool) {
 	return *vpnBroker.path, true
 }
 
+func platformSystemDNS() (string, bool) {
+	vpnBroker.Lock()
+	defer vpnBroker.Unlock()
+	if vpnBroker.closed || vpnBroker.systemDNS == nil {
+		return "", false
+	}
+	return *vpnBroker.systemDNS, true
+}
+
 func platformTunnelUp() bool {
 	vpnBroker.Lock()
 	defer vpnBroker.Unlock()
@@ -593,6 +616,7 @@ func platformStop() error {
 	vpnBroker.up = false
 	vpnBroker.metrics = nil
 	vpnBroker.path = nil
+	vpnBroker.systemDNS = nil
 	vpnBroker.Unlock()
 	relayFailover(nil)
 	if pipe != nil {
@@ -1101,6 +1125,10 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	if err != nil {
 		return fail("routes", err)
 	}
+	// System DNS asks for the names the profile lists for it on the physical network, as long as
+	// the tunnel runs (windows_system_dns.go).
+	systemDNS := newWindowsSystemDNS(len(protected) > 0)
+	defer systemDNS.start()()
 	fallback := fallbackRoutes(tunnelRoutes, request.RoutePolicy != nil && request.RoutePolicy.BlockWithoutVPN)
 	// Taken before the routes are placed, so the app gets a warning about them with the tunnel's first lines.
 	logCursor := xray.LastLogSeq()
@@ -1235,6 +1263,9 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	// The path generation last sent to the broker, which passes it on to the app.
 	var pathSent bool
 	var pathLast uint64
+	// What was last sent of System DNS's availability.
+	var systemDNSSent bool
+	var systemDNSLast string
 	for {
 		select {
 		case <-closed:
@@ -1299,9 +1330,18 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 			}
 			reply.Failover = failover.read()
 			if generation := internet.PathGeneration(); !pathSent || generation != pathLast {
+				if pathSent {
+					// Another physical network: its servers and settings.
+					systemDNS.refresh()
+				}
 				reply.PathGeneration, pathSent, pathLast = &generation, true, generation
 			}
-			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.PathGeneration != nil) && writeFrame(pipe, reply) != nil {
+			// A DNS settings change has no notification: read again at most every 30 s here, and on
+			// a lookup when older than 5 s.
+			if reason := systemDNS.unavailable(30 * time.Second); !systemDNSSent || reason != systemDNSLast {
+				reply.SystemDNS, systemDNSSent, systemDNSLast = &reason, true, reason
+			}
+			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.PathGeneration != nil || reply.SystemDNS != nil) && writeFrame(pipe, reply) != nil {
 				return 1, true, true
 			}
 		}
