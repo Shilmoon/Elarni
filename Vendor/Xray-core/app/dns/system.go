@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -40,9 +41,10 @@ type systemLookup struct {
 	cancel context.CancelFunc
 	closed bool
 	stop   func()
-	// calls are the address questions being asked: one more for the same name and type waits for
-	// that answer. A platform whose resolver sends the question back through the tunnel so waits
-	// for itself at most once, until the time is up, instead of asking again and again.
+	// calls are the questions being asked, of addresses and forwarded types alike: one more for the
+	// same name and type waits for that answer. A platform whose resolver sends the question back
+	// through the tunnel so waits for itself at most once, until the time is up, instead of asking
+	// again and again.
 	calls map[systemKey]*systemCall
 }
 
@@ -51,6 +53,7 @@ type systemKey struct {
 	generation uint64
 	name       string
 	qType      dnsmessage.Type
+	forwarded  bool // a query SystemExchange forwards, not one of lookupIP's own
 }
 
 type systemCall struct {
@@ -58,6 +61,8 @@ type systemCall struct {
 	ips  []net.IP
 	ttl  uint32
 	ok   bool
+	// A forwarded call's query and the network's reply to it.
+	query, reply []byte
 }
 
 func newSystemLookup(config *Config_SystemLookup) (*systemLookup, error) {
@@ -404,6 +409,46 @@ func (s *systemLookup) addresses(ctx context.Context, network systemNetwork, dom
 	return call.ips, call.ttl, call.ok
 }
 
+// forwarded asks the network's resolver query, a forwarded question for domain of qType, or waits
+// for the same question asked already: one exchange per question at a time, as for addresses. A
+// query that differs from the one being asked in anything but its ID takes no reply made for
+// another; it asks after that exchange ended, within its own time.
+func (s *systemLookup) forwarded(ctx context.Context, network systemNetwork, query []byte, domain string, qType dnsmessage.Type) ([]byte, bool) {
+	key := systemKey{path: network.path, generation: network.generation, name: systemName(domain), qType: qType, forwarded: true}
+	for {
+		s.mu.Lock()
+		call := s.calls[key]
+		if call == nil {
+			// A copy: the caller's query may be a pooled buffer it releases while others compare.
+			call = &systemCall{done: make(chan struct{}), query: append([]byte(nil), query...)}
+			s.calls[key] = call
+			s.mu.Unlock()
+			call.reply, _, _, call.ok = network.exchange(ctx, query, domain, qType)
+			s.mu.Lock()
+			delete(s.calls, key)
+			s.mu.Unlock()
+			close(call.done)
+			return call.reply, call.ok
+		}
+		s.mu.Unlock()
+		select {
+		case <-call.done:
+		case <-network.path.Done():
+			return nil, false
+		case <-ctx.Done():
+			return nil, false
+		}
+		if sameQuery(call.query, query) {
+			return call.reply, call.ok
+		}
+	}
+}
+
+// sameQuery reports whether a and b are one query but for their IDs.
+func sameQuery(a, b []byte) bool {
+	return len(a) == len(b) && len(a) >= 2 && bytes.Equal(a[2:], b[2:])
+}
+
 // UsesSystemDNS implements dns.SystemLookup.
 func (s *DNS) UsesSystemDNS(domain string) bool {
 	return s.system.covers(domain)
@@ -430,7 +475,10 @@ func (s *DNS) SystemExchange(ctx context.Context, domain string, query []byte) (
 	defer cancel()
 	for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
 		network := s.system.network()
-		reply, _, _, ok := network.exchange(ctx, query, domain, question.Type)
+		if network.path == nil {
+			break
+		}
+		reply, ok := s.system.forwarded(ctx, network, query, domain, question.Type)
 		if !network.current() {
 			continue
 		}

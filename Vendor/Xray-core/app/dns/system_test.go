@@ -145,6 +145,8 @@ func TestSystemDNSAnswersItsNamesBeforeTheNameServers(t *testing.T) {
 			[]string{"2001:db8::7"}, []string{"git.internal.lan. TypeAAAA"}, []dnsmessage.Type{dnsmessage.TypeAAAA}},
 		{"a refusal goes on", answering(dnsmessage.RCodeRefused), ipv4Only,
 			[]string{"192.0.2.7"}, []string{"git.internal.lan. TypeA"}, []dnsmessage.Type{dnsmessage.TypeA}},
+		{"a server failure goes on", answering(dnsmessage.RCodeServerFailure), ipv4Only,
+			[]string{"192.0.2.7"}, []string{"git.internal.lan. TypeA"}, []dnsmessage.Type{dnsmessage.TypeA}},
 		{"a failure goes on", func(context.Context, []byte) ([]byte, error) { return nil, go_errors.New("no route") }, ipv4Only,
 			[]string{"192.0.2.7"}, []string{"git.internal.lan. TypeA"}, []dnsmessage.Type{dnsmessage.TypeA}},
 		{"an answer cut short goes on", func(_ context.Context, query []byte) ([]byte, error) { return truncatedEmpty(query), nil }, ipv4Only,
