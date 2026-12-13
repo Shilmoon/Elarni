@@ -125,6 +125,7 @@ void main() {
     Duration checkSettle = Duration.zero,
     bool settle = true,
     bool desktopCore = true,
+    bool linux = false,
     bool serverCarriesUdp = true,
     bool serverRouting = false,
     double textScale = 1,
@@ -161,6 +162,7 @@ void main() {
               checkSettle: checkSettle,
               settings: settings,
               desktopCore: desktopCore,
+              linux: linux,
               profiles: profiles ?? [_profile()],
               assignedId: assignedId,
               subscriptionName: subscriptionName,
@@ -348,7 +350,7 @@ void main() {
     Future<void> show(Map<String, Object?> response, {String tag = 'dns', bool udp = true}) async {
       final seenUdp = <bool>[];
       await pump(
-        tester, serverCarriesUdp: udp,
+        tester, serverCarriesUdp: udp, linux: true,
         profiles: [_profile(json: jsonEncode({'Name': tag}))],
         explainHandler: (op, p) {
           if (op != 'routingOverview') return null;
@@ -471,6 +473,15 @@ void main() {
       groups: [{'action': 'direct', 'rules': [_rule('domain:ru', kind: 'tld', label: 'ru')]}],
     ), tag: 'sites-only');
     expect(find.byKey(const Key('routing-network-matching')), findsNothing);
+  });
+
+  testWidgets('Windows VPN keeps scoped domains on profile resolvers', (tester) async {
+    await pump(tester, settings: const TunnelSettings(xrayTunEnabled: true),
+      explainHandler: (op, payload) => op == 'routingOverview'
+          ? _overview(resolvers: [_res('DoU', '127.0.0.1')], system: ['*.internal.lan'])
+          : null);
+    expect(find.textContaining('On Windows, System DNS is available only in local proxy mode.'), findsOneWidget);
+    expect(find.text('Only these domains · DNS goes directly to your network'), findsNothing);
   });
 
   testWidgets('macOS Strict skips System DNS in the summary and site check', (tester) async {

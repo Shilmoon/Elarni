@@ -20,6 +20,7 @@ Future<void> openEditor(
   Map<String, Object?> value,
   void Function(String?) saved, {
   bool systemDnsUnavailable = false,
+  bool windowsVpn = false,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1100, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -44,6 +45,7 @@ Future<void> openEditor(
                         explain: explain,
                         overviewSettle: Duration.zero,
                         systemDnsUnavailable: systemDnsUnavailable,
+                        windowsVpn: windowsVpn,
                       ),
                     ),
                   ),
@@ -850,6 +852,20 @@ void main() {
       await openEditor(tester, value, (result) => saved = result, systemDnsUnavailable: true);
       await section(tester, 'DNS');
       expect(find.byKey(const Key('routing-dns-system-strict')), findsOneWidget);
+      final result = await save(tester, () => saved);
+      expect((result['DnsLookups'] as Map)['SystemDomains'], ['*.internal.lan']);
+    });
+
+    testWidgets('Windows VPN keeps scoped names for local proxy mode', (tester) async {
+      String? saved;
+      final value = profile()..['DnsLookups'] = {
+        'Version': 1,
+        'Resolvers': [{'Type': 'DoU', 'IP': '127.0.0.1'}],
+        'SystemDomains': ['*.internal.lan'],
+      };
+      await openEditor(tester, value, (result) => saved = result, windowsVpn: true);
+      await section(tester, 'DNS');
+      expect(find.textContaining('On Windows, System DNS is available only in local proxy mode.'), findsOneWidget);
       final result = await save(tester, () => saved);
       expect((result['DnsLookups'] as Map)['SystemDomains'], ['*.internal.lan']);
     });

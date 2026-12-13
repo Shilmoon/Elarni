@@ -2297,6 +2297,7 @@ extension _HomeEditors on _ElarniHomeState {
     // macOS's kill switch is Include all networks: no lookup reaches the
     // network's own resolver.
     systemDnsUnavailable: !widget.desktopCore && _settings.includeAllNetworks,
+    windowsVpn: widget.windows && _settings.xrayTunEnabled,
     onSave: (content) => _runRouting(
       () => widget.tunnelControl.updateRoutingProfile(editing.id, content),
     ),

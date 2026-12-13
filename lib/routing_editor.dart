@@ -78,6 +78,7 @@ class RoutingEditor extends StatefulWidget {
     this.describeSettle,
     this.checkSettle,
     this.systemDnsUnavailable = false,
+    this.windowsVpn = false,
   });
   final String json;
 
@@ -112,6 +113,7 @@ class RoutingEditor extends StatefulWidget {
   /// The kill switch keeps lookups off the network (Apple's Include all
   /// networks): System DNS names go to the resolvers instead.
   final bool systemDnsUnavailable;
+  final bool windowsVpn;
 
   @override
   State<RoutingEditor> createState() => _RoutingEditorState();
@@ -1136,11 +1138,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         ],
                       ),
                     ),
-                    if (widget.systemDnsUnavailable)
+                    if (widget.systemDnsUnavailable || widget.windowsVpn)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
                         child: Text(
-                          l10n.dnsSystemStrict,
+                          widget.windowsVpn ? l10n.dnsSystemWindowsVpn : l10n.dnsSystemStrict,
                           key: const Key('routing-dns-system-strict'),
                           style: subtle.copyWith(color: scheme.error),
                         ),
@@ -1198,7 +1200,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
             children: [
               Text(l10n.dnsSystemTitle),
               Text(
-                l10n.dnsSystemOnly,
+                widget.windowsVpn ? l10n.dnsSystemWindowsVpn : l10n.dnsSystemOnly,
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
@@ -1597,7 +1599,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       children: [
         RuleCheckPanel(
           key: const Key('routing-check-panel'),
-          systemDnsUnavailable: widget.systemDnsUnavailable,
+          systemDnsUnavailable: widget.systemDnsUnavailable || widget.windowsVpn,
           explain: widget.explain,
           profileJson: profileJson,
           files: _draftFiles,

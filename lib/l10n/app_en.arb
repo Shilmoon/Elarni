@@ -2950,6 +2950,7 @@
   "dnsSystemRemove": "Remove System DNS",
   "dnsSystemOnly": "Only these domains · DNS goes directly to your network",
   "dnsSystemFallback": "If the network cannot answer, the next resolver may see this name.",
+  "dnsSystemWindowsVpn": "On Windows, System DNS is available only in local proxy mode. In VPN mode the resolvers below handle these names. Your list stays saved.",
   "dnsSystemStrict": "The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.",
   "dnsSystemAddHint": "Add a name, like *.internal.lan",
   "dnsSystemNeedsName": "System DNS needs at least one name.",

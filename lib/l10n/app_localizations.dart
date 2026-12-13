@@ -7838,6 +7838,12 @@ abstract class AppLocalizations {
   /// **'If the network cannot answer, the next resolver may see this name.'**
   String get dnsSystemFallback;
 
+  /// No description provided for @dnsSystemWindowsVpn.
+  ///
+  /// In en, this message translates to:
+  /// **'On Windows, System DNS is available only in local proxy mode. In VPN mode the resolvers below handle these names. Your list stays saved.'**
+  String get dnsSystemWindowsVpn;
+
   /// No description provided for @dnsSystemStrict.
   ///
   /// In en, this message translates to:

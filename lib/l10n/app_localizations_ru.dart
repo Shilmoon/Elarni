@@ -4944,6 +4944,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Если сеть не ответит, имя может увидеть следующий резолвер.';
 
   @override
+  String get dnsSystemWindowsVpn =>
+      'В Windows системный DNS доступен только в режиме локального прокси. В режиме VPN запросы для этих имён обрабатывают серверы ниже. Список сохраняется.';
+
+  @override
   String get dnsSystemStrict =>
       'Kill switch не пускает запросы в вашу сеть: пока он включён, эти имена спрашиваются у резолверов ниже. Список сохраняется.';
 

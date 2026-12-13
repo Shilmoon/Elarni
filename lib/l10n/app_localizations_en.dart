@@ -4857,6 +4857,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'If the network cannot answer, the next resolver may see this name.';
 
   @override
+  String get dnsSystemWindowsVpn =>
+      'On Windows, System DNS is available only in local proxy mode. In VPN mode the resolvers below handle these names. Your list stays saved.';
+
+  @override
   String get dnsSystemStrict =>
       'The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.';
 
