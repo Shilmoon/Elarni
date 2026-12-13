@@ -288,6 +288,20 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertEqual(draft.dnsRows[0].pending, "")
   }
 
+  func testUndoDoesNotCloneAnUnsubmittedSite() {
+    var draft = RoutingDraft(object: base)
+    draft.setDNSScope(1, true)
+    draft.addDNSRow()
+    draft.setDNSField(2, \.ip, draft.dnsRows[1].ip)
+    draft.setDNSScope(2, true)
+    draft.setDNSSites(2, ["full:corp.example"])
+    let before = draft.composed()
+    draft.setDNSField(2, \.pending, "private.lan")
+    draft.removeDNSRow(1)
+    draft.load(before)
+    XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "", "private.lan"])
+  }
+
   func testExplicitDNSScopeAndEmptyFields() throws {
     var draft = RoutingDraft(object: base)
     draft.setDNSScope(1, true)
@@ -311,6 +325,7 @@ final class RoutingDraftTests: XCTestCase {
     draft.setDNSScope(2, true)
     draft.moveDNSList(id, to: 2)
     let before = draft.composed()
+    draft.setDNSField(2, \.ip, "127.0.0.4")
     draft.sources.removeAll { $0["id"] as? String == id }
     let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
     let change = try XCTUnwrap(changes.first { $0.text.contains("lists.example") })

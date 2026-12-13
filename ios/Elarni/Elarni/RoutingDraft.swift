@@ -61,15 +61,26 @@ struct RoutingDraft {
     profile = object
     profile["FakeDNS"] = profile["FakeDNS"] ?? profile["FakeDns"] ?? "false"
     dns = DNSLookups.read(object)
-    for index in dns.rows.indices {
-      let row = dns.rows[index]
-      let matches = previous.indices.filter {
-        previous[$0].type == row.type && previous[$0].ip == row.ip && previous[$0].url == row.url
+    // Reserve matching scopes first. One previous row can supply at most one draft.
+    var available = Set(previous.indices)
+    var restored = Set<Int>()
+    for exact in [true, false] {
+      for index in dns.rows.indices where !restored.contains(index) {
+        let row = dns.rows[index]
+        let matches = previous.indices.filter { old in
+          available.contains(old) && previous[old].type == row.type &&
+            previous[old].ip == row.ip && previous[old].url == row.url &&
+            (!exact || (previous[old].domains == row.domains && previous[old].lists == row.lists))
+        }
+        guard let match = matches.contains(index) ? index : matches.first else { continue }
+        available.remove(match)
+        restored.insert(index)
+        dns.rows[index].pending = previous[match].pending
+        dns.rows[index].stash = row.domains ?? previous[match].stash
       }
-      let same = matches.filter { previous[$0].domains == row.domains && previous[$0].lists == row.lists }
-      let match = same.count == 1 ? same.first : (matches.contains(index) ? index : matches.first)
-      if let match { dns.rows[index].pending = previous[match].pending }
-      dns.rows[index].stash = row.domains ?? match.map { previous[$0].stash } ?? []
+    }
+    for index in dns.rows.indices where !restored.contains(index) {
+      dns.rows[index].stash = dns.rows[index].domains ?? []
     }
     hosts = (object["DnsHosts"] as? [String: String] ?? [:]).sorted { $0.key < $1.key }.map { DNSHostDraft(host: $0.key, address: $0.value) }
   }
@@ -472,11 +483,13 @@ enum RoutingChanges {
         return row["Domains"] != nil && row["Type"] as? String == oldRow.type &&
           (row["IP"] as? String ?? "") == oldRow.ip && (row["Url"] as? String ?? "") == oldRow.url
       }
-      let same = matches.filter {
+      let same = rows.indices.filter {
         rows[$0]["Domains"] as? [String] == oldRow.domains &&
           (rows[$0]["Lists"] as? [String] ?? []) == oldRow.lists.filter { $0 != key }
       }
-      guard let index = same.count == 1 ? same.first : (matches.contains(owner) ? owner : matches.first) else { return }
+      let exact = matches.filter { same.contains($0) }
+      let candidates = !exact.isEmpty ? exact : (matches.isEmpty ? same : matches)
+      guard let index = candidates.contains(owner) ? owner : candidates.first else { return }
       var lists = rows[index]["Lists"] as? [String] ?? []
       lists.insert(key, at: min(oldRow.lists.firstIndex(of: key) ?? lists.count, lists.count))
       rows[index]["Lists"] = lists
