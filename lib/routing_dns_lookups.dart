@@ -161,7 +161,9 @@ List<DnsLookupRow> placeDnsLookups(DnsLookupsDraft draft, List<String> ids) {
     if (index >= 0) {
       rows[index].domains ??= [];
       rows[index].lists = [...ids];
-    } else if (!ids.every((id) => rows.any((row) => row.lists.contains(id)))) {
+    } else if (!ids.every(
+      (id) => rows.any((row) => !row.general && row.lists.contains(id)),
+    )) {
       throw const FormatException('Missing DNS list owner');
     }
   } else if (draft.domesticDomainsAbsent &&

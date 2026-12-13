@@ -33,6 +33,19 @@ Map<String, dynamic> roundTrip(
 }
 
 void main() {
+  test('a copied implicit list owner must stay scoped', () {
+    final profile = legacy({
+      'ManagedSources': [dnsList('a')],
+    });
+    final draft = readDnsLookups(profile);
+    final placed = placeDnsLookups(draft, ['a']);
+    draft.rows
+      ..clear()
+      ..addAll(placed);
+    draft.rows.last.domains = null;
+    expect(() => writeDnsLookups(profile, draft), throwsFormatException);
+  });
+
   test(
     'saved system names are a snapshot and clearing a bootstrap removes aliases',
     () {
