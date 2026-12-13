@@ -7,6 +7,14 @@ import XCTest
 final class RoutingExplainTests: XCTestCase {
   private var directory: URL!
 
+  func testStrictOmitsSystemStepButKeepsFallback() {
+    let dns = DNSCheckView(fixed: nil, system: "*.internal.lan", fake: false, resolvers: [0], uncertain: false)
+    let fallback = DNSCheckView(fixed: nil, system: nil, fake: false, resolvers: [0], uncertain: false)
+    let ordinary = RoutingWords.checkDNS(fallback, nil, systemDNSUnavailable: false)
+    XCTAssertEqual(RoutingWords.checkDNS(dns, nil, systemDNSUnavailable: true), ordinary)
+    XCTAssertNotEqual(RoutingWords.checkDNS(dns, nil, systemDNSUnavailable: false), ordinary)
+  }
+
   override func setUpWithError() throws {
     directory = FileManager.default.temporaryDirectory.appendingPathComponent("routing-explain-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

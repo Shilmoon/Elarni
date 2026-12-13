@@ -1516,8 +1516,10 @@ class EditorPanel extends StatelessWidget {
 class RuleCheckPanel extends StatefulWidget {
   const RuleCheckPanel({
     super.key, required this.explain, required this.profileJson, this.files = GeoFilePaths.none,
+    this.systemDnsUnavailable = false,
     this.overview, this.labels = const {}, this.settle = const Duration(milliseconds: 150),
   });
+  final bool systemDnsUnavailable;
   final RoutingExplainClient explain;
   final String profileJson;
   final GeoFilePaths files;
@@ -1653,7 +1655,7 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Text(
-                checkDnsText(dns, widget.overview?.dns),
+                checkDnsText(dns, widget.overview?.dns, systemDnsUnavailable: widget.systemDnsUnavailable),
                 key: const Key('routing-check-dns'),
                 style: subtle,
               ),

@@ -306,7 +306,7 @@ NetworkRoutes? effectiveRoutes(
 /// How [dns] answers the checked name, told apart from where its connection
 /// goes: a fixed address, else System DNS and the resolvers in the order
 /// they are asked, named as [view] lists them.
-String checkDnsText(DnsCheckView dns, DnsView? view) {
+String checkDnsText(DnsCheckView dns, DnsView? view, {required bool systemDnsUnavailable}) {
   if (dns.fixed case final fixed?) {
     return l10n.checkDnsFixed(fixed.address, fixed.name);
   }
@@ -318,7 +318,7 @@ String checkDnsText(DnsCheckView dns, DnsView? view) {
           : l10n.dnsResolverNumber(index + 1),
   ].join(' → ');
   return [
-    if (dns.system case final system?)
+    if (dns.system case final system? when !systemDnsUnavailable)
       l10n.checkDnsSystem(system, names)
     else
       l10n.checkDnsResolvers(names),

@@ -1141,8 +1141,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         ],
                       ),
                     ),
-                    Text(l10n.dnsSystemOnly, style: subtle),
-                    Text(l10n.dnsSystemFallback, style: subtle),
                     if (widget.systemDnsUnavailable)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
@@ -1151,7 +1149,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
                           key: const Key('routing-dns-system-strict'),
                           style: subtle.copyWith(color: scheme.error),
                         ),
-                      ),
+                      )
+                    else ...[
+                      Text(l10n.dnsSystemOnly, style: subtle),
+                      Text(l10n.dnsSystemFallback, style: subtle),
+                    ],
                     const SizedBox(height: 8),
                     if (system.isNotEmpty)
                       chips([
@@ -1600,6 +1602,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       children: [
         RuleCheckPanel(
           key: const Key('routing-check-panel'),
+          systemDnsUnavailable: widget.systemDnsUnavailable,
           explain: widget.explain,
           profileJson: profileJson,
           files: _draftFiles,

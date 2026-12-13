@@ -212,7 +212,9 @@ struct RoutingView: View {
       if data.note == "addressFirst" { lines.append(String(localized: "Network rules above are checked against its address first. Enter the address to check them.")) }
       if !data.unchecked.isEmpty { lines.append(String(localized: "Not checked, their contents are not read: \(data.unchecked.map(ruleName).joined(separator: ", "))")) }
       // How the name is looked up, when the profile's DNS is in use.
-      if dnsFromProfile, let dns = data.dns { lines.append(RoutingWords.checkDNS(dns, rules?.dns)) }
+      if dnsFromProfile, let dns = data.dns {
+        lines.append(RoutingWords.checkDNS(dns, rules?.dns, systemDNSUnavailable: model.settings.includeAllNetworks))
+      }
       return lines
     default: return []
     }
@@ -601,7 +603,13 @@ struct RoutingView: View {
     if let system = dns.system {
       dnsRow(String(localized: "System DNS")) {
         Text(RoutingWords.join(system.names)).lineLimit(2)
-        Text("Only these domains · DNS goes directly to your network").font(.caption).foregroundStyle(AppPalette.secondary)
+        Group {
+          if model.settings.includeAllNetworks {
+            Text("The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.")
+          } else {
+            Text("Only these domains · DNS goes directly to your network")
+          }
+        }.font(.caption).foregroundStyle(AppPalette.secondary)
       }
       .accessibilityElement(children: .combine).accessibilityIdentifier("routing.dns.system")
     }

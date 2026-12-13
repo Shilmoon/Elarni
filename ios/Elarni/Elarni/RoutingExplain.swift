@@ -549,13 +549,14 @@ enum RoutingWords {
 
   /// How a checked name is looked up, in one line: the fixed address that answers it, else the network (System DNS)
   /// and the resolvers asked in turn, named as `view` lists them.
-  static func checkDNS(_ dns: DNSCheckView, _ view: DNSView?) -> String {
+  static func checkDNS(_ dns: DNSCheckView, _ view: DNSView?, systemDNSUnavailable: Bool) -> String {
     if let fixed = dns.fixed { return String(localized: "DNS: \(fixed.address) from the fixed address \(fixed.name); nothing is asked.") }
     let servers = view?.resolvers ?? []
     let names = dns.resolvers.map { index in
       servers.indices.contains(index) ? (servers[index].host.isEmpty ? servers[index].address : servers[index].host) : String(localized: "Resolver \(index + 1)")
     }.joined(separator: " → ")
-    var lines = [dns.system.map { String(localized: "DNS: your network first (\($0)), then \(names).") } ?? String(localized: "DNS: \(names).")]
+    let system = systemDNSUnavailable ? nil : dns.system
+    var lines = [system.map { String(localized: "DNS: your network first (\($0)), then \(names).") } ?? String(localized: "DNS: \(names).")]
     if dns.fake { lines.append(String(localized: "Apps get a Fake DNS address first.")) }
     if dns.uncertain { lines.append(String(localized: "A list not read yet may change this.")) }
     return lines.joined(separator: " ")

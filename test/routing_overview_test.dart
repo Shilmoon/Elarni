@@ -473,6 +473,35 @@ void main() {
     expect(find.byKey(const Key('routing-network-matching')), findsNothing);
   });
 
+  testWidgets('macOS Strict skips System DNS in the summary and site check', (tester) async {
+    await pump(
+      tester,
+      desktopCore: false,
+      settings: const TunnelSettings(includeAllNetworks: true),
+      explainHandler: (operation, payload) async {
+        if (operation == 'routingOverview') {
+          return _overview(
+            resolvers: [_res('DoU', '192.0.2.53')],
+            system: ['*.internal.lan'],
+          );
+        }
+        if (operation == 'routingCheck') {
+          return _check(target: {'name': 'db.internal.lan'}, action: 'proxy')
+            ..['dns'] = {
+              'system': '*.internal.lan', 'fake': false, 'resolvers': [0], 'uncertain': false,
+            };
+        }
+        return null;
+      },
+    );
+    expect(find.text('*.internal.lan'), findsOneWidget);
+    expect(find.text(l10n.dnsSystemStrict), findsOneWidget);
+    expect(find.text(l10n.dnsSystemOnly), findsNothing);
+    await tester.enterText(find.byKey(const Key('routing-check')), 'db.internal.lan');
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.checkDnsResolvers('192.0.2.53')), findsOneWidget);
+  });
+
   testWidgets('country codes name their country, other lists their code', (
     tester,
   ) async {

@@ -222,7 +222,10 @@ struct RoutingEditor: View {
               : String(localized: "Network rules above are checked against its address first. Enter the address to check them."))
           }
           if !check.unchecked.isEmpty { Text("Not checked, their contents are not read: \(check.unchecked.map(ruleName).joined(separator: ", "))") }
-          if let dns = check.dns { Text(RoutingWords.checkDNS(dns, overview?.dns)).accessibilityIdentifier("routing.editor.check.dns") }
+          if let dns = check.dns {
+            Text(RoutingWords.checkDNS(dns, overview?.dns, systemDNSUnavailable: model.settings.includeAllNetworks))
+              .accessibilityIdentifier("routing.editor.check.dns")
+          }
         }.font(.footnote).foregroundStyle(AppPalette.secondary)
       }
       .accessibilityElement(children: .combine).accessibilityIdentifier("routing.editor.check.result")
@@ -403,14 +406,15 @@ struct RoutingEditor: View {
           draft.system = nil; systemAdd = ""; systemInvalid = nil
         }
       }
-      Group {
-        Text("Only these domains · DNS goes directly to your network")
-        Text("If the network cannot answer, the next resolver may see this name.")
-      }.font(.footnote).foregroundStyle(AppPalette.secondary)
       // Include all networks keeps every lookup inside the tunnel.
       if model.settings.includeAllNetworks {
         Text("The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.")
           .font(.footnote).foregroundStyle(.red).accessibilityIdentifier("routing.editor.dns.system.strict")
+      } else {
+        Group {
+          Text("Only these domains · DNS goes directly to your network")
+          Text("If the network cannot answer, the next resolver may see this name.")
+        }.font(.footnote).foregroundStyle(AppPalette.secondary)
       }
       if !names.isEmpty {
         FlowLayout(spacing: 6, lineSpacing: 6) {

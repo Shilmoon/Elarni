@@ -463,6 +463,7 @@ typedef _Found = ({
 class _RoutingOverviewState extends State<RoutingOverview> {
   TunnelSettings get settings => widget.settings;
   bool get desktopCore => widget.desktopCore;
+  bool get _systemDnsUnavailable => !desktopCore && settings.includeAllNetworks;
   List<RoutingProfile> get profiles => widget.profiles;
   String? get assignedId => widget.assignedId;
   String? get subscriptionName => widget.subscriptionName;
@@ -1012,7 +1013,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         // own DNS replaces the profile's.
         if (check.dns case final dns? when settings.useDNSFromJSON)
           Text(
-            checkDnsText(dns, overview?.dns),
+            checkDnsText(dns, overview?.dns, systemDnsUnavailable: _systemDnsUnavailable),
             key: const Key('routing-check-dns'),
             style: subtle,
           ),
@@ -1894,6 +1895,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   }) => _DnsPanel(
     key: const Key('routing-dns-panel'),
     fromProfile: settings.useDNSFromJSON,
+    systemDnsUnavailable: _systemDnsUnavailable,
     hasProfile: active != null,
     dns: overview?.dns,
     pending: active != null && _overview.pending,
@@ -1910,6 +1912,7 @@ class _DnsPanel extends StatefulWidget {
   const _DnsPanel({
     super.key,
     required this.fromProfile,
+    required this.systemDnsUnavailable,
     required this.hasProfile,
     required this.dns,
     required this.pending,
@@ -1919,6 +1922,7 @@ class _DnsPanel extends StatefulWidget {
 
   /// Whether the DNS is the profile's; Settings > DNS can set its own.
   final bool fromProfile;
+  final bool systemDnsUnavailable;
 
   /// Whether an enabled profile is shown.
   final bool hasProfile;
@@ -2006,7 +2010,7 @@ class _DnsPanelState extends State<_DnsPanel> {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
-                Text(l10n.dnsSystemOnly, style: small),
+                Text(widget.systemDnsUnavailable ? l10n.dnsSystemStrict : l10n.dnsSystemOnly, style: small),
               ],
             ),
           ),
