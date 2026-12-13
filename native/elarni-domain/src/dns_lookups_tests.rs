@@ -521,6 +521,8 @@ fn fixed_address_names_with_stars_are_whole_wildcards_written_once() {
         json!({"NAS.Home":"127.0.0.1","nas.home":"127.0.0.2"}),
         json!({"*.lan":"127.0.0.1","full:*.lan":"127.0.0.2"}),
         json!({"a..lan":"127.0.0.1"}),
+        json!({".lan":"127.0.0.1"}),
+        json!({"*.lan":"127.0.0.1","FULL:*.lan":"127.0.0.2"}),
         json!({"*": "10.0.0.1"}),
         json!({"a*.lan": "10.0.0.1"}),
         json!({"a.*.lan": "10.0.0.1"}),

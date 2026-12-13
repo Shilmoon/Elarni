@@ -787,13 +787,17 @@ impl HappRoutingProfile {
         }
         let mut seen = BTreeMap::new();
         for (host, address) in &self.dns_hosts {
-            let bare = host.strip_prefix("full:").unwrap_or(host);
+            let bare = match host.split_once(':') {
+                Some((prefix, name)) if prefix.eq_ignore_ascii_case("full") => name,
+                _ => host.as_str(),
+            };
             let name = crate::dns_names::parse_dns_name(bare);
             let legacy = crate::dns_names::has_rule_prefix(bare)
                 || (host.is_ascii()
                     && !host.contains('*')
-                    && !host.ends_with('.')
-                    && !host.contains(".."));
+                    && !bare.starts_with('.')
+                    && !bare.ends_with('.')
+                    && !bare.contains(".."));
             if address.parse::<IpAddr>().is_err()
                 || (legacy && (host.is_empty() || host.len() > 253 || !host.is_ascii()))
                 || (!legacy && name.is_none())
