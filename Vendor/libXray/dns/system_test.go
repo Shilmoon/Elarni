@@ -159,3 +159,33 @@ func TestSystemDNSRetriesAnOversizedUDPDatagramWithoutTC(t *testing.T) {
 		t.Fatalf("incomplete answer after oversized datagram: %d records, %v", len(msg.Answers), err)
 	}
 }
+
+func TestSystemResolverDeadlineBoundsSynchronousLookup(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	resolver := netResolverExchange(func(context.Context, question, uint16) ([]byte, error) {
+		<-release
+		return []byte("late reply"), nil
+	})
+	query, err := (&dnsmessage.Message{Questions: []dnsmessage.Question{{
+		Name: dnsmessage.MustNewName("git.ok.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET,
+	}}}).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := resolver.Exchange(ctx, query)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want the caller's deadline", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("synchronous DNS lookup held up fallback")
+	}
+}

@@ -325,11 +325,11 @@ type uplinkLookups struct {
 	answers      map[string]uplinkAnswer // by the question, without its ID
 }
 
-// dialer is the Dial of a net.Resolver: a lookup that resolv.conf sends to the stub goes to the
-// resolvers of its name, any other as it is.
+// Scoped questions always use the current routing domains. Only bootstrap
+// queries may use an explicit non-stub nameserver from resolv.conf as-is.
 func (l *uplinkLookups) dialer() func(ctx context.Context, network, address string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		if !resolvedStub(address) {
+		if l.directScopes == nil && !resolvedStub(address) {
 			return l.dial(ctx, network, address)
 		}
 		conn := &uplinkConn{lookups: l, ctx: ctx, network: network, stub: address, packets: strings.HasPrefix(network, "udp")}
@@ -562,7 +562,9 @@ func (c *uplinkConn) Read(buffer []byte) (int, error) {
 		case reply := <-c.replies:
 			c.waiting--
 			if hasRecords(reply) {
-				c.lookups.keep(c.question, reply)
+				if c.lookups.directScopes == nil {
+					c.lookups.keep(c.question, reply)
+				}
 				return copy(buffer, reply), nil
 			}
 			if first == nil && len(reply) > 0 {

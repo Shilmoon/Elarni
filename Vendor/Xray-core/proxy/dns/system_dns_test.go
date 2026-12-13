@@ -239,3 +239,31 @@ func TestOnlyOneQuestionMayGoToSystemDNS(t *testing.T) {
 		t.Fatalf("system received multiple questions: %v", got)
 	}
 }
+
+func TestInvalidHijackedAddressQuestionsAreRejectedBeforeLookup(t *testing.T) {
+	client := &systemClient{staticClient: staticClient{ips: []net.IP{net.ParseIP("192.0.2.1"), net.ParseIP("2001:db8::1")}}}
+	h := &Handler{client: client, timeout: time.Minute, rules: []*DNSRule{{action: RuleAction_Hijack}}}
+	for _, qt := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
+		for _, invalid := range []string{"class", "opcode", "multiple", "response"} {
+			var msg dnsmessage.Message
+			common.Must(msg.Unpack(systemQueryFor("git.internal.lan.", qt, 10)))
+			switch invalid {
+			case "class":
+				msg.Questions[0].Class = dnsmessage.ClassCHAOS
+			case "opcode":
+				msg.OpCode = 2
+			case "multiple":
+				msg.Questions = append(msg.Questions, msg.Questions[0])
+			case "response":
+				msg.Response = true
+			}
+			wire, err := msg.Pack()
+			common.Must(err)
+			var reply dnsmessage.Message
+			common.Must(reply.Unpack(answerFor(t, h, net.Network_UDP, wire)))
+			if reply.RCode != dnsmessage.RCodeFormatError || len(reply.Answers) != 0 {
+				t.Errorf("%s %s: got %v, %d answers", qt, invalid, reply.RCode, len(reply.Answers))
+			}
+		}
+	}
+}

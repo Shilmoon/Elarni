@@ -524,6 +524,15 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					return err
 				}
 			case RuleAction_Hijack:
+				// LookupIP reconstructs a single IN query. Check the original
+				// packet before it can become a scoped network lookup.
+				if lookup, ok := h.resolver(now).(dns.SystemLookup); ok && lookup.UsesSystemDNS(domain) && !singleSystemQuestion(b.Bytes()) {
+					b.Release()
+					if err := h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeFormatError); err != nil {
+						return err
+					}
+					continue
+				}
 				b.Release()
 				if qType != dnsmessage.TypeA && qType != dnsmessage.TypeAAAA {
 					errors.LogError(ctx, "can only hijack A/AAAA records")

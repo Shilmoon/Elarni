@@ -25,9 +25,7 @@ import (
 var errNotAnsweredBySystem = errors.New("System DNS does not answer this type here")
 
 // netResolverExchange answers a whole query through the lookups of a *net.Resolver.
-type netResolverExchange struct {
-	resolver *net.Resolver
-}
+type netResolverExchange func(context.Context, question, uint16) ([]byte, error)
 
 func (e netResolverExchange) Exchange(ctx context.Context, query []byte) ([]byte, error) {
 	key, id, ok := parseQuery(query)
@@ -37,13 +35,37 @@ func (e netResolverExchange) Exchange(ctx context.Context, query []byte) ([]byte
 	if key.class != dnsmessage.ClassINET {
 		return nil, errNotAnsweredBySystem
 	}
-	return resolveHost(ctx, e.resolver, key, id, key.name)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Some OS lookups (including Windows DnsQuery) block past cancellation.
+	// Let fallback proceed on time and discard the late answer.
+	type result struct {
+		reply []byte
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		reply, err := e(ctx, key, id)
+		done <- result{reply, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case answer := <-done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return answer.reply, answer.err
+	}
 }
 
 // UseNetResolverForSystemDNS makes r what System DNS asks. The returned function takes it off
 // again, unless another took its place.
 func UseNetResolverForSystemDNS(r *net.Resolver) (remove func()) {
-	return features_dns.SetSystemResolver(netResolverExchange{resolver: r})
+	return features_dns.SetSystemResolver(netResolverExchange(func(ctx context.Context, key question, id uint16) ([]byte, error) {
+		return resolveHost(ctx, r, key, id, key.name)
+	}))
 }
 
 // configExchange asks a list of servers for System DNS: over UDP, and over TCP when the answer was
