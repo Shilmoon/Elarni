@@ -4069,6 +4069,31 @@ final class ElarniTests: XCTestCase {
     model.errorMessage = nil
   }
 
+  // A skipped switch save does not hold back the one behind it: a level picked after it is saved alone, and the
+  // skipped switch is left to a save that can carry it, here the save on leaving with the route it needs.
+  func testASkippedSwitchSaveDoesNotHoldBackTheOneBehindIt() async throws {
+    let (model, tunnel, cleanup) = try await makeSaveFixture(.off); defer { cleanup() }
+    let saved = model.settings
+    for typed in [false, true] {
+      tunnel.pauseSave = true
+      model.launchShown { try await model.saveSettings { $0.includedRoutes = ["10.0.0.0/8"] } }
+      while tunnel.pendingSave == nil { await Task.yield() }
+      let page = Page(model.settings)
+      let save = { ConnectionEditor.saveSwitches(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding) }
+      page.value.enforceRoutes = true; save(); page.value.killSwitch = .standard; save()
+      XCTAssertFalse(ConnectionEditor.dirty(model, kind: .routes, value: page.value, base: page.base, queued: page.queued))
+      if typed {
+        page.value.includedRoutes = ["172.16.0.0/12"]
+        ConnectionEditor.save(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding, leaving: true)
+      }
+      tunnel.resumeSave(error: IOSAppError.providerUnavailable); await settled(model)
+      XCTAssertEqual(model.settings.killSwitch, .standard, "typed: \(typed)")
+      XCTAssertEqual(model.settings.enforceRoutes, typed)
+      XCTAssertEqual(model.settings.includedRoutes, typed ? ["172.16.0.0/12"] : saved.includedRoutes)
+      model.errorMessage = nil; try await model.saveSettings(saved)
+    }
+  }
+
   // A page opened while a level was on its way shows it. The level refused, the page's own switch save shows what
   // is saved in the fields it did not change.
   func testASwitchSaveShowsWhatIsSavedInWhatThePageDidNotChange() async throws {

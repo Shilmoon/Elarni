@@ -416,6 +416,16 @@ struct ConnectionEditor: View {
   static func switchPlan(_ model: IOSAppModel, kind: Kind, draft: IOSTunnelSettings, base: IOSTunnelSettings, queued: QueuedSaves<IOSTunnelSettings>?) -> SwitchSavePlan? {
     switchSavePlan(kind: kind, saved: queued?.page ?? model.settings, draft: draft, base: queued?.page ?? base)
   }
+  /// What a save sends at its turn: `sent`, as changed since `from`, over what is saved by now. Behind a skipped save
+  /// it carries the skipped changes too; when they cannot be saved with it, `left` keeps them for the save behind it.
+  static func turn(_ model: IOSAppModel, kind: Kind, sent: IOSTunnelSettings, from: IOSTunnelSettings, typed: Bool,
+                   queued: QueuedSaves<IOSTunnelSettings>?) -> (next: IOSTunnelSettings, left: IOSTunnelSettings?) {
+    if let skipped = queued?.skipped {
+      let all = merge(kind: kind, saved: model.settings, draft: sent, base: skipped, typed: typed)
+      if (try? all.validate()) != nil { return (all, nil) }
+    }
+    return (merge(kind: kind, saved: model.settings, draft: sent, base: from, typed: typed), queued?.skipped)
+  }
   private var valid: Bool { (try? merged(typed: true).validate()) != nil }
   private func save(leaving: Bool) {
     Self.save(model, kind: kind, value: $value, base: $base, queued: $queued, leaving: leaving) { if !inline && !leaving { dismiss() } }
@@ -428,9 +438,9 @@ struct ConnectionEditor: View {
     let sent = value.wrappedValue, from = queued.wrappedValue?.page ?? base.wrappedValue
     QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: true), to: queued)
     model.launchShown({
-      let next = merge(kind: kind, saved: model.settings, draft: sent, base: queued.wrappedValue?.skipped ?? from, typed: true)
+      let (next, left) = turn(model, kind: kind, sent: sent, from: from, typed: true, queued: queued.wrappedValue)
       try await model.saveSettings(next)
-      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued, skipped: left)
       done()
     }, failed: {
       let reverted = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
@@ -439,10 +449,10 @@ struct ConnectionEditor: View {
   }
   /// `next` is saved: the draft, the base and the saves behind this one show it, apart from what `rebased` keeps.
   static func saved(_ next: IOSTunnelSettings, kind: Kind, sent: IOSTunnelSettings, value: Binding<IOSTunnelSettings>, base: Binding<IOSTunnelSettings>,
-                    queued: Binding<QueuedSaves<IOSTunnelSettings>?>) {
+                    queued: Binding<QueuedSaves<IOSTunnelSettings>?>, skipped: IOSTunnelSettings? = nil) {
     let was = base.wrappedValue, rebase = { rebased($0, kind: kind, next: next, sent: sent, base: was) }
     value.wrappedValue = rebase(value.wrappedValue); base.wrappedValue = next
-    QueuedSaves.end(queued, rest: rebase)
+    QueuedSaves.end(queued, rest: rebase, skipped: skipped)
   }
   /// Back on the page with nothing pending or on its way: it shows what is saved now. Not with a save of the page in
   /// the queue: the settings hold what is being saved by then, and a refused save puts the draft back from the base.
@@ -469,13 +479,12 @@ struct ConnectionEditor: View {
     if case .fullDraft = plan { full = true }
     QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: full), to: queued)
     model.launchShown({
-      let from = queued.wrappedValue?.skipped ?? from
-      let next = merge(kind: kind, saved: model.settings, draft: sent, base: from, typed: full)
+      let (next, left) = turn(model, kind: kind, sent: sent, from: from, typed: full, queued: queued.wrappedValue)
       // Not savable the way this save joined the queue (a save ahead of it was refused, or saved what it conflicts
       // with): its changes stay in the draft, and the next save of the page carries them.
-      guard (try? next.validate()) != nil else { QueuedSaves.end(queued, skipped: from); return }
+      guard (try? next.validate()) != nil else { QueuedSaves.end(queued, skipped: left ?? from); return }
       try await model.saveSettings(next)
-      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued, skipped: left)
     }, failed: {
       value.wrappedValue = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
     })
