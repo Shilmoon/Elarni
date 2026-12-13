@@ -432,6 +432,7 @@ const CHECKED_KEYS: &[&str] = &[
     "splithttpSettings",
     "streamSettings",
     "subjectSelector",
+    "systemLookup",
     "tag",
     "target",
     "targetStrategy",

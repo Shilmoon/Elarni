@@ -2390,6 +2390,10 @@ fn provider_keys_xray_reads_differently_are_rejected() {
     for profile in [
         json!({"outbounds": [reverse]}),
         json!({"outbounds": [folded_settings]}),
+        json!({"outbounds": [node("default", "one.example.com")], "dns": {
+            "servers": ["192.0.2.53"],
+            "SystemLookup": {"domains": ["printer.example"]}
+        }}),
         json!({"outbounds": [node("default", "one.example.com")], "routing": {
             "rules": [{"outboundTag": "default", "domain": ["example.com"]}],
             "rule\u{17F}": [{"inboundTag": ["r"], "outboundTag": "default"}]}}),
