@@ -17,6 +17,7 @@ struct DNSRow: Equatable {
   var lists: [String] = []
   /// Its sites while it answers every name, back when it answers only some.
   var stash: [String] = []
+  var pending = ""
 
   var general: Bool { domains == nil }
 

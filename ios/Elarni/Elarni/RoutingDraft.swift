@@ -34,6 +34,7 @@ struct RoutingDraft {
   /// The resolvers and System DNS names, written into the profile on Save (`DNSLookups.write`).
   private(set) var dns = DNSLookupsDraft(rows: [])
   var hosts: [DNSHostDraft] = []
+  private var importedHosts = Set<String>()
 
   init(_ profile: RoutingProfile?) { load(Self.draft(profile)) }
   init(object: [String: Any]) { load(object) }
@@ -55,12 +56,20 @@ struct RoutingDraft {
   /// Shows `object` in the editor: as it opened, or as an undo leaves it. A resolver keeps the sites it had while it
   /// answered every name, as the same row did before.
   mutating func load(_ object: [String: Any]) {
+    if profile.isEmpty { importedHosts = Set((object["DnsHosts"] as? [String: String] ?? [:]).keys) }
     let previous = dns.rows
     profile = object
     profile["FakeDNS"] = profile["FakeDNS"] ?? profile["FakeDns"] ?? "false"
     dns = DNSLookups.read(object)
     for index in dns.rows.indices {
-      dns.rows[index].stash = dns.rows[index].domains ?? (previous.indices.contains(index) ? previous[index].stash : [])
+      let row = dns.rows[index]
+      let matches = previous.indices.filter {
+        previous[$0].type == row.type && previous[$0].ip == row.ip && previous[$0].url == row.url
+      }
+      let same = matches.filter { previous[$0].domains == row.domains && previous[$0].lists == row.lists }
+      let match = same.count == 1 ? same.first : (matches.contains(index) ? index : matches.first)
+      if let match { dns.rows[index].pending = previous[match].pending }
+      dns.rows[index].stash = row.domains ?? match.map { previous[$0].stash } ?? []
     }
     hosts = (object["DnsHosts"] as? [String: String] ?? [:]).sorted { $0.key < $1.key }.map { DNSHostDraft(host: $0.key, address: $0.value) }
   }
@@ -242,6 +251,7 @@ struct RoutingDraft {
   /// while off.
   mutating func setDNSScope(_ index: Int, _ on: Bool) {
     guard dnsRows.indices.contains(index), on == dnsRows[index].general else { return }
+    dns.domesticDomainsAbsent = false
     editRows { rows in
       if on { rows[index].domains = rows[index].stash } else { rows[index].stash = rows[index].domains ?? []; rows[index].domains = nil; rows[index].lists = [] }
     }
@@ -302,9 +312,17 @@ struct RoutingDraft {
   /// a hostname (once, ignoring case and a final dot; a "*." name that is one) and an address. The store checks the rest.
   func validated() throws -> [String: Any] {
     if let dnsProblem { throw IOSAppError.invalidDNS(dnsProblem) }
+    for row in dns.rows {
+      if row.type == "DoH" && row.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        row.type == "DoU" && row.ip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        throw IOSAppError.invalidSettings
+      }
+    }
     var seen = Set<String>()
     for host in hosts {
-      guard let key = DNSLookups.hostKey(host.host), seen.insert(key).inserted,
+      let name = host.host.trimmingCharacters(in: .whitespacesAndNewlines)
+      let parsed = importedHosts.contains(name) ? DNSLookups.hostKey(name) : DNSLookups.nameKey(name)
+      guard let key = parsed, seen.insert(key).inserted,
             !host.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw IOSAppError.invalidSettings }
     }
     return composed()
@@ -443,6 +461,27 @@ enum RoutingChanges {
         items.insert(sources(before)[old], at: min(old, items.count))
       }
       profile["ManagedSources"] = items
+      let previous = DNSLookups.read(before).rows
+      guard let owner = previous.firstIndex(where: { $0.lists.contains(key) }),
+            var lookups = profile["DnsLookups"] as? [String: Any],
+            var rows = lookups["Resolvers"] as? [[String: Any]],
+            !rows.contains(where: { ($0["Lists"] as? [String] ?? []).contains(key) }) else { return }
+      let oldRow = previous[owner]
+      let matches = rows.indices.filter { index in
+        let row = rows[index]
+        return row["Domains"] != nil && row["Type"] as? String == oldRow.type &&
+          (row["IP"] as? String ?? "") == oldRow.ip && (row["Url"] as? String ?? "") == oldRow.url
+      }
+      let same = matches.filter {
+        rows[$0]["Domains"] as? [String] == oldRow.domains &&
+          (rows[$0]["Lists"] as? [String] ?? []) == oldRow.lists.filter { $0 != key }
+      }
+      guard let index = same.count == 1 ? same.first : (matches.contains(owner) ? owner : matches.first) else { return }
+      var lists = rows[index]["Lists"] as? [String] ?? []
+      lists.insert(key, at: min(oldRow.lists.firstIndex(of: key) ?? lists.count, lists.count))
+      rows[index]["Lists"] = lists
+      lookups["Resolvers"] = rows
+      profile["DnsLookups"] = lookups
     }
     let oldSources = Dictionary(sources(before).map { (id($0), $0) }, uniquingKeysWith: { first, _ in first })
     var seenSources = Set<String>()

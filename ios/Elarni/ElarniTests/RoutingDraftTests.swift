@@ -278,6 +278,49 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertNil(DNSLookups.hostKey("a.*.lan"))
   }
 
+  func testPendingSitesFollowTheirResolver() {
+    var draft = RoutingDraft(object: base)
+    draft.setDNSScope(1, true)
+    draft.setDNSField(1, \.pending, "private.lan")
+    draft.moveDNSRow(1, by: -1)
+    XCTAssertEqual(draft.dnsRows[0].pending, "private.lan")
+    draft.removeDNSRow(0)
+    XCTAssertEqual(draft.dnsRows[0].pending, "")
+  }
+
+  func testExplicitDNSScopeAndEmptyFields() throws {
+    var draft = RoutingDraft(object: base)
+    draft.setDNSScope(1, true)
+    draft.addSource(url: "https://lists.example/corp", destination: "dns")
+    XCTAssertEqual(try draft.validated()["DomesticDNSDomains"] as? [String], [])
+    draft.setDNSType(1, "DoH")
+    draft.setDNSField(1, \.url, "")
+    XCTAssertThrowsError(try draft.validated())
+    draft.setDNSType(1, "DoU")
+    draft.setDNSField(1, \.ip, "")
+    XCTAssertThrowsError(try draft.validated())
+  }
+
+  func testDNSUndoKeepsListOwnerAndRejectsNewInvalidHosts() throws {
+    var draft = RoutingDraft(object: base)
+    draft.setDNSScope(1, true)
+    draft.addSource(url: "https://lists.example/corp", destination: "dns")
+    let id = try XCTUnwrap(draft.dnsRows[1].lists.first)
+    draft.addDNSRow()
+    draft.setDNSField(2, \.ip, "127.0.0.3")
+    draft.setDNSScope(2, true)
+    draft.moveDNSList(id, to: 2)
+    let before = draft.composed()
+    draft.sources.removeAll { $0["id"] as? String == id }
+    let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
+    let change = try XCTUnwrap(changes.first { $0.text.contains("lists.example") })
+    draft.load(change.revert())
+    XCTAssertEqual(draft.dnsRows[2].lists, [id])
+    draft.hosts = [DNSHostDraft(host: "a..lan", address: "127.0.0.1")]
+    draft.load(draft.composed())
+    XCTAssertThrowsError(try draft.validated())
+  }
+
   func testResolversAreAddedMovedRemovedAndChecked() throws {
     var draft = RoutingDraft(object: base)
     XCTAssertTrue(draft.addDNSRow())

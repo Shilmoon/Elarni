@@ -29,7 +29,6 @@ struct RoutingEditor: View {
   @State private var showChanges = false
   @State private var showAll: Set<RuleAction> = []
   /// What each resolver's site field holds before it is added, by row.
-  @State private var dnsAdd: [Int: String] = [:]
   @State private var systemAdd = ""
   /// A System DNS name that is no name, kept in the field.
   @State private var systemInvalid: String?
@@ -392,7 +391,7 @@ struct RoutingEditor: View {
       var next = names
       var keys = Set(names.compactMap(DNSLookups.nameKey))
       for item in systemAdd.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init) {
-        guard let key = DNSLookups.nameKey(item) else { draft.system = next; systemAdd = item; systemInvalid = item; return }
+        guard let key = DNSLookups.nameKey(item) else { systemInvalid = item; return }
         if keys.insert(key).inserted { next.append(item) }
       }
       draft.system = next; systemAdd = ""; systemInvalid = nil
@@ -475,7 +474,7 @@ struct RoutingEditor: View {
         rowAction("chevron.up", String(localized: "Move up"), identifier: "routing.editor.dns.up.\(index)", enabled: index > 0) { draft.moveDNSRow(index, by: -1) }
         rowAction("chevron.down", String(localized: "Move down"), identifier: "routing.editor.dns.down.\(index)", enabled: index < rows.count - 1) { draft.moveDNSRow(index, by: 1) }
         rowAction("xmark", reason ?? String(localized: "Remove resolver"), identifier: "routing.editor.dns.remove.\(index)", enabled: reason == nil && rows.count > 1) {
-          draft.removeDNSRow(index); dnsAdd[index] = nil
+          draft.removeDNSRow(index)
         }
       }
       Picker(String(localized: "Resolver \(index + 1)"), selection: type) {
@@ -517,11 +516,12 @@ struct RoutingEditor: View {
             }
           }
         }
-        let added = Binding(get: { dnsAdd[index] ?? "" }, set: { dnsAdd[index] = $0 })
+        let added = field(\.pending)
         let add = {
           let items = added.wrappedValue.split(whereSeparator: \.isWhitespace).map(String.init)
-          if !items.isEmpty { draft.setDNSSites(index, sites + items.filter { !sites.contains($0) }) }
-          dnsAdd[index] = nil
+          var seen = Set(sites)
+          if !items.isEmpty { draft.setDNSSites(index, sites + items.filter { seen.insert($0).inserted }) }
+          added.wrappedValue = ""
         }
         HStack {
           TextField("Add a site or a list…", text: added).onSubmit(add)

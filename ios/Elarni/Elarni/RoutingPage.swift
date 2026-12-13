@@ -212,7 +212,7 @@ struct RoutingView: View {
       if data.note == "addressFirst" { lines.append(String(localized: "Network rules above are checked against its address first. Enter the address to check them.")) }
       if !data.unchecked.isEmpty { lines.append(String(localized: "Not checked, their contents are not read: \(data.unchecked.map(ruleName).joined(separator: ", "))")) }
       // How the name is looked up, when the profile's DNS is in use.
-      if dnsFromProfile, let dns = data.dns {
+      if let dns = data.dns, dns.fixed != nil || (dnsFromProfile && !dns.resolvers.isEmpty) {
         lines.append(RoutingWords.checkDNS(dns, rules?.dns, systemDNSUnavailable: model.settings.includeAllNetworks))
       }
       return lines
