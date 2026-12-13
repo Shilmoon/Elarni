@@ -85,4 +85,3 @@ func TestScopedSystemDNSAsksOnlyForHostNames(t *testing.T) {
 		}
 	}
 }
-
