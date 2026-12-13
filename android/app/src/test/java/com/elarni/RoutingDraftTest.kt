@@ -226,6 +226,9 @@ class RoutingDraftTest {
         assertTrue(draft.compose(strict = true).has("DomesticDNSDomains"))
         val id = draft.dnsRows[1].lists.single()
         val three = draft.addDnsRow()!!.dnsRow(2) { it.copy(ip = "127.0.0.3") }.dnsScope(2,true).moveDnsList(id,2)
+        val duplicate = three.dnsRow(2) { it.copy(ip = three.dnsRows[1].ip) }.dnsSites(2,listOf("full:internal.lan"))
+        val undo = RoutingChanges.describe(duplicate.compose(),duplicate.sources(three.sources.filterNot { it.string("id") == id }).compose()).single { it.kind == ChangeKind.Removed }.revert()
+        assertEquals(listOf(id),RoutingDraft.load(undo).dnsRows[2].lists)
         val before = three.compose()
         val after = three.sources(three.sources.filterNot { it.string("id") == id }).compose()
         val restored = RoutingChanges.describe(before, after).single { it.kind == ChangeKind.Removed }.revert()
@@ -249,6 +252,14 @@ class RoutingDraftTest {
         assertEquals("private.lan", moved.dnsRows.first().pending)
         assertEquals("", moved.dnsRows.last().pending)
         assertEquals("private.lan", RoutingDraft.load(moved.moveDnsRow(0,1).compose(), moved).dnsRows.last().pending)
+    }
+
+    @Test fun unrelatedUndoPreservesPendingInputAndImportedKeys() {
+        val edited = RoutingDraft.open(null).dnsScope(1,true).dnsRow(1) { it.copy(pending = "private.lan") }
+            .hosts(listOf("a..lan" to "127.0.0.1"))
+        val loaded = RoutingDraft.load(edited.compose(),edited)
+        assertEquals("private.lan",loaded.dnsRows[1].pending)
+        assertThrows(AppFailure::class.java) { loaded.compose(strict = true) }
     }
 
     @Test fun wildcardHostsAreNamesAndExactOnesStayDistinct() {

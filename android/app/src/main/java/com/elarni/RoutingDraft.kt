@@ -38,11 +38,16 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
         /** [composed] (a profile as [compose] writes it, such as an undo gives) in the editor; the sites [previous]'s
          *  resolvers kept while they answered every name stay kept. */
         fun load(composed: JSONObject, previous: RoutingDraft? = null) =
-            RoutingDraft(composed.copy(), hostRows(composed, sorted = false), stashed(DnsLookups.read(composed), previous?.dns))
+            RoutingDraft(composed.copy().apply {
+                // Undo changes editable rows, never which keys came from the imported profile.
+                if (previous != null) put("DnsHosts", previous.profile.mapObject("DnsHosts"))
+            }, hostRows(composed, sorted = false), stashed(DnsLookups.read(composed), previous?.dns))
         /** Only carry unsaved sites to the same resolver, even when Undo changes row order. */
         private fun stashed(dns: DnsLookupsDraft, previous: DnsLookupsDraft?) =
-            dns.copy(rows = dns.rows.map { row ->
-                val old = previous?.rows?.singleOrNull { it.type == row.type && it.ip == row.ip && it.url == row.url }
+            dns.copy(rows = dns.rows.mapIndexed { index, row ->
+                fun matches(old: DnsRow) = old.type == row.type && old.ip == row.ip && old.url == row.url
+                val old = previous?.rows?.getOrNull(index)?.takeIf { matches(it) && it.domains == row.domains }
+                    ?: previous?.rows?.singleOrNull(::matches)
                 row.copy(stash = row.domains ?: old?.stash.orEmpty(), pending = old?.pending.orEmpty())
             })
         fun decode(text: String): RoutingDraft {
@@ -346,12 +351,15 @@ object RoutingChanges {
                 else -> current.add(at.coerceIn(0, current.size), sources(before)[at].copy())
             }
             put("ManagedSources", JSONArray(current))
-            val original = DnsLookups.read(before).rows.singleOrNull { id in it.lists } ?: return
+            val previous = DnsLookups.read(before).rows
+            val index = previous.indexOfFirst { id in it.lists }
+            val original = previous.getOrNull(index) ?: return
             val rows = optJSONObject("DnsLookups")?.optJSONArray("Resolvers") ?: return
-            val owner = (0 until rows.length()).map(rows::getJSONObject).singleOrNull {
-                it.has("Domains") && it.string("Type") == original.type && it.string("IP") == original.ip &&
-                    it.string("Url") == original.url
-            } ?: return
+            fun matches(row: JSONObject) = row.has("Domains") && row.string("Type") == original.type &&
+                row.string("IP") == original.ip && row.string("Url") == original.url
+            val candidates = (0 until rows.length()).map(rows::getJSONObject).filter(::matches)
+            val owner = candidates.singleOrNull { it.strings("Domains") == original.domains }
+                ?: rows.optJSONObject(index)?.takeIf(::matches) ?: candidates.singleOrNull() ?: return
             if ((0 until rows.length()).none { id in rows.getJSONObject(it).strings("Lists") }) {
                 owner.put("Lists", JSONArray(owner.strings("Lists") + id))
             }
