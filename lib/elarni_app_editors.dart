@@ -2294,6 +2294,9 @@ extension _HomeEditors on _ElarniHomeState {
         const [],
     draft: editing.draft,
     serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
+    // macOS's kill switch is Include all networks: no lookup reaches the
+    // network's own resolver.
+    systemDnsUnavailable: !widget.desktopCore && _settings.includeAllNetworks,
     onSave: (content) => _runRouting(
       () => widget.tunnelControl.updateRoutingProfile(editing.id, content),
     ),

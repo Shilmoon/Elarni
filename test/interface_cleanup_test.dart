@@ -274,7 +274,7 @@ void main() {
         await tester.tap(find.text('DNS'));
         await tester.pumpAndSettle();
         await tester.enterText(
-          find.byKey(const ValueKey('routing-field:RemoteDNSIP')),
+          find.byKey(const ValueKey('routing-dns-ip:0')),
           '9.9.9.9',
         );
         await tester.tap(find.text('Advanced'));

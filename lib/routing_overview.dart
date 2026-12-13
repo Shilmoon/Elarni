@@ -1008,6 +1008,14 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             ),
             style: subtle,
           ),
+        // How the name is looked up, apart from where it goes; Settings'
+        // own DNS replaces the profile's.
+        if (check.dns case final dns? when settings.useDNSFromJSON)
+          Text(
+            checkDnsText(dns, overview?.dns),
+            key: const Key('routing-check-dns'),
+            style: subtle,
+          ),
       ],
       if ((stop != null && stop.step != 1 ||
               found?.named != null && found?.app == null) &&
@@ -1955,15 +1963,53 @@ class _DnsPanelState extends State<_DnsPanel> {
       children = [Text(widget.pending ? l10n.checkReading : l10n.checkUnreadable, style: subtle)];
     } else {
       final servers = dns.resolvers;
-      final second = dns.second;
-      final directNames = [
-        for (final site in second?.sites ?? const <RuleView>[])
-          ruleViewName(site),
-        for (final url in second?.lists ?? const <String>[])
-          managedListName(url),
-      ];
       final hosts = dns.hosts;
+      // What a resolver is asked for, under its address.
+      String? caption(int index) {
+        final server = servers[index];
+        switch (server.answers) {
+          case ResolverAnswers.none:
+            return l10n.routingDnsNoSites;
+          case ResolverAnswers.sites:
+            final names = [
+              for (final site in server.sites) ruleViewName(site),
+              for (final url in server.lists) managedListName(url),
+            ];
+            return names.isEmpty
+                ? null
+                : l10n.routingDnsFor(_RoutingOverviewState._join(names));
+          case ResolverAnswers.all:
+            // The first asked for every name needs no note; a later one
+            // stands in for those before it.
+            final earlier = servers
+                .take(index)
+                .where((item) => item.answers == ResolverAnswers.all)
+                .length;
+            return switch (earlier) {
+              0 => null,
+              1 => l10n.routingDnsSecond,
+              _ => l10n.routingDnsLater,
+            };
+        }
+      }
+
       children = [
+        if (dns.system case final names?)
+          row(
+            l10n.dnsSystemTitle,
+            Column(
+              key: const Key('routing-dns-system'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  _RoutingOverviewState._join(names),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(l10n.dnsSystemOnly, style: small),
+              ],
+            ),
+          ),
         row(
           l10n.routingDnsLookups,
           Column(
@@ -1987,24 +2033,13 @@ class _DnsPanelState extends State<_DnsPanel> {
                     ],
                   ],
                 ),
-                if (index == 1 && directNames.isNotEmpty)
+                if (caption(index) case final text?)
                   Text(
-                    l10n.routingDnsFor(
-                      _RoutingOverviewState._join(directNames),
-                    ),
+                    text,
+                    key: Key('routing-dns-caption-$index'),
                     style: small,
                   ),
               ],
-              // A site list set but empty leaves it no site, and the core
-              // skips it as a fallback too (compiler.rs skipFallback).
-              if (second != null && second.answers != SecondAnswers.sites)
-                Text(
-                  second.answers == SecondAnswers.fallback
-                      ? l10n.routingDnsSecond
-                      : l10n.routingDnsNoSites,
-                  key: const Key('routing-dns-second'),
-                  style: small,
-                ),
             ],
           ),
         ),

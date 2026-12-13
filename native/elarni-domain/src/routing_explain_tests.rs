@@ -2303,6 +2303,33 @@ fn explain_fixture_cases() -> Vec<(&'static str, &'static str, Value)> {
     })
     .to_string();
     let empty_domestic_dns = with(&editor_profile(), json!({"DomesticDNSDomains": []})).to_string();
+    let dns_lookups = with(
+        &editor_profile(),
+        json!({
+            "DomesticDNSDomains": [],
+            "DnsLookups": {
+                "Version": 1,
+                "Resolvers": [
+                    {"Type": "DoH", "Url": "https://resolver.example/dns-query", "IP": "192.0.2.53"},
+                    {"Type": "DoU", "IP": "198.51.100.53", "Domains": ["domain:corp.example"], "Lists": ["corp"]},
+                    {"Type": "DoU", "IP": "203.0.113.53"},
+                ],
+                "SystemDomains": ["*.corp.lan", "nas.home.arpa"],
+            },
+            "DnsHosts": {
+                "db.internal.lan": "192.0.2.10",
+                "*.internal.lan": "192.0.2.11",
+                "*.dev.internal.lan": "192.0.2.12",
+            },
+            "ManagedSources": [{
+                "id": "corp",
+                "url": "https://lists.example/corp.txt",
+                "destination": "dns",
+                "matchMode": "subdomains",
+            }],
+        }),
+    )
+    .to_string();
     let on_demand = json!({
         "RouteOrder": "direct-proxy-block",
         "DirectIp": ["geoip:ru"],
@@ -2357,7 +2384,32 @@ fn explain_fixture_cases() -> Vec<(&'static str, &'static str, Value)> {
             "routingOverview",
             json!({"profile": empty_domestic_dns, "files": files}),
         ),
+        (
+            "overview: ordered dns lookups, system dns and wildcard hosts",
+            "routingOverview",
+            json!({"profile": dns_lookups, "files": files}),
+        ),
         // routingCheck
+        (
+            "check: dns exact fixed address beats wildcards",
+            "routingCheck",
+            json!({"profile": dns_lookups, "files": files, "target": "db.internal.lan"}),
+        ),
+        (
+            "check: dns longest wildcard answers",
+            "routingCheck",
+            json!({"profile": dns_lookups, "files": files, "target": "a.b.dev.internal.lan"}),
+        ),
+        (
+            "check: dns system first, then the resolvers",
+            "routingCheck",
+            json!({"profile": dns_lookups, "files": files, "target": "git.corp.lan"}),
+        ),
+        (
+            "check: dns scoped resolver answers its sites alone",
+            "routingCheck",
+            json!({"profile": dns_lookups, "files": files, "target": "mail.corp.example"}),
+        ),
         (
             "check: roscom site hit with later match",
             "routingCheck",

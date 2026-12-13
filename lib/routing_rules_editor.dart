@@ -1370,14 +1370,15 @@ class _Box extends StatelessWidget {
 }
 
 /// A rule as a chip: its name and what it holds, a mark when groups checked
-/// earlier take some of it, and a button that removes it.
+/// earlier take some of it, and a button that removes it; without
+/// [onRemove], a chip that [onTap] opens a menu for.
 class RuleChip extends StatelessWidget {
   const RuleChip({
     super.key,
     required this.label,
     required this.onRemove,
     this.onTap,
-    required this.removeKey,
+    this.removeKey,
     this.detail,
     this.warn = false,
     this.selected = false,
@@ -1391,8 +1392,8 @@ class RuleChip extends StatelessWidget {
   final OverlapView? overlap;
   final String? tooltip;
   final VoidCallback? onTap;
-  final VoidCallback onRemove;
-  final Key removeKey;
+  final VoidCallback? onRemove;
+  final Key? removeKey;
 
   @override
   Widget build(BuildContext context) {
@@ -1445,21 +1446,34 @@ class RuleChip extends StatelessWidget {
                 OverlapBadge.view(overlap!),
               ],
               const SizedBox(width: 3),
-              IconButton(
-                key: removeKey,
-                tooltip: l10n.removeRule(label),
-                iconSize: 13,
-                constraints: const BoxConstraints.tightFor(
+              if (onRemove case final remove?)
+                IconButton(
+                  key: removeKey,
+                  tooltip: l10n.removeRule(label),
+                  iconSize: 13,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 20,
+                    height: 20,
+                  ),
+                  padding: EdgeInsets.zero,
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: remove,
+                  icon: Icon(CupertinoIcons.xmark, color: scheme.outline),
+                )
+              else
+                SizedBox(
                   width: 20,
                   height: 20,
+                  child: onTap == null
+                      ? null
+                      : Icon(
+                          CupertinoIcons.chevron_down,
+                          size: 12,
+                          color: scheme.outline,
+                        ),
                 ),
-                padding: EdgeInsets.zero,
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                onPressed: onRemove,
-                icon: Icon(CupertinoIcons.xmark, color: scheme.outline),
-              ),
             ],
           ),
         ),
@@ -1635,6 +1649,15 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
                 style: subtle,
               ),
             ),
+          if (check.dns case final dns?)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                checkDnsText(dns, widget.overview?.dns),
+                key: const Key('routing-check-dns'),
+                style: subtle,
+              ),
+            ),
         ] else if (text.isNotEmpty && check != null && check.target == null)
           note(l10n.checkInvalid)
         else if (text.isNotEmpty && check != null)
@@ -1668,6 +1691,18 @@ const _ruleKeys = {
   'ManagedSources',
 };
 
+/// The keys that name a profile's resolvers.
+const _dnsKeys = {
+  'RemoteDNSType',
+  'RemoteDNSIP',
+  'RemoteDNSDomain',
+  'DomesticDNSType',
+  'DomesticDNSIP',
+  'DomesticDNSDomain',
+  'DomesticDNSDomains',
+  'DnsLookups',
+};
+
 String _settingLabel(String key) => switch (key) {
   'Name' => l10n.profileName,
   'RemoteDNSType' || 'RemoteDNSIP' || 'RemoteDNSDomain' => l10n.remoteDns,
@@ -1675,6 +1710,7 @@ String _settingLabel(String key) => switch (key) {
   'DomesticDNSDomains' => l10n.domainsUsingDirectDns,
   'FakeDNS' => l10n.keepDomainIdentity,
   'DnsHosts' => l10n.staticDnsHosts,
+  'DnsLookups' => l10n.routingDnsLookups,
   'DomainStrategy' => l10n.resolveDomainsForRouting,
   'UseChunkFiles' => l10n.reduceRoutingDataSize,
   'Geoipurl' || 'GeoipUrl' => l10n.geoipUrl,
@@ -1982,13 +2018,23 @@ List<ChangeLine> describeChanges(
       ),
     );
   }
-  // Settings changed, by their name: one name may cover several keys.
+  // Settings changed, by their name: one name may cover several keys. With
+  // DnsLookups the Remote and Domestic fields only repeat it for older
+  // readers: the resolvers are one change, undone together.
+  final listed =
+      before.containsKey('DnsLookups') || after.containsKey('DnsLookups');
   final settings = <String, List<String>>{};
   for (final key in {...before.keys, ...after.keys}) {
     if (_ruleKeys.contains(key)) continue;
     if (jsonEncode(before[key]) != jsonEncode(after[key])) {
-      (settings[_settingLabel(key)] ??= []).add(key);
+      final label = listed && _dnsKeys.contains(key)
+          ? l10n.routingDnsLookups
+          : _settingLabel(key);
+      (settings[label] ??= []).add(key);
     }
+  }
+  if (listed && settings[l10n.routingDnsLookups] != null) {
+    settings[l10n.routingDnsLookups] = _dnsKeys.toList();
   }
   for (final MapEntry(key: label, value: keys) in settings.entries) {
     lines.add(ChangeLine('~', l10n.changeSetting(label), reset(keys)));

@@ -5,6 +5,7 @@ import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'elarni_widgets.dart';
 import 'latest_request.dart';
+import 'routing_dns_lookups.dart';
 import 'routing_explain.dart';
 import 'routing_overview.dart';
 import 'routing_rule_text.dart';
@@ -76,6 +77,7 @@ class RoutingEditor extends StatefulWidget {
     this.overviewSettle = const Duration(milliseconds: 150),
     this.describeSettle,
     this.checkSettle,
+    this.systemDnsUnavailable = false,
   });
   final String json;
 
@@ -107,6 +109,10 @@ class RoutingEditor extends StatefulWidget {
   /// [overviewSettle].
   final Duration? checkSettle;
 
+  /// The kill switch keeps lookups off the network (Apple's Include all
+  /// networks): System DNS names go to the resolvers instead.
+  final bool systemDnsUnavailable;
+
   @override
   State<RoutingEditor> createState() => _RoutingEditorState();
 }
@@ -114,14 +120,22 @@ class RoutingEditor extends StatefulWidget {
 class _RoutingEditorState extends State<RoutingEditor> {
   late Map<String, dynamic> _profile;
   final _fields = <String, TextEditingController>{};
-  late bool _explicitDNS;
+
+  /// The resolvers in the order they are asked.
+  final _dnsRows = <_DnsRow>[];
+
+  /// The names the network's own resolver is asked for first; null when
+  /// System DNS is off.
+  List<String>? _system;
+  final _systemAdd = TextEditingController();
+
+  /// The profile named its second resolver's sites only by its DNS lists.
+  bool _domesticDomainsAbsent = false;
   String? _error;
   bool _saving = false;
   final _pendingAdds = <void Function({bool notify})>{};
   late int _section;
 
-  /// What the direct resolver's site field holds before it is added.
-  final _dnsAdd = TextEditingController();
   late LatestRequest<RoutingOverviewData> _overview =
       LatestRequest<RoutingOverviewData>(settle: widget.overviewSettle)
         ..addListener(_onOverviewChanged);
@@ -129,11 +143,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
   // (field, rule text) so identical text in site and IP fields stays distinct.
   final _labels = <(RuleField, String), RuleView>{};
 
-  String _dnsName(String role) =>
-      role == 'Remote' ? l10n.remoteDns : l10n.domesticDns;
-
   static const _lists = <String>[
-    'DomesticDNSDomains',
     'DirectSites',
     'DirectIp',
     'ProxySites',
@@ -233,22 +243,16 @@ class _RoutingEditorState extends State<RoutingEditor> {
     _profile['FakeDNS'] ??= _profile['FakeDns'] ?? 'false';
     // As the native decoder does: geofiles are reduced unless the profile opts out.
     _profile['UseChunkFiles'] ??= 'true';
-    _explicitDNS = _profile['DomesticDNSDomains'] is List;
-    for (final key in <String>[
-      'Name',
-      'RemoteDNSDomain',
-      'RemoteDNSIP',
-      'DomesticDNSDomain',
-      'DomesticDNSIP',
-      ..._lists,
-    ]) {
-      var value = _profile[key];
-      if (key == 'RemoteDNSIP' && (value == null || value == '')) {
-        value = _profile['RemoteDNSIp'] ?? _profile['RemoteDns'];
-      }
-      if (key == 'DomesticDNSIP' && (value == null || value == '')) {
-        value = _profile['DomesticDNSIp'] ?? _profile['DomesticDns'];
-      }
+    for (final row in _dnsRows) {
+      _removed.addAll(row.controllers);
+    }
+    _dnsRows.clear();
+    final dns = readDnsLookups(profile);
+    _dnsRows.addAll(dns.rows.map(_DnsRow.new));
+    _system = dns.system == null ? null : [...dns.system!];
+    _domesticDomainsAbsent = dns.domesticDomainsAbsent;
+    for (final key in <String>['Name', ..._lists]) {
+      final value = _profile[key];
       (_fields[key] ??= TextEditingController()).text = value is List
           ? value.join('\n')
           : value?.toString() ?? '';
@@ -268,8 +272,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
         _labels[(rule.field, rule.text)] = rule;
       }
     }
-    for (final site in overview.dns.second?.sites ?? const <RuleView>[]) {
-      _labels[(site.field, site.text)] = site;
+    for (final resolver in overview.dns.resolvers) {
+      for (final site in resolver.sites) {
+        _labels[(site.field, site.text)] = site;
+      }
     }
   }
 
@@ -318,8 +324,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
     _overview
       ..removeListener(_onOverviewChanged)
       ..dispose();
-    _dnsAdd.dispose();
+    _systemAdd.dispose();
     for (final field in [
+      for (final row in _dnsRows) ...row.controllers,
       ..._fields.values,
       ..._geofileFields.values,
       for (final source in _sources) source.url,
@@ -369,7 +376,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
         profile[entry.key] = entry.key == 'Name' && text.isEmpty ? null : text;
       }
     }
-    if (!_explicitDNS) profile.remove('DomesticDNSDomains');
     for (final alias in [
       'RemoteDNSIp',
       'RemoteDns',
@@ -410,6 +416,15 @@ class _RoutingEditorState extends State<RoutingEditor> {
       for (final row in _hosts) row.host.text.trim(): row.address.text.trim(),
     };
     edited('DnsHosts', hosts, empty: hosts.isEmpty);
+    // After ManagedSources: a resolver's DNS lists are the ones Save keeps.
+    writeDnsLookups(
+      profile,
+      DnsLookupsDraft(
+        rows: [for (final row in _dnsRows) row.value],
+        system: _system,
+        domesticDomainsAbsent: _domesticDomainsAbsent,
+      ),
+    );
     return profile;
   }
 
@@ -422,41 +437,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
         return;
       }
     }
-    for (final role in ['Remote', 'Domestic']) {
-      final ip = _fields['${role}DNSIP']!.text.trim();
-      final type = profile['${role}DNSType'];
-      // DoH needs no bootstrap IP; any IP is a plain address, as the compiler reads it.
-      final validIp = ip.isEmpty
-          ? type == 'DoH'
-          : RegExp(r'^[0-9A-Fa-f:.]+$').hasMatch(ip) && validIpTarget(ip);
-      if (!validIp || !const ['DoH', 'DoU'].contains(type)) {
-        setState(() => _error = l10n.routingDnsNeedsResolver(_dnsName(role)));
-        return;
-      }
-      if (type == 'DoH') {
-        final url = Uri.tryParse(_fields['${role}DNSDomain']!.text.trim());
-        if (url == null ||
-            url.scheme != 'https' ||
-            url.host.isEmpty ||
-            url.userInfo.isNotEmpty ||
-            url.hasFragment) {
-          setState(() => _error = l10n.routingDnsNeedsHttpsUrl(_dnsName(role)));
-          return;
-        }
-      }
-    }
-    // As Android and iOS check them: a hostname once, ignoring case, and an
-    // address the decoder reads as an IP.
-    final hostnames = <String>{};
-    for (final row in _hosts) {
-      final host = row.host.text.trim(), address = row.address.text.trim();
-      if (host.isEmpty ||
-          !hostnames.add(host.toLowerCase()) ||
-          !RegExp(r'^[0-9A-Fa-f:.]+$').hasMatch(address) ||
-          !validIpTarget(address)) {
-        setState(() => _error = l10n.dnsHostsInvalid);
-        return;
-      }
+    if (_dnsProblem() case final problem?) {
+      setState(() => _error = problem);
+      return;
     }
     final content = jsonEncode(profile);
     final route = ModalRoute.of(context);
@@ -615,50 +598,219 @@ class _RoutingEditorState extends State<RoutingEditor> {
     },
   );
 
-  /// The DNS tab: the resolvers in the order they are asked, each with
-  /// where its own lookups go; the addresses answered without a lookup; and
-  /// Fake DNS.
+  /// Why Save cannot write the DNS tab as it is; null when it can.
+  String? _dnsProblem() {
+    for (final (index, row) in _dnsRows.indexed) {
+      final name = l10n.dnsResolverNumber(index + 1);
+      final ip = row.ip.text.trim(), type = row.type;
+      // DoH needs no bootstrap IP; any IP is a plain address, as the compiler reads it.
+      final validIp = ip.isEmpty
+          ? type == 'DoH'
+          : RegExp(r'^[0-9A-Fa-f:.]+$').hasMatch(ip) && validIpTarget(ip);
+      if (!validIp || !const ['DoH', 'DoU'].contains(type)) {
+        return l10n.routingDnsNeedsResolver(name);
+      }
+      if (type == 'DoH') {
+        final url = Uri.tryParse(row.url.text.trim());
+        if (url == null ||
+            url.scheme != 'https' ||
+            url.host.isEmpty ||
+            url.userInfo.isNotEmpty ||
+            url.hasFragment) {
+          return l10n.routingDnsNeedsHttpsUrl(name);
+        }
+      }
+    }
+    if (!_dnsRows.any((row) => row.domains == null)) {
+      return l10n.dnsKeepOneGeneral;
+    }
+    if (_system case final names?) {
+      if (names.isEmpty) return l10n.dnsSystemNeedsName;
+      if (names.length > maxSystemDnsNames) {
+        return l10n.dnsSystemTooMany(maxSystemDnsNames);
+      }
+      final seen = <String>{};
+      for (final name in names) {
+        if (dnsNameKey(name) case final key? when seen.add(key)) continue;
+        return l10n.dnsNameInvalid(name);
+      }
+    }
+    // As Android and iOS check them: a name once, ignoring case and a final
+    // dot, and an address the decoder reads as an IP. A "*." name covers
+    // the names under its suffix.
+    final hostnames = <String>{};
+    for (final row in _hosts) {
+      final host = row.host.text.trim(), address = row.address.text.trim();
+      // A rule ("domain:…") or a plain name as older profiles hold it; else
+      // a name the native parser reads, wildcards included.
+      final legacy = host.contains(':') ||
+          !(host.contains('*') ||
+              host.endsWith('.') ||
+              host.runes.any((rune) => rune > 0x7f));
+      final key = host.contains(':')
+          ? host.toLowerCase()
+          : dnsNameKey(host) ?? (legacy ? host.toLowerCase() : null);
+      if (host.isEmpty ||
+          key == null ||
+          !hostnames.add(key) ||
+          !RegExp(r'^[0-9A-Fa-f:.]+$').hasMatch(address) ||
+          !validIpTarget(address)) {
+        return l10n.dnsHostsInvalid;
+      }
+    }
+    return null;
+  }
+
+  /// The DNS tab: System DNS and the resolvers in the order they are asked,
+  /// each with the names it answers and where its own lookups go; the
+  /// addresses answered without a lookup; and Fake DNS.
   Widget _dns(DnsView? dns, {required bool unreadable}) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5);
-    RuleAction? route(ResolverRole role) {
-      for (final item in dns?.resolvers ?? const <ResolverView>[]) {
-        if (item.role == role) return item.route;
-      }
-      return null;
-    }
+    final generals = _dnsRows.where((row) => row.domains == null).length;
+    final dnsLists = {
+      for (final row in _sources)
+        if (row.source['destination'] == 'dns')
+          '${row.source['id']}': row.url.text.trim(),
+    };
+    String listName(String id) => switch (dnsLists[id]) {
+      final url? when url.isNotEmpty => managedListName(url),
+      _ => l10n.downloadedLists,
+    };
 
-    Widget resolver(
-      int number,
-      String role,
-      ResolverRole resolverRole,
-      String caption, {
-      List<Widget> more = const [],
-    }) {
-      final type = _profile['${role}DNSType'];
+    Widget badge(Widget child) => Container(
+      width: 22,
+      height: 22,
+      margin: const EdgeInsets.only(top: 9),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        shape: BoxShape.circle,
+      ),
+      child: DefaultTextStyle.merge(
+        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+        child: child,
+      ),
+    );
+
+    Widget action(
+      Key key,
+      String tooltip,
+      IconData icon,
+      VoidCallback? onPressed,
+    ) => IconButton(
+      key: key,
+      tooltip: tooltip,
+      iconSize: 16,
+      visualDensity: VisualDensity.compact,
+      onPressed: onPressed,
+      icon: Icon(icon),
+    );
+
+    // Names typed into [field], added to [names] once each; the first that
+    // is not one stays in the field with an error.
+    Widget adder({
+      required String key,
+      required TextEditingController field,
+      required String hint,
+      required void Function(String text) onAdd,
+      Widget? extra,
+    }) => LayoutBuilder(
+      builder: (context, constraints) {
+        final input = _field(
+          key,
+          name: hint,
+          controller: field,
+          hint: hint,
+          onSubmitted: onAdd,
+          fieldKey: ValueKey('routing-field:$key'),
+        );
+        final add = ValueListenableBuilder<TextEditingValue>(
+          valueListenable: field,
+          builder: (context, value, child) => FilledButton.tonal(
+            key: ValueKey('routing-$key'),
+            onPressed: value.text.trim().isEmpty
+                ? null
+                : () => onAdd(field.text),
+            child: child,
+          ),
+          child: Text(l10n.addRule),
+        );
+        if (constraints.maxWidth >= 380) {
+          return Row(
+            children: [
+              Expanded(child: input),
+              const SizedBox(width: 8),
+              add,
+              if (extra != null) ...[const SizedBox(width: 8), extra],
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            input,
+            const SizedBox(height: 8),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              runSpacing: 6,
+              children: [add, ?extra],
+            ),
+          ],
+        );
+      },
+    );
+
+    Widget chips(List<Widget> children) => Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Wrap(spacing: 6, runSpacing: 6, children: children),
+    );
+
+    Widget resolver(int index, _DnsRow row) {
+      final type = row.type;
       final doh = type == 'DoH';
-      final goes = route(resolverRole);
+      final sites = row.domains;
+      final lastGeneral = sites == null && generals == 1;
+      final earlier = _dnsRows
+          .take(index)
+          .where((item) => item.domains == null)
+          .length;
+      final caption = switch (sites) {
+        null when earlier == 0 =>
+          index == 0 ? l10n.dnsAskedFirst : l10n.dnsAskedForOthers,
+        null when earlier == 1 => l10n.routingDnsSecond,
+        null => l10n.routingDnsLater,
+        final sites when sites.isEmpty && row.lists.isEmpty =>
+          l10n.routingDnsNoSites,
+        _ => l10n.dnsAskedForSites,
+      };
+      final views = dns?.resolvers;
+      final goes = views != null && index < views.length
+          ? views[index].route
+          : null;
+      final name = l10n.dnsResolverNumber(index + 1);
+      void addSites(String text) {
+        final current = row.domains!;
+        final added = text.split(RegExp(r'\s+')).where((item) => item.isNotEmpty);
+        setState(() {
+          row.domains = [
+            ...current,
+            ...added.where((item) => !current.contains(item)),
+          ];
+          row.add.clear();
+        });
+      }
+
+      final others = [
+        for (final (other, item) in _dnsRows.indexed)
+          if (other != index && item.domains != null) other,
+      ];
       return Row(
-        key: ValueKey('routing-dns:$role'),
+        key: ValueKey('routing-dns:$index'),
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 22,
-            height: 22,
-            margin: const EdgeInsets.only(top: 9),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainerHighest,
-              shape: BoxShape.circle,
-            ),
-            child: Text(
-              '$number',
-              style: const TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
+          badge(Text('${index + 1}')),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
@@ -666,51 +818,93 @@ class _RoutingEditorState extends State<RoutingEditor> {
               children: [
                 ConstrainedBox(
                   constraints: const BoxConstraints(minHeight: 40),
-                  child: Align(
-                    alignment: AlignmentDirectional.centerStart,
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(caption),
-                        if (goes != null)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(l10n.dnsLookupsGo, style: subtle),
-                              const SizedBox(width: 6),
-                              RuleOutcome(goes, compact: true),
-                            ],
-                          ),
-                      ],
-                    ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(caption, key: ValueKey('routing-dns-caption:$index')),
+                            if (goes != null)
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text(l10n.dnsLookupsGo, style: subtle),
+                                  RuleOutcome(goes, compact: true),
+                                ],
+                              ),
+                          ],
+                        ),
+                      ),
+                      action(
+                        ValueKey('routing-dns-up:$index'),
+                        l10n.dnsMoveUp,
+                        CupertinoIcons.arrow_up,
+                        index == 0
+                            ? null
+                            : () => setState(
+                                () => _dnsRows.insert(index - 1, _dnsRows.removeAt(index)),
+                              ),
+                      ),
+                      action(
+                        ValueKey('routing-dns-down:$index'),
+                        l10n.dnsMoveDown,
+                        CupertinoIcons.arrow_down,
+                        index == _dnsRows.length - 1
+                            ? null
+                            : () => setState(
+                                () => _dnsRows.insert(index + 1, _dnsRows.removeAt(index)),
+                              ),
+                      ),
+                      action(
+                        ValueKey('routing-dns-remove:$index'),
+                        lastGeneral
+                            ? l10n.dnsKeepOneGeneral
+                            : row.lists.isNotEmpty
+                            ? l10n.dnsMoveListsFirst
+                            : l10n.dnsRemoveResolver,
+                        CupertinoIcons.xmark,
+                        lastGeneral || row.lists.isNotEmpty
+                            ? null
+                            : () => setState(() {
+                                _dnsRows.remove(row);
+                                _removed.addAll(row.controllers);
+                              }),
+                      ),
+                    ],
                   ),
                 ),
                 Row(
                   children: [
                     SegmentSwitch<String?>(
-                      keyPrefix: 'routing-dns-type:$role',
+                      keyPrefix: 'routing-dns-type:$index',
                       segments: [
                         (value: 'DoH', label: l10n.dnsTypeDoh),
                         (value: 'DoU', label: l10n.dnsTypeUdp),
                       ],
-                      selected: type is String ? type : null,
-                      onSelected: (value) =>
-                          setState(() => _profile['${role}DNSType'] = value),
+                      selected: type,
+                      onSelected: (value) => setState(() => row.type = value),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: doh
                           ? _field(
-                              '${role}DNSDomain',
-                              name: '$caption, ${l10n.httpsUrl}',
+                              'dns-url',
+                              name: '$name, ${l10n.httpsUrl}',
                               hint: l10n.httpsUrl,
+                              controller: row.url,
+                              fieldKey: ValueKey('routing-dns-url:$index'),
                             )
                           : _field(
-                              '${role}DNSIP',
-                              name: '$caption, ${l10n.resolverIp}',
+                              'dns-ip',
+                              name: '$name, ${l10n.resolverIp}',
                               hint: l10n.resolverIp,
+                              controller: row.ip,
+                              fieldKey: ValueKey('routing-dns-ip:$index'),
                             ),
                     ),
                   ],
@@ -724,13 +918,104 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         constraints: const BoxConstraints(maxWidth: 220),
                         child: ElarniField(
                           label: l10n.bootstrapIp,
-                          semanticLabel: '$caption, ${l10n.bootstrapIp}',
-                          child: _field('${role}DNSIP'),
+                          semanticLabel: '$name, ${l10n.bootstrapIp}',
+                          child: _field(
+                            'dns-ip',
+                            controller: row.ip,
+                            fieldKey: ValueKey('routing-dns-ip:$index'),
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ...more,
+                ElarniSwitchTile(
+                  key: ValueKey('routing-dns-explicit:$index'),
+                  contentPadding: EdgeInsets.zero,
+                  title: ElarniHelpLabel(
+                    l10n.dnsOnlySomeSites,
+                    help: lastGeneral
+                        ? l10n.dnsKeepOneGeneral
+                        : row.lists.isNotEmpty
+                        ? l10n.dnsMoveListsFirst
+                        : l10n.dnsOnlySomeSitesHelp,
+                  ),
+                  value: sites != null,
+                  onChanged: lastGeneral || row.lists.isNotEmpty
+                      ? null
+                      : (value) => setState(() {
+                          if (value) {
+                            row.domains = row.stash;
+                          } else {
+                            row.stash = row.domains!;
+                            row.domains = null;
+                          }
+                        }),
+                ),
+                if (sites != null) ...[
+                  if (sites.isNotEmpty || row.lists.isNotEmpty)
+                    chips([
+                      for (final site in sites)
+                        switch (_labels[(RuleField.sites, site)]) {
+                          final view => RuleChip(
+                            key: ValueKey('routing-dns-site:$index:$site'),
+                            label: view == null ? site : ruleViewLabel(view),
+                            detail: view == null ? null : ruleViewSize(view),
+                            tooltip: site,
+                            onRemove: () => setState(
+                              () => row.domains = [...sites]..remove(site),
+                            ),
+                            removeKey: ValueKey('routing-dns-remove:$index:$site'),
+                          ),
+                        },
+                      for (final id in row.lists)
+                        MenuAnchor(
+                          menuChildren: [
+                            for (final other in others)
+                              MenuItemButton(
+                                key: ValueKey('routing-dns-list-to:$id:$other'),
+                                onPressed: () => setState(() {
+                                  row.lists = [...row.lists]..remove(id);
+                                  _dnsRows[other].lists = [..._dnsRows[other].lists, id];
+                                }),
+                                child: Text(l10n.dnsListAnsweredBy(other + 1)),
+                              ),
+                          ],
+                          builder: (context, controller, child) => RuleChip(
+                            key: ValueKey('routing-dns-list:$index:$id'),
+                            label: listName(id),
+                            tooltip: others.isEmpty
+                                ? l10n.dnsListOnlyHere
+                                : l10n.dnsListMove,
+                            onRemove: null,
+                            onTap: others.isEmpty
+                                ? null
+                                : () => controller.isOpen
+                                      ? controller.close()
+                                      : controller.open(),
+                          ),
+                        ),
+                    ]),
+                  adder(
+                    key: 'dns-add:$index',
+                    field: row.add,
+                    hint: l10n.dnsAddSiteHint,
+                    onAdd: addSites,
+                    extra: OutlinedButton(
+                      key: ValueKey('routing-dns-add-list:$index'),
+                      onPressed: () async {
+                        final rule = await pickList(
+                          context,
+                          title: l10n.addList,
+                          explain: widget.explain,
+                          files: _draftFiles,
+                          kinds: const {ListKind.sites},
+                        );
+                        if (rule != null && mounted) addSites(rule);
+                      },
+                      child: Text(l10n.addList),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -738,128 +1023,129 @@ class _RoutingEditorState extends State<RoutingEditor> {
       );
     }
 
-    final sites = _fields['DomesticDNSDomains']!.text
-        .split(RegExp(r'[\r\n]+'))
-        .map((line) => line.trim())
-        .where((line) => line.isNotEmpty)
-        .toSet()
-        .toList();
-    void writeSites(List<String> lines) =>
-        _fields['DomesticDNSDomains']!.text = lines.join('\n');
-    void addSites(String text) {
-      final added = text.split(RegExp(r'\s+')).where((item) => item.isNotEmpty);
-      writeSites([...sites, ...added.where((item) => !sites.contains(item))]);
-      _dnsAdd.clear();
+    void addSystem(String text) {
+      final names = _system!;
+      final keys = {for (final name in names) dnsNameKey(name)};
+      for (final item in text.split(RegExp(r'[\s,]+'))) {
+        if (item.isEmpty) continue;
+        final key = dnsNameKey(item);
+        if (key == null) {
+          setState(() {
+            _systemAdd.text = item;
+            _error = l10n.dnsNameInvalid(item);
+          });
+          return;
+        }
+        if (keys.add(key)) names.add(item.trim());
+      }
+      setState(() {
+        _systemAdd.clear();
+        _error = null;
+      });
     }
 
-    final explicit = [
-      ElarniSwitchTile(
-        key: const Key('routing-dns-explicit'),
-        contentPadding: EdgeInsets.zero,
-        title: ElarniHelpLabel(
-          l10n.dnsOnlySomeSites,
-          help: l10n.dnsOnlySomeSitesHelp,
-        ),
-        value: _explicitDNS,
-        onChanged: (value) => setState(() => _explicitDNS = value),
-      ),
-      if (_explicitDNS) ...[
-        if (sites.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final site in sites)
-                  switch (_labels[(RuleField.sites, site)]) {
-                    final view => RuleChip(
-                      key: ValueKey('routing-dns-site:$site'),
-                      label: view == null ? site : ruleViewLabel(view),
-                      detail: view == null ? null : ruleViewSize(view),
-                      tooltip: site,
-                      onRemove: () => writeSites([...sites]..remove(site)),
-                      removeKey: ValueKey('routing-dns-remove:$site'),
+    final system = _system;
+    final systemRow = system == null
+        ? null
+        : Row(
+            key: const Key('routing-dns-system'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              badge(const Icon(CupertinoIcons.wifi, size: 13)),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 40),
+                      child: Row(
+                        children: [
+                          Expanded(child: Text(l10n.dnsSystemTitle)),
+                          action(
+                            const Key('routing-dns-system-remove'),
+                            l10n.dnsSystemRemove,
+                            CupertinoIcons.xmark,
+                            () => setState(() {
+                              _system = null;
+                              _systemAdd.clear();
+                            }),
+                          ),
+                        ],
+                      ),
                     ),
-                  },
-              ],
-            ),
-          ),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final field = _field(
-              'DomesticDNSDomains:add',
-              name: l10n.dnsAddSiteHint,
-              controller: _dnsAdd,
-              hint: l10n.dnsAddSiteHint,
-              onSubmitted: addSites,
-            );
-            final add = ValueListenableBuilder<TextEditingValue>(
-              valueListenable: _dnsAdd,
-              builder: (context, value, child) => FilledButton.tonal(
-                key: const Key('routing-dns-add'),
-                onPressed: value.text.trim().isEmpty
-                    ? null
-                    : () => addSites(_dnsAdd.text),
-                child: child,
-              ),
-              child: Text(l10n.addRule),
-            );
-            final list = OutlinedButton(
-              key: const Key('routing-dns-add-list'),
-              onPressed: () async {
-                final rule = await pickList(
-                  context,
-                  title: l10n.addList,
-                  explain: widget.explain,
-                  files: _draftFiles,
-                  kinds: const {ListKind.sites},
-                );
-                if (rule != null && mounted) addSites(rule);
-              },
-              child: Text(l10n.addList),
-            );
-            if (constraints.maxWidth >= 380) {
-              return Row(
-                children: [
-                  Expanded(child: field),
-                  const SizedBox(width: 8),
-                  add,
-                  const SizedBox(width: 8),
-                  list,
-                ],
-              );
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                field,
-                const SizedBox(height: 8),
-                Wrap(
-                  alignment: WrapAlignment.end,
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [add, list],
+                    Text(l10n.dnsSystemOnly, style: subtle),
+                    Text(l10n.dnsSystemFallback, style: subtle),
+                    if (widget.systemDnsUnavailable)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          l10n.dnsSystemStrict,
+                          key: const Key('routing-dns-system-strict'),
+                          style: subtle.copyWith(color: scheme.error),
+                        ),
+                      ),
+                    const SizedBox(height: 8),
+                    if (system.isNotEmpty)
+                      chips([
+                        for (final name in system)
+                          RuleChip(
+                            key: ValueKey('routing-dns-system:$name'),
+                            label: name,
+                            tooltip: name,
+                            onRemove: () => setState(() => system.remove(name)),
+                            removeKey: ValueKey('routing-dns-system-remove:$name'),
+                          ),
+                      ]),
+                    adder(
+                      key: 'dns-system-add',
+                      field: _systemAdd,
+                      hint: l10n.dnsSystemAddHint,
+                      onAdd: addSystem,
+                    ),
+                  ],
                 ),
-              ],
-            );
-          },
+              ),
+            ],
+          );
+
+    final addLookup = MenuAnchor(
+      menuChildren: [
+        MenuItemButton(
+          key: const Key('routing-dns-add-resolver'),
+          onPressed: _dnsRows.length >= maxDnsLookups
+              ? null
+              : () => setState(
+                  () => _dnsRows.add(_DnsRow(DnsLookupRow(type: 'DoU'))),
+                ),
+          child: Text(l10n.dnsAddResolver),
+        ),
+        MenuItemButton(
+          key: const Key('routing-dns-add-system'),
+          onPressed: _system != null
+              ? null
+              : () => setState(() => _system = []),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(l10n.dnsSystemTitle),
+              Text(
+                l10n.dnsSystemOnly,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ),
         ),
       ],
-    ];
-    final secondCaption = switch (dns?.second) {
-      final second? => switch (second.answers) {
-        SecondAnswers.fallback => l10n.routingDnsSecond,
-        SecondAnswers.none => l10n.routingDnsNoSites,
-        SecondAnswers.sites =>
-          _explicitDNS || second.lists.isEmpty
-              ? l10n.dnsAskedForSites
-              : l10n.routingDnsFor(
-                  second.lists.map(managedListName).join(', '),
-                ),
-      },
-      null => l10n.directDns,
-    };
+      builder: (context, controller, child) => TextButton.icon(
+        key: const Key('routing-dns-add-lookup'),
+        onPressed: () =>
+            controller.isOpen ? controller.close() : controller.open(),
+        icon: const Icon(CupertinoIcons.plus, size: 18),
+        label: Text(l10n.dnsAddLookup),
+      ),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -876,15 +1162,22 @@ class _RoutingEditorState extends State<RoutingEditor> {
                   style: subtle,
                 ),
               ),
-            resolver(1, 'Remote', ResolverRole.remote, l10n.dnsAskedFirst),
-            const Divider(height: 24),
-            resolver(
-              2,
-              'Domestic',
-              ResolverRole.domestic,
-              secondCaption,
-              more: explicit,
-            ),
+            if (systemRow != null) ...[systemRow, const Divider(height: 24)],
+            for (final (index, row) in _dnsRows.indexed) ...[
+              if (index > 0) const Divider(height: 24),
+              KeyedSubtree(key: ObjectKey(row), child: resolver(index, row)),
+            ],
+            if (dnsLists.isNotEmpty && !_dnsRows.any((row) => row.domains != null))
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  l10n.dnsListsNeedSites,
+                  key: const Key('routing-dns-lists-unused'),
+                  style: subtle,
+                ),
+              ),
+            const SizedBox(height: 8),
+            Align(alignment: AlignmentDirectional.centerStart, child: addLookup),
           ],
         ),
         _Section(
@@ -917,7 +1210,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         child: TextField(
                           key: ValueKey('routing-host:$index'),
                           controller: row.host,
-                          decoration: InputDecoration(hintText: l10n.hostname),
+                          decoration: InputDecoration(hintText: l10n.dnsHostNameHint),
                         ),
                       ),
                     ),
@@ -1210,6 +1503,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       ..._geofileFields.values,
       for (final row in _sources) row.url,
       for (final row in _hosts) ...[row.host, row.address],
+      for (final row in _dnsRows) ...[row.url, row.ip],
     ]),
     builder: (context, _) => _page(context),
   );
@@ -1431,6 +1725,39 @@ class _Section extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A resolver of the DNS tab while it is edited.
+final class _DnsRow {
+  _DnsRow(DnsLookupRow row)
+    : type = row.type,
+      url = TextEditingController(text: row.url),
+      ip = TextEditingController(text: row.ip),
+      domains = row.domains?.toSet().toList(),
+      lists = [...row.lists];
+
+  String? type;
+  final TextEditingController url, ip;
+
+  /// What its site field holds before it is added.
+  final add = TextEditingController();
+
+  /// Null while it answers every name no resolver has as its own.
+  List<String>? domains;
+  List<String> lists;
+
+  /// Its sites while it answers every name, back when it answers only some.
+  List<String> stash = [];
+
+  List<TextEditingController> get controllers => [url, ip, add];
+
+  DnsLookupRow get value => DnsLookupRow(
+    type: type,
+    url: url.text.trim(),
+    ip: ip.text.trim(),
+    domains: domains,
+    lists: lists,
+  );
 }
 
 /// Whether [a] and [b] hold the same JSON values, whatever the order of

@@ -4693,7 +4693,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get dnsOnlySomeSitesHelp =>
-      'On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.';
+      'On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn.';
 
   @override
   String get dnsAddSiteHint => 'Add a site or a list…';
@@ -4795,4 +4795,113 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get autoUpdateNeedsFeed =>
       'Set an update feed address above to turn on automatic updates.';
+
+  @override
+  String get routingDnsLater =>
+      'Used when the ones before fail or take over 2 s';
+
+  @override
+  String get dnsAskedForOthers => 'Asked for every other site';
+
+  @override
+  String dnsResolverNumber(int number) {
+    return 'Resolver $number';
+  }
+
+  @override
+  String get dnsMoveUp => 'Move up';
+
+  @override
+  String get dnsMoveDown => 'Move down';
+
+  @override
+  String get dnsKeepOneGeneral =>
+      'Keep one resolver for every other site: add another before removing this one or giving it only some sites.';
+
+  @override
+  String get dnsMoveListsFirst =>
+      'Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced.';
+
+  @override
+  String get dnsRemoveResolver => 'Remove resolver';
+
+  @override
+  String dnsListAnsweredBy(int number) {
+    return 'Answered by resolver $number';
+  }
+
+  @override
+  String get dnsListOnlyHere =>
+      'Answered by this resolver: no other one has sites of its own';
+
+  @override
+  String get dnsListMove => 'Choose the resolver that answers this list';
+
+  @override
+  String dnsNameInvalid(String name) {
+    return '\"$name\" is not a site name: use one like nas.home.arpa or *.internal.lan.';
+  }
+
+  @override
+  String get dnsSystemTitle => 'System DNS';
+
+  @override
+  String get dnsSystemRemove => 'Remove System DNS';
+
+  @override
+  String get dnsSystemOnly =>
+      'Only these domains · DNS goes directly to your network';
+
+  @override
+  String get dnsSystemFallback =>
+      'If the network cannot answer, the next resolver may see this name.';
+
+  @override
+  String get dnsSystemStrict =>
+      'The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.';
+
+  @override
+  String get dnsSystemAddHint => 'Add a name, like *.internal.lan';
+
+  @override
+  String get dnsSystemNeedsName => 'System DNS needs at least one name.';
+
+  @override
+  String dnsSystemTooMany(int count) {
+    return 'System DNS takes at most $count names.';
+  }
+
+  @override
+  String get dnsAddResolver => 'Resolver';
+
+  @override
+  String get dnsAddLookup => 'Add lookup';
+
+  @override
+  String get dnsListsNeedSites =>
+      'Downloaded DNS lists are used only by a resolver that answers some sites.';
+
+  @override
+  String get dnsHostNameHint => 'example.com or *.internal.lan';
+
+  @override
+  String checkDnsFixed(String address, String name) {
+    return 'DNS: $address from the fixed address $name; nothing is asked.';
+  }
+
+  @override
+  String checkDnsSystem(String name, String resolvers) {
+    return 'DNS: your network first ($name), then $resolvers.';
+  }
+
+  @override
+  String checkDnsResolvers(String resolvers) {
+    return 'DNS: $resolvers.';
+  }
+
+  @override
+  String get checkDnsFake => 'Apps get a Fake DNS address first.';
+
+  @override
+  String get checkDnsUncertain => 'A list not read yet may change this.';
 }

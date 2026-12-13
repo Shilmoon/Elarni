@@ -302,3 +302,27 @@ NetworkRoutes? effectiveRoutes(
     includeAll: includeAll,
   );
 }
+
+/// How [dns] answers the checked name, told apart from where its connection
+/// goes: a fixed address, else System DNS and the resolvers in the order
+/// they are asked, named as [view] lists them.
+String checkDnsText(DnsCheckView dns, DnsView? view) {
+  if (dns.fixed case final fixed?) {
+    return l10n.checkDnsFixed(fixed.address, fixed.name);
+  }
+  final servers = view?.resolvers ?? const <ResolverView>[];
+  final names = [
+    for (final index in dns.resolvers)
+      index < servers.length
+          ? (servers[index].host.isEmpty ? servers[index].address : servers[index].host)
+          : l10n.dnsResolverNumber(index + 1),
+  ].join(' → ');
+  return [
+    if (dns.system case final system?)
+      l10n.checkDnsSystem(system, names)
+    else
+      l10n.checkDnsResolvers(names),
+    if (dns.fake) l10n.checkDnsFake,
+    if (dns.uncertain) l10n.checkDnsUncertain,
+  ].join(' ');
+}

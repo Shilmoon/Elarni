@@ -192,7 +192,7 @@ void main() {
         );
       }
 
-      expectAbove('routing-field:RemoteDNSIP', 'Bootstrap IP');
+      expectAbove('routing-dns-ip:0', 'Bootstrap IP');
       await tester.tap(find.text('Advanced'));
       await tester.pumpAndSettle();
       expectAbove('routing-field:Name', 'Profile name');

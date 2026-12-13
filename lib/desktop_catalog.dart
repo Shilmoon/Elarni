@@ -405,9 +405,11 @@ final class DesktopCatalog {
       }
     }
     for (final route in catalogList(backup['routes'])) {
+      // The user's own profile: its System DNS names stay.
       final decoded = catalogMap(
         domain('decodeRouting', {
           'content': jsonEncode(route['profile']),
+          'keepSystemDns': true,
         })['import'],
       );
       final profile = catalogMap(decoded['profile']);
@@ -2039,9 +2041,14 @@ final class DesktopCatalog {
     if (byUser) putSource({...current, 'manualRouting': true});
   }
 
+  /// [update] is the user's own save of that profile: its System DNS names
+  /// stay. An import or a provider's profile cannot turn System DNS on.
   String? importRouting(String content, {String? provider, String? update}) {
     final parsed = catalogMap(
-      domain('decodeRouting', {'content': content})['import'],
+      domain('decodeRouting', {
+        'content': content,
+        if (update != null && provider == null) 'keepSystemDns': true,
+      })['import'],
     );
     final target =
         provider ??

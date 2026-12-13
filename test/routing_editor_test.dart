@@ -18,8 +18,9 @@ Map<String, Object?> profile() => {
 Future<void> openEditor(
   WidgetTester tester,
   Map<String, Object?> value,
-  void Function(String?) saved,
-) async {
+  void Function(String?) saved, {
+  bool systemDnsUnavailable = false,
+}) async {
   await tester.binding.setSurfaceSize(const Size(1100, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final explain = RoutingExplainClient(
@@ -42,6 +43,7 @@ Future<void> openEditor(
                         json: jsonEncode(value),
                         explain: explain,
                         overviewSettle: Duration.zero,
+                        systemDnsUnavailable: systemDnsUnavailable,
                       ),
                     ),
                   ),
@@ -215,7 +217,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(saved, isNull);
       expect(
-        find.textContaining('Remote DNS needs an HTTPS URL'),
+        find.textContaining('Resolver 1 needs an HTTPS URL'),
         findsOneWidget,
       );
     });
@@ -241,7 +243,7 @@ void main() {
     await tester.tap(find.text('DNS'));
     await tester.pumpAndSettle();
     await tester.enterText(
-      find.byKey(const ValueKey('routing-field:RemoteDNSIP')),
+      find.byKey(const ValueKey('routing-dns-ip:0')),
       '',
     );
     await tester.tap(find.text('Validate and save'));
@@ -292,7 +294,7 @@ void main() {
       await tester.tap(find.text('Validate and save'));
       await tester.pumpAndSettle();
       expect(saved, isNull);
-      expect(find.textContaining('Remote DNS needs'), findsOneWidget);
+      expect(find.textContaining('Resolver 1 needs'), findsOneWidget);
     });
   }
 
@@ -336,7 +338,7 @@ void main() {
     // A resolver asked over UDP has its address beside the switch, and no
     // bootstrap address.
     await tester.tap(
-      find.byKey(const ValueKey('routing-dns-type:Domestic:DoU')),
+      find.byKey(const ValueKey('routing-dns-type:1:DoU')),
     );
     await tester.pumpAndSettle();
     expect(find.text('https://77.88.8.8/dns-query'), findsNothing);
@@ -536,6 +538,9 @@ void main() {
     ('a blank address', 'b.example', ''),
     ('an address that is not an IP', 'b.example', 'gateway.example'),
     ('a network instead of an address', 'b.example', '192.0.2.0/24'),
+    ('a star inside a name', 'b.*.example', '192.0.2.2'),
+    ('a bare star', '*', '192.0.2.2'),
+    ('the same name with a final dot', 'A.example.', '192.0.2.2'),
   ]) {
     testWidgets('$name keeps the DNS hosts editor open', (tester) async {
       String? saved;
@@ -708,5 +713,185 @@ void main() {
     expect(tester.widget<SegmentSwitch<int>>(tabs).selected, 0);
     expect(find.byKey(const ValueKey('routing-section:0')), findsOneWidget);
     expect(find.byKey(const Key('routing-fallback-row')), findsOneWidget);
+  });
+
+  group('DNS lookups', () {
+    Future<Map> save(WidgetTester tester, String? Function() saved) async {
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      return jsonDecode(saved()!) as Map;
+    }
+
+    Future<void> addLookup(WidgetTester tester, String item) async {
+      await tapShown(tester, find.byKey(const Key('routing-dns-add-lookup')));
+      await tester.tap(find.byKey(Key(item)));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('a third resolver saves as an ordered list with a pair for older readers', (tester) async {
+      String? saved;
+      await openEditor(tester, profile(), (result) => saved = result);
+      await section(tester, 'DNS');
+      await addLookup(tester, 'routing-dns-add-resolver');
+      await type(tester, 'routing-dns-ip:2', '9.9.9.9');
+      final result = await save(tester, () => saved);
+      expect(result['DnsLookups'], {
+        'Version': 1,
+        'Resolvers': [
+          {'Type': 'DoU', 'IP': '1.1.1.1'},
+          {'Type': 'DoU', 'IP': '8.8.8.8'},
+          {'Type': 'DoU', 'IP': '9.9.9.9'},
+        ],
+      });
+      expect((result['RemoteDNSIP'], result['DomesticDNSIP']), ('1.1.1.1', '8.8.8.8'));
+      expect(result['DomesticDNSDomains'], isEmpty);
+    });
+
+    testWidgets('resolvers move, and the last one for every site stays', (tester) async {
+      String? saved;
+      await openEditor(tester, profile()..['DomesticDNSDomains'] = ['domain:example.cn'], (result) => saved = result);
+      await section(tester, 'DNS');
+      IconButton button(String key) => tester.widget<IconButton>(find.byKey(ValueKey(key)));
+      // The first answers every other site: it cannot go, nor answer only some.
+      expect(button('routing-dns-remove:0').onPressed, isNull);
+      expect(
+        button('routing-dns-remove:0').tooltip,
+        'Keep one resolver for every other site: add another before removing this one or giving it only some sites.',
+      );
+      expect(tester.widget<ElarniSwitchTile>(find.byKey(const ValueKey('routing-dns-explicit:0'))).onChanged, isNull);
+      expect(button('routing-dns-up:0').onPressed, isNull);
+      // The scoped one moves first: a list, as Remote and Domestic cannot say it.
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:1')));
+      expect(find.text('Asked for every other site'), findsOneWidget);
+      final result = await save(tester, () => saved);
+      expect((result['DnsLookups'] as Map)['Resolvers'], [
+        {'Type': 'DoU', 'IP': '8.8.8.8', 'Domains': ['domain:example.cn']},
+        {'Type': 'DoU', 'IP': '1.1.1.1'},
+      ]);
+      expect(result['RemoteDNSIP'], '1.1.1.1');
+    });
+
+    testWidgets('removing a resolver keeps the rest in order', (tester) async {
+      String? saved;
+      await openEditor(tester, profile(), (result) => saved = result);
+      await section(tester, 'DNS');
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-remove:0')));
+      expect(find.byKey(const ValueKey('routing-dns:1')), findsNothing);
+      final result = await save(tester, () => saved);
+      expect((result['DnsLookups'] as Map)['Resolvers'], [
+        {'Type': 'DoU', 'IP': '8.8.8.8'},
+      ]);
+      expect((result['RemoteDNSIP'], result['DomesticDNSIP']), ('8.8.8.8', '8.8.8.8'));
+    });
+
+    testWidgets('System DNS asks the network first for the names given, and only them', (tester) async {
+      String? saved;
+      await openEditor(tester, profile(), (result) => saved = result);
+      await section(tester, 'DNS');
+      await addLookup(tester, 'routing-dns-add-system');
+      expect(find.text('Only these domains · DNS goes directly to your network'), findsOneWidget);
+      expect(find.text('If the network cannot answer, the next resolver may see this name.'), findsOneWidget);
+      // Without a name it cannot save.
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      expect(saved, isNull);
+      expect(find.text('System DNS needs at least one name.'), findsOneWidget);
+      // A star inside a name is refused and stays in the field.
+      await type(tester, 'routing-field:dns-system-add', 'a.*.lan');
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-system-add')));
+      expect(find.textContaining('"a.*.lan" is not a site name'), findsOneWidget);
+      expect(find.byKey(const ValueKey('routing-dns-system:a.*.lan')), findsNothing);
+      await type(tester, 'routing-field:dns-system-add', '*.internal.lan nas.home.arpa *.Internal.LAN.');
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-system-add')));
+      expect(find.byKey(const ValueKey('routing-dns-system:*.internal.lan')), findsOneWidget);
+      expect(find.byKey(const ValueKey('routing-dns-system:*.Internal.LAN.')), findsNothing);
+      final result = await save(tester, () => saved);
+      expect((result['DnsLookups'] as Map)['SystemDomains'], ['*.internal.lan', 'nas.home.arpa']);
+      expect((result['DnsLookups'] as Map)['Resolvers'], hasLength(2));
+    });
+
+    testWidgets('removing System DNS gives the profile back its Remote and Domestic', (tester) async {
+      String? saved;
+      final value = profile()
+        ..['DomesticDNSDomains'] = <String>[]
+        ..['DnsLookups'] = {
+          'Version': 1,
+          'Resolvers': [
+            {'Type': 'DoU', 'IP': '1.1.1.1'},
+            {'Type': 'DoU', 'IP': '8.8.8.8'},
+          ],
+          'SystemDomains': ['*.internal.lan'],
+        };
+      await openEditor(tester, value, (result) => saved = result);
+      await section(tester, 'DNS');
+      expect(find.byKey(const Key('routing-dns-system-strict')), findsNothing);
+      await tapShown(tester, find.byKey(const Key('routing-dns-system-remove')));
+      // One change, undone as one.
+      expect(find.text('~ Lookups changed'), findsOneWidget);
+      final result = await save(tester, () => saved);
+      expect(result.containsKey('DnsLookups'), isFalse);
+      expect(result.containsKey('DomesticDNSDomains'), isFalse);
+      expect((result['RemoteDNSIP'], result['DomesticDNSIP']), ('1.1.1.1', '8.8.8.8'));
+    });
+
+    testWidgets('the kill switch notice keeps the names', (tester) async {
+      String? saved;
+      final value = profile()
+        ..['DnsLookups'] = {
+          'Version': 1,
+          'Resolvers': [{'Type': 'DoU', 'IP': '1.1.1.1'}],
+          'SystemDomains': ['*.internal.lan'],
+        };
+      await openEditor(tester, value, (result) => saved = result, systemDnsUnavailable: true);
+      await section(tester, 'DNS');
+      expect(find.byKey(const Key('routing-dns-system-strict')), findsOneWidget);
+      final result = await save(tester, () => saved);
+      expect((result['DnsLookups'] as Map)['SystemDomains'], ['*.internal.lan']);
+    });
+
+    testWidgets('a resolver with DNS lists stays until they move', (tester) async {
+      String? saved;
+      final value = profile()
+        ..['ManagedSources'] = [
+          {'id': 'corp', 'url': 'https://lists.example/corp.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+        ]
+        ..['DnsLookups'] = {
+          'Version': 1,
+          'Resolvers': [
+            {'Type': 'DoU', 'IP': '1.1.1.1'},
+            {'Type': 'DoU', 'IP': '8.8.8.8', 'Domains': <String>[], 'Lists': ['corp']},
+            {'Type': 'DoU', 'IP': '9.9.9.9', 'Domains': ['domain:corp.example']},
+          ],
+        };
+      await openEditor(tester, value, (result) => saved = result);
+      await section(tester, 'DNS');
+      IconButton remove(int index) => tester.widget<IconButton>(find.byKey(ValueKey('routing-dns-remove:$index')));
+      expect(remove(1).onPressed, isNull);
+      expect(remove(1).tooltip, startsWith('Its downloaded DNS lists need another resolver first'));
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-list:1:corp')));
+      await tester.tap(find.byKey(const ValueKey('routing-dns-list-to:corp:2')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('routing-dns-list:2:corp')), findsOneWidget);
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-remove:1')));
+      // Two resolvers, the second with every DNS list: Remote and Domestic say it.
+      final result = await save(tester, () => saved);
+      expect(result.containsKey('DnsLookups'), isFalse);
+      expect(result['DomesticDNSIP'], '9.9.9.9');
+      expect(result['DomesticDNSDomains'], ['domain:corp.example']);
+    });
+
+    testWidgets('a "*." fixed address saves as typed', (tester) async {
+      String? saved;
+      await openEditor(tester, profile(), (result) => saved = result);
+      await section(tester, 'DNS');
+      await tapShown(tester, find.byKey(const Key('routing-host-add')));
+      await type(tester, 'routing-host:0', '*.internal.lan');
+      await type(tester, 'routing-host-address:0', '192.0.2.11');
+      await tapShown(tester, find.byKey(const Key('routing-host-add')));
+      await type(tester, 'routing-host:1', 'db.internal.lan');
+      await type(tester, 'routing-host-address:1', '192.0.2.10');
+      final result = await save(tester, () => saved);
+      expect(result['DnsHosts'], {'*.internal.lan': '192.0.2.11', 'db.internal.lan': '192.0.2.10'});
+    });
   });
 }
