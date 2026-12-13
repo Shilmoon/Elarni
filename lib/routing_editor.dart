@@ -78,7 +78,7 @@ class RoutingEditor extends StatefulWidget {
     this.describeSettle,
     this.checkSettle,
     this.systemDnsUnavailable = false,
-    this.windowsVpn = false,
+    this.systemDnsNotice,
   });
   final String json;
 
@@ -113,7 +113,10 @@ class RoutingEditor extends StatefulWidget {
   /// The kill switch keeps lookups off the network (Apple's Include all
   /// networks): System DNS names go to the resolvers instead.
   final bool systemDnsUnavailable;
-  final bool windowsVpn;
+
+  /// Why the running tunnel's System DNS cannot ask the network (Windows
+  /// VPN), said in place of where its names go; null while it can.
+  final String? systemDnsNotice;
 
   @override
   State<RoutingEditor> createState() => _RoutingEditorState();
@@ -1138,11 +1141,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         ],
                       ),
                     ),
-                    if (widget.systemDnsUnavailable || widget.windowsVpn)
+                    if (widget.systemDnsUnavailable || widget.systemDnsNotice != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
                         child: Text(
-                          widget.windowsVpn ? l10n.dnsSystemWindowsVpn : l10n.dnsSystemStrict,
+                          widget.systemDnsNotice ?? l10n.dnsSystemStrict,
                           key: const Key('routing-dns-system-strict'),
                           style: subtle.copyWith(color: scheme.error),
                         ),
@@ -1200,7 +1203,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
             children: [
               Text(l10n.dnsSystemTitle),
               Text(
-                widget.windowsVpn ? l10n.dnsSystemWindowsVpn : l10n.dnsSystemOnly,
+                widget.systemDnsNotice ?? l10n.dnsSystemOnly,
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
@@ -1599,7 +1602,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       children: [
         RuleCheckPanel(
           key: const Key('routing-check-panel'),
-          systemDnsUnavailable: widget.systemDnsUnavailable || widget.windowsVpn,
+          systemDnsUnavailable: widget.systemDnsUnavailable || widget.systemDnsNotice != null,
           explain: widget.explain,
           profileJson: profileJson,
           files: _draftFiles,

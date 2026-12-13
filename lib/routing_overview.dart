@@ -360,6 +360,7 @@ class RoutingOverview extends StatefulWidget {
     required this.settings,
     required this.desktopCore,
     this.linux = false,
+    this.systemDnsNotice,
     required this.profiles,
     required this.assignedId,
     required this.subscriptionName,
@@ -386,6 +387,10 @@ class RoutingOverview extends StatefulWidget {
   final TunnelSettings settings;
   final bool desktopCore;
   final bool linux;
+
+  /// Why the running tunnel's System DNS cannot ask the network (Windows
+  /// VPN); null while it can.
+  final String? systemDnsNotice;
   final List<RoutingProfile> profiles;
 
   /// The profile the chosen server's subscription uses, or null.
@@ -465,8 +470,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   bool get desktopCore => widget.desktopCore;
   String? get _systemDnsNotice {
     if (!desktopCore && settings.includeAllNetworks) return l10n.dnsSystemStrict;
-    if (desktopCore && !widget.linux && settings.xrayTunEnabled) return l10n.dnsSystemWindowsVpn;
-    return null;
+    return widget.systemDnsNotice;
   }
   List<RoutingProfile> get profiles => widget.profiles;
   String? get assignedId => widget.assignedId;

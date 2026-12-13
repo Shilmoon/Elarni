@@ -7838,11 +7838,23 @@ abstract class AppLocalizations {
   /// **'If the network cannot answer, the next resolver may see this name.'**
   String get dnsSystemFallback;
 
-  /// No description provided for @dnsSystemWindowsVpn.
+  /// No description provided for @dnsSystemEncryptedProtected.
   ///
   /// In en, this message translates to:
-  /// **'On Windows, System DNS is available only in local proxy mode. In VPN mode the resolvers below handle these names. Your list stays saved.'**
-  String get dnsSystemWindowsVpn;
+  /// **'Windows encrypts DNS on this network, and the kill switch, Include all networks or Enforce tunnel routes blocks it outside the VPN: while they are on, these names go to the resolvers below. The list stays saved.'**
+  String get dnsSystemEncryptedProtected;
+
+  /// No description provided for @dnsSystemEncryptedNoNative.
+  ///
+  /// In en, this message translates to:
+  /// **'Windows encrypts DNS on this network, and this version of Windows cannot take lookups from the VPN: these names go to the resolvers below. The list stays saved.'**
+  String get dnsSystemEncryptedNoNative;
+
+  /// No description provided for @dnsSystemNoNetwork.
+  ///
+  /// In en, this message translates to:
+  /// **'Your network has no DNS server right now: these names go to the resolvers below. The list stays saved.'**
+  String get dnsSystemNoNetwork;
 
   /// No description provided for @dnsSystemStrict.
   ///

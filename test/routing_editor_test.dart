@@ -20,7 +20,7 @@ Future<void> openEditor(
   Map<String, Object?> value,
   void Function(String?) saved, {
   bool systemDnsUnavailable = false,
-  bool windowsVpn = false,
+  String? systemDnsNotice,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1100, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -45,7 +45,7 @@ Future<void> openEditor(
                         explain: explain,
                         overviewSettle: Duration.zero,
                         systemDnsUnavailable: systemDnsUnavailable,
-                        windowsVpn: windowsVpn,
+                        systemDnsNotice: systemDnsNotice,
                       ),
                     ),
                   ),
@@ -856,18 +856,33 @@ void main() {
       expect((result['DnsLookups'] as Map)['SystemDomains'], ['*.internal.lan']);
     });
 
-    testWidgets('Windows VPN keeps scoped names for local proxy mode', (tester) async {
+    testWidgets('the running tunnel says why System DNS is unavailable and keeps the names', (tester) async {
       String? saved;
       final value = profile()..['DnsLookups'] = {
         'Version': 1,
         'Resolvers': [{'Type': 'DoU', 'IP': '127.0.0.1'}],
         'SystemDomains': ['*.internal.lan'],
       };
-      await openEditor(tester, value, (result) => saved = result, windowsVpn: true);
+      const notice = 'Windows encrypts DNS on this network.';
+      await openEditor(tester, value, (result) => saved = result, systemDnsNotice: notice);
       await section(tester, 'DNS');
-      expect(find.textContaining('On Windows, System DNS is available only in local proxy mode.'), findsOneWidget);
+      expect(tester.widget<Text>(find.byKey(const Key('routing-dns-system-strict'))).data, notice);
+      expect(find.text('Only these domains · DNS goes directly to your network'), findsNothing);
       final result = await save(tester, () => saved);
       expect((result['DnsLookups'] as Map)['SystemDomains'], ['*.internal.lan']);
+    });
+
+    testWidgets('System DNS has no notice while it is available', (tester) async {
+      final value = profile()..['DnsLookups'] = {
+        'Version': 1,
+        'Resolvers': [{'Type': 'DoU', 'IP': '127.0.0.1'}],
+        'SystemDomains': ['*.internal.lan'],
+      };
+      await openEditor(tester, value, (_) {});
+      await section(tester, 'DNS');
+      expect(find.byKey(const Key('routing-dns-system-strict')), findsNothing);
+      expect(find.text('Only these domains · DNS goes directly to your network'), findsOneWidget);
+      expect(find.text('If the network cannot answer, the next resolver may see this name.'), findsOneWidget);
     });
 
     testWidgets('a resolver with DNS lists stays until they move', (tester) async {

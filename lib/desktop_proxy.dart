@@ -138,6 +138,9 @@ final class DesktopProxy {
   // core's last status of it: null until its first, and with no failover.
   Map<String, String> _coreNodes = const {};
   CatalogMap? _coreStatus;
+  // Why System DNS cannot ask the network on the running tunnel, as its
+  // Windows VPN worker last said: null while it can, and with no tunnel.
+  String? _systemDnsUnavailable;
   // The servers that tunnel was started with: the one selected then and the
   // backups behind it. The selection follows the core to a backup, and the
   // tunnel is still the one of the server it started with.

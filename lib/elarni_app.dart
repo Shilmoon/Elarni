@@ -14,6 +14,7 @@ import 'desktop_integration.dart';
 import 'per_app_routing.dart';
 import 'routing_explain.dart' show GeoFilePaths, RoutingExplainClient;
 import 'routing_overview.dart' show ProfileAction, RoutingOverview;
+import 'routing_rule_text.dart' show systemDnsUnavailableText;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
@@ -1048,6 +1049,9 @@ class _ElarniHomeState extends State<ElarniHome> {
       settings: _withRouteChecks(perAppSettings),
       desktopCore: widget.desktopCore,
       linux: widget.linux,
+      systemDnsNotice: systemDnsUnavailableText(
+        _automation['systemDnsUnavailable'],
+      ),
       profiles: _routing.profiles,
       assignedId: routedGroup == null
           ? null

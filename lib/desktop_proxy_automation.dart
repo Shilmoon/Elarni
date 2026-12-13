@@ -239,6 +239,11 @@ extension _ProxyAutomation on DesktopProxy {
     if (_state == 'connected')
       if (_coreStatus case final status?)
         'core': ?DesktopAutomation.coreStatus(status, _coreNodes),
+    // Why the running tunnel's System DNS cannot ask the network, which the
+    // DNS editor and the routing overview say.
+    if (_state == 'connected')
+      if (_systemDnsUnavailable case final reason?)
+        'systemDnsUnavailable': reason,
     // The local port the last start could not use and why, which the window
     // names; gone while the next start runs, and after Disconnect.
     if (_listenerFailure case final failure?)
