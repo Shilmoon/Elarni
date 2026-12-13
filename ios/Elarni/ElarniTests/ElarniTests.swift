@@ -4032,6 +4032,43 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(ConnectionEditor.dirty(model, kind: .connection, value: page.value, base: page.base, queued: page.queued))
   }
 
+  // A switch that joined the queue with the typed fields it needs saves them at its turn, also when a save ahead of
+  // it was refused and the switch could be saved alone by then: the page was left clean, nothing else saves them.
+  func testAFullDraftAutoSaveSavesItsTypedFieldsBehindARefusedSave() async throws {
+    let (model, tunnel, cleanup) = try await makeSaveFixture(.off); defer { cleanup() }
+    _ = try await model.saveSettings { $0.includedRoutes = ["10.0.0.0/8"] }
+    tunnel.pauseSave = true
+    model.launchShown { try await model.saveSettings { $0.includedRoutes = ["0.0.0.0/0"] } }
+    while tunnel.pendingSave == nil { await Task.yield() }
+    let page = Page(model.settings)
+    page.value.includedRoutes = ["172.16.0.0/12"]; page.value.enforceRoutes = true
+    ConnectionEditor.saveSwitches(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding)
+    XCTAssertFalse(ConnectionEditor.dirty(model, kind: .routes, value: page.value, base: page.base, queued: page.queued))
+    tunnel.resumeSave(error: IOSAppError.providerUnavailable); await settled(model)
+    XCTAssertEqual(model.settings.includedRoutes, ["172.16.0.0/12"])
+    XCTAssertTrue(model.settings.enforceRoutes)
+    model.errorMessage = nil
+  }
+
+  // A switch that joined the queue to be saved alone and cannot be when its turn comes (a save ahead of it was
+  // refused) is left to the next save of the page: the save on leaving carries it with the typed fields it needs.
+  func testASwitchSaveSkippedAtItsTurnIsCarriedByTheSaveOnLeaving() async throws {
+    let (model, tunnel, cleanup) = try await makeSaveFixture(.off); defer { cleanup() }
+    tunnel.pauseSave = true
+    model.launchShown { try await model.saveSettings { $0.includedRoutes = ["10.0.0.0/8"] } }
+    while tunnel.pendingSave == nil { await Task.yield() }
+    let page = Page(model.settings)
+    page.value.includedRoutes = ["172.16.0.0/12"]; page.value.enforceRoutes = true
+    ConnectionEditor.saveSwitches(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding)
+    ConnectionEditor.save(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding, leaving: true)
+    tunnel.resumeSave(error: IOSAppError.providerUnavailable); await settled(model)
+    XCTAssertEqual(model.settings.includedRoutes, ["172.16.0.0/12"])
+    XCTAssertTrue(model.settings.enforceRoutes)
+    XCTAssertEqual(page.base, model.settings)
+    XCTAssertNil(page.queued)
+    model.errorMessage = nil
+  }
+
   // A page opened while a level was on its way shows it. The level refused, the page's own switch save shows what
   // is saved in the fields it did not change.
   func testASwitchSaveShowsWhatIsSavedInWhatThePageDidNotChange() async throws {

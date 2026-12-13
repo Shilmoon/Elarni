@@ -62,16 +62,22 @@ struct LicensesView: View {
 /// changed since the one ahead of it, so a level picked back during its own save is a change.
 struct QueuedSaves<Draft> {
   var pages: [Draft]
+  /// Set when the save ahead of the one at the head was skipped: what that one was built over. The one at the head
+  /// is built over it too, so it carries the skipped changes.
+  var skipped: Draft?
   /// The page once all of them are through.
   var page: Draft { pages[pages.count - 1] }
   /// A save joins the queue; it leaves the page as `page`.
   static func add(_ page: Draft, to queued: Binding<QueuedSaves?>) {
-    queued.wrappedValue = QueuedSaves(pages: (queued.wrappedValue?.pages ?? []) + [page])
+    var next = queued.wrappedValue ?? QueuedSaves(pages: [])
+    next.pages.append(page)
+    queued.wrappedValue = next
   }
-  /// The save at the head has ended; `rest` puts right what the ones behind it leave the page as.
-  static func end(_ queued: Binding<QueuedSaves?>, rest: (Draft) -> Draft = { $0 }) {
+  /// The save at the head has ended; `rest` puts right what the ones behind it leave the page as. `skipped`: it
+  /// saved nothing, and was built over this.
+  static func end(_ queued: Binding<QueuedSaves?>, rest: (Draft) -> Draft = { $0 }, skipped: Draft? = nil) {
     let pages = (queued.wrappedValue?.pages.dropFirst() ?? []).map(rest)
-    queued.wrappedValue = pages.isEmpty ? nil : QueuedSaves(pages: pages)
+    queued.wrappedValue = pages.isEmpty ? nil : QueuedSaves(pages: pages, skipped: skipped)
   }
   /// The save at the head was refused and leaves the queue. Returns `draft` with its switches put back as `base`
   /// has them, except those a save behind it carries again and those flipped since. `undo(page, sent, base)` puts
@@ -422,7 +428,7 @@ struct ConnectionEditor: View {
     let sent = value.wrappedValue, from = queued.wrappedValue?.page ?? base.wrappedValue
     QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: true), to: queued)
     model.launchShown({
-      let next = merge(kind: kind, saved: model.settings, draft: sent, base: from, typed: true)
+      let next = merge(kind: kind, saved: model.settings, draft: sent, base: queued.wrappedValue?.skipped ?? from, typed: true)
       try await model.saveSettings(next)
       saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
       done()
@@ -448,7 +454,7 @@ struct ConnectionEditor: View {
   /// The flipped switches once they have been left alone for the pause. If the switches alone conflict with an
   /// unedited companion field (e.g. HTTP port matching SOCKS port, or default /0 routes), save the full valid draft
   /// when the user already fixed it, or wait for the user to finish editing instead of snapping the switch back off.
-  /// What to save is decided again when the save's turn in the command queue comes, over the settings saved by then.
+  /// The save sends what it joined the command queue with, over the settings saved when its turn comes.
   static func saveSwitches(_ model: IOSAppModel, kind: Kind, value: Binding<IOSTunnelSettings>, base: Binding<IOSTunnelSettings>,
                            queued: Binding<QueuedSaves<IOSTunnelSettings>?>) {
     let sent = value.wrappedValue, from = queued.wrappedValue?.page ?? base.wrappedValue
@@ -463,16 +469,11 @@ struct ConnectionEditor: View {
     if case .fullDraft = plan { full = true }
     QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: full), to: queued)
     model.launchShown({
-      var next: IOSTunnelSettings?
-      switch switchSavePlan(kind: kind, saved: model.settings, draft: sent, base: from) {
-      case .switchesOnly(let switches): next = switches
-      case .fullDraft(let draft) where full: next = draft
-      // A save ahead of this one saved the same switches.
-      case nil: next = model.settings
-      // Not savable the way this save joined the queue: the switches stay in the draft.
-      case .fullDraft, .waitForEdit: break
-      }
-      guard let next else { QueuedSaves.end(queued); return }
+      let from = queued.wrappedValue?.skipped ?? from
+      let next = merge(kind: kind, saved: model.settings, draft: sent, base: from, typed: full)
+      // Not savable the way this save joined the queue (a save ahead of it was refused, or saved what it conflicts
+      // with): its changes stay in the draft, and the next save of the page carries them.
+      guard (try? next.validate()) != nil else { QueuedSaves.end(queued, skipped: from); return }
       try await model.saveSettings(next)
       saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
     }, failed: {
