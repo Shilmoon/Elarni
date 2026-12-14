@@ -73,6 +73,30 @@ void main() {
     },
   );
 
+  test('the tray icon groups every status as Home colors it', () {
+    const looks = {
+      'disconnected': 'off',
+      'prepared': 'off',
+      'preparing': 'busy',
+      'connecting': 'busy',
+      'disconnecting': 'busy',
+      'reasserting': 'busy',
+      'reconnecting': 'busy',
+      'connected': 'on',
+      'connected, no traffic': 'warning',
+      'connected, transfers cut off': 'warning',
+      'failed': 'failed',
+      'invalid': 'failed',
+      'unknown': 'off',
+    };
+    for (final state in TunnelState.values) {
+      expect(looks, contains(state.name));
+    }
+    for (final MapEntry(key: state, value: look) in looks.entries) {
+      expect(trayIcon(state), look, reason: state);
+    }
+  });
+
   testWidgets(
     'a connected server that passes no traffic says so on Home and in the tray',
     (tester) async {
@@ -94,12 +118,14 @@ void main() {
         findsOneWidget,
       );
       expect(status?['state'], 'connected, no traffic');
+      expect(status?['icon'], 'warning');
       control.liveness = 'ok';
       await tester.pump(const Duration(seconds: 1));
       await tester.pumpAndSettle();
       expect(find.text('Connected'), findsOneWidget);
       expect(find.textContaining('no traffic'), findsNothing);
       expect(status?['state'], 'connected');
+      expect(status?['icon'], 'on');
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -1031,10 +1057,12 @@ void main() {
         expect(status?['state'], 'disconnected');
         expect(status?.keys.toSet(), {
           'state',
+          'icon',
           'canConnect',
           'canDisconnect',
           'language',
         });
+        expect(status?['icon'], 'off');
         expect(status?['language'], 'en');
         await tester.tap(find.byKey(const Key('nav-home')));
         await tester.pumpAndSettle();

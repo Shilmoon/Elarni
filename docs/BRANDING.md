@@ -26,13 +26,23 @@ macOS menu bar uses a template mark so the system controls its foreground color.
 Keep at least one dot-width of clear space around the standalone mark. Preserve
 the supplied proportions; do not stretch, rotate or outline it.
 
+The menu bar and tray icons alone show the connection, and only in these ways:
+the arch dims when off, pulses while connecting, and a "!" takes the dot's place
+when traffic stalls or the connection fails. On Windows and Linux the tile takes
+a palette color for these states (`secondary`, `warning`, `danger`); connected is
+the app icon. The macOS menu bar mark is the ink box edge to edge, 18 pt wide
+(`macos/Runner/MenuBarMark.swift`). Every other use follows the rules above.
+
 ## Assets
 
 - `assets/branding/elarni-app-icon.png`: production icon master.
 - `assets/branding/elarni-mark.png`: transparent standalone mark.
-- `macos/Runner/Assets.xcassets/`: app and menu bar sizes.
-- `windows/runner/resources/app_icon.ico`: multiresolution Windows icon.
-- `linux/elarni.png`: Linux desktop icon.
+- `macos/Runner/Assets.xcassets/`: app icon sizes. `macos/Runner/MenuBarMark.swift`
+  draws the menu bar mark.
+- `windows/runner/resources/app_icon.ico`: multiresolution Windows icon; `tray_off.ico`,
+  `tray_warning.ico` and `tray_failed.ico` beside it are the tray's other looks.
+- `linux/elarni.png`: Linux desktop icon; `elarni-tray-off.png`, `-warning.png` and
+  `-failed.png` beside it are the tray's other looks.
 - `ios/Elarni/Elarni/Assets.xcassets/`: iPhone app and toolbar icons.
 - `android/app/src/main/res/drawable-nodpi/elarni_icon.png`: Android icon, inset into
   the adaptive icon's visible area so it matches the iPhone. `elarni_mark.png` there is

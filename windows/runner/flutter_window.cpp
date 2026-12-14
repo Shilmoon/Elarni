@@ -21,6 +21,13 @@
 namespace {
 const UINT kTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 constexpr UINT kTrayMessage = WM_APP + 17;
+constexpr UINT_PTR kTrayBusyTimer = 1;
+// The tray icon for a look Dart chose, 0 for an unknown one; busy starts on the off icon.
+int TrayIcon(const std::string& look) {
+  return look == "on" ? IDI_APP_ICON : look == "off" || look == "busy" ? IDI_TRAY_OFF
+      : look == "warning" ? IDI_TRAY_WARNING : look == "failed" ? IDI_TRAY_FAILED : 0;
+}
+HICON LoadTrayIcon(int id) { return LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(id)); }
 // The tray line names the tunnel state Dart sends as a code.
 std::wstring TrayState(const std::string& state) {
   static const std::map<std::string, const wchar_t*> russian = {
@@ -301,8 +308,17 @@ bool FlutterWindow::OnCreate() {
       if (call.method_name() == "setStatus") {
         const auto entry = args->find(EncodableValue("state"));
         const auto* state = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
-        if (!state || state->size() > 32 || state->find_first_not_of("abcdefghijklmnopqrstuvwxyz, ") != std::string::npos) {
+        const auto icon = args->find(EncodableValue("icon"));
+        const auto* look = icon == args->end() ? nullptr : std::get_if<std::string>(&icon->second);
+        if (!state || state->size() > 32 || state->find_first_not_of("abcdefghijklmnopqrstuvwxyz, ") != std::string::npos ||
+            !look || !TrayIcon(*look)) {
           result->Error("invalid_request", "Invalid desktop status."); return;
+        }
+        if (*look != tray_look_) {
+          tray_look_ = *look; tray_blink_ = false;
+          KillTimer(tray_.hWnd, kTrayBusyTimer);
+          if (*look == "busy" && !headless_) SetTimer(tray_.hWnd, kTrayBusyTimer, 600, nullptr);
+          tray_.hIcon = LoadTrayIcon(TrayIcon(*look));
         }
         auto flag = [&](const char* key) {
           const auto item = args->find(EncodableValue(key));
@@ -326,7 +342,7 @@ bool FlutterWindow::OnCreate() {
   tray_.cbSize = sizeof(tray_); tray_.hWnd = GetHandle(); tray_.uID = 1;
   tray_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
   tray_.uCallbackMessage = kTrayMessage;
-  tray_.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+  tray_.hIcon = LoadTrayIcon(IDI_APP_ICON);
   wcscpy_s(tray_.szTip, L"Elarni");
   AddTray();
 
@@ -507,6 +523,8 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   if (routing_applications_) routing_applications_->Stop();
   if (camera_) camera_->Stop(true);
+  // GetHandle() is already null at WM_DESTROY; the tray keeps the window's handle.
+  KillTimer(tray_.hWnd, kTrayBusyTimer);
   if (tray_added_) Shell_NotifyIconW(NIM_DELETE, &tray_);
   tray_added_ = false;
   desktop_channel_ = nullptr;
@@ -536,6 +554,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   if (message == kTaskbarCreated && desktop_channel_) { tray_added_ = false; AddTray(); return 0; }
+  if (message == WM_TIMER && wparam == kTrayBusyTimer) {
+    tray_blink_ = !tray_blink_;
+    tray_.hIcon = LoadTrayIcon(tray_blink_ ? IDI_APP_ICON : IDI_TRAY_OFF);
+    if (tray_added_) Shell_NotifyIconW(NIM_MODIFY, &tray_);
+    return 0;
+  }
   if (message == kTrayMessage) {
     const auto event = LOWORD(lparam);
     if (event == NIN_SELECT || event == NIN_KEYSELECT) ShowAppWindow(hwnd);

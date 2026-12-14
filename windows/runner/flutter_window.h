@@ -38,6 +38,9 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> desktop_channel_;
   NOTIFYICONDATAW tray_{};
   bool tray_added_ = false, can_connect_ = false, can_disconnect_ = false;
+  // The tray icon's look Dart chose; busy alternates the off and connected icons.
+  std::string tray_look_;
+  bool tray_blink_ = false;
   bool headless_ = false;
   bool start_hidden_ = false;
   // Dart was told the window is hidden at a start hidden in the tray; showing it tells Dart again.

@@ -7,6 +7,20 @@ import 'tunnel_channel.dart';
 import 'update_check.dart';
 import 'strings.dart';
 
+/// The tray icon's look for a status [state] the app sends: grouped as Home
+/// colors the same states, and `off` for anything else.
+String trayIcon(String state) => switch (state) {
+  'preparing' ||
+  'connecting' ||
+  'disconnecting' ||
+  'reasserting' ||
+  'reconnecting' => 'busy',
+  'connected' => 'on',
+  'connected, no traffic' || 'connected, transfers cut off' => 'warning',
+  'failed' || 'invalid' => 'failed',
+  _ => 'off',
+};
+
 /// Where an update of this install stands. [DesktopIntegration.updateVersion]
 /// names the version it refers to.
 enum UpdateStage { none, downloading, ready, installing, installed, failed }
@@ -1247,6 +1261,7 @@ final class DesktopIntegration extends ChangeNotifier {
     try {
       await channel.invokeMethod<void>('setStatus', {
         'state': value.state,
+        'icon': trayIcon(value.state),
         'canConnect': value.canConnect,
         'canDisconnect': value.canDisconnect,
         'language': value.language,

@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- Desktop: the tray icon shows the connection: dimmed when off, pulsing while connecting, the full mark when connected, and "!" in place of the dot when traffic stalls or the connection fails (on Windows and Linux in amber and red tiles). The macOS menu bar mark is larger and no longer sits in a padded square.
 - For contributors: the full iPhone suite (`scripts/check-ios <simulator>`, on `main` and manual runs) runs its test classes on two clones of the simulator at once, except on GitHub-hosted runners, so its tests take about 10.5 instead of 19 minutes on the self-hosted Mac. The UI tests are split into two classes of about equal length, and the check also fails when a test ran more than once. The unit-only run on pull requests is unchanged.
 - Android's Per-app routing page now uses a three-segment mode switch with a live summary card and a single grouped list of apps, moving search, presets, and Recent connections into an Add apps bottom sheet and Package & profile tools into a top-bar menu; the Routing tab also dims the steps beneath "No routing profiles" while keeping Network routes and Apps clickable.
 - Windows VPN mode now processes uploads and downloads in parallel and batches large transfers. When one app is slow to receive the last bytes of a download, other downloads sharing the connection can still finish.

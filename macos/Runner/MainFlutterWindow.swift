@@ -10,6 +10,9 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
   private var desktopChannel: FlutterMethodChannel?
   private var statusItem: NSStatusItem?
   private var statusItemVisibility: NSKeyValueObservation?
+  /// The look Dart chose for the menu bar mark, and the timer that pulses it while busy.
+  private var statusLook = ""
+  private var busyTimer: Timer?
   /// Set in Settings: a closed window takes Elarni out of the Dock until the window opens again.
   static let hideDockWhenClosedKey = "hideDockWhenClosed"
   private let statusLabel = NSMenuItem(title: "Elarni", action: nil, keyEquivalent: "")
@@ -115,13 +118,9 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
 
   private func installDesktop(messenger: FlutterBinaryMessenger) {
     UNUserNotificationCenter.current().delegate = self
-    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     statusItem = item
-    let menuMark = NSImage(named: "ElarniMenuMark")
-    menuMark?.isTemplate = true
-    menuMark?.size = NSSize(width: 18, height: 18)
-    item.button?.image = menuMark
-    if item.button?.image == nil { item.button?.title = "E" }
+    item.button?.image = MenuBarMark.image(archAlpha: 1, problem: false)
     item.button?.toolTip = "Elarni"
     item.button?.setAccessibilityLabel("Elarni")
     let menu = NSMenu()
@@ -193,9 +192,11 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         result(nil)
       case "setStatus":
         guard let state = arguments["state"] as? String, state.utf8.count <= 32,
-              state.allSatisfy({ $0.isASCII && ($0.isLowercase || $0 == " " || $0 == ",") }) else {
+              state.allSatisfy({ $0.isASCII && ($0.isLowercase || $0 == " " || $0 == ",") }),
+              let look = arguments["icon"] as? String, ["off", "busy", "on", "warning", "failed"].contains(look) else {
           return result(FlutterError(code: "invalid_request", message: "Invalid desktop status.", details: nil))
         }
+        self.showStatusLook(look)
         self.statusLabel.title = "Elarni — \(String(localized: String.LocalizationValue(state)))"
         self.statusItem?.button?.toolTip = self.statusLabel.title
         self.connectItem.isEnabled = arguments["canConnect"] as? Bool == true
@@ -233,6 +234,27 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
       }
     }
   }
+
+  /// Dims the arch when off, pulses it while busy, and puts "!" in place of the dot for a warning or a failure.
+  private func showStatusLook(_ look: String) {
+    guard look != statusLook, let button = statusItem?.button else { return }
+    statusLook = look
+    busyTimer?.invalidate(); busyTimer = nil
+    guard look == "busy", !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+      button.image = MenuBarMark.image(archAlpha: look == "off" ? 0.3 : look == "busy" ? 0.6 : 1,
+                                       problem: look == "warning" || look == "failed")
+      return
+    }
+    let start = Date(), frames = MenuBarMark.busyFrames
+    button.image = frames[0]
+    let timer = Timer(timeInterval: MenuBarMark.frameInterval, repeats: true) { [weak self] _ in
+      self?.statusItem?.button?.image = frames[Int(Date().timeIntervalSince(start) / MenuBarMark.frameInterval) % frames.count]
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    busyTimer = timer
+  }
+
+  deinit { busyTimer?.invalidate() }
 
   private func appPresence() -> [String: Bool] {
     ["menuBarIcon": statusItem?.isVisible == true,
