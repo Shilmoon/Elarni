@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1086,5 +1087,30 @@ func TestLinuxSupervisorKeepsHealthyNewKillSwitchWhenPreviousCleanupFails(t *tes
 	}
 	if !hasNew || !hasPrev {
 		t.Fatalf("expected healthy new network and failed-cleanup previous record to remain for Repair; got new=%v prev=%v", hasNew, hasPrev)
+	}
+}
+
+// A reload that restores missing servers carries the failover status's restoreToken from the
+// broker's request to the worker's tunnel, which takes it as the same session.
+func TestLinuxReloadCarriesTheRestoreToken(t *testing.T) {
+	var request vpnRequest
+	if err := decodeLinuxJSON([]byte(`{"configJSON":"{}","restoreToken":"token"}`), &request); err != nil || request.RestoreToken != "token" {
+		t.Fatalf("decoded %+v: %v", request, err)
+	}
+	network := linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}
+	policy := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}
+	running := linuxCommand{Network: network, Request: vpnRequest{Config: linuxConfigFixture, RoutePolicy: policy}}
+	next := linuxCommand{Network: network, Request: vpnRequest{Config: linuxConfigFixture, RoutePolicy: policy, RestoreToken: "token"}}
+	if err := reloadLinuxTunnel(&running, next); errors.Is(err, xray.ErrRestartNeeded) {
+		t.Fatalf("the token made another session: %v", err)
+	}
+}
+
+// A worker's start with a reserve policy has room for the core's start and the selector's first
+// verdict, below what the broker waits for the supervisor.
+func TestLinuxPolicyStartWaitHoldsTheVerdict(t *testing.T) {
+	if linuxWorkerPolicyStartWait < 30*time.Second+xray.FailoverVerdictBudget()+5*time.Second ||
+		linuxWorkerPolicyStartWait >= linuxStartWait {
+		t.Fatalf("worker wait %s, verdict budget %s", linuxWorkerPolicyStartWait, xray.FailoverVerdictBudget())
 	}
 }

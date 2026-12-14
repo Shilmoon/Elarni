@@ -132,13 +132,13 @@ type reloadingRouter struct {
 	between func()
 }
 
-func (r *reloadingRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
-	route, err := r.Router.PickRoute(ctx)
+func (r *reloadingRouter) PickRouteHandler(ctx routing.Context) (routing.Route, outbound.Handler, error) {
+	route, handler, err := r.Router.PickRouteHandler(ctx)
 	if between := r.between; between != nil {
 		r.between = nil
 		between()
 	}
-	return route, err
+	return route, handler, err
 }
 
 type openHandlers struct {

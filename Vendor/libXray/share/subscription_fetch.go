@@ -62,6 +62,9 @@ type SubscriptionFetchRequest struct {
 	destinations []string
 	// reportDestinations returns the approved hops' destinations with a successful fetch.
 	reportDestinations bool
+	// feed: FetchSubscription asks for a subscription's feed, whose final HTTPS answer alone may
+	// carry a provider's reserve policy (provider_reserve.go); other downloads never do.
+	feed bool
 	// Set by subscriptionAccountInfo: the subscription's own URL whose first-hop approval covers
 	// the same-origin ?format=info request with identical risks and connection overrides.
 	approvedOriginURL string
@@ -214,10 +217,16 @@ const appVersion = "0.7.0"
 // FetchSubscription fetches a subscription's feed, and when asked the feed a 3x-ui account page
 // names in its place (followAccountPage), within one 30-second limit.
 func FetchSubscription(ctx context.Context, request SubscriptionFetchRequest) (any, error) {
+	return fetchSubscription(ctx, request, FetchResource)
+}
+
+// fetchSubscription is FetchSubscription through download, FetchResource or a test's own.
+func fetchSubscription(ctx context.Context, request SubscriptionFetchRequest, download func(context.Context, SubscriptionFetchRequest, int64, time.Duration, bool) (any, error)) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	request.feed = true
 	fetch := func(request SubscriptionFetchRequest) (any, error) {
-		return FetchResource(ctx, request, 4*1024*1024, 30*time.Second, false)
+		return download(ctx, request, 4*1024*1024, 30*time.Second, false)
 	}
 	if !request.FollowAccountPage {
 		return fetch(request)
@@ -836,7 +845,9 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 			}
 		}
 		// A reserve policy given twice has no one meaning, and the body does not stand in for it.
-		if values := response.Header.Values("Elarni-Reserve"); len(values) == 1 && len(values[0]) <= maxReserveEncoded {
+		// Only a feed's final HTTPS answer gives one: a cleartext hop could choose metered servers.
+		reserve := request.feed && u.Scheme == "https"
+		if values := response.Header.Values("Elarni-Reserve"); reserve && len(values) == 1 && len(values[0]) <= maxReserveEncoded {
 			headers["elarni-reserve"] = values[0]
 		}
 		var bodyText string
@@ -849,7 +860,7 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 		}
 		result := map[string]any{"body": content, "url": u.String(), "headers": headers, "approvedChain": chain, "usedOverrides": custom}
 		if !binaryBody {
-			if filled := applySubscriptionBodyMetadata(headers, response.Header, bodyText); len(filled) > 0 {
+			if filled := applySubscriptionBodyMetadata(headers, response.Header, bodyText, reserve); len(filled) > 0 {
 				result["bodyMetadata"] = filled
 			}
 		}
@@ -876,7 +887,8 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 // them). Display text and links still go through the clients' normal decoding and validation.
 // Only unindented lines count: an indented one may be part of a YAML value, such as a Clash
 // server name. A base64 feed has no '#', so it is decoded once; plain text is read as it is.
-func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string) []string {
+// reserve: the answer may carry a reserve policy (fetchResourceAttempt).
+func applySubscriptionBodyMetadata(headers map[string]string, response http.Header, body string, reserve bool) []string {
 	text := strings.TrimPrefix(body, "\ufeff")
 	if !strings.Contains(text, "#") {
 		if !looksLikeBase64(text) {
@@ -890,7 +902,7 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 	}
 	var filled []string
 	// A reserve policy counts only when one line gives it (provider_reserve.go).
-	reserves, reserve := 0, ""
+	reserves, policy := 0, ""
 	for line := range strings.SplitSeq(text, "\n") {
 		comment, ok := strings.CutPrefix(strings.TrimRight(line, " \t\r"), "#")
 		if !ok {
@@ -902,7 +914,7 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 		}
 		key := strings.ToLower(strings.TrimRight(rawKey, " \t"))
 		if key == "elarni-reserve" {
-			reserves, reserve = reserves+1, strings.TrimSpace(rawValue)
+			reserves, policy = reserves+1, strings.TrimSpace(rawValue)
 			continue
 		}
 		switch key {
@@ -921,8 +933,8 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 			}
 		}
 	}
-	if _, supplied := response["Elarni-Reserve"]; !supplied && reserves == 1 && reserve != "" && len(reserve) <= maxReserveEncoded {
-		headers["elarni-reserve"] = reserve
+	if _, supplied := response["Elarni-Reserve"]; reserve && !supplied && reserves == 1 && policy != "" && len(policy) <= maxReserveEncoded {
+		headers["elarni-reserve"] = policy
 		filled = append(filled, "elarni-reserve")
 	}
 	slices.Sort(filled)

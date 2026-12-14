@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -18,6 +20,8 @@ import (
 
 // maxReserveEncoded bounds the policy as the feed carries it.
 const maxReserveEncoded = 4096
+
+const base64URLAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 // ProviderReserve is a provider's reserve policy resolved against the feed's servers: positions in
 // ClientImport.Profiles, in the policy's order.
@@ -36,7 +40,8 @@ type reservePolicy struct {
 // unknown or repeated field, a value too long, or names that are not 1-3 primaries and 1-2
 // reserves, each named once.
 func readReservePolicy(value string) *reservePolicy {
-	if value == "" || len(value) > maxReserveEncoded {
+	// The decoder skips CR and LF: only the alphabet itself is the canonical form.
+	if value == "" || len(value) > maxReserveEncoded || strings.TrimLeft(value, base64URLAlphabet) != "" {
 		return nil
 	}
 	data, err := base64.RawURLEncoding.Strict().DecodeString(value)
@@ -87,8 +92,9 @@ func validReserveKeys(data []byte) bool {
 }
 
 // resolveReserve finds the policy's servers among profiles by the name the provider gave each:
-// exactly one profile of that name, named by the provider rather than by the app, an Xray profile,
-// and no reserve that dials a primary's address. Any miss refuses the whole policy.
+// exactly one profile of that name, named by the provider rather than by the app, an Xray profile
+// whose servers' addresses are known, and no reserve that dials a primary's address. Any miss
+// refuses the whole policy.
 func resolveReserve(value string, profiles []ClientProfile) *ProviderReserve {
 	policy := readReservePolicy(value)
 	if policy == nil {
@@ -114,8 +120,12 @@ func resolveReserve(value string, profiles []ClientProfile) *ProviderReserve {
 		if index < 0 {
 			return nil
 		}
+		endpoints, ok := profileEndpoints(profiles[index].Config)
+		if !ok {
+			return nil
+		}
 		resolved.Primary = append(resolved.Primary, index)
-		for _, endpoint := range profileEndpoints(profiles[index].Config) {
+		for _, endpoint := range endpoints {
 			primaries[endpoint] = true
 		}
 	}
@@ -124,7 +134,11 @@ func resolveReserve(value string, profiles []ClientProfile) *ProviderReserve {
 		if index < 0 {
 			return nil
 		}
-		for _, endpoint := range profileEndpoints(profiles[index].Config) {
+		endpoints, ok := profileEndpoints(profiles[index].Config)
+		if !ok {
+			return nil
+		}
+		for _, endpoint := range endpoints {
 			if primaries[endpoint] {
 				return nil
 			}
@@ -134,51 +148,116 @@ func resolveReserve(value string, profiles []ClientProfile) *ProviderReserve {
 	return resolved
 }
 
-// profileEndpoints are the server addresses a profile's outbounds dial, as "host:port", lowercased.
-func profileEndpoints(config json.RawMessage) []string {
-	type server struct {
-		Address string          `json:"address"`
-		Port    json.RawMessage `json:"port"`
-	}
+// profileEndpoints are the addresses a profile's servers dial, as canonical "host:port": what
+// elarni-domain's profile_endpoints reads, a name lowercased without its final dot, an IP
+// address in its shortest form. ok is false for a profile whose servers cannot all be read.
+func profileEndpoints(config json.RawMessage) (endpoints []string, ok bool) {
 	var profile struct {
 		Outbounds []struct {
-			Settings struct {
-				server
-				Vnext   []server `json:"vnext"`
-				Servers []server `json:"servers"`
-				Peers   []struct {
-					Endpoint string `json:"endpoint"`
-				} `json:"peers"`
-			} `json:"settings"`
+			Protocol       string         `json:"protocol"`
+			Settings       map[string]any `json:"settings"`
+			StreamSettings map[string]any `json:"streamSettings"`
 		} `json:"outbounds"`
 	}
-	if json.Unmarshal(config, &profile) != nil {
-		return nil
+	decoder := json.NewDecoder(bytes.NewReader(config))
+	decoder.UseNumber()
+	if decoder.Decode(&profile) != nil {
+		return nil, false
 	}
-	var endpoints []string
-	add := func(host, port string) {
-		if host = strings.ToLower(strings.Trim(host, "[]")); host != "" {
-			endpoints = append(endpoints, net.JoinHostPort(host, port))
+	add := func(host, port string) bool {
+		number, err := strconv.ParseUint(port, 10, 16)
+		host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+		if err != nil || number == 0 || host == "" {
+			return false
 		}
+		if address, err := netip.ParseAddr(host); err == nil {
+			host = address.Unmap().WithZone("").String()
+		}
+		endpoints = append(endpoints, net.JoinHostPort(host, strconv.FormatUint(number, 10)))
+		return true
 	}
-	addServer := func(s server) {
-		port := strings.Trim(string(s.Port), `"`)
-		if _, err := strconv.Atoi(port); err == nil {
-			add(s.Address, port)
+	addServer := func(server any) bool {
+		fields, _ := server.(map[string]any)
+		host, _ := fields["address"].(string)
+		// Xray reads a port given as a number or as its digits.
+		port, isText := fields["port"].(string)
+		if number, isNumber := fields["port"].(json.Number); isNumber {
+			port = number.String()
+		} else if !isText {
+			return false
 		}
+		return add(host, port)
 	}
 	for _, outbound := range profile.Outbounds {
-		addServer(outbound.Settings.server)
-		for _, s := range append(outbound.Settings.Vnext, outbound.Settings.Servers...) {
-			addServer(s)
+		settings := outbound.Settings
+		redirect, _ := settings["redirect"].(string)
+		switch {
+		case outbound.Protocol == "freedom" && redirect != "" && !strings.HasPrefix(redirect, ":"):
+			host, port, err := net.SplitHostPort(redirect)
+			if err != nil || !add(host, port) {
+				return nil, false
+			}
+		case outbound.Protocol == "wireguard" || outbound.Protocol == "amneziawg":
+			peers, _ := settings["peers"].([]any)
+			if len(peers) == 0 {
+				return nil, false
+			}
+			for _, peer := range peers {
+				fields, _ := peer.(map[string]any)
+				endpoint, _ := fields["endpoint"].(string)
+				host, port, err := net.SplitHostPort(endpoint)
+				if err != nil || !add(host, port) {
+					return nil, false
+				}
+			}
+		case slices.Contains([]string{"vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic"}, outbound.Protocol):
+			// Xray reads different server fields by protocol. Never let a second
+			// representation hide the endpoint that the outbound really dials.
+			vnext, _ := settings["vnext"].([]any)
+			servers, _ := settings["servers"].([]any)
+			if _, flat := settings["address"].(string); flat {
+				if len(vnext) != 0 || len(servers) != 0 || !addServer(settings) {
+					return nil, false
+				}
+				break
+			}
+			if len(vnext) != 0 {
+				if len(servers) != 0 {
+					return nil, false
+				}
+				servers = vnext
+			}
+			if len(servers) == 0 {
+				return nil, false
+			}
+			for _, server := range servers {
+				if !addServer(server) {
+					return nil, false
+				}
+			}
+		default:
+			continue
 		}
-		for _, peer := range outbound.Settings.Peers {
-			if host, port, err := net.SplitHostPort(peer.Endpoint); err == nil {
-				add(host, port)
+		// An XHTTP download half dials an address of its own.
+		stream := outbound.StreamSettings
+		network, _ := stream["method"].(string)
+		if network == "" {
+			network, _ = stream["network"].(string)
+		}
+		if network = strings.ToLower(network); network != "xhttp" && network != "splithttp" {
+			continue
+		}
+		for _, key := range []string{"xhttpSettings", "splithttpSettings"} {
+			transport, _ := stream[key].(map[string]any)
+			extra, _ := transport["extra"].(map[string]any)
+			for _, download := range []any{transport["downloadSettings"], extra["downloadSettings"]} {
+				if download != nil && !addServer(download) {
+					return nil, false
+				}
 			}
 		}
 	}
-	return endpoints
+	return endpoints, len(endpoints) > 0
 }
 
 // explicitServerName reports a profile whose own name survives cleanServerName.

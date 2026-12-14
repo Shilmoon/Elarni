@@ -2,7 +2,6 @@ package xray
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -171,10 +170,8 @@ func routingDiff(running, next string) (routingChange, error) {
 		if !kept {
 			change.added = append(change.added, tag)
 		} else if settings != settingsAfter[tag] {
-			var closed struct {
-				Protocol string `json:"protocol"`
-			}
-			if json.Unmarshal([]byte(settings), &closed) != nil || closed.Protocol != "blackhole" {
+			// Only a closed one may open, and only to a server that is not closed itself.
+			if !closedOutbound(json.RawMessage(settings)) || closedOutbound(rawsAfter[tag]) {
 				return change, ErrRestartNeeded
 			}
 			if change.reopened == nil {
@@ -287,6 +284,15 @@ func perAppRulesChanged(running, next string) bool {
 // ErrRestartNeeded says the configuration differs in more than that, and nothing was changed; a
 // reload that fails ends no connection.
 func ReloadRouting(configJSON string) error {
+	return ReloadRoutingRestoring(configJSON, "")
+}
+
+// ReloadRoutingRestoring is ReloadRouting for a configuration that may also open the outbounds of
+// a reserve policy's missing servers (RestoreFailover), under restoreToken, the selector's
+// FailoverStatus.RestoreToken the host's lookups were made under. A reload that opens one with a
+// token of another path or selector changes nothing (ErrRestoreStale); one that opens none takes no
+// token. The restored servers, the rules and the outbounds change all together, or nothing does.
+func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	coreServerMu.Lock()
 	running, held, alive := runningConfig, coreRuleSets, coreServer != nil && coreServer.IsHealthy()
 	coreServerMu.Unlock()
@@ -355,74 +361,79 @@ func ReloadRouting(configJSON string) error {
 	}
 	var restoreTo *failover
 	if len(reopened) != 0 {
-		if restoreTo, err = restorable(reopened); err != nil {
+		if restoreTo, err = restorable(reopened, restoreToken); errors.Is(err, ErrRestoreStale) {
+			return err
+		} else if err != nil {
 			return ErrRestartNeeded
 		}
 	}
 	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if rules == nil || !ok || !managed {
+	if rules == nil || !ok {
 		return ErrRestartNeeded
 	}
-	// remove takes an outbound out of the core and ends what it holds open by itself: a pooled or
-	// multiplexed transport, a WireGuard or TUIC session. Those would otherwise run on, unused,
-	// until the tunnel stops.
-	remove := func(tag string) {
-		handler := manager.GetHandler(tag)
-		_ = manager.RemoveHandler(context.Background(), tag)
-		if handler != nil {
-			_ = common.Close(handler)
-		}
+	// The outbounds the reload adds and the missing servers' it restores are built first, none of
+	// them in the core, and go in place together, in one step, once the rules are built and before
+	// any is in use, on the path the restores' lookups were made on, which does not change until
+	// the selector has them: rules that fail, a path that changed, or one that does not build leave
+	// the core as it was.
+	var swap *restoreSwap
+	if restoreTo != nil {
+		swap, err = stageRestore(reopened)
+	} else {
+		swap, err = stageOutbounds()
 	}
-	var added []string
-	undo := func() {
-		for _, tag := range added {
-			remove(tag)
+	if err != nil {
+		if restoreTo != nil {
+			return err
 		}
+		return ErrRestartNeeded
 	}
 	for _, tag := range change.added {
 		for _, handler := range config.Outbound {
 			if handler.Tag != tag {
 				continue
 			}
-			// Noted first: one that fails to start is registered all the same.
-			added = append(added, tag)
-			if err := core.AddOutboundHandler(coreServer, handler); err != nil {
-				undo()
+			built, err := core.CreateObject(coreServer, handler)
+			added, isHandler := built.(outbound.Handler)
+			if err == nil && !isHandler {
+				err = errors.New("not an outbound handler")
+			}
+			if err != nil {
+				if built != nil {
+					_ = common.Close(built)
+				}
+				swap.discard()
 				return fmt.Errorf("xray_reload_failed: %w", err)
 			}
+			swap.staged = append(swap.staged, added)
 		}
 	}
-	// The missing servers' outbounds before the rules: a restore that fails changes no rule, and
-	// the ones it put in place before it failed are what runs.
-	if restoreTo != nil {
-		done, err := restoreOutbounds(reopened)
-		restoreTo.restoredAll(done)
-		for _, restored := range done {
-			runningConfig = withOutbound(runningConfig, restored.tag, change.reopened[restored.tag])
-		}
-		if err != nil {
-			undo()
-			return err
-		}
+	if restoreTo != nil && !restoreTo.restoring(restoreToken) {
+		swap.discard()
+		return ErrRestoreStale
 	}
-	// Rules first, outbounds last: no rule may name an outbound that is gone. With rule sets, all
-	// of them or none. Reloading builds geodata matchers from the process asset reader/env, so it
-	// must serialize with WithAssetScope (e.g. concurrent profileHostMappings or probe startups).
-	err = WithAssetScope(nil, func() error {
-		if sets != nil {
-			return routes.ReloadRuleSets(rules, sets)
-		}
-		return routes.ReloadRules(rules, false)
-	})
+	// Additions, restorations and removals must all precede the own-proxy guard rebuild. Reloading builds geodata
+	// matchers from the process asset reader/env, so it must serialize with WithAssetScope (e.g.
+	// concurrent profileHostMappings or probe startups).
+	swap.removed = change.removed
+	var publish func()
+	if len(swap.staged) != 0 || len(swap.removed) != 0 {
+		publish = swap.commit
+	}
+	err = WithAssetScope(nil, func() error { return routes.ReloadPublishing(rules, sets, publish) })
 	if err != nil {
-		undo()
+		swap.discard()
+		if restoreTo != nil {
+			restoreTo.path.Unlock()
+		}
 		return fmt.Errorf("xray_reload_failed: %w", err)
 	}
-	for _, tag := range change.removed {
-		remove(tag)
-	}
+	swap.closeReplaced()
 	runningConfig = configJSON
+	if restoreTo != nil {
+		restoreTo.restoredAll(swap.done)
+		restoreTo.path.Unlock()
+	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	// The rules and outbounds are in place: an app whose per-app route changed reconnects by the
