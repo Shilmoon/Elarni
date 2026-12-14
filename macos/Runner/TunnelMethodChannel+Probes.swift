@@ -347,7 +347,7 @@ extension TunnelMethodChannel {
       }.value
       try Task.checkCancellation()
       if reconnect {
-        try await connect()
+        try await connect(automatic: true)
         try await waitForConnected()
       }
       return delay
@@ -355,7 +355,7 @@ extension TunnelMethodChannel {
       try Task.checkCancellation()
       guard reconnect else { throw RunnerTunnelError.pingFailure }
       do {
-        try await connect()
+        try await connect(automatic: true)
         try await waitForConnected()
       } catch {
         try Task.checkCancellation()
@@ -483,11 +483,11 @@ extension TunnelMethodChannel {
     guard bound, (1...65_535).contains(port) else { throw RunnerTunnelError.pingFailure }
     return port
   }
-  nonisolated static func compilePingConfig(
-    outbound: [String: Any], socksPort: Int, routes: [String: Any]? = nil,
-    runtime: [String: Any] = [:], assetDirectory: String? = nil, profilePreferredIP: String? = nil,
-    packetBackend: String? = nil
-  ) throws -> String {
+  /// The `compileOutbound` or `compileProfile` request for `outbound`; without `packetBackend`, a probe's SOCKS-only config.
+  nonisolated static func compilePayload(
+    outbound: [String: Any], socksPort: Int, routes: [String: Any]?, runtime: [String: Any],
+    profilePreferredIP: String?, packetBackend: String?
+  ) -> (operation: String, payload: [String: Any]) {
     let profile = outbound["outbounds"] != nil
     var runtime = runtime
     if packetBackend == nil { runtime["perAppMode"] = "off" } // HTTP probes own only a SOCKS listener.
@@ -499,9 +499,90 @@ extension TunnelMethodChannel {
       payload["routes"] = ["rules": [], "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"]
     }
     if profile, let profilePreferredIP { payload["preferredIp"] = profilePreferredIP }
+    return (profile ? "compileProfile" : "compileOutbound", payload)
+  }
+
+  /// The request the window's previews compile a server with under the saved settings; directSourcesRequest adds
+  /// what only the extension passes.
+  func tunnelCompilePayload(outbound: [String: Any], routes: [String: Any]?, preference: String?,
+                            store: SubscriptionStore) throws -> (operation: String, payload: [String: Any], settings: AppTunnelSettings) {
+    let settings = settingsStore.current.applyingIPPreference(preference)
+    var runtime = settings.compilerRuntime
+    if settings.inboundAuthEnabled, let ref = settings.inboundCredentialRef {
+      runtime["inboundAuth"] = try store.inboundCredentials(ref: ref)
+    }
+    let request = Self.compilePayload(outbound: outbound, socksPort: settings.socksPort, routes: routes,
+      runtime: runtime, profilePreferredIP: settings.profilePreferredIP,
+      packetBackend: settings.xrayTunEnabled ? "xrayTun" : "nativeTun2Proxy")
+    return (request.operation, request.payload, settings)
+  }
+
+  /// The `directSources` request for the selected server, nil without one: the preview's payload under the saved
+  /// settings and the routing of its subscription, with the per-app targets and UDP socket flows the extension
+  /// adds (compileUnchecked, TunnelRuntimeSettings.compilerPerAppTargets), and that routing's geofiles.
+  func directSourcesRequest(store: SubscriptionStore) throws -> [String: Any]? {
+    guard let nodeID = store.selectedNodeID() else { return nil }
+    let subscription = try store.subscriptionID(nodeID: nodeID)
+    var (_, payload, settings) = try tunnelCompilePayload(outbound: store.outbound(nodeID: nodeID),
+      routes: store.routing.previewRoutes(subscriptionID: subscription), preference: store.ipPreference(nodeID: nodeID), store: store)
+    var runtime = payload["runtime"] as? [String: Any] ?? [:]
+    let targets = try connectionPlanSettings(settings, store: store)["perAppTargets"] as? [String: String] ?? [:]
+    let perApp = try targets.sorted { $0.key < $1.key }.map { process, target -> [String: Any] in
+      if target.hasPrefix("server:") {
+        return ["process": process, "target": "server",
+                "server": try store.outbound(nodeID: store.nodeID(secretRef: String(target.dropFirst(7))))]
+      }
+      if target.hasPrefix("proxy:") { return ["process": process, "target": "proxy", "proxy": String(target.dropFirst(6))] }
+      return ["process": process, "target": target]
+    }
+    if !perApp.isEmpty { runtime["perAppTargets"] = perApp }
+    if !settings.xrayTunEnabled { runtime["udpSocketFlows"] = true }
+    payload["runtime"] = runtime
+    payload["files"] = store.routing.geoFiles(subscriptionID: subscription)
+    return payload
+  }
+
+  /// The domain's `directSources` answer for directSourcesRequest, or nil when it is not known: a catalog that is
+  /// not open (asking does not open it: the first open sets a fresh install up), no selected server, a catalog or
+  /// keychain entry that cannot be read, a request the domain refuses, or an answer this version does not read.
+  /// The last answer is kept by the request's digest, so the same request is not compiled again; nil is not kept.
+  func directSources() async -> [String: Any]? {
+    guard let store = subscriptions, !store.publicationRecoveryRequired,
+          let request = try? directSourcesRequest(store: store),
+          let body = try? JSONSerialization.data(withJSONObject: request, options: [.sortedKeys]) else { return nil }
+    let key = Data(SHA256.hash(data: body))
+    if let kept = directSourcesAnswer, kept.key == key { return kept.answer }
+    directSourcesRequests += 1
+    // As decodeDirectSources (lib/routing_explain.dart) reads it: another schema or an unknown certainty is not known.
+    guard let answer = await directSourcesDomain(request), answer["schemaVersion"] as? Int == 1,
+          let sources = answer["sources"] as? [[String: Any]],
+          sources.allSatisfy({ ["certain", "possible"].contains($0["certainty"] as? String) }) else { return nil }
+    directSourcesAnswer = (key, answer)
+    return answer
+  }
+
+  nonisolated static func compilePingConfig(
+    outbound: [String: Any], socksPort: Int, routes: [String: Any]? = nil,
+    runtime: [String: Any] = [:], assetDirectory: String? = nil, profilePreferredIP: String? = nil,
+    packetBackend: String? = nil
+  ) throws -> String {
+    let compile = compilePayload(outbound: outbound, socksPort: socksPort, routes: routes, runtime: runtime,
+      profilePreferredIP: profilePreferredIP, packetBackend: packetBackend)
+    let config = try compiledConfig(compile.operation, compile.payload)
+    guard let assetDirectory else { return config }
+    guard let data = config.data(using: .utf8),
+          var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw RunnerTunnelError.pingFailure
+    }
+    object["env"] = ["xray.location.asset": assetDirectory]
+    return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+  }
+
+  /// The config text a compile request gives.
+  nonisolated static func compiledConfig(_ operation: String, _ payload: [String: Any]) throws -> String {
     let request = try JSONSerialization.data(withJSONObject: [
       "schemaVersion": 1,
-      "operation": profile ? "compileProfile" : "compileOutbound",
+      "operation": operation,
       "payload": payload,
     ])
     guard let handle = elarni_handle_new() else { throw RunnerTunnelError.pingFailure }
@@ -516,13 +597,7 @@ extension TunnelMethodChannel {
             with: Data(bytes: bytes, count: output.len)
           ) as? [String: Any],
           let config = object["configUtf8"] as? String else { throw RunnerTunnelError.pingFailure }
-    guard let assetDirectory else { return config }
-    guard let data = config.data(using: .utf8),
-          var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      throw RunnerTunnelError.pingFailure
-    }
-    object["env"] = ["xray.location.asset": assetDirectory]
-    return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+    return config
   }
   nonisolated static func invokeCore(
     method: String,

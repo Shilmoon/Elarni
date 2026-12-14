@@ -180,6 +180,24 @@ void main() {
     },
   );
 
+  test('currentWiFi reads the joined network each time it is asked', () async {
+    var reads = 0;
+    WiFiReading network = (name: 'Cafe', denied: false);
+    final (:proxy, intents: _) = await start(() {
+      reads++;
+      return network;
+    }, settings: const TunnelSettings());
+    expect(await proxy.request('currentWiFi'), {
+      'name': 'Cafe',
+      'denied': false,
+    });
+    network = (name: null, denied: true);
+    expect(await proxy.request('currentWiFi'), {'name': null, 'denied': true});
+    network = (name: null, denied: false);
+    expect(await proxy.request('currentWiFi'), {'name': null, 'denied': false});
+    expect(reads, 3, reason: 'One read per request, none from the rule');
+  });
+
   test('the rule is off unless the user turns it on', () async {
     var reads = 0;
     final (proxy: _, :intents) = await start(() {

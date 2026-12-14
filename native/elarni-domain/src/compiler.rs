@@ -432,6 +432,7 @@ const CHECKED_KEYS: &[&str] = &[
     "splithttpSettings",
     "streamSettings",
     "subjectSelector",
+    "systemLookup",
     "tag",
     "target",
     "targetStrategy",
@@ -779,6 +780,116 @@ fn dns_forward_target(server: &Value) -> Option<(String, u16, &'static str)> {
     Some((ip.to_string(), 53, ""))
 }
 
+/// The fields Custom DNS holds: a routing profile's DNS fields, nothing of its rules.
+pub(crate) const CUSTOM_DNS_FIELDS: [&str; 10] = [
+    "DnsLookups",
+    "RemoteDNSType",
+    "RemoteDNSDomain",
+    "RemoteDNSIP",
+    "DomesticDNSType",
+    "DomesticDNSDomain",
+    "DomesticDNSIP",
+    "DomesticDNSDomains",
+    "DnsHosts",
+    "FakeDNS",
+];
+
+/// Custom DNS read as a routing profile's DNS fields are, with their defaults and checks. It holds
+/// DNS fields only, and neither its sites nor its fixed names refer to a geodata list: no profile's
+/// files stand behind them. A fixed name is checked as Xray reads a site rule.
+pub(crate) fn custom_dns_route_model(
+    custom: &Value,
+) -> Result<crate::model::RouteModel, CompileError> {
+    let fields = custom.as_object().ok_or(CompileError::InvalidDns)?;
+    let geodata = |site: &str| {
+        let site = site.trim_start_matches('!').to_ascii_lowercase();
+        [
+            "geosite:",
+            "geoip:",
+            "ext:",
+            "ext-ip:",
+            "ext-site:",
+            "ext-domain:",
+        ]
+        .iter()
+        .any(|prefix| site.starts_with(prefix))
+    };
+    let site = |site: &str| geodata(site) || unreadable_geodata(site) || invalid_regexp(site);
+    if fields
+        .keys()
+        .any(|key| !CUSTOM_DNS_FIELDS.contains(&key.as_str()))
+        || fields
+            .get("DomesticDNSDomains")
+            .and_then(Value::as_array)
+            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+        // Ordered lookups' resolvers: no downloaded list and no geodata site either.
+        || fields
+            .get("DnsLookups")
+            .and_then(|lookups| lookups.get("Resolvers"))
+            .and_then(Value::as_array)
+            .is_some_and(|resolvers| {
+                resolvers.iter().any(|resolver| {
+                    resolver
+                        .get("Lists")
+                        .and_then(Value::as_array)
+                        .is_some_and(|lists| !lists.is_empty())
+                        || resolver
+                            .get("Domains")
+                            .and_then(Value::as_array)
+                            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+                })
+            })
+        || fields
+            .get("DnsHosts")
+            .and_then(Value::as_object)
+            // Xray gets each fixed name in lower case.
+            .is_some_and(|hosts| hosts.keys().any(|name| site(&name.to_ascii_lowercase())))
+    {
+        return Err(CompileError::InvalidDns);
+    }
+    serde_json::from_value::<crate::routing::HappRoutingProfile>(custom.clone())
+        .map_err(|_| CompileError::InvalidDns)?
+        .to_route_model()
+        .map_err(|_| CompileError::InvalidDns)
+}
+
+/// Custom DNS checked as the tunnel reads it before it is saved: a config is compiled with it, as
+/// [`validate_routing_model`] does for a profile, so whatever the compiler refuses is refused here.
+pub(crate) fn validate_custom_dns(custom: &Value) -> Result<(), CompileError> {
+    let runtime = RuntimeOptions {
+        profile_dns_mode: crate::model::ProfileDnsMode::Custom,
+        custom_dns: Some(custom.clone()),
+        ..RuntimeOptions::default()
+    };
+    // Its own route model stands in for a profile's: Custom's resolvers replace its DNS anyway.
+    let routes = custom_dns_route_model(custom)?;
+    compile_owned_config(
+        json!({"protocol": "blackhole", "settings": {}}),
+        &routes,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &runtime,
+    )
+    .map(|_| ())
+    .map_err(|_| CompileError::InvalidDns)
+}
+
+/// The resolvers of Custom DNS while it is chosen; `None` for any other choice, and for Custom
+/// without resolvers, which the app's default resolver stands in for.
+pub(crate) fn custom_dns_routes(
+    runtime: &RuntimeOptions,
+) -> Result<Option<crate::model::RouteModel>, CompileError> {
+    if runtime.profile_dns_mode != crate::model::ProfileDnsMode::Custom {
+        return Ok(None);
+    }
+    runtime
+        .custom_dns
+        .as_ref()
+        .map(custom_dns_route_model)
+        .transpose()
+}
+
 pub(crate) fn compile_owned_config(
     mut proxy_outbound: Value,
     routes: &crate::model::RouteModel,
@@ -788,7 +899,18 @@ pub(crate) fn compile_owned_config(
     runtime: &RuntimeOptions,
 ) -> Result<Vec<u8>, CompileError> {
     let mut default_dns_routes;
-    let routes = if runtime.use_dns_from_json {
+    let routes = if let Some(custom) = custom_dns_routes(runtime)? {
+        // Custom DNS takes the resolvers alone: the rules, the fallback and the hosts stay the
+        // profile's, and Custom's own hosts join them, answering for a name both list.
+        default_dns_routes = routes.clone();
+        default_dns_routes.dns_servers = custom.dns_servers;
+        default_dns_routes.dns_policy = custom.dns_policy;
+        default_dns_routes.fake_dns = custom.fake_dns;
+        default_dns_routes.static_hosts.extend(custom.static_hosts);
+        &default_dns_routes
+    } else if runtime.use_dns_from_json
+        && runtime.profile_dns_mode != crate::model::ProfileDnsMode::Custom
+    {
         routes
     } else {
         default_dns_routes = routes.clone();
@@ -852,9 +974,35 @@ pub(crate) fn compile_owned_config(
         .collect::<Result<serde_json::Map<String, Value>, _>>()?;
 
     let mut dns_bootstrap_outbounds = Vec::new();
+    // The resolver asked first for the names no resolver has as its own: it alone takes the
+    // server whatever the rules say, and Fake DNS asks it for the names that keep their address.
+    let mut primary = 0;
+    let mut system_domains = Vec::new();
     if let Some(policy) = &routes.dns_policy {
         dns_servers.clear();
-        for (index, resolver) in [&policy.remote, &policy.domestic].into_iter().enumerate() {
+        let lookups = policy.ordered();
+        if lookups.is_empty() || lookups.len() > crate::routing::MAX_DNS_LOOKUPS {
+            return Err(CompileError::InvalidDns);
+        }
+        primary = lookups
+            .iter()
+            .position(|lookup| lookup.domains.is_none())
+            .ok_or(CompileError::InvalidDns)?;
+        if policy.system_domains.len() > crate::routing::MAX_SYSTEM_DNS_NAMES
+            || policy.system_domains.iter().any(|name| {
+                crate::dns_names::parse_dns_name(name).is_none_or(|parsed| &parsed.key() != name)
+            })
+        {
+            return Err(CompileError::InvalidDns);
+        }
+        if !runtime.system_dns_unavailable {
+            system_domains.clone_from(&policy.system_domains);
+        }
+        for (index, lookup) in lookups.iter().enumerate() {
+            let resolver = &crate::model::DnsResolver {
+                address: lookup.address.clone(),
+                bootstrap_ips: lookup.bootstrap_ips.clone(),
+            };
             let url = url::Url::parse(&resolver.address).ok();
             if resolver.address.parse::<IpAddr>().is_err()
                 && !url.as_ref().is_some_and(|url| {
@@ -928,7 +1076,7 @@ pub(crate) fn compile_owned_config(
                 routing_rules.insert(dns_bootstrap_outbounds.len() - 1, bootstrap_rule);
             }
             let mut server = json!({"address": resolver.address});
-            if index == 0 {
+            if index == primary {
                 // Xray waits 4 s for a stalled resolver before the next one or an answer.
                 server["timeoutMs"] = json!(2000);
                 // Like DoH above, the remote resolver's own UDP queries take the proxy whatever
@@ -981,7 +1129,7 @@ pub(crate) fn compile_owned_config(
                     }
                 }
             }
-            if let Some(domains) = &policy.domestic_domains {
+            if let Some(domains) = &lookup.domains {
                 if domains.len() > crate::routing::MAX_ROUTING_TARGETS
                     || domains.iter().any(|domain| {
                         domain.is_empty()
@@ -995,10 +1143,8 @@ pub(crate) fn compile_owned_config(
                 {
                     return Err(CompileError::InvalidDns);
                 }
-                if index == 1 {
-                    server["domains"] = json!(domains);
-                    server["skipFallback"] = json!(true);
-                }
+                server["domains"] = json!(domains);
+                server["skipFallback"] = json!(true);
             }
             dns_servers.push(server);
         }
@@ -1024,7 +1170,7 @@ pub(crate) fn compile_owned_config(
     if routes.fake_dns {
         // The first resolver again, for the names that keep their real address. It ends the query:
         // a name it cannot find is not found, not given a fake address by the next server.
-        let mut real = match &dns_servers[0] {
+        let mut real = match &dns_servers[primary] {
             Value::String(address) => json!({"address": address}),
             server => server.clone(),
         };
@@ -1167,7 +1313,7 @@ pub(crate) fn compile_owned_config(
             "servers": dns_servers,
             "hosts": static_hosts,
             "disableFallbackIfMatch": routes.dns_policy.as_ref()
-                .is_some_and(|policy| policy.domestic_domains.is_some()),
+                .is_some_and(|policy| policy.ordered().iter().any(|lookup| lookup.domains.is_some())),
             "useSystemHosts": false
         },
         "inbounds": inbounds,
@@ -1184,6 +1330,12 @@ pub(crate) fn compile_owned_config(
     });
     if routes.fake_dns {
         config["fakeDns"] = json!([{"ipPool": "198.18.0.0/15", "poolSize": 65535}]);
+    }
+    // Asked of the network's own resolver after the fixed addresses and before Fake DNS and the
+    // resolvers, for these names only; a name it cannot answer goes on as any other. It routes
+    // nothing: the connections to the answers follow the rules.
+    if !system_domains.is_empty() {
+        config["dns"]["systemLookup"] = json!({"domains": system_domains});
     }
     // The tunnel tells a dead server from an idle one by these counters.
     config["stats"] = json!({});
@@ -1754,7 +1906,7 @@ fn per_app_rule_identity(rule: &str, windows: bool) -> String {
 ///   special-use zones, a single-label name): with a fake address the connection goes to the server,
 ///   and with "not found" the system can still ask the LAN by mDNS, LLMNR or NetBIOS;
 /// - the carrier's Wi-Fi calling gateway.
-const FAKE_DNS_REAL_NAMES: [&str; 15] = [
+pub(crate) const FAKE_DNS_REAL_NAMES: [&str; 15] = [
     "full:dns.msftncsi.com",
     "domain:msftncsi.com",
     "domain:msftconnecttest.com",
@@ -1808,7 +1960,9 @@ fn target_strategy(preferred_ip: PreferredIp) -> &'static str {
 pub(crate) fn unreadable_geodata(target: &str) -> bool {
     let target = target.trim_start_matches('!');
     if let Some(substring) = target.strip_prefix("dotless:") {
-        return substring.contains('.');
+        // Xray matches it with the regexp ^[^.]*<text>[^.]*$, which the text can break.
+        return substring.contains('.')
+            || invalid_regexp(&format!("regexp:^[^.]*{substring}[^.]*$"));
     }
     let code = if let Some(code) = target
         .strip_prefix("geoip:")

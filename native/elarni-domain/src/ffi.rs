@@ -75,6 +75,10 @@ struct RequestEnvelope {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RoutingRequest {
     content: String,
+    /// The user's own profile (an editor's save, a backup the user restores): its System DNS
+    /// names stay. Anything else is an import, whose names the user has not chosen.
+    #[serde(default)]
+    keep_system_dns: bool,
 }
 
 #[derive(Deserialize)]
@@ -214,7 +218,9 @@ pub unsafe extern "C" fn elarni_request(
     let Ok(mut bytes) = serde_json::to_vec(&response) else {
         return ELARNI_STATUS_PANIC;
     };
-    if bytes.len() > MAX_RESPONSE_BYTES {
+    // Refused without a response, whether this one or the one an operation stands in for is too
+    // large.
+    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE || bytes.len() > MAX_RESPONSE_BYTES {
         return ELARNI_STATUS_RESPONSE_TOO_LARGE;
     }
     output.data = bytes.as_mut_ptr();
@@ -434,6 +440,30 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "customDns" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct CustomDnsRequest {
+                custom_dns: Value,
+            }
+            let payload: CustomDnsRequest = match serde_json::from_value(envelope.payload) {
+                Ok(payload) => payload,
+                Err(_) => {
+                    return (
+                        ELARNI_STATUS_INVALID_ARGUMENT,
+                        json!({"code": "invalidPayload", "error": "invalid custom DNS payload"}),
+                    );
+                }
+            };
+            // Settings > DNS checks Custom DNS here before it is saved, as the tunnel reads it.
+            match crate::compiler::validate_custom_dns(&payload.custom_dns) {
+                Ok(_) => (
+                    ELARNI_STATUS_OK,
+                    json!({"schemaVersion": 1, "customDns": payload.custom_dns}),
+                ),
+                Err(_) => (ELARNI_STATUS_PARSE_ERROR, json!({"code": "invalidDns"})),
+            }
+        }
         "decodeRouting" => {
             let payload: RoutingRequest = match serde_json::from_value(envelope.payload) {
                 Ok(payload) => payload,
@@ -444,7 +474,14 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     );
                 }
             };
-            match decode_routing(&payload.content) {
+            match decode_routing(&payload.content).and_then(|import| {
+                // Only the editor's visible JSON can grant permission. Encoded links
+                // pasted into the same field still go through import filtering.
+                if payload.keep_system_dns && payload.content.trim_start().starts_with('{') {
+                    return Ok(import);
+                }
+                crate::routing::without_system_dns(import)
+            }) {
                 Ok(import) => (
                     ELARNI_STATUS_OK,
                     json!({"schemaVersion": 1, "import": import}),
@@ -626,79 +663,157 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
-        "compileProfile" => {
-            let Ok(payload) = serde_json::from_value::<CompileProfileRequest>(envelope.payload)
-            else {
-                return (
-                    ELARNI_STATUS_INVALID_ARGUMENT,
-                    json!({"error": "invalid profile compile payload"}),
-                );
-            };
-            match crate::profile::compile_profile(
-                payload.profile,
-                payload.routes.as_ref(),
-                payload.socks_port,
-                payload.packet_backend,
-                payload.tun_mtu,
-                &payload.runtime,
-                payload.preferred_ip,
-            ) {
-                Ok(result) => {
-                    let mut response = json!({
-                        "schemaVersion": 1, "configUtf8": String::from_utf8_lossy(&result.config),
-                        "endpoints": result.endpoints,
-                    });
-                    if let Some(failover) = result.failover {
-                        response["failover"] = json!(failover);
-                    }
-                    // Present whenever candidates were given, so the apps tell "all stand in"
-                    // from a compile that does not read candidates.
-                    if !payload.runtime.failover_candidates.is_empty() {
-                        response["failoverLeftOut"] = json!(result.left_out);
-                    }
-                    (ELARNI_STATUS_OK, response)
-                }
-                Err(error) => (
-                    compile_error_status(&error),
-                    json!({"error": error.to_string()}),
-                ),
+        "compileProfile" => match compiled_profile(envelope.payload) {
+            Ok((result, candidates)) => (ELARNI_STATUS_OK, profile_response(&result, candidates)),
+            Err(refused) => refused,
+        },
+        "compileOutbound" => match compiled_outbound(envelope.payload) {
+            Ok((config, endpoint_host)) => {
+                (ELARNI_STATUS_OK, outbound_response(&config, &endpoint_host))
             }
-        }
-        "compileOutbound" => {
-            let payload: CompileOutboundRequest = match serde_json::from_value(envelope.payload) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    return (
-                        ELARNI_STATUS_INVALID_ARGUMENT,
-                        json!({"error": "invalid outbound compile payload"}),
-                    );
-                }
-            };
-            match compile_xray_outbound_config_with_options(
-                payload.outbound,
-                &payload.routes,
-                payload.socks_port,
-                payload.packet_backend,
-                payload.tun_mtu,
-                &payload.runtime,
-            ) {
-                Ok((config, endpoint_host)) => (
-                    ELARNI_STATUS_OK,
-                    json!({
-                        "schemaVersion": 1,
-                        "configUtf8": String::from_utf8_lossy(&config),
-                        "endpointHost": endpoint_host
-                    }),
-                ),
-                Err(error) => (
-                    compile_error_status(&error),
-                    json!({"error": error.to_string()}),
-                ),
-            }
-        }
+            Err(refused) => refused,
+        },
+        "directSources" => direct_sources(envelope.payload),
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
         ),
     }
+}
+
+/// What `compileProfile` answers for [result], compiled from a payload that names failover
+/// candidates when [candidates].
+fn profile_response(result: &crate::profile::CompiledProfile, candidates: bool) -> Value {
+    let mut response = json!({
+        "schemaVersion": 1, "configUtf8": String::from_utf8_lossy(&result.config),
+        "endpoints": result.endpoints,
+    });
+    if let Some(failover) = &result.failover {
+        response["failover"] = json!(failover);
+    }
+    // Present whenever candidates were given, so the apps tell "all stand in"
+    // from a compile that does not read candidates.
+    if candidates {
+        response["failoverLeftOut"] = json!(result.left_out);
+    }
+    response
+}
+
+/// What `compileOutbound` answers for [config], compiled for the server at [endpoint_host].
+fn outbound_response(config: &[u8], endpoint_host: &str) -> Value {
+    json!({
+        "schemaVersion": 1,
+        "configUtf8": String::from_utf8_lossy(config),
+        "endpointHost": endpoint_host
+    })
+}
+
+/// `compileProfile`'s payload compiled, with whether it names failover candidates; or the status
+/// and error the operation answers with.
+fn compiled_profile(
+    payload: Value,
+) -> Result<(crate::profile::CompiledProfile, bool), (ElarniStatus, Value)> {
+    let Ok(payload) = serde_json::from_value::<CompileProfileRequest>(payload) else {
+        return Err((
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"error": "invalid profile compile payload"}),
+        ));
+    };
+    crate::profile::compile_profile(
+        payload.profile,
+        payload.routes.as_ref(),
+        payload.socks_port,
+        payload.packet_backend,
+        payload.tun_mtu,
+        &payload.runtime,
+        payload.preferred_ip,
+    )
+    .map(|result| (result, !payload.runtime.failover_candidates.is_empty()))
+    .map_err(|error| {
+        (
+            compile_error_status(&error),
+            json!({"error": error.to_string()}),
+        )
+    })
+}
+
+/// `compileOutbound`'s payload compiled, with its endpoint host; or the status and error the
+/// operation answers with.
+fn compiled_outbound(payload: Value) -> Result<(Vec<u8>, String), (ElarniStatus, Value)> {
+    let Ok(payload) = serde_json::from_value::<CompileOutboundRequest>(payload) else {
+        return Err((
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"error": "invalid outbound compile payload"}),
+        ));
+    };
+    compile_xray_outbound_config_with_options(
+        payload.outbound,
+        &payload.routes,
+        payload.socks_port,
+        payload.packet_backend,
+        payload.tun_mtu,
+        &payload.runtime,
+    )
+    .map_err(|error| {
+        (
+            compile_error_status(&error),
+            json!({"error": error.to_string()}),
+        )
+    })
+}
+
+/// `directSources`: the payload of `compileProfile` (with "profile") or of `compileOutbound`, and
+/// optional `files` (`GeoFiles`). Answers `{schemaVersion, sources: [{id, certainty}]}`
+/// (direct_sources.rs), or what that compile operation answers when it refuses the payload.
+fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
+    let files = match payload
+        .as_object_mut()
+        .and_then(|fields| fields.remove("files"))
+    {
+        None => crate::routing_explain::GeoFiles::default(),
+        Some(files) => match serde_json::from_value(files) {
+            Ok(files) => files,
+            Err(_) => {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid direct sources payload"}),
+                );
+            }
+        },
+    };
+    let profile = payload.get("profile").is_some();
+    let compiled = if profile {
+        compiled_profile(payload).map(|(result, candidates)| {
+            let response = profile_response(&result, candidates);
+            (response, result.config, result.prefix)
+        })
+    } else {
+        compiled_outbound(payload).map(|(config, endpoint_host)| {
+            let response = outbound_response(&config, &endpoint_host);
+            let prefix = crate::direct_sources::OUTBOUND_PREFIX.to_owned();
+            (response, config, prefix)
+        })
+    };
+    let (response, config, prefix) = match compiled {
+        Ok(compiled) => compiled,
+        Err(refused) => return refused,
+    };
+    // The compile operation's response is refused when it is too large (elarni_request).
+    if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > MAX_RESPONSE_BYTES) {
+        return (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
+    }
+    let Ok(config) = serde_json::from_slice::<Value>(&config) else {
+        return (
+            ELARNI_STATUS_PANIC,
+            json!({"error": "unreadable compiled config"}),
+        );
+    };
+    let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
+    (
+        ELARNI_STATUS_OK,
+        json!({
+            "schemaVersion": 1,
+            "sources": crate::direct_sources::direct_sources(&config, &prefix, profile, &lists),
+        }),
+    )
 }

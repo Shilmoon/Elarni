@@ -15,7 +15,7 @@ void main() {
       MaterialApp(
         theme: elarniTheme(
           brightness: Brightness.light,
-          accent: const Color(0xff2563eb),
+          accent: ElarniPalette.accents['blue']!,
           windows: true,
         ),
         home: const Scaffold(

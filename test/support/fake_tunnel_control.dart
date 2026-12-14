@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:elarni/routing_explain.dart' show DirectSource;
 import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/update_check.dart' show UpdateAsset;
 
@@ -100,6 +101,15 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   }) async {
     checkedRules.add(rules);
     return ruleChecks;
+  }
+
+  /// What directSources answers: null when it is not known.
+  List<DirectSource>? directSourceReply;
+  int directSourceCalls = 0;
+  @override
+  Future<List<DirectSource>?> directSources() async {
+    directSourceCalls++;
+    return directSourceReply;
   }
 
   @override
@@ -230,6 +240,19 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return storageStatusValue;
   }
 
+  /// The desktop core's reading of the joined Wi-Fi network: none by default.
+  Future<Map<String, Object?>> Function() currentWiFiReply = () async => const {
+    'name': null,
+    'denied': false,
+  };
+  int currentWiFiCalls = 0;
+
+  @override
+  Future<Map<String, Object?>> currentWiFi() {
+    currentWiFiCalls++;
+    return currentWiFiReply();
+  }
+
   @override
   Future<Map<String, Object?>> resetStorage() async {
     resetStorageCalls++;
@@ -265,6 +288,29 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
       'text': 'https://sub.example.com/test-vector',
       if (sharingPNG != null) 'png': sharingPNG,
     };
+  }
+
+  // What New server asked the core to compose, and its answer; by default
+  // a socks link of the typed host and port, or the advanced text as it is.
+  final composedServers = <Map<String, Object?>>[];
+  ({String? text, String? field}) Function(
+    Map<String, Object?>? fields,
+    String? text,
+  )?
+  onComposeServer;
+  @override
+  Future<({String? text, String? field})> composeServer({
+    Map<String, Object?>? fields,
+    String? text,
+  }) async {
+    composedServers.add({'fields': ?fields, 'text': ?text});
+    return onComposeServer?.call(fields, text) ??
+        (
+          text: fields == null
+              ? text
+              : 'socks://${fields['host']}:${fields['port']}#${fields['name']}',
+          field: null,
+        );
   }
 
   // The texts given a QR code, and the reply: an error is thrown.
@@ -397,6 +443,15 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
   ) async {
     routingActions.add('update:$id');
     return routingSnapshot;
+  }
+
+  /// What createRoutingProfile returns; by default the snapshot as it is.
+  Future<RoutingSnapshot> Function(String content)? onCreateRouting;
+
+  @override
+  Future<RoutingSnapshot> createRoutingProfile(String content) async {
+    routingActions.add('create');
+    return onCreateRouting?.call(content) ?? routingSnapshot;
   }
 
   @override

@@ -166,7 +166,7 @@ void main() {
           : MaterialApp(
               theme: elarniTheme(
                 brightness: Brightness.light,
-                accent: const Color(0xff284d42),
+                accent: ElarniPalette.accents['evergreen']!,
                 windows: windows,
               ),
               home: ElarniHome(
@@ -970,9 +970,12 @@ void main() {
 
         await tester.tap(find.byKey(const Key('nav-home')));
         await tester.pumpAndSettle();
+        // Asked, Save is refused.
+        await tester.tap(find.byKey(const Key('per-app-leave-save')));
+        await tester.pumpAndSettle();
         expect(find.byKey(const Key('per-app-routing-mode')), findsOneWidget);
         expect(find.byKey(const Key('routing-back')), findsOneWidget);
-        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Discard all'), findsOneWidget);
         expect(
           find.text('Add at least one app, or set the mode to Off.'),
           findsOneWidget,
@@ -989,16 +992,18 @@ void main() {
 
         final allowed = quitGate.allows();
         await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('per-app-leave-save')));
+        await tester.pumpAndSettle();
         expect(await allowed, isFalse);
         expect(find.byKey(const Key('per-app-routing-mode')), findsOneWidget);
-        expect(find.text('Cancel'), findsOneWidget);
+        expect(find.text('Discard all'), findsOneWidget);
         expect(
           find.text('Add at least one app, or set the mode to Off.'),
           findsOneWidget,
         );
 
-        // User can now Cancel and Quit cleanly.
-        await tester.tap(find.text('Cancel'));
+        // User can now discard the edits and Quit cleanly.
+        await tester.tap(find.text('Discard all'));
         await tester.pumpAndSettle();
         final afterCancel = quitGate.allows();
         await tester.pumpAndSettle();
@@ -1070,7 +1075,8 @@ void main() {
         await openNetworkRoutes(tester);
         await reveal(tester, find.text('Enforce tunnel routes'));
         await tester.tap(find.text('Enforce tunnel routes'));
-        await tester.pump(settingsAutoApplyDelay);
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('per-app-save')));
         await tester.pumpAndSettle();
         expect(control.settings.enforceRoutes, isTrue);
         expect(find.byKey(const Key('network-routes-notice')), findsNothing);

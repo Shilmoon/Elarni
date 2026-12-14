@@ -46,6 +46,9 @@ func watchLocalProxyPath() {}
 // No tunnel helper here reports a path, and the proxy core watches none: macOS keeps its own.
 func platformPathGeneration() (uint64, bool) { return 0, false }
 
+// No tunnel helper here asks System DNS on the app's behalf: macOS keeps its own.
+func platformSystemDNS() (string, bool) { return "", false }
+
 var proxyPathWatch func(moved func()) (stop func())
 
 // maxBatchRequests covers a restore's servers (at most 4,096) with their hidden copies.

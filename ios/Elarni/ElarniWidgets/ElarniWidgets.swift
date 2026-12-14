@@ -87,16 +87,21 @@ struct ConnectionStatusView: View {
         Spacer(minLength: 0)
         // The Control Center toggle's intent, which runs in the app as its own buttons do.
         Button(intent: intent) { Text(shown.action).font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity) }
-          .buttonStyle(.borderedProminent)
+          // The app's default accent: the widget does not know the chosen one.
+          .buttonStyle(.borderedProminent).tint(evergreen)
       }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
   }
   private var dot: Color {
     switch entry.state {
-    case .connected: .green
-    case .connecting: .orange
-    case .disconnected, .unknown: .gray
+    case .connected: Palette.connected
+    case .connecting: Palette.warning
+    case .disconnected, .unknown: Palette.secondary
     }
+  }
+  private var evergreen: Color {
+    let accent = Palette.accent("evergreen")
+    return Palette.adaptive(accent.light, accent.darkFill)
   }
   private var intent: ConnectionControlIntent {
     // The parameter stores its value by reference, so the intent needs no var.

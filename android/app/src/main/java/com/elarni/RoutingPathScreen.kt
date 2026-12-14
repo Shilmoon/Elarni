@@ -20,7 +20,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -112,15 +111,14 @@ private fun joined(items: List<String>) = if (items.size <= 3) items.joinToStrin
 internal fun actionName(action: PathAction) = when (action) {
     PathAction.Block -> tr(R.string.rule_group_block); PathAction.Direct -> tr(R.string.rule_group_direct); PathAction.Proxy -> tr(R.string.rule_group_proxy)
 }
-@Composable internal fun dark() = MaterialTheme.colorScheme.surface.luminance() < 0.5f
 // Block, Direct and Proxy keep their colours whatever the accent, so a group reads at a glance; the word says it too.
-@Composable internal fun outcomeColors(action: PathAction): Pair<Color, Color> = if (dark()) when (action) {
-    PathAction.Block -> Color(0xFF4A2526) to Color(0xFFFCA5A5); PathAction.Direct -> Color(0xFF1E3A5F) to Color(0xFF93C5FD); PathAction.Proxy -> Color(0xFF14382A) to Color(0xFF86EFAC)
-} else when (action) {
-    PathAction.Block -> Color(0xFFFDE2E1) to Color(0xFFB42318); PathAction.Direct -> Color(0xFFDBEAFE) to Color(0xFF1D4ED8); PathAction.Proxy -> Color(0xFFD3F5E4) to Color(0xFF067647)
+@Composable internal fun outcomeColors(action: PathAction): Pair<Color, Color> = when (action) {
+    PathAction.Block -> Palette.dangerBackground.current to Palette.danger.current
+    PathAction.Direct -> Palette.infoBackground.current to Palette.info.current
+    PathAction.Proxy -> Palette.goodBackground.current to Palette.good.current
 }
-@Composable internal fun cautionColors() = if (dark()) Color(0xFF4A3A12) to Color(0xFFFFD88A) else Color(0xFFFFF0C2) to Color(0xFF6B4E00)
-@Composable private fun failureColors() = if (dark()) Color(0xFF492326) to Color(0xFFFCA5A5) else Color(0xFFFEE2E2) to Color(0xFF991B1B)
+@Composable internal fun cautionColors() = Palette.warningBackground.current to Palette.warning.current
+@Composable private fun failureColors() = Palette.dangerBackground.current to Palette.danger.current
 
 @Composable internal fun PathTag(label: String, colors: Pair<Color, Color>, icon: String? = null, modifier: Modifier = Modifier) {
     Row(modifier.background(colors.first, RoundedCornerShape(50)).padding(start = if (icon == null) 8.dp else 7.dp, end = 8.dp, top = 2.dp, bottom = 2.dp),
@@ -264,18 +262,18 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
     val shown = state.shown
     if (shown == null) {
-        if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
-            RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
-        } else IconButton({ navigate("route", "") }, enabled = !busy) {
-            RouteIcon("add", tr(R.string.new_profile), MaterialTheme.colorScheme.primary)
+        if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp), colors = actionTextColors()) {
+            RouteIcon("add"); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
+        } else IconButton({ navigate("route", "") }, enabled = !busy, colors = actionIconColors()) {
+            RouteIcon("add", tr(R.string.new_profile))
         }
         return
     }
     val id = shown.string("id")
     var open by remember { mutableStateOf(false) }
-    IconButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
+    IconButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("refresh", tr(R.string.refresh_routing_data)) }
     Box {
-        IconButton({ open = true }, Modifier.testTag("routing-actions")) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
+        IconButton({ open = true }, Modifier.testTag("routing-actions"), colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
         AppMenu(open, { open = false }) {
             @Composable fun Item(label: String, color: Color = Color.Unspecified, action: () -> Unit) =
                 DropdownMenuItem({ Text(label, color = if (busy) Color.Unspecified else color) }, { open = false; action() }, enabled = !busy)
@@ -427,7 +425,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     LazyColumn(state = tabListState(), contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp)) {
         item(key = "check") {
             Box(Modifier.alpha(if (noProfiles && query.isEmpty()) FADED else 1f)) {
-                CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback)
+                CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback, settings.optBoolean("useDNSFromJSON", true))
             }
         }
         item(key = "profile") {
@@ -516,9 +514,23 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             })
         }
         item(key = "dns") {
-            val fromProfile = settings.optBoolean("useDNSFromJSON", true)
-            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns", dim = profileInactive,
-                onClick = active?.takeIf { !busy && fromProfile }?.let { { navigate("routeDNS", it.string("id")) } }) { Dns(fromProfile, overview, active != null && ready == null) }
+            val custom = settings.optString("profileDNSMode") == "custom"
+            val fromProfile = settings.optBoolean("useDNSFromJSON", true) && !custom
+            // Custom DNS holds with or without a profile, so it is not dimmed with one off.
+            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns", dim = profileInactive && !custom,
+                onClick = active?.takeIf { !busy && fromProfile }?.let { { navigate("routeDNS", it.string("id")) } }) {
+                if (custom) {
+                    Subtle(tr(R.string.routing_dns_custom))
+                    settings.optJSONObject("customDNS")?.let { Text(DnsChoice.customSummary(it), Modifier.testTag("routing-dns-custom-summary"), style = MaterialTheme.typography.bodyMedium) }
+                } else Dns(fromProfile, overview, active != null && ready == null)
+                // Always an action: the shown profile's DNS (one that is off is edited without turning it on), and Custom DNS for every server and profile.
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (fromProfile) shown?.let { profile ->
+                        TextButton({ navigate("routeDNS", profile.string("id")) }, Modifier.testTag("routing-dns-edit-profile"), enabled = !busy) { Text(tr(R.string.edit_profile_dns)) }
+                    }
+                    TextButton({ navigate("customDNS", "") }, Modifier.testTag("routing-dns-custom"), enabled = !busy) { Text(tr(R.string.custom_dns)) }
+                }
+            }
         }
     }
     if (picking) ModalBottomSheet(onDismissRequest = { picking = false }, modifier = Modifier.testTag("routing-picker-sheet")) {
@@ -534,13 +546,13 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 
 /** The field above the path that checks a site, an address or an app, and the one answer: where the path stops. */
 @Composable private fun CheckField(query: String, change: (String) -> Unit, found: PathFound?, overview: PathOverview?, apps: PathApps, label: (String) -> String,
-    targetTag: @Composable (String) -> Unit, serverRouting: Boolean, fallback: PathAction) {
+    targetTag: @Composable (String) -> Unit, serverRouting: Boolean, fallback: PathAction, profileDns: Boolean) {
     val scheme = MaterialTheme.colorScheme
     val hint = tr(R.string.routing_check_hint_apps)
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         TextField(query, change, Modifier.fillMaxWidth().testTag("routing-check").semantics { contentDescription = hint }, singleLine = true,
             placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ change("") }, Modifier.testTag("routing-check-clear")) { RouteIcon("close", tr(R.string.clear_check), scheme.onSurfaceVariant, 20.dp) } }},
+            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ change("") }, Modifier.testTag("routing-check-clear"), colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_check), iconSize = 20.dp) } }},
             shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
                 focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
@@ -592,6 +604,8 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             if (site != null) {
                 when (site.note) { "addressNext" -> Line(tr(R.string.check_address_next)); "addressFirst" -> Line(tr(R.string.check_address_first)) }
                 if (site.unchecked.isNotEmpty()) Line(tr(R.string.check_unchecked, site.unchecked.joinToString(", ") { name(it) }))
+                // How the name is looked up, when the profile's DNS is in use.
+                site.dns?.takeIf { it.fixed != null || (profileDns && it.resolvers.isNotEmpty()) }?.let { Text(checkDnsText(it, overview?.dns), Modifier.testTag("routing-check-dns"), style = MaterialTheme.typography.bodySmall, color = subtle) }
             }
             if ((found.siteStep != null && found.siteStep != 1 || found.named != null && app == null) && apps.tun && apps.listed && apps.mode == "proxyOnly")
                 Line(tr(R.string.check_only_listed_apps))
@@ -698,7 +712,7 @@ private fun problemOf(route: JSONObject) = when {
             }
         }
         TextButton(create, Modifier.padding(top = 10.dp).heightIn(min = 48.dp)) {
-            RouteIcon("add", color = scheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
+            RouteIcon("add"); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
         }
     }
 }
@@ -809,6 +823,28 @@ private fun problemOf(route: JSONObject) = when {
     }
 }
 
+/** What resolver [index] of [resolvers] is asked for, under its address: nothing to say for the first asked for every name. */
+private fun resolverCaption(resolvers: List<PathResolver>, index: Int): String? {
+    val resolver = resolvers[index]
+    return when (resolver.answers) {
+        // A site list set but empty leaves it no site, and the core skips it as a fallback too.
+        "none" -> tr(R.string.routing_dns_no_sites)
+        "sites" -> (resolver.sites.map(::ruleName) + resolver.lists.map(::listName)).takeIf { it.isNotEmpty() }?.let { tr(R.string.routing_dns_for, joined(it)) }
+        // A later one asked for every name stands in for those before it.
+        else -> when (resolvers.take(index).count { it.answers == "all" }) { 0 -> null; 1 -> tr(R.string.routing_dns_second); else -> tr(R.string.routing_dns_later) }
+    }
+}
+
+/** How a checked name is looked up, in one line: the fixed address that answers it, else the network (System DNS) and the
+ *  resolvers asked in turn, named as [view] lists them. */
+internal fun checkDnsText(dns: PathDnsCheck, view: PathDns?): String {
+    dns.fixed?.let { return tr(R.string.check_dns_fixed, it.address, it.name) }
+    val servers = view?.resolvers.orEmpty()
+    val names = dns.resolvers.joinToString(" → ") { index -> servers.getOrNull(index)?.host?.takeIf(String::isNotEmpty) ?: tr(R.string.dns_resolver_number, index + 1) }
+    return listOfNotNull(dns.system?.let { tr(R.string.check_dns_system, it, names) } ?: tr(R.string.check_dns_resolvers, names),
+        tr(R.string.check_dns_fake).takeIf { dns.fake }, tr(R.string.check_dns_uncertain).takeIf { dns.uncertain }).joinToString(" ")
+}
+
 /** The profile's DNS: one fact a row, with where each resolver's own lookups go. */
 @Composable private fun Dns(fromProfile: Boolean, overview: PathOverview?, loading: Boolean) {
     var hostsOpen by rememberSaveable { mutableStateOf(false) }
@@ -825,19 +861,20 @@ private fun problemOf(route: JSONObject) = when {
             Text(label, Modifier.width(96.dp).padding(end = 8.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
             Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
         }
-    val second = dns.second
-    val directNames = second?.let { it.sites.map(::ruleName) + it.lists.map(::listName) } ?: emptyList()
+    dns.system?.let { names ->
+        Fact(tr(R.string.dns_system_title), "routing-dns-system") {
+            Text(joined(names), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(tr(R.string.dns_system_only), style = MaterialTheme.typography.bodySmall, color = subtle)
+        }
+    }
     Fact(tr(R.string.routing_dns_lookups), "routing-dns-lookups") {
         dns.resolvers.forEachIndexed { index, resolver ->
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.testTag("routing-dns-server-$index"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("${resolver.host} · ${if (resolver.type == "DoH") "DoH" else "UDP"}", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 resolver.route?.let { Outcome(it, compact = true) }
             }
-            if (index == 1 && directNames.isNotEmpty()) Text(tr(R.string.routing_dns_for, joined(directNames)), style = MaterialTheme.typography.bodySmall, color = subtle)
+            resolverCaption(dns.resolvers, index)?.let { Text(it, Modifier.testTag("routing-dns-caption-$index"), style = MaterialTheme.typography.bodySmall, color = subtle) }
         }
-        // A site list set but empty leaves it no site, and the core skips it as a fallback too.
-        if (dns.resolvers.size > 1 && directNames.isEmpty() && second != null)
-            Text(tr(if (second.answers == "fallback") R.string.routing_dns_second else R.string.routing_dns_no_sites), style = MaterialTheme.typography.bodySmall, color = subtle)
     }
     if (dns.hosts.isNotEmpty()) Fact(tr(R.string.dns_fixed_addresses), "routing-dns-hosts") {
         Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button) { hostsOpen = !hostsOpen }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {

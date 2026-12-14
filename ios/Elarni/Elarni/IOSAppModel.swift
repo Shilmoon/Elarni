@@ -547,7 +547,7 @@ final class IOSAppModel {
     guard loaded else { return }
     try? await vpn.refreshProvider()
     syncPendingLogLevelIfConnected()
-    adoptUntrustedWiFiConnection()
+    await adoptUntrustedWiFiConnection()
     noteUnexpectedDisconnect()
     guard !busy, let store else { return }
     noteTransferCheck()
@@ -681,9 +681,18 @@ final class IOSAppModel {
     backgroundTime = .invalid
   }
 
-  /// On Demand connected an untrusted Wi-Fi network; that connection is the app's from now on.
-  func adoptUntrustedWiFiConnection() {
-    if vpn.connected, commands.intent != .connected, untrustedWiFiArmed, !busy { try? commands.persist(.connected) }
+  /// On Demand connected an untrusted Wi-Fi network; that connection is the app's from now on. Under failure
+  /// protection or the user's On Demand its profile then carries the unconditional Connect rule a Connect installs,
+  /// instead of the Wi-Fi rule; a Stop removes it. The rule is saved before the intent: an attempt that does not
+  /// save it leaves the connection to be taken over again.
+  func adoptUntrustedWiFiConnection() async {
+    guard vpn.connected, commands.intent != .connected, untrustedWiFiArmed, !busy else { return }
+    guard settings.onDemandEnabled || settings.retainsProtection else { try? commands.persist(.connected); return }
+    try? await commands.perform(automatic: true) { [self] in
+      guard vpn.connected, commands.intent != .connected, untrustedWiFiArmed, let plan = vpn.savedPlan else { return }
+      try await vpn.persist(plan, settings: settings, allowOnDemand: true)
+      try commands.persist(.connected)
+    }
   }
 
   /// Reports a VPN that went down without the user's Stop, while the app was open or suspended.
@@ -694,7 +703,7 @@ final class IOSAppModel {
     sawConnected = false
     guard commands.intent == .connected, !IOSConnectionAlerts.stoppedByUser() else { return }
     notice = String(localized: "Elarni disconnected without a Stop from you. Tap Connect to reconnect.") +
-      (settings.onDemandEnabled || settings.includeAllNetworks ? "" : String(localized: " Turn on On Demand in Settings › General so iOS reconnects it automatically."))
+      (settings.onDemandEnabled || settings.retainsProtection ? "" : String(localized: " Turn on On Demand in Settings › General so iOS reconnects it automatically."))
   }
 
   /// Disconnect alerts come from the VPN extension under the app's notification permission.
@@ -755,16 +764,38 @@ final class IOSAppModel {
         .compactMap { $0["id"] as? String }.first { !known.contains($0) } ?? routingViewedID
       selectedTab = 3
     } else {
-      let id = try await store.registerProfiles(content)
-      // The user's import selects its first tunnel server when none is selected (D-6).
-      try await refresh(id, explicitImport: true)
-      if store.selectedNodeID() == nil,
-         let source = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == id }),
-         let first = (source["nodes"] as? [[String: Any]])?.first(where: { $0["format"] as? String != "telegram" }),
-         let node = first["id"] as? String { try store.commitSelection(nodeID: node) }
-      selectedTab = 0
+      try await downloadImported(try await store.registerProfiles(content))
     }
     reload()
+  }
+
+  /// New server: the core makes the one server's link from the form's [fields], or takes the advanced [text] as one
+  /// server; otherwise it names the field to fix. Nothing is stored or downloaded here; `importInput` adds the text.
+  func composeServer(fields: [String: Any]?, text: String?) throws -> (text: String?, field: String?) {
+    var payload: [String: Any] = [:]
+    if let fields { payload["fields"] = fields }
+    if let text { payload["text"] = text }
+    let value = try NativeAPI.invoke("composeServer", payload)
+    return ((value["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }, value["field"] as? String)
+  }
+
+  /// Enter subscription URL: what the user typed comes in as a subscription only, never as a server, an HTTP proxy or a
+  /// routing profile. A refused link throws before anything is stored; the first download is `downloadImported`'s.
+  func addSubscription(_ text: String) throws -> String {
+    let id = try catalog().registerSubscription(urlText: text)
+    reload()
+    return id
+  }
+
+  /// The first download of what the user imported or added, which selects its first tunnel server when none is (D-6).
+  func downloadImported(_ id: String) async throws {
+    let store = try catalog()
+    try await refresh(id, explicitImport: true)
+    if store.selectedNodeID() == nil,
+       let source = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == id }),
+       let first = (source["nodes"] as? [[String: Any]])?.first(where: { $0["format"] as? String != "telegram" }),
+       let node = first["id"] as? String { try store.commitSelection(nodeID: node) }
+    selectedTab = 0
   }
 
   func refresh(_ id: String, challenge: String? = nil, format: String? = nil, explicitImport: Bool = false, interactive: Bool = true) async throws {
@@ -775,7 +806,8 @@ final class IOSAppModel {
     do { result = try await store.refresh(id: id, interactive: interactive, challenge: challenge, format: format, explicitImport: explicitImport) }
     catch let error as SubscriptionError {
       // A failed download names its provider, so the provider's outages are not reported as app bugs.
-      guard case .fetchClass(let code) = error, let name = subscriptions.first(where: { $0.id == id })?.name else { throw error }
+      guard case .fetchClass(let code) = error, let source = subscriptions.first(where: { $0.id == id }) else { throw error }
+      let name = source.name
       let text = switch code {
       case "provider_unreachable": String(localized: "\(name)’s server did not answer. Your network may block it, or it is down. Retry later or ask the provider for a mirror.")
       case "provider_error": String(localized: "\(name)’s server reported an error. Nothing is wrong with Elarni or this device; retry later.")
@@ -785,15 +817,22 @@ final class IOSAppModel {
       case "encrypted_feed": String(localized: "\(name) encrypted this subscription for another app, such as Happ, and Elarni cannot read it. Ask the provider for a link without encryption.")
       default: describe(error)
       }
-      throw IOSAppError.refreshFailed(text + String(localized: " The last working servers were kept."))
+      // A subscription without servers, one that never downloaded, has none to keep, as on desktop.
+      throw IOSAppError.refreshFailed(source.nodes.isEmpty ? text : text + String(localized: " The last working servers were kept."))
     }
     approvalFormats[id] = result.warning == nil ? nil : format
     // Another subscription's success must not hide a pending prompt.
     if result.warning != nil || approval?.subscriptionID == id { approval = result.warning }
   }
 
+  /// A pass over every subscription runs, from Home's button or a pull; a second one starts nothing.
+  private(set) var refreshingAll = false
+
   /// Pull to refresh stops at a subscription that needs approval, as on Android.
   func refreshAll() async {
+    guard !refreshingAll else { return }
+    refreshingAll = true
+    defer { refreshingAll = false }
     for source in subscriptions where !source.local {
       _ = await perform { try await self.refresh(source.id) }
       if approval != nil { return }
@@ -1406,6 +1445,18 @@ final class IOSAppModel {
 
   func compile(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
                        probe: Bool = false, settings: IOSTunnelSettings? = nil) throws -> [String: Any] {
+    let request = try compilePayload(config, routes: routes, preference: preference, port: port, probe: probe, settings: settings)
+    let result = try RoutingDomainDecoder.request(request.operation, payload: request.payload)
+    guard let json = result["configUtf8"] as? String,
+          let compiled = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { throw IOSAppError.nativeFailure }
+    let rules = (compiled["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+    guard !rules.contains(where: { ($0["process"] as? [String])?.isEmpty == false }) else { throw IOSAppError.unsupportedProcessRouting }
+    return compiled
+  }
+
+  /// The compile operation and payload `compile` sends; `directSources` takes the same payload.
+  func compilePayload(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
+                      probe: Bool = false, settings: IOSTunnelSettings? = nil) throws -> (operation: String, payload: [String: Any]) {
     let effectiveSettings = settings ?? self.settings
     let profile = config["outbounds"] != nil
     var runtime = effectiveSettings.compilerRuntime
@@ -1417,13 +1468,50 @@ final class IOSAppModel {
     if let routes { payload["routes"] = routes }
     else if !profile { payload["routes"] = ["rules": [], "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"] }
     if profile, let effective { payload["preferredIp"] = effective }
-    let result = try RoutingDomainDecoder.request(profile ? "compileProfile" : "compileOutbound", payload: payload)
-    guard let json = result["configUtf8"] as? String,
-          let compiled = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { throw IOSAppError.nativeFailure }
-    let rules = (compiled["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-    guard !rules.contains(where: { ($0["process"] as? [String])?.isEmpty == false }) else { throw IOSAppError.unsupportedProcessRouting }
-    return compiled
+    return (profile ? "compileProfile" : "compileOutbound", payload)
   }
+
+  /// What the selected server sends Direct under the saved settings (or `settings`) and the routing of its
+  /// subscription, as the domain's `directSources` tells it; nil when that is not known. Nothing is downloaded: a
+  /// list not on disk is `possible`. The last answer is kept by the request's digest; nil is not kept.
+  func directSources(settings: IOSTunnelSettings? = nil) async -> [DirectSource]? {
+    guard let nodeID = selectedID, let store = try? catalog(), let source = try? store.subscriptionID(nodeID: nodeID),
+          var payload = try? compilePayload(store.outbound(nodeID: nodeID), routes: store.routing.previewRoutes(subscriptionID: source),
+            preference: store.ipPreference(nodeID: nodeID), port: (settings ?? self.settings).socksPort, settings: settings).payload
+    else { return nil }
+    payload["files"] = store.routing.geoFiles(subscriptionID: source)
+    guard let body = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return nil }
+    let key = Data(SHA256.hash(data: body))
+    if let kept = directSourcesAnswer, kept.key == key { return kept.sources }
+    directSourcesRequests += 1
+    guard let answer = try? await RoutingExplain.directSources(payload) else { return nil }
+    directSourcesAnswer = (key, answer.sources)
+    return answer.sources
+  }
+  @ObservationIgnored private var directSourcesAnswer: (key: Data, sources: [DirectSource])?
+  /// Requests that reached the domain, for tests.
+  @ObservationIgnored private(set) var directSourcesRequests = 0
+
+  /// What `directSources` answers from: the catalog, the selection and the routing (all change through `reload`) and
+  /// the settings. Views ask again when it changes; nothing polls.
+  struct DirectSourcesKey: Equatable { let loaded: Bool; let catalog: Int; let settings: IOSTunnelSettings }
+  func directSourcesKey(_ settings: IOSTunnelSettings? = nil) -> DirectSourcesKey {
+    DirectSourcesKey(loaded: loaded, catalog: catalogRevision, settings: settings ?? self.settings)
+  }
+
+  static let strictDirectNoticeKey = "ElarniStrictDirectNoticeShown"
+  /// After the update that brought the kill switch's levels: while the saved Strict meets a known answer with something
+  /// going Direct, Home shows this warning until it is answered once (`answerStrictDirect`). Its own field: another
+  /// notice never replaces it, and it goes with the level or the answer.
+  private(set) var strictDirectNotice: String?
+  func noteStrictDirect() async {
+    guard loaded, settings.killSwitch == .strict, !defaults.bool(forKey: Self.strictDirectNoticeKey) else { strictDirectNotice = nil; return }
+    let sources = await directSources()
+    guard !Task.isCancelled else { return }
+    strictDirectNotice = defaults.bool(forKey: Self.strictDirectNoticeKey) ? nil : settings.strictDirectWarning(sources)
+  }
+  /// Dismiss or Switch to Standard on Home: the warning was seen and is not said there again.
+  func answerStrictDirect() { defaults.set(true, forKey: Self.strictDirectNoticeKey); strictDirectNotice = nil }
 
   /// The joined Wi-Fi network's name, or nil without one. iOS tells it to an app that holds the Access Wi-Fi Information
   /// entitlement and has a VPN configuration installed, which is Elarni once it has connected.
@@ -1448,6 +1536,11 @@ final class IOSAppModel {
       connectionSettings.connectOnUntrustedWiFi = previous.connectOnUntrustedWiFi
       connectionSettings.trustedWiFiNetworks = previous.trustedWiFiNetworks
       connectionSettings.monitoringEnabled = previous.monitoringEnabled
+      // A Custom DNS draft changes no connection while another DNS choice is in force.
+      if next.profileDNSMode != "custom" && previous.profileDNSMode != "custom" {
+        connectionSettings.customDNS = previous.customDNS
+      }
+      connectionSettings.protectOnFailure = previous.protectOnFailure
       // Policy/UI-only edits update preferences and On-Demand rules without tearing down an active VPN.
       let policyOnly = connectionSettings == previous
       guard policyOnly || vpn.connected || !vpn.active else { throw IOSAppError.busy }
@@ -1464,8 +1557,12 @@ final class IOSAppModel {
         let onDemandChanged = next.onDemandEnabled != previous.onDemandEnabled
           || next.connectOnUntrustedWiFi != previous.connectOnUntrustedWiFi
           || next.trustedWiFiNetworks != previous.trustedWiFiNetworks
+          || next.retainsProtection != previous.retainsProtection
+        // Failure protection keeps On Demand while the app wants to be connected, also over a tunnel that went down
+        // by itself and left no rule to wait behind.
+        let protectedWaiting = !vpn.active && commands.intent == .connected && next.retainsProtection
         let nextPlan: Data?
-        if onDemandChanged, !vpn.active, waiting || nextOnDemandWaiting, let id = selectedID {
+        if onDemandChanged, !vpn.active, waiting || nextOnDemandWaiting || protectedWaiting, let id = selectedID {
           nextPlan = try await makePlan(nodeID: id, settings: next)
         } else {
           nextPlan = nil
@@ -1480,7 +1577,7 @@ final class IOSAppModel {
           if onDemandChanged {
             if vpn.active, let existingPlan = currentPlan {
               try await vpn.persist(existingPlan, settings: next, allowOnDemand: commands.intent == .connected)
-            } else if onDemandWaiting, let nextPlan {
+            } else if onDemandWaiting || protectedWaiting, let nextPlan {
               try await vpn.persist(nextPlan, settings: next, allowOnDemand: commands.intent == .connected)
             } else if !vpn.active {
               try await vpn.clearSavedPlan()
@@ -1490,9 +1587,15 @@ final class IOSAppModel {
         } catch {
           settings = previous
           try Task.checkCancellation()
-          if onDemandChanged, vpn.active || isWaiting, let currentPlan {
-            do { try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected) }
-            catch { throw IOSAppError.switchRestoreFailed }
+          if onDemandChanged, vpn.active || isWaiting || protectedWaiting {
+            do {
+              if let currentPlan {
+                try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected)
+              } else if protectedWaiting, !vpn.active {
+                // No plan was saved before: the rule this change armed goes with the plan it was armed over.
+                try await vpn.clearSavedPlan()
+              }
+            } catch { throw IOSAppError.switchRestoreFailed }
           }
           throw error
         }
@@ -1538,6 +1641,15 @@ final class IOSAppModel {
         throw error
       }
     }
+  }
+
+  /// Saves the settings as they are when this save's turn in the command queue comes, with `change` applied, and
+  /// returns them. Built from an earlier copy, a save that waited behind another would put that one's fields back.
+  @discardableResult
+  func saveSettings(changing change: (inout IOSTunnelSettings) -> Void) async throws -> IOSTunnelSettings {
+    var next = settings; change(&next)
+    try await saveSettings(next)
+    return next
   }
 
   func updateCredentials(username: String, password: String) async throws {
@@ -2704,7 +2816,7 @@ final class IOSAppModel {
       catch {
         let failure = error as? AutomationFailure ?? .indeterminate
         if failure == .unsupportedPolicy {
-          self.recoveryStatus = String(localized: "Recovery requires the kill switch and no bypass routes.")
+          self.recoveryStatus = String(localized: "Recovery requires the Strict kill switch and no bypass routes.")
           self.recovery.scheduleHealth(now: now, jitter: 0); return
         }
         let confirmedFailure = self.recovery.failedHealth(failure)
@@ -2777,7 +2889,7 @@ final class IOSAppModel {
     }
   }
 
-  private func describe(_ error: Error) -> String {
+  func describe(_ error: Error) -> String {
     if let failure = error as? StorageFailure {
       return failure.resettable
         ? String(localized: "Elarni’s saved data on this device can no longer be read. Reset Elarni in Settings › Backup and repair, then restore a backup or add your subscriptions again.")
@@ -2787,6 +2899,7 @@ final class IOSAppModel {
       switch error {
       case .keychainFailure: return String(localized: "Secure storage is unavailable. Use a correctly signed build and reopen the app.")
       case .invalidURL: return String(localized: "The subscription address or download options are invalid. Check the URL and provider-supported formats.")
+      case .notSubscriptionURL: return String(localized: "This is not a subscription link. A link without a path is an HTTP proxy, and a server’s link goes in through Import.")
       case .invalidFeed, .noSupportedNodes, .incompatibleProfile: return String(localized: "No supported server configuration was found. Check the link or file format and try again.")
       case .unencryptedServer: return String(localized: "This server has no encryption: no TLS, REALITY or VLESS encryption. Elarni accepts such a server only on a private network.")
       case .hwidRequired: return String(localized: "This provider requires device registration. Open your provider account or contact support.")

@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
+import 'package:elarni/routing_explain.dart'
+    show DirectCertainty, DirectSource, DirectSourceId;
 import 'package:elarni/strings.dart' show appLocale;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
@@ -18,6 +20,17 @@ const reservedPort10890 =
     'Windows refused local port 10890: it is in a reserved port range '
     '(Hyper-V, WSL and Docker reserve them) or another program holds it for '
     'itself. Choose another port in Settings › Connection, under Local proxy.';
+
+/// Answers `directSources` only once [answer] completes.
+class _LateDirectSources extends FakeTunnelControl {
+  final answer = Completer<void>();
+
+  @override
+  Future<List<DirectSource>?> directSources() async {
+    await answer.future;
+    return const [DirectSource(DirectSourceId.rules, DirectCertainty.certain)];
+  }
+}
 
 Future<void> pumpApp(
   WidgetTester tester,
@@ -2726,8 +2739,8 @@ void main() {
         );
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await reveal(tester, find.text('Done'));
-        await tester.tap(find.text('Done'));
+        await reveal(tester, find.text('Back to apps'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         final target = find.byKey(const Key('per-app-target:curl'));
         await reveal(tester, target);
@@ -2998,8 +3011,8 @@ void main() {
         );
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await reveal(tester, find.text('Done'));
-        await tester.tap(find.text('Done'));
+        await reveal(tester, find.text('Back to apps'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         await reveal(tester, find.text('Save changes'));
         final readsBefore = reads;
@@ -3072,9 +3085,11 @@ void main() {
     await reveal(tester, find.text('Enforce tunnel routes'));
     await tester.tap(find.text('Enforce tunnel routes'));
     await tester.pump();
-    // Back on per-app routing within the pause, the mode changes unsaved
-    // while the checkbox saves itself.
+    // Leaving for per-app routing asks; Save saves the checkbox, and there
+    // the mode changes unsaved.
     await tester.tap(find.byKey(const Key('routing-back')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('per-app-leave-save')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('routing-edit-apps')));
     await tester.pumpAndSettle();
@@ -3082,7 +3097,6 @@ void main() {
     await tester.tap(find.byKey(const Key('per-app-routing-mode')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
-    await tester.pump(settingsAutoApplyDelay);
     await tester.pumpAndSettle();
     expect(control.settings.enforceRoutes, isTrue);
     expect(control.settings.perAppMode, 'bypass');
@@ -3095,7 +3109,7 @@ void main() {
   });
 
   testWidgets(
-    'a route checkbox saved later keeps a kill switch turned on meanwhile',
+    'a route checkbox not saved on leaving never overrides a kill switch turned on later',
     (tester) async {
       const desktop = MethodChannel('com.elarni/desktop');
       final messenger =
@@ -3118,28 +3132,355 @@ void main() {
       await reveal(tester, find.text('Enforce tunnel routes'));
       await tester.tap(find.text('Enforce tunnel routes'));
       await tester.pump();
-      // Within the pause, the kill switch (Include all networks on macOS) is
-      // turned on in Settings.
+      // Leaving asks; not saved, the kill switch (Include all networks on
+      // macOS) is turned on in Settings.
       await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('per-app-leave-discard')));
       for (var frame = 0; frame < 5; frame++) {
         await tester.pump(const Duration(milliseconds: 20));
       }
-      await tester.ensureVisible(find.text('Kill switch'));
+      // On macOS the kill switch is Include all networks at its Strict level.
+      await tester.ensureVisible(find.byKey(const Key('kill-switch-level:strict')));
       await tester.pump();
-      await tester.tap(find.text('Kill switch'));
+      await tester.tap(find.byKey(const Key('kill-switch-level:strict')));
       for (var frame = 0; frame < 5; frame++) {
         await tester.pump(const Duration(milliseconds: 20));
       }
       expect(control.settings.includeAllNetworks, isTrue);
       expect(control.settings.enforceRoutes, isFalse);
-      // The flipped checkbox then meets the kill switch: enforcement cannot go
-      // with it, so it is not saved, and the kill switch stays on.
+      // The dropped checkbox is not saved later, and the kill switch stays
+      // on: back on Network routes nothing waits to be saved.
       await tester.pump(settingsAutoApplyDelay);
       await tester.pumpAndSettle();
       expect(control.settings.includeAllNetworks, isTrue);
       expect(control.settings.enforceRoutes, isFalse);
+      await openNetworkRoutes(tester);
+      expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
     },
   );
+
+  group('macOS kill switch levels', () {
+    const offLine = 'If the VPN fails, traffic goes outside the tunnel.';
+    const standardLine =
+        "If the VPN fails, traffic the tunnel's routes cover is blocked. "
+        'Direct rules work.';
+    const strictLine =
+        'The system sends every connection into the tunnel. '
+        'Route exclusions do not apply.';
+    const warningTitle = 'In Strict mode macOS blocks Direct connections';
+    const sources = [
+      DirectSource(DirectSourceId.rules, DirectCertainty.certain),
+      DirectSource(DirectSourceId.dns, DirectCertainty.possible),
+    ];
+    const strict = TunnelSettings(includeAllNetworks: true);
+    Finder level(KillSwitchLevel value) =>
+        find.byKey(Key('kill-switch-level:${value.name}'));
+    String help(WidgetTester tester) => tester
+        .widget<ElarniHelpLabel>(
+          find.byWidgetPredicate(
+            (widget) => widget is ElarniHelpLabel && widget.title == 'Kill switch',
+          ),
+        )
+        .help;
+    Future<void> openKillSwitch(WidgetTester tester) async {
+      await openSettings(tester);
+      await selectCategory(tester, SettingsCategory.connection);
+      await reveal(tester, find.text('Kill switch'));
+    }
+
+    (bool, bool) saved(FakeTunnelControl control) => (
+      control.settings.includeAllNetworks,
+      control.settings.protectOnFailure,
+    );
+
+    testWidgets('three levels; each saves both fields and says what it does', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl();
+      await pumpApp(tester, control);
+      await openKillSwitch(tester);
+      for (final value in KillSwitchLevel.values) {
+        expect(level(value), findsOneWidget);
+      }
+      expect(find.text(offLine), findsOneWidget);
+      for (final (value, fields, line, said) in [
+        (
+          KillSwitchLevel.standard,
+          (false, true),
+          standardLine,
+          'If the tunnel fails, its routes stay in place',
+        ),
+        (
+          KillSwitchLevel.strict,
+          (true, true),
+          strictLine,
+          'Direct rules and directly dialled DNS do not work: macOS blocks them.',
+        ),
+        (
+          KillSwitchLevel.off,
+          (false, false),
+          offLine,
+          'After a failure Elarni may stop and restart the tunnel',
+        ),
+      ]) {
+        await tester.tap(level(value));
+        await tester.pumpAndSettle();
+        expect(saved(control), fields, reason: value.name);
+        expect(find.text(line), findsOneWidget);
+        expect(help(tester), contains(said));
+      }
+      expect(help(tester), isNot(contains('Direct rules work')));
+    });
+
+    for (final linux in [false, true])
+      testWidgets(
+        '${linux ? 'Linux' : 'Windows'} keeps its kill switch one switch',
+        (tester) async {
+          final control = FakeTunnelControl()
+            ..settings = const TunnelSettings(xrayTunEnabled: true)
+            ..directSourceReply = sources;
+          await pumpApp(tester, control, windows: !linux, linux: linux);
+          await openKillSwitch(tester);
+          expect(level(KillSwitchLevel.standard), findsNothing);
+          expect(
+            find.descendant(
+              of: find.widgetWithText(ElarniSwitchTile, 'Kill switch'),
+              matching: find.byType(ElarniSwitch),
+            ),
+            findsOneWidget,
+          );
+          expect(control.directSourceCalls, 0);
+        },
+      );
+
+    testWidgets('Strict with Direct sources names them and offers Standard', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()
+        ..settings = strict
+        ..directSourceReply = sources;
+      await pumpApp(tester, control);
+      await openKillSwitch(tester);
+      expect(find.text(warningTitle), findsOneWidget);
+      expect(
+        find.text(
+          'Going Direct now: routing rules, DNS (possibly). Standard removes '
+          'the system-level block and keeps Direct working.',
+        ),
+        findsOneWidget,
+      );
+      await reveal(tester, find.text('Switch to Standard'));
+      await tester.tap(find.text('Switch to Standard'));
+      await tester.pumpAndSettle();
+      expect(saved(control), (false, true));
+      expect(find.text(warningTitle), findsNothing);
+      expect(find.text(standardLine), findsOneWidget);
+    });
+
+    testWidgets('each Direct source has its name, in the order it came', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()
+        ..settings = strict
+        ..directSourceReply = const [
+          DirectSource(DirectSourceId.profileOwn, DirectCertainty.certain),
+          DirectSource(DirectSourceId.perApp, DirectCertainty.possible),
+          DirectSource(DirectSourceId.defaultRoute, DirectCertainty.certain),
+        ];
+      await pumpApp(tester, control);
+      await openKillSwitch(tester);
+      expect(
+        find.textContaining(
+          "Going Direct now: the provider profile's own rules, per-app rules "
+          '(possibly), the default route.',
+        ),
+        findsOneWidget,
+      );
+    });
+
+    for (final (name, settings, reply) in [
+      ('Standard', const TunnelSettings(protectOnFailure: true), sources),
+      ('Off', const TunnelSettings(), sources),
+      ('an answer not known', strict, null),
+      ('nothing Direct', strict, const <DirectSource>[]),
+    ])
+      testWidgets('no warning with $name', (tester) async {
+        final stored = desktopPreferences(tester);
+        final control = FakeTunnelControl()
+          ..settings = settings
+          ..directSourceReply = reply;
+        await pumpApp(tester, control);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(stored()['strictDirectNoticeShown'], isNot(true));
+        await openKillSwitch(tester);
+        expect(find.text(warningTitle), findsNothing);
+        await openRoutingOverview(tester);
+        expect(find.text(warningTitle), findsNothing);
+      });
+
+    testWidgets('the routing overview warns while Strict goes Direct', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()
+        ..settings = strict
+        ..directSourceReply = sources;
+      await pumpApp(tester, control);
+      await openRoutingOverview(tester);
+      final overview = find.byKey(const Key('routing-overview'));
+      expect(
+        find.descendant(of: overview, matching: find.text(warningTitle)),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.descendant(
+          of: overview,
+          matching: find.text('Switch to Standard'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(saved(control), (false, true));
+      expect(find.text(warningTitle), findsNothing);
+    });
+
+    testWidgets('the answer is asked again on a change, never polled', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()..settings = strict;
+      await pumpApp(tester, control);
+      await openKillSwitch(tester);
+      final asked = control.directSourceCalls;
+      expect(asked, 1);
+      expect(find.text(warningTitle), findsNothing);
+      // Periodic reads that change nothing ask nothing.
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pumpAndSettle();
+      expect(control.directSourceCalls, asked);
+      // A saved setting asks again.
+      control.directSourceReply = sources;
+      await reveal(tester, find.text('HTTP inbound'));
+      await tester.tap(find.text('HTTP inbound'));
+      await tester.pumpAndSettle();
+      expect(control.directSourceCalls, asked + 1);
+      await reveal(tester, find.text(warningTitle));
+      expect(find.text(warningTitle), findsOneWidget);
+      // So does another selected server.
+      control.directSourceReply = const [];
+      control.snapshot = SubscriptionSnapshot(
+        selectedNodeId: 'b',
+        subscriptions: fixtureSubscriptions.subscriptions,
+      );
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(control.directSourceCalls, asked + 2);
+      expect(find.text(warningTitle), findsNothing);
+    });
+
+    testWidgets('Strict going Direct is said once, and not again', (
+      tester,
+    ) async {
+      final stored = desktopPreferences(tester);
+      FakeTunnelControl strictDirect() => FakeTunnelControl()
+        ..settings = strict
+        ..directSourceReply = sources;
+      final control = strictDirect();
+      await pumpApp(tester, control);
+      final dialog = find.byType(AlertDialog);
+      expect(
+        find.descendant(of: dialog, matching: find.text(warningTitle)),
+        findsOneWidget,
+      );
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+      await tester.tap(find.descendant(of: dialog, matching: find.text('Not now')));
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+      expect(saved(control), (true, false));
+      // Asked again after a saved setting: not said again.
+      await openKillSwitch(tester);
+      await reveal(tester, find.text('HTTP inbound'));
+      await tester.tap(find.text('HTTP inbound'));
+      await tester.pumpAndSettle();
+      expect(control.directSourceCalls, 2);
+      expect(dialog, findsNothing);
+      // Nor at the next launch.
+      await tester.pumpWidget(const SizedBox());
+      await pumpApp(tester, strictDirect());
+      expect(dialog, findsNothing);
+    });
+
+    testWidgets('the notice waits for a known answer and offers Standard', (
+      tester,
+    ) async {
+      final stored = desktopPreferences(tester);
+      final control = FakeTunnelControl()..settings = strict;
+      await pumpApp(tester, control);
+      final dialog = find.byType(AlertDialog);
+      expect(dialog, findsNothing);
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+      // Known at the next launch: said then.
+      control.directSourceReply = sources;
+      await tester.pumpWidget(const SizedBox());
+      await pumpApp(tester, control);
+      expect(dialog, findsOneWidget);
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+      await tester.tap(
+        find.descendant(of: dialog, matching: find.text('Switch to Standard')),
+      );
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+      expect(saved(control), (false, true));
+    });
+
+    testWidgets('the notice waits for a hidden window', (tester) async {
+      final stored = desktopPreferences(tester);
+      final notice = find.widgetWithText(AlertDialog, warningTitle);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      final control = _LateDirectSources()..settings = strict;
+      await pumpApp(tester, control);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      control.answer.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(notice, findsOneWidget);
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+    });
+
+    testWidgets('the notice waits for another dialog to close', (tester) async {
+      final stored = desktopPreferences(tester);
+      final notice = find.widgetWithText(AlertDialog, warningTitle);
+      final control = _LateDirectSources()..settings = strict;
+      await pumpApp(tester, control);
+      final home = tester.element(find.byType(ElarniHome));
+      unawaited(
+        showDialog<void>(
+          context: home,
+          builder: (_) => const AlertDialog(title: Text('Another')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      control.answer.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(notice, findsNothing);
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+      // It closes with no change to the page.
+      Navigator.of(home).pop();
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(notice, findsOneWidget);
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+    });
+  });
 
   testWidgets('trusted Wi-Fi networks are edited one name per line', (
     tester,
@@ -3187,6 +3528,167 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining("NetworkManager's nmcli or iw"), findsOneWidget);
     expect(find.textContaining('Let desktop apps'), findsNothing);
+  });
+
+  Future<void> openTrustedWiFi(WidgetTester tester) async {
+    await openSettings(tester);
+    final edit = find.descendant(
+      of: find.widgetWithText(ElarniSelectTile, 'Trusted Wi-Fi networks'),
+      matching: find.text('Edit'),
+    );
+    await reveal(tester, edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+  }
+
+  String trustedWiFiField(WidgetTester tester) =>
+      tester.widget<TextField>(find.byType(TextField).last).controller!.text;
+  final trustButton = find.widgetWithText(OutlinedButton, 'Trust');
+  const notTrustedHere = 'Not trusted. The VPN connects here.';
+  const trustedHere = 'Trusted. The VPN stays as it is here.';
+
+  testWidgets('the trusted Wi-Fi editor trusts the joined network', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        connectOnUntrustedWiFi: true,
+        trustedWiFiNetworks: ['Home'],
+      )
+      ..currentWiFiReply = () async => {'name': 'Cafe', 'denied': false};
+    await pumpApp(tester, control, windows: true);
+    await openTrustedWiFi(tester);
+    expect(find.text('Connected now'), findsOneWidget);
+    expect(find.text('Cafe'), findsOneWidget);
+    expect(find.text(notTrustedHere), findsOneWidget);
+    await tester.tap(trustButton);
+    await tester.pumpAndSettle();
+    expect(trustedWiFiField(tester), 'Home\nCafe');
+    expect(find.text(trustedHere), findsOneWidget);
+    expect(trustButton, findsNothing);
+    expect(control.settings.trustedWiFiNetworks, [
+      'Home',
+    ], reason: 'Nothing is saved until Save');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(control.settings.trustedWiFiNetworks, ['Home', 'Cafe']);
+    expect(control.currentWiFiCalls, 1);
+  });
+
+  testWidgets('the trusted Wi-Fi editor follows the field as it is edited', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        connectOnUntrustedWiFi: true,
+        trustedWiFiNetworks: ['Home', 'Cafe'],
+      )
+      ..currentWiFiReply = () async => {'name': 'Cafe', 'denied': false};
+    await pumpApp(tester, control, linux: true);
+    await openTrustedWiFi(tester);
+    expect(find.text('Cafe'), findsOneWidget);
+    expect(find.text(trustedHere), findsOneWidget);
+    expect(trustButton, findsNothing);
+    await tester.enterText(find.byType(TextField).last, 'Home\n Cafe ');
+    await tester.pump();
+    expect(find.text(trustedHere), findsOneWidget, reason: 'Lines are trimmed');
+    await tester.enterText(find.byType(TextField).last, 'Home\n');
+    await tester.pump();
+    expect(find.text(notTrustedHere), findsOneWidget);
+    await tester.tap(trustButton);
+    await tester.pump();
+    expect(trustedWiFiField(tester), 'Home\nCafe');
+    expect(find.text(trustedHere), findsOneWidget);
+  });
+
+  testWidgets(
+    'the trusted Wi-Fi editor shows no joined network without a name',
+    (tester) async {
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(connectOnUntrustedWiFi: true);
+      await pumpApp(tester, control, windows: true);
+      final pending = Completer<Map<String, Object?>>();
+      for (final reply in <Future<Map<String, Object?>> Function()>[
+        // Wired or mobile, a name the system keeps from Elarni, a failed read.
+        () async => {'name': null, 'denied': false},
+        () async => {'name': null, 'denied': true},
+        () async => throw PlatformException(code: 'unsupported_method'),
+        () => pending.future,
+      ]) {
+        control.currentWiFiReply = reply;
+        await openTrustedWiFi(tester);
+        expect(find.text('Trusted Wi-Fi networks'), findsWidgets);
+        expect(find.text('Connected now'), findsNothing);
+        expect(trustButton, findsNothing);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      }
+      // A reading that comes after the editor closed is dropped.
+      pending.complete({'name': 'Cafe', 'denied': false});
+      await tester.pumpAndSettle();
+      expect(find.text('Connected now'), findsNothing);
+      expect(control.currentWiFiCalls, 4);
+      control.currentWiFiReply = () async => {'name': null, 'denied': false};
+      await openTrustedWiFi(tester);
+      await tester.enterText(find.byType(TextField).last, 'Office');
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(control.settings.trustedWiFiNetworks, ['Office']);
+    },
+  );
+
+  testWidgets(
+    'the trusted Wi-Fi editor offers no Trust for a name it cannot save',
+    (tester) async {
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(connectOnUntrustedWiFi: true);
+      await pumpApp(tester, control, windows: true);
+      // Save trims lines and splits at line ends: each of these would be
+      // stored as another network's name.
+      for (final name in ['Office ', ' Office', 'Cafe\nHome', 'Lab\t1']) {
+        control.currentWiFiReply = () async => {'name': name, 'denied': false};
+        await openTrustedWiFi(tester);
+        expect(find.text('Connected now'), findsOneWidget, reason: name);
+        expect(find.text(name), findsOneWidget, reason: name);
+        expect(find.text(notTrustedHere), findsOneWidget, reason: name);
+        expect(trustButton, findsNothing, reason: name);
+        await tester.tap(find.text(name));
+        await tester.pump();
+        expect(trustedWiFiField(tester), isEmpty, reason: name);
+        await tester.tap(find.text('Save'));
+        await tester.pumpAndSettle();
+        expect(control.settings.trustedWiFiNetworks, isEmpty, reason: name);
+      }
+    },
+  );
+
+  testWidgets('the trusted Wi-Fi editor is on screen before the network is read', (
+    tester,
+  ) async {
+    bool? shownAtRead;
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(connectOnUntrustedWiFi: true);
+    control.currentWiFiReply = () async {
+      shownAtRead = find.text('One network name per line').evaluate().isNotEmpty;
+      return {'name': 'Cafe', 'denied': false};
+    };
+    await pumpApp(tester, control, windows: true);
+    await openTrustedWiFi(tester);
+    expect(shownAtRead, isTrue);
+    expect(find.text('Cafe'), findsOneWidget);
+  });
+
+  testWidgets('macOS does not ask the desktop core for the joined network', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(connectOnUntrustedWiFi: true)
+      ..currentWiFiReply = () async => {'name': 'Cafe', 'denied': false};
+    await pumpApp(tester, control);
+    await openTrustedWiFi(tester);
+    expect(find.byType(TextField), findsWidgets);
+    expect(find.text('Connected now'), findsNothing);
+    expect(control.currentWiFiCalls, 0);
   });
 
   testWidgets('macOS offers Connect on untrusted Wi-Fi through On Demand', (
@@ -3579,6 +4081,10 @@ void main() {
           'Start hidden in the tray',
         );
         await reveal(tester, hidden);
+        expect(
+          find.widgetWithText(ElarniSwitchTile, 'Start hidden in the menu bar'),
+          findsNothing,
+        );
         ElarniSwitchTile row() => tester.widget<ElarniSwitchTile>(hidden);
         expect(row().value, isFalse);
         expect(row().onChanged, isNull);
@@ -3697,23 +4203,43 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  // A login item cannot tell the app how it was started on macOS.
-  testWidgets('macOS has no start hidden in the tray', (tester) async {
+  // macOS keeps the choice beside its login item, which starts the app with no
+  // argument, and has a menu bar item instead of a tray icon.
+  testWidgets('macOS starts hidden in the menu bar', (tester) async {
     final control = FakeTunnelControl()
-      ..systemInfoValue = {'launchAtLoginStatus': 'enabled'};
+      ..systemInfoValue = {
+        'launchAtLoginStatus': 'notRegistered',
+        'launchHidden': false,
+      };
     await pumpApp(tester, control);
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.general);
-    final login = find.widgetWithText(
+    final login = find.widgetWithText(ElarniSwitchTile, 'Launch app at login');
+    final hidden = find.widgetWithText(
       ElarniSwitchTile,
-      'Launch app at login',
+      'Start hidden in the menu bar',
     );
-    await reveal(tester, login);
-    expect(login, findsOneWidget);
+    await reveal(tester, hidden);
     expect(
       find.widgetWithText(ElarniSwitchTile, 'Start hidden in the tray'),
       findsNothing,
     );
+    ElarniSwitchTile row() => tester.widget<ElarniSwitchTile>(hidden);
+    expect(row().value, isFalse);
+    expect(row().onChanged, isNull);
+    await tester.tap(hidden);
+    await tester.pumpAndSettle();
+    expect(control.launchAtLoginChanges, isEmpty);
+
+    await tester.tap(login);
+    await tester.pumpAndSettle();
+    expect(control.launchAtLoginChanges, [(enabled: true, hidden: false)]);
+    expect(row().onChanged, isNotNull);
+    expect(row().value, isFalse);
+    await tester.tap(hidden);
+    await tester.pumpAndSettle();
+    expect(control.launchAtLoginChanges.last, (enabled: true, hidden: true));
+    expect(row().value, isTrue);
   });
 
   testWidgets('Windows lets this account connect without the approval prompt', (
@@ -3775,19 +4301,75 @@ void main() {
     expect(find.textContaining('Elarni 0.3.6+9'), findsOneWidget);
   });
 
-  testWidgets('Linux has no administrator approval service row', (
+  String connectionModeHelp(WidgetTester tester) => tester
+      .widget<ElarniHelpLabel>(
+        find.widgetWithText(ElarniHelpLabel, 'Connection mode'),
+      )
+      .help;
+
+  // The service needs systemd; without it the row would only fail.
+  testWidgets('Linux has no administrator approval row without the service', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1200, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      ElarniApp(tunnelControl: FakeTunnelControl(), linux: true),
-    );
-    await tester.pumpAndSettle();
+    final control = FakeTunnelControl()
+      ..systemInfoValue = {'vpnService': false, 'vpnServiceSupported': false};
+    await pumpApp(tester, control, linux: true);
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.connection);
     await reveal(tester, find.text('Connection mode'));
     expect(find.text('Connection mode'), findsOneWidget);
+    expect(find.text('Connect without administrator approval'), findsNothing);
+    expect(
+      connectionModeHelp(tester),
+      isNot(contains('Connect without administrator approval')),
+    );
+  });
+
+  testWidgets('Linux lets this account connect without the approval prompt', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..systemInfoValue = {'vpnService': false, 'vpnServiceSupported': true};
+    await pumpApp(tester, control, linux: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    final row = find.widgetWithText(
+      ElarniSwitchTile,
+      'Connect without administrator approval',
+    );
+    await reveal(tester, row);
+    expect(row, findsOneWidget);
+    expect(
+      tester
+          .widget<ElarniHelpLabel>(
+            find.widgetWithText(
+              ElarniHelpLabel,
+              'Connect without administrator approval',
+            ),
+          )
+          .help,
+      startsWith('A system service starts the VPN helper for this account'),
+    );
+    expect(
+      connectionModeHelp(tester),
+      contains('unless Connect without administrator approval is on'),
+    );
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(control.vpnServiceChanges, [true]);
+    expect(tester.widget<ElarniSwitchTile>(row).value, isTrue);
+  });
+
+  testWidgets('macOS has no administrator approval service row', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..systemInfoValue = {'vpnService': true, 'vpnServiceSupported': true};
+    await pumpApp(tester, control);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await reveal(tester, find.text('Kill switch'));
+    expect(find.text('Kill switch'), findsOneWidget);
     expect(find.text('Connect without administrator approval'), findsNothing);
   });
 
@@ -3978,8 +4560,8 @@ void main() {
     // Other settings still say it over the page.
     control.onUpdate = (_) async =>
         throw PlatformException(code: 'busy', message: 'native text');
-    await reveal(tester, find.widgetWithText(TextButton, 'Cancel'));
-    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await reveal(tester, find.widgetWithText(TextButton, 'Discard all'));
+    await tester.tap(find.widgetWithText(TextButton, 'Discard all'));
     await tester.pumpAndSettle();
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.advanced);
@@ -4918,6 +5500,207 @@ void main() {
     expect(center('settings').dy, greaterThan(800));
   });
 
+  testWidgets('the per-app save bar stays under a list taller than the window', (
+    tester,
+  ) async {
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..phase = 'connected'
+      ..settings = TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [for (var i = 0; i < 40; i++) 'app$i.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    final bar = find.byKey(const Key('per-app-save-bar'));
+    expect(bar, findsNothing);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
+    await tester.pumpAndSettle();
+    final list = find.byKey(const ValueKey('routing-list'));
+    final scrollable = find
+        .descendant(of: list, matching: find.byType(Scrollable))
+        .first;
+    expect(
+      tester.state<ScrollableState>(scrollable).position.maxScrollExtent,
+      greaterThan(900),
+    );
+    // On screen under the list, at either end of it.
+    final pinned = tester.getRect(bar);
+    expect(pinned.top, greaterThanOrEqualTo(tester.getRect(list).bottom));
+    expect(pinned.bottom, lessThanOrEqualTo(900));
+    await tester.drag(list, const Offset(0, -3000));
+    await tester.pumpAndSettle();
+    expect(
+      tester.state<ScrollableState>(scrollable).position.pixels,
+      greaterThan(900),
+    );
+    expect(tester.getRect(bar), pinned);
+    // Connected in VPN mode on Windows, saving reconnects only some apps.
+    expect(
+      find.text(
+        'Saving reconnects the apps whose route changes. Other apps keep '
+        'their connections.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('per-app-save')));
+    await tester.pumpAndSettle();
+    expect(control.settings.perAppMode, 'proxyOnly');
+    expect(bar, findsNothing);
+    expect(find.byKey(const Key('per-app-saved')), findsOneWidget);
+  });
+
+  testWidgets('long unsaved app names leave the save bar and the leave '
+      'question their buttons in a narrow window', (tester) async {
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(xrayTunEnabled: true);
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(400, 1400));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Bypass selected'));
+    await tester.pumpAndSettle();
+    final names = [for (var i = 1; i <= 3; i++) '${'a' * 990}$i.exe'];
+    for (final label in [
+      'Add apps',
+      'Profile & executable tools',
+      'Edit executable rules',
+    ]) {
+      await tester.ensureVisible(find.text(label));
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    await tester.enterText(
+      fieldLabeled('Executable names or full paths'),
+      names.join('\n'),
+    );
+    for (final label in ['Update draft', 'Back to apps']) {
+      await tester.ensureVisible(find.text(label));
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    await tester.binding.setSurfaceSize(const Size(400, 700));
+    await tester.pumpAndSettle();
+    final screen = Offset.zero & const Size(400, 700);
+    void onScreen(List<String> keys) {
+      for (final key in keys) {
+        final button = find.byKey(Key(key));
+        expect(button.hitTestable(), findsOneWidget, reason: key);
+        expect(screen.contains(tester.getRect(button).bottomRight), isTrue);
+      }
+    }
+
+    // The full summary is in a tooltip and the semantics, the bar shows less.
+    final summary = find.byKey(const Key('per-app-unsaved-summary'));
+    final full = tester.widget<Text>(summary).textSpan!.toPlainText();
+    expect(full, contains(names.last));
+    expect(
+      tester
+          .widget<Tooltip>(
+            find.ancestor(of: summary, matching: find.byType(Tooltip)),
+          )
+          .message,
+      full,
+    );
+    final semantics = tester.ensureSemantics();
+    expect(tester.getSemantics(summary).label, contains(names.last));
+    semantics.dispose();
+    onScreen(['per-app-revert', 'per-app-save']);
+    await tester.tap(find.byKey(const Key('nav-home')));
+    await tester.pumpAndSettle();
+    onScreen([
+      'per-app-leave-stay',
+      'per-app-leave-discard',
+      'per-app-leave-save',
+    ]);
+    // The question's summary scrolls to its end rather than being cut off.
+    final asked = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(Scrollable),
+    );
+    expect(asked, findsOneWidget);
+    expect(
+      tester.state<ScrollableState>(asked).position.maxScrollExtent,
+      greaterThan(0),
+    );
+    await tester.tap(find.byKey(const Key('per-app-leave-stay')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('per-app-revert')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
+  });
+
+  // An edit in the per-app list of a 1280×800 window, in [locale].
+  Future<void> editPerAppWide(WidgetTester tester, String locale) async {
+    tester.platformDispatcher.localesTestValue = [Locale(locale)];
+    addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+    addTearDown(() => appLocale = const Locale('en'));
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['app.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(MenuItemButton).last);
+    await tester.pumpAndSettle();
+  }
+
+  for (final locale in ['en', 'ru']) {
+    testWidgets('the leave question keeps its buttons in one row ($locale)', (
+      tester,
+    ) async {
+      await editPerAppWide(tester, locale);
+      await tester.tap(find.byKey(const Key('nav-home')));
+      await tester.pumpAndSettle();
+      final [stay, discard, save] = [
+        for (final key in ['stay', 'discard', 'save'])
+          tester.getRect(find.byKey(Key('per-app-leave-$key'))),
+      ];
+      expect(discard.center.dy, closeTo(stay.center.dy, 0.01));
+      expect(save.center.dy, closeTo(stay.center.dy, 0.01));
+      expect(stay.right, lessThan(discard.left));
+      expect(discard.right, lessThan(save.left));
+    });
+  }
+
+  testWidgets('the pinned per-app save bar runs across the pane', (
+    tester,
+  ) async {
+    await editPerAppWide(tester, 'en');
+    final bar = tester.getRect(find.byKey(const Key('per-app-save-bar')));
+    final pane = tester.getRect(
+      find
+          .ancestor(
+            of: find.byKey(const ValueKey('routing-list')),
+            matching: find.byType(Material),
+          )
+          .first,
+    );
+    expect(pane.right, 1280);
+    expect(bar.left, closeTo(pane.left, 0.01));
+    expect(bar.right, closeTo(pane.right, 0.01));
+    // Its text and buttons stay in the list's column.
+    final column = tester.getRect(find.byKey(const Key('per-app-routing-mode')));
+    expect(column.width, lessThan(pane.width - 100));
+    final summary = find.byKey(const Key('per-app-unsaved-summary'));
+    expect(tester.getRect(summary).left, closeTo(column.left, 0.01));
+    final saveButton = find.byKey(const Key('per-app-save'));
+    expect(tester.getRect(saveButton).right, closeTo(column.right, 0.01));
+  });
+
   testWidgets('a narrow window gives the per-app editor the page width', (
     tester,
   ) async {
@@ -4940,6 +5723,42 @@ void main() {
         reason: '$width',
       );
     }
+  });
+
+  // The tag beside the name once took the row, leaving the name a letter a line.
+  testWidgets('a narrow picker keeps a tagged app name on one line', (
+    tester,
+  ) async {
+    const desktop = MethodChannel('com.elarni/desktop');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(desktop, (call) async {
+      if (call.method != 'routingApplications') return null;
+      return [
+        {'name': 'Discord', 'process': 'discord.exe'},
+        {'name': 'Steam', 'process': 'steam.exe'},
+      ];
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['discord.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(400, 900));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byTooltip('Remove Discord'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    expect(find.text('Will be removed on save'), findsOneWidget);
+    final rows = find.byType(CheckboxListTile);
+    double nameHeight(String app) => tester
+        .getSize(find.descendant(of: rows, matching: find.text(app)))
+        .height;
+    expect(nameHeight('Discord'), nameHeight('Steam'));
   });
 
   // "No matching servers" offered a Clear search that did nothing.

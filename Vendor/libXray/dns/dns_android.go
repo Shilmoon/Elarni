@@ -8,7 +8,9 @@ func SetDNS(server string, protect protectSocket) error {
 	return setDNS(server, protect, defaultStagger)
 }
 
-// ResetDNS restores the resolver that was active before SetDNS.
+// ResetDNS restores the resolver that was active before SetDNS, and leaves System DNS without its
+// network (network_system.go).
 func ResetDNS() {
 	resetDNS()
+	resetSystemDNSNetwork()
 }

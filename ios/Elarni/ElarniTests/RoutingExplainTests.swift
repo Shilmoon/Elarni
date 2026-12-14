@@ -7,6 +7,14 @@ import XCTest
 final class RoutingExplainTests: XCTestCase {
   private var directory: URL!
 
+  func testStrictOmitsSystemStepButKeepsFallback() {
+    let dns = DNSCheckView(fixed: nil, system: "*.internal.lan", fake: false, resolvers: [0], uncertain: false)
+    let fallback = DNSCheckView(fixed: nil, system: nil, fake: false, resolvers: [0], uncertain: false)
+    let ordinary = RoutingWords.checkDNS(fallback, nil, systemDNSUnavailable: false)
+    XCTAssertEqual(RoutingWords.checkDNS(dns, nil, systemDNSUnavailable: true), ordinary)
+    XCTAssertNotEqual(RoutingWords.checkDNS(dns, nil, systemDNSUnavailable: false), ordinary)
+  }
+
   override func setUpWithError() throws {
     directory = FileManager.default.temporaryDirectory.appendingPathComponent("routing-explain-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -67,7 +75,7 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertEqual(data.dns.resolvers.map(\.type), ["DoH", "DoU"])
     XCTAssertEqual(data.dns.resolvers[0].host, "dns.example")
     XCTAssertEqual(data.dns.resolvers[0].route, .proxy)
-    XCTAssertEqual(data.dns.second?.answers, "fallback")
+    XCTAssertEqual(data.dns.resolvers[1].answers, "all")
     XCTAssertEqual(data.dns.hosts, [HostView(name: "router.lan", address: "192.168.1.1")])
     XCTAssertTrue(data.dns.fakeDns)
 

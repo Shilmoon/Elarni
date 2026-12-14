@@ -545,7 +545,7 @@ abstract class AppLocalizations {
   /// No description provided for @issueUnsupportedPolicyRemedy.
   ///
   /// In en, this message translates to:
-  /// **'On macOS, checks require a full tunnel, no route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.'**
+  /// **'On macOS, checks require the kill switch set to Strict, a full tunnel without route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.'**
   String get issueUnsupportedPolicyRemedy;
 
   /// No description provided for @issueUnsupportedPolicy.
@@ -1748,6 +1748,48 @@ abstract class AppLocalizations {
   /// **'From the server’s configuration, else 1.1.1.1.'**
   String get routingDnsNoProfile;
 
+  /// No description provided for @customDns.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom DNS'**
+  String get customDns;
+
+  /// No description provided for @customDnsHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile.'**
+  String get customDnsHelp;
+
+  /// No description provided for @customDnsScope.
+  ///
+  /// In en, this message translates to:
+  /// **'Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.'**
+  String get customDnsScope;
+
+  /// No description provided for @customDnsNotSet.
+  ///
+  /// In en, this message translates to:
+  /// **'Not set up yet'**
+  String get customDnsNotSet;
+
+  /// No description provided for @setUp.
+  ///
+  /// In en, this message translates to:
+  /// **'Set up'**
+  String get setUp;
+
+  /// No description provided for @routingDnsCustom.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom DNS, chosen in Settings → DNS.'**
+  String get routingDnsCustom;
+
+  /// No description provided for @editProfileDns.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit profile DNS'**
+  String get editProfileDns;
+
   /// No description provided for @routingProfilesCount.
   ///
   /// In en, this message translates to:
@@ -1862,11 +1904,125 @@ abstract class AppLocalizations {
   /// **'No apps selected. Add apps to create a routing rule.'**
   String get noAppsSelected;
 
-  /// No description provided for @selectedApps.
+  /// No description provided for @selectedAppsCount.
   ///
   /// In en, this message translates to:
-  /// **'Selected apps'**
-  String get selectedApps;
+  /// **'Selected apps · {count}'**
+  String selectedAppsCount(int count);
+
+  /// No description provided for @perAppUnsaved.
+  ///
+  /// In en, this message translates to:
+  /// **'Not saved:'**
+  String get perAppUnsaved;
+
+  /// No description provided for @perAppNotSavedTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Not saved'**
+  String get perAppNotSavedTag;
+
+  /// No description provided for @perAppInList.
+  ///
+  /// In en, this message translates to:
+  /// **'In list'**
+  String get perAppInList;
+
+  /// No description provided for @perAppWillBeRemoved.
+  ///
+  /// In en, this message translates to:
+  /// **'Will be removed on save'**
+  String get perAppWillBeRemoved;
+
+  /// No description provided for @perAppRestore.
+  ///
+  /// In en, this message translates to:
+  /// **'Restore'**
+  String get perAppRestore;
+
+  /// No description provided for @perAppDiscardAll.
+  ///
+  /// In en, this message translates to:
+  /// **'Discard all'**
+  String get perAppDiscardAll;
+
+  /// No description provided for @perAppSavedMark.
+  ///
+  /// In en, this message translates to:
+  /// **'✓ Saved'**
+  String get perAppSavedMark;
+
+  /// No description provided for @perAppSummaryMode.
+  ///
+  /// In en, this message translates to:
+  /// **'mode: {mode}'**
+  String perAppSummaryMode(String mode);
+
+  /// No description provided for @perAppSummaryTarget.
+  ///
+  /// In en, this message translates to:
+  /// **'target of {apps}'**
+  String perAppSummaryTarget(String apps);
+
+  /// No description provided for @perAppSummaryRule.
+  ///
+  /// In en, this message translates to:
+  /// **'rule of {apps}'**
+  String perAppSummaryRule(String apps);
+
+  /// No description provided for @perAppSummaryMore.
+  ///
+  /// In en, this message translates to:
+  /// **'{names} and {count} more'**
+  String perAppSummaryMore(String names, int count);
+
+  /// No description provided for @perAppSummaryList.
+  ///
+  /// In en, this message translates to:
+  /// **'app list'**
+  String get perAppSummaryList;
+
+  /// No description provided for @perAppSaveReconnectsApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Saving reconnects the apps whose route changes. Other apps keep their connections.'**
+  String get perAppSaveReconnectsApps;
+
+  /// No description provided for @perAppSaveRestarts.
+  ///
+  /// In en, this message translates to:
+  /// **'Saving restarts the connection for a few seconds; open connections drop.'**
+  String get perAppSaveRestarts;
+
+  /// No description provided for @perAppLeaveTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Save changes?'**
+  String get perAppLeaveTitle;
+
+  /// No description provided for @perAppLeaveStay.
+  ///
+  /// In en, this message translates to:
+  /// **'Stay'**
+  String get perAppLeaveStay;
+
+  /// No description provided for @perAppLeaveDiscard.
+  ///
+  /// In en, this message translates to:
+  /// **'Don\'t save'**
+  String get perAppLeaveDiscard;
+
+  /// No description provided for @networkRouteSummaryOn.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} → on'**
+  String networkRouteSummaryOn(String name);
+
+  /// No description provided for @networkRouteSummaryOff.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} → off'**
+  String networkRouteSummaryOff(String name);
 
   /// No description provided for @perAppOnlySelected.
   ///
@@ -3503,7 +3659,7 @@ abstract class AppLocalizations {
   /// No description provided for @killSwitchMacHelp.
   ///
   /// In en, this message translates to:
-  /// **'macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel.'**
+  /// **'macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel. Direct rules and directly dialled DNS do not work: macOS blocks them.'**
   String get killSwitchMacHelp;
 
   /// No description provided for @killSwitchDesktopHelp.
@@ -3518,6 +3674,108 @@ abstract class AppLocalizations {
   /// **'Kill switch'**
   String get killSwitch;
 
+  /// No description provided for @killSwitchOff.
+  ///
+  /// In en, this message translates to:
+  /// **'Off'**
+  String get killSwitchOff;
+
+  /// No description provided for @killSwitchStandard.
+  ///
+  /// In en, this message translates to:
+  /// **'Standard'**
+  String get killSwitchStandard;
+
+  /// No description provided for @killSwitchStrict.
+  ///
+  /// In en, this message translates to:
+  /// **'Strict'**
+  String get killSwitchStrict;
+
+  /// No description provided for @killSwitchOffLine.
+  ///
+  /// In en, this message translates to:
+  /// **'If the VPN fails, traffic goes outside the tunnel.'**
+  String get killSwitchOffLine;
+
+  /// No description provided for @killSwitchStandardLine.
+  ///
+  /// In en, this message translates to:
+  /// **'If the VPN fails, traffic the tunnel\'s routes cover is blocked. Direct rules work.'**
+  String get killSwitchStandardLine;
+
+  /// No description provided for @killSwitchStrictLine.
+  ///
+  /// In en, this message translates to:
+  /// **'The system sends every connection into the tunnel. Route exclusions do not apply.'**
+  String get killSwitchStrictLine;
+
+  /// No description provided for @killSwitchOffHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'After a failure Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile.'**
+  String get killSwitchOffHelp;
+
+  /// No description provided for @killSwitchStandardHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel\'s routes (your route exclusions, the VPN server\'s own address, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.'**
+  String get killSwitchStandardHelp;
+
+  /// No description provided for @strictDirectWarningTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'In Strict mode macOS blocks Direct connections'**
+  String get strictDirectWarningTitle;
+
+  /// No description provided for @strictDirectWarningBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Going Direct now: {sources}. Standard removes the system-level block and keeps Direct working.'**
+  String strictDirectWarningBody(String sources);
+
+  /// No description provided for @directSourceRules.
+  ///
+  /// In en, this message translates to:
+  /// **'routing rules'**
+  String get directSourceRules;
+
+  /// No description provided for @directSourceDefaultRoute.
+  ///
+  /// In en, this message translates to:
+  /// **'the default route'**
+  String get directSourceDefaultRoute;
+
+  /// No description provided for @directSourcePerApp.
+  ///
+  /// In en, this message translates to:
+  /// **'per-app rules'**
+  String get directSourcePerApp;
+
+  /// No description provided for @directSourceProfileOwn.
+  ///
+  /// In en, this message translates to:
+  /// **'the provider profile\'s own rules'**
+  String get directSourceProfileOwn;
+
+  /// No description provided for @directSourcePossibly.
+  ///
+  /// In en, this message translates to:
+  /// **'{source} (possibly)'**
+  String directSourcePossibly(String source);
+
+  /// No description provided for @switchToStandard.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch to Standard'**
+  String get switchToStandard;
+
+  /// No description provided for @trafficInRoutesBlockedUntilReconnect.
+  ///
+  /// In en, this message translates to:
+  /// **'Traffic the tunnel\'s routes cover is blocked until you reconnect'**
+  String get trafficInRoutesBlockedUntilReconnect;
+
   /// No description provided for @connectWithoutAdminApprovalHelp.
   ///
   /// In en, this message translates to:
@@ -3529,6 +3787,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Connect without administrator approval'**
   String get connectWithoutAdminApproval;
+
+  /// No description provided for @connectWithoutAdminApprovalLinuxHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'A system service starts the VPN helper for this account, so connecting asks for no password. Turning this on or off asks for approval once.'**
+  String get connectWithoutAdminApprovalLinuxHelp;
 
   /// No description provided for @accentColor.
   ///
@@ -3823,6 +4087,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.'**
   String get hideDockWhenClosedHelp;
+
+  /// No description provided for @startHiddenInMenuBar.
+  ///
+  /// In en, this message translates to:
+  /// **'Start hidden in the menu bar'**
+  String get startHiddenInMenuBar;
 
   /// No description provided for @windowsWifiLocationHelp.
   ///
@@ -4733,7 +5003,7 @@ abstract class AppLocalizations {
   /// No description provided for @routingEmptyHelp.
   ///
   /// In en, this message translates to:
-  /// **'Use Import to add a routing file, link, or QR code.'**
+  /// **'Create one with New profile, or use Import to add a routing file, link, or QR code.'**
   String get routingEmptyHelp;
 
   /// No description provided for @noRoutingProfiles.
@@ -6092,6 +6362,30 @@ abstract class AppLocalizations {
   /// **'One network name per line'**
   String get oneNetworkPerLine;
 
+  /// No description provided for @wifiConnectedNow.
+  ///
+  /// In en, this message translates to:
+  /// **'Connected now'**
+  String get wifiConnectedNow;
+
+  /// No description provided for @trustWifi.
+  ///
+  /// In en, this message translates to:
+  /// **'Trust'**
+  String get trustWifi;
+
+  /// No description provided for @wifiNotTrustedHere.
+  ///
+  /// In en, this message translates to:
+  /// **'Not trusted. The VPN connects here.'**
+  String get wifiNotTrustedHere;
+
+  /// No description provided for @wifiTrustedHere.
+  ///
+  /// In en, this message translates to:
+  /// **'Trusted. The VPN stays as it is here.'**
+  String get wifiTrustedHere;
+
   /// No description provided for @oneCidrPerLine.
   ///
   /// In en, this message translates to:
@@ -6349,12 +6643,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Managed lists: {error}'**
   String managedListsError(String error);
-
-  /// No description provided for @serverName.
-  ///
-  /// In en, this message translates to:
-  /// **'Server name'**
-  String get serverName;
 
   /// No description provided for @diagnosticsSection.
   ///
@@ -7565,7 +7853,7 @@ abstract class AppLocalizations {
   /// No description provided for @dnsOnlySomeSitesHelp.
   ///
   /// In en, this message translates to:
-  /// **'On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.'**
+  /// **'On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn.'**
   String get dnsOnlySomeSitesHelp;
 
   /// No description provided for @dnsAddSiteHint.
@@ -7741,6 +8029,414 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Set an update feed address above to turn on automatic updates.'**
   String get autoUpdateNeedsFeed;
+
+  /// No description provided for @enterSubscriptionUrl.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter subscription URL'**
+  String get enterSubscriptionUrl;
+
+  /// No description provided for @subscriptionUrlLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Subscription URL'**
+  String get subscriptionUrlLabel;
+
+  /// No description provided for @addSubscriptionAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Add'**
+  String get addSubscriptionAction;
+
+  /// No description provided for @enterSubscriptionLink.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter the subscription link your provider gave you.'**
+  String get enterSubscriptionLink;
+
+  /// No description provided for @notSubscriptionLink.
+  ///
+  /// In en, this message translates to:
+  /// **'This is not a subscription link. A link without a path is an HTTP proxy, and a server\'s link goes in through Import.'**
+  String get notSubscriptionLink;
+
+  /// No description provided for @invalidSubscriptionUrl.
+  ///
+  /// In en, this message translates to:
+  /// **'This is not a valid link. Use the https:// or http:// address your provider gave you.'**
+  String get invalidSubscriptionUrl;
+
+  /// No description provided for @newRoutingProfile.
+  ///
+  /// In en, this message translates to:
+  /// **'New profile'**
+  String get newRoutingProfile;
+
+  /// No description provided for @newServer.
+  ///
+  /// In en, this message translates to:
+  /// **'New server'**
+  String get newServer;
+
+  /// No description provided for @newServerHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Type the details of a server you run or your provider gave you. Nothing is downloaded.'**
+  String get newServerHelp;
+
+  /// No description provided for @serverFormFields.
+  ///
+  /// In en, this message translates to:
+  /// **'Fields'**
+  String get serverFormFields;
+
+  /// No description provided for @serverFormAdvanced.
+  ///
+  /// In en, this message translates to:
+  /// **'Advanced'**
+  String get serverFormAdvanced;
+
+  /// No description provided for @serverName.
+  ///
+  /// In en, this message translates to:
+  /// **'Name'**
+  String get serverName;
+
+  /// No description provided for @serverProtocol.
+  ///
+  /// In en, this message translates to:
+  /// **'Protocol'**
+  String get serverProtocol;
+
+  /// No description provided for @serverHost.
+  ///
+  /// In en, this message translates to:
+  /// **'Address'**
+  String get serverHost;
+
+  /// No description provided for @serverPort.
+  ///
+  /// In en, this message translates to:
+  /// **'Port'**
+  String get serverPort;
+
+  /// No description provided for @serverUsername.
+  ///
+  /// In en, this message translates to:
+  /// **'User name'**
+  String get serverUsername;
+
+  /// No description provided for @serverPassword.
+  ///
+  /// In en, this message translates to:
+  /// **'Password'**
+  String get serverPassword;
+
+  /// No description provided for @serverUuid.
+  ///
+  /// In en, this message translates to:
+  /// **'UUID'**
+  String get serverUuid;
+
+  /// No description provided for @serverFlow.
+  ///
+  /// In en, this message translates to:
+  /// **'Flow'**
+  String get serverFlow;
+
+  /// No description provided for @serverTransport.
+  ///
+  /// In en, this message translates to:
+  /// **'Transport'**
+  String get serverTransport;
+
+  /// No description provided for @serverPath.
+  ///
+  /// In en, this message translates to:
+  /// **'Path'**
+  String get serverPath;
+
+  /// No description provided for @serverHostHeader.
+  ///
+  /// In en, this message translates to:
+  /// **'Host header'**
+  String get serverHostHeader;
+
+  /// No description provided for @serverServiceName.
+  ///
+  /// In en, this message translates to:
+  /// **'Service name'**
+  String get serverServiceName;
+
+  /// No description provided for @serverSecurity.
+  ///
+  /// In en, this message translates to:
+  /// **'Security'**
+  String get serverSecurity;
+
+  /// No description provided for @serverSni.
+  ///
+  /// In en, this message translates to:
+  /// **'Server name (SNI)'**
+  String get serverSni;
+
+  /// No description provided for @serverFingerprint.
+  ///
+  /// In en, this message translates to:
+  /// **'Fingerprint'**
+  String get serverFingerprint;
+
+  /// No description provided for @serverPublicKey.
+  ///
+  /// In en, this message translates to:
+  /// **'Public key'**
+  String get serverPublicKey;
+
+  /// No description provided for @serverShortId.
+  ///
+  /// In en, this message translates to:
+  /// **'Short ID'**
+  String get serverShortId;
+
+  /// No description provided for @serverCipher.
+  ///
+  /// In en, this message translates to:
+  /// **'Cipher'**
+  String get serverCipher;
+
+  /// No description provided for @serverNone.
+  ///
+  /// In en, this message translates to:
+  /// **'None'**
+  String get serverNone;
+
+  /// No description provided for @serverConfigLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Server link or Xray configuration'**
+  String get serverConfigLabel;
+
+  /// No description provided for @serverFieldRequired.
+  ///
+  /// In en, this message translates to:
+  /// **'Required'**
+  String get serverFieldRequired;
+
+  /// No description provided for @serverFieldInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Check this value'**
+  String get serverFieldInvalid;
+
+  /// No description provided for @serverPortInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Use a port from 1 to 65535'**
+  String get serverPortInvalid;
+
+  /// No description provided for @serverNotUsable.
+  ///
+  /// In en, this message translates to:
+  /// **'These settings do not make a server Elarni can use.'**
+  String get serverNotUsable;
+
+  /// No description provided for @serverConfigInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL.'**
+  String get serverConfigInvalid;
+
+  /// No description provided for @routingDnsLater.
+  ///
+  /// In en, this message translates to:
+  /// **'Used when the ones before fail or take over 2 s'**
+  String get routingDnsLater;
+
+  /// No description provided for @dnsAskedForOthers.
+  ///
+  /// In en, this message translates to:
+  /// **'Asked for every other site'**
+  String get dnsAskedForOthers;
+
+  /// No description provided for @dnsResolverNumber.
+  ///
+  /// In en, this message translates to:
+  /// **'Resolver {number}'**
+  String dnsResolverNumber(int number);
+
+  /// No description provided for @dnsMoveUp.
+  ///
+  /// In en, this message translates to:
+  /// **'Move up'**
+  String get dnsMoveUp;
+
+  /// No description provided for @dnsMoveDown.
+  ///
+  /// In en, this message translates to:
+  /// **'Move down'**
+  String get dnsMoveDown;
+
+  /// No description provided for @dnsKeepOneGeneral.
+  ///
+  /// In en, this message translates to:
+  /// **'Keep one resolver for every other site: add another before removing this one or giving it only some sites.'**
+  String get dnsKeepOneGeneral;
+
+  /// No description provided for @dnsMoveListsFirst.
+  ///
+  /// In en, this message translates to:
+  /// **'Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced.'**
+  String get dnsMoveListsFirst;
+
+  /// No description provided for @dnsRemoveResolver.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove resolver'**
+  String get dnsRemoveResolver;
+
+  /// No description provided for @dnsListAnsweredBy.
+  ///
+  /// In en, this message translates to:
+  /// **'Answered by resolver {number}'**
+  String dnsListAnsweredBy(int number);
+
+  /// No description provided for @dnsListOnlyHere.
+  ///
+  /// In en, this message translates to:
+  /// **'Answered by this resolver: no other one has sites of its own'**
+  String get dnsListOnlyHere;
+
+  /// No description provided for @dnsListMove.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose the resolver that answers this list'**
+  String get dnsListMove;
+
+  /// No description provided for @dnsNameInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'\"{name}\" is not a site name: use one like nas.home.arpa or *.internal.lan.'**
+  String dnsNameInvalid(String name);
+
+  /// No description provided for @dnsSystemTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'System DNS'**
+  String get dnsSystemTitle;
+
+  /// No description provided for @dnsSystemRemove.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove System DNS'**
+  String get dnsSystemRemove;
+
+  /// No description provided for @dnsSystemOnly.
+  ///
+  /// In en, this message translates to:
+  /// **'Only these domains · DNS goes directly to your network'**
+  String get dnsSystemOnly;
+
+  /// No description provided for @dnsSystemFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'If the network cannot answer, the next resolver may see this name.'**
+  String get dnsSystemFallback;
+
+  /// No description provided for @dnsSystemEncryptedProtected.
+  ///
+  /// In en, this message translates to:
+  /// **'Windows encrypts DNS on this network, and the kill switch, Include all networks or Enforce tunnel routes blocks it outside the VPN: while they are on, these names go to the resolvers below. The list stays saved.'**
+  String get dnsSystemEncryptedProtected;
+
+  /// No description provided for @dnsSystemEncryptedNoNative.
+  ///
+  /// In en, this message translates to:
+  /// **'Windows encrypts DNS on this network, and this version of Windows cannot take lookups from the VPN: these names go to the resolvers below. The list stays saved.'**
+  String get dnsSystemEncryptedNoNative;
+
+  /// No description provided for @dnsSystemNoNetwork.
+  ///
+  /// In en, this message translates to:
+  /// **'Your network has no DNS server right now: these names go to the resolvers below. The list stays saved.'**
+  String get dnsSystemNoNetwork;
+
+  /// No description provided for @dnsSystemStrict.
+  ///
+  /// In en, this message translates to:
+  /// **'The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.'**
+  String get dnsSystemStrict;
+
+  /// No description provided for @dnsSystemAddHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a name, like *.internal.lan'**
+  String get dnsSystemAddHint;
+
+  /// No description provided for @dnsSystemNeedsName.
+  ///
+  /// In en, this message translates to:
+  /// **'System DNS needs at least one name.'**
+  String get dnsSystemNeedsName;
+
+  /// No description provided for @dnsSystemTooMany.
+  ///
+  /// In en, this message translates to:
+  /// **'System DNS takes at most {count} names.'**
+  String dnsSystemTooMany(int count);
+
+  /// No description provided for @dnsAddResolver.
+  ///
+  /// In en, this message translates to:
+  /// **'Resolver'**
+  String get dnsAddResolver;
+
+  /// No description provided for @dnsAddLookup.
+  ///
+  /// In en, this message translates to:
+  /// **'Add lookup'**
+  String get dnsAddLookup;
+
+  /// No description provided for @dnsListsNeedSites.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloaded DNS lists are used only by a resolver that answers some sites.'**
+  String get dnsListsNeedSites;
+
+  /// No description provided for @dnsHostNameHint.
+  ///
+  /// In en, this message translates to:
+  /// **'example.com or *.internal.lan'**
+  String get dnsHostNameHint;
+
+  /// No description provided for @checkDnsFixed.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: {address} from the fixed address {name}; nothing is asked.'**
+  String checkDnsFixed(String address, String name);
+
+  /// No description provided for @checkDnsSystem.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: your network first ({name}), then {resolvers}.'**
+  String checkDnsSystem(String name, String resolvers);
+
+  /// No description provided for @checkDnsResolvers.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: {resolvers}.'**
+  String checkDnsResolvers(String resolvers);
+
+  /// No description provided for @checkDnsFake.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps get a Fake DNS address first.'**
+  String get checkDnsFake;
+
+  /// No description provided for @checkDnsUncertain.
+  ///
+  /// In en, this message translates to:
+  /// **'A list not read yet may change this.'**
+  String get checkDnsUncertain;
 }
 
 class _AppLocalizationsDelegate

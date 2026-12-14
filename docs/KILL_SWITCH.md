@@ -1,0 +1,62 @@
+# Kill switch levels on macOS and iPhone
+
+On macOS and iPhone the kill switch has three levels: Off, Standard and Strict. On macOS it is in
+Settings › Connection, on iPhone in Settings › Apps & routes. Windows and Linux have one on/off
+switch, and on Android the system's "Always-on VPN" and "Block connections without VPN" do this
+job; this page is not about them.
+
+## The levels
+
+| Level | When the VPN fails | Direct rules |
+|-------|--------------------|--------------|
+| Off | Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile. | Work. |
+| Standard | The tunnel keeps its routes and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel. The system starts the tunnel again if it is gone. | Work. |
+| Strict | The system itself sends every connection into the tunnel, also while it reconnects (Apple's "include all networks"). | Do not work: the system drops them. |
+
+"Direct" is everything Elarni dials from the device itself instead of through the server: routing
+rules that send sites Direct, a default route that is Direct, DNS servers reached directly, per-app
+rules (macOS) and a provider profile's own rules.
+
+A kill switch that was on before the levels existed is Strict.
+
+## What Standard does not cover
+
+Standard keeps the tunnel's routes in place. It does not promise that nothing ever leaves:
+
+- **Traffic outside the tunnel's routes**: your excluded routes, the VPN server's own address, and
+  apps that bind to a network interface.
+- **A reconnect you start yourself**: switching servers, changing settings, Reconnect.
+- **A tunnel that is not up**: before the first start, after a failed start, between the tunnel's
+  process dying and the system starting it again, and with Disconnect on sleep on.
+- **A core in an unknown state**: when Elarni cannot tell whether its core stopped, the core may
+  still carry traffic, Direct rules included.
+
+## What Strict costs
+
+- Direct rules and directly dialled DNS do not work, and route exclusions do not apply.
+- Devices on the local network (printers, AirPlay, file shares) may not be found or reached.
+- The system leaves some of its own traffic outside the tunnel anyway; from macOS 13.3 that is
+  push notifications and iMessage.
+- iPhone: Enforce routes cannot be combined with Strict.
+
+Automatic recovery, which checks the connection and moves to a backup server, needs Strict.
+
+## The warning under Strict
+
+When the level is Strict and something goes Direct, Elarni says so and names where from: in
+Settings beside the level, on the Routing page, and once after the update that brought the levels
+(a dialog on macOS, a notice on Home on iPhone). Each has one action, **Switch to Standard**.
+
+Elarni never refuses to connect and never changes the level by itself. The check errs on the side
+of warning: a source it could not decide is marked "(possibly)".
+
+## Downgrading
+
+An older version of Elarni reads Standard as Off and drops it the next time it saves settings.
+Strict survives a downgrade.
+
+## What was measured
+
+Strict dropping Direct connections was reproduced on a Mac. Standard holding a failed tunnel was
+not yet measured against a real VPN connection, and neither level was measured on an iPhone or
+beside another VPN.

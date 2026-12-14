@@ -12,6 +12,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
@@ -92,7 +93,7 @@ private fun settingName(label: String) = when (label) {
     "domainsUsingDirectDns" -> tr(R.string.domains_using_direct_dns); "keepDomainIdentity" -> tr(R.string.keep_domain_identity)
     "staticDnsHosts" -> tr(R.string.static_dns_hosts); "resolveDomainsForRouting" -> tr(R.string.resolve_domains_for_routing)
     "reduceRoutingDataSize" -> tr(R.string.reduce_routing_data_size); "geoipUrl" -> tr(R.string.geoip_url); "geositeUrl" -> tr(R.string.geosite_url)
-    "managedSourcesOrder" -> tr(R.string.downloaded_lists_order)
+    "managedSourcesOrder" -> tr(R.string.downloaded_lists_order); "dnsLookups" -> tr(R.string.routing_dns_lookups)
     else -> label
 }
 /** A change in words, as the desktop's change list says it; [name] names a rule. */
@@ -142,7 +143,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 if (title != null) Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (help != null) IconButton({ helpOpen = !helpOpen }) { RouteIcon("info", tr(R.string.help_for, title.orEmpty()), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) }
+            if (help != null) IconButton({ helpOpen = !helpOpen }, colors = actionIconColors()) { RouteIcon("info", tr(R.string.help_for, title.orEmpty()), iconSize = 20.dp) }
             trailing?.invoke()
         }
         if (help != null && helpOpen) Subtle(help)
@@ -163,7 +164,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 }
                 Switch(checked, null, enabled = enabled, colors = accentSwitchColors())
             }
-            if (help != null) IconButton({ helpOpen = !helpOpen }) { RouteIcon("info", tr(R.string.help_for, title), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) }
+            if (help != null) IconButton({ helpOpen = !helpOpen }, colors = actionIconColors()) { RouteIcon("info", tr(R.string.help_for, title), iconSize = 20.dp) }
         }
         if (help != null && helpOpen) Subtle(help)
     }
@@ -245,7 +246,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         if (value != null) {
             lastGood = value
             value.groups.forEach { group -> group.rules.forEach { labels[it.field to it.text] = it } }
-            value.dns.second?.sites?.forEach { labels[it.field to it.text] = it }
+            value.dns.resolvers.forEach { resolver -> resolver.sites.forEach { labels[it.field to it.text] = it } }
         }
     }
     val current = read?.takeIf { it.first == overviewKey }
@@ -274,7 +275,17 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 
     var error by remember { mutableStateOf<String?>(null) }
     fun save() {
-        val text = try { RoutingDraft.decode(encoded).compose(strict = true).toString() }
+        val current = RoutingDraft.decode(encoded)
+        current.dnsProblem()?.let { problem ->
+            error = when (problem) {
+                DnsProblem.NoGeneral -> tr(R.string.dns_keep_one_general)
+                DnsProblem.NoSystemName -> tr(R.string.dns_system_needs_name)
+                DnsProblem.TooManySystemNames -> tr(R.string.dns_system_too_many, DnsLookups.MAX_SYSTEM_NAMES)
+                is DnsProblem.BadName -> tr(R.string.dns_name_invalid, problem.name)
+            }
+            section = "dns"; return
+        }
+        val text = try { current.compose(strict = true).toString() }
             catch (_: AppFailure) { error = tr(R.string.enter_a_unique_hostname_and_an); return }
         error = null
         activity.saveReviewed("saveRouting", obj("id" to id, "text" to text))
@@ -357,11 +368,11 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("routing-change:$index"), verticalAlignment = Alignment.CenterVertically) {
                     Text("${change.sign} ${changeText(change, ::nameOf)}", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
                         color = when (change.sign) { '+' -> MaterialTheme.colorScheme.primary; '−' -> MaterialTheme.colorScheme.error; else -> MaterialTheme.colorScheme.onSurface })
-                    TextButton({ update(RoutingDraft.load(change.revert(), RoutingDraft.decode(encoded).stash)) }, Modifier.testTag("routing-undo:$index")) { Text(tr(R.string.undo_change)) }
+                    TextButton({ update(RoutingDraft.load(change.revert(), RoutingDraft.decode(encoded))) }, Modifier.testTag("routing-undo:$index")) { Text(tr(R.string.undo_change)) }
                 }
             }
             Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
-                OutlinedButton({ update(RoutingDraft.load(baseline, RoutingDraft.decode(encoded).stash)); showChanges = false }, Modifier.testTag("routing-changes-discard")) { Text(tr(R.string.discard_all)) }
+                OutlinedButton({ update(RoutingDraft.load(baseline, RoutingDraft.decode(encoded))); showChanges = false }, Modifier.testTag("routing-changes-discard")) { Text(tr(R.string.discard_all)) }
                 Button({ showChanges = false; save() }, enabled = !busy, modifier = Modifier.testTag("routing-changes-save"), colors = accentButtonColors()) { Text(tr(R.string.save)) }
             }
         }
@@ -376,6 +387,49 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     }
 }
 
+/** Settings > DNS's Custom DNS: the routing editor's DNS tab for resolvers used with every server and profile, which need
+ *  no routing profile. Save stores them and chooses Custom DNS; Back drops the draft. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable fun CustomDnsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity) {
+    val original = remember { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: DnsChoice.CUSTOM_DEFAULTS) }
+    var encoded by rememberDraft(activity, "custom-dns-draft") { RoutingDraft.open(original).encode() }
+    val draft = remember(encoded) { RoutingDraft.decode(encoded) }
+    fun update(next: RoutingDraft) { encoded = next.encode() }
+    val baseline = remember { canonical(DnsChoice.customFields(RoutingDraft.open(original).compose()).toString()) }
+    val dirty = remember(encoded) { canonical(DnsChoice.customFields(draft.compose()).toString()) != baseline }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun save() {
+        val fields = try { DnsChoice.customFields(RoutingDraft.decode(encoded).compose(strict = true)) }
+            catch (_: AppFailure) { error = tr(R.string.enter_a_unique_hostname_and_an); return }
+        error = null
+        // The settings check refuses resolvers the tunnel could not read; the editor then stays open with the draft.
+        activity.saveReviewed("settings", obj("settings" to obj("customDNS" to fields, "profileDNSMode" to "custom")))
+    }
+    val latestSave by rememberUpdatedState(::save)
+    DisposableEffect(activity.interaction) {
+        activity.interaction.editorSave = { latestSave() }
+        onDispose { activity.interaction.editorSave = null }
+    }
+    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
+    DisposableEffect(activity.interaction, dirty) {
+        activity.interaction.leaveSave = if (dirty) { move -> leaving = move } else null
+        onDispose { activity.interaction.leaveSave = null }
+    }
+    Column(Modifier.fillMaxSize().testTag("custom-dns-editor")) {
+        // Its scope before Save: every server and profile, and only while it is chosen.
+        Text(tr(R.string.custom_dns_scope), Modifier.padding(horizontal = 20.dp, vertical = 4.dp).testTag("custom-dns-scope"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        error?.let { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 4.dp).testTag("routing-editor-error"), color = MaterialTheme.colorScheme.error) }
+        Box(Modifier.weight(1f)) { DnsTab(draft, null, emptyMap(), busy, ::update) { _, next -> update(next) } }
+    }
+    leaving?.let { move ->
+        AlertDialog({ leaving = null }, title = { Text(tr(R.string.discard_routing_changes)) }, text = { Text(tr(R.string.discard_routing_changes_message, tr(R.string.custom_dns))) },
+            confirmButton = { TextButton({ leaving = null; activity.interaction.leaveSave = null; activity.interaction.leave = move },
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard)) } },
+            dismissButton = { TextButton({ leaving = null }) { Text(tr(R.string.keep_editing)) } })
+    }
+}
+
 /** The Rules tab: a check of a site, the groups in the order they are checked, the downloaded lists and what no rule takes. */
 @Composable private fun RulesTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, unreadable: Boolean, profileText: String, files: JSONObject,
     busy: Boolean, nameOf: (String) -> String, update: (RoutingDraft) -> Unit, fallback: (RoutingDraft) -> Unit, add: (PathAction) -> Unit,
@@ -383,7 +437,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     var showAll by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val order = draft.order
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item(key = "check") { RuleCheck(profileText, files, unreadable, draft.proxyFallback, nameOf) }
+        item(key = "check") { RuleCheck(profileText, files, unreadable, draft.proxyFallback, overview?.dns, nameOf) }
         item(key = "hint") { Subtle(tr(R.string.routing_lanes_hint)) }
         items(order, key = { "group:${it.name}" }) { action ->
             val rules = draft.rules(action)
@@ -398,7 +452,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                     Text(if (rules.isEmpty()) tr(R.string.routing_no_rules) else trPlural(R.plurals.profile_rule_count, rules.size, rules.size), Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Box {
-                        IconButton({ menu = true }, Modifier.testTag("routing-editor-menu:${action.name.lowercase()}"), enabled = !busy) { RouteIcon("more", tr(R.string.actions_for, actionName(action))) }
+                        IconButton({ menu = true }, Modifier.testTag("routing-editor-menu:${action.name.lowercase()}"), enabled = !busy, colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, actionName(action))) }
                         AppMenu(menu, { menu = false }) {
                             DropdownMenuItem({ Text(tr(R.string.move_group_up)) }, { menu = false; update(draft.shift(action, -1)) }, enabled = order.first() != action)
                             DropdownMenuItem({ Text(tr(R.string.move_group_down)) }, { menu = false; update(draft.shift(action, 1)) }, enabled = order.last() != action)
@@ -421,7 +475,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                         "routing-editor-more:${action.name.lowercase()}") { showAll = showAll + action.name }
                 }
                 TextButton({ add(action) }, Modifier.testTag("routing-editor-add:${action.name.lowercase()}"), enabled = !busy) {
-                    RouteIcon("add", color = MaterialTheme.colorScheme.primary, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_rule))
+                    RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_rule))
                 }
             }
         }
@@ -448,7 +502,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
 
 /** Checks where a site or an address goes under the rules as edited. */
-@Composable private fun RuleCheck(profileText: String, files: JSONObject, unreadable: Boolean, proxyFallback: Boolean, nameOf: (String) -> String) {
+@Composable private fun RuleCheck(profileText: String, files: JSONObject, unreadable: Boolean, proxyFallback: Boolean, dns: PathDns?, nameOf: (String) -> String) {
     val scheme = MaterialTheme.colorScheme
     var query by rememberSaveable { mutableStateOf("") }
     val text = query.trim()
@@ -465,7 +519,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         TextField(query, { query = it }, Modifier.fillMaxWidth().testTag("routing-editor-check"), singleLine = true,
             placeholder = { Text(tr(R.string.check_a_site), maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }) { RouteIcon("close", tr(R.string.clear_check), scheme.onSurfaceVariant, 20.dp) } }},
+            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }, colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_check), iconSize = 20.dp) } }},
             shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Search, autoCorrectEnabled = false),
             colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
                 focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
@@ -490,6 +544,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     check.also.forEach { (group, rule) -> Line(tr(R.string.check_also, nameOf(rule), actionName(group), actionName(action))) }
                     when (check.note) { "addressNext" -> Line(tr(R.string.check_address_next)); "addressFirst" -> Line(tr(R.string.check_address_first)) }
                     if (check.unchecked.isNotEmpty()) Line(tr(R.string.check_unchecked, check.unchecked.joinToString(", ", transform = nameOf)))
+                    check.dns?.let { Text(checkDnsText(it, dns), Modifier.testTag("routing-editor-check-dns"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant) }
                 }
             }
         }
@@ -630,7 +685,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     .testTag("routing-add-list:${item.rule}").heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f)) {
-                        Text(name, color = if (group == null) scheme.onSurface else scheme.onSurface.copy(alpha = 0.38f))
+                        Text(name, color = if (group == null) scheme.onSurface else scheme.onSurface.copy(alpha = Palette.DISABLED_OPACITY))
                         Text(listOfNotNull(item.rule.takeIf { name.lowercase() != item.code }, size, group?.let { tr(R.string.in_group, actionName(it)) }).joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
                     }
@@ -641,70 +696,149 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
     }
 }
 
-/** The DNS tab: the resolvers in the order they are asked, each with where its own lookups go; the addresses answered
- *  without a lookup; and Fake DNS. */
+/** The DNS tab: System DNS and the resolvers in the order they are asked, each with the names it answers and where its own
+ *  lookups go; the addresses answered without a lookup; and Fake DNS. Resolver edits wait for Save, as typed values do. */
 @Composable private fun DnsTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, busy: Boolean, update: (RoutingDraft) -> Unit, flip: (List<String>, RoutingDraft) -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    var siteAdd by rememberSaveable { mutableStateOf("") }
-    val sites = draft.dnsSites.map(String::trim).filter(String::isNotEmpty).distinct()
-    val dnsLists = draft.sources.filter { it.string("destination") == "dns" && it.string("url").trim().isNotEmpty() }.map { listName(it.string("url").trim()) }
-    @Composable fun Resolver(number: Int, role: String, caption: String, more: @Composable ColumnScope.() -> Unit = {}) {
-        val type = draft.string("${role}DNSType", "DoU")
-        val goes = overview?.dns?.resolvers?.firstOrNull { it.role == role.lowercase() }?.route
-        Row(Modifier.fillMaxWidth().testTag("routing-dns:$role"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(Modifier.padding(top = 12.dp).size(24.dp).background(scheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center) {
-                Text("$number", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            }
+    val rows = draft.dnsRows
+    val generals = rows.count(DnsRow::general)
+    val listUrls = draft.sources.filter { it.string("destination") == "dns" }.associate { it.string("id") to it.string("url").trim() }
+    fun listLabel(id: String) = listUrls[id]?.takeIf(String::isNotEmpty)?.let(::listName) ?: tr(R.string.routing_downloaded_list)
+    @Composable fun Badge(content: @Composable BoxScope.() -> Unit) =
+        Box(Modifier.padding(top = 12.dp).size(24.dp).background(scheme.surfaceContainerHighest, CircleShape), contentAlignment = Alignment.Center, content = content)
+    @Composable fun Action(icon: String, description: String, tag: String, enabled: Boolean, onClick: () -> Unit) =
+        IconButton(onClick, Modifier.testTag(tag), enabled = enabled, colors = actionIconColors()) { RouteIcon(icon, description, iconSize = 18.dp) }
+    // Names typed into a field, added by the button or the keyboard's Done.
+    @Composable fun Adder(value: String, change: (String) -> Unit, hint: String, tag: String, add: () -> Unit) =
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedTextField(value, change, Modifier.fillMaxWidth().testTag("$tag-field"), label = { Text(hint) }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done, autoCorrectEnabled = false),
+                keyboardActions = KeyboardActions(onDone = { if (value.isNotBlank()) add() }))
+            FilledTonalButton(add, Modifier.align(Alignment.End).testTag(tag), enabled = !busy && value.isNotBlank()) { Text(tr(R.string.add_rule)) }
+        }
+    @Composable fun Chip(label: String, removal: String, tag: String, remove: () -> Unit) =
+        InputChip(true, remove, { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }, Modifier.testTag(tag), enabled = !busy,
+            trailingIcon = { RouteIcon("close", tr(R.string.remove_name, removal), iconSize = 16.dp) },
+            colors = InputChipDefaults.inputChipColors(selectedContainerColor = scheme.surfaceContainerHigh, selectedTrailingIconColor = scheme.onSurfaceVariant))
+
+    @Composable fun Resolver(index: Int, row: DnsRow) {
+        val siteAdd = row.pending
+        val lastGeneral = row.general && generals == 1
+        val earlier = rows.take(index).count(DnsRow::general)
+        val caption = when {
+            row.general && earlier == 0 -> tr(if (index == 0) R.string.dns_asked_first else R.string.dns_asked_for_others)
+            row.general && earlier == 1 -> tr(R.string.routing_dns_second)
+            row.general -> tr(R.string.routing_dns_later)
+            row.domains.isNullOrEmpty() && row.lists.isEmpty() -> tr(R.string.routing_dns_no_sites)
+            else -> tr(R.string.dns_asked_for_sites)
+        }
+        val goes = overview?.dns?.resolvers?.getOrNull(index)?.route
+        val type = row.type ?: "DoU"
+        val others = rows.indices.filter { it != index && !rows[it].general }
+        Row(Modifier.fillMaxWidth().testTag("routing-dns:$index"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Badge { Text("${index + 1}", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                FlowRow(Modifier.heightIn(min = 40.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                    Text("${if (role == "Remote") tr(R.string.remote_dns) else tr(R.string.direct_dns)} · $caption", style = MaterialTheme.typography.bodyLarge)
-                    if (goes != null) { Text(tr(R.string.dns_lookups_go), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant); Outcome(goes, compact = true) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // The caption, and the lookups' route on a line of its own under it, as on iOS.
+                    Column(Modifier.weight(1f).heightIn(min = 40.dp), verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
+                        Text(caption, Modifier.testTag("routing-dns-caption:$index"), style = MaterialTheme.typography.bodyLarge)
+                        if (goes != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(tr(R.string.dns_lookups_go), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant); Outcome(goes, compact = true)
+                        }
+                    }
+                    Action("collapse", tr(R.string.dns_move_up), "routing-dns-up:$index", !busy && index > 0) { update(draft.moveDnsRow(index, -1)) }
+                    Action("expand", tr(R.string.dns_move_down), "routing-dns-down:$index", !busy && index < rows.lastIndex) { update(draft.moveDnsRow(index, 1)) }
+                    Action("close", when { lastGeneral -> tr(R.string.dns_keep_one_general); row.lists.isNotEmpty() -> tr(R.string.dns_move_lists_first); else -> tr(R.string.dns_remove_resolver) },
+                        "routing-dns-remove:$index", !busy && !lastGeneral && row.lists.isEmpty() && rows.size > 1) { update(draft.removeDnsRow(index)) }
                 }
-                Segments(listOf("DoH" to tr(R.string.dns_type_doh), "DoU" to tr(R.string.dns_type_udp)), type.takeIf { it == "DoH" || it == "DoU" }, !busy, "routing-dns-type:$role") {
-                    update(draft.set("${role}DNSType", it))
+                Segments(listOf("DoH" to tr(R.string.dns_type_doh), "DoU" to tr(R.string.dns_type_udp)), row.type.takeIf { it == "DoH" || it == "DoU" }, !busy, "routing-dns-type:$index") { picked ->
+                    update(draft.dnsRow(index) { it.copy(type = picked) })
                 }
                 if (type == "DoH") {
-                    EditorField(tr(R.string.https_url), draft.string("${role}DNSDomain"), "routing-dns-url:$role") { update(draft.set("${role}DNSDomain", it)) }
-                    EditorField(tr(R.string.bootstrap_ip), draft.string("${role}DNSIP"), "routing-dns-ip:$role") { update(draft.set("${role}DNSIP", it)) }
-                } else EditorField(tr(R.string.resolver_ip), draft.string("${role}DNSIP"), "routing-dns-ip:$role") { update(draft.set("${role}DNSIP", it)) }
-                more()
+                    EditorField(tr(R.string.https_url), row.url, "routing-dns-url:$index") { text -> update(draft.dnsRow(index) { it.copy(url = text) }) }
+                    EditorField(tr(R.string.bootstrap_ip), row.ip, "routing-dns-ip:$index") { text -> update(draft.dnsRow(index) { it.copy(ip = text) }) }
+                } else EditorField(tr(R.string.resolver_ip), row.ip, "routing-dns-ip:$index") { text -> update(draft.dnsRow(index) { it.copy(ip = text) }) }
+                EditorSwitch(tr(R.string.dns_only_some_sites), !row.general, !busy && !lastGeneral && row.lists.isEmpty(), "routing-dns-explicit:$index",
+                    help = when { lastGeneral -> tr(R.string.dns_keep_one_general); row.lists.isNotEmpty() -> tr(R.string.dns_move_lists_first); else -> tr(R.string.dns_only_some_sites_help) }) {
+                    update(draft.dnsScope(index, it))
+                }
+                val sites = row.domains ?: return@Column
+                if (sites.isNotEmpty() || row.lists.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    sites.forEach { site ->
+                        val view = labels["sites" to site]
+                        Chip(view?.let(::ruleName) ?: site, view?.let { ruleLabelText(it.label) } ?: site, "routing-dns-site:$index:$site") { update(draft.dnsSites(index, sites - site)) }
+                    }
+                    row.lists.forEach { id ->
+                        var open by remember { mutableStateOf(false) }
+                        Box {
+                            AssistChip({ open = true }, { Text(listLabel(id), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                Modifier.testTag("routing-dns-list:$index:$id").semantics { contentDescription = tr(if (others.isEmpty()) R.string.dns_list_only_here else R.string.dns_list_move) },
+                                enabled = !busy && others.isNotEmpty(), trailingIcon = if (others.isEmpty()) null else {{ RouteIcon("expand", null, iconSize = 16.dp) }},
+                                colors = AssistChipDefaults.assistChipColors(trailingIconContentColor = scheme.onSurfaceVariant))
+                            DropdownMenu(open, { open = false }) {
+                                others.forEach { other ->
+                                    DropdownMenuItem({ Text(tr(R.string.dns_list_answered_by, other + 1)) }, { open = false; update(draft.moveDnsList(id, other)) },
+                                        Modifier.testTag("routing-dns-list-to:$id:$other"))
+                                }
+                            }
+                        }
+                    }
+                }
+                Adder(siteAdd, { text -> update(draft.dnsRow(index) { it.copy(pending = text) }) }, tr(R.string.dns_add_site_hint), "routing-dns-add:$index") {
+                    val added = siteAdd.split(Regex("\\s+")).filter(String::isNotEmpty)
+                    update(draft.dnsSites(index, sites + added.filter { it !in sites }).dnsRow(index) { it.copy(pending = "") })
+                }
             }
         }
     }
+
+    @Composable fun System(names: List<String>) {
+        var add by rememberSaveable { mutableStateOf("") }
+        var invalid by rememberSaveable { mutableStateOf<String?>(null) }
+        Row(Modifier.fillMaxWidth().testTag("routing-dns-system"), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Badge { RouteIcon("wifi", null, scheme.onSurface, 14.dp) }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr(R.string.dns_system_title), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                    Action("close", tr(R.string.dns_system_remove), "routing-dns-system-remove", !busy) { update(draft.system(null)) }
+                }
+                Subtle(tr(R.string.dns_system_only)); Subtle(tr(R.string.dns_system_fallback))
+                if (names.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    names.forEach { name -> Chip(name, name, "routing-dns-system:$name") { update(draft.system(names - name)) } }
+                }
+                // Each name once, ignoring case and a final dot; the first that is no name stays in the field.
+                Adder(add, { add = it; invalid = null }, tr(R.string.dns_system_add_hint), "routing-dns-system-add") {
+                    val next = names.toMutableList(); val keys = names.mapNotNull(DnsLookups::nameKey).toMutableSet()
+                    for (item in add.split(Regex("[\\s,]+")).filter(String::isNotEmpty)) {
+                        val key = DnsLookups.nameKey(item)
+                        if (key == null) { invalid = item; return@Adder }
+                        if (keys.add(key)) next += item.trim()
+                    }
+                    update(draft.system(next)); add = ""; invalid = null
+                }
+                invalid?.let { Text(tr(R.string.dns_name_invalid, it), Modifier.testTag("routing-dns-system-error"), style = MaterialTheme.typography.bodySmall, color = scheme.error) }
+            }
+        }
+    }
+
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         EditorSection(tr(R.string.routing_dns_lookups), tr(R.string.dns_lookups_hint)) {
-            Resolver(1, "Remote", tr(R.string.dns_asked_first))
-            HorizontalDivider(Modifier.padding(vertical = 6.dp))
-            Resolver(2, "Domestic", when {
-                // The core gives it the sites of its lists too.
-                !draft.explicitDns && dnsLists.isEmpty() -> tr(R.string.routing_dns_second)
-                !draft.explicitDns -> tr(R.string.routing_dns_for, dnsLists.joinToString(", "))
-                dnsLists.isEmpty() && sites.isEmpty() -> tr(R.string.routing_dns_no_sites)
-                else -> tr(R.string.dns_asked_for_sites)
-            }) {
-                EditorSwitch(tr(R.string.dns_only_some_sites), draft.explicitDns, !busy, "routing-dns-explicit", help = tr(R.string.dns_only_some_sites_help)) {
-                    flip(listOf("DomesticDNSDomains"), draft.explicitDns(it))
+            draft.dns.system?.let { System(it); HorizontalDivider(Modifier.padding(vertical = 6.dp)) }
+            rows.forEachIndexed { index, row ->
+                if (index > 0) HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                key(index) { Resolver(index, row) }
+            }
+            if (listUrls.isNotEmpty() && rows.all(DnsRow::general)) Subtle(tr(R.string.dns_lists_need_sites), Modifier.testTag("routing-dns-lists-unused"))
+            var adding by remember { mutableStateOf(false) }
+            Box {
+                TextButton({ adding = true }, Modifier.testTag("routing-dns-add-lookup"), enabled = !busy) {
+                    RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.dns_add_lookup))
                 }
-                if (draft.explicitDns) {
-                    if (sites.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        sites.forEach { site ->
-                            val view = labels["sites" to site]
-                            InputChip(true, { update(draft.dnsSites(sites - site)) }, { Text(view?.let(::ruleName) ?: site, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                Modifier.testTag("routing-dns-site:$site"), enabled = !busy,
-                                trailingIcon = { RouteIcon("close", tr(R.string.remove_name, view?.let { ruleLabelText(it.label) } ?: site), scheme.onSurfaceVariant, 16.dp) },
-                                colors = InputChipDefaults.inputChipColors(selectedContainerColor = scheme.surfaceContainerHigh))
-                        }
-                    }
-                    fun addSites() {
-                        val added = siteAdd.split(Regex("\\s+")).filter(String::isNotEmpty)
-                        if (added.isNotEmpty()) update(draft.dnsSites(sites + added.filter { it !in sites }))
-                        siteAdd = ""
-                    }
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedTextField(siteAdd, { siteAdd = it }, Modifier.fillMaxWidth().testTag("routing-dns-add-field"), label = { Text(tr(R.string.dns_add_site_hint)) }, singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done, autoCorrectEnabled = false))
-                        FilledTonalButton(::addSites, Modifier.align(Alignment.End).testTag("routing-dns-add"), enabled = !busy && siteAdd.isNotBlank()) { Text(tr(R.string.add_rule)) }
-                    }
+                DropdownMenu(adding, { adding = false }) {
+                    DropdownMenuItem({ Text(tr(R.string.dns_add_resolver)) }, { adding = false; draft.addDnsRow()?.let(update) }, Modifier.testTag("routing-dns-add-resolver"),
+                        enabled = rows.size < DnsLookups.MAX_ROWS)
+                    DropdownMenuItem({ Column { Text(tr(R.string.dns_system_title)); Text(tr(R.string.dns_system_only), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant) } },
+                        { adding = false; update(draft.system(emptyList())) }, Modifier.testTag("routing-dns-add-system"), enabled = draft.dns.system == null)
                 }
             }
         }
@@ -714,18 +848,18 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 if (index > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedTextField(host, { row(it to address) }, Modifier.fillMaxWidth().testTag("routing-host:$index"), label = { Text(tr(R.string.hostname)) }, singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+                        OutlinedTextField(host, { row(it to address) }, Modifier.fillMaxWidth().testTag("routing-host:$index"), label = { Text(tr(R.string.hostname)) }, placeholder = { Text(tr(R.string.dns_host_name_hint)) },
+                            singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
                         OutlinedTextField(address, { row(host to it) }, Modifier.fillMaxWidth().testTag("routing-host-address:$index"), label = { Text(tr(R.string.ipv4_or_ipv6_address)) }, singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
                     }
-                    IconButton({ update(draft.hosts(draft.hosts.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-host-remove:$index"), enabled = !busy) {
-                        RouteIcon("close", tr(R.string.remove_host), scheme.onSurfaceVariant, 18.dp)
+                    IconButton({ update(draft.hosts(draft.hosts.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-host-remove:$index"), enabled = !busy, colors = actionIconColors()) {
+                        RouteIcon("close", tr(R.string.remove_host), iconSize = 18.dp)
                     }
                 }
             }
             TextButton({ update(draft.hosts(draft.hosts + ("" to ""))) }, Modifier.testTag("routing-host-add"), enabled = !busy) {
-                RouteIcon("add", color = scheme.primary, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_dns_host))
+                RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_dns_host))
             }
         }
         EditorSection {
@@ -780,14 +914,14 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(if (url.isEmpty()) tr(R.string.routing_downloaded_list) else listName(url), Modifier.weight(1f),
                             style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        IconButton({ update(draft.shiftSource(index, -1)) }, Modifier.testTag("routing-source-up:$index"), enabled = canUp) {
-                            RouteIcon("collapse", tr(R.string.move_group_up), scheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else 0.38f), 18.dp)
+                        IconButton({ update(draft.shiftSource(index, -1)) }, Modifier.testTag("routing-source-up:$index"), enabled = canUp, colors = actionIconColors()) {
+                            RouteIcon("collapse", tr(R.string.move_group_up), iconSize = 18.dp)
                         }
-                        IconButton({ update(draft.shiftSource(index, 1)) }, Modifier.testTag("routing-source-down:$index"), enabled = canDown) {
-                            RouteIcon("expand", tr(R.string.move_group_down), scheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else 0.38f), 18.dp)
+                        IconButton({ update(draft.shiftSource(index, 1)) }, Modifier.testTag("routing-source-down:$index"), enabled = canDown, colors = actionIconColors()) {
+                            RouteIcon("expand", tr(R.string.move_group_down), iconSize = 18.dp)
                         }
-                        IconButton({ update(draft.sources(sources.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-source-remove:$index"), enabled = !busy) {
-                            RouteIcon("close", tr(R.string.remove_list), scheme.onSurfaceVariant, 18.dp)
+                        IconButton({ update(draft.sources(sources.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-source-remove:$index"), enabled = !busy, colors = actionIconColors()) {
+                            RouteIcon("close", tr(R.string.remove_list), iconSize = 18.dp)
                         }
                     }
                     EditorField(tr(R.string.list_url), source.string("url"), "routing-source-url:$index") { change("url", it) }
@@ -799,7 +933,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 }
             }
             TextButton({ draft.addSource("", "block")?.let(update) }, Modifier.testTag("routing-source-add"), enabled = !busy && sources.size < RoutingDraft.MAX_SOURCES) {
-                RouteIcon("add", color = scheme.primary, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_list))
+                RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_list))
             }
         }
     }

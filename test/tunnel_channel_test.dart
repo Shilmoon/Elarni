@@ -150,6 +150,51 @@ void main() {
     expect(chosen.copyWith(muxEnabled: true).tlsFingerprint, 'firefox');
   });
 
+  // macOS: the kill switch level is two stored fields written as one choice.
+  test('the kill switch level reads, writes and round-trips both fields', () {
+    expect(TunnelSettings.fromMap({}).protectOnFailure, isFalse);
+    expect(TunnelSettings.fromMap({}).killSwitchLevel, KillSwitchLevel.off);
+    for (final (level, includeAll, protect) in [
+      (KillSwitchLevel.off, false, false),
+      (KillSwitchLevel.standard, false, true),
+      (KillSwitchLevel.strict, true, true),
+    ]) {
+      for (final from in KillSwitchLevel.values) {
+        final chosen = const TunnelSettings()
+            .withKillSwitchLevel(from)
+            .withKillSwitchLevel(level);
+        expect((chosen.includeAllNetworks, chosen.protectOnFailure), (
+          includeAll,
+          protect,
+        ), reason: '$from -> $level');
+        expect(chosen.killSwitchLevel, level);
+        expect(chosen.toMap()['protectOnFailure'], protect);
+        final read = TunnelSettings.fromMap(chosen.toMap());
+        expect((read.includeAllNetworks, read.protectOnFailure), (
+          includeAll,
+          protect,
+        ));
+      }
+    }
+    // A record from before the levels, or one an older version saved, stays
+    // Strict whatever protectOnFailure says.
+    for (final protect in [null, false, true]) {
+      expect(
+        TunnelSettings.fromMap({
+          'includeAllNetworks': true,
+          'protectOnFailure': ?protect,
+        }).killSwitchLevel,
+        KillSwitchLevel.strict,
+      );
+    }
+    expect(
+      const TunnelSettings(
+        protectOnFailure: true,
+      ).copyWith(muxEnabled: true).killSwitchLevel,
+      KillSwitchLevel.standard,
+    );
+  });
+
   test(
     'connection recording: the switch is off by default and round-trips',
     () {
@@ -751,5 +796,65 @@ void main() {
       () => canonicalJsonEncode(<Object?, Object?>{1: 'non-string-key'}),
       throwsA(isA<JsonUnsupportedObjectError>()),
     );
+  });
+
+  // directSources decodes strictly: the domain's order kept, an unknown source
+  // left out, and another schema or an unknown certainty is not known (null).
+  test('directSources answers decode strictly', () {
+    expect(
+      decodeDirectSources({
+        'schemaVersion': 1,
+        'sources': [
+          {'id': 'perApp', 'certainty': 'certain'},
+          {'id': 'later', 'certainty': 'certain'},
+          {'id': 'dns', 'certainty': 'possible'},
+        ],
+      }),
+      const [
+        DirectSource(DirectSourceId.perApp, DirectCertainty.certain),
+        DirectSource(DirectSourceId.dns, DirectCertainty.possible),
+      ],
+    );
+    expect(decodeDirectSources({'schemaVersion': 1, 'sources': []}), isEmpty);
+    expect(decodeDirectSources({'schemaVersion': 2, 'sources': []}), isNull);
+    expect(
+      decodeDirectSources({
+        'schemaVersion': 1,
+        'sources': [
+          {'id': 'rules', 'certainty': 'likely'},
+        ],
+      }),
+      isNull,
+    );
+    // An unknown certainty is not known on a source this version leaves out, too.
+    expect(
+      decodeDirectSources({
+        'schemaVersion': 1,
+        'sources': [
+          {'id': 'later', 'certainty': 'likely'},
+        ],
+      }),
+      isNull,
+    );
+    expect(decodeDirectSources(const <String, Object?>{}), isNull);
+  });
+
+  // Only the Mac asks its channel; Windows and Linux do not offer the answer.
+  test('directSources asks the channel on macOS only', () async {
+    reply = {
+      'schemaVersion': 1,
+      'sources': [
+        {'id': 'rules', 'certainty': 'certain'},
+      ],
+    };
+    expect(await NativeTunnelControl(macOS: true).directSources(), const [
+      DirectSource(DirectSourceId.rules, DirectCertainty.certain),
+    ]);
+    expect(calls.single.method, 'directSources');
+    reply = null;
+    expect(await NativeTunnelControl(macOS: true).directSources(), isNull);
+    calls.clear();
+    expect(await NativeTunnelControl(macOS: false).directSources(), isNull);
+    expect(calls, isEmpty);
   });
 }

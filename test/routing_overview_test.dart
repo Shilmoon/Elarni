@@ -61,17 +61,25 @@ Map<String, Object?> _rule(
 };
 
 Map<String, Object?> _res(
-  String role, String type, String address, {String? host, String? route, bool forced = false}
-) => {'role': role, 'type': type, 'address': address, 'host': host ?? address, 'route': route, 'forced': forced};
+  String type, String address, {
+  String? host, String? route, bool forced = false, String answers = 'all',
+  List<Map<String, Object?>> sites = const [], List<String> lists = const [],
+}) => {
+  'type': type, 'address': address, 'host': host ?? address, 'route': route, 'forced': forced,
+  'answers': answers, 'sites': sites, 'lists': lists,
+};
 
 Map<String, Object?> _overview({
   List<Map<String, Object?>> groups = const [], bool proxyFallback = true, String? networkNote,
-  List<Map<String, Object?>> resolvers = const [], Map<String, Object?>? second,
+  List<Map<String, Object?>> resolvers = const [], List<String>? system,
+  List<Map<String, Object?>> hosts = const [],
   bool fakeDns = false, List<Map<String, Object?>>? overlaps = const [],
 }) => {
   'schemaVersion': 1, 'groups': groups, 'managed': const [], 'proxyFallback': proxyFallback,
   'domainStrategy': 'IPIfNonMatch', 'networkNote': networkNote, 'overlaps': overlaps,
-  'dns': {'resolvers': resolvers, 'second': second, 'hosts': const [], 'fakeDns': fakeDns},
+  'dns': {
+    'resolvers': resolvers, 'system': system == null ? null : {'names': system}, 'hosts': hosts, 'fakeDns': fakeDns,
+  },
 };
 
 Map<String, Object?> _check({
@@ -117,6 +125,8 @@ void main() {
     Duration checkSettle = Duration.zero,
     bool settle = true,
     bool desktopCore = true,
+    bool linux = false,
+    String? systemDnsNotice,
     bool serverCarriesUdp = true,
     bool serverRouting = false,
     double textScale = 1,
@@ -128,6 +138,8 @@ void main() {
     Map<String, String> subscriptions = const {},
     void Function(RoutingProfile, ProfileAction)? onProfileAction,
     String serverName = 'DE-1',
+    void Function(RoutingProfile profile, {int section})? onEditProfile,
+    VoidCallback? onCustomDns,
   }) async {
     final explainFake = fake ?? StandaloneFakeRoutingExplain(
       handler: _withSiteFixtureFallback(explainHandler), gate: explainGate,
@@ -153,6 +165,8 @@ void main() {
               checkSettle: checkSettle,
               settings: settings,
               desktopCore: desktopCore,
+              linux: linux,
+              systemDnsNotice: systemDnsNotice,
               profiles: profiles ?? [_profile()],
               assignedId: assignedId,
               subscriptionName: subscriptionName,
@@ -160,7 +174,8 @@ void main() {
               enabled: true,
               onEditNetworkRoutes: () {},
               onEditApps: () {},
-              onEditProfile: (_, {section = 0}) {},
+              onEditProfile: onEditProfile ?? (_, {section = 0}) {},
+              onCustomDns: onCustomDns,
               onAssign: onAssign ?? (_) {},
               viewedId: viewedId,
               onView: onView ?? (_) {},
@@ -340,7 +355,7 @@ void main() {
     Future<void> show(Map<String, Object?> response, {String tag = 'dns', bool udp = true}) async {
       final seenUdp = <bool>[];
       await pump(
-        tester, serverCarriesUdp: udp,
+        tester, serverCarriesUdp: udp, linux: true,
         profiles: [_profile(json: jsonEncode({'Name': tag}))],
         explainHandler: (op, p) {
           if (op != 'routingOverview') return null;
@@ -364,25 +379,24 @@ void main() {
     // the rules, and here no rule takes 8.8.4.4 and the rest goes direct.
     await show(_overview(
       proxyFallback: false, networkNote: 'IPIfNonMatch',
-      resolvers: [_res('remote', 'DoU', '1.1.1.1', route: 'proxy', forced: true), _res('domestic', 'DoU', '8.8.4.4', route: 'direct')],
-      second: {'answers': 'fallback', 'sites': const [], 'lists': const []},
+      resolvers: [_res('DoU', '1.1.1.1', route: 'proxy', forced: true), _res('DoU', '8.8.4.4', route: 'direct')],
     ), tag: 'udp-both');
     expect(find.text('1.1.1.1 · UDP'), findsOneWidget);
     expect((route(0), route(1)), ('proxy', 'direct'));
     // An HTTP server carries no UDP: the first follows the rules too.
     await show(_overview(
       proxyFallback: false, networkNote: 'IPIfNonMatch',
-      resolvers: [_res('remote', 'DoU', '1.1.1.1', route: 'direct')],
+      resolvers: [_res('DoU', '1.1.1.1', route: 'direct')],
     ), tag: 'http-no-udp', udp: false);
     expect(route(0), 'direct');
     // A resolver named by its host is reached through the server.
     await show(_overview(
       proxyFallback: false, networkNote: 'IPIfNonMatch',
       resolvers: [
-        _res('remote', 'DoH', 'https://dns.google/dns-query', host: 'dns.google', route: 'proxy', forced: true),
-        _res('domestic', 'DoH', 'https://77.88.8.8/dns-query', host: '77.88.8.8', route: 'direct'),
+        _res('DoH', 'https://dns.google/dns-query', host: 'dns.google', route: 'proxy', forced: true),
+        _res('DoH', 'https://77.88.8.8/dns-query', host: '77.88.8.8', route: 'direct',
+            answers: 'sites', sites: [_rule('domain:ru', kind: 'tld', label: 'ru')]),
       ],
-      second: {'answers': 'sites', 'sites': [_rule('domain:ru', kind: 'tld', label: 'ru')], 'lists': const []},
     ), tag: 'doh-sites');
     expect(find.text('dns.google · DoH'), findsOneWidget);
     expect((route(0), route(1)), ('proxy', 'direct'));
@@ -395,8 +409,7 @@ void main() {
     // A site list set but empty leaves the second no site at all.
     await show(_overview(
       proxyFallback: false, networkNote: 'IPIfNonMatch',
-      resolvers: [_res('remote', 'DoU', '1.1.1.1', route: 'proxy', forced: true), _res('domestic', 'DoU', '77.88.8.8', route: 'direct')],
-      second: {'answers': 'none', 'sites': const [], 'lists': const []},
+      resolvers: [_res('DoU', '1.1.1.1', route: 'proxy', forced: true), _res('DoU', '77.88.8.8', route: 'direct', answers: 'none')],
     ), tag: 'empty-second');
     expect(
       find.text('Used for no site: its site list is empty'),
@@ -406,6 +419,51 @@ void main() {
       find.text('Used when the first fails or takes over 2 s'),
       findsNothing,
     );
+    // Ordered resolvers: a scoped one first, then the ones every other name
+    // goes to in turn; System DNS before them all; "*." fixed addresses.
+    await show(_overview(
+      proxyFallback: false, networkNote: 'IPIfNonMatch',
+      system: ['*.corp.lan', 'nas.home.arpa'],
+      hosts: [
+        {'name': '*.internal.lan', 'address': '192.0.2.11', 'wildcard': true},
+        {'name': 'db.internal.lan', 'address': '192.0.2.10', 'wildcard': false},
+      ],
+      resolvers: [
+        _res('DoU', '198.51.100.53', route: 'direct', answers: 'sites',
+            sites: [_rule('domain:corp.example', kind: 'site', label: 'corp.example')],
+            lists: ['https://lists.example/corp.txt']),
+        _res('DoU', '1.1.1.1', route: 'proxy', forced: true),
+        _res('DoU', '8.8.8.8', route: 'proxy'),
+        _res('DoU', '9.9.9.9', route: 'proxy'),
+      ],
+    ), tag: 'ordered');
+    Finder caption(int index, String text) => find.descendant(
+      of: find.byKey(Key('routing-dns-caption-$index')),
+      matching: find.text(text),
+      matchRoot: true,
+    );
+    expect(find.byKey(const Key('routing-dns-caption-1')), findsNothing);
+    expect(caption(2, 'Used when the first fails or takes over 2 s'), findsOneWidget);
+    expect(caption(3, 'Used when the ones before fail or take over 2 s'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-dns-caption-0')),
+        matching: find.textContaining('For '),
+        matchRoot: true,
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-dns-system')),
+        matching: find.text('*.corp.lan, nas.home.arpa'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Only these domains · DNS goes directly to your network'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('routing-dns-hosts')));
+    await tester.pumpAndSettle();
+    expect(find.text('*.internal.lan'), findsOneWidget);
     expect(
       find.descendant(
         of: find.byKey(const Key('routing-dns-fake')),
@@ -420,6 +478,82 @@ void main() {
       groups: [{'action': 'direct', 'rules': [_rule('domain:ru', kind: 'tld', label: 'ru')]}],
     ), tag: 'sites-only');
     expect(find.byKey(const Key('routing-network-matching')), findsNothing);
+  });
+
+  testWidgets('Windows VPN asks System DNS first while the tunnel can', (tester) async {
+    await pump(tester, settings: const TunnelSettings(xrayTunEnabled: true),
+      explainHandler: (op, payload) => op == 'routingOverview'
+          ? _overview(resolvers: [_res('DoU', '127.0.0.1')], system: ['*.internal.lan'])
+          : null);
+    expect(find.text('Only these domains · DNS goes directly to your network'), findsOneWidget);
+  });
+
+  test('each reason the Windows VPN worker gives has its own text', () {
+    final texts = [
+      systemDnsUnavailableText('encrypted_protected'),
+      systemDnsUnavailableText('encrypted_no_native'),
+      systemDnsUnavailableText('no_network'),
+    ];
+    expect(texts, [l10n.dnsSystemEncryptedProtected, l10n.dnsSystemEncryptedNoNative, l10n.dnsSystemNoNetwork]);
+    expect(texts.toSet(), hasLength(3));
+    // Available, or no tunnel: nothing to say.
+    expect(systemDnsUnavailableText(''), isNull);
+    expect(systemDnsUnavailableText(null), isNull);
+  });
+
+  testWidgets('the running tunnel\'s System DNS notice replaces it in the summary and site check', (tester) async {
+    const notice = 'Windows encrypts DNS on this network.';
+    await pump(
+      tester,
+      settings: const TunnelSettings(xrayTunEnabled: true),
+      systemDnsNotice: notice,
+      explainHandler: (operation, payload) async {
+        if (operation == 'routingOverview') {
+          return _overview(resolvers: [_res('DoU', '192.0.2.53')], system: ['*.internal.lan']);
+        }
+        if (operation == 'routingCheck') {
+          return _check(target: {'name': 'db.internal.lan'}, action: 'proxy')
+            ..['dns'] = {
+              'system': '*.internal.lan', 'fake': false, 'resolvers': [0], 'uncertain': false,
+            };
+        }
+        return null;
+      },
+    );
+    expect(find.text(notice), findsOneWidget);
+    expect(find.text(l10n.dnsSystemOnly), findsNothing);
+    await tester.enterText(find.byKey(const Key('routing-check')), 'db.internal.lan');
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.checkDnsResolvers('192.0.2.53')), findsOneWidget);
+  });
+
+  testWidgets('macOS Strict skips System DNS in the summary and site check', (tester) async {
+    await pump(
+      tester,
+      desktopCore: false,
+      settings: const TunnelSettings(includeAllNetworks: true),
+      explainHandler: (operation, payload) async {
+        if (operation == 'routingOverview') {
+          return _overview(
+            resolvers: [_res('DoU', '192.0.2.53')],
+            system: ['*.internal.lan'],
+          );
+        }
+        if (operation == 'routingCheck') {
+          return _check(target: {'name': 'db.internal.lan'}, action: 'proxy')
+            ..['dns'] = {
+              'system': '*.internal.lan', 'fake': false, 'resolvers': [0], 'uncertain': false,
+            };
+        }
+        return null;
+      },
+    );
+    expect(find.text('*.internal.lan'), findsOneWidget);
+    expect(find.text(l10n.dnsSystemStrict), findsOneWidget);
+    expect(find.text(l10n.dnsSystemOnly), findsNothing);
+    await tester.enterText(find.byKey(const Key('routing-check')), 'db.internal.lan');
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.checkDnsResolvers('192.0.2.53')), findsOneWidget);
   });
 
   testWidgets('country codes name their country, other lists their code', (
@@ -969,11 +1103,94 @@ void main() {
     await pump(tester, profiles: const []);
     expect(find.text('No routing profiles'), findsOneWidget);
     expect(
-      find.text('Use Import to add a routing file, link, or QR code.'),
+      find.text(
+        'Create one with New profile, or use Import to add a routing file, '
+        'link, or QR code.',
+      ),
       findsOneWidget,
     );
     expect(find.byKey(const Key('routing-profile-picker')), findsNothing);
     expect(find.byKey(const Key('routing-refresh-profile')), findsNothing);
+  });
+
+  testWidgets('DNS always offers a way on: the profile’s DNS while it '
+      'supplies it, even turned off, and Custom DNS without any profile', (
+    tester,
+  ) async {
+    final edited = <(String, int)>[];
+    var custom = 0;
+    Future<void> show({
+      TunnelSettings settings = _vpn,
+      List<RoutingProfile>? profiles,
+      String? assignedId = 'roscom',
+    }) => pump(
+      tester,
+      settings: settings,
+      profiles: profiles,
+      assignedId: assignedId,
+      onEditProfile: (profile, {section = 0}) =>
+          edited.add((profile.id, section)),
+      onCustomDns: () => custom++,
+    );
+    final editProfile = find.byKey(const Key('routing-dns-edit-profile'));
+    final customDns = find.byKey(const Key('routing-dns-custom'));
+
+    await show();
+    await tester.tap(editProfile);
+    await tester.tap(customDns);
+    expect(edited, [('roscom', 1)]);
+    expect(custom, 1);
+    // A turned-off profile's DNS is edited without turning it on.
+    await show(profiles: [_profile(enabled: false)]);
+    await tester.tap(editProfile);
+    expect(edited, [('roscom', 1), ('roscom', 1)]);
+    // No profile at all: Custom DNS opens directly.
+    await show(profiles: const [], assignedId: null);
+    expect(editProfile, findsNothing);
+    await tester.tap(customDns);
+    expect(custom, 2);
+    // Under 1.1.1.1 the profile's DNS is not in force, so only Custom DNS.
+    await show(settings: _vpn.copyWith(useDNSFromJSON: false));
+    expect(editProfile, findsNothing);
+    expect(customDns, findsOneWidget);
+  });
+
+  testWidgets('Custom DNS in force names itself and its resolvers', (
+    tester,
+  ) async {
+    await pump(
+      tester,
+      settings: _vpn.copyWith(
+        profileDNSMode: 'custom',
+        customDNS: {
+          'RemoteDNSType': 'DoH',
+          'RemoteDNSDomain': 'https://dns.example/dns-query',
+          'RemoteDNSIP': '192.0.2.53',
+          'DomesticDNSType': 'DoU',
+          'DomesticDNSIP': '192.0.2.54',
+        },
+      ),
+      onCustomDns: () {},
+    );
+    final dns = find.byKey(const Key('routing-dns-panel'));
+    expect(
+      find.descendant(
+        of: dns,
+        matching: find.text('Custom DNS, chosen in Settings → DNS.'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.text('dns.example · DoH, 192.0.2.54 · UDP'),
+      findsOneWidget,
+    );
+    // The profile's resolvers are not in force, nor is its DNS editor offered.
+    expect(
+      find.descendant(of: dns, matching: find.textContaining('8.8.8.8')),
+      findsNothing,
+    );
+    expect(find.byKey(const Key('routing-dns-edit-profile')), findsNothing);
+    expect(find.byKey(const Key('routing-dns-custom')), findsOneWidget);
   });
 
   testWidgets('DNS chosen in Settings replaces the profile’s', (tester) async {

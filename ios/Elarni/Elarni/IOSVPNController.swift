@@ -51,12 +51,12 @@ final class IOSVPNController {
   }
   /// The provider's packet bridge stopped on its own; only a full provider restart recovers it.
   var bridgeLost: Bool { active && CoreRestartBudget.bridgeLost(provider) }
-  /// Whether stopping and starting the provider automatically is safe: when Include all networks
-  /// (the kill switch) is enabled on settings or the installed profile, stopping the failed
-  /// provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
+  /// Whether stopping and starting the provider automatically is safe: under failure protection (Include all
+  /// networks, the kill switch, or protectOnFailure in settings, or Include all networks on the installed profile)
+  /// stopping the failed provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
   /// the user explicitly disconnects or reconnects.
   func allowsAutomaticProviderRestart(settings: IOSTunnelSettings) -> Bool {
-    !settings.includeAllNetworks
+    !settings.retainsProtection
       && (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
   }
   var extensionID: String { (Bundle.main.bundleIdentifier ?? "com.elarni.ios.Elarni") + ".ElarniPacketTunnel" }
@@ -167,8 +167,8 @@ final class IOSVPNController {
     selected.protocolConfiguration = tunnel
     selected.localizedDescription = "Elarni"
     selected.isEnabled = true
-    // As on macOS, Include all networks keeps On Demand so iOS replaces a dead provider.
-    if allowOnDemand && (settings.onDemandEnabled || settings.includeAllNetworks) {
+    // As on macOS, failure protection keeps On Demand so iOS replaces a dead provider.
+    if allowOnDemand && (settings.onDemandEnabled || settings.retainsProtection) {
       let rule = NEOnDemandRuleConnect(); rule.interfaceTypeMatch = .any
       selected.onDemandRules = [rule]; selected.isOnDemandEnabled = true
     } else if settings.connectOnUntrustedWiFi == true && untrustedWiFiArmed() {
@@ -221,10 +221,10 @@ final class IOSVPNController {
     }
     } catch {
       let failure = error
-      // On a failed automatic recovery connect under Include all networks (kill switch),
-      // keep On Demand armed instead of calling disconnect() so protection is not dropped
+      // On a failed automatic recovery connect under failure protection (Include all networks or
+      // protectOnFailure), keep On Demand armed instead of calling disconnect() so protection is not dropped
       // between retries or after the retry limit. Explicit Stop (CancellationError) still cleans up.
-      if preserveOnDemandOnFailure && settings.includeAllNetworks && !(failure is CancellationError) {
+      if preserveOnDemandOnFailure && settings.retainsProtection && !(failure is CancellationError) {
         updateStatus()
         throw failure
       }
@@ -400,7 +400,7 @@ final class IOSVPNController {
     onMutated()
     if active { try await disconnect() }
     try Task.checkCancellation()
-    try await connect(data, settings: settings, preserveOnDemandOnFailure: automatic && settings.includeAllNetworks)
+    try await connect(data, settings: settings, preserveOnDemandOnFailure: automatic && settings.retainsProtection)
   }
 
   func switchPlan(_ data: Data) async throws {

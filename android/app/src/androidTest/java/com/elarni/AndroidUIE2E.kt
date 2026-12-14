@@ -15,6 +15,8 @@ import androidx.compose.ui.test.junit4.accessibility.enableAccessibilityChecks
 import com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckResult
 import com.google.android.apps.common.testing.accessibility.framework.integrations.AccessibilityViewCheckException
 import com.google.android.apps.common.testing.accessibility.framework.integrations.espresso.AccessibilityValidator
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.test.platform.app.InstrumentationRegistry
@@ -26,6 +28,7 @@ import org.json.JSONObject
 import org.junit.*
 import org.junit.Assert.*
 import java.io.File
+import kotlin.math.abs
 
 /** Form/save/review behavior through the production Compose and catalog boundaries. */
 class AndroidUIE2E {
@@ -153,7 +156,8 @@ class AndroidUIE2E {
         call("reject")
         snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
         snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults()))
+        // Defaults hold no Custom DNS; a draft one test saved would outlive the merge.
+        call("settings", obj("settings" to Settings.defaults().put("customDNS", JSONObject.NULL)))
         // Home remembers its closed groups; each test starts with all of them open.
         ui.activity.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE).edit().remove("closedGroups").commit()
         // The QR screen's live scanner needs the camera. A grant leaves the app running; a revoke would end it.
@@ -210,6 +214,97 @@ class AndroidUIE2E {
         assertEquals("Editor fixture copy", copy.string("name"))
         assertEquals("192.0.2.81", copy.mapObject("profile").mapObject("DnsHosts").string("fixture.test"))
         assertEquals(id, snapshot().assignments.getString(snapshot().sources.single().getString("id")))
+    }
+
+    // With no routing profile yet, a subscription's routing choice and Settings > DNS offer New profile. Each saves one
+    // more profile and assigns none; Settings opens it on its DNS.
+    @Test fun emptyRoutingChoicesOfferNewProfile() {
+        call("import", obj("text" to "socks://127.0.0.1:1080#Fixture"))
+        val source = snapshot().sources.single()
+        ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
+        click(source.string("name"))
+        click("New profile")
+        ui.onNodeWithTag("routing-editor").assertExists()
+        saveRoutingEditor()
+        ui.waitUntil(5000) { snapshot().routes.size == 1 }
+        assertEquals("", snapshot().assignments.string(source.string("id")))
+        // Once there is one, the choice offers it instead.
+        ui.onNode(hasText("New profile") and hasClickAction()).assertDoesNotExist()
+
+        call("deleteRouting", obj("id" to snapshot().routes.single().string("id")))
+        call("settings", obj("settings" to obj("profileDNSMode" to "routing")))
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("DNS")
+        click("New profile")
+        ui.onNodeWithTag("routing-editor").assertExists()
+        ui.onNodeWithText("Add address").assertExists()
+        saveRoutingEditor()
+        ui.waitUntil(5000) { snapshot().routes.size == 1 }
+        assertEquals("", snapshot().assignments.string(source.string("id")))
+    }
+
+    // Custom DNS needs no server or profile: Settings > DNS's tile and the Routing tab's DNS card open one editor. Back drops
+    // its draft, a draft the tunnel could not read is refused with nothing saved, and Save stores it and chooses it.
+    @Test fun customDnsWorksWithoutAServerOrProfile() {
+        fun customDns() = snapshot().settings.optJSONObject("customDNS")
+        fun leaveEditor() {
+            dismissKeyboard()
+            ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+            click("Discard")
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("custom-dns-editor").fetchSemanticsNodes().isEmpty() }
+        }
+        ui.onNode(hasText("Settings") and hasClickAction()).performClick()
+        click("DNS")
+        ui.onNodeWithTag("settings-custom-dns").performScrollTo().assert(hasText("Not set up yet", substring = true))
+        ui.onNodeWithTag("settings-custom-dns").performClick()
+        ui.onNodeWithTag("custom-dns-scope").assertExists()
+        ui.onNodeWithTag("routing-dns-ip:0").performTextReplacement("203.0.113.53")
+        leaveEditor()
+        assertNull(customDns())
+        assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
+
+        ui.onNodeWithTag("settings-custom-dns").performScrollTo().performClick()
+        ui.onNodeWithTag("routing-dns-ip:0").assertTextContains("1.1.1.1")
+        ui.onNodeWithTag("routing-host-add").performScrollTo().performClick()
+        ui.onNodeWithTag("routing-host:0").performTextInput("fixture.test")
+        ui.onNodeWithTag("routing-host-address:0").performTextInput("not-an-address")
+        dismissKeyboard()
+        ui.onNodeWithTag("routing-editor-save").performClick()
+        ui.waitUntil(5000) { repo.state.value.error != null }
+        ui.onNodeWithTag("custom-dns-editor").assertExists()
+        assertNull(customDns())
+        assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
+        ui.onNodeWithContentDescription("Dismiss").performClick()
+
+        ui.onNodeWithTag("routing-host-remove:0").performScrollTo().performClick()
+        ui.onNodeWithTag("routing-dns-ip:0").performScrollTo().performTextReplacement("203.0.113.53")
+        dismissKeyboard()
+        ui.onNodeWithTag("routing-editor-save").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("custom-dns-editor").fetchSemanticsNodes().isEmpty() }
+        assertEquals("custom", snapshot().settings.string("profileDNSMode"))
+        assertEquals("203.0.113.53", customDns()?.string("RemoteDNSIP"))
+        assertTrue(snapshot().routes.isEmpty())
+        ui.onNodeWithTag("settings-custom-dns").performScrollTo().assert(hasText("203.0.113.53 · UDP, 1.1.1.1 · UDP", substring = true))
+
+        // Back on Settings > DNS, the previous source is one pick away, and the resolvers stay as a draft.
+        click("DNS override")
+        click("Provider profile")
+        click("Save")
+        ui.waitUntil(5000) { snapshot().settings.string("profileDNSMode") == "inherit" }
+        assertEquals("203.0.113.53", customDns()?.string("RemoteDNSIP"))
+        // The Routing tab says which DNS is in force and opens the same editor.
+        call("settings", obj("settings" to obj("profileDNSMode" to "custom")))
+        ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("routing-dns"))
+        ui.onNodeWithTag("routing-dns-custom-summary", useUnmergedTree = true).assertTextContains("203.0.113.53 · UDP, 1.1.1.1 · UDP")
+        ui.onNodeWithTag("routing-dns-edit-profile").assertDoesNotExist()
+        ui.onNodeWithTag("routing-dns-custom").performClick()
+        ui.onNodeWithTag("routing-dns-ip:0").assertTextContains("203.0.113.53")
+        ui.onNodeWithTag("routing-dns-ip:0").performTextReplacement("203.0.113.54")
+        dismissKeyboard()
+        ui.onNodeWithTag("routing-editor-save").performClick()
+        ui.waitUntil(5000) { customDns()?.string("RemoteDNSIP") == "203.0.113.54" }
+        ui.onNodeWithTag("routing-dns").assertExists()
     }
 
     @Test fun rawRoutingSaveUsesVisibleTextAndRefreshesForm() {
@@ -1683,6 +1778,93 @@ class AndroidUIE2E {
             ui.onNode(hasText("Provider error", substring = true)).assertExists()
         }
     }
+    // A new subscription whose first download fails opens with its error, Download options and Refresh; it had no servers to keep.
+    @Test fun failedFirstDownloadOpensTheSubscriptionToRetry() {
+        ui.runOnIdle { ui.activity.copy("https://first-download.invalid/feed") }
+        click("Paste from clipboard")
+        ui.waitUntil(15_000) { ui.onAllNodes(hasText("Refresh: ", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        val source = snapshot().sources.single()
+        assertEquals(listOf("failed", "dns_failed"), listOf(source.string("status"), source.string("refreshError")))
+        ui.onNode(hasText("Refresh") and hasClickAction()).assertExists()
+        ui.onAllNodes(hasText("The last working servers were kept", substring = true)).assertCountEquals(0)
+        click("Download options")
+        ui.waitUntil(5000) { ui.onAllNodes(hasText("Download options")).fetchSemanticsNodes().isNotEmpty() }
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
+        ui.onNode(hasText("first-download.invalid")).assertExists()
+    }
+    // Enter subscription URL leaves the clipboard alone, keeps the draft under a refusal, and adds the typed link as a subscription.
+    @Test fun enterSubscriptionURLKeepsTheDraftAndAddsOnlyASubscription() {
+        ui.runOnIdle { ui.activity.copy("vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#Clipboard%20server") }
+        click("Enter subscription URL")
+        ui.onNodeWithTag("subscription-url-field").performTextInput("http://127.0.0.1:8080")
+        click("Add")
+        ui.waitUntil(10_000) { ui.onAllNodes(hasText("This is not a subscription link", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("subscription-url-field").assert(hasText("http://127.0.0.1:8080"))
+        assertTrue(snapshot().sources.isEmpty())
+        ui.onNodeWithTag("subscription-url-field").performTextReplacement("https://typed-link.invalid/feed")
+        click("Add")
+        // Its first download fails: the dialog closes and the subscription it kept opens.
+        ui.waitUntil(15_000) { ui.onAllNodes(hasText("Refresh: ", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("subscription-url-field").assertDoesNotExist()
+        assertEquals(listOf("https://typed-link.invalid/feed"), snapshot().sources.map { it.string("url") })
+        assertTrue(snapshot().nodes.isEmpty())
+        assertNull(ui.activity.interaction.subscriptionURL)
+        // Cancel leaves nothing behind.
+        ui.runOnIdle { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        ui.onNode(hasText("Home") and hasClickAction()).performClick()
+        // The import menu offers it beside Home's own button for a catalog with no servers.
+        ui.onNodeWithContentDescription("Import profiles").performClick()
+        ui.onNode(hasText("Enter subscription URL") and hasAnyAncestor(isPopup())).performClick()
+        ui.onNodeWithTag("subscription-url-field").performTextInput("https://another.invalid/feed")
+        click("Cancel")
+        ui.onNodeWithTag("subscription-url-field").assertDoesNotExist()
+        assertNull(ui.activity.interaction.subscriptionURL)
+        assertEquals(1, snapshot().sources.size)
+    }
+    // The typed link's add outlives a recreated activity, as after a rotation: the dialog keeps its draft with Add disabled
+    // until the add ends, so a second tap cannot start a second download.
+    @Test fun enterSubscriptionURLStaysPendingAcrossRecreation() {
+        HTTPFixture().use { feed ->
+            feed.body = "socks://127.0.0.1:18100#Provider%20server"
+            call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            val requests = feed.requests.get()
+            // The subscription's approved download holds its answer while the activity is recreated.
+            feed.stall = 8000
+            ui.onNodeWithContentDescription("Import profiles").performClick()
+            ui.onNode(hasText("Enter subscription URL") and hasAnyAncestor(isPopup())).performClick()
+            ui.onNodeWithTag("subscription-url-field").performTextInput(feed.url)
+            click("Add")
+            ui.waitUntil(10_000) { feed.requests.get() > requests }
+            ui.activityRule.scenario.recreate()
+            ui.onNodeWithTag("subscription-url-field").assert(hasText(feed.url))
+            ui.onNode(hasText("Add") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsNotEnabled().performClick()
+            ui.waitUntil(20_000) { ui.onAllNodesWithTag("subscription-url-field").fetchSemanticsNodes().isEmpty() }
+            assertEquals(requests + 1, feed.requests.get())
+            assertEquals(1, snapshot().sources.size)
+        }
+    }
+    // New server adds the one server typed into its form through the import a pasted link takes, with nothing downloaded.
+    // A field the core refuses stays named with the draft, also in an activity recreated as after a rotation.
+    @Test fun newServerAddsOneTypedServer() {
+        click("New server")
+        ui.onNodeWithTag("new-server-add").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Required").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("new-server-name").performTextInput("Typed server")
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithText("Required").assertExists()
+        ui.onNodeWithTag("new-server-name").assert(hasText("Typed server"))
+        ui.onNodeWithTag("new-server-host").performTextInput("127.0.0.1")
+        ui.onNodeWithText("Required").assertDoesNotExist()
+        ui.onNodeWithTag("new-server-port").performTextInput("8443")
+        ui.onNodeWithTag("new-server-id").performTextInput("00000000-0000-4000-8000-000000000001")
+        ui.onNodeWithTag("new-server-add").performClick()
+        ui.waitUntil(10_000) { ui.onAllNodesWithTag("new-server-add").fetchSemanticsNodes().isEmpty() }
+        val source = snapshot().sources.single()
+        assertFalse(source.has("url"))
+        assertEquals(listOf("Typed server"), snapshot().nodes.map { it.string("name") })
+        assertNull(ui.activity.interaction.newServer)
+    }
     @Test fun providerRoutingNoteSitsInsideItsAssignment() {
         HTTPFixture().use { feed ->
             val profile = obj("Name" to "Provider routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
@@ -1884,6 +2066,39 @@ class AndroidUIE2E {
             }
         }
     }
+    // Home's top bar has a button for every subscription with a link, beside Import, as on the iPhone; a list of
+    // the user's own servers has nothing to refresh.
+    @Test fun homeTopBarButtonRefreshesEverySubscription() {
+        val button = hasTestTag("refresh-all-subscriptions")
+        call("import", obj("text" to "socks://127.0.0.1:18103#Own%20server"))
+        ui.onNode(hasText("Home") and hasClickAction()).performClick()
+        ui.waitForIdle()
+        ui.onNode(button).assertDoesNotExist()
+        HTTPFixture().use { first -> HTTPFixture().use { second ->
+            first.body = "socks://127.0.0.1:18100#Germany%20Demo"
+            second.body = "socks://127.0.0.1:18101#Sweden%20Demo"
+            for (feed in listOf(first, second)) call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            ui.waitUntil(5000) { ui.onAllNodes(button).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNode(button).assert(hasContentDescription("Refresh all subscriptions")).assertIsEnabled()
+            capture("home-refresh-all")
+            first.body += "\nsocks://127.0.0.1:18102#Germany%20Tapped"
+            second.body += "\nsocks://127.0.0.1:18104#Sweden%20Tapped"
+            // A held download keeps the update up while the test looks at the button.
+            first.stall = 2000
+            ui.onNode(button).performClick()
+            ui.waitUntil(5000) { ui.onAllNodes(button and isNotEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            ui.waitUntil(15_000) { snapshot().nodes.map { it.string("name") }.containsAll(listOf("Germany Tapped", "Sweden Tapped")) }
+            ui.waitUntil(5000) { !repo.state.value.busy }
+            ui.onNode(button).assertIsEnabled()
+            // Two presses in one frame, before the button turns off, start one pass: one download per subscription.
+            val ids = snapshot().sources.filter { it.has("url") }.map { it.string("id") }
+            val before = first.requests.get() to second.requests.get()
+            first.stall = 1000
+            ui.runOnUiThread { repeat(2) { ui.activity.refreshAll(ids) } }
+            ui.waitUntil(15_000) { !repo.state.value.busy }
+            assertEquals(before.first + 1 to before.second + 1, first.requests.get() to second.requests.get())
+        } }
+    }
     // A strip with Cancel used to come up at the bottom over the last servers, once for each subscription, while the
     // spinner at the top showed the same update. The update line at the top of Home and Subscriptions carries the
     // progress and the Cancel, Cancel ends the whole update, and a page without the line keeps the strip.
@@ -1916,8 +2131,13 @@ class AndroidUIE2E {
             // Held downloads keep the update up while the test looks at it.
             first.stall = 4000; second.stall = 4000
             before = requests()
+            val importMenu = ui.onNodeWithContentDescription("Import profiles")
+            val importInk = ink(importMenu.assertIsEnabled())
             ui.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown() }
             ui.waitUntil(5000) { ui.onAllNodes(updating).fetchSemanticsNodes().isNotEmpty() }
+            // Import waits for the update, and its icon and label dim with it.
+            val busyInk = ink(importMenu.assertIsNotEnabled())
+            assertTrue("Disabled Import $busyInk is not lighter than enabled $importInk", busyInk.luminance() > importInk.luminance() + 0.1f)
             ui.onNode(strip).assertDoesNotExist()
             // Connect waits for the update; it used to turn into a second Stop.
             ui.onNode(hasText("Stop") and hasClickAction()).assertDoesNotExist()
@@ -2077,7 +2297,11 @@ class AndroidUIE2E {
                 ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
                 click(snapshot().sources.single().string("name"))
                 click("Select servers")
+                // Delete waits for a choice: until then it dims like any disabled button.
+                val delete = ui.onNode(hasText("Delete") and hasClickAction()).assertIsNotEnabled()
+                val idle = ink(delete)
                 click("Select unreachable")
+                assertTrue("Disabled Delete $idle is not lighter than enabled ${ink(delete)}", idle.luminance() > ink(delete).luminance() + 0.1f)
                 ui.onNodeWithText("1 selected").assertExists()
                 ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Netherlands D"))
                 ui.onNodeWithTag("select-node-${id("Netherlands D")}", useUnmergedTree = true).assertIsNotEnabled()
@@ -2262,7 +2486,7 @@ class AndroidUIE2E {
         click("DNS")
         // A DoH resolver's own address is its bootstrap IP.
         ui.onNodeWithText("Bootstrap IP").assertExists()
-        ui.onNodeWithTag("routing-dns-ip:Remote").performScrollTo().performTextClearance()
+        ui.onNodeWithTag("routing-dns-ip:0").performScrollTo().performTextClearance()
         saveRoutingEditor()
         ui.waitUntil(5000) { snapshot().route(id).mapObject("profile").let { it.string("RemoteDNSIP").isEmpty() && it.string("RemoteDns").isEmpty() } }
     }
@@ -2336,6 +2560,9 @@ class AndroidUIE2E {
             .fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(badge)
         assertFalse("The badge is cut short", badge.single().isLineEllipsized(0))
         top(); capture("routing-path-en")
+        // The top bar's actions share one ink: Import, refresh and the profile menu.
+        val inks = listOf(ui.onNodeWithContentDescription("Import profiles"), ui.onNodeWithContentDescription("Refresh routing data"), node("routing-actions")).map(::ink)
+        assertTrue("Top bar inks differ: $inks", inks.all { ink -> listOf(ink.red - inks[0].red, ink.green - inks[0].green, ink.blue - inks[0].blue).all { abs(it) < 0.12f } })
 
         // A site the Direct group takes: one answer, at step 3, by its rule; the rule is ringed, the rest of the path dims.
         check("music.example.ru")
@@ -2469,8 +2696,21 @@ class AndroidUIE2E {
                 node("routing-changes-discard").performClick()
                 ui.waitUntil(5000) { !has("routing-changes-bar") }
                 node("routing-editor-section:dns").performClick()
-                ui.waitUntil(5000) { has("routing-dns:Remote") }
+                ui.waitUntil(5000) { has("routing-dns:0") }
                 capture("editor-dns-$language")
+                // Add lookup › System DNS: a name list first, then the resolvers; removing it leaves the draft unchanged.
+                node("routing-dns-add-lookup").performScrollTo().performClick()
+                ui.waitUntil(5000) { has("routing-dns-add-system") }
+                node("routing-dns-add-system").performClick()
+                ui.waitUntil(5000) { has("routing-dns-system") }
+                node("routing-dns-system-add-field").performScrollTo().performTextReplacement("*.internal.lan")
+                node("routing-dns-system-add").performClick()
+                ui.waitUntil(5000) { has("routing-dns-system:*.internal.lan") }
+                dismissKeyboard()
+                node("routing-dns-system").performScrollTo()
+                capture("editor-dns-system-$language")
+                node("routing-dns-system-remove").performClick()
+                ui.waitUntil(5000) { !has("routing-dns-system") && !has("routing-changes-bar") }
                 node("routing-editor-section:advanced").performClick()
                 ui.waitUntil(5000) { has("routing-name") }
                 capture("editor-advanced-$language")
@@ -2910,6 +3150,12 @@ class AndroidUIE2E {
         click("Server tests")
         click("HTTP method"); click("HEAD")
         ui.onNode(hasText("Expected response body") and hasClickAction()).performScrollTo().assertIsNotEnabled()
+    }
+    // A control's darkest pixel on the light theme is its ink: the icon's or the label's color.
+    private fun ink(node: SemanticsNodeInteraction): androidx.compose.ui.graphics.Color {
+        ui.waitForIdle()
+        val pixels = node.captureToImage().toPixelMap()
+        return (0 until pixels.width).flatMap { x -> (0 until pixels.height).map { y -> pixels[x, y] } }.minBy { it.luminance() }
     }
     private fun capture(name: String) {
         ui.waitForIdle()

@@ -12,11 +12,20 @@ import 'tunnel_channel.dart';
 import 'routing_editor.dart';
 import 'desktop_integration.dart';
 import 'per_app_routing.dart';
-import 'routing_explain.dart' show GeoFilePaths, RoutingExplainClient;
-import 'routing_overview.dart' show ProfileAction, RoutingOverview;
+import 'routing_explain.dart'
+    show
+        DirectCertainty,
+        DirectSource,
+        DirectSourceId,
+        GeoFilePaths,
+        RoutingExplainClient;
+import 'routing_overview.dart'
+    show ProfileAction, RoutingOverview, customDnsSummary;
+import 'routing_rule_text.dart' show systemDnsUnavailableText;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
+import 'new_server_dialog.dart';
 import 'server_locations.dart';
 import 'connection_support.dart';
 import 'connection_recovery.dart';
@@ -299,6 +308,24 @@ class _ElarniAppState extends State<ElarniApp> {
   }
 }
 
+/// Names the places [sources] go Direct from, in their order.
+String directSourceNames(List<DirectSource> sources) => [
+  for (final source in sources)
+    switch ((
+      switch (source.id) {
+        DirectSourceId.rules => l10n.directSourceRules,
+        DirectSourceId.defaultRoute => l10n.directSourceDefaultRoute,
+        DirectSourceId.dns => 'DNS',
+        DirectSourceId.perApp => l10n.directSourcePerApp,
+        DirectSourceId.profileOwn => l10n.directSourceProfileOwn,
+      },
+      source.certainty,
+    )) {
+      (final name, DirectCertainty.possible) => l10n.directSourcePossibly(name),
+      (final name, DirectCertainty.certain) => name,
+    },
+].join(', ');
+
 /// Words a [TunnelSettings.routeEnforcementError] code.
 String routeEnforcementText(String code) => switch (code) {
   'includeAllNetworks' => l10n.routeEnforcementWithIncludeAll,
@@ -322,16 +349,23 @@ bool probeFresh(PingResult result, String? revision, DateTime now) {
 /// failed to reach the server.
 typedef PingFailure = ({DateTime at, bool unreachable});
 
+/// What a macOS `directSources` answer depends on: the saved settings, the
+/// selected server with its subscription, and the routing profiles.
+typedef _DirectInputs = (TunnelSettings, SubscriptionSnapshot, RoutingSnapshot);
+
 /// The profile a Routing editor view shows: as it opened, the tab it opened
 /// on, the page and Routing view it goes back to, and whether it has changes.
 typedef _RoutingEditing = ({
-  String id,
+  // Null for New profile's draft, which nothing is stored for until Save.
+  String? id,
   String name,
   String json,
   int section,
   DesktopPage from,
   int? back,
   RoutingEditorDraft draft,
+  // Settings > DNS's Custom DNS rather than a profile.
+  bool customDns,
 });
 
 /// The record a failed server test leaves at [at], or null when the test
@@ -449,6 +483,12 @@ class _ElarniHomeState extends State<ElarniHome> {
   TunnelSettings _settings = const TunnelSettings();
   // Saving sends the whole object, so defaults shown before a load must not.
   bool _settingsLoaded = false;
+  // macOS under Strict: where the selected server's traffic goes Direct (null
+  // when not known), what was last asked, and what the answer is for.
+  List<DirectSource>? _directSources;
+  _DirectInputs? _directSourcesAsked, _directSourcesFor;
+  int _directSourcesRun = 0;
+  bool _strictNoticeOpen = false;
   bool _importing = false;
   PerAppRoutingDraft? _perAppDraft;
   // The settings and paused mode [_perAppSettings] was built from, and it.
@@ -509,9 +549,9 @@ class _ElarniHomeState extends State<ElarniHome> {
   // A quit asks what leaving the page asks; kept to unregister only this one.
   late final Future<bool> Function() _askQuit = _beforeQuit;
   Timer? _localStateTimer;
-  Timer? _routeToggleTimer;
   // Network route checkboxes flipped and not saved yet, each null when not
-  // flipped; they save together, onto the settings as saved by then.
+  // flipped or when it is as saved; the save bar saves them together, onto
+  // the settings as saved by then.
   ({bool? enforceRoutes, bool? includeAllNetworks, bool? hideVPNIcon})?
   _routeChecks;
   // An in-flight save of [_routeChecks], so quit can wait for its outcome.
@@ -681,6 +721,8 @@ class _ElarniHomeState extends State<ElarniHome> {
     // disconnected macOS window polls every 5 s as a fallback. The backend
     // pushes status changes as they happen.
     _localStateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      // A Strict notice that could not be shown is offered again.
+      if (mounted) _offerStrictNotice();
       if (mounted && !_busy && timer.tick % 60 == 0) {
         unawaited(widget.desktop.remindExpiring(_subscriptions));
       }
@@ -741,7 +783,6 @@ class _ElarniHomeState extends State<ElarniHome> {
     _pingExpectedBody.dispose();
     _monitorTimer?.cancel();
     _localStateTimer?.cancel();
-    _routeToggleTimer?.cancel();
     final dispose = widget.onDispose;
     if (dispose != null) unawaited(dispose().catchError((Object _) {}));
     super.dispose();
@@ -760,6 +801,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     setState(update);
     _troubleshootRefresh?.call(() {});
     _sendTrayStatus();
+    _followDirectSources();
   }
 
   // The tray's label and its Connect and Disconnect items follow each change,
@@ -946,14 +988,19 @@ class _ElarniHomeState extends State<ElarniHome> {
         widget.desktopCore && _settingsLoaded && !_settings.xrayTunEnabled;
     final routesEditable = !_busy && _settingsLoaded && !routesInactive;
     const routeRowPadding = EdgeInsets.symmetric(horizontal: 4);
+    // A switch flipped and not saved says so, as per-app rows do.
+    Widget? unsavedTag(bool? flipped) =>
+        flipped == null ? null : PerAppTag(l10n.perAppNotSavedTag);
     Widget routeToggle(
       String title,
       bool value,
       TunnelSettings Function(TunnelSettings, bool) update, {
       String? help,
+      bool? flipped,
     }) => ElarniSwitchTile(
       contentPadding: routeRowPadding,
       title: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
+      tag: unsavedTag(flipped),
       value: value,
       onChanged: routesEditable
           ? (value) => _flipRoute((settings) => update(settings, value))
@@ -964,13 +1011,19 @@ class _ElarniHomeState extends State<ElarniHome> {
         for (final node in group.nodes)
           if (node.isVPN) (node.id, node.name, group.name, node.protocol),
     ];
-    Widget perAppRouting() => PerAppRoutingEditor(
+    Widget perAppRouting({
+      required Widget Function(Widget editor, Widget? saveBar) pinnedLayout,
+      required EdgeInsetsGeometry pinnedBarPadding,
+    }) => PerAppRoutingEditor(
       settings: perAppSettings,
       windows: widget.windows,
       linux: widget.linux,
       servers: perAppServers,
       enabled: !_busy,
       settingsLoaded: _settingsLoaded,
+      connected: _state == TunnelState.connected,
+      pinnedLayout: pinnedLayout,
+      pinnedBarPadding: pinnedBarPadding,
       draft: _perAppDraft,
       checkRules: widget.tunnelControl.checkProcessRules,
       readConnections: widget.tunnelControl.readConnections,
@@ -1036,6 +1089,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     final shownProfile = viewedProfile ?? assignedProfile;
     Widget routingOverview() => RoutingOverview(
       key: const Key('routing-overview'),
+      notice: _strictDirectWarning(),
       explain: _explainClient,
       files: shownProfile == null
           ? GeoFilePaths.none
@@ -1048,6 +1102,9 @@ class _ElarniHomeState extends State<ElarniHome> {
       settings: _withRouteChecks(perAppSettings),
       desktopCore: widget.desktopCore,
       linux: widget.linux,
+      systemDnsNotice: systemDnsUnavailableText(
+        _automation['systemDnsUnavailable'],
+      ),
       profiles: _routing.profiles,
       assignedId: routedGroup == null
           ? null
@@ -1064,6 +1121,8 @@ class _ElarniHomeState extends State<ElarniHome> {
           unawaited(_profileAction(profile, action)),
       onEditProfile: (profile, {section = 0}) =>
           unawaited(_editStructuredRouting(profile, initialSection: section)),
+      onNewProfile: () => unawaited(_editStructuredRouting(null)),
+      onCustomDns: () => unawaited(_editCustomDns()),
       onAssign: (id) {
         if (routedGroup case final group?) {
           final off = _routing.profiles.any(
@@ -1155,6 +1214,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   help: widget.desktopCore
                       ? l10n.enforceRoutesDesktopHelp
                       : l10n.enforceRoutesMacHelp,
+                  flipped: _routeChecks?.enforceRoutes,
                 ),
                 if (widget.desktopCore)
                   routeToggle(
@@ -1163,6 +1223,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                     (routes, value) =>
                         routes.copyWith(includeAllNetworks: value),
                     help: l10n.includeAllNetworksHelp,
+                    flipped: _routeChecks?.includeAllNetworks,
                   ),
                 if (!widget.linux)
                   ElarniSwitchTile(
@@ -1171,6 +1232,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                       l10n.compatibilityRouteExclusions,
                       help: l10n.compatibilityRouteExclusionsHelp,
                     ),
+                    tag: unsavedTag(_routeChecks?.hideVPNIcon),
                     value: routes.hideVPNIcon,
                     onChanged: routesEditable ? _toggleHideVPNIcon : null,
                   ),
@@ -1188,11 +1250,16 @@ class _ElarniHomeState extends State<ElarniHome> {
         ],
       );
     }
-    // "Launch app at login" shows it on, and "Start hidden in the tray" can change, alike.
+    // "Launch app at login" shows it on, and "Start hidden in the tray" (the menu
+    // bar on macOS) can change, alike.
     final loginOn = const [
       'enabled',
       'requiresApproval',
     ].contains(_systemInfo['launchAtLoginStatus']);
+    // Windows always has its VPN service; Linux only with systemd.
+    final vpnServiceShown =
+        widget.windows ||
+        widget.linux && _systemInfo['vpnServiceSupported'] == true;
     // Built for the open category only: together they are most of this page.
     final settingsSections = <SettingsCategory, List<Widget> Function()>{
       SettingsCategory.general: () => [
@@ -1281,19 +1348,22 @@ class _ElarniHomeState extends State<ElarniHome> {
               ? null
               : (value) => _refreshSystemInfo(launchAtLogin: value),
         ),
-        // The login entry carries the choice on Windows and Linux; a macOS login
-        // item cannot, so macOS starts with its window.
-        if (widget.desktopCore)
-          ElarniSwitchTile(
-            title: Text(l10n.startHiddenInTray),
-            value: _systemInfo['launchHidden'] == true,
-            onChanged: _systemBusy || !loginOn
-                ? null
-                : (value) => _refreshSystemInfo(
-                    launchAtLogin: true,
-                    launchHidden: value,
-                  ),
+        // The login entry carries the choice on Windows and Linux; macOS keeps it
+        // beside its login item, which tells the app it started it.
+        ElarniSwitchTile(
+          title: Text(
+            widget.desktopCore
+                ? l10n.startHiddenInTray
+                : l10n.startHiddenInMenuBar,
           ),
+          value: _systemInfo['launchHidden'] == true,
+          onChanged: _systemBusy || !loginOn
+              ? null
+              : (value) => _refreshSystemInfo(
+                  launchAtLogin: true,
+                  launchHidden: value,
+                ),
+        ),
         if (_systemError != null) errorNotice(_systemError!),
         // macOS: the host keeps both, as a Cmd-drag out of the menu bar
         // removes the icon.
@@ -1478,7 +1548,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           ElarniSelectTile(
             title: ElarniHelpLabel(
               l10n.connectionMode,
-              help: widget.windows
+              help: vpnServiceShown
                   ? l10n.connectionModeServiceHelp
                   : l10n.connectionModeHelp,
             ),
@@ -1519,11 +1589,13 @@ class _ElarniHomeState extends State<ElarniHome> {
             (value) => _settings.copyWith(xrayTunEnabled: value),
             save: _saveVpnMode,
           ),
-        if (widget.windows) ...[
+        if (vpnServiceShown) ...[
           ElarniSwitchTile(
             title: ElarniHelpLabel(
               l10n.connectWithoutAdminApproval,
-              help: l10n.connectWithoutAdminApprovalHelp,
+              help: widget.linux
+                  ? l10n.connectWithoutAdminApprovalLinuxHelp
+                  : l10n.connectWithoutAdminApprovalHelp,
             ),
             value: _systemInfo['vpnService'] == true,
             onChanged: _systemBusy
@@ -1532,35 +1604,66 @@ class _ElarniHomeState extends State<ElarniHome> {
           ),
           if (_systemError != null) errorNotice(_systemError!),
         ],
-        // macOS has no guard of its own: the switch is Include all networks.
-        ElarniSwitchTile(
-          title: ElarniHelpLabel(
-            l10n.killSwitch,
-            help: widget.desktopCore
-                ? l10n.killSwitchDesktopHelp
-                : l10n.killSwitchMacHelp,
+        if (widget.desktopCore)
+          ElarniSwitchTile(
+            title: ElarniHelpLabel(
+              l10n.killSwitch,
+              help: l10n.killSwitchDesktopHelp,
+            ),
+            value: _settings.blockWithoutVPN,
+            onChanged:
+                _busy ||
+                    !_settings.xrayTunEnabled &&
+                        !_settings.systemProxy &&
+                        !_settings.blockWithoutVPN
+                ? null
+                : (value) {
+                    final next = _settings.copyWith(blockWithoutVPN: value);
+                    if (next.routeEnforcementError case final error?) {
+                      _set(() => _message = routeEnforcementText(error));
+                    } else {
+                      _saveSettings(next);
+                    }
+                  },
+          )
+        else ...[
+          // macOS has no guard of its own: Strict is Include all networks.
+          ElarniSelectTile(
+            title: ElarniHelpLabel(
+              l10n.killSwitch,
+              help: switch (_settings.killSwitchLevel) {
+                KillSwitchLevel.off => l10n.killSwitchOffHelp,
+                KillSwitchLevel.standard => l10n.killSwitchStandardHelp,
+                KillSwitchLevel.strict => l10n.killSwitchMacHelp,
+              },
+            ),
+            subtitle: Text(switch (_settings.killSwitchLevel) {
+              KillSwitchLevel.off => l10n.killSwitchOffLine,
+              KillSwitchLevel.standard => l10n.killSwitchStandardLine,
+              KillSwitchLevel.strict => l10n.killSwitchStrictLine,
+            }),
+            trailing: SegmentSwitch<KillSwitchLevel>(
+              keyPrefix: 'kill-switch-level',
+              segments: [
+                (value: KillSwitchLevel.off, label: l10n.killSwitchOff),
+                (
+                  value: KillSwitchLevel.standard,
+                  label: l10n.killSwitchStandard,
+                ),
+                (value: KillSwitchLevel.strict, label: l10n.killSwitchStrict),
+              ],
+              selected: _settings.killSwitchLevel,
+              disabled: _busy ? KillSwitchLevel.values.toSet() : const {},
+              onSelected: _saveKillSwitchLevel,
+            ),
           ),
-          value: widget.desktopCore
-              ? _settings.blockWithoutVPN
-              : _settings.includeAllNetworks,
-          onChanged:
-              _busy ||
-                  widget.desktopCore &&
-                      !_settings.xrayTunEnabled &&
-                      !_settings.systemProxy &&
-                      !_settings.blockWithoutVPN
-              ? null
-              : (value) {
-                  final next = widget.desktopCore
-                      ? _settings.copyWith(blockWithoutVPN: value)
-                      : _settings.copyWith(includeAllNetworks: value);
-                  if (next.routeEnforcementError case final error?) {
-                    _set(() => _message = routeEnforcementText(error));
-                  } else {
-                    _saveSettings(next);
-                  }
-                },
-        ),
+          // Lined up with the row's label and its control.
+          if (_strictDirectWarning() case final warning?)
+            Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 24, 6),
+              child: warning,
+            ),
+        ],
         section(l10n.serverAddressing),
         ElarniSelectTile(
           title: ElarniHelpLabel(
@@ -1768,18 +1871,40 @@ class _ElarniHomeState extends State<ElarniHome> {
                 child: Text(l10n.routingProfile),
               ),
               DropdownMenuItem(value: 'default', child: Text('1.1.1.1')),
+              DropdownMenuItem(value: 'custom', child: Text(l10n.customDns)),
             ],
             onChanged: _busy
                 ? null
                 : (value) {
-                    if (value != null)
+                    // Custom DNS not set yet opens its editor, whose Save
+                    // chooses it; a saved one is chosen again as it was.
+                    if (value == 'custom' && _settings.customDNS == null) {
+                      unawaited(_editCustomDns());
+                    } else if (value != null) {
                       _saveSettings(
                         _settings.copyWith(
                           profileDNSMode: value,
                           useDNSFromJSON: value != 'default',
                         ),
                       );
+                    }
                   },
+          ),
+        ),
+        // Opens even with no server or profile, and keeps its resolvers while
+        // another choice is in force.
+        KeyedSubtree(
+          key: const Key('settings-custom-dns'),
+          child: action(
+            title: ElarniHelpLabel(l10n.customDns, help: l10n.customDnsHelp),
+            subtitle: Text(
+              switch (_settings.customDNS) {
+                final fields? => customDnsSummary(fields),
+                null => l10n.customDnsNotSet,
+              },
+            ),
+            label: _settings.customDNS == null ? l10n.setUp : l10n.edit,
+            onPressed: _busy ? null : () => unawaited(_editCustomDns()),
           ),
         ),
         if (_settings.profileDNSMode == 'routing') ...[
@@ -1795,7 +1920,14 @@ class _ElarniHomeState extends State<ElarniHome> {
                   : () => _editStructuredRouting(profile, initialSection: 1),
             ),
           if (!_routing.profiles.any((profile) => profile.enabled))
-            ListTile(subtitle: Text(l10n.noEnabledRoutingProfiles)),
+            action(
+              title: Text(l10n.noEnabledRoutingProfiles),
+              label: l10n.newRoutingProfile,
+              // A new profile opens on its DNS, which it has before it is used.
+              onPressed: _busy
+                  ? null
+                  : () => _editStructuredRouting(null, initialSection: 1),
+            ),
         ],
         ElarniSwitchTile(
           title: ElarniHelpLabel(
@@ -2237,62 +2369,104 @@ class _ElarniHomeState extends State<ElarniHome> {
       Widget? action,
       String? caption,
       ScrollController? controller,
+      // Pinned under the list across the pane, on screen at any scroll offset.
+      Widget? bottom,
     }) => Material(
       color: Theme.of(context).colorScheme.surfaceContainerLow,
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 920),
-          child: ListView(
-            key: ValueKey(key),
-            controller: controller,
-            padding: EdgeInsets.all(narrowPage ? 16 : 24),
-            children: [
-              if (title != null)
-              Row(
-                // The action sits by the title, not by the caption under it.
-                crossAxisAlignment: caption == null
-                    ? CrossAxisAlignment.center
-                    : CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(title, style: elarniTitleStyle(context)),
-                        if (caption != null)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 2),
-                            child: Text(
-                              caption,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurfaceVariant,
-                              ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: elarniPageMaxWidth),
+                child: ListView(
+                  key: ValueKey(key),
+                  controller: controller,
+                  padding: EdgeInsets.all(narrowPage ? 16 : 24),
+                  children: [
+                    if (title != null)
+                      Row(
+                        // The action sits by the title, not by the caption under it.
+                        crossAxisAlignment: caption == null
+                            ? CrossAxisAlignment.center
+                            : CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(title, style: elarniTitleStyle(context)),
+                                if (caption != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 2),
+                                    child: Text(
+                                      caption,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: Theme.of(
+                                          context,
+                                        ).colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             ),
                           ),
-                      ],
-                    ),
-                  ),
-                  ?action,
-                ],
+                          ?action,
+                        ],
+                      ),
+                    if (title != null)
+                      SizedBox(height: caption == null ? 20 : 16),
+                    for (final child in children)
+                      if (child is Card)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: child,
+                        )
+                      else
+                        child,
+                  ],
+                ),
               ),
-              if (title != null) SizedBox(height: caption == null ? 20 : 16),
-              for (final child in children)
-                if (child is Card)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: child,
-                  )
-                else
-                  child,
-            ],
+            ),
           ),
-        ),
+          ?bottom,
+        ],
       ),
     );
+    // The per-app view pins its save bar under the list, and Network routes
+    // one for its flipped switches; the other Routing views have none.
+    Widget routingPage(
+      bool narrowPage,
+      Widget Function(Widget? perApp, Widget? saveBar) page,
+    ) {
+      // Lined up with the editor: the list's padding and the pane's.
+      final barPadding = EdgeInsets.symmetric(
+        horizontal: narrowPage ? 16 : 44,
+        vertical: 10,
+      );
+      return switch (_routingTab) {
+        1 => perAppRouting(pinnedLayout: page, pinnedBarPadding: barPadding),
+        2 when _routeChecks != null => page(
+          null,
+          PerAppSaveBar(
+            summary: _routeChecksSummary(),
+            cost: _state == TunnelState.connected
+                ? l10n.perAppSaveRestarts
+                : null,
+            enabled: !_busy,
+            pinned: true,
+            padding: barPadding,
+            onDiscard: () => _set(() => _routeChecks = null),
+            onSave: _saveRouteChecks,
+          ),
+        ),
+        _ => page(null, null),
+      };
+    }
+
     return ElarniShell(
       page: _page,
       onNavigate: (page) => unawaited(_navigate(page)),
@@ -2385,130 +2559,136 @@ class _ElarniHomeState extends State<ElarniHome> {
                           ),
                         ),
                       ),
-                    DesktopPage.routing => pageList(
-                      'routing-list',
-                      _routingTab == null ? l10n.routing : null,
-                      [
-                        if (_routingTab == null)
-                          Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              narrowPage ? 0 : 20,
-                              4,
-                              narrowPage ? 0 : 20,
-                              0,
-                            ),
-                            child: routingOverview(),
-                          )
-                        else if (!(_routingTab == 1 && _perAppSubView))
-                          Align(
-                            alignment: AlignmentDirectional.centerStart,
-                            child: Padding(
-                              padding: EdgeInsetsDirectional.only(
-                                start: narrowPage ? 0 : 12,
+                    DesktopPage.routing => routingPage(
+                      narrowPage,
+                      (perApp, saveBar) => pageList(
+                        'routing-list',
+                        _routingTab == null ? l10n.routing : null,
+                        [
+                          if (_routingTab == null)
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                narrowPage ? 0 : 20,
+                                4,
+                                narrowPage ? 0 : 20,
+                                0,
                               ),
-                              child: TextButton.icon(
-                                key: const Key('routing-back'),
-                                onPressed: () =>
-                                    unawaited(_openRoutingTab(null)),
-                                icon: const Icon(
-                                  CupertinoIcons.chevron_left,
-                                  size: 16,
+                              child: routingOverview(),
+                            )
+                          else if (!(_routingTab == 1 && _perAppSubView))
+                            Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Padding(
+                                padding: EdgeInsetsDirectional.only(
+                                  start: narrowPage ? 0 : 12,
                                 ),
-                                label: Text(l10n.backToRouting),
+                                child: TextButton.icon(
+                                  key: const Key('routing-back'),
+                                  onPressed: () =>
+                                      unawaited(_openRoutingTab(null)),
+                                  icon: const Icon(
+                                    CupertinoIcons.chevron_left,
+                                    size: 16,
+                                  ),
+                                  label: Text(l10n.backToRouting),
+                                ),
                               ),
                             ),
-                          ),
-                        if (_routingTab == 2)
-                          Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              narrowPage ? 0 : 20,
-                              8,
-                              narrowPage ? 0 : 20,
-                              0,
-                            ),
-                            child: networkRoutes(),
-                          )
-                        else if (_routingTab == 1)
-                          Padding(
-                            // The back link above comes and goes; the key
-                            // keeps the editor's state across that.
-                            key: const ValueKey('per-app-editor-pane'),
-                            padding: EdgeInsets.fromLTRB(
-                              narrowPage ? 0 : 20,
-                              _perAppSubView ? 0 : 8,
-                              narrowPage ? 0 : 20,
-                              0,
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                // Defaults shown before a load name no mode.
-                                if (!_perAppSubView &&
-                                    _settingsLoaded &&
-                                    !_settings.xrayTunEnabled) ...[
-                                  Builder(
-                                    builder: (context) {
-                                      final warnTone = statusToneColors(
-                                        context,
-                                        StatusTone.warning,
-                                      );
-                                      return Container(
-                                        width: double.infinity,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 10,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: warnTone.$2,
-                                          borderRadius: BorderRadius.circular(
-                                            10,
+                          if (_routingTab == 2)
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                narrowPage ? 0 : 20,
+                                8,
+                                narrowPage ? 0 : 20,
+                                0,
+                              ),
+                              child: networkRoutes(),
+                            )
+                          else if (_routingTab == 1)
+                            Padding(
+                              // The back link above comes and goes; the key
+                              // keeps the editor's state across that.
+                              key: const ValueKey('per-app-editor-pane'),
+                              padding: EdgeInsets.fromLTRB(
+                                narrowPage ? 0 : 20,
+                                _perAppSubView ? 0 : 8,
+                                narrowPage ? 0 : 20,
+                                0,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  // Defaults shown before a load name no mode.
+                                  if (!_perAppSubView &&
+                                      _settingsLoaded &&
+                                      !_settings.xrayTunEnabled) ...[
+                                    Builder(
+                                      builder: (context) {
+                                        final warnTone = statusToneColors(
+                                          context,
+                                          StatusTone.warning,
+                                        );
+                                        return Container(
+                                          width: double.infinity,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 10,
                                           ),
-                                        ),
-                                        child: Text(
-                                          // macOS has no connection mode, only the
-                                          // Xray TUN switch.
-                                          widget.desktopCore
-                                              ? l10n.perAppNeedsVpnMode(
-                                                  l10n.systemWideVpn,
-                                                )
-                                              : l10n.perAppNeedsXrayTun,
-                                          key: const Key(
-                                            'per-app-needs-vpn-mode',
+                                          decoration: BoxDecoration(
+                                            color: warnTone.$2,
+                                            borderRadius: BorderRadius.circular(
+                                              10,
+                                            ),
                                           ),
-                                          style: TextStyle(
-                                            color: warnTone.$1,
-                                            fontSize: 13,
+                                          child: Text(
+                                            // macOS has no connection mode, only the
+                                            // Xray TUN switch.
+                                            widget.desktopCore
+                                                ? l10n.perAppNeedsVpnMode(
+                                                    l10n.systemWideVpn,
+                                                  )
+                                                : l10n.perAppNeedsXrayTun,
+                                            key: const Key(
+                                              'per-app-needs-vpn-mode',
+                                            ),
+                                            style: TextStyle(
+                                              color: warnTone.$1,
+                                              fontSize: 13,
+                                            ),
                                           ),
-                                        ),
-                                      );
-                                    },
-                                  ),
-                                  const SizedBox(height: 16),
+                                        );
+                                      },
+                                    ),
+                                    const SizedBox(height: 16),
+                                  ],
+                                  ?perApp,
                                 ],
-                                perAppRouting(),
-                              ],
+                              ),
                             ),
-                          ),
-                      ],
-                      narrowPage: narrowPage,
-                      controller: _routingScroll,
-                      // The path lists the profiles, as Subscriptions does.
-                      caption:
-                          _routingTab == null && _routing.profiles.isNotEmpty
-                          ? l10n.routingProfilesCount(
-                              _routing.profiles.length,
-                              _routing.profiles
-                                  .where((profile) => profile.enabled)
-                                  .length,
-                            )
-                          : null,
-                      action: _routingTab == null
-                          ? IconButton(
-                              tooltip: l10n.refreshProfiles,
-                              onPressed: _busy ? null : _refreshRouting,
-                              icon: const Icon(CupertinoIcons.arrow_clockwise),
-                            )
-                          : null,
+                        ],
+                        narrowPage: narrowPage,
+                        controller: _routingScroll,
+                        // The path lists the profiles, as Subscriptions does.
+                        caption:
+                            _routingTab == null && _routing.profiles.isNotEmpty
+                            ? l10n.routingProfilesCount(
+                                _routing.profiles.length,
+                                _routing.profiles
+                                    .where((profile) => profile.enabled)
+                                    .length,
+                              )
+                            : null,
+                        action: _routingTab == null
+                            ? IconButton(
+                                tooltip: l10n.refreshProfiles,
+                                onPressed: _busy ? null : _refreshRouting,
+                                icon: const Icon(
+                                  CupertinoIcons.arrow_clockwise,
+                                ),
+                              )
+                            : null,
+                        bottom: saveBar,
+                      ),
                     ),
                     DesktopPage.subscriptions => pageList(
                       'subscriptions-list',
@@ -2519,6 +2699,30 @@ class _ElarniHomeState extends State<ElarniHome> {
                           Text(l10n.noSubscriptionsYet),
                           const SizedBox(height: 8),
                           Text(l10n.addSubscriptionToStart),
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: OutlinedButton.icon(
+                              key: const Key('subscriptions-enter-url'),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _importProfiles('url'),
+                              icon: const Icon(CupertinoIcons.link, size: 18),
+                              label: Text(l10n.enterSubscriptionUrl),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: OutlinedButton.icon(
+                              key: const Key('subscriptions-new-server'),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _importProfiles('server'),
+                              icon: const Icon(CupertinoIcons.add, size: 18),
+                              label: Text(l10n.newServer),
+                            ),
+                          ),
                         ],
                         // Built only here: the table parses every server name.
                         if (_shownGroup case final group?)

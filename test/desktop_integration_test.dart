@@ -154,10 +154,14 @@ void main() {
         await tester.tap(find.byKey(const Key('nav-settings')));
         await tester.pumpAndSettle();
         await selectCategory(tester, SettingsCategory.connection);
-        await reveal(tester, find.text('Kill switch'));
-        await tester.tap(find.text('Kill switch'));
+        // macOS has no guard of its own: its Strict level is Include all
+        // networks.
+        final killSwitch = windows
+            ? find.text('Kill switch')
+            : find.byKey(const Key('kill-switch-level:strict'));
+        await reveal(tester, killSwitch);
+        await tester.tap(killSwitch);
         await tester.pumpAndSettle();
-        // macOS has no guard of its own: the switch is Include all networks.
         expect(control.settings.blockWithoutVPN, windows);
         expect(control.settings.includeAllNetworks, !windows);
         if (!windows) {
@@ -186,6 +190,41 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       },
     );
+
+  // Standard keeps the tunnel's routes, not every connection: its banner
+  // says only that much. Off blocks nothing.
+  for (final (level, banner) in [
+    (
+      KillSwitchLevel.standard,
+      "Traffic the tunnel's routes cover is blocked until you reconnect",
+    ),
+    (KillSwitchLevel.off, null),
+  ])
+    testWidgets('a failed macOS connection at ${level.name} says what it blocks', (
+      tester,
+    ) async {
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => call.method == 'getPreferences' ? '{}' : null,
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.binding.setSurfaceSize(const Size(1200, 2800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final control = FakeTunnelControl()
+        ..phase = 'failed'
+        ..settings = const TunnelSettings().withKillSwitchLevel(level);
+      await tester.pumpWidget(ElarniApp(tunnelControl: control));
+      await tester.pumpAndSettle();
+      expect(find.text('Traffic blocked until you reconnect'), findsNothing);
+      expect(
+        find.text(
+          "Traffic the tunnel's routes cover is blocked until you reconnect",
+        ),
+        banner == null ? findsNothing : findsOneWidget,
+      );
+      expect(find.text('Lift block'), banner == null ? findsNothing : findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
 
   testWidgets(
     'the local proxy login shows and copies, and dropping it needs a warning',

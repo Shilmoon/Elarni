@@ -625,3 +625,30 @@ func TestUplinkConnOverTCPIsOnePlainConnection(t *testing.T) {
 		t.Fatalf("the question did not pass as it was: %v", err)
 	}
 }
+
+func TestScopedSystemDNSDoesNotUseCachedScopesOrStub(t *testing.T) {
+	f := newLookupFixture(t)
+	f.lookups.directScopes = func(context.Context) ([]resolvedScope, bool) { return f.lookups.routes.read() }
+	if _, err := f.ask(t, "127.0.0.53:53", 1, "intranet.example."); err != nil {
+		t.Fatal(err)
+	}
+	f.known = false
+	if _, err := f.ask(t, "127.0.0.53:53", 2, "intranet.example."); err == nil || len(f.dialed) != 0 {
+		t.Fatalf("stale resolver or stub: %v, %v", err, f.dialed)
+	}
+}
+
+func TestScopedSystemDNSSelectsTheCurrentScopeEvenWithoutAStub(t *testing.T) {
+	f := newLookupFixture(t)
+	f.lookups.directScopes = func(context.Context) ([]resolvedScope, bool) { return f.lookups.routes.read() }
+	if host, err := f.ask(t, "192.0.2.1:53", 1, "git.corp.internal."); err != nil || host != 2 || !slices.Equal(f.dialed, []string{"10.77.0.53:53"}) {
+		t.Errorf("wrong scope: %v, %v, %v", host, err, f.dialed)
+	}
+	if len(f.lookups.answers) != 0 {
+		t.Error("stored a scoped reply in the bootstrap cache")
+	}
+	f.known = false
+	if _, err := f.ask(t, "192.0.2.1:53", 2, "git.corp.internal."); err == nil || len(f.dialed) != 0 {
+		t.Fatalf("used a nameserver without scope information: %v, %v", err, f.dialed)
+	}
+}

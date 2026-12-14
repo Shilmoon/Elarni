@@ -38,8 +38,8 @@ NetworkRoutes? _routesFromPayload(Map<String, Object?> payload) {
 void main() {
   final fixture = RoutingExplainFixture.shared;
 
-  test('all 50 golden fixture cases decode cleanly and replay via FakeTunnelControl', () async {
-    expect(fixture.cases.length, 50);
+  test('all 55 golden fixture cases decode cleanly and replay via FakeTunnelControl', () async {
+    expect(fixture.cases.length, 55);
     final control = FakeTunnelControl();
     final counts = <String, int>{};
     final describeForms = <RuleMeaningForm>{};
@@ -91,14 +91,14 @@ void main() {
     }
 
     expect(counts, {
-      'routingOverview': 6,
-      'routingCheck': 14,
+      'routingOverview': 7,
+      'routingCheck': 18,
       'routingLists': 2,
       'routingDescribe': 23,
       'routingEntries': 5,
     });
     expect(describeForms, RuleMeaningForm.values.toSet());
-    expect(control.explainCalls.length, 50);
+    expect(control.explainCalls.length, 55);
   });
 
   test('RuleView.plain, RuleMeaning extFile kind, overlaps, lists, and entries decode verbatim', () {
@@ -110,10 +110,42 @@ void main() {
     expect(roscom.domainStrategy, DomainStrategy.asIs);
     expect(roscom.networkNote, DomainStrategy.asIs);
     expect(roscom.dns.fakeDns, isTrue);
-    expect(roscom.dns.hosts.single, (name: 'lkfl2.nalog.ru', address: '198.51.100.5'));
-    expect(roscom.dns.resolvers.first.role, ResolverRole.remote);
+    expect(roscom.dns.hosts.single, (name: 'lkfl2.nalog.ru', address: '198.51.100.5', wildcard: false));
     expect(roscom.dns.resolvers.first.type, DnsType.doH);
-    expect(roscom.dns.second!.answers, SecondAnswers.fallback);
+    expect(roscom.dns.resolvers.map((r) => r.answers), [ResolverAnswers.all, ResolverAnswers.all]);
+    expect(roscom.dns.system, isNull);
+
+    // Resolvers in order, each with the names it is asked for; System DNS;
+    // fixed addresses with "*." names.
+    final lookups = RoutingOverviewData.fromMap(
+      responseOf('overview: ordered dns lookups, system dns and wildcard hosts'),
+    );
+    expect(lookups.dns.resolvers.map((r) => (r.host, r.answers)), [
+      ('resolver.example', ResolverAnswers.all),
+      ('198.51.100.53', ResolverAnswers.sites),
+      ('203.0.113.53', ResolverAnswers.all),
+    ]);
+    expect(lookups.dns.resolvers[1].sites.single.text, 'domain:corp.example');
+    expect(lookups.dns.resolvers[1].lists, ['https://lists.example/corp.txt']);
+    expect(lookups.dns.system, ['*.corp.lan', 'nas.home.arpa']);
+    expect(
+      lookups.dns.hosts.where((host) => host.wildcard).map((host) => host.name),
+      ['*.dev.internal.lan', '*.internal.lan'],
+    );
+    DnsCheckView dnsOf(String name) => RoutingCheckData.fromMap(responseOf(name)).dns!;
+    expect(
+      dnsOf('check: dns exact fixed address beats wildcards').fixed,
+      (name: 'db.internal.lan', address: '192.0.2.10', wildcard: false),
+    );
+    expect(dnsOf('check: dns longest wildcard answers').fixed?.name, '*.dev.internal.lan');
+    final system = dnsOf('check: dns system first, then the resolvers');
+    expect((system.system, system.fixed, system.uncertain), ('*.corp.lan', null, true));
+    expect(system.resolvers, [0, 2]);
+    expect(dnsOf('check: dns scoped resolver answers its sites alone').resolvers, [1]);
+    expect(
+      RoutingCheckData.fromMap(responseOf('check: roscom invalid target')).dns,
+      isNull,
+    );
     final direct = roscom.groups[1].rules;
     expect(direct.firstWhere((r) => r.text == 'lkfl2.nalog.ru').plain, isTrue);
     expect(direct.firstWhere((r) => r.text == 'domain:ru').plain, isFalse);
@@ -491,7 +523,7 @@ void main() {
           ]),
         ],
         managed: [], proxyFallback: true, domainStrategy: DomainStrategy.asIs, networkNote: null,
-        dns: DnsView(resolvers: [], second: null, hosts: [], fakeDns: false), overlaps: null,
+        dns: DnsView(resolvers: [], hosts: [], fakeDns: false), overlaps: null,
       );
       expect(overviewRuleLabel(overview, 'geoip:!ru', action: RuleAction.direct, field: RuleField.ips), 'Not Russia');
       expect(overviewRuleLabel(overview, 'geoip:!ru', action: RuleAction.direct, field: RuleField.sites), 'Russia');

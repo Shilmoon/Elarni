@@ -401,6 +401,7 @@ extension _ProxyRuntime on DesktopProxy {
     if (_missingGeofiles(catalog) != null) throw desktopError('assets_missing');
     _state = 'connecting';
     _coreStatus = null;
+    _systemDnsUnavailable = null;
     _coreRuns(catalog, null);
     final ready = prepared ?? await _prepareTunnel(catalog);
     _checkGeneration(generation);
@@ -709,6 +710,7 @@ extension _ProxyRuntime on DesktopProxy {
         // reused session process carries it.
         _pathCore = null;
         _pathGeneration = null;
+        _systemDnsUnavailable = null;
       }
       if (session) {
         // A session whose output ended answers nothing more; its exit clears it.
@@ -879,6 +881,7 @@ extension _ProxyRuntime on DesktopProxy {
                 event != 'connections' &&
                 event != 'failover' &&
                 event != 'path' &&
+                event != 'systemDNS' &&
                 event != 'stopped' &&
                 session) {
               final pending = _vpnReply;
@@ -914,6 +917,13 @@ extension _ProxyRuntime on DesktopProxy {
               if (generation is! int) throw const FormatException();
               if (_metricsProcess == process)
                 _corePathReported(process, generation);
+            } else if (event == 'systemDNS' && value['data'] is Map) {
+              final unavailable = catalogMap(value['data'])['unavailable'];
+              if (unavailable is! String) throw const FormatException();
+              if (_metricsProcess == process)
+                _systemDnsUnavailable = unavailable.isEmpty
+                    ? null
+                    : unavailable;
             } else {
               if (event != 'metrics' || value['data'] is! Map)
                 throw const FormatException();
@@ -1170,6 +1180,7 @@ extension _ProxyRuntime on DesktopProxy {
     if (_process == launch) _process = null;
     _metricsProcess = null;
     _coreStatus = null;
+    _systemDnsUnavailable = null;
     _connections.clear();
   }().whenComplete(() => _stopping = null);
 

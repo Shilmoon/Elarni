@@ -2390,6 +2390,10 @@ fn provider_keys_xray_reads_differently_are_rejected() {
     for profile in [
         json!({"outbounds": [reverse]}),
         json!({"outbounds": [folded_settings]}),
+        json!({"outbounds": [node("default", "one.example.com")], "dns": {
+            "servers": ["192.0.2.53"],
+            "SystemLookup": {"domains": ["printer.example"]}
+        }}),
         json!({"outbounds": [node("default", "one.example.com")], "routing": {
             "rules": [{"outboundTag": "default", "domain": ["example.com"]}],
             "rule\u{17F}": [{"inboundTag": ["r"], "outboundTag": "default"}]}}),
@@ -6675,4 +6679,175 @@ fn r2_2_15_ipv6_doh_bootstrap_strips_brackets() {
         .find(|ob| ob["tag"] == "elarni-dns-bootstrap-0")
         .expect("missing IPv6 DoH bootstrap outbound");
     assert_eq!(bootstrap_ob["settings"]["redirect"], "[2001:db8::2]:443");
+}
+
+// Settings > DNS's Custom choice replaces the resolvers alone, app-wide and only while chosen: a
+// full server configuration's own DNS and a routing profile's give way to it, the profile's rules
+// and hosts stay, and a saved Custom draft changes nothing under another choice.
+#[test]
+fn custom_dns_replaces_only_the_resolvers_while_chosen() {
+    let custom = json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "9.9.9.9", "DomesticDNSType": "DoU",
+        "DomesticDNSIP": "77.88.8.8", "DnsHosts": {"nas.home": "192.0.2.10"}});
+    let runtime = |mode: &str, custom: Option<Value>| -> RuntimeOptions {
+        serde_json::from_value(json!({"profileDnsMode": mode, "customDns": custom})).unwrap()
+    };
+    let routes: RouteModel = serde_json::from_value(json!({
+        "rules": [{"action": "direct", "domains": ["domain:example.cn"], "ips": []}],
+        "dnsServers": ["192.0.2.53"], "staticHosts": {"router.lan": ["192.0.2.1"]}}))
+    .unwrap();
+    let profile = json!({"dns": {"servers": ["203.0.113.53"]},
+        "outbounds": [node("proxy", "edge.example.com"), {"tag": "direct", "protocol": "freedom", "settings": {}}]});
+    let compile_with = |runtime: &RuntimeOptions, routes: Option<&RouteModel>| -> Value {
+        let result = compile_profile(
+            profile.clone(),
+            routes,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            runtime,
+            None,
+        )
+        .unwrap();
+        serde_json::from_slice(&result.config).unwrap()
+    };
+    for routes in [None, Some(&routes)] {
+        let config = compile_with(&runtime("custom", Some(custom.clone())), routes);
+        let servers = config["dns"]["servers"].to_string();
+        assert!(
+            servers.contains("9.9.9.9") && servers.contains("77.88.8.8"),
+            "{servers}"
+        );
+        assert!(
+            !servers.contains("203.0.113.53") && !servers.contains("192.0.2.53"),
+            "{servers}"
+        );
+        assert_eq!(
+            config["dns"]["hosts"]["nas.home"],
+            json!(["192.0.2.10"]),
+            "{}",
+            config["dns"]
+        );
+        if routes.is_some() {
+            assert_eq!(
+                config["dns"]["hosts"]["router.lan"],
+                json!(["192.0.2.1"]),
+                "{}",
+                config["dns"]
+            );
+            let rules = config["routing"]["rules"].to_string();
+            assert!(rules.contains("domain:example.cn"), "{rules}");
+        }
+        // Kept as a draft under another choice, it changes nothing.
+        for mode in ["inherit", "routing", "default"] {
+            let other = compile_with(&runtime(mode, Some(custom.clone())), routes);
+            let plain = compile_with(&runtime(mode, None), routes);
+            assert_eq!(other["dns"], plain["dns"], "{mode}");
+            assert!(!other["dns"].to_string().contains("9.9.9.9"), "{mode}");
+        }
+    }
+    // Custom without resolvers is the app's default, as Default is.
+    assert_eq!(
+        compile_with(&runtime("custom", None), None)["dns"],
+        compile_with(&runtime("default", None), None)["dns"]
+    );
+    // Invalid resolvers are refused, never compiled.
+    let invalid =
+        json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "not a url", "RemoteDNSIP": "9.9.9.9"});
+    assert!(
+        compile_profile(
+            profile.clone(),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &runtime("custom", Some(invalid)),
+            None
+        )
+        .is_err()
+    );
+}
+
+// A server link takes Custom DNS as a full configuration does.
+// Custom DNS takes a profile's ordered lookups too (the DNS tab writes DnsLookups past a remote
+// and a domestic resolver): its resolvers in their order and its System DNS names.
+#[test]
+fn custom_dns_keeps_ordered_lookups() {
+    let custom = json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "9.9.9.9", "DomesticDNSType": "DoU",
+        "DomesticDNSIP": "192.0.2.53", "DomesticDNSDomains": [],
+        "DnsLookups": {"Version": 1, "Resolvers": [
+            {"Type": "DoU", "IP": "192.0.2.53", "Domains": ["full:nas.example"]},
+            {"Type": "DoU", "IP": "9.9.9.9"},
+            {"Type": "DoU", "IP": "149.112.112.112"}],
+            "SystemDomains": ["*.internal.lan"]}});
+    let runtime: RuntimeOptions =
+        serde_json::from_value(json!({"profileDnsMode": "custom", "customDns": custom})).unwrap();
+    let profile = json!({"outbounds": [node("proxy", "edge.example.com"),
+        {"tag": "direct", "protocol": "freedom", "settings": {}}]});
+    let result = compile_profile(
+        profile,
+        None,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    let config: Value = serde_json::from_slice(&result.config).unwrap();
+    let servers = config["dns"]["servers"].to_string();
+    let at = |ip: &str| {
+        servers
+            .find(ip)
+            .unwrap_or_else(|| panic!("{ip} missing: {servers}"))
+    };
+    assert!(
+        at("192.0.2.53") < at("9.9.9.9") && at("9.9.9.9") < at("149.112.112.112"),
+        "{servers}"
+    );
+    assert_eq!(
+        config["dns"]["systemLookup"],
+        json!({"domains": ["*.internal.lan"]})
+    );
+}
+
+#[test]
+fn custom_dns_applies_to_a_server_link() {
+    let mut request = crate::tests::compile_request_for_tests();
+    request.runtime = serde_json::from_value(json!({"profileDnsMode": "custom",
+        "customDns": {"RemoteDNSType": "DoU", "RemoteDNSIP": "9.9.9.9", "DomesticDNSType": "DoU", "DomesticDNSIP": "9.9.9.9"}}))
+    .unwrap();
+    let config: Value =
+        serde_json::from_slice(&crate::compiler::compile_xray_config(&request).unwrap()).unwrap();
+    let servers = config["dns"]["servers"].to_string();
+    assert!(
+        servers.contains("9.9.9.9") && !servers.contains("192.0.2.53"),
+        "{servers}"
+    );
+    request.runtime.profile_dns_mode = crate::model::ProfileDnsMode::Inherit;
+    let config: Value =
+        serde_json::from_slice(&crate::compiler::compile_xray_config(&request).unwrap()).unwrap();
+    assert_eq!(config["dns"]["servers"], json!(["192.0.2.53"]));
+}
+
+#[test]
+fn wildcard_host_keys_participate_in_the_pattern_view() {
+    assert!(crate::profile::exact_host_key("*.lan").is_none());
+    assert!(crate::profile::exact_host_key("full:*.lan").is_none());
+}
+
+#[test]
+fn wildcard_view_keeps_canonical_exact_targets_distinct() {
+    for suffix in ["example", "123"] {
+        let host = format!("edge.{suffix}");
+        let endpoints =
+            crate::profile::profile_endpoints(&json!({"outbounds":[node("proxy",&host)]})).unwrap();
+        let view = |ip: &str| {
+            crate::profile::outbound_dns_view(
+                &endpoints,
+                0,
+                &json!({format!("*.{suffix}"):"127.0.0.1",format!("{host}."):ip}),
+            )
+        };
+        assert_ne!(view("127.0.0.2"), view("127.0.0.3"));
+    }
 }

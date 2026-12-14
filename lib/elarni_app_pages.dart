@@ -932,7 +932,9 @@ extension _HomePages on _ElarniHomeState {
       child: Stack(
         children: [
           ModalBarrier(
-            color: Colors.black.withValues(alpha: dark ? .38 : .18),
+            color: ElarniPalette.shadow
+                .of(Theme.of(context).brightness)
+                .withValues(alpha: dark ? .38 : .18),
             semanticsLabel: l10n.close,
             onDismiss: _closeSubscriptionDetails,
           ),
@@ -956,9 +958,9 @@ extension _HomePages on _ElarniHomeState {
                     decoration: BoxDecoration(
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.black.withValues(
-                            alpha: dark ? .35 : .12,
-                          ),
+                          color: ElarniPalette.shadow
+                              .of(Theme.of(context).brightness)
+                              .withValues(alpha: dark ? .35 : .12),
                           blurRadius: 24,
                         ),
                       ],
@@ -1278,7 +1280,12 @@ extension _HomePages on _ElarniHomeState {
     if (_blockingWithoutVPN)
       _homeNotice(
         context,
-        title: l10n.trafficBlockedUntilReconnect,
+        // Standard keeps the tunnel's routes, not every connection.
+        title:
+            !widget.desktopCore &&
+                _settings.killSwitchLevel == KillSwitchLevel.standard
+            ? l10n.trafficInRoutesBlockedUntilReconnect
+            : l10n.trafficBlockedUntilReconnect,
         body: l10n.connectionStoppedUnexpectedlyShort,
         severe: true,
         actions: [
@@ -1602,7 +1609,9 @@ extension _HomePages on _ElarniHomeState {
               child: Icon(
                 CupertinoIcons.antenna_radiowaves_left_right,
                 size: iconSize,
-                color: const Color(0xff24b83e),
+                color: ElarniPalette.connected.of(
+                  Theme.of(context).brightness,
+                ),
               ),
             ),
           ),
@@ -1818,7 +1827,7 @@ extension _HomePages on _ElarniHomeState {
         padding: const EdgeInsets.symmetric(horizontal: 10),
         child: Material(
           color: node.selected
-              ? scheme.primary.withValues(alpha: .14)
+              ? elarniSelectedColors(context).fill
               : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
           child: GestureDetector(
@@ -2201,6 +2210,8 @@ extension _HomePages on _ElarniHomeState {
               runSpacing: 8,
               children: [
                 for (final (source, label, icon) in [
+                  ('url', l10n.enterSubscriptionUrl, CupertinoIcons.link),
+                  ('server', l10n.newServer, CupertinoIcons.add),
                   (
                     'clipboard',
                     l10n.importFromClipboard,
@@ -2934,7 +2945,7 @@ extension _HomePages on _ElarniHomeState {
           key: const Key('subscription-favorites'),
           style: OutlinedButton.styleFrom(
             backgroundColor: _subscriptionFavorites
-                ? scheme.primary.withValues(alpha: .14)
+                ? elarniSelectedColors(context).fill
                 : null,
           ),
           onPressed: noServers
@@ -3153,7 +3164,20 @@ extension _HomePages on _ElarniHomeState {
                   l10n.routingProfile,
                   style: TextStyle(color: scheme.onSurfaceVariant),
                 );
-                final picker = ElarniSelect<String>(
+                // Nothing to choose yet: New profile makes the first one.
+                final picker = _routing.profiles.isEmpty
+                    ? Align(
+                        alignment: AlignmentDirectional.centerEnd,
+                        child: OutlinedButton.icon(
+                          key: ValueKey('subscription-new-routing:${group.id}'),
+                          onPressed: _busy
+                              ? null
+                              : () => unawaited(_editStructuredRouting(null)),
+                          icon: const Icon(CupertinoIcons.add, size: 16),
+                          label: Text(l10n.newRoutingProfile),
+                        ),
+                      )
+                    : ElarniSelect<String>(
                   key: ValueKey('subscription-routing:${group.id}'),
                   value: _routing.assignments[group.id] ?? '',
                   isExpanded: true,
@@ -3363,6 +3387,16 @@ extension _HomePages on _ElarniHomeState {
                   style: Theme.of(context).textTheme.titleLarge,
                 ),
               ),
+              // The Subscriptions page's button, where the servers are used.
+              if (_subscriptions.subscriptions.any((group) => !group.isLocal))
+                IconButton(
+                  key: const Key('home-refresh-all-subscriptions'),
+                  tooltip: l10n.refreshAllSubscriptions,
+                  onPressed: _busy || _refreshingAll
+                      ? null
+                      : _refreshAllSubscriptions,
+                  icon: const Icon(CupertinoIcons.arrow_clockwise, size: 20),
+                ),
               if (widget.desktop.available) _serverSortMenu(enabled: !empty),
               _serverLocationMenu(enabled: !empty),
             ],

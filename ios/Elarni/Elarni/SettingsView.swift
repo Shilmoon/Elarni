@@ -57,6 +57,41 @@ struct LicensesView: View {
   }
 }
 
+/// A settings page's saves in the command queue: what each of them leaves the page as, in their order. What is
+/// changed on the page is compared with the last of these, not with what is saved by then: a save carries what was
+/// changed since the one ahead of it, so a level picked back during its own save is a change.
+struct QueuedSaves<Draft> {
+  var pages: [Draft]
+  /// Set when the save ahead of the one at the head was skipped: what that one was built over. The one at the head
+  /// is built over it too, so it carries the skipped changes.
+  var skipped: Draft?
+  /// The page once all of them are through.
+  var page: Draft { pages[pages.count - 1] }
+  /// A save joins the queue; it leaves the page as `page`.
+  static func add(_ page: Draft, to queued: Binding<QueuedSaves?>) {
+    var next = queued.wrappedValue ?? QueuedSaves(pages: [])
+    next.pages.append(page)
+    queued.wrappedValue = next
+  }
+  /// The save at the head has ended; `rest` puts right what the ones behind it leave the page as. `skipped`: it
+  /// saved nothing, and was built over this.
+  static func end(_ queued: Binding<QueuedSaves?>, rest: (Draft) -> Draft = { $0 }, skipped: Draft? = nil) {
+    let pages = (queued.wrappedValue?.pages.dropFirst() ?? []).map(rest)
+    queued.wrappedValue = pages.isEmpty ? nil : QueuedSaves(pages: pages, skipped: skipped)
+  }
+  /// The save at the head was refused and leaves the queue. Returns `draft` with its switches put back as `base`
+  /// has them, except those a save behind it carries again and those flipped since. `undo(page, sent, base)` puts
+  /// the switches of `page` that are as in `sent` back to `base`.
+  static func refuse(_ queued: Binding<QueuedSaves?>, base: Draft, draft: Draft, undo: (Draft, Draft, Draft) -> Draft) -> Draft {
+    guard let pages = queued.wrappedValue?.pages, var old = pages.first else { return draft }
+    var new = undo(old, old, base), rest: [Draft] = []
+    // A save behind it carries what differs from the save ahead of it: that stays, over the page without the refused one.
+    for page in pages.dropFirst() { new = undo(page, old, new); old = page; rest.append(new) }
+    queued.wrappedValue = rest.isEmpty ? nil : QueuedSaves(pages: rest)
+    return undo(draft, old, new)
+  }
+}
+
 struct PreferencesEditor: View {
   enum Kind: String { case general = "General", appearance = "Appearance", tests = "Server tests" }
   let kind: Kind
@@ -66,17 +101,68 @@ struct PreferencesEditor: View {
   @State private var value: IOSPreferences
   // What the draft started from: a save sends only what was changed here, so a server order chosen on Home since stays.
   @State private var base: IOSPreferences
+  @State private var queued: QueuedSaves<IOSPreferences>?
   init(kind: Kind, initial: IOSPreferences, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
-  private var dirty: Bool { updatedPreferences != model.preferences }
+  private var dirty: Bool { Self.dirty(model, kind: kind, value: value, base: base, queued: queued) }
+  /// Whether the page has changes that are neither saved nor on their way.
+  static func dirty(_ model: IOSAppModel, kind: Kind, value: IOSPreferences, base: IOSPreferences, queued: QueuedSaves<IOSPreferences>?) -> Bool {
+    guard let page = queued?.page else { return merge(kind: kind, saved: model.preferences, draft: value, base: base) != model.preferences }
+    return merge(kind: kind, saved: page, draft: value, base: page) != page
+  }
+  /// The page once `next` is saved: what was changed on it since the save was asked for, or is not saved, stays; the
+  /// rest shows what is saved.
+  static func rebased(_ page: IOSPreferences, kind: Kind, next: IOSPreferences, sent: IOSPreferences, base: IOSPreferences) -> IOSPreferences {
+    merge(kind: kind, saved: merge(kind: kind, saved: next, draft: page, base: sent, saving: false), draft: page, base: base, saving: false)
+  }
+  /// The page with a refused Favorites first put back as `base` has it, unless it was flipped again since.
+  static func revertSwitch(_ page: IOSPreferences, sent: IOSPreferences, base: IOSPreferences) -> IOSPreferences {
+    var page = page
+    if page.favoritesFirst == sent.favoritesFirst { page.favoritesFirst = base.favoritesFirst }
+    return page
+  }
   private var valid: Bool { (try? model.validatePreferences(updatedPreferences)) != nil }
   private func save(leaving: Bool) {
-    let next = updatedPreferences, sent = value
-    model.launchShown {
+    Self.save(model, kind: kind, value: $value, base: $base, queued: $queued, leaving: leaving) { if !inline && !leaving { dismiss() } }
+  }
+  /// Saves the page: what was changed here over the preferences saved when this save's turn in the command queue
+  /// comes, so a pin or a list order saved while it waited stays. A refused save of a page being left puts its
+  /// switch back: nobody sees it refused, and the switch would save itself again on return.
+  static func save(_ model: IOSAppModel, kind: Kind, value: Binding<IOSPreferences>, base: Binding<IOSPreferences>,
+                   queued: Binding<QueuedSaves<IOSPreferences>?>, leaving: Bool, done: @escaping @MainActor () -> Void = {}) {
+    let sent = value.wrappedValue, from = queued.wrappedValue?.page ?? base.wrappedValue
+    QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from), to: queued)
+    model.launchShown({
+      let next = merge(kind: kind, saved: model.preferences, draft: sent, base: from)
       try model.savePreferences(next)
-      if value == sent { value = next }
-      base = next
-      if !inline && !leaving { dismiss() }
-    }
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
+      done()
+    }, failed: {
+      let reverted = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue, undo: revertSwitch)
+      if leaving { value.wrappedValue = reverted }
+    })
+  }
+  /// `next` is saved: the draft, the base and the saves behind this one show it, apart from what `rebased` keeps.
+  static func saved(_ next: IOSPreferences, kind: Kind, sent: IOSPreferences, value: Binding<IOSPreferences>, base: Binding<IOSPreferences>,
+                    queued: Binding<QueuedSaves<IOSPreferences>?>) {
+    let was = base.wrappedValue, rebase = { rebased($0, kind: kind, next: next, sent: sent, base: was) }
+    value.wrappedValue = rebase(value.wrappedValue); base.wrappedValue = next
+    QueuedSaves.end(queued, rest: rebase)
+  }
+  /// The Favorites-first switch, once it has been left alone for the pause.
+  static func saveSwitch(_ model: IOSAppModel, kind: Kind, value: Binding<IOSPreferences>, base: Binding<IOSPreferences>,
+                         queued: Binding<QueuedSaves<IOSPreferences>?>) {
+    let sent = value.wrappedValue
+    var page = queued.wrappedValue?.page ?? base.wrappedValue
+    guard kind == .general, sent.favoritesFirst != page.favoritesFirst else { return }
+    page.favoritesFirst = sent.favoritesFirst
+    QueuedSaves.add(page, to: queued)
+    model.launchShown({
+      var next = model.preferences; next.favoritesFirst = sent.favoritesFirst
+      try model.savePreferences(next)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued)
+    }, failed: {
+      value.wrappedValue = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue, undo: revertSwitch)
+    })
   }
   var body: some View {
     AppForm {
@@ -93,8 +179,7 @@ struct PreferencesEditor: View {
             }
           }
           Toggle(isOn: Binding(get: { model.settings.connectOnUntrustedWiFi == true }, set: { enabled in
-            var next = model.settings; next.connectOnUntrustedWiFi = enabled
-            model.launchShown { try await model.saveSettings(next) }
+            model.launchShown { try await model.saveSettings { $0.connectOnUntrustedWiFi = enabled } }
           })) {
             VStack(alignment: .leading, spacing: 2) {
               Text("Connect on untrusted Wi-Fi")
@@ -150,17 +235,15 @@ struct PreferencesEditor: View {
       }
       if dirty && !valid { InvalidDraftNote() }
     }.draftPage(LocalizedStringKey(kind.rawValue), dirty: dirty, valid: valid, cancel: { value = model.preferences; base = value; dismiss() }, save: save)
-    // Back on this page with nothing pending: show what is saved now.
-    .onAppear { if !dirty { value = model.preferences; base = value } }
+    // Back on this page with nothing pending or on its way: show what is saved now.
+    .onAppear { if queued == nil, !dirty { value = model.preferences; base = value } }
     // The switch saves itself once it has been left alone for the pause.
     .task(id: value.favoritesFirst) {
-      guard kind == .general, value.favoritesFirst != base.favoritesFirst else { return }
+      guard kind == .general, value.favoritesFirst != (queued?.page ?? base).favoritesFirst else { return }
       model.saveStatus = .saving
       try? await Task.sleep(for: autoApplyDelay)
       guard !Task.isCancelled else { return }
-      var next = model.preferences; next.favoritesFirst = value.favoritesFirst
-      let sent = value.favoritesFirst
-      model.launchShown({ try model.savePreferences(next); base.favoritesFirst = sent }, failed: { value.favoritesFirst = base.favoritesFirst })
+      Self.saveSwitch(model, kind: kind, value: $value, base: $base, queued: $queued)
     }
   }
   private var updatedPreferences: IOSPreferences {
@@ -181,12 +264,13 @@ struct PreferencesEditor: View {
 
   /// The saved preferences with the fields edited on this page carried over.
   /// When Server tests switches away from Proxy, invalid hidden HTTP fields keep their saved valid values
-  /// so leaving the page is never locked.
+  /// so leaving the page is never locked. `saving: false` carries a draft as typed, with those fields too.
   static func merge(
     kind: Kind,
     saved: IOSPreferences,
     draft value: IOSPreferences,
-    base: IOSPreferences
+    base: IOSPreferences,
+    saving: Bool = true
   ) -> IOSPreferences {
     var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSPreferences, Value>) { carry(key, from: value, since: base, to: &next) }
@@ -203,7 +287,7 @@ struct PreferencesEditor: View {
       carry(\.probeVariant, from: value, since: base, to: &withHTTP)
       carry(\.probeExpectedStatus, from: value, since: base, to: &withHTTP)
       carry(\.probeExpectedBody, from: value, since: base, to: &withHTTP)
-      if next.probeMode == "proxy" || validProxyProbe(withHTTP) {
+      if !saving || next.probeMode == "proxy" || validProxyProbe(withHTTP) {
         next = withHTTP
       }
     }
@@ -211,8 +295,7 @@ struct PreferencesEditor: View {
   }
   private func setting(_ key: WritableKeyPath<IOSTunnelSettings, Bool>) -> Binding<Bool> {
     Binding(get: { model.settings[keyPath: key] }, set: { enabled in
-      var next = model.settings; next[keyPath: key] = enabled
-      model.launchShown { try await model.saveSettings(next) }
+      model.launchShown { try await model.saveSettings { $0[keyPath: key] = enabled } }
     })
   }
 }
@@ -226,8 +309,13 @@ struct ConnectionEditor: View {
   @State private var value: IOSTunnelSettings
   // What the draft started from: a save sends only what was changed here, so a setting saved on another page since stays.
   @State private var base: IOSTunnelSettings
+  @State private var queued: QueuedSaves<IOSTunnelSettings>?
   @State private var editingDNS: RoutingProfile?
+  @State private var creatingDNS = false
+  @State private var editingCustomDNS = false
   @State private var advancedRoutesOpen = false
+  /// Under a Strict draft, the warning that what goes Direct is dropped.
+  @State private var strictWarning: String?
   init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
   enum SwitchSavePlan: Equatable {
     case switchesOnly(IOSTunnelSettings)
@@ -238,12 +326,15 @@ struct ConnectionEditor: View {
     switch kind {
     case .connection: [\.httpInboundEnabled, \.inboundAuthEnabled, \.allowLAN]
     case .dns: [\.resolveServer]
-    case .routes: [\.includeAllNetworks, \.enforceRoutes]
+    case .routes: [\.enforceRoutes]
     case .advanced: [\.fragmentationEnabled, \.muxEnabled, \.sniffingEnabled, \.monitoringEnabled]
     }
   }
   private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] { Self.switches(for: kind) }
-  private var flipped: [Bool?] { switches.map { Optional(value[keyPath: $0]) } + [value.recordDiagnostics, value.hideVPNIcon] }
+  /// The kill switch's level is picked, not flipped, but saves itself as the switches do.
+  private var flipped: [AnyHashable] {
+    switches.map { AnyHashable(value[keyPath: $0]) } + [value.recordDiagnostics, value.hideVPNIcon, value.killSwitch]
+  }
   /// The saved settings with the switches flipped here and, with `typed`, what was typed or picked here.
   /// Hidden fields of a turned-off feature keep their saved valid values when the hidden draft is invalid,
   /// so turning a feature off never locks leaving the page.
@@ -252,26 +343,30 @@ struct ConnectionEditor: View {
     saved: IOSTunnelSettings,
     draft value: IOSTunnelSettings,
     base: IOSTunnelSettings,
-    typed: Bool
+    typed: Bool,
+    // Off for a draft carried as typed: what a save leaves out or turns off (a port not in use, enforcement over
+    // routes that cannot be enforced) stays as the page has it.
+    saving: Bool = true
   ) -> IOSTunnelSettings {
     var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSTunnelSettings, Value>) { carry(key, from: value, since: base, to: &next) }
-    switches(for: kind).forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon)
+    // The kill switch's level is one choice: picking one writes both of its fields; picking the saved one again changes nothing.
+    switches(for: kind).forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon); take(\.killSwitch)
     guard typed else { return next }
     switch kind {
     case .connection:
       take(\.profilePreferredIP); take(\.preferredIP); take(\.socksPort)
-      if next.httpInboundEnabled || (1...65535).contains(value.httpPort) { take(\.httpPort) }
+      if !saving || next.httpInboundEnabled || (1...65535).contains(value.httpPort) { take(\.httpPort) }
     case .dns: take(\.profileDNSMode)
     case .routes:
       take(\.includedRoutes); take(\.excludedRoutes)
-      if next.includeAllNetworks || next.includedRoutes.contains(where: { $0.hasSuffix("/0") }) {
+      if saving, next.includeAllNetworks || next.includedRoutes.contains(where: { $0.hasSuffix("/0") }) {
         next.enforceRoutes = false
       }
     case .advanced:
-      if next.fragmentationEnabled || IOSTunnelSettings.validFragmentPackets(value.fragmentPackets) { take(\.fragmentPackets) }
-      if next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentLength, low: 1, high: 65535) { take(\.fragmentLength) }
-      if next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentInterval, low: 0, high: 1000) { take(\.fragmentInterval) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validFragmentPackets(value.fragmentPackets) { take(\.fragmentPackets) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentLength, low: 1, high: 65535) { take(\.fragmentLength) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentInterval, low: 0, high: 1000) { take(\.fragmentInterval) }
       take(\.tlsFingerprint)
       take(\.idleTimeoutSeconds); take(\.tcpMaxConnections); take(\.udpMaxConnections)
     }
@@ -289,73 +384,151 @@ struct ConnectionEditor: View {
     if (try? onlySwitches.validate()) != nil { return .switchesOnly(onlySwitches) }
     let full = merge(kind: kind, saved: saved, draft: value, base: base, typed: true)
     let keepsFlips = switches(for: kind).allSatisfy { full[keyPath: $0] == onlySwitches[keyPath: $0] }
+      && full.killSwitch == onlySwitches.killSwitch
     if keepsFlips, (try? full.validate()) != nil { return .fullDraft(full) }
     return .waitForEdit
+  }
+  /// The draft with what a refused switch save sent put back as `base` has it, unless it was changed again since.
+  static func revertSwitches(_ value: IOSTunnelSettings, sent: IOSTunnelSettings, base: IOSTunnelSettings, kind: Kind) -> IOSTunnelSettings {
+    var value = value
+    for key in switches(for: kind) where value[keyPath: key] == sent[keyPath: key] { value[keyPath: key] = base[keyPath: key] }
+    if value.recordDiagnostics == sent.recordDiagnostics { value.recordDiagnostics = base.recordDiagnostics }
+    if value.hideVPNIcon == sent.hideVPNIcon { value.hideVPNIcon = base.hideVPNIcon }
+    if value.killSwitch == sent.killSwitch {
+      value.includeAllNetworks = base.includeAllNetworks; value.protectOnFailure = base.protectOnFailure
+    }
+    return value
   }
   private func merged(typed: Bool) -> IOSTunnelSettings {
     Self.merge(kind: kind, saved: model.settings, draft: value, base: base, typed: typed)
   }
-  private var dirty: Bool { merged(typed: true) != model.settings }
+  private var dirty: Bool { Self.dirty(model, kind: kind, value: value, base: base, queued: queued) }
+  /// Whether the page has changes that are neither saved nor on their way.
+  static func dirty(_ model: IOSAppModel, kind: Kind, value: IOSTunnelSettings, base: IOSTunnelSettings, queued: QueuedSaves<IOSTunnelSettings>?) -> Bool {
+    guard let page = queued?.page else { return merge(kind: kind, saved: model.settings, draft: value, base: base, typed: true) != model.settings }
+    return merge(kind: kind, saved: page, draft: value, base: page, typed: true) != page
+  }
+  /// The page once `next` is saved: what was changed on it since the save was asked for, or is not saved (a save
+  /// ahead was refused), stays; the rest shows what is saved.
+  static func rebased(_ page: IOSTunnelSettings, kind: Kind, next: IOSTunnelSettings, sent: IOSTunnelSettings, base: IOSTunnelSettings) -> IOSTunnelSettings {
+    merge(kind: kind, saved: merge(kind: kind, saved: next, draft: page, base: sent, typed: true, saving: false), draft: page, base: base, typed: true, saving: false)
+  }
+  /// What the switch auto-save would commit. With saves of the page in the queue, what they leave it as stands for
+  /// what is saved.
+  static func switchPlan(_ model: IOSAppModel, kind: Kind, draft: IOSTunnelSettings, base: IOSTunnelSettings, queued: QueuedSaves<IOSTunnelSettings>?) -> SwitchSavePlan? {
+    switchSavePlan(kind: kind, saved: queued?.page ?? model.settings, draft: draft, base: queued?.page ?? base)
+  }
+  /// What a save sends at its turn: `sent`, as changed since `from`, over what is saved by now. Behind a skipped save
+  /// it carries the skipped changes too; when they cannot be saved with it, `left` keeps them for the save behind it.
+  static func turn(_ model: IOSAppModel, kind: Kind, sent: IOSTunnelSettings, from: IOSTunnelSettings, typed: Bool,
+                   queued: QueuedSaves<IOSTunnelSettings>?) -> (next: IOSTunnelSettings, left: IOSTunnelSettings?) {
+    if let skipped = queued?.skipped {
+      let all = merge(kind: kind, saved: model.settings, draft: sent, base: skipped, typed: typed)
+      if (try? all.validate()) != nil { return (all, nil) }
+    }
+    return (merge(kind: kind, saved: model.settings, draft: sent, base: from, typed: typed), queued?.skipped)
+  }
+  /// What the saves behind are compared with once a save that went without the skipped changes is through: the
+  /// skipped one's base with what this save changed, so a field it saved and that is picked back is a change.
+  static func moved(_ skipped: IOSTunnelSettings?, kind: Kind, sent: IOSTunnelSettings, from: IOSTunnelSettings, typed: Bool) -> IOSTunnelSettings? {
+    skipped.map { merge(kind: kind, saved: $0, draft: sent, base: from, typed: typed) }
+  }
   private var valid: Bool { (try? merged(typed: true).validate()) != nil }
   private func save(leaving: Bool) {
-    let next = merged(typed: true), sent = value
-    model.launchShown {
+    Self.save(model, kind: kind, value: $value, base: $base, queued: $queued, leaving: leaving) { if !inline && !leaving { dismiss() } }
+  }
+  /// Saves the page: what was changed here over the settings saved when this save's turn in the command queue comes,
+  /// so a save that ran ahead of it keeps its fields. A refused save of a page being left puts its switches back as
+  /// a refused auto-save does: nobody sees it refused, and the switches would save themselves again on return.
+  static func save(_ model: IOSAppModel, kind: Kind, value: Binding<IOSTunnelSettings>, base: Binding<IOSTunnelSettings>,
+                   queued: Binding<QueuedSaves<IOSTunnelSettings>?>, leaving: Bool, done: @escaping @MainActor () -> Void = {}) {
+    let sent = value.wrappedValue, from = queued.wrappedValue?.page ?? base.wrappedValue
+    QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: true), to: queued)
+    model.launchShown({
+      let (next, left) = turn(model, kind: kind, sent: sent, from: from, typed: true, queued: queued.wrappedValue)
       try await model.saveSettings(next)
-      if value == sent {
-        value = next
-      } else if kind == .routes && next.enforceRoutes != sent.enforceRoutes {
-        value.enforceRoutes = next.enforceRoutes
-      }
-      base = next
-      if !inline && !leaving { dismiss() }
-    }
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued,
+            skipped: moved(left, kind: kind, sent: sent, from: from, typed: true))
+      done()
+    }, failed: {
+      let reverted = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
+      if leaving { value.wrappedValue = reverted }
+    })
+  }
+  /// `next` is saved: the draft, the base and the saves behind this one show it, apart from what `rebased` keeps.
+  static func saved(_ next: IOSTunnelSettings, kind: Kind, sent: IOSTunnelSettings, value: Binding<IOSTunnelSettings>, base: Binding<IOSTunnelSettings>,
+                    queued: Binding<QueuedSaves<IOSTunnelSettings>?>, skipped: IOSTunnelSettings? = nil) {
+    let was = base.wrappedValue, rebase = { rebased($0, kind: kind, next: next, sent: sent, base: was) }
+    value.wrappedValue = rebase(value.wrappedValue); base.wrappedValue = next
+    QueuedSaves.end(queued, rest: rebase, skipped: skipped)
+  }
+  /// Back on the page with nothing pending or on its way: it shows what is saved now. Not with a save of the page in
+  /// the queue: the settings hold what is being saved by then, and a refused save puts the draft back from the base.
+  static func refresh(_ model: IOSAppModel, kind: Kind, value: Binding<IOSTunnelSettings>, base: Binding<IOSTunnelSettings>,
+                      queued: QueuedSaves<IOSTunnelSettings>?) {
+    guard queued == nil, !dirty(model, kind: kind, value: value.wrappedValue, base: base.wrappedValue, queued: nil) else { return }
+    value.wrappedValue = model.settings; base.wrappedValue = model.settings
   }
   /// The flipped switches once they have been left alone for the pause. If the switches alone conflict with an
   /// unedited companion field (e.g. HTTP port matching SOCKS port, or default /0 routes), save the full valid draft
   /// when the user already fixed it, or wait for the user to finish editing instead of snapping the switch back off.
-  private func saveSwitches() {
-    guard let plan = Self.switchSavePlan(kind: kind, saved: model.settings, draft: value, base: base) else {
-      if model.saveStatus == .saving { model.saveStatus = nil }
+  /// The save sends what it joined the command queue with, over the settings saved when its turn comes.
+  static func saveSwitches(_ model: IOSAppModel, kind: Kind, value: Binding<IOSTunnelSettings>, base: Binding<IOSTunnelSettings>,
+                           queued: Binding<QueuedSaves<IOSTunnelSettings>?>) {
+    let sent = value.wrappedValue, from = queued.wrappedValue?.page ?? base.wrappedValue
+    guard let plan = switchPlan(model, kind: kind, draft: sent, base: base.wrappedValue, queued: queued.wrappedValue),
+          plan != .waitForEdit else {
+      if queued.wrappedValue == nil, model.saveStatus == .saving { model.saveStatus = nil }
       return
     }
-    let sent = value
-    let revertSwitches: @MainActor () -> Void = {
-      for key in switches where value[keyPath: key] == sent[keyPath: key] { value[keyPath: key] = base[keyPath: key] }
-      if value.recordDiagnostics == sent.recordDiagnostics { value.recordDiagnostics = base.recordDiagnostics }
-      if value.hideVPNIcon == sent.hideVPNIcon { value.hideVPNIcon = base.hideVPNIcon }
-    }
-    switch plan {
-    case .waitForEdit:
-      if model.saveStatus == .saving { model.saveStatus = nil }
-    case .switchesOnly(let next):
-      model.launchShown({
-        try await model.saveSettings(next)
-        for key in switches { base[keyPath: key] = sent[keyPath: key] }
-        base.recordDiagnostics = sent.recordDiagnostics
-        base.hideVPNIcon = sent.hideVPNIcon
-      }, failed: revertSwitches)
-    case .fullDraft(let next):
-      model.launchShown({
-        try await model.saveSettings(next)
-        if value == sent { value = next }
-        base = next
-      }, failed: revertSwitches)
-    }
+    // Whether the switches go with the typed fields they need is settled now: the saves behind this one are
+    // compared with what it leaves the page as.
+    var full = false
+    if case .fullDraft = plan { full = true }
+    QueuedSaves.add(merge(kind: kind, saved: from, draft: sent, base: from, typed: full), to: queued)
+    model.launchShown({
+      let (next, left) = turn(model, kind: kind, sent: sent, from: from, typed: full, queued: queued.wrappedValue)
+      // Not savable the way this save joined the queue (a save ahead of it was refused, or saved what it conflicts
+      // with): its changes stay in the draft, and the next save of the page carries them.
+      guard (try? next.validate()) != nil else { QueuedSaves.end(queued, skipped: left ?? from); return }
+      try await model.saveSettings(next)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued,
+            skipped: moved(left, kind: kind, sent: sent, from: from, typed: full))
+    }, failed: {
+      value.wrappedValue = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
+    })
   }
   private var enforceRoutesBlocked: Bool {
     value.includeAllNetworks || value.includedRoutes.contains(where: { $0.hasSuffix("/0") })
   }
   // Its own builder keeps the body within what the type checker solves in time.
   @ViewBuilder private var routeSections: some View {
-    Section("Protection") {
-      Toggle(isOn: $value.includeAllNetworks) {
-        VStack(alignment: .leading, spacing: 2) {
-          Text("Kill switch")
-          Text("Blocks traffic outside the tunnel, even while reconnecting. iOS exempts some.")
-            .font(.footnote).foregroundStyle(AppPalette.secondary)
+    Section {
+      Picker("Kill switch", selection: $value.killSwitch) {
+        Text(String(localized: "killSwitch.off", defaultValue: "Off")).tag(IOSTunnelSettings.KillSwitch.off)
+        Text("Standard").tag(IOSTunnelSettings.KillSwitch.standard)
+        Text("Strict").tag(IOSTunnelSettings.KillSwitch.strict)
+      }
+      .pickerStyle(.menu).accessibilityIdentifier("killSwitch")
+      .onChange(of: value.killSwitch) { _, level in if level == .strict { value.enforceRoutes = false } }
+    } header: { Text("Protection") } footer: {
+      VStack(alignment: .leading, spacing: 6) {
+        switch value.killSwitch {
+        case .off: Text("If the VPN fails, traffic goes outside the tunnel.")
+        case .standard:
+          Text("If the VPN fails, traffic the tunnel’s routes cover is blocked. Direct rules work.")
+          Text("Not covered: traffic outside the tunnel’s routes, a reconnect you start yourself, and the time before the tunnel starts or after a failed start.")
+        case .strict: Text("The system sends every connection into the tunnel; Direct does not work. iOS exempts some traffic.")
         }
       }
-      .onChange(of: value.includeAllNetworks) { _, on in if on { value.enforceRoutes = false } }
+    }
+    if value.killSwitch == .strict, let strictWarning {
+      Section {
+        Label { Text(strictWarning) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
+          .accessibilityIdentifier("strictDirectWarning")
+        AppActionRow("Switch to Standard", systemImage: "shield.lefthalf.filled") { value.killSwitch = .standard }
+          .accessibilityIdentifier("switchToStandard")
+      }
     }
     Section {
       DisclosureGroup("Advanced network routes", isExpanded: $advancedRoutesOpen) {
@@ -369,7 +542,7 @@ struct ConnectionEditor: View {
     } footer: {
       if advancedRoutesOpen {
         VStack(alignment: .leading, spacing: 6) {
-          Text("Enforce routes is for specific networks and cannot be combined with the kill switch or a default /0 route.")
+          Text("Enforce routes is for specific networks and cannot be combined with the Strict kill switch or a default /0 route.")
           Text("Changes excluded network routes, not only the icon. Not verified to hide it.")
         }
       }
@@ -397,13 +570,29 @@ struct ConnectionEditor: View {
         Section {
           Picker("DNS settings", selection: $value.profileDNSMode) {
             Text("Provider profile").tag("inherit"); Text("Routing profile").tag("routing"); Text("1.1.1.1").tag("default")
+            Text("Custom DNS").tag("custom")
+          }
+          // Custom DNS not set up yet opens its editor, whose Save chooses it.
+          .onChange(of: value.profileDNSMode) { old, new in
+            if new == "custom", model.settings.customDNS == nil { value.profileDNSMode = old; editingCustomDNS = true }
           }
           Toggle("Resolve server before connecting", isOn: $value.resolveServer)
         } footer: { Text("Default DNS is 1.1.1.1. Other DNS and domain rules are set in a routing profile.") }
+        // Opens even with no server or profile, and keeps its resolvers while another choice is in force.
+        Section {
+          AppActionRow(model.settings.customDNS == nil ? "Set up Custom DNS" : "Edit Custom DNS", systemImage: "server.rack") { editingCustomDNS = true }
+            .disabled(model.busy).accessibilityIdentifier("settings.customDNS")
+        } footer: {
+          Text(model.settings.customDNSSummary ?? String(localized: "Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile."))
+        }
         if value.profileDNSMode == "routing" {
           Section("Routing profiles") {
             ForEach(model.routingProfiles.filter(\.enabled)) { profile in AppActionRow("Edit DNS: \(profile.name)", systemImage: "slider.horizontal.3") { editingDNS = profile } }
-            if !model.routingProfiles.contains(where: \.enabled) { Text("No enabled routing profiles. Enable a profile in Routing.").foregroundStyle(AppPalette.secondary) }
+            if !model.routingProfiles.contains(where: \.enabled) {
+              Text("No enabled routing profiles. Enable a profile in Routing.").foregroundStyle(AppPalette.secondary)
+              // A new profile opens on its DNS, which it has before it is used.
+              AppActionRow("New profile", systemImage: "plus") { creatingDNS = true }
+            }
           }
         }
       } else if kind == .routes {
@@ -447,24 +636,36 @@ struct ConnectionEditor: View {
       Section { Text("Saving these settings reconnects an active VPN.").font(.footnote).foregroundStyle(AppPalette.secondary) }
       if dirty && !valid { InvalidDraftNote() }
     }.draftPage(LocalizedStringKey(kind.rawValue), dirty: dirty, valid: valid, cancel: { value = model.settings; base = value; dismiss() }, save: save)
-    // Back on this page with nothing pending: show what is saved now.
-    .onAppear { if !dirty { value = model.settings; base = value } }
+    .onAppear { Self.refresh(model, kind: kind, value: $value, base: $base, queued: queued) }
     .task(id: flipped) {
-      guard let plan = Self.switchSavePlan(kind: kind, saved: model.settings, draft: value, base: base),
+      guard let plan = Self.switchPlan(model, kind: kind, draft: value, base: base, queued: queued),
             plan != .waitForEdit else {
-        if model.saveStatus == .saving { model.saveStatus = nil }
+        if queued == nil, model.saveStatus == .saving { model.saveStatus = nil }
         return
       }
       model.saveStatus = .saving
       try? await Task.sleep(for: autoApplyDelay)
       guard !Task.isCancelled else { return }
-      saveSwitches()
+      Self.saveSwitches(model, kind: kind, value: $value, base: $base, queued: $queued)
+    }
+    // Asked again when the draft, the selected server or the routing changes.
+    .task(id: kind == .routes ? model.directSourcesKey(value) : nil) {
+      guard kind == .routes, value.killSwitch == .strict else { strictWarning = nil; return }
+      let sources = await model.directSources(settings: value)
+      if !Task.isCancelled { strictWarning = value.strictDirectWarning(sources) }
     }
     .onChange(of: model.settings.inboundCredentialRef) { _, ref in
       value.inboundCredentialRef = ref; value.inboundAuthEnabled = model.settings.inboundAuthEnabled
       base.inboundCredentialRef = ref; base.inboundAuthEnabled = value.inboundAuthEnabled
     }
     .sheet(item: $editingDNS) { profile in NavigationStack { RoutingEditor(profile: profile, initialSection: "dns", inSheet: true) } }
+    .sheet(isPresented: $creatingDNS) { NavigationStack { RoutingEditor(profile: nil, initialSection: "dns", inSheet: true) } }
+    // Custom DNS's Save chooses it: the picker shows what is saved, unless it was changed here.
+    .sheet(isPresented: $editingCustomDNS, onDismiss: {
+      if model.settings.profileDNSMode != base.profileDNSMode {
+        value.profileDNSMode = model.settings.profileDNSMode; base.profileDNSMode = model.settings.profileDNSMode
+      }
+    }) { NavigationStack { RoutingEditor(customDNS: RoutingDomainDecoder.customDNSFields(model.settings.customDNS)) } }
   }
 }
 
@@ -559,7 +760,7 @@ struct TrustedWiFiEditor: View {
     guard (try? next.validate()) != nil else {
       model.errorMessage = String(localized: "Use up to 64 names of at most 32 bytes each, without tabs."); return
     }
-    model.launchShown { try await model.saveSettings(next) }
+    model.launchShown { try await model.saveSettings { $0.trustedWiFiNetworks = names } }
   }
 }
 
@@ -659,7 +860,7 @@ struct RecoveryEditor: View {
   @State private var status1: Int
   @State private var body1: String
   private let initialTargets: [AutomationConfiguration.Target]
-  private struct PlanEdits: Equatable {
+  struct PlanEdits: Equatable {
     var backups: [String]
     var fastest: Bool
     var ownAddress: Bool
@@ -667,7 +868,7 @@ struct RecoveryEditor: View {
     var status1: Int
     var body1: String
   }
-  private struct Edits: Equatable {
+  struct Edits: Equatable {
     var enabled: Bool
     var plan: PlanEdits
   }
@@ -679,7 +880,10 @@ struct RecoveryEditor: View {
   }
   // What the page opened with, moved along by each save: leaving saves only when the page differs from it.
   @State private var opened: Edits?
-  private var dirty: Bool { opened != nil && edits != opened }
+  @State private var queued: QueuedSaves<Edits>?
+  private var dirty: Bool { opened != nil && edits != Self.ahead(opened, queued) }
+  /// What the page is compared with: what its last save in the command queue leaves it as, or what it opened with.
+  static func ahead(_ opened: Edits?, _ queued: QueuedSaves<Edits>?) -> Edits? { queued?.page ?? opened }
   private var draftEdited: Bool { opened.map { edits.plan != $0.plan } ?? false }
   private var valid: Bool { (try? model.validatePreferences(updated)) != nil }
   private var typedTarget: AutomationConfiguration.Target {
@@ -715,16 +919,36 @@ struct RecoveryEditor: View {
   }
   /// `stay` is the switch saving itself with the page as it stands: the page stays open, and a refused switch goes back.
   private func save(leaving: Bool, stay: Bool = false) {
-    let next = updated, sent = edits
-    model.launchShown({
-      try model.savePreferences(next)
-      value = next.automation
-      opened = sent
+    Self.save(model, automation: updated.automation, sent: edits, value: $value, opened: $opened, queued: $queued, putBack: stay || leaving) {
       if !leaving && !stay { dismiss() }
+    }
+  }
+  /// Saves the page, `sent`, as `automation`. `putBack`: a refused switch goes back. Nobody sees the save of a page
+  /// being left refused, and the switch would save itself again on return.
+  static func save(_ model: IOSAppModel, automation: AutomationConfiguration, sent: Edits, value: Binding<AutomationConfiguration>,
+                   opened: Binding<Edits?>, queued: Binding<QueuedSaves<Edits>?>, putBack: Bool, done: @escaping @MainActor () -> Void = {}) {
+    QueuedSaves.add(sent, to: queued)
+    model.launchShown({
+      // Over the preferences saved when this save's turn comes: a pin or a list order saved while it waited stays.
+      var next = model.preferences; next.automation = automation
+      try model.savePreferences(next)
+      // A switch flipped since the save was asked for stays as flipped: the page has it to save.
+      let enabled = value.wrappedValue.enabled
+      value.wrappedValue = automation
+      if enabled != sent.enabled { value.wrappedValue.enabled = enabled }
+      opened.wrappedValue = sent
+      QueuedSaves.end(queued)
+      done()
     }, failed: {
-      if stay, value.enabled == sent.enabled { value.enabled.toggle() }
+      QueuedSaves.end(queued)
+      // A save of the page behind this one carries the whole page again: the switch goes back after the last one.
+      if putBack, queued.wrappedValue == nil, let was = opened.wrappedValue {
+        value.wrappedValue.enabled = refusedSwitch(value.wrappedValue.enabled, sent: sent.enabled, opened: was.enabled)
+      }
     })
   }
+  /// The switch after a refused save: as the page opened with it, unless it was flipped again since.
+  static func refusedSwitch(_ enabled: Bool, sent: Bool, opened: Bool) -> Bool { enabled == sent ? opened : enabled }
   init(initial: AutomationConfiguration) {
     _value = State(initialValue: initial)
     initialTargets = initial.targets
@@ -736,7 +960,7 @@ struct RecoveryEditor: View {
     _body1 = State(initialValue: initial.targets.first?.expectedBody ?? "")
   }
   private var recoveryFooter: Text {
-    Text("Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects.")
+    Text("Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require the Strict kill switch and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects.")
   }
   var body: some View {
     AppForm {
@@ -850,7 +1074,7 @@ struct RecoveryEditor: View {
     .onAppear { if opened == nil { opened = edits } }
     .task(id: value.enabled) {
       // Recovery turned on before its servers are chosen cannot be saved yet: the switch then waits with the rest of the page.
-      guard let opened, value.enabled != opened.enabled, valid else { return }
+      guard let ahead = Self.ahead(opened, queued), value.enabled != ahead.enabled, valid else { return }
       model.saveStatus = .saving
       try? await Task.sleep(for: autoApplyDelay)
       guard !Task.isCancelled else { return }

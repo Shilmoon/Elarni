@@ -11,6 +11,8 @@ import ServiceManagement
 final class TunnelMethodChannel {
   let channel: FlutterMethodChannel
   var manager: NETunnelProviderManager?
+  /// On Demand writes the system has not confirmed yet (setOnDemand); the cached manager already shows their rules.
+  var onDemandWrites = 0
   /// True after `loadAllOwnedManagers()` confirmed no Elarni VPN profile exists, avoiding repeated
   /// preferences reads during idle polls until configuration changes or a local mutation runs.
   var managerMissing = false
@@ -27,6 +29,13 @@ final class TunnelMethodChannel {
   private let storageFolders: @MainActor () throws -> CatalogStorage
   /// Why the catalog's last open failed, until one succeeds (storageStatus).
   private(set) var storageFailure: StorageFailure?
+  /// The last `directSources` answer by its request's digest, and how many requests reached the domain (checks).
+  var directSourcesAnswer: (key: Data, answer: [String: Any])?
+  var directSourcesRequests = 0
+  /// The domain's `directSources` answer to a request, nil when it refuses it (replaced in checks).
+  var directSourcesDomain: ([String: Any]) async -> [String: Any]? = {
+    try? await RoutingDomainDecoder.explain("directSources", payload: $0)
+  }
   private var deepLinkObserver: NSObjectProtocol?
   /// The channel the app's window created, which the Shortcuts actions drive (ConnectionIntents.swift).
   static weak var shared: TunnelMethodChannel?
@@ -100,7 +109,7 @@ final class TunnelMethodChannel {
   private static let readOnlyMethods: Set<String> = [
     "state", "subscriptions", "routingProfiles", "tunnelSettings", "inboundCredentials",
     "automationStatus", "runtimeMetrics", "readLogs", "readConnections", "systemInfo", "routeTable",
-    "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID",
+    "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID", "composeServer",
   ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
@@ -195,6 +204,10 @@ final class TunnelMethodChannel {
             result(Self.flutterError("native_unavailable"))
           }
         }
+        return
+      // Advisory and read-only: it never waits for the command owner.
+      case "directSources":
+        Task { @MainActor in result(await self.directSources()) }
         return
       default:
         break
@@ -331,7 +344,7 @@ final class TunnelMethodChannel {
             } else if call.method == "addSubscription" {
               guard let url = arguments["url"] as? String else { throw SubscriptionError.invalidURL }
               var id = ""
-              try await self.commands.perform { id = try store.register(urlText: url) }
+              try await self.commands.perform { id = try store.registerSubscription(urlText: url) }
               result(self.refreshMap(try await store.refresh(id: id, explicitImport: true), id: id))
             } else {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.notFound }
@@ -383,17 +396,20 @@ final class TunnelMethodChannel {
             case "systemInfo":
               result(await Self.systemInfo())
             case "setLaunchAtLogin":
-              guard let enabled = try Self.arguments(call)["enabled"] as? Bool else {
+              let arguments = try Self.arguments(call)
+              guard let enabled = arguments["enabled"] as? Bool else {
                 throw RunnerTunnelError.invalidSettings
               }
               do {
-                let service = SMAppService.mainApp
-                if enabled {
-                  if service.status != .enabled && service.status != .requiresApproval {
-                    try service.register()
+                try await LoginStart.apply(enabled: enabled, hidden: arguments["hidden"] as? Bool, in: .standard) {
+                  let service = SMAppService.mainApp
+                  if enabled {
+                    if service.status != .enabled && service.status != .requiresApproval {
+                      try service.register()
+                    }
+                  } else if service.status != .notRegistered {
+                    try await service.unregister()
                   }
-                } else if service.status != .notRegistered {
-                  try await service.unregister()
                 }
                 result(await Self.systemInfo())
               } catch {
@@ -481,6 +497,19 @@ final class TunnelMethodChannel {
                 throw RoutingStoreError.invalidImport
               }
               result(try await self.importRoutingContent(content))
+            case "createRoutingProfile":
+              let arguments = try Self.arguments(call)
+              guard let content = arguments["content"] as? String else {
+                throw RoutingStoreError.invalidImport
+              }
+              let store = try self.subscriptionStore()
+              var created = ""
+              var snapshot = try await self.performRoutingMutation(store) {
+                created = try store.routing.create(content)
+                return store.routing.snapshot()
+              }
+              snapshot["createdId"] = created
+              result(snapshot)
             case "updateRoutingProfile":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String,
@@ -636,6 +665,13 @@ final class TunnelMethodChannel {
             case "qrCode":
               guard let text = try Self.arguments(call)["text"] as? String, !text.isEmpty else { throw SubscriptionError.invalidFeed }
               result(try await Self.invokeCore(method: "clientQR", payload: ["text": text]))
+            // New server: the core makes the one server's text, or names the field to fix; nothing is stored.
+            case "composeServer":
+              let arguments = try Self.arguments(call)
+              var payload: [String: Any] = [:]
+              if let fields = arguments["fields"] as? [String: Any] { payload["fields"] = fields }
+              if let text = arguments["text"] as? String { payload["text"] = text }
+              result(try await Self.invokeCore(method: "composeServer", payload: payload))
             // Showing a server's config is subject to the same provider limits as sharing it.
             case "nodeConfig":
               guard let id = try Self.arguments(call)["id"] as? String else { throw SubscriptionError.notFound }
@@ -721,7 +757,7 @@ final class TunnelMethodChannel {
                   do {
                     try self.commands.persist(.connected)
                     try await self.prepareSelectedConnection()
-                    try await self.connect()
+                    try await self.connect(automatic: false)
                   } catch { try? self.commands.persist(.disconnected) }
                 }
                 throw error
@@ -753,12 +789,13 @@ final class TunnelMethodChannel {
                 }
                 let fault = ProviderDebugFaults.Request(id: id, action: .startupFailure,
                   expiresAt: ProcessInfo.processInfo.systemUptime + 30, instanceID: nil, generation: nil)
-                try await self.connect(options: ["elarniDebugFault": try JSONEncoder().encode(fault) as NSData])
+                try await self.connect(options: ["elarniDebugFault": try JSONEncoder().encode(fault) as NSData],
+                                       automatic: false)
               } else {
-                try await self.connect()
+                try await self.connect(automatic: false)
               }
 #else
-              try await self.connect()
+              try await self.connect(automatic: false)
 #endif
               result(["state": "connecting"])
 #if DEBUG
@@ -911,6 +948,8 @@ final class TunnelMethodChannel {
           result(Self.flutterError("input_too_large"))
         } catch SubscriptionError.invalidURL {
           result(Self.flutterError("invalid_url"))
+        } catch SubscriptionError.notSubscriptionURL {
+          result(Self.flutterError("not_subscription_url"))
         } catch RunnerTunnelError.invalidState, RunnerTunnelError.bridgeLost, RunnerTunnelError.protectedRestartForbidden {
           result(Self.flutterError("connection_failed"))
         } catch RunnerTunnelError.notPrepared {
@@ -1049,7 +1088,7 @@ final class TunnelMethodChannel {
       } else {
         try await self.reconcileDisconnectedIntent()
         try await self.prepareSelectedConnection()
-        try await self.connect()
+        try await self.connect(automatic: false)
       }
     }
   }
@@ -1507,14 +1546,8 @@ final class TunnelMethodChannel {
     }
     store.compilePreview = { [weak self, weak store] outbound, routes, preference in
       guard let self, let store else { throw CancellationError() }
-      let settings = self.settingsStore.current.applyingIPPreference(preference)
-      var runtime = settings.compilerRuntime
-      if settings.inboundAuthEnabled, let ref = settings.inboundCredentialRef {
-        runtime["inboundAuth"] = try store.inboundCredentials(ref: ref)
-      }
-      let text = try Self.compilePingConfig(outbound: outbound, socksPort: settings.socksPort, routes: routes,
-        runtime: runtime, profilePreferredIP: settings.profilePreferredIP,
-        packetBackend: settings.xrayTunEnabled ? "xrayTun" : "nativeTun2Proxy")
+      let request = try self.tunnelCompilePayload(outbound: outbound, routes: routes, preference: preference, store: store)
+      let text = try Self.compiledConfig(request.operation, request.payload)
       guard let config = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
       return config
     }
@@ -1627,7 +1660,7 @@ final class TunnelMethodChannel {
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { selected = nil }
     catch {
-      if allowProtectedTeardown || !settingsStore.current.includeAllNetworks {
+      if allowProtectedTeardown || !settingsStore.current.retainsProtection {
         if commands.intent != .disconnected { try? commands.persist(.disconnected) }
       }
       throw error
@@ -1894,7 +1927,7 @@ final class TunnelMethodChannel {
             let current = try await loadManager()
             if current.connection.status == .disconnected {
               try await persistPlan(previousPlan)
-              try await connect()
+              try await connect(automatic: automatic)
               try await waitForConnected()
             } else {
               do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true) }
@@ -1909,7 +1942,7 @@ final class TunnelMethodChannel {
             }
           }
           try await persistPlan(previousPlan)
-          if stopped { try await connect(); try await waitForConnected() }
+          if stopped { try await connect(automatic: automatic); try await waitForConnected() }
           try store.finishRuntimeReconciliation()
         } else if !active, selected != nil, let previousPlan {
           try await persistPlan(previousPlan)
@@ -2045,7 +2078,7 @@ final class TunnelMethodChannel {
           let current = try await loadManager()
           if current.connection.status == .disconnected {
             try await persistPlan(previous)
-            try await connect()
+            try await connect(automatic: automatic)
             try await waitForConnected()
           } else {
             do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true) }
@@ -2208,8 +2241,9 @@ final class TunnelMethodChannel {
 
   nonisolated private static func systemInfo() async -> [String: Any] {
     let process = ProcessInfo.processInfo
+    let loginItem = SMAppService.mainApp.status
     let loginStatus: String
-    switch SMAppService.mainApp.status {
+    switch loginItem {
     case .notRegistered: loginStatus = "notRegistered"
     case .enabled: loginStatus = "enabled"
     case .requiresApproval: loginStatus = "requiresApproval"
@@ -2230,6 +2264,7 @@ final class TunnelMethodChannel {
       "activeProcessorCount": process.activeProcessorCount,
       "physicalMemoryBytes": process.physicalMemory,
       "launchAtLoginStatus": loginStatus,
+      "launchHidden": LoginStart.reported(in: .standard, loginItem: loginItem),
     ]
     if let version = bundleVersion { info["appVersion"] = version }
     if let version = await coreVersion() { info["coreVersion"] = version }
@@ -2318,7 +2353,7 @@ enum RunnerTunnelError: Error {
   case perAppProxyOwnPort([String])
   case invalidState
   case bridgeLost
-  /// Automatic non-live provider restart refused because kill switch (`includeAllNetworks`) is enabled.
+  /// Automatic non-live provider restart refused under failure protection (`retainsProtection`).
   case protectedRestartForbidden
   case notPrepared
   case nodeSwitchFailedRestored

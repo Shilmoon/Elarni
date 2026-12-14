@@ -51,6 +51,26 @@ class InteractionModel : ViewModel() {
     var dismissEditor by mutableStateOf(false)
     var notice by mutableStateOf<String?>(null)
     var importDestination by mutableStateOf<String?>(null)
+    /** The link Enter subscription URL holds while its dialog is open, null while closed: in memory only, gone with the dialog. */
+    var subscriptionURL by mutableStateOf<String?>(null)
+    /** Set while the typed link's add runs, and the reason a refused link stays under the field: both live here beside the
+     *  link, so a dialog recreated with its activity, as after a rotation, keeps Add disabled and the reason shown. */
+    var subscriptionURLPending by mutableStateOf(false)
+    var subscriptionURLError by mutableStateOf<String?>(null)
+    /** Opens Enter subscription URL with an empty field. */
+    fun openSubscriptionURL() { subscriptionURL = ""; subscriptionURLError = null }
+    /** New server's draft by field name while its dialog is open, null while closed; with it the running add and the field
+     *  the core named to fix ([newServerField]) or the import's reason ([newServerMessage]), so a recreated dialog keeps
+     *  them. In memory only: typed secrets go with the dialog. */
+    var newServer by mutableStateOf<Map<String, String>?>(null)
+    var newServerPending by mutableStateOf(false)
+    var newServerField by mutableStateOf<String?>(null)
+    var newServerMessage by mutableStateOf<String?>(null)
+    /** Opens New server on a blank VLESS form. */
+    fun openNewServer() {
+        newServer = mapOf("protocol" to "vless", "method" to "2022-blake3-aes-128-gcm", "transport" to "tcp", "security" to "tls")
+        newServerField = null; newServerMessage = null
+    }
     var importing = false
     var importSources = emptyList<String>()
     var importRoutes = emptyList<String>()
@@ -235,10 +255,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    fun run(command: String, args: JSONObject = JSONObject(), failed: () -> Unit = {}, done: (JSONObject) -> Unit = {}) {
+    /** [failed] gets the failure, whose [AppFailure.source] names a subscription an import kept with its failed first download. */
+    fun run(command: String, args: JSONObject = JSONObject(), failed: (AppFailure?) -> Unit = {}, done: (JSONObject) -> Unit = {}) {
         // Only an approval continues an import; an import whose review vanished must not move a later save.
-        if (command !in listOf("import", "approveSource", "approveResource")) interaction.importing = false
-        if (command == "import") {
+        if (command !in listOf("import", "addSubscription", "approveSource", "approveResource")) interaction.importing = false
+        if (command == "import" || command == "addSubscription") {
             val current = Catalog(repository.state.value.catalog)
             interaction.importing = true
             interaction.importSources = sourcesSnapshot(current)
@@ -270,21 +291,25 @@ class MainActivity : ComponentActivity() {
                     done(result)
                 }
             }
-            catch (_: Exception) {
+            catch (error: Exception) {
                 // Keep continuation flags only while an approval warning remains active.
                 withContext(Dispatchers.Main) {
                     if (command !in listOf("approveSource", "approveResource") || repository.state.value.approval == null) {
                         interaction.reviewingEditor = false; interaction.leaveAfterSave = null; interaction.importing = false
                     }
-                    failed()
+                    // A subscription the import added whose first download failed opens with its error, Refresh and Download options.
+                    (error as? AppFailure)?.source?.let { interaction.leave = "open source $it" }
+                    failed(error as? AppFailure)
                 }
             }
         }
         if (command == "refresh") repository.subscriptionUpdate(work) else repository.scope.launch { work { false } }
     }
+    private var refreshPass: kotlinx.coroutines.Job? = null
     /** Refreshes in turn as one update. It stops at a review, which a later refresh would clear or replace before the
-     *  user sees it, and at a Cancel, which ends the update and not only the download it interrupted. */
-    fun refreshAll(ids: List<String>) =
+     *  user sees it, and at a Cancel, which ends the update and not only the download it interrupted. A second call
+     *  while a pass runs (two taps before the button turns off, a pull during it) gets that pass, not a second one. */
+    @Synchronized fun refreshAll(ids: List<String>): kotlinx.coroutines.Job = refreshPass?.takeIf { it.isActive } ?:
         repository.subscriptionUpdate { ended ->
             for (id in ids) {
                 if (ended() || repository.state.value.approval != null) break
@@ -292,7 +317,7 @@ class MainActivity : ComponentActivity() {
                     resultNotice(repository.execute("refresh", obj("id" to id), ended))?.let { withContext(Dispatchers.Main) { interaction.notice = it } }
                 } catch (_: AppFailure) { }
             }
-        }
+        }.also { refreshPass = it }
     /** What a refresh or restore that applied did beside it, as one notice: a second notice would replace the first before
      *  it shows. A refresh replaced the selected server, or took an app's server; a restore found no server for an app. */
     private fun resultNotice(result: JSONObject): String? = listOfNotNull(

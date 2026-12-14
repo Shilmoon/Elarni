@@ -164,3 +164,38 @@ func TestPrepareFailedCleanupDoesNotDeleteOutsideReplacedRoot(t *testing.T) {
 		t.Fatalf("original stage directory was not cleaned up: %v", err)
 	}
 }
+
+// A revision that cannot be deleted must not keep Retire from deleting the obsolete revisions after it; the
+// error still reports that something is left, for the caller's next sweep.
+func TestRetireKeepsSweepingPastAnUndeletableRevision(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root deletes read-only directories")
+	}
+	root := t.TempDir()
+	kept, stuck, freed := strings.Repeat("c", 64), strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, name := range []string{kept, stuck, freed} {
+		if err := os.MkdirAll(filepath.Join(root, name, "inner"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name, "inner", "geosite.dat"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory without write permission keeps its file, so the revision that holds it cannot be removed.
+	locked := filepath.Join(root, stuck, "inner")
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	if err := Retire(root, []string{kept}, false); err == nil || err.Error() != "assets_unavailable" {
+		t.Fatalf("Retire with an undeletable revision = %v; want assets_unavailable", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, freed)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("revision after the undeletable one survived: %v", err)
+	}
+	for _, name := range []string{kept, stuck} {
+		if _, err := os.Stat(filepath.Join(root, name)); err != nil {
+			t.Fatalf("%s.. was removed: %v", name[:4], err)
+		}
+	}
+}

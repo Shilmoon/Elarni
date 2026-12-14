@@ -305,6 +305,33 @@ fn a_damaged_file_is_refused() {
     assert!(index_geodata(&sites[..sites.len() - 3], ListKind::Sites).is_err());
 }
 
+// Ported from the overflow cases of test/geodata_test.dart; protowire.ConsumeVarint, which Xray reads geofiles
+// with, refuses the same bytes.
+#[test]
+fn an_overflowing_varint_is_refused_and_a_negative_site_type_skipped() {
+    // A length of 0x7fff_ffff_ffff_ffff runs past the file.
+    let mut max_length = vec![(2 << 3) | 2];
+    max_length.extend([0xff; 8]);
+    max_length.push(0x7f);
+    assert!(decode_geo_list(&max_length, ListKind::Sites).is_err());
+
+    // A tenth byte above 0x01 holds bits past the 64th.
+    let mut bad_terminal = vec![(2 << 3) | 2];
+    bad_terminal.extend([0x80; 9]);
+    bad_terminal.push(0x02);
+    assert!(decode_geo_list(&bad_terminal, ListKind::Sites).is_err());
+    assert!(index_geodata(&bad_terminal, ListKind::Sites).is_err());
+
+    // -1 as a site type (ten bytes, the last 0x01) is no type Xray knows: the entry is skipped.
+    let mut entry = vec![1 << 3];
+    entry.extend([0xff; 9]);
+    entry.push(0x01);
+    entry.extend(bytes(2, b"a.local"));
+    let negative = bytes(2, &entry);
+    let decoded = decode_geo_list(&negative, ListKind::Sites).unwrap();
+    assert!(!decoded.matches_name("a.local", &[]));
+}
+
 #[test]
 fn files_on_disk_are_read_once_and_an_unreadable_one_is_retried() {
     let directory = TempDir::new("once");

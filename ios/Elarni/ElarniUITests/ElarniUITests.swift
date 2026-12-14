@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import Network
 
 final class ElarniUITests: XCTestCase {
   @MainActor
@@ -167,6 +168,43 @@ final class ElarniUITests: XCTestCase {
     XCTAssertEqual(app.buttons["selectedServer"].label, "Recovered")
   }
 
+  // Home's toolbar refreshes every subscription with a link, beside Import; the user's own servers have none to refresh.
+  @MainActor
+  func testHomeToolbarRefreshesEverySubscription() throws {
+    let feed = try FeedFixture(body: "socks://127.0.0.1:1080#Feed%20First\n")
+    defer { feed.stop() }
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    importClipboard(app, text: "socks://127.0.0.1:1081#Own%20server")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 10))
+    let refresh = app.buttons["refreshAllSubscriptions"]
+    XCTAssertFalse(refresh.exists, "a list of the user's own servers offers a refresh")
+    importClipboard(app, text: "http://127.0.0.1:\(feed.port)/feed")
+    let approval = app.alerts["Subscription approval"]
+    while approval.waitForExistence(timeout: 5) {
+      approval.buttons["Continue"].tap()
+      XCTAssertTrue(approval.waitForNonExistence(timeout: 5))
+    }
+    XCTAssertTrue(app.buttons["server.Feed First"].waitForExistence(timeout: 10))
+    XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+    XCTAssertEqual(refresh.label, "Refresh all subscriptions")
+    XCTAssertLessThan(refresh.frame.maxX, app.buttons["import"].frame.minX)
+    // The import's own work ends before the button takes a tap.
+    wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: refresh)], timeout: 10)
+    let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "home-refresh-all"; shot.lifetime = .keepAlways; add(shot)
+    let downloads = feed.requests
+    feed.body = "socks://127.0.0.1:1080#Feed%20First\nsocks://127.0.0.1:1082#Feed%20Second\n"
+    refresh.tap()
+    // The list is lazy and the new server is last, below the screen.
+    let second = app.buttons["server.Feed Second"]
+    let deadline = Date().addingTimeInterval(15)
+    while !second.exists && Date() < deadline { app.swipeUp() }
+    XCTAssertTrue(second.exists, "the button did not refresh the subscription (downloads \(feed.requests - downloads))")
+    XCTAssertEqual(feed.requests, downloads + 1)
+    XCTAssertFalse(approval.exists, "an approved subscription asked again")
+  }
+
   // A pasted or file import that left servers out says so on its own page, as a subscription does.
   @MainActor
   func testALocalImportNamesTheServersItLeftOut() throws {
@@ -229,6 +267,117 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
     XCTAssertEqual(app.buttons["selectedServer"].label, "Onboarding")
     XCTAssertFalse(steps.exists)
+  }
+
+  // Enter subscription URL takes only a subscription's link: a refused one stays in the field with the reason, Cancel
+  // adds nothing, and a subscription whose first download fails stays in Subscriptions to retry.
+  @MainActor
+  func testEnterSubscriptionURLKeepsTheDraftAndAddsOnlyASubscription() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    let enter = app.buttons.matching(NSPredicate(format: "label == 'Enter subscription URL'")).firstMatch
+    XCTAssertTrue(enter.waitForExistence(timeout: 10))
+    enter.tap()
+    let field = app.textFields["subscriptionURL.field"], add = app.buttons["subscriptionURL.add"]
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    XCTAssertFalse(add.isEnabled)
+    field.tap()
+    field.typeText("http://127.0.0.1:8080")
+    add.tap()
+    let error = app.staticTexts["subscriptionURL.error"]
+    XCTAssertTrue(error.waitForExistence(timeout: 5))
+    XCTAssertTrue(error.label.contains("not a subscription link"), error.label)
+    XCTAssertEqual(field.value as? String, "http://127.0.0.1:8080")
+    app.buttons["Cancel"].tap()
+    XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Get connected in three steps"].exists)
+
+    // From the Import menu.
+    app.buttons["import"].tap()
+    let item = app.buttons.matching(NSPredicate(format: "identifier == 'link' AND label == 'Enter subscription URL'")).firstMatch
+    XCTAssertTrue(item.waitForExistence(timeout: 5))
+    item.tap()
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    XCTAssertFalse(add.isEnabled, "the last draft came back")
+    field.tap()
+    field.typeText("https://typed-link.invalid/feed")
+    add.tap()
+    XCTAssertTrue(field.waitForNonExistence(timeout: 10))
+    let alert = app.alerts["Couldn’t complete the operation"]
+    XCTAssertTrue(alert.waitForExistence(timeout: 15))
+    alert.buttons["OK"].tap()
+    app.tabBars.buttons["Subscriptions"].tap()
+    // iPhone names a subscription that never downloaded by its place in the list.
+    let kept = app.buttons.matching(NSPredicate(format: "label CONTAINS '0 servers' AND label CONTAINS 'Last update failed'"))
+    XCTAssertTrue(kept.firstMatch.waitForExistence(timeout: 5))
+    XCTAssertEqual(kept.count, 1)
+  }
+
+  // New server adds the one server typed into its form, with nothing downloaded: a field the core refuses stays named
+  // with the draft, and Add stores the server as a pasted link would.
+  @MainActor
+  func testNewServerAddsOneTypedServer() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    let start = app.buttons.matching(NSPredicate(format: "label == 'New server'")).firstMatch
+    XCTAssertTrue(start.waitForExistence(timeout: 10))
+    start.tap()
+    let add = app.buttons["newServer.add"], host = app.textFields["newServer.host"]
+    XCTAssertTrue(add.waitForExistence(timeout: 5))
+    add.tap()
+    let error = app.staticTexts["newServer.error"]
+    XCTAssertTrue(error.waitForExistence(timeout: 5))
+    XCTAssertTrue(error.label.contains("Address") && error.label.contains("Required"), error.label)
+    // The UUID is a secret: it is typed into a masked field.
+    XCTAssertTrue(app.secureTextFields["newServer.id"].exists)
+    app.textFields["newServer.name"].tap()
+    app.textFields["newServer.name"].typeText("Typed server")
+    host.tap()
+    host.typeText("127.0.0.1")
+    XCTAssertFalse(error.exists, "editing clears the reason")
+    app.textFields["newServer.port"].tap()
+    app.textFields["newServer.port"].typeText("8443")
+    app.secureTextFields["newServer.id"].tap()
+    app.secureTextFields["newServer.id"].typeText("00000000-0000-4000-8000-000000000001")
+    add.tap()
+    XCTAssertTrue(add.waitForNonExistence(timeout: 10))
+    // It is the selected server on Home, in the local group a pasted link joins.
+    XCTAssertTrue(app.staticTexts["Typed server"].firstMatch.waitForExistence(timeout: 10))
+    app.tabBars.buttons["Subscriptions"].tap()
+    let local = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Local profiles' AND label CONTAINS '1 server'"))
+    XCTAssertTrue(local.firstMatch.waitForExistence(timeout: 5))
+  }
+
+  // With no routing profile yet, a subscription's routing choice offers New profile, whose Save adds one profile that
+  // the choice then lists, without assigning it.
+  @MainActor
+  func testEmptyRoutingChoiceOffersNewProfile() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    XCTAssertTrue(app.buttons["import"].waitForExistence(timeout: 10))
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    app.tabBars.buttons["Subscriptions"].tap()
+    let group = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Local profiles")).firstMatch
+    XCTAssertTrue(group.waitForExistence(timeout: 5))
+    group.tap()
+    let create = app.buttons["subscription.newRoutingProfile"]
+    reveal(create, in: app)
+    create.tap()
+    let save = app.buttons["Save"]
+    XCTAssertTrue(save.waitForExistence(timeout: 5))
+    save.tap()
+    XCTAssertTrue(create.waitForNonExistence(timeout: 10), "the saved profile did not replace New profile")
+    // The choice now offers it and still says the subscription uses none.
+    let choice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Routing profile'")).firstMatch
+    XCTAssertTrue(choice.isEnabled)
+    XCTAssertTrue(choice.label.contains("App default"), choice.label)
   }
 
   // A lock sends the app to the background and an unlock brings back the same Home. The Simulator has no
@@ -369,6 +518,15 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(viewing.waitForExistence(timeout: 5), "the strip does not say the subscription runs another profile")
     app.buttons["routing.use"].tap()
     XCTAssertTrue(viewing.waitForNonExistence(timeout: 10))
+    // The bar's icons draw in Import's color, not the accent.
+    let refresh = app.buttons["routing.refresh"]
+    expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: refresh)
+    waitForExpectations(timeout: 10)
+    let screen = app.screenshot().image
+    let ink = [app.buttons["import"], refresh, app.buttons["routing.actions"]].map { darkestPixel(in: $0.frame, of: screen) }
+    for color in ink.dropFirst() {
+      XCTAssertLessThan(zip(color, ink[0]).map { abs($0 - $1) }.max() ?? 0, 6, "toolbar ink differs: \(ink)")
+    }
     let network = element("routing.step.network"), rules = element("routing.step.rules"), other = element("routing.step.other")
     XCTAssertTrue(element("routing.chip.domain:ru").waitForExistence(timeout: 10), "the rules show no chips")
     // Steps in order, then DNS.
@@ -554,8 +712,32 @@ final class ElarniUITests: XCTestCase {
     // The other tabs.
     app.swipeDown(); app.swipeDown()
     app.segmentedControls["routing.editor.section"].buttons[words.dns].tap()
-    XCTAssertTrue(element("routing.editor.dns.Remote").waitForExistence(timeout: 5))
+    XCTAssertTrue(element("routing.editor.dns.0").waitForExistence(timeout: 5))
+    XCTAssertTrue(element("routing.editor.dns.1").exists)
     shot("dns")
+    // Add lookup › System DNS: the network's own DNS first, only for the names typed into it.
+    let addLookup = element("routing.editor.dns.addLookup")
+    app.swipeUp()
+    reach(addLookup)
+    shot("dns-add")
+    let addSystem = app.buttons["routing.editor.dns.addSystem"]
+    // A tap while the list still scrolls only stops it: tap again until the menu is open.
+    for _ in 0..<3 where !addSystem.exists {
+      addLookup.tap()
+      _ = addSystem.waitForExistence(timeout: 3)
+    }
+    XCTAssertTrue(addSystem.exists, "Add lookup did not open its menu")
+    addSystem.tap()
+    let systemName = app.textFields["routing.editor.dns.system.add"]
+    XCTAssertTrue(systemName.waitForExistence(timeout: 5))
+    // The new row is at the top of the list: bring it out from under the bar.
+    for _ in 0..<4 where systemName.frame.minY < 200 { app.swipeDown() }
+    reach(systemName)
+    systemName.tap()
+    systemName.typeText("*.internal.lan\n")
+    XCTAssertTrue(element("routing.editor.dns.system.*.internal.lan").waitForExistence(timeout: 5))
+    shot("dns-system")
+    for _ in 0..<4 { app.swipeDown() }
     app.segmentedControls["routing.editor.section"].buttons[words.advanced].tap()
     XCTAssertTrue(element("routing.editor.strategy").waitForExistence(timeout: 5))
     shot("advanced")
@@ -701,6 +883,39 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(app.staticTexts["No log lines yet. The core records them while it runs."].waitForExistence(timeout: 5))
   }
 
+  // Settings › DNS opens Custom DNS with nothing imported: its Save stores the resolvers and chooses them, and the
+  // Routing tab's DNS card says which DNS is in force.
+  @MainActor
+  func testCustomDNSWorksWithoutAServerOrProfile() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "DNS")
+    let open = app.buttons["settings.customDNS"]
+    XCTAssertTrue(open.waitForExistence(timeout: 5))
+    reveal(open, in: app)
+    open.tap()
+    XCTAssertTrue(app.navigationBars["Custom DNS"].waitForExistence(timeout: 5))
+    // Its scope is said before Save, and it has no rules or other tabs.
+    XCTAssertTrue(app.descendants(matching: .any)["routing.editor.customScope"].exists)
+    XCTAssertFalse(app.segmentedControls["routing.editor.section"].exists)
+    let remote = app.textFields["routing.editor.dns.ip.0"]
+    XCTAssertTrue(remote.waitForExistence(timeout: 5))
+    remote.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+    let saved = remote.value as? String ?? ""
+    remote.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: saved.count) + "9.9.9.9")
+    app.buttons["routing.editor.save"].tap()
+    XCTAssertTrue(app.navigationBars["Custom DNS"].waitForNonExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["9.9.9.9 · UDP, 1.1.1.1 · UDP"].waitForExistence(timeout: 5))
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(app.staticTexts["Custom DNS, chosen in Settings → DNS."].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.descendants(matching: .any)["routing.dns.customSummary"].exists)
+    XCTAssertTrue(app.buttons["routing.dns.custom"].exists)
+    XCTAssertFalse(app.buttons["routing.dns.editProfile"].exists)
+  }
+
   @MainActor
   func testSettingsRejectInvalidPortAndRetainSavedValue() throws {
     continueAfterFailure = false
@@ -840,6 +1055,19 @@ final class ElarniSettingsUITests: XCTestCase {
     // The page title says so: "Saving…", then "Saved" for a moment.
     XCTAssertTrue(app.navigationBars["Advanced"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
     XCTAssertEqual(mux.value as? String, "1")
+    // The kill switch's level is a menu that saves itself, as a switch does; the footnote follows the level.
+    settingsCategory(app, "Apps & routes")
+    let killSwitch = app.buttons["killSwitch"]
+    let offNote = app.staticTexts["If the VPN fails, traffic goes outside the tunnel."]
+    let standardNote = app.staticTexts["If the VPN fails, traffic the tunnel’s routes cover is blocked. Direct rules work."]
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Off"), killSwitch.label)
+    XCTAssertTrue(offNote.exists)
+    killSwitch.tap()
+    menuChoice(app, "Standard", forward: true)
+    XCTAssertTrue(app.navigationBars["Apps & routes"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
+    XCTAssertTrue(standardNote.waitForExistence(timeout: 5))
+    XCTAssertFalse(offNote.exists)
     // Back saves a picked value and a typed field.
     settingsCategory(app, "Server tests")
     app.buttons["probeTimeout"].tap()
@@ -876,6 +1104,49 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(app.buttons["themePicker"].label.contains("Dark"))
     settingsCategory(app, "Connection")
     XCTAssertEqual(port.value as? String, "10890")
+    settingsCategory(app, "Apps & routes")
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Standard"), killSwitch.label)
+    XCTAssertTrue(standardNote.exists)
+  }
+
+  // Strict with a rule that goes Direct: Settings, the Routing page and Home warn. Switch to Standard on Home saves the
+  // level, and the warnings go.
+  @MainActor
+  func testStrictWithADirectRuleWarnsAndOffersStandard() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    importClipboard(app, text: #"{"Name":"Direct rules","DirectSites":["domain:example.com"],"RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
+    XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
+    app.buttons["routing.use"].tap()
+    XCTAssertTrue(element("routing.viewing").waitForNonExistence(timeout: 10))
+    XCTAssertFalse(element("routing.strictWarning").exists)
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "Apps & routes")
+    let killSwitch = app.buttons["killSwitch"]
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    killSwitch.tap()
+    menuChoice(app, "Strict", forward: true)
+    XCTAssertTrue(element("strictDirectWarning").waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["Apps & routes"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(element("routing.strictWarning").waitForExistence(timeout: 10))
+    app.tabBars.buttons["Home"].tap()
+    let home = element("home.strictDirectWarning")
+    XCTAssertTrue(home.waitForExistence(timeout: 10))
+    let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Home - Strict with Direct"; image.lifetime = .keepAlways; add(image)
+    app.buttons["home.switchToStandard"].tap()
+    XCTAssertTrue(home.waitForNonExistence(timeout: 10))
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(element("routing.strictWarning").waitForNonExistence(timeout: 10))
+    app.tabBars.buttons["Settings"].tap()
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Standard"), killSwitch.label)
   }
 
   @MainActor
@@ -901,7 +1172,7 @@ final class ElarniSettingsUITests: XCTestCase {
     for (category, content) in [
       ("General", "Connection recovery"), ("Appearance", "themePicker"),
       ("Connection", "SOCKS port"), ("DNS", "DNS settings"),
-      ("Apps & routes", "Kill switch"), ("Advanced", "Fragmentation"),
+      ("Apps & routes", "killSwitch"), ("Advanced", "Fragmentation"),
       ("Server tests", "Test type"), ("Backup and repair", "Create encrypted backup"),
       ("System info", "Operating system"), ("Route table", "Configured included routes")
     ] {
@@ -1243,4 +1514,63 @@ private extension XCTestCase {
     field.typeText(text)
     XCTAssertEqual(field.value as? String, text)
   }
+}
+
+/// The darkest pixel inside `frame` (points) of a screenshot as 0-255 RGB: an icon's or label's ink on a light bar.
+func darkestPixel(in frame: CGRect, of image: UIImage) -> [Int] {
+  guard let source = image.cgImage else { return [255, 255, 255] }
+  let scale = CGFloat(source.width) / image.size.width
+  let rect = CGRect(x: frame.minX * scale, y: frame.minY * scale, width: frame.width * scale, height: frame.height * scale).integral
+  guard let crop = source.cropping(to: rect),
+        let context = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8, bytesPerRow: crop.width * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+  else { return [255, 255, 255] }
+  context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+  guard let data = context.data?.assumingMemoryBound(to: UInt8.self) else { return [255, 255, 255] }
+  var best = [255, 255, 255]
+  for index in stride(from: 0, to: crop.width * crop.height * 4, by: 4) {
+    let pixel = [Int(data[index]), Int(data[index + 1]), Int(data[index + 2])]
+    if pixel.reduce(0, +) < best.reduce(0, +) { best = pixel }
+  }
+  return best
+}
+
+/// A subscription feed on loopback for the app under test; its body can change between downloads.
+final class FeedFixture: @unchecked Sendable {
+  private let listener: NWListener
+  private let queue = DispatchQueue(label: "ui-feed-fixture")
+  private let lock = NSLock()
+  private var current: String
+  private var served = 0
+  var body: String {
+    get { lock.withLock { current } }
+    set { lock.withLock { current = newValue } }
+  }
+  var requests: Int { lock.withLock { served } }
+  var port: UInt16 { listener.port?.rawValue ?? 0 }
+
+  init(body: String) throws {
+    current = body
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    listener = try NWListener(using: parameters)
+    listener.newConnectionHandler = { [self] peer in
+      peer.start(queue: queue)
+      peer.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, _, _ in
+        guard data != nil else { peer.cancel(); return }
+        let payload = lock.withLock { served += 1; return Data(current.utf8) }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: \(payload.count)\r\n\r\n"
+        peer.send(content: Data(head.utf8) + payload, completion: .contentProcessed { _ in peer.cancel() })
+      }
+    }
+    let ready = DispatchSemaphore(value: 0)
+    listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+    listener.start(queue: queue)
+    guard ready.wait(timeout: .now() + 5) == .success else {
+      listener.cancel()
+      throw NSError(domain: "FeedFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "the feed did not start listening"])
+    }
+  }
+
+  func stop() { listener.cancel() }
 }

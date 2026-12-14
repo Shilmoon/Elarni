@@ -141,6 +141,11 @@ abstract interface class TunnelControl implements RoutingExplain {
     List<String> apps = const [],
   });
 
+  /// What the selected server sends Direct under the saved settings and its
+  /// subscription's routing ([decodeDirectSources]); null when not known. Only
+  /// macOS answers: elsewhere the kill switch does not drop Direct traffic.
+  Future<List<DirectSource>?> directSources();
+
   /// Gives this subscription a new device ID; the others keep theirs.
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id);
   Future<Map<String, Object?>> configureAutomation(
@@ -204,6 +209,11 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// Desktop core only: releases a reservation from [reserveIdleUpdate].
   Future<void> releaseIdleUpdate();
+
+  /// Desktop core only: the Wi-Fi network this computer has joined, read now,
+  /// `{'name': String?, 'denied': bool}`. The name is null off Wi-Fi and when
+  /// the system keeps it from Elarni (`denied`).
+  Future<Map<String, Object?>> currentWiFi();
   Future<Map<String, Object?>> shareClient(
     String id, {
     bool subscription = false,
@@ -211,6 +221,15 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// [text] as a QR code: `{'png': base64}`, without it when it is too long.
   Future<Map<String, Object?>> qrCode(String text);
+
+  /// New server: the text an import adds as exactly one server, made from the
+  /// form's [fields] or taken from its advanced [text]; otherwise the `field`
+  /// that keeps it from being one ("config" for the advanced text, "server"
+  /// when the fields make no usable server). Stores and fetches nothing.
+  Future<({String? text, String? field})> composeServer({
+    Map<String, Object?>? fields,
+    String? text,
+  });
 
   /// The share links of [nodeIds] in a local group, one per line in group
   /// order. A server without one is refused as `no_share_link`, with its name
@@ -260,6 +279,11 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<NodeSelectionResult> selectNode(String id);
   Future<RoutingSnapshot> routingProfiles();
   Future<RoutingSnapshot> importRouting(String content);
+
+  /// New profile: saves [content] as one more local profile, under a free
+  /// name when another has its name, and never replaces or assigns one.
+  /// [RoutingSnapshot.createdId] names it.
+  Future<RoutingSnapshot> createRoutingProfile(String content);
   Future<RoutingSnapshot> updateRoutingProfile(String id, String content);
   Future<RoutingSnapshot> duplicateRoutingProfile(String id);
   Future<RoutingSnapshot> deleteRoutingProfile(String id);
@@ -315,17 +339,19 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<Map<String, Object?>> systemInfo();
   Future<Map<String, Object?>> routeTable();
 
-  /// Registers or removes the start at login. Windows and Linux write [hidden]
-  /// into the login entry, which then starts the app hidden in the tray, and
-  /// report it back as `launchHidden`; macOS ignores it.
+  /// Registers or removes the start at login. With [hidden] the login entry
+  /// starts the app hidden in the tray (the menu bar on macOS); Windows and Linux
+  /// write it into the login entry, macOS keeps it beside its login item. All
+  /// report it back as `launchHidden`.
   Future<Map<String, Object?>> setLaunchAtLogin(
     bool enabled, {
     bool hidden = false,
   });
 
-  /// Windows: lets this account connect System-wide VPN through the Elarni VPN
-  /// service, without a consent prompt each app session; changing it asks once.
-  /// Returns `{'vpnService': bool}`.
+  /// Windows and Linux: lets this account connect System-wide VPN through the
+  /// Elarni VPN service, without a consent prompt each app session; changing it
+  /// asks once. Linux offers it only where systemInfo reports
+  /// `vpnServiceSupported`. Returns `{'vpnService': bool}`.
   Future<Map<String, Object?>> setVPNService(bool enabled);
   Future<Map<String, Object?>> exportEvidence({
     List<String> issueCodes = const [],
@@ -344,10 +370,13 @@ final class NativeTunnelControl implements TunnelControl {
     invoke,
     void Function(void Function(String?)?)? importListener,
     void Function(void Function()?)? stateListener,
+    bool? macOS,
   }) : _invoke = invoke,
        _importListener = importListener,
-       _stateListenerRegistrar = stateListener;
+       _stateListenerRegistrar = stateListener,
+       _macOS = macOS ?? Platform.isMacOS;
 
+  final bool _macOS;
   final void Function(void Function(String?)?)? _importListener;
   final void Function(void Function()?)? _stateListenerRegistrar;
   void Function()? _stateListener;
@@ -615,6 +644,10 @@ final class NativeTunnelControl implements TunnelControl {
   }
 
   @override
+  Future<Map<String, Object?>> currentWiFi() =>
+      _mapResult('currentWiFi', <String, Object?>{});
+
+  @override
   Future<Map<String, Object?>> shareClient(
     String id, {
     bool subscription = false,
@@ -623,6 +656,18 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<Map<String, Object?>> qrCode(String text) =>
       _mapResult('qrCode', {'text': text});
+
+  @override
+  Future<({String? text, String? field})> composeServer({
+    Map<String, Object?>? fields,
+    String? text,
+  }) async {
+    final value = await _mapResult('composeServer', {
+      if (fields != null) 'fields': fields,
+      if (text != null) 'text': text,
+    });
+    return (text: value['text'] as String?, field: value['field'] as String?);
+  }
 
   @override
   Future<String> shareLinks(
@@ -737,6 +782,18 @@ final class NativeTunnelControl implements TunnelControl {
     }
     return RoutingSnapshot.fromMap(
       await _mapResult('importRouting', <String, Object?>{'content': content}),
+    );
+  }
+
+  @override
+  Future<RoutingSnapshot> createRoutingProfile(String content) async {
+    if (content.isEmpty || content.length > 4 * 1024 * 1024) {
+      throw const FormatException('Routing input is invalid.');
+    }
+    return RoutingSnapshot.fromMap(
+      await _mapResult('createRoutingProfile', <String, Object?>{
+        'content': content,
+      }),
     );
   }
 
@@ -861,6 +918,16 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
       RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
+
+  @override
+  Future<List<DirectSource>?> directSources() async {
+    if (!_macOS) return null;
+    try {
+      return decodeDirectSources(await _mapResult('directSources'));
+    } on PlatformException {
+      return null;
+    }
+  }
 
   @override
   Future<TunnelSettings> tunnelSettings() async =>
@@ -1232,6 +1299,12 @@ final class PingResult {
   final String? exitIP, exitCountry;
 }
 
+/// The macOS kill switch. Off: the app may stop and restart the tunnel after a
+/// failure. Standard: after a failure the tunnel's routes stay and the app
+/// never stops it by itself. Strict: also Include all networks, the system
+/// sending every connection into the tunnel.
+enum KillSwitchLevel { off, standard, strict }
+
 final class TunnelSettings {
   const TunnelSettings({
     this.schemaVersion = 1,
@@ -1244,6 +1317,7 @@ final class TunnelSettings {
     this.preferredIP = 'ipv4',
     this.profilePreferredIP = 'inherit',
     this.profileDNSMode = 'inherit',
+    this.customDNS,
     this.httpInboundEnabled = false,
     this.socksPort = 10890,
     this.httpPort = 10891,
@@ -1256,6 +1330,7 @@ final class TunnelSettings {
     this.subscriptionAutoUpdateHours = 4,
     this.enforceRoutes = false,
     this.includeAllNetworks = false,
+    this.protectOnFailure = false,
     this.blockWithoutVPN = false,
     this.disconnectOnSleep = false,
     this.useDNSFromJSON = true,
@@ -1292,6 +1367,10 @@ final class TunnelSettings {
     profileDNSMode:
         value['profileDNSMode'] as String? ??
         (value['useDNSFromJSON'] == false ? 'default' : 'inherit'),
+    customDNS: switch (value['customDNS']) {
+      final Map fields => Map<String, Object?>.from(fields),
+      _ => null,
+    },
     httpInboundEnabled: value['httpInboundEnabled'] as bool? ?? false,
     socksPort: value['socksPort'] as int? ?? 10890,
     httpPort: value['httpPort'] as int? ?? 10891,
@@ -1308,6 +1387,7 @@ final class TunnelSettings {
         value['subscriptionAutoUpdateHours'] as int? ?? 4,
     enforceRoutes: value['enforceRoutes'] as bool? ?? false,
     includeAllNetworks: value['includeAllNetworks'] as bool? ?? false,
+    protectOnFailure: value['protectOnFailure'] as bool? ?? false,
     blockWithoutVPN: value['blockWithoutVPN'] as bool? ?? false,
     disconnectOnSleep: value['disconnectOnSleep'] as bool? ?? false,
     useDNSFromJSON: value['useDNSFromJSON'] as bool? ?? true,
@@ -1377,6 +1457,11 @@ final class TunnelSettings {
   final String preferredIP;
   final String profilePreferredIP;
   final String profileDNSMode;
+
+  /// Settings > DNS's own resolvers: a routing profile's DNS fields, as the
+  /// domain's `customDns` checked them. Used for every server while
+  /// [profileDNSMode] is `custom`, and kept as it is under another choice.
+  final Map<String, Object?>? customDNS;
   final bool httpInboundEnabled;
   final int socksPort;
   final int httpPort;
@@ -1401,6 +1486,25 @@ final class TunnelSettings {
   final int subscriptionAutoUpdateHours;
   final bool enforceRoutes;
   final bool includeAllNetworks;
+
+  /// macOS: after a failure the tunnel's routes stay and the app does not
+  /// stop it by itself. Only Windows and Linux ignore it.
+  final bool protectOnFailure;
+
+  /// The macOS kill switch, derived: Strict is [includeAllNetworks] whatever
+  /// [protectOnFailure] says, so a record an older version saved stays Strict.
+  KillSwitchLevel get killSwitchLevel => includeAllNetworks
+      ? KillSwitchLevel.strict
+      : protectOnFailure
+      ? KillSwitchLevel.standard
+      : KillSwitchLevel.off;
+
+  /// These settings with [level] chosen, both fields as one choice.
+  TunnelSettings withKillSwitchLevel(KillSwitchLevel level) => copyWith(
+    includeAllNetworks: level == KillSwitchLevel.strict,
+    protectOnFailure: level != KillSwitchLevel.off,
+  );
+
   // Windows and Linux keep their tunnel guard after an unexpected exit.
   final bool blockWithoutVPN;
   final bool disconnectOnSleep;
@@ -1556,6 +1660,7 @@ final class TunnelSettings {
         ? null
         : profilePreferredIP,
     'profileDNSMode': profileDNSMode,
+    'customDNS': customDNS,
     'httpInboundEnabled': httpInboundEnabled,
     'socksPort': socksPort,
     'httpPort': httpPort,
@@ -1567,6 +1672,7 @@ final class TunnelSettings {
     'subscriptionAutoUpdateHours': subscriptionAutoUpdateHours,
     'enforceRoutes': enforceRoutes,
     'includeAllNetworks': includeAllNetworks,
+    'protectOnFailure': protectOnFailure,
     'blockWithoutVPN': blockWithoutVPN,
     'disconnectOnSleep': disconnectOnSleep,
     'useDNSFromJSON': useDNSFromJSON,
@@ -1600,6 +1706,7 @@ final class TunnelSettings {
     String? preferredIP,
     String? profilePreferredIP,
     String? profileDNSMode,
+    Map<String, Object?>? customDNS,
     bool? httpInboundEnabled,
     int? socksPort,
     int? httpPort,
@@ -1611,6 +1718,7 @@ final class TunnelSettings {
     int? subscriptionAutoUpdateHours,
     bool? enforceRoutes,
     bool? includeAllNetworks,
+    bool? protectOnFailure,
     bool? blockWithoutVPN,
     bool? disconnectOnSleep,
     bool? useDNSFromJSON,
@@ -1643,6 +1751,7 @@ final class TunnelSettings {
     preferredIP: preferredIP ?? this.preferredIP,
     profilePreferredIP: profilePreferredIP ?? this.profilePreferredIP,
     profileDNSMode: profileDNSMode ?? this.profileDNSMode,
+    customDNS: customDNS ?? this.customDNS,
     httpInboundEnabled: httpInboundEnabled ?? this.httpInboundEnabled,
     socksPort: socksPort ?? this.socksPort,
     httpPort: httpPort ?? this.httpPort,
@@ -1657,6 +1766,7 @@ final class TunnelSettings {
         subscriptionAutoUpdateHours ?? this.subscriptionAutoUpdateHours,
     enforceRoutes: enforceRoutes ?? this.enforceRoutes,
     includeAllNetworks: includeAllNetworks ?? this.includeAllNetworks,
+    protectOnFailure: protectOnFailure ?? this.protectOnFailure,
     blockWithoutVPN: blockWithoutVPN ?? this.blockWithoutVPN,
     disconnectOnSleep: disconnectOnSleep ?? this.disconnectOnSleep,
     useDNSFromJSON: useDNSFromJSON ?? this.useDNSFromJSON,
@@ -2096,6 +2206,7 @@ final class RoutingSnapshot {
     required this.profiles,
     required this.assignments,
     this.duplicatedId,
+    this.createdId,
   });
 
   factory RoutingSnapshot.fromMap(Map<String, Object?> value) =>
@@ -2111,12 +2222,15 @@ final class RoutingSnapshot {
           value['assignments'] as Map? ?? const <String, String>{},
         ),
         duplicatedId: value['duplicatedId'] as String?,
+        createdId: value['createdId'] as String?,
       );
 
   final List<RoutingProfile> profiles;
   final Map<String, String> assignments;
   // Returned by duplicateRoutingProfile so the page opens the exact copy.
   final String? duplicatedId;
+  // Returned by createRoutingProfile: the profile New profile saved.
+  final String? createdId;
 }
 
 final class RoutingProfile {

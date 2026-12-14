@@ -163,8 +163,8 @@ the release commit; flag any that is not before starting the build.
 1. Bump `version` in `pubspec.yaml`; never reuse a published version.
 2. Build with the pinned toolchains (`mise.toml`, `rust-toolchain.toml`) from a
    clean checkout, using `lib/main.dart`.
-3. Run the checks in [TESTING.md](TESTING.md), including
-   `python scripts/check-server-cores` on each OS.
+3. Wait for a passing Development checks run on the commit (CI runs the suites,
+   including `python scripts/check-server-cores`, on Linux, Windows and macOS).
 
 Each packager refuses a non-empty output directory and writes
 `release-manifest.json`, `project-source-manifest.json` and `SHA256SUMS`.
@@ -243,7 +243,4 @@ See [linux/README.md](../linux/README.md) for installation.
   Check that settings, servers and routing survive and no routes or DNS changes
   are left behind.
 - Check that uninstall keeps user data.
-- Record idle cost with `python scripts/measure-idle --seconds 300`.
-- Publish the packages, `SHA256SUMS`, source archives, notices and release notes
-  together.
 - Read the notes against [Release notes](#release-notes): short, for users, the full list linked.

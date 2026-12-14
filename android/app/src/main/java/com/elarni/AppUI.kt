@@ -27,6 +27,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -73,6 +75,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -88,7 +95,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
-@Composable fun RouteIcon(kind: String, description: String? = null, color: Color = MaterialTheme.colorScheme.onSurface, iconSize: Dp = 24.dp) {
+// Icons take their container's content color, so they match their neighbours and dim with a disabled button.
+@Composable fun RouteIcon(kind: String, description: String? = null, color: Color = LocalContentColor.current, iconSize: Dp = 24.dp) {
     Canvas(Modifier.size(iconSize).then(if (description == null) Modifier else Modifier.semantics { contentDescription = description })) {
         val stroke = Stroke(1.8f, cap = StrokeCap.Round)
         scale(size.width / 24, size.height / 24, Offset.Zero) {
@@ -143,35 +151,29 @@ import kotlinx.coroutines.withContext
 
 internal data class AccentColors(val tint: Color, val fill: Color)
 
-internal fun accentColors(name: String, dark: Boolean): AccentColors = if (dark) when (name) {
-    "evergreen" -> AccentColors(Color(0xFF7FDCB2), Color(0xFF2F7A5E))
-    "teal" -> AccentColors(Color(0xFF5FD6C6), Color(0xFF00796B))
-    "purple" -> AccentColors(Color(0xFFA79CFF), Color(0xFF5546E8))
-    "orange" -> AccentColors(Color(0xFFF0A94A), Color(0xFFA65F00))
-    else -> AccentColors(Color(0xFF6FB0FF), Color(0xFF006EF0))
-} else when (name) {
-    "evergreen" -> AccentColors(Color(0xFF284D42), Color(0xFF284D42))
-    "teal" -> AccentColors(Color(0xFF006B60), Color(0xFF006B60))
-    "purple" -> AccentColors(Color(0xFF65429E), Color(0xFF65429E))
-    "orange" -> AccentColors(Color(0xFF944600), Color(0xFF944600))
-    else -> AccentColors(Color(0xFF205BB5), Color(0xFF205BB5))
+// design/palette.json; an unknown name gets blue, the last accent.
+private fun paletteAccent(name: String) = Palette.accents[name] ?: Palette.accents.values.last()
+
+internal fun accentColors(name: String, dark: Boolean): AccentColors = paletteAccent(name).let {
+    if (dark) AccentColors(it.darkTint, it.darkFill) else AccentColors(it.light, it.light)
 }
 
-// The accent on the light theme's dark bars (snackbar, routing changes). It keeps the values the light theme had
-// before the dark accents were retuned, so the light theme looks as it did.
-internal fun lightInversePrimary(name: String): Color = when (name) {
-    "evergreen" -> Color(0xFF89A69A)
-    "teal" -> Color(0xFF68DBCB)
-    "purple" -> Color(0xFFD2BCFF)
-    "orange" -> Color(0xFFFFB685)
-    else -> Color(0xFFA8C7FF)
-}
+// The accent on the light theme's dark bars (snackbar, routing changes).
+internal fun lightInversePrimary(name: String): Color = paletteAccent(name).inverse
 
-internal val LocalAccentFill = staticCompositionLocalOf { Color(0xFF284D42) }
+internal val LocalAccentFill = staticCompositionLocalOf { paletteAccent("evergreen").light }
 internal val LocalDarkTheme = staticCompositionLocalOf { false }
 
-@Composable internal fun accentButtonColors() = ButtonDefaults.buttonColors(containerColor = LocalAccentFill.current, contentColor = Color.White)
-@Composable internal fun accentSwitchColors() = SwitchDefaults.colors(checkedTrackColor = LocalAccentFill.current, checkedThumbColor = Color.White)
+/** The palette color for the app's theme, which can differ from the system's. */
+internal val PaletteColor.current: Color @Composable @ReadOnlyComposable get() = of(LocalDarkTheme.current)
+
+@Composable internal fun accentButtonColors() = ButtonDefaults.buttonColors(containerColor = LocalAccentFill.current, contentColor = Palette.onAccent.current)
+// Action icons in bars, headers and rows are grey; the accent is for primary actions, selection and links.
+@Composable internal fun actionIconColors() = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+@Composable internal fun actionTextColors() = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+// The checkmark on the chosen menu item is selection, so it takes the accent and dims with a disabled item.
+@Composable internal fun checkedItemColors() = MenuDefaults.itemColors(trailingIconColor = MaterialTheme.colorScheme.primary)
+@Composable internal fun accentSwitchColors() = SwitchDefaults.colors(checkedTrackColor = LocalAccentFill.current, checkedThumbColor = Palette.onAccent.current)
 
 @Composable internal fun AppMenu(expanded: Boolean, onDismissRequest: () -> Unit, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     if (LocalDarkTheme.current) DropdownMenu(expanded, onDismissRequest, modifier, containerColor = MaterialTheme.colorScheme.surfaceBright, shadowElevation = 8.dp,
@@ -183,30 +185,27 @@ internal val LocalDarkTheme = staticCompositionLocalOf { false }
     val dark = when (settings.string("theme", "system")) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
     val accentName = settings.string("accent", "evergreen")
     val (accent, fill) = accentColors(accentName, dark)
-    val surface = if (dark) Color(0xFF202124) else Color.White
-    val foreground = if (dark) Color(0xFFF3F4F7) else Color(0xFF111827)
+    val surface = Palette.page.of(dark)
+    val foreground = Palette.text.of(dark)
+    val onTint = Palette.onTint.of(dark)
     val container = lerp(surface, accent, if (dark) 0.23f else 0.14f)
     val scheme = (if (dark) darkColorScheme() else lightColorScheme()).copy(
-        primary = accent, onPrimary = if (dark) Color(0xFF10151D) else Color.White,
+        primary = accent, onPrimary = onTint,
         primaryContainer = container, onPrimaryContainer = foreground,
-        secondary = accent, onSecondary = if (dark) Color(0xFF10151D) else Color.White,
+        secondary = accent, onSecondary = onTint,
         secondaryContainer = container, onSecondaryContainer = foreground,
         tertiary = accent, tertiaryContainer = container, onTertiaryContainer = foreground,
         surface = surface, onSurface = foreground, background = surface, onBackground = foreground,
-        inverseSurface = if (dark) Color(0xFFE8EAF0) else Color(0xFF303238),
-        inverseOnSurface = if (dark) Color(0xFF111827) else Color(0xFFF3F4F7),
+        inverseSurface = Palette.inverse.of(dark), inverseOnSurface = Palette.onInverse.of(dark),
         inversePrimary = if (dark) accentColors(accentName, false).tint else lightInversePrimary(accentName),
-        surfaceDim = if (dark) Color(0xFF191A1D) else Color(0xFFE8EAF0),
-        surfaceBright = if (dark) Color(0xFF3B3E45) else Color.White,
-        surfaceContainerLowest = if (dark) Color(0xFF191A1D) else Color.White,
-        surfaceVariant = if (dark) Color(0xFF34373E) else Color(0xFFE8EAF0),
-        onSurfaceVariant = if (dark) Color(0xFFAEB3BF) else Color(0xFF626A7C),
-        surfaceContainer = if (dark) Color(0xFF292B30) else Color(0xFFF1F2F5),
-        surfaceContainerLow = if (dark) Color(0xFF25272C) else Color(0xFFF6F7F9),
-        surfaceContainerHigh = if (dark) Color(0xFF303238) else Color(0xFFEFF0F4),
-        surfaceContainerHighest = if (dark) Color(0xFF34373E) else Color(0xFFE8EAF0),
-        surfaceTint = accent, outline = if (dark) Color(0xFF89909D) else Color(0xFF747B89),
-        outlineVariant = if (dark) Color(0xFF3B3E45) else Color(0xFFDFE2E9),
+        surfaceDim = Palette.dim.of(dark), surfaceBright = Palette.bright.of(dark),
+        surfaceContainerLowest = Palette.lowest.of(dark), surfaceVariant = Palette.field.of(dark),
+        onSurfaceVariant = Palette.secondary.of(dark), surfaceContainer = Palette.container.of(dark),
+        surfaceContainerLow = Palette.raised.of(dark), surfaceContainerHigh = Palette.tile.of(dark),
+        surfaceContainerHighest = Palette.field.of(dark),
+        surfaceTint = accent, outline = Palette.outline.of(dark), outlineVariant = Palette.border.of(dark),
+        error = Palette.danger.of(dark), onError = Palette.dangerBackground.of(dark),
+        errorContainer = Palette.dangerBackground.of(dark), onErrorContainer = Palette.danger.of(dark),
     )
     SideEffect {
         // Follow the app's explicit theme even when Android uses the other one.
@@ -235,15 +234,172 @@ private val LocalReselect = compositionLocalOf { 0 }
 @Composable private fun ImportMenu(activity: MainActivity, enabled: Boolean, description: String = tr(R.string.import_profiles), scan: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton({ open = true }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = description }) {
-            RouteIcon("import", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.import_action))
+        TextButton({ open = true }, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = description }, colors = actionTextColors()) {
+            RouteIcon("import"); Spacer(Modifier.width(8.dp)); Text(tr(R.string.import_action))
         }
         AppMenu(open, { open = false }) {
+            DropdownMenuItem({ Text(tr(R.string.enter_subscription_url)) }, { open = false; activity.interaction.openSubscriptionURL() })
+            DropdownMenuItem({ Text(tr(R.string.new_server)) }, { open = false; activity.interaction.openNewServer() })
             DropdownMenuItem({ Text(tr(R.string.import_from_clipboard)) }, { open = false; activity.paste() })
             DropdownMenuItem({ Text(tr(R.string.open_file)) }, { open = false; activity.pick("import") })
             DropdownMenuItem({ Text(tr(R.string.scan_qr_code)) }, { open = false; scan() })
         }
     }
+}
+
+/** Enter subscription URL: the typed link comes in only as a subscription ("addSubscription"), never as a server or a routing
+ *  profile, and the clipboard stays as it is. A refusal stays under the field with the draft; a review or a saved subscription
+ *  closes the dialog, as does a first download that fails, which opens the subscription it kept. */
+@Composable private fun SubscriptionURLDialog(activity: MainActivity) {
+    val interaction = activity.interaction
+    val text = interaction.subscriptionURL ?: return
+    val pending = interaction.subscriptionURLPending
+    val error = interaction.subscriptionURLError
+    fun submit() {
+        if (interaction.subscriptionURLPending) return
+        if (text.isBlank()) { interaction.subscriptionURLError = tr(R.string.enter_the_subscription_link); return }
+        interaction.subscriptionURLPending = true; interaction.subscriptionURLError = null
+        activity.run("addSubscription", obj("url" to text), failed = { failure ->
+            interaction.subscriptionURLPending = false
+            if (failure?.source != null) interaction.subscriptionURL = null
+            else interaction.subscriptionURLError = errorMessage(failure?.code ?: "operation_failed")
+        }) { interaction.subscriptionURLPending = false; interaction.subscriptionURL = null }
+    }
+    AlertDialog(onDismissRequest = { if (!pending) interaction.subscriptionURL = null }, title = { Text(tr(R.string.enter_subscription_url)) },
+        text = {
+            OutlinedTextField(text, { interaction.subscriptionURL = it; interaction.subscriptionURLError = null }, Modifier.fillMaxWidth().testTag("subscription-url-field"),
+                enabled = !pending, singleLine = true, label = { Text(tr(R.string.subscription_url)) }, placeholder = { Text("https://") },
+                isError = error != null, supportingText = error?.let { { Text(it) } },
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }))
+        },
+        confirmButton = { TextButton(::submit, enabled = !pending) { Text(tr(R.string.add_action)) } },
+        dismissButton = { TextButton({ interaction.subscriptionURL = null }, enabled = !pending) { Text(tr(R.string.cancel)) } })
+}
+
+private val newServerCiphers = listOf("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305")
+private fun newServerSecurities(protocol: String) = when (protocol) {
+    "vless" -> listOf("none", "tls", "reality"); "vmess" -> listOf("none", "tls"); "trojan" -> listOf("tls"); else -> emptyList()
+}
+
+/** New server's form as the core reads it: only the fields of the chosen protocol. */
+internal fun newServerFields(draft: Map<String, String>): JSONObject {
+    fun value(key: String) = draft[key].orEmpty()
+    fun trimmed(key: String) = value(key).trim()
+    val protocol = value("protocol")
+    val security = value("security")
+    // An unreadable port is 0, which the core names as the field to fix.
+    val fields = obj("protocol" to protocol, "name" to trimmed("name"), "host" to trimmed("host"), "port" to (trimmed("port").toIntOrNull() ?: 0))
+    if (protocol in listOf("socks", "http", "https")) fields.put("username", value("username")).put("password", value("password"))
+    if (protocol in listOf("trojan", "shadowsocks")) fields.put("password", value("password"))
+    if (protocol == "shadowsocks") fields.put("method", value("method"))
+    if (protocol in listOf("vless", "vmess")) fields.put("id", trimmed("id"))
+    if (protocol == "vless" && value("flow").isNotEmpty()) fields.put("flow", value("flow"))
+    if (newServerSecurities(protocol).isNotEmpty()) {
+        fields.put("transport", value("transport")).put("security", security)
+        if (value("transport") == "ws") fields.put("path", trimmed("path")).put("hostHeader", trimmed("hostHeader"))
+        if (value("transport") == "grpc") fields.put("serviceName", trimmed("serviceName"))
+        if (security != "none") fields.put("sni", trimmed("sni")).put("fingerprint", trimmed("fingerprint"))
+        if (security == "reality") fields.put("publicKey", trimmed("publicKey")).put("shortId", trimmed("shortId"))
+    }
+    return fields
+}
+
+/** New server: a server typed field by field, or under Advanced as one link or Xray configuration. The core makes its link
+ *  ("composeServer") and the import a pasted link takes adds it; nothing is downloaded. A refusal keeps the draft with the
+ *  field to fix or the reason. */
+@Composable private fun NewServerDialog(activity: MainActivity) {
+    val interaction = activity.interaction
+    val draft = interaction.newServer ?: return
+    val pending = interaction.newServerPending
+    val protocol = draft["protocol"].orEmpty()
+    val advanced = draft["mode"] == "advanced"
+    val securities = newServerSecurities(protocol)
+    fun change(key: String, value: String) {
+        var next = draft + (key to value)
+        if (key == "protocol" && draft["security"] !in newServerSecurities(value)) next = next + ("security" to (newServerSecurities(value).firstOrNull() ?: "none"))
+        interaction.newServer = next
+        if (interaction.newServerField == key || interaction.newServerField == "server") interaction.newServerField = null
+        interaction.newServerMessage = null
+    }
+    fun error(key: String): String? = when {
+        interaction.newServerField != key -> null
+        key == "config" -> tr(R.string.server_config_invalid)
+        key == "port" -> tr(R.string.server_port_invalid)
+        draft[key].isNullOrBlank() -> tr(R.string.server_field_required)
+        else -> tr(R.string.server_field_invalid)
+    }
+    fun submit() {
+        if (interaction.newServerPending) return
+        interaction.newServerPending = true; interaction.newServerField = null; interaction.newServerMessage = null
+        val payload = if (advanced) obj("text" to draft["config"].orEmpty()) else obj("fields" to newServerFields(draft))
+        // On the repository's scope, which outlives a recreated activity, as the import it starts does.
+        activity.repository.scope.launch {
+            val composed = runCatching { Native.call("composeServer", payload) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                val text = composed?.string("text").orEmpty()
+                if (text.isEmpty()) {
+                    interaction.newServerPending = false
+                    interaction.newServerField = composed?.string("field")?.ifEmpty { null } ?: "server"
+                    return@withContext
+                }
+                activity.run("import", obj("text" to text), failed = { failure ->
+                    interaction.newServerPending = false
+                    interaction.newServerMessage = errorMessage(failure?.code ?: "operation_failed")
+                }) { interaction.newServerPending = false; interaction.newServer = null }
+            }
+        }
+    }
+    @Composable fun input(key: String, label: Int, secret: Boolean = false, type: KeyboardType = KeyboardType.Text, lines: Int = 1) =
+        OutlinedTextField(draft[key].orEmpty(), { change(key, it) }, Modifier.fillMaxWidth().testTag("new-server-$key"),
+            enabled = !pending, singleLine = lines == 1, minLines = lines, label = { Text(tr(label)) },
+            isError = error(key) != null, supportingText = error(key)?.let { { Text(it) } },
+            visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
+                keyboardType = if (secret) KeyboardType.Password else type))
+    @Composable fun choice(key: String, label: Int, choices: List<String>, labels: List<String> = choices) {
+        ChoiceField(tr(label), draft[key].orEmpty(), choices, labels, enabled = !pending) { change(key, it) }
+        error(key)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+    }
+    AlertDialog(onDismissRequest = { if (!pending) interaction.newServer = null }, title = { Text(tr(R.string.new_server)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(tr(R.string.new_server_help), style = MaterialTheme.typography.bodyMedium)
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    listOf("fields" to R.string.server_form_fields, "advanced" to R.string.server_form_advanced).forEachIndexed { index, (mode, label) ->
+                        SegmentedButton(advanced == (mode == "advanced"), { change("mode", mode); interaction.newServerField = null },
+                            SegmentedButtonDefaults.itemShape(index, 2), enabled = !pending) { Text(tr(label)) }
+                    }
+                }
+                if (advanced) input("config", R.string.server_config_label, lines = 6)
+                else {
+                    input("name", R.string.server_name)
+                    choice("protocol", R.string.server_protocol, listOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "https"),
+                        listOf("VLESS", "VMess", "Trojan", "Shadowsocks", "SOCKS5", "HTTP", "HTTPS"))
+                    input("host", R.string.server_address, type = KeyboardType.Uri)
+                    input("port", R.string.server_port, type = KeyboardType.Number)
+                    if (protocol in listOf("socks", "http", "https")) { input("username", R.string.server_username); input("password", R.string.server_password, secret = true) }
+                    if (protocol == "shadowsocks") choice("method", R.string.server_cipher, newServerCiphers)
+                    if (protocol in listOf("trojan", "shadowsocks")) input("password", R.string.server_password, secret = true)
+                    if (protocol in listOf("vless", "vmess")) input("id", R.string.server_uuid, secret = true)
+                    if (protocol == "vless") choice("flow", R.string.server_flow, listOf("", "xtls-rprx-vision"), listOf(tr(R.string.server_none), "xtls-rprx-vision"))
+                    if (securities.isNotEmpty()) {
+                        choice("transport", R.string.server_transport, listOf("tcp", "ws", "grpc"), listOf("TCP", "WebSocket", "gRPC"))
+                        if (draft["transport"] == "ws") { input("path", R.string.server_path); input("hostHeader", R.string.server_host_header) }
+                        if (draft["transport"] == "grpc") input("serviceName", R.string.server_service_name)
+                        choice("security", R.string.server_security, securities,
+                            securities.map { when (it) { "tls" -> "TLS"; "reality" -> "REALITY"; else -> tr(R.string.server_none) } })
+                        if (draft["security"] != "none") { input("sni", R.string.server_sni); input("fingerprint", R.string.server_fingerprint) }
+                        if (draft["security"] == "reality") { input("publicKey", R.string.server_public_key, secret = true); input("shortId", R.string.server_short_id) }
+                    }
+                }
+                val message = interaction.newServerMessage ?: tr(R.string.server_not_usable).takeIf { interaction.newServerField == "server" }
+                message?.let { Text(it, Modifier.testTag("new-server-error"), color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = { TextButton(::submit, Modifier.testTag("new-server-add"), enabled = !pending) { Text(tr(R.string.add_action)) } },
+        dismissButton = { TextButton({ interaction.newServer = null }, enabled = !pending) { Text(tr(R.string.cancel)) } })
 }
 
 @Composable private fun QRImportScreen(activity: MainActivity, busy: Boolean) {
@@ -312,6 +468,7 @@ private val LocalReselect = compositionLocalOf { 0 }
         val prefixes = when (detail) {
             "settingsEditor" -> listOf("settings-$id")
             "route", "routeDNS", "routeJSON" -> listOf("routing-")
+            "customDNS" -> listOf("custom-dns-")
             "credentials" -> listOf("proxy-")
             "automation" -> listOf("automation-")
             "perApp" -> listOf("per-app-")
@@ -400,7 +557,9 @@ private val LocalReselect = compositionLocalOf { 0 }
                     if (error in Repository.notices) activity.repository.clearError(error)
                 } else {
                     val support = source.mapObject("links").string("support").takeIf { error in providerFaults && it.isNotEmpty() }
-                    val result = snackbar.showSnackbar(tr(R.string.the_last_working_servers_were_kept, refreshFailure(error, source.string("name"))), support?.let { tr(R.string.contact_provider) }, withDismissAction = true)
+                    // A subscription without servers, one that never downloaded, has none to keep, as on desktop.
+                    val failure = refreshFailure(error, source.string("name"))
+                    val result = snackbar.showSnackbar(if (source.objects("nodes").isEmpty()) failure else tr(R.string.the_last_working_servers_were_kept, failure), support?.let { tr(R.string.contact_provider) }, withDismissAction = true)
                     if (result == SnackbarResult.ActionPerformed && support != null) activity.openURL(support)
                 }
             // A rotation cut the notice's message short: it does not come back, so it must not stay as the error either.
@@ -432,14 +591,14 @@ private val LocalReselect = compositionLocalOf { 0 }
                 val expanded = maxWidth >= 600.dp
                 val splitHome = maxWidth >= 840.dp || expanded && maxHeight < 480.dp
                 val destinations = listOf("home" to tr(R.string.home), "sources" to tr(R.string.subscriptions), "routing" to tr(R.string.routing), "settings" to tr(R.string.settings))
-                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.create_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.licenses_and_notices); else -> destinations.first { it.first == page }.second }
+                val title = when (detail) { "scanQR" -> tr(R.string.scan_qr_code); "backupSupport" -> tr(R.string.backup_and_repair); "source" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription); "node" -> tr(R.string.server_details); "nodeConfig" -> tr(R.string.configuration); "route", "routeDNS" -> if (id.isEmpty()) tr(R.string.new_profile) else catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.edit_routing); "routeJSON" -> tr(R.string.routing_json); "customDNS" -> tr(R.string.custom_dns); "routeDetail" -> catalog.routes.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.routing); "shortcuts" -> tr(R.string.shortcuts); "perApp" -> tr(R.string.per_app_routing); "automation" -> tr(R.string.connection_recovery); "trustedWiFi" -> tr(R.string.trusted_wi_fi_networks); "settingsEditor" -> Settings.sectionTitle(id); "credentials" -> tr(R.string.proxy_login); "backup" -> tr(R.string.create_encrypted_backup); "restore" -> tr(R.string.restore_backup); "ping" -> if (id.isEmpty()) tr(R.string.test_all_servers) else tr(R.string.test_server); "sourcePing" -> tr(R.string.test_subscription_servers); "sourceNodes" -> catalog.sources.firstOrNull { it.string("id") == id }?.string("name") ?: tr(R.string.subscription_servers); "sourceOptions" -> tr(R.string.download_options); "diagnostics" -> tr(R.string.troubleshooting); "logs" -> tr(R.string.logs); "systemInfo" -> tr(R.string.system_info); "routeTable" -> tr(R.string.route_table); "notices" -> tr(R.string.licenses_and_notices); else -> destinations.first { it.first == page }.second }
                 Row(Modifier.fillMaxSize()) {
                     if (expanded) NavigationRail(Modifier.width(112.dp).fillMaxHeight().statusBarsPadding().verticalScroll(rememberScrollState()), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Image(painterResource(R.drawable.elarni_icon), null, Modifier.padding(16.dp).size(36.dp).clip(MaterialTheme.shapes.small))
                         val railColors = if (LocalDarkTheme.current) NavigationRailItemDefaults.colors(
                             selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
                             unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant) else NavigationRailItemDefaults.colors()
-                        destinations.forEach { (key, label) -> NavigationRailItem(page == key, { tab(key) }, { RouteIcon(key, color = LocalContentColor.current) }, label = { Text(label, textAlign = TextAlign.Center) }, colors = railColors) }
+                        destinations.forEach { (key, label) -> NavigationRailItem(page == key, { tab(key) }, { RouteIcon(key) }, label = { Text(label, textAlign = TextAlign.Center) }, colors = railColors) }
                     }
                     Scaffold(Modifier.weight(1f),
                         topBar = { TopAppBar(title = { if (page == "home" && detail.isEmpty()) Image(painterResource(R.drawable.elarni_icon), "Elarni", Modifier.size(36.dp).clip(MaterialTheme.shapes.small)) else Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -450,16 +609,23 @@ private val LocalReselect = compositionLocalOf { 0 }
                                     Text(if (status == "saving") tr(R.string.saving) else tr(R.string.saved), Modifier.padding(horizontal = 16.dp).testTag("save-status"),
                                         style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
+                                // Every subscription with a link, from Home as on the iPhone; pull and the freshness line do the same.
+                                if (detail.isEmpty() && page == "home") catalog.sources.filter { it.has("url") }.map { it.string("id") }.takeIf { it.isNotEmpty() }?.let { remote ->
+                                    IconButton({ activity.refreshAll(remote) }, Modifier.testTag("refresh-all-subscriptions"), enabled = !state.loading && !state.busy,
+                                        colors = actionIconColors()) {
+                                        RouteIcon("refresh", tr(R.string.refresh_all_subscriptions), LocalContentColor.current)
+                                    }
+                                }
                                 if (detail.isEmpty() && (page == "home" || page == "sources")) ImportMenu(activity, !state.loading && !state.busy) { navigate("scanQR") }
                                 if (detail.isEmpty() && page == "routing" && !state.loading) {
                                     ImportMenu(activity, !state.busy) { navigate("scanQR") }
                                     RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 }
-                                if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy) { RouteIcon("image", tr(R.string.choose_qr_image), MaterialTheme.colorScheme.primary) }
+                                if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy, colors = actionIconColors()) { RouteIcon("image", tr(R.string.choose_qr_image)) }
                                 if (detail == "perApp") {
                                     var open by remember { mutableStateOf(false) }
                                     Box {
-                                        IconButton({ open = true }, Modifier.testTag("per-app-menu")) { RouteIcon("more", tr(R.string.actions_for, tr(R.string.per_app_routing))) }
+                                        IconButton({ open = true }, Modifier.testTag("per-app-menu"), colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, tr(R.string.per_app_routing))) }
                                         AppMenu(open, { open = false }) {
                                             DropdownMenuItem({ Text(tr(R.string.recent_connections)) }, { open = false; perAppSheet = "connections" },
                                                 Modifier.testTag("per-app-connections"), enabled = !state.busy)
@@ -469,14 +635,14 @@ private val LocalReselect = compositionLocalOf { 0 }
                                     }
                                 }
                                 // The routing editor saves from the top bar, as its pages scroll under it.
-                                if (detail == "route" || detail == "routeDNS") TextButton({ activity.interaction.editorSave?.invoke() }, enabled = !state.busy,
+                                if (detail == "route" || detail == "routeDNS" || detail == "customDNS") TextButton({ activity.interaction.editorSave?.invoke() }, enabled = !state.busy,
                                     modifier = Modifier.testTag("routing-editor-save")) { Text(tr(R.string.save), fontWeight = FontWeight.SemiBold) }
                             }) },
                         bottomBar = { if (!expanded && detail != "scanQR") NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
                             val barColors = if (LocalDarkTheme.current) NavigationBarItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.primary, selectedTextColor = MaterialTheme.colorScheme.primary,
                                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant, unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant) else NavigationBarItemDefaults.colors()
-                            destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key, color = LocalContentColor.current) }, label = {
+                            destinations.forEach { (key, label) -> NavigationBarItem(page == key, { tab(key) }, { RouteIcon(key) }, label = {
                                 // One line each; only a label that doesn't fit shrinks.
                                 Text(label, textAlign = TextAlign.Center, maxLines = 1, softWrap = false,
                                     autoSize = TextAutoSize.StepBased(minFontSize = 9.sp, maxFontSize = LocalTextStyle.current.fontSize, stepSize = 0.5.sp))
@@ -494,6 +660,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
                                 "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity)
                                 "routeDNS" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, initialSection = "dns")
+                                "customDNS" -> CustomDnsEditor(catalog, state.busy, activity)
                                 "routeJSON" -> RoutingJsonEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
                                 "routeDetail" -> RoutingDetailScreen(catalog, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
                                 // Each server with its subscription's name, read once per catalog (Catalog.targetServerList).
@@ -570,6 +737,8 @@ private val LocalReselect = compositionLocalOf { 0 }
             confirmButton = { TextButton({ confirmation = null; value.action() },
                 colors = if (value.destructive) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()) { Text(value.button) } },
             dismissButton = { TextButton({ confirmation = null }) { Text(tr(R.string.cancel)) } }) }
+        SubscriptionURLDialog(activity)
+        NewServerDialog(activity)
         activity.interaction.linkImport?.let { link -> AlertDialog(onDismissRequest = { activity.interaction.linkImport = null }, title = { Text(tr(R.string.import_this_link)) }, text = { Text(tr(R.string.a_link_wants_to_add_profiles)) },
             confirmButton = { TextButton({ activity.interaction.linkImport = null; activity.interaction.incoming = link }) { Text(tr(R.string.import_action)) } }, dismissButton = { TextButton({ activity.interaction.linkImport = null }) { Text(tr(R.string.cancel)) } }) }
         if (activity.interaction.linkConnect) AlertDialog(onDismissRequest = { activity.interaction.linkConnect = false }, title = { Text(tr(R.string.connect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_connect)) },
@@ -645,7 +814,7 @@ private val LocalReselect = compositionLocalOf { 0 }
         val noTraffic = state.connection == "connected" && state.liveness == "noTraffic"
         // Small probes pass, but the server's network cuts longer transfers off.
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
-        val warning = if (MaterialTheme.colorScheme.surface == Color(0xFF202124)) Color(0xFFFDE047) else Color(0xFF854D0E)
+        val warning = Palette.warning.current
         ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (noTraffic || stalled) warning else null)
         Text(when (state.connection) { "connected" -> if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             // TalkBack hears each change; the artwork above stays decorative, as on iPhone and desktop.
@@ -674,9 +843,8 @@ private val LocalReselect = compositionLocalOf { 0 }
 
 // An amber notice above the connection control, as on desktop Home.
 @Composable private fun HomeNotice(title: String, body: String, vararg actions: Pair<String, () -> Unit>) {
-    val dark = MaterialTheme.colorScheme.surface == Color(0xFF202124)
-    val ink = if (dark) Color(0xFFFDE047) else Color(0xFF854D0E)
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(if (dark) Color(0xFF453810) else Color(0xFFFEF9C3))
+    val ink = Palette.warning.current
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Palette.warningBackground.current)
         .semantics { liveRegion = LiveRegionMode.Polite }.padding(start = 16.dp, end = 8.dp, top = 12.dp)) {
         Text(title, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.titleSmall, color = ink)
         Text(body, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium, color = ink)
@@ -689,7 +857,7 @@ private val LocalReselect = compositionLocalOf { 0 }
     val reveal by animateFloatAsState(if (connected && !failed && warning == null) 1f else 0f, tween(400, easing = LinearEasing), label = "Connection reveal")
     // iOS fades the whole symbol to 70%; an opaque blend keeps the hub and mast from darkening where they overlap.
     val ink by animateColorAsState(if (failed) MaterialTheme.colorScheme.error else warning ?: lerp(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurfaceVariant, 0.7f), tween(400, easing = LinearEasing), label = "Connection failure")
-    val success = Color(0xFF24B83E)
+    val success = Palette.connected.current
     val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
     Canvas(Modifier.size(74.dp * scale, 64.dp * scale)) {
         // The iPhone's antenna.radiowaves.left.and.right at 61 pt, measured in units of its outer wave radius.
@@ -741,7 +909,7 @@ fun updatedAgo(seconds: Double): String = when {
         .heightIn(min = 48.dp).padding(horizontal = 8.dp).testTag("subscription-freshness"),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            RouteIcon(if (hint) "pull" else "refresh", color = primary, iconSize = 16.dp)
+            RouteIcon(if (hint) "pull" else "refresh", color = tileInk(primary, enabled, MaterialTheme.colorScheme.onSurface), iconSize = 16.dp)
             Text(age, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
             // A text button is at least 58 dp wide, which left Cancel adrift of the line it belongs to.
             if (refreshing && cancel != null) Text(tr(R.string.cancel), Modifier.clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClick = cancel)
@@ -845,6 +1013,8 @@ fun updatedAgo(seconds: Double): String = when {
                     OnboardingStep(1, tr(R.string.get_a_subscription_link_or_qr))
                     OnboardingStep(2, tr(R.string.add_it_here)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton({ activity.interaction.openSubscriptionURL() }, enabled = !state.busy) { Text(tr(R.string.enter_subscription_url)) }
+                            OutlinedButton({ activity.interaction.openNewServer() }, enabled = !state.busy) { Text(tr(R.string.new_server)) }
                             OutlinedButton({ activity.paste() }, enabled = !state.busy) { Text(tr(R.string.import_from_clipboard)) }
                             OutlinedButton({ navigate("scanQR", "") }, enabled = !state.busy) { Text(tr(R.string.scan_qr_code)) }
                             OutlinedButton({ activity.pick("import") }, enabled = !state.busy) { Text(tr(R.string.open_file)) }
@@ -867,30 +1037,30 @@ fun updatedAgo(seconds: Double): String = when {
                                 label = { Text(title, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }) }
                         }
                         // Home keeps just the lists; search, sort and favorites-first are on a subscription's server list and in Settings.
-                        if (sourceId.isEmpty()) IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty()) { RouteIcon("ping", tr(R.string.test_visible_servers), MaterialTheme.colorScheme.primary) }
+                        if (sourceId.isEmpty()) IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty(), colors = actionIconColors()) { RouteIcon("ping", tr(R.string.test_visible_servers)) }
                         else Box {
-                            IconButton({ options = true }) { RouteIcon("settings", tr(R.string.server_options), MaterialTheme.colorScheme.primary) }
+                            IconButton({ options = true }, colors = actionIconColors()) { RouteIcon("settings", tr(R.string.server_options)) }
                             AppMenu(options, { options = false }) {
                                 Text(tr(R.string.country), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
-                                DropdownMenuItem({ Text(tr(R.string.all_locations)) }, { country = ""; options = false }, trailingIcon = { if (country.isEmpty()) RouteIcon("check") })
-                                countries.forEach { location -> DropdownMenuItem({ Text(location.name) }, { country = location.code; options = false }, trailingIcon = { if (country == location.code) RouteIcon("check") }) }
+                                DropdownMenuItem({ Text(tr(R.string.all_locations)) }, { country = ""; options = false }, trailingIcon = { if (country.isEmpty()) RouteIcon("check") }, colors = checkedItemColors())
+                                countries.forEach { location -> DropdownMenuItem({ Text(location.name) }, { country = location.code; options = false }, trailingIcon = { if (country == location.code) RouteIcon("check") }, colors = checkedItemColors()) }
                                 if (sources.flatMap { it.objects("nodes") }.any { locationByName[it.string("name")] == null }) DropdownMenuItem({ Text(tr(R.string.other_locations)) }, { country = "other"; options = false })
                                 HorizontalDivider()
                                 Text(tr(R.string.sort), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
                                 listOf("provider" to tr(R.string.provider_order), "alphabet" to tr(R.string.alphabetical), "latency" to tr(R.string.lowest_latency)).forEach { (value, label) ->
-                                    DropdownMenuItem({ Text(label) }, { options = false; activity.run("settings", obj("settings" to obj("sort" to value))) }, trailingIcon = { if (catalog.settings.string("sort") == value) RouteIcon("check") })
+                                    DropdownMenuItem({ Text(label) }, { options = false; activity.run("settings", obj("settings" to obj("sort" to value))) }, trailingIcon = { if (catalog.settings.string("sort") == value) RouteIcon("check") }, colors = checkedItemColors())
                                 }
                                 HorizontalDivider()
-                                DropdownMenuItem({ Text(tr(R.string.favorites_first)) }, { options = false; activity.run("settings", obj("settings" to obj("favoritesFirst" to !favoritesFirst))) }, trailingIcon = { if (favoritesFirst) RouteIcon("check") })
+                                DropdownMenuItem({ Text(tr(R.string.favorites_first)) }, { options = false; activity.run("settings", obj("settings" to obj("favoritesFirst" to !favoritesFirst))) }, trailingIcon = { if (favoritesFirst) RouteIcon("check") }, colors = checkedItemColors())
                             }
                         }
                     }
                     if (sourceId.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextField(search, { search = it }, label = { Text(tr(R.string.search_servers)) }, leadingIcon = { RouteIcon("search", color = MaterialTheme.colorScheme.onSurfaceVariant) },
                             singleLine = true, shape = MaterialTheme.shapes.medium,
-                            trailingIcon = if (search.isEmpty()) null else {{ IconButton({ search = "" }) { RouteIcon("clear", tr(R.string.clear_search)) } }},
+                            trailingIcon = if (search.isEmpty()) null else {{ IconButton({ search = "" }, colors = actionIconColors()) { RouteIcon("clear", tr(R.string.clear_search)) } }},
                             colors = TextFieldDefaults.colors(focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow), modifier = Modifier.weight(1f))
-                        IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty()) { RouteIcon("ping", tr(R.string.test_visible_servers), MaterialTheme.colorScheme.primary) }
+                        IconButton({ activity.testServers(eligibleIds, sourceId) }, enabled = !state.busy && eligibleIds.isNotEmpty(), colors = actionIconColors()) { RouteIcon("ping", tr(R.string.test_visible_servers)) }
                     }
                     if (country.isNotEmpty()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(countries.firstOrNull { it.code == country }?.name ?: tr(R.string.other_locations), Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -942,7 +1112,7 @@ fun updatedAgo(seconds: Double): String = when {
                                 }
                                 if (node.optBoolean("favorite")) RouteIcon("star-filled", tr(R.string.favorite), MaterialTheme.colorScheme.primary)
                                 Box {
-                                    IconButton({ menu = true }) { RouteIcon("more", tr(R.string.server_actions)) }
+                                    IconButton({ menu = true }, colors = actionIconColors()) { RouteIcon("more", tr(R.string.server_actions)) }
                                     AppMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text(tr(R.string.server_details)) }, { menu = false; navigate("node", node.string("id")) })
                                         DropdownMenuItem({ Text(if (node.optBoolean("favorite")) tr(R.string.remove_favorite) else tr(R.string.add_favorite)) }, { menu = false; activity.run("favorite", obj("id" to node.string("id"), "value" to !node.optBoolean("favorite"))) }, enabled = !state.busy)
@@ -999,7 +1169,7 @@ fun updatedAgo(seconds: Double): String = when {
                                 Text(source.string("name"), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(trPlural(R.plurals.server_count, groups.sumOf { it.entries.size }), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            RouteIcon(if (isOpen) "collapse" else "expand")
+                            RouteIcon(if (isOpen) "collapse" else "expand", color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         // The provider's message lines, such as the traffic left: text only, outside the header's tap target.
                         source.strings("notices").forEach { notice ->
@@ -1048,7 +1218,7 @@ private data class HomeList(val sources: List<JSONObject>, val countries: List<S
             val named = locations.fromName(node.string("name"))
             if (named != null && named.code != "EU" && actual != null && actual.code != named.code)
                 Text(tr(R.string.s_name_says_but_its_exit, locations.displayName(node.string("name")), named.name, actual.name), style = MaterialTheme.typography.bodySmall,
-                    color = if (MaterialTheme.colorScheme.surface == Color(0xFF202124)) Color(0xFFFDE047) else Color(0xFF854D0E))
+                    color = Palette.warning.current)
         }
         else -> Text(tr(R.string.exit_check_failed), style = MaterialTheme.typography.bodySmall, color = muted)
     }
@@ -1078,11 +1248,10 @@ internal fun protocolParts(node: JSONObject): List<String> {
 }
 
 @Composable private fun LatencyBadge(milliseconds: Long, modifier: Modifier = Modifier, label: String = "$milliseconds milliseconds") {
-    val dark = MaterialTheme.colorScheme.surface == Color(0xFF202124)
     val (foreground, background) = when {
-        milliseconds < 100 -> if (dark) Color(0xFF86EFAC) to Color(0xFF173B29) else Color(0xFF166534) to Color(0xFFDCFCE7)
-        milliseconds < 300 -> if (dark) Color(0xFFFDE047) to Color(0xFF453810) else Color(0xFF854D0E) to Color(0xFFFEF9C3)
-        else -> if (dark) Color(0xFFFCA5A5) to Color(0xFF492326) else Color(0xFF991B1B) to Color(0xFFFEE2E2)
+        milliseconds < 100 -> Palette.good.current to Palette.goodBackground.current
+        milliseconds < 300 -> Palette.warning.current to Palette.warningBackground.current
+        else -> Palette.danger.current to Palette.dangerBackground.current
     }
     Surface(modifier.semantics { contentDescription = label }, color = background, shape = androidx.compose.foundation.shape.RoundedCornerShape(6.dp)) {
         Text(tr(R.string.ms_value, milliseconds), Modifier.padding(horizontal = 5.dp, vertical = 2.dp), color = foreground, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
@@ -1098,6 +1267,8 @@ internal fun protocolParts(node: JSONObject): List<String> {
             Text(tr(R.string.no_subscriptions), style = MaterialTheme.typography.titleLarge)
             Text(tr(R.string.import_a_provider_link_or_local), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton({ activity.interaction.openSubscriptionURL() }, enabled = !busy) { Text(tr(R.string.enter_subscription_url)) }
+                OutlinedButton({ activity.interaction.openNewServer() }, enabled = !busy) { Text(tr(R.string.new_server)) }
                 OutlinedButton({ activity.paste() }, enabled = !busy) { Text(tr(R.string.import_from_clipboard)) }
                 OutlinedButton({ navigate("scanQR", "") }, enabled = !busy) { Text(tr(R.string.scan_qr_code)) }
                 OutlinedButton({ activity.pick("import") }, enabled = !busy) { Text(tr(R.string.open_file)) }
@@ -1133,7 +1304,7 @@ internal fun protocolParts(node: JSONObject): List<String> {
 
 // A working provider shows no status; only one that needs attention does.
 @Composable private fun sourceAttention(source: JSONObject): Pair<String, Color>? = when (source.string("status")) {
-    "needsApproval" -> tr(R.string.needs_your_approval) to if (MaterialTheme.colorScheme.surface == Color(0xFF202124)) Color(0xFFFDE047) else Color(0xFF854D0E)
+    "needsApproval" -> tr(R.string.needs_your_approval) to Palette.warning.current
     "failed" -> (if (source.isNull("refreshError")) tr(R.string.last_update_failed) else refreshLabel(source.getString("refreshError"))) to MaterialTheme.colorScheme.error
     else -> null
 }
@@ -1204,7 +1375,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
-@Composable private fun RoutingAssignment(catalog: Catalog, sourceID: String, busy: Boolean, activity: MainActivity, title: String = tr(R.string.routing_profile)) {
+@Composable private fun RoutingAssignment(catalog: Catalog, sourceID: String, busy: Boolean, activity: MainActivity, title: String = tr(R.string.routing_profile),
+    navigate: ((String, String) -> Unit)? = null) {
     val provided = catalog.routes.any { it.string("id") == catalog.assignments.string(sourceID) && it.string("providerSubscriptionId") == sourceID }
     // Inside the tile: below it, the group's rounded clip cut the note's end.
     SettingsChoice(title, catalog.assignments.string(sourceID), listOf("") + catalog.routes.map { it.string("id") },
@@ -1213,6 +1385,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)) }} else null) {
         activity.run("assignRouting", obj("id" to sourceID, "routeId" to it))
     }
+    // Nothing to choose yet: New profile makes the first one, which the choice then offers.
+    if (catalog.routes.isEmpty() && navigate != null) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { navigate("route", "") }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1289,7 +1463,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             links.forEach { (title, url) -> FilledTonalButton({ activity.openURL(url) }, Modifier.heightIn(min = 48.dp)) { Text(title) } }
         }
-        SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity) }
+        SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity, navigate = navigate) }
         SettingsGroup {
             if (remote) {
                 ActionTile(tr(R.string.refresh_2), "refresh", enabled = !busy) { activity.run("refresh", obj("id" to id)) }
@@ -1331,7 +1505,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                             confirm(if (remote) tr(R.string.hide, count) else tr(R.string.delete_2, count), routedApps(if (remote) tr(R.string.they_stay_hidden_after_refreshes_show) else tr(R.string.they_are_removed_from, source.string("name")), catalog, ids), if (remote) tr(R.string.hide_2) else tr(R.string.delete), !remote) {
                                 activity.run("deleteNodes", obj("ids" to JSONArray(ids))) { selecting = false; chosen = emptyList() }
                             }
-                        }, enabled = !busy && ids.isNotEmpty() && ids.size < nodes.size) { Text(if (remote) tr(R.string.hide_2) else tr(R.string.delete), color = MaterialTheme.colorScheme.error) }
+                        }, enabled = !busy && ids.isNotEmpty() && ids.size < nodes.size, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(if (remote) tr(R.string.hide_2) else tr(R.string.delete)) }
                         TextButton({ selecting = false; chosen = emptyList() }) { Text(tr(R.string.cancel)) }
                     } })
                 }
@@ -1347,7 +1521,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
                     leadingContent = { Checkbox(nodeID in chosen, null, enabled = enabled) }, colors = colors,
                     modifier = shape.testTag("select-node-$nodeID").toggleable(nodeID in chosen, enabled = enabled, role = Role.Checkbox) { chosen = if (it) chosen + nodeID else chosen - nodeID })
             } else ListItem(headlineContent = { Text(node.string("name")) }, supportingContent = { ServerProtocol(node) },
-                trailingContent = { RouteIcon(if (catalog.selected == nodeID) "check" else "forward", color = MaterialTheme.colorScheme.primary) }, colors = colors,
+                trailingContent = { if (catalog.selected == nodeID) RouteIcon("check", color = MaterialTheme.colorScheme.primary) else RouteIcon("forward", color = MaterialTheme.colorScheme.onSurfaceVariant) }, colors = colors,
                 modifier = shape.clickable { navigate("node", nodeID) })
         }
         if (hidden.isNotEmpty()) item {
@@ -1546,7 +1720,8 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
                                 activity.run("assignRouting", obj("id" to sourceId, "routeId" to toggledRouteAssignment(assignedRouteId, id)))
                             },
                             enabled = !busy,
-                            trailingIcon = if (isAssigned) {{ RouteIcon("check", color = MaterialTheme.colorScheme.primary) }} else null,
+                            trailingIcon = if (isAssigned) {{ RouteIcon("check") }} else null,
+                            colors = checkedItemColors(),
                         )
                     }
                 }
@@ -1558,7 +1733,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
             if (!route.isNull("geofileError")) SettingsTile(errorMessage(route.string("geofileError")), titleColor = MaterialTheme.colorScheme.error)
             route.objects("geofiles").forEach { file ->
                 SettingsTile(file.string("name", tr(R.string.file)), listOfNotNull(file.string("source", tr(R.string.not_configured)), if (file.has("bytes")) bytes(file.optLong("bytes")) else null, if (file.has("updatedAt")) date(file.optDouble("updatedAt")) else tr(R.string.never)).joinToString("\n"),
-                    trailing = { IconButton({ activity.run("refreshGeofiles", obj("id" to id, "kind" to file.string("name"))) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_2_2, file.string("name", "file")), MaterialTheme.colorScheme.primary) } })
+                    trailing = { IconButton({ activity.run("refreshGeofiles", obj("id" to id, "kind" to file.string("name"))) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("refresh", tr(R.string.refresh_2_2, file.string("name", "file"))) } })
             }
             ActionTile(tr(R.string.refresh_all_routing_data), "refresh", enabled = !busy) { activity.run("refreshGeofiles", obj("id" to id)) }
         }
@@ -1569,7 +1744,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
                 val host = android.net.Uri.parse(source.string("url")).host ?: tr(R.string.domain_list)
                 val destination = when (source.string("destination")) { "block" -> tr(R.string.block_word); "direct" -> tr(R.string.direct_word); "proxy" -> tr(R.string.proxy_word); "dns" -> tr(R.string.direct_dns_word); else -> source.string("destination").replaceFirstChar { it.uppercase() } }
                 SettingsTile(host, "$destination · ${if (source.string("matchMode") == "exact") tr(R.string.exact_domains_label) else tr(R.string.including_subdomains)}",
-                    trailing = { IconButton({ activity.run("refreshManaged", obj("id" to id, "sourceId" to source.string("id"))) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_2_2, host), MaterialTheme.colorScheme.primary) } })
+                    trailing = { IconButton({ activity.run("refreshManaged", obj("id" to id, "sourceId" to source.string("id"))) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("refresh", tr(R.string.refresh_2_2, host)) } })
             }
             ActionTile(tr(R.string.refresh_lists), "refresh", enabled = !busy) { activity.run("refreshManaged", obj("id" to id)) }
         }
@@ -1970,6 +2145,7 @@ internal fun errorMessageRes(code: String, unreadable: Boolean = false): Int? = 
     "unsupported_profile" -> R.string.this_profile_could_not_be_imported
     "invalid_input" -> R.string.check_the_entered_value_and_try_again
     "invalid_target" -> R.string.check_the_entered_host_or_address
+    "not_subscription_url" -> R.string.not_a_subscription_link
     "no_share_link" -> R.string.a_chosen_server_has_no_share
     "unencrypted_server" -> R.string.this_server_has_no_encryption
     "connection_failed" -> R.string.the_connection_could_not_start_check

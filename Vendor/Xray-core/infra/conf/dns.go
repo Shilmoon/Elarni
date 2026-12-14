@@ -14,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
+	"golang.org/x/net/idna"
 )
 
 type NameServerConfig struct {
@@ -175,6 +176,60 @@ type DNSConfig struct {
 	DisableFallbackIfMatch bool                `json:"disableFallbackIfMatch"`
 	EnableParallelQuery    bool                `json:"enableParallelQuery"`
 	UseSystemHosts         bool                `json:"useSystemHosts"`
+	// Elarni: System DNS, the names asked of the network's resolver first (app/dns/system.go).
+	SystemLookup *SystemLookupConfig `json:"systemLookup"`
+}
+
+// SystemLookupConfig is the JSON of dns.Config_SystemLookup (Elarni).
+type SystemLookupConfig struct {
+	Domains   StringList `json:"domains"`
+	TimeoutMs uint64     `json:"timeoutMs"`
+}
+
+// The wildcard is not part of the name passed to IDNA.
+func canonicalDNSKey(key string) (string, error) {
+	name := strings.ToLower(strings.TrimSuffix(key, "."))
+	suffix, wild := strings.CutPrefix(name, "*.")
+	ascii, err := idna.Lookup.ToASCII(suffix)
+	if err != nil && strings.Contains(suffix, "_") {
+		// Service names can contain underscores in ASCII labels.
+		ascii, err = idna.Punycode.ToASCII(suffix)
+	}
+	if err != nil || ascii == "" || len(ascii) > 253 || strings.Contains(ascii, "*") || net.ParseAddress(ascii).Family().IsIP() {
+		return "", errors.New("invalid DNS name ", key)
+	}
+	for _, label := range strings.Split(ascii, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", errors.New("invalid DNS label ", label)
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return "", errors.New("invalid DNS label ", label)
+			}
+		}
+	}
+	if wild {
+		return "*." + ascii, nil
+	}
+	return ascii, nil
+}
+
+// Build implements Buildable.
+func (c *SystemLookupConfig) Build() (*dns.Config_SystemLookup, error) {
+	if len(c.Domains) == 0 {
+		return nil, errors.New("System DNS lists no names")
+	}
+	domains := make([]string, 0, len(c.Domains))
+	seen := make(map[string]bool)
+	for _, domain := range c.Domains {
+		name, err := canonicalDNSKey(strings.TrimSpace(domain))
+		if err != nil || seen[name] {
+			return nil, errors.New("invalid or duplicate System DNS name ", domain)
+		}
+		seen[name] = true
+		domains = append(domains, name)
+	}
+	return &dns.Config_SystemLookup{Domains: domains, TimeoutMs: c.TimeoutMs}, nil
 }
 
 type HostAddress struct {
@@ -264,7 +319,33 @@ func (m *HostsWrapper) UnmarshalJSON(data []byte) error {
 // Build implements Buildable
 func (m *HostsWrapper) Build() ([]*dns.Config_HostMapping, error) {
 	mappings := make([]*dns.Config_HostMapping, 0, len(m.Hosts))
+	// Keep legacy rules verbatim. With wildcard hosts, normalize bare exact
+	// names too, so a trailing dot cannot hide a more specific answer.
+	hasWildcard := false
+	for key := range m.Hosts {
+		if strings.HasPrefix(strings.TrimPrefix(key, "full:"), "*.") {
+			hasWildcard = true
+			break
+		}
+	}
+	seen := make(map[string]bool)
 	for rule, addrs := range m.Hosts {
+		if hasWildcard {
+			bare := strings.TrimPrefix(rule, "full:")
+			if !strings.Contains(bare, ":") {
+				name, err := canonicalDNSKey(bare)
+				if err == nil {
+					if seen[name] {
+						return nil, errors.New("duplicate DNS host ", name)
+					}
+					seen[name] = true
+					rule = name
+				} else if strings.Contains(bare, "*") {
+					return nil, err
+				}
+			}
+		}
+
 		mapping, err := newHostMapping(addrs)
 		if err != nil {
 			return nil, errors.New("invalid host ", rule).Base(err)
@@ -392,6 +473,16 @@ func (c *DNSConfig) Build() (*dns.Config, error) {
 			return nil, errors.New("failed to build hosts").Base(err)
 		}
 		config.StaticHosts = append(config.StaticHosts, staticHosts...)
+	}
+	if c.SystemLookup != nil {
+		if c.Script != "" {
+			return nil, errors.New("DNS script cannot be used with systemLookup")
+		}
+		systemLookup, err := c.SystemLookup.Build()
+		if err != nil {
+			return nil, err
+		}
+		config.SystemLookup = systemLookup
 	}
 	if c.UseSystemHosts {
 		systemHosts, err := readSystemHosts()

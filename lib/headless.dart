@@ -41,6 +41,7 @@ const headlessMethods = {
   'updateTunnelSettings',
   'updateInboundCredentials',
   'importRouting',
+  'createRoutingProfile',
   'updateRoutingProfile',
   'duplicateRoutingProfile',
   'deleteRoutingProfile',

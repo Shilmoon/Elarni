@@ -828,7 +828,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.text('Selected apps'), findsOneWidget);
+        expect(find.text('Selected apps · 1'), findsOneWidget);
         expect(find.text('existing'), findsOneWidget);
         expect(find.byType(TextField), findsNothing);
         await tester.tap(find.text('Add apps'));
@@ -894,7 +894,7 @@ void main() {
         await tester.enterText(input, helper);
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Done'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         expect(find.text('Helper'), findsOneWidget);
         await tester.tap(find.text('Save changes'));
@@ -974,7 +974,7 @@ void main() {
     await tester.tap(find.text('Update draft'));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('per-app-notice')), findsNothing);
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -1025,7 +1025,7 @@ void main() {
       'Add apps',
       'Paste routing profile',
       'Load profile',
-      'Done',
+      'Back to apps',
       'Save changes',
     ]);
     expect(saved()!.perAppMode, 'bypass');
@@ -1065,7 +1065,7 @@ void main() {
       'Add apps',
       'Edit executable rules',
       'Update draft',
-      'Done',
+      'Back to apps',
       'Save changes',
     ]);
     expect(saved()!.perAppProcesses, ['Browser.exe', 'Mail.exe']);
@@ -1079,7 +1079,7 @@ void main() {
       fieldLabeled('Executable names or full paths'),
       'BROWSER.EXE\nmail.exe',
     );
-    await _tapAll(tester, ['Update draft', 'Done', 'Save changes']);
+    await _tapAll(tester, ['Update draft', 'Back to apps', 'Save changes']);
     expect(saved()!.perAppProcesses, ['BROWSER.EXE', 'mail.exe']);
     expect(saved()!.perAppTargets, {
       'BROWSER.EXE': 'routing',
@@ -1104,7 +1104,7 @@ void main() {
     await _tapAll(tester, [
       'Add apps',
       'Choose app file',
-      'Done',
+      'Back to apps',
       'Save changes',
     ]);
     expect(saved()!.perAppProcesses, ['Browser.exe', 'Helper.exe']);
@@ -1159,7 +1159,7 @@ void main() {
           'Load profile',
           'Edit executable rules',
           'Update draft',
-          'Done',
+          'Back to apps',
           'Save changes',
         ]);
         expect(saved()!.perAppProcesses, ['Browser', 'browser']);
@@ -1236,7 +1236,7 @@ void main() {
       fieldLabeled('Routing profile JSON'),
       PerAppProfile('linux', 'proxyOnly', rules, targets).encode(),
     );
-    await _tapAll(tester, ['Load profile', 'Done', 'Save changes']);
+    await _tapAll(tester, ['Load profile', 'Back to apps', 'Save changes']);
     expect(saved()!.perAppMode, 'proxyOnly');
     expect(saved()!.perAppProcesses, rules);
     expect(saved()!.perAppTargets, targets);
@@ -1291,13 +1291,14 @@ void main() {
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pumpAndSettle();
       expect(find.textContaining('app list is unavailable'), findsOneWidget);
-      await tester.tap(find.text('Done'));
+      await tester.tap(find.text('Back to apps'));
       await tester.pumpAndSettle();
       expect(find.text('Browser'), findsOneWidget);
       expect(find.text('missing'), findsOneWidget);
-      // The Other apps row and the target note push the footer below the fold.
-      await tester.ensureVisible(find.text('Cancel'));
-      await tester.tap(find.text('Cancel'));
+      // The Other apps row and the target note push the save bar below the
+      // fold.
+      await tester.ensureVisible(find.text('Discard all'));
+      await tester.tap(find.text('Discard all'));
       await tester.pumpAndSettle();
       expect(find.text('Browser'), findsNothing);
       expect(find.text('missing'), findsOneWidget);
@@ -1355,7 +1356,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Browser'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -1429,7 +1430,7 @@ void main() {
     expect(find.text('-1'), findsNothing);
     await tester.tap(find.text('Unidentified traffic'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
     expect(find.text('Unidentified traffic'), findsOneWidget);
     await tester.tap(find.byKey(const Key('per-app-target:-1')));
@@ -1835,7 +1836,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Flatpak'), findsOneWidget);
     expect(find.text('AppImage'), findsNWidgets(2));
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byKey(const Key('per-app-connections')));
@@ -1850,7 +1851,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.byKey(const Key('per-app-add-connection-2')), findsNothing);
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -2223,7 +2224,7 @@ void main() {
       await _tapAll(tester, ['Add apps']);
       await tap(tester, chip('services'));
       expect(rows(tester), ['Delivery Optimization']);
-      await _tapAll(tester, ['Done', 'Add apps']);
+      await _tapAll(tester, ['Back to apps', 'Add apps']);
       expect(rows(tester), ['Unidentified traffic', 'Notes']);
       expectChip(tester, 'apps', 2, selected: true);
     });
@@ -2255,7 +2256,7 @@ void main() {
       expect(ticked('helper.exe'), isTrue);
       await tap(tester, chip('services'));
       expect(ticked('Delivery Optimization'), isTrue);
-      await _tapAll(tester, ['Done', 'Save changes']);
+      await _tapAll(tester, ['Back to apps', 'Save changes']);
       expect(saved()!.perAppProcesses, [helper, 'service:DoSvc']);
     });
   });
@@ -3035,11 +3036,15 @@ void main() {
     await _tapAll(tester, ['Add apps', 'Choose app file']);
     expect(find.text(over), findsOneWidget);
     // It stays while the list is over the limit: through a refresh, the
-    // tools and Done, which clear other notices.
+    // tools and Back to apps, which clear other notices.
     await tester.tap(find.byTooltip('Refresh app list'));
     await tester.pumpAndSettle();
     expect(find.text(over), findsOneWidget);
-    await _tapAll(tester, ['Edit executable rules', 'Back to Add apps', 'Done']);
+    await _tapAll(tester, [
+      'Edit executable rules',
+      'Back to Add apps',
+      'Back to apps',
+    ]);
     expect(find.text(over), findsOneWidget);
     expect(find.byKey(warning), findsOneWidget);
     await _tapAll(tester, ['Save changes']);
@@ -3048,6 +3053,8 @@ void main() {
     expect(asked, everyElement(256));
     // Within the limit again, it goes and the list is checked.
     final checked = asked.length;
+    // An added app leads the list.
+    await tester.ensureVisible(find.byTooltip('Remove extra'));
     await tester.tap(find.byTooltip('Remove extra'));
     await tester.pumpAndSettle();
     expect(find.text(over), findsNothing);
@@ -3210,16 +3217,10 @@ void main() {
       'Load profile',
     ]);
     expect(find.text(ownPort), findsOneWidget);
-    // The list was not replaced: the draft is clean so Save changes stays disabled.
-    await _tapAll(tester, ['Back to Add apps', 'Done']);
-    expect(
-      tester
-          .widget<FilledButton>(
-            find.widgetWithText(FilledButton, 'Save changes'),
-          )
-          .onPressed,
-      isNull,
-    );
+    // The list was not replaced: the draft is clean, so there is no save bar.
+    await _tapAll(tester, ['Back to Add apps', 'Back to apps']);
+    expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
+    expect(find.text('Save changes'), findsNothing);
     expect(saved(), isNull);
   });
 
@@ -3413,7 +3414,7 @@ void main() {
     );
     await tester.tap(find.text('Add 1 app'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -3531,7 +3532,7 @@ void main() {
       // One line of 15 px text, not one letter per line.
       expect(tester.getSize(name).height, lessThan(30), reason: '$width');
       expect(tester.getSize(name).width, greaterThan(80), reason: '$width');
-      expect(tester.getSize(find.text('Selected apps')).height, lessThan(30));
+      expect(tester.getSize(find.text('Selected apps · 1')).height, lessThan(30));
       // The target takes the row's width under the name.
       expect(tester.getSize(target).width, greaterThan(width - 100));
       expect(
@@ -3664,7 +3665,7 @@ void main() {
     );
     await tester.tap(find.widgetWithText(CheckboxListTile, 'Discord'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -3855,7 +3856,7 @@ void main() {
     await tester.tap(row());
     await tester.pumpAndSettle();
     expect(tester.widget<CheckboxListTile>(row()).value, isTrue);
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -4453,7 +4454,7 @@ void main() {
     );
     await tester.tap(find.widgetWithText(CheckboxListTile, 'Claude'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Done'));
+    await tester.tap(find.text('Back to apps'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
@@ -4945,7 +4946,7 @@ void main() {
       fail = false;
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Done'));
+      await tester.tap(find.text('Back to apps'));
       await tester.pumpAndSettle();
       expect(running, findsOneWidget);
     },
@@ -5014,7 +5015,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Curl'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Done'));
+      await tester.tap(find.text('Back to apps'));
       await tester.pumpAndSettle();
       expect(target('/usr/bin/curl'), 'direct');
       expect(target('/usr/bin/wget'), 'direct');
@@ -5053,7 +5054,7 @@ void main() {
         fieldLabeled('Executable names or full paths'),
         '/usr/bin/wget',
       );
-      await _tapAll(tester, ['Update draft', 'Curl', 'Done']);
+      await _tapAll(tester, ['Update draft', 'Curl', 'Back to apps']);
       expect(target('/usr/bin/curl'), 'direct');
       expect(target('/usr/bin/wget'), 'block');
       await _tapAll(tester, ['Save changes']);
@@ -5156,7 +5157,7 @@ void main() {
       await tester.tap(find.byTooltip('Refresh app list'));
       await tester.pumpAndSettle();
       expect(find.text(needed), findsOneWidget);
-      await tester.tap(find.text('Done'));
+      await tester.tap(find.text('Back to apps'));
       await tester.pumpAndSettle();
       expect(find.text(needed), findsOneWidget);
       // Ticked in the app list it goes; unticked and with an empty list in
@@ -5444,14 +5445,14 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(find.text('Example Editor'), findsOneWidget);
-      await tester.tap(find.text('Done'));
+      await tester.tap(find.text('Back to apps'));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('per-app-connections')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('per-app-add-connection-1')));
       await tester.pumpAndSettle();
       expect(find.text('tool added. Save changes to apply.'), findsOneWidget);
-      await tester.tap(find.text('Done'));
+      await tester.tap(find.text('Back to apps'));
       await tester.pumpAndSettle();
       loading.complete(hosted);
       await tester.pumpAndSettle();
@@ -5476,7 +5477,7 @@ void main() {
       expect(find.text('Example Editor'), findsNothing);
       expect(find.text('Tool'), findsOneWidget);
       expect(find.text('tool'), findsNothing);
-      await tester.tap(find.text('Done'));
+      await tester.tap(find.text('Back to apps'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Save changes'));
       await tester.pumpAndSettle();
@@ -5514,6 +5515,348 @@ void main() {
     );
     expect(checks.rules['/opt/b']!.follows, isFalse);
     expect(checks.rules['/opt/b']!.versions, isEmpty);
+  });
+
+  group('save bar', () {
+    final bar = find.byKey(const Key('per-app-save-bar'));
+    final savedMark = find.byKey(const Key('per-app-saved'));
+    String summary(WidgetTester tester) => tester
+        .widget<Text>(find.byKey(const Key('per-app-unsaved-summary')))
+        .textSpan!
+        .toPlainText();
+    Finder tagOf(String app, String tag) => find.descendant(
+      of: find.widgetWithText(CheckboxListTile, app),
+      matching: find.text(tag),
+    );
+    ElarniSelect<String> select(WidgetTester tester, String key) =>
+        tester.widget<ElarniSelect<String>>(find.byKey(Key(key)));
+    Future<void> pick(WidgetTester tester, String key, String item) async {
+      await tester.tap(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, item).last);
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('it names the apps checked in Add apps and saves from there', (
+      tester,
+    ) async {
+      final saving = Completer<void>();
+      final saves = await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['kettle.exe'],
+        ),
+        apps: [
+          {'name': 'Kettle', 'process': 'kettle.exe'},
+          {'name': 'Lantern', 'process': 'lantern.exe'},
+        ],
+        saving: () => saving.future,
+      );
+      expect(bar, findsNothing);
+      await _tapAll(tester, ['Add apps']);
+      // The bar saves from here; no Done leads back first.
+      expect(find.text('Done'), findsNothing);
+      expect(tagOf('Kettle', 'In list'), findsOneWidget);
+      await _tapAll(tester, ['Lantern']);
+      expect(tagOf('Lantern', 'Not saved'), findsOneWidget);
+      expect(summary(tester), 'Not saved: + Lantern');
+      // Unchecked, a saved app is said to go.
+      await _tapAll(tester, ['Kettle']);
+      expect(tagOf('Kettle', 'Will be removed on save'), findsOneWidget);
+      expect(summary(tester), 'Not saved: + Lantern · − Kettle');
+      await _tapAll(tester, ['Kettle']);
+      expect(tagOf('Kettle', 'In list'), findsOneWidget);
+      expect(summary(tester), 'Not saved: + Lantern');
+      // Neither button acts while the save runs.
+      await tester.tap(find.byKey(const Key('per-app-save')));
+      await tester.pump();
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('per-app-save')))
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<TextButton>(find.byKey(const Key('per-app-revert')))
+            .onPressed,
+        isNull,
+      );
+      saving.complete();
+      await tester.pumpAndSettle();
+      expect(saves.single.perAppProcesses, ['lantern.exe', 'kettle.exe']);
+      // Saved from Add apps, the list is shown, and says it was saved.
+      expect(bar, findsNothing);
+      expect(find.byKey(const Key('per-app-back')), findsNothing);
+      expect(find.text('Selected apps · 2'), findsOneWidget);
+      expect(
+        find.descendant(of: savedMark, matching: find.text('✓ Saved')),
+        findsOneWidget,
+      );
+      // The next edit takes the mark away; Discard all brings back the saved.
+      await tester.tap(find.byTooltip('Remove Lantern'));
+      await tester.pumpAndSettle();
+      expect(savedMark, findsNothing);
+      expect(summary(tester), 'Not saved: − Lantern');
+      await tester.tap(find.byKey(const Key('per-app-revert')));
+      await tester.pumpAndSettle();
+      expect(bar, findsNothing);
+      expect(savedMark, findsNothing);
+      expect(find.byTooltip('Remove Lantern'), findsOneWidget);
+      expect(saves, hasLength(1));
+    });
+
+    testWidgets('an app taken off stays until a save, and Restore brings it '
+        'back with its target', (tester) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['steam.exe', 'game.exe'],
+          perAppTargets: {'game.exe': 'block'},
+        ),
+        apps: [
+          {'name': 'Steam', 'process': 'steam.exe'},
+          {'name': 'Game', 'process': 'game.exe'},
+          {'name': 'Zed', 'process': 'zed.exe'},
+        ],
+      );
+      await _tapAll(tester, ['Add apps', 'Zed', 'Back to apps']);
+      await tester.tap(find.byTooltip('Remove Game'));
+      await tester.pumpAndSettle();
+      expect(summary(tester), 'Not saved: + Zed · − Game');
+      final removed = find.byKey(const Key('per-app-removed:game.exe'));
+      expect(
+        find.descendant(
+          of: removed,
+          matching: find.text('Will be removed on save'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('per-app-target:game.exe')), findsNothing);
+      // The added app first, then the rest by name, the one taken off among
+      // them.
+      double top(String text) => tester.getTopLeft(find.text(text)).dy;
+      expect(top('Zed'), lessThan(top('Game')));
+      expect(top('Game'), lessThan(top('Steam')));
+      expect(find.text('Selected apps · 2'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('per-app-restore:game.exe')));
+      await tester.pumpAndSettle();
+      expect(removed, findsNothing);
+      expect(summary(tester), 'Not saved: + Zed');
+      expect(select(tester, 'per-app-target:game.exe').value, 'block');
+      expect(select(tester, 'per-app-target:game.exe').borderColor, isNull);
+      // An app the draft added just goes.
+      await tester.tap(find.byTooltip('Remove Zed'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('per-app-removed:zed.exe')), findsNothing);
+      expect(find.text('Zed'), findsNothing);
+      expect(bar, findsNothing);
+    });
+
+    testWidgets('a changed target or mode is marked until it is put back', (
+      tester,
+    ) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['steam.exe'],
+        ),
+      );
+      const target = 'per-app-target:steam.exe';
+      await pick(tester, target, 'Block');
+      expect(select(tester, target).borderColor, isNotNull);
+      expect(summary(tester), 'Not saved: target of steam.exe');
+      final semantics = tester.ensureSemantics();
+      expect(
+        tester
+            .getSemantics(
+              find.descendant(
+                of: find.byKey(const Key(target)),
+                matching: find.byType(OutlinedButton),
+              ),
+            )
+            .label,
+        contains('Not saved'),
+      );
+      semantics.dispose();
+      // The saved target again is no change.
+      await pick(tester, target, 'Direct');
+      expect(select(tester, target).borderColor, isNull);
+      expect(bar, findsNothing);
+      await pick(tester, 'per-app-routing-mode', 'Only selected');
+      expect(select(tester, 'per-app-routing-mode').borderColor, isNotNull);
+      expect(summary(tester), 'Not saved: mode: Only selected');
+      await pick(tester, 'per-app-routing-mode', 'Bypass selected');
+      expect(select(tester, 'per-app-routing-mode').borderColor, isNull);
+      expect(bar, findsNothing);
+    });
+
+    testWidgets('a rule replaced in Details or by a suggestion is a rule '
+        'change, not an app added and one taken off', (tester) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['/usr/bin/curl', '/opt/tools'],
+          perAppTargets: {'/opt/tools': 'block'},
+        ),
+        platform: 'linux',
+        checkRules: (rules, {apps = const []}) async => ProcessRuleChecks({
+          '/opt/tools': const ProcessRuleCheck('/opt/tools', 0, [
+            ('folder', '/opt/tools/'),
+          ]),
+        }),
+      );
+      await tester.tap(find.byKey(const Key('per-app-use:/opt/tools:folder')));
+      await tester.pumpAndSettle();
+      expect(summary(tester), 'Not saved: rule of tools');
+      await tester.tap(
+        find.descendant(
+          of: find.widgetWithText(ListTile, 'curl'),
+          matching: find.text('Details'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('per-app-include-children')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      expect(summary(tester), 'Not saved: rule of curl, tools');
+      expect(find.text('Not saved'), findsNWidgets(2));
+    });
+
+    testWidgets('a rule made the same as another saved rule pairs with that '
+        'rule, and Restore never lists a rule twice', (tester) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['curl', 'children:curl'],
+          perAppTargets: {'curl': 'block', 'children:curl': 'routing'},
+        ),
+        platform: 'linux',
+      );
+      Finder rowOf(String rule) => find.ancestor(
+        of: find.byKey(Key('per-app-target:$rule')),
+        matching: find.byType(ListTile),
+      );
+      await tester.tap(
+        find.descendant(
+          of: rowOf('children:curl'),
+          matching: find.byTooltip('Remove curl'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(of: rowOf('curl'), matching: find.text('Details')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('per-app-include-children')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      // The draft holds "children:curl": the saved "curl" goes, and the saved
+      // "children:curl" took the target "curl" had.
+      expect(
+        find.byKey(const Key('per-app-removed:children:curl')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('per-app-removed:curl')), findsOneWidget);
+      expect(summary(tester), 'Not saved: − curl · target of curl');
+      await tester.tap(find.byKey(const Key('per-app-restore:curl')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('per-app-restore:curl')), findsNothing);
+      expect(find.text('Selected apps · 2'), findsOneWidget);
+      expect(summary(tester), 'Not saved: target of curl');
+      await pick(tester, 'per-app-target:children:curl', 'Follow routing rules');
+      expect(bar, findsNothing);
+    });
+
+    testWidgets('a saved app the host does not list stays in Add apps when '
+        'unchecked', (tester) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['ghost.exe'],
+        ),
+        apps: [
+          {'name': 'Kettle', 'process': 'kettle.exe'},
+        ],
+      );
+      await _tapAll(tester, ['Add apps']);
+      expect(tagOf('ghost.exe', 'In list'), findsOneWidget);
+      await _tapAll(tester, ['ghost.exe']);
+      expect(tagOf('ghost.exe', 'Will be removed on save'), findsOneWidget);
+      expect(summary(tester), 'Not saved: − ghost.exe');
+      await _tapAll(tester, ['ghost.exe']);
+      expect(tagOf('ghost.exe', 'In list'), findsOneWidget);
+      expect(bar, findsNothing);
+    });
+
+    testWidgets('a saved target that names the mode\'s own reads as saved '
+        'again when chosen back', (tester) async {
+      await _showPageEditor(
+        tester,
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['steam.exe'],
+          perAppTargets: {'steam.exe': 'direct'},
+        ),
+      );
+      const target = 'per-app-target:steam.exe';
+      await pick(tester, target, 'Block');
+      expect(select(tester, target).borderColor, isNotNull);
+      await pick(tester, target, 'Direct');
+      expect(select(tester, target).borderColor, isNull);
+      expect(bar, findsNothing);
+    });
+
+    const reconnects =
+        'Saving reconnects the apps whose route changes. Other apps keep '
+        'their connections.';
+    const restarts =
+        'Saving restarts the connection for a few seconds; open connections '
+        'drop.';
+    for (final (platform, vpnMode, connected, cost) in [
+      ('windows', true, false, null),
+      ('windows', true, true, reconnects),
+      ('linux', true, true, reconnects),
+      ('macos', true, true, restarts),
+      ('windows', false, true, restarts),
+    ]) {
+      testWidgets('it says what saving costs: $platform, VPN mode $vpnMode, '
+          'connected $connected', (tester) async {
+        await _showPageEditor(
+          tester,
+          TunnelSettings(
+            xrayTunEnabled: vpnMode,
+            perAppMode: 'bypass',
+            perAppProcesses: const ['curl'],
+          ),
+          platform: platform,
+          connected: connected,
+        );
+        await pick(tester, 'per-app-routing-mode', 'Only selected');
+        expect(bar, findsOneWidget);
+        final line = find.byKey(const Key('per-app-save-cost'));
+        if (cost == null) {
+          expect(line, findsNothing);
+        } else {
+          expect(tester.widget<Text>(line).data, cost);
+        }
+      });
+    }
   });
 }
 
@@ -5575,6 +5918,63 @@ Future<TunnelSettings? Function()> _showEditor(
   );
   await tester.pumpAndSettle();
   return () => saved;
+}
+
+/// Shows the editor as the Routing page does: the page keeps the draft, a
+/// save makes what it saved the saved settings, and [connected] says whether
+/// the tunnel is up. [saving] holds a save until it completes. Returns what
+/// was saved, in order.
+Future<List<TunnelSettings>> _showPageEditor(
+  WidgetTester tester,
+  TunnelSettings settings, {
+  String platform = 'windows',
+  bool connected = false,
+  List<Map<String, Object?>> apps = const [],
+  Future<ProcessRuleChecks> Function(List<String> rules, {List<String> apps})?
+  checkRules,
+  Future<void> Function()? saving,
+}) async {
+  await tester.binding.setSurfaceSize(const Size(1000, 1400));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(
+    DesktopIntegration.channel,
+    (call) async => call.method == 'routingApplications' ? apps : null,
+  );
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+  );
+  final saves = <TunnelSettings>[];
+  final draft = PerAppRoutingDraft(settings);
+  var current = settings;
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: StatefulBuilder(
+          builder: (context, setState) {
+            draft.rebase(current);
+            return SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: current,
+                windows: platform == 'windows',
+                linux: platform == 'linux',
+                connected: connected,
+                draft: draft,
+                checkRules: checkRules,
+                onSave: (value) async {
+                  await saving?.call();
+                  saves.add(value);
+                  setState(() => draft.reset(current = value));
+                },
+              ),
+            );
+          },
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return saves;
 }
 
 /// Gives [process] the local proxy at [address] in the proxy dialog.

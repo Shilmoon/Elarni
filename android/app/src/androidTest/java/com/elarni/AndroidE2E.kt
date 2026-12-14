@@ -48,7 +48,8 @@ class AndroidE2E {
         emptyBackup?.let { if (left > 8) call("restore", obj("text" to it, "password" to EMPTY_BACKUP_PASSWORD)) }
         snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
         snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults()))
+        // Defaults hold no Custom DNS; a draft one test saved would outlive the merge.
+        call("settings", obj("settings" to Settings.defaults().put("customDNS", JSONObject.NULL)))
         if (emptyBackup == null) emptyBackup = call("backup", obj("password" to EMPTY_BACKUP_PASSWORD)).getString("text")
         // The transfer check's targets are public CDNs; no test here checks transfers.
         TransferCheck.targets = JSONArray()
@@ -247,6 +248,49 @@ class AndroidE2E {
         assertEquals("firefox", hello())
         assertEquals("invalid_settings", expectFailure { call("settings", obj("settings" to obj("tlsFingerprint" to "edge"))) })
         assertEquals("firefox", snapshot().settings.getString("tlsFingerprint"))
+    }
+
+    // Custom DNS replaces only the resolvers, and only while it is chosen: as a draft under another choice it changes nothing,
+    // the assigned profile's rules stay, a draft the tunnel could not read is refused with the saved one kept, and it is stored.
+    @Test fun e_customDnsReachesTheCompiledServerOnlyWhileChosen() {
+        call("import", obj("text" to link()))
+        val id = snapshot().nodes.single().getString("id")
+        call("select", obj("id" to id))
+        fun dns() = snapshot().compile(id, ui.activity).getJSONObject("dns").toString()
+        fun rules() = snapshot().compile(id, ui.activity).getJSONObject("routing")
+        val custom = obj("RemoteDNSType" to "DoU", "RemoteDNSIP" to "203.0.113.53", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "203.0.113.54", "FakeDNS" to "false")
+        call("settings", obj("settings" to obj("customDNS" to custom)))
+        assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
+        assertFalse(dns().contains("203.0.113.53"))
+
+        val profile = obj("Name" to "Synthetic routing", "DomainStrategy" to "IPOnDemand", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "DirectSites" to JSONArray(listOf("domain:example.test")))
+        call("import", obj("text" to "elarni://routing/add/" + android.util.Base64.encodeToString(profile.toString().toByteArray(), android.util.Base64.NO_WRAP)))
+        val route = snapshot().routes.single().getString("id")
+        call("assignRouting", obj("id" to snapshot().sources.single().getString("id"), "routeId" to route))
+        call("settings", obj("settings" to obj("profileDNSMode" to "routing")))
+        assertTrue(dns().contains("8.8.8.8")); assertFalse(dns().contains("203.0.113.53"))
+        val assignments = snapshot().assignments.toString()
+
+        call("settings", obj("settings" to obj("profileDNSMode" to "custom")))
+        assertTrue(dns().contains("203.0.113.53")); assertTrue(dns().contains("203.0.113.54")); assertFalse(dns().contains("8.8.8.8"))
+        assertEquals("IPOnDemand", rules().getString("domainStrategy"))
+        assertTrue(rules().getJSONArray("rules").toString().contains("example.test"))
+        assertEquals(assignments, snapshot().assignments.toString())
+
+        val refused = JSONObject(custom.toString()).put("DomesticDNSDomains", JSONArray(listOf("geosite:cn")))
+        assertEquals("invalid_settings", expectFailure { call("settings", obj("settings" to obj("customDNS" to refused))) })
+        assertEquals("invalid_settings", expectFailure { call("settings", obj("settings" to obj("customDNS" to JSONObject(custom.toString()).put("RemoteDNSType", "DoH").put("RemoteDNSDomain", "not a url")))) })
+        assertEquals(Catalog.canonical(custom), Catalog.canonical(snapshot().settings.getJSONObject("customDNS")))
+        assertTrue(dns().contains("203.0.113.53"))
+
+        // Another choice keeps it as a draft, and choosing it again brings it back.
+        call("settings", obj("settings" to obj("profileDNSMode" to "default")))
+        assertFalse(dns().contains("203.0.113.53")); assertTrue(dns().contains("1.1.1.1"))
+        call("settings", obj("settings" to obj("profileDNSMode" to "custom")))
+        assertTrue(dns().contains("203.0.113.53"))
+        val saved = Catalog(EncryptedStore(ui.activity).load()!!.getJSONObject("committed"))
+        assertEquals("custom", saved.settings.getString("profileDNSMode"))
+        assertEquals(Catalog.canonical(custom), Catalog.canonical(saved.settings.getJSONObject("customDNS")))
     }
 
     // As on the desktop, a server's stored Xray JSON can be replaced by one that still reads as one server.
@@ -667,6 +711,95 @@ class AndroidE2E {
             feed.body = link("Provider one")
             call("refresh", obj("id" to id))
             assertEquals("Happ", applied(id))
+        }
+    }
+    // A new subscription whose first download fails stays with its link and the failure, so Download options and Refresh reach
+    // it; nothing the download or its review brought stays. Re-entering the link or Refresh updates that one record. A rejected,
+    // expired or cancelled import stores nothing, and the selection stays throughout.
+    @Test fun e_failedFirstDownloadKeepsTheSubscriptionToRetry() {
+        HTTPFixture().use { feed ->
+            call("import", obj("text" to link("Kept selection", 18090)))
+            val selected = snapshot().selected
+            fun remote() = snapshot().sources.filter { it.has("url") }
+            feed.status = 503
+            // Rejected, then too late to approve: nothing is stored.
+            val rejected = call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")
+            call("reject")
+            assertEquals("approval_expired", expectFailure { call("approveSource", obj("token" to rejected)) })
+            assertTrue(remote().isEmpty())
+            // Cancelled while the approved first download runs: nothing is stored either.
+            feed.stall = 10_000
+            val cancelled = call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")
+            val requests = feed.requests.get()
+            val approving = Executors.newSingleThreadExecutor().submit<String> {
+                try { call("approveSource", obj("token" to cancelled)); "completed" } catch (error: AppFailure) { error.code }
+            }
+            ui.waitUntil(10_000) { feed.requests.get() > requests }
+            repo.cancel()
+            assertEquals("cancelled", approving.get(15, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(remote().isEmpty())
+            feed.stall = 0
+            // Approved, the first download fails: the subscription stays with its link and the failure alone, and the failure names it.
+            val token = call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")
+            assertEquals("provider_error", expectFailure { call("approveSource", obj("token" to token)) })
+            val kept = remote().single(); val id = kept.getString("id")
+            assertEquals(listOf("failed", "provider_error", feed.url), listOf(kept.string("status"), kept.string("refreshError"), kept.string("url")))
+            assertTrue(kept.objects("nodes").isEmpty())
+            assertFalse(kept.has("approvedChain")); assertFalse(kept.has("riskCodes"))
+            assertEquals(id, repo.state.value.eventSource)
+            assertEquals(selected, snapshot().selected)
+            assertEquals(now() + 60, kept.getDouble("nextRefreshAt"), 30.0)
+            // Stored: a restart reads it.
+            assertEquals(feed.url, Catalog(EncryptedStore(ui.activity).load()!!.getJSONObject("committed")).source(id).string("url"))
+            // Its download options save, and a failed retry stays on the same record.
+            call("sourceOptions", obj("id" to id, "options" to obj("userAgent" to "Synthetic agent"), "fallbackHosts" to JSONArray()))
+            assertEquals("provider_error", expectFailure { approvingAll(call("refresh", obj("id" to id))) })
+            assertEquals(listOf(id), remote().map { it.string("id") })
+            assertEquals("Synthetic agent", snapshot().source(id).mapObject("fetchOptions").string("userAgent"))
+            // Refresh, then the same link entered again, update that one record.
+            feed.status = 200; feed.body = link("Provider one", 18081)
+            approvingAll(call("refresh", obj("id" to id)))
+            assertEquals(listOf("Provider one"), remote().single().objects("nodes").map { it.string("name") })
+            feed.body = link("Provider two", 18082)
+            approvingAll(call("import", obj("text" to " ${feed.url} ")))
+            assertEquals(listOf(id), remote().map { it.string("id") })
+            assertEquals(listOf("Provider two"), snapshot().source(id).objects("nodes").map { it.string("name") })
+            assertEquals(selected, snapshot().selected)
+            // A link whose name never resolves fails before any review, and stays the same way.
+            call("deleteSource", obj("id" to id))
+            assertEquals("dns_failed", expectFailure { call("import", obj("text" to "https://first-download.invalid/feed")) })
+            val unresolved = remote().single()
+            assertEquals(listOf("failed", "dns_failed"), listOf(unresolved.string("status"), unresolved.string("refreshError")))
+            assertEquals(unresolved.string("id"), repo.state.value.eventSource)
+            // Text that is no subscription link adds nothing.
+            val before = snapshot().sources.map { it.string("id") }
+            expectFailure { call("import", obj("text" to "https:// first-download.invalid/feed")) }
+            assertEquals(before, snapshot().sources.map { it.string("id") })
+        }
+    }
+    // Enter subscription URL: a typed link comes in only as a subscription, through the import's review, refresh and selection;
+    // the same link again refreshes that one; a server's link, an HTTP proxy or a routing link entered there adds nothing.
+    @Test fun e_typedSubscriptionURLAddsOnlyASubscription() {
+        HTTPFixture().use { feed ->
+            feed.body = link("Typed provider")
+            val warning = call("addSubscription", obj("url" to "  ${feed.url}\n")).getJSONObject("warning")
+            assertTrue(snapshot().sources.isEmpty())
+            approvingAll(call("approveSource", obj("token" to warning.getString("token"))))
+            val source = snapshot().sources.single(); val id = source.getString("id")
+            assertEquals(feed.url, source.string("url"))
+            assertEquals("The user's typed link selects its first server (D-6)", snapshot().nodes.single().getString("id"), snapshot().selected)
+            feed.body = link("Typed provider", 18081)
+            approvingAll(call("addSubscription", obj("url" to feed.url)))
+            assertEquals(listOf(id), snapshot().sources.map { it.string("id") })
+            assertEquals(18081, endpointPort(snapshot()))
+            val before = snapshot().data.toString()
+            val routing = "happ://routing/add/" + Base64.encodeToString(obj("Name" to "Typed routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8").toString().toByteArray(), Base64.NO_WRAP)
+            // An HTTP proxy at a root path, a server's link, a routing link and plain text.
+            for (text in listOf("http://127.0.0.1:8080", link("Typed server"), routing, "not a link"))
+                assertEquals(text.take(24), "not_subscription_url", expectFailure { call("addSubscription", obj("url" to text)) })
+            assertEquals(before, snapshot().data.toString())
+            assertTrue(snapshot().routes.isEmpty())
         }
     }
     @Test fun e_scheduledRefreshThatCannotApplyBacksOff() {
@@ -1503,6 +1636,78 @@ class AndroidE2E {
             assertNotEquals(revision, snapshot().route(id).getString("assetRevision"))
             refreshGeofiles(id)
             assertEquals("the new ETag was not stored", 2, feed.notModified.get())
+        }
+    }
+    @Test fun e_legacyAssetRevisionIsReusedWithoutDownload() {
+        HTTPFixture().use { feed ->
+            val full = site("TEST", "example.test") + site("OTHER", "unused.test")
+            val reduced = site("TEST", "example.test")
+            feed.binary = full; feed.etag = "\"legacy-v1\""
+            val profile = obj("Name" to "Legacy upgrade fixture", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8", "Geositeurl" to feed.url,
+                "UseChunkFiles" to "true", "BlockSites" to JSONArray(listOf("geosite:test")))
+            call("saveRouting", obj("text" to profile.toString()))
+            val catalog = snapshot()
+            val id = catalog.routes.single().getString("id")
+            val route = catalog.route(id)
+            // Seed a revision directory in the exact pre-core Android layout: <hex>/{name.dat, name.original.dat, name.source.json, name.json}.
+            val legacy = "1".repeat(64)
+            val assets = RoutingAssets(ui.activity)
+            val legacyDir = File(File(ui.activity.noBackupFilesDir, "routing-assets").apply { mkdirs() }, legacy).apply { mkdirs() }
+            try {
+                legacyDir.resolve("geosite.dat").writeBytes(reduced)
+                legacyDir.resolve("geosite.original.dat").writeBytes(full)
+                legacyDir.resolve("geosite.source.json").writeText(obj("url" to feed.url, "etag" to "\"legacy-v1\"", "lastModified" to "").toString())
+                Native.call("countGeoData", obj("name" to "geosite", "geoType" to "domain", "datDir" to legacyDir.absolutePath))
+                route.put("assetRevision", legacy)
+                // Re-preparing without refresh reuses <legacy> in place with no download and keeps assetRevision == legacy.
+                assets.prepare(catalog, id, refresh = false)
+                assertEquals("legacy revision should be reused without downloading", 0, feed.requests.get())
+                assertEquals("ready", route.getString("geofileStatus"))
+                assertEquals("ready", route.getString("reductionStatus"))
+                assertEquals("intact legacy revision should be kept in place", legacy, route.getString("assetRevision"))
+                assertArrayEquals(reduced, legacyDir.resolve("geosite.dat").readBytes())
+                assertArrayEquals(full, legacyDir.resolve("geosite.original.dat").readBytes())
+                assertEquals(1, JSONObject(legacyDir.resolve("geosite.json").readText()).getInt("ruleCount"))
+                // Refreshing conditionally sends the ETag read from the legacy .source.json and gets 304 Not Modified.
+                val review = try { assets.prepare(catalog, id, refresh = true); fail("Expected review"); null } catch (r: ResourceReview) { r }!!
+                assertEquals(feed.url, review.url)
+                route.put("approvedResources", route.mapObject("approvedResources").put(review.url, review.warning.getJSONArray("chain")))
+                assets.prepare(catalog, id, refresh = true)
+                assertEquals("legacy ETag was not sent", 1, feed.notModified.get())
+                assertEquals(legacy, route.getString("assetRevision"))
+            } finally {
+                assets.retire(emptySet())
+            }
+        }
+    }
+    @Test fun e_undeletableObsoleteAssetDoesNotBlockSaveOrReopen() {
+        val root = File(ui.activity.noBackupFilesDir, "routing-assets").apply { mkdirs() }
+        val obsolete = File(root, "2".repeat(64)).apply { mkdirs() }
+        val child = obsolete.resolve("stuck.dat").apply { writeText("locked") }
+        assertTrue(obsolete.setWritable(false, false))
+        val assets = RoutingAssets(ui.activity)
+        try {
+            // Confirm our fixture genuinely causes retireRoutingAssets to fail with assets_unavailable.
+            assertEquals("assets_unavailable", expectFailure { assets.retire(emptySet()) })
+            val profile = obj("Name" to "Survives stuck cleanup", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")
+            assertTrue(call("saveRouting", obj("text" to profile.toString())).optBoolean("saved"))
+            assertEquals("Survives stuck cleanup", snapshot().routes.single().string("name"))
+            assertNull(repo.catalogError)
+            // Reopening the saved catalog with the undeletable obsolete directory still present succeeds.
+            val reopened = Repository(ui.activity.application as ElarniApplication)
+            try {
+                val loaded = runBlocking { reopened.awaitReady(); Catalog(reopened.execute("read")) }
+                assertNull(reopened.catalogError)
+                assertEquals("Survives stuck cleanup", loaded.routes.single().string("name"))
+            } finally {
+                reopened.scope.cancel()
+            }
+        } finally {
+            obsolete.setWritable(true, false)
+            child.delete()
+            obsolete.deleteRecursively()
         }
     }
     @Test fun e_geofileOverTheCoreLimitIsReducedOrRefused() {

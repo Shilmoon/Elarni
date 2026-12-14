@@ -151,6 +151,46 @@ Future<void> _save(WidgetTester tester) async {
 }
 
 void main() {
+  test('DNS list undo follows independent site edits and reordered identical endpoints', () {
+    Map<String,dynamic> profile(List<Map> rows, List<String> ids) => {
+      'ManagedSources':[for(final id in ids) {'id':id,'destination':'dns','url':'https://lists.example/$id'}],
+      'DnsLookups':{'Version':1,'Resolvers':[{'Type':'DoU','IP':'127.0.0.1'},...rows]},
+    };
+    Map row(String ip,List<String> lists,[List<String> domains=const []]) =>
+        {'Type':'DoU','IP':ip,'Domains':domains,if(lists.isNotEmpty)'Lists':lists};
+    final sibling=row('127.0.0.2',[],['x']);
+    final original=profile([sibling,row('127.0.0.2',['c'],['y'])],['c']);
+    final moved=profile([row('127.0.0.2',[],['y','z']),sibling],[]);
+    final result=describeChanges(original,moved).firstWhere((change)=>change.toString().contains('lists.example')).revert();
+    expect(result,profile([row('127.0.0.2',['c'],['y','z']),sibling],['c']));
+    for(final duplicate in [false,true]) {
+      final first=row('127.0.0.2',['a']);
+      final ip=duplicate?'127.0.0.2':'127.0.0.3';
+      final before=profile([first,row(ip,['b','c'])],['a','b','c']);
+      final sites=duplicate?<String>[]:['full:site.example'];
+      final after=profile([row(ip,['b'],sites),first],['a','b']);
+      final undo=describeChanges(before,after).firstWhere((change)=>change.toString().contains('lists.example')).revert();
+      expect(undo,profile([row(ip,['b','c'],sites),first],['a','b','c']));
+    }
+  });
+
+  test('undo restores the managed list on its original DNS resolver', () {
+    Map<String,dynamic> profile(bool owned, String? destination) => {
+      'ManagedSources':[if(destination!=null) {'id':'corp','destination':destination,'url':'https://lists.example/corp'}],
+      'DnsLookups':{'Version':1,'Resolvers':[
+        {'Type':'DoU','IP':'127.0.0.1'},
+        {'Type':'DoU','IP':'127.0.0.2','Domains':[]},
+        {'Type':'DoU','IP':'127.0.0.3','Domains':[],if(owned)'Lists':['corp']},
+      ]},
+    };
+    final before=profile(true,'dns');
+    for(final destination in [null,'block']) {
+      final changes=describeChanges(before,profile(false,destination));
+      final undo=changes.firstWhere((change)=>change.toString().contains('lists.example')).revert();
+      expect(undo,before);
+    }
+  });
+
   testWidgets('groups show in the order they run, each rule by its name', (
     tester,
   ) async {
@@ -723,7 +763,15 @@ void main() {
     });
     await tester.tap(_tab('DNS'));
     await tester.pumpAndSettle();
-    expect(find.text('For List from lists.example'), findsOneWidget);
+    // The list shows on the resolver that answers it.
+    expect(find.text('Asked for these sites only'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('routing-dns-list:1:dns')),
+        matching: find.text('List from lists.example'),
+      ),
+      findsOneWidget,
+    );
     expect(
       find.text('Used when the first fails or takes over 2 s'),
       findsNothing,
@@ -802,6 +850,23 @@ void main() {
       findsOneWidget,
     );
     expect(find.byType(OverlapBadge), findsOneWidget);
+    // A rule without a prefix keeps its own fill, apart from the overlap amber.
+    final plain = find.byKey(const ValueKey('routing-chip:lkfl2.nalog.ru'));
+    final plainFill = tester
+        .widget<Material>(
+          find.descendant(of: plain, matching: find.byType(Material)).first,
+        )
+        .color;
+    expect(
+      plainFill,
+      Theme.of(
+        tester.element(plain),
+      ).colorScheme.tertiaryContainer.withValues(alpha: 0.45),
+    );
+    expect(
+      plainFill,
+      isNot(statusToneColors(tester.element(plain), StatusTone.warning).$2),
+    );
     await tester.tap(youtube);
     await tester.pumpAndSettle();
     final details = find.byKey(const Key('routing-overlap-details'));
@@ -882,10 +947,10 @@ void main() {
     });
     await tester.tap(_tab('DNS'));
     await tester.pumpAndSettle();
-    String goes(String role) => tester
+    String goes(int index) => tester
         .widget<RuleOutcome>(
           find.descendant(
-            of: find.byKey(ValueKey('routing-dns:$role')),
+            of: find.byKey(ValueKey('routing-dns:$index')),
             matching: find.byType(RuleOutcome),
           ),
         )
@@ -893,8 +958,8 @@ void main() {
         .name;
     // The first, over UDP, takes the server; the second's address is in a
     // Direct list.
-    expect(goes('Remote'), 'proxy');
-    expect(goes('Domestic'), 'direct');
+    expect(goes(0), 'proxy');
+    expect(goes(1), 'direct');
     expect(
       find.text('Used when the first fails or takes over 2 s'),
       findsOneWidget,
@@ -904,7 +969,7 @@ void main() {
     // The test font is wide: the tile's middle is its help button.
     await tester.tap(
       find.descendant(
-        of: find.byKey(const Key('routing-dns-explicit')),
+        of: find.byKey(const ValueKey('routing-dns-explicit:1')),
         matching: find.byType(ElarniSwitch),
       ),
     );
@@ -915,23 +980,23 @@ void main() {
       findsOneWidget,
     );
     expect(
-      tester.widget<FilledButton>(find.byKey(const Key('routing-dns-add'))).onPressed,
+      tester.widget<FilledButton>(find.byKey(const ValueKey('routing-dns-add:1'))).onPressed,
       isNull,
     );
     await tester.enterText(
-      find.byKey(const ValueKey('routing-field:DomesticDNSDomains:add')),
+      find.byKey(const ValueKey('routing-field:dns-add:1')),
       'domain:ru',
     );
     await tester.pump();
     expect(
-      tester.widget<FilledButton>(find.byKey(const Key('routing-dns-add'))).onPressed,
+      tester.widget<FilledButton>(find.byKey(const ValueKey('routing-dns-add:1'))).onPressed,
       isNotNull,
     );
-    await tester.tap(find.byKey(const Key('routing-dns-add')));
+    await tester.tap(find.byKey(const ValueKey('routing-dns-add:1')));
     await tester.pumpAndSettle();
     expect(find.text('All .ru sites'), findsOneWidget);
     expect(find.text('Asked for these sites only'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('routing-dns-add-list')));
+    await tester.tap(find.byKey(const ValueKey('routing-dns-add-list:1')));
     await tester.pumpAndSettle();
     // Only site lists can choose a resolver.
     expect(
@@ -1111,7 +1176,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.descendant(
-          of: find.byKey(const ValueKey('routing-dns:Remote')),
+          of: find.byKey(const ValueKey('routing-dns:0')),
           matching: find.byType(RuleOutcome),
         ),
         findsOneWidget,
@@ -1248,14 +1313,14 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           find.descendant(
-            of: find.byKey(const ValueKey('routing-dns:Remote')),
+            of: find.byKey(const ValueKey('routing-dns:0')),
             matching: find.byType(RuleOutcome),
           ),
           findsNothing,
         );
         expect(
           find.descendant(
-            of: find.byKey(const ValueKey('routing-dns:Domestic')),
+            of: find.byKey(const ValueKey('routing-dns:1')),
             matching: find.byType(RuleOutcome),
           ),
           findsNothing,
@@ -1286,7 +1351,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           find.descendant(
-            of: find.byKey(const ValueKey('routing-dns:Domestic')),
+            of: find.byKey(const ValueKey('routing-dns:1')),
             matching: find.byType(RuleOutcome),
           ),
           findsOneWidget,
@@ -1329,7 +1394,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.descendant(
-          of: find.byKey(const ValueKey('routing-dns:Domestic')),
+          of: find.byKey(const ValueKey('routing-dns:1')),
           matching: find.byType(RuleOutcome),
         ),
         findsOneWidget,
@@ -1398,7 +1463,6 @@ void main() {
       ]);
       const emptyDns = DnsView(
         resolvers: [],
-        second: null,
         hosts: [],
         fakeDns: false,
       );

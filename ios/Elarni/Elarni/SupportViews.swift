@@ -203,7 +203,7 @@ struct LogsView: View {
     .navigationTitle("Logs").navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
-        ShareLink(item: shared) { Label("Share", systemImage: "square.and.arrow.up") }.disabled(lines.isEmpty)
+        ShareLink(item: shared) { Label("Share", systemImage: "square.and.arrow.up") }.appToolbarIcon().disabled(lines.isEmpty)
       }
     }
     .task(id: Self.pollKey(level: level, connected: model.vpn.connected)) {

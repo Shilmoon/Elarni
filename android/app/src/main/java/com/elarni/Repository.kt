@@ -188,11 +188,12 @@ class Repository(private val app: ElarniApplication) {
             decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
             publishExisting: (String) -> JSONObject,
             refreshNew: (String) -> JSONObject?,
+            subscriptionOnly: Boolean = false,
         ): Pair<JSONObject?, JSONObject?> {
             var published: JSONObject? = null
-            val warning = candidate.importText(text, normalize = normalize, decodeRouting = decodeRouting) { subId, existing ->
+            val warning = candidate.importText(text, normalize = normalize, decodeRouting = decodeRouting, subscriptionOnly = subscriptionOnly, onSubscription = { subId, existing ->
                 if (existing) { published = publishExisting(subId); null } else refreshNew(subId)
-            }
+            })
             return published to warning
         }
         internal fun annotateRefresh(result: JSONObject, before: Catalog, after: Catalog, uid: (String) -> Int? = { null }): JSONObject = result.apply {
@@ -474,7 +475,11 @@ class Repository(private val app: ElarniApplication) {
         catalog.routes.any { !it.isNull("nextManagedRefreshAt") || !it.isNull("nextGeoRefreshAt") } ||
         // The job also looks for a release to install by itself.
         !BuildConfig.ELARNI_RECORDING && catalog.settings.optBoolean("autoUpdate") && catalog.settings.string("updateFeedURL").isNotEmpty()
-    private fun retireAssets() = assets.retire(catalog.routes.flatMap { listOf(it.string("assetRevision"), it.string("originalAssetRevision")) }.toSet())
+    // Retiring superseded asset directories is best-effort: a busy or locked directory stays for the next sweep
+    // rather than failing startup (open) or rolling back a committed save (apply).
+    private fun retireAssets() {
+        runCatching { assets.retire(catalog.routes.flatMap { listOf(it.string("assetRevision"), it.string("originalAssetRevision")) }.toSet()) }
+    }
     suspend fun awaitReady() = ready.await()
     private fun check(generation: Long) { if (generation != epoch.get()) throw AppFailure("cancelled") }
     private fun code(error: Exception) = (error as? AppFailure)?.code ?: "operation_failed"
@@ -1029,8 +1034,9 @@ class Repository(private val app: ElarniApplication) {
             try { dispatch(command, args, generation).also { mutable.update { succeeded(it) } } }
             catch (error: Exception) {
                 val code = code(error)
-                report(error, args.string("id").takeIf { command == "refresh" && it.isNotEmpty() }, refusedMark(code, committed = edits != saves))
-                throw AppFailure(code)
+                val source = (error as? AppFailure)?.source
+                report(error, source ?: args.string("id").takeIf { command == "refresh" && it.isNotEmpty() }, refusedMark(code, committed = edits != saves))
+                throw AppFailure(code, source = source)
             }
             finally { mutable.update { it.copy(working = false) }; publish() }
         }
@@ -1186,11 +1192,16 @@ class Repository(private val app: ElarniApplication) {
         // A delete or hide gave the apps routed through its servers the routing rules ([apply]).
         var targetsMoved = false
         when (command) {
-            "import" -> {
+            // "addSubscription" is a link entered as a subscription's, which comes in only as one.
+            "import", "addSubscription" -> {
                 val (published, importWarning) = importSubscription(
-                    candidate, args.getString("text"),
+                    candidate, args.getString(if (command == "import") "text" else "url"), subscriptionOnly = command == "addSubscription",
                     publishExisting = { subId -> publishRefresh(subId, candidate, generation, manual = true, explicitImport = true) { candidate.refresh(subId, explicitImport = true) } },
-                    refreshNew = { subId -> candidate.refresh(subId, explicitImport = true) },
+                    // A new subscription whose first download fails stays, with its link alone ([recordingFailure]).
+                    refreshNew = { subId ->
+                        val added = candidate.source(subId).copy()
+                        recordingFailure(subId, generation, manual = true, added) { candidate.refresh(subId, explicitImport = true) }
+                    },
                 )
                 published?.let { return it }
                 warning = importWarning
@@ -1213,8 +1224,9 @@ class Repository(private val app: ElarniApplication) {
                     approved.putSource(value.candidate.source(sourceId).copy())
                 }
                 // The approved answer continues what asked for it: the user's import selects a server when none is (D-6); a
-                // failure is recorded as the refresh's own, a manual one.
-                return publishRefresh(sourceId, approved, generation, manual = true, explicitImport = value.explicitImport) {
+                // failure is recorded as the refresh's own, a manual one. One an import is adding stays with that failure.
+                return publishRefresh(sourceId, approved, generation, manual = true, explicitImport = value.explicitImport,
+                    added = if (value.added) value.candidate.source(sourceId).copy() else null) {
                     approved.refresh(sourceId, value.warning.getJSONArray("chain"), value.warning.string("format"), explicitImport = value.explicitImport)
                 }
             }
@@ -1318,10 +1330,10 @@ class Repository(private val app: ElarniApplication) {
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
-            "saveRouting" -> { candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty()) }
+            "saveRouting" -> { candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true) }
             "duplicateRouting" -> {
                 val profile = candidate.route(id).getJSONObject("profile").copy()
-                candidate.importRouting(profile.put("Name", profile.string("Name", "Routing profile") + " copy").toString(), forceNew = true)
+                candidate.importRouting(profile.put("Name", profile.string("Name", "Routing profile") + " copy").toString(), forceNew = true, own = true)
             }
             "assignRouting" -> {
                 val route = args.string("routeId")
@@ -1364,18 +1376,10 @@ class Repository(private val app: ElarniApplication) {
     }
     /** Publishes the refresh of [id] that [refresh] makes in [candidate]: it applies, or the warning it returns waits for the
      *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,
-     *  is recorded on the applied catalog, so the retry delays apply (D-3); [manual] starts the short retries again. */
-    private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, refresh: () -> JSONObject?): JSONObject {
-        val warning = try {
+     *  is recorded ([recordingFailure]); [added] is the subscription an import is adding, as it added it. */
+    private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, added: JSONObject? = null, refresh: () -> JSONObject?): JSONObject {
+        val warning = recordingFailure(id, generation, manual, added) {
             refresh() ?: run { check(generation); return replacing { apply(candidate, generation, refresh = true) } }
-        } catch (error: Exception) {
-            if (error is ResourceReview) throw error
-            // The candidate may hold half the update; record the failure on the applied catalog.
-            // A download that a network change cancelled did not fail; the next pass retries it.
-            check(generation); if (code(error) == "fetch_cancelled") throw error
-            // A subscription an import is adding has no stored state to record it in.
-            if (catalog.sources.any { it.string("id") == id }) { val failed = catalog.copy(); failed.refreshFailed(id, code(error), manual); apply(failed, generation) }
-            throw error
         }
         awaitApproval(id, warning, generation)
         check(generation)
@@ -1383,6 +1387,20 @@ class Repository(private val app: ElarniApplication) {
         // to the user (for example a pending new import whose only copy lives in approval).
         if (preservesActiveApproval(manual, approval != null)) return obj("warning" to warning)
         return challenge(candidate, warning, explicitImport)
+    }
+    /** Runs [refresh] of [id]; a failure is recorded on the applied catalog, so the retry delays apply (D-3), and [manual]
+     *  starts the short retries again. The candidate may hold half the update, so nothing of it is kept. A subscription an
+     *  import is adding has no stored state: [added], as the import added it, stays with its failed first download and its
+     *  link alone ([Catalog.keepFailedImport]), so Download options and Refresh reach it, and the failure names it. A cancelled
+     *  download or command records nothing. */
+    private inline fun <T> recordingFailure(id: String, generation: Long, manual: Boolean, added: JSONObject?, refresh: () -> T): T = try { refresh() } catch (error: Exception) {
+        if (error is ResourceReview) throw error
+        // A download that a network change cancelled did not fail; the next pass retries it.
+        check(generation); if (code(error) == "fetch_cancelled") throw error
+        val failed = catalog.copy()
+        if (failed.sources.any { it.string("id") == id }) { failed.refreshFailed(id, code(error), manual); apply(failed, generation) }
+        else if (added != null && failed.keepFailedImport(added, code(error), manual)) { apply(failed, generation); throw AppFailure(code(error), error, source = id) }
+        throw error
     }
     /** A subscription whose refresh needs the user's approval waits for it in the applied catalog too, a restart included: its
      *  next attempt is at most two hours ahead, and it holds back no other subscription (D-2). One an import is adding is not

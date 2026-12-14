@@ -284,7 +284,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get issueUnsupportedPolicyRemedy =>
-      'On macOS, checks require a full tunnel, no route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.';
+      'On macOS, checks require the kill switch set to Strict, a full tunnel without route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.';
 
   @override
   String get issueUnsupportedPolicy =>
@@ -1059,6 +1059,29 @@ class AppLocalizationsEn extends AppLocalizations {
       'From the server’s configuration, else 1.1.1.1.';
 
   @override
+  String get customDns => 'Custom DNS';
+
+  @override
+  String get customDnsHelp =>
+      'Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile.';
+
+  @override
+  String get customDnsScope =>
+      'Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.';
+
+  @override
+  String get customDnsNotSet => 'Not set up yet';
+
+  @override
+  String get setUp => 'Set up';
+
+  @override
+  String get routingDnsCustom => 'Custom DNS, chosen in Settings → DNS.';
+
+  @override
+  String get editProfileDns => 'Edit profile DNS';
+
+  @override
   String routingProfilesCount(int count, int enabled) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
@@ -1147,7 +1170,80 @@ class AppLocalizationsEn extends AppLocalizations {
       'No apps selected. Add apps to create a routing rule.';
 
   @override
-  String get selectedApps => 'Selected apps';
+  String selectedAppsCount(int count) {
+    return 'Selected apps · $count';
+  }
+
+  @override
+  String get perAppUnsaved => 'Not saved:';
+
+  @override
+  String get perAppNotSavedTag => 'Not saved';
+
+  @override
+  String get perAppInList => 'In list';
+
+  @override
+  String get perAppWillBeRemoved => 'Will be removed on save';
+
+  @override
+  String get perAppRestore => 'Restore';
+
+  @override
+  String get perAppDiscardAll => 'Discard all';
+
+  @override
+  String get perAppSavedMark => '✓ Saved';
+
+  @override
+  String perAppSummaryMode(String mode) {
+    return 'mode: $mode';
+  }
+
+  @override
+  String perAppSummaryTarget(String apps) {
+    return 'target of $apps';
+  }
+
+  @override
+  String perAppSummaryRule(String apps) {
+    return 'rule of $apps';
+  }
+
+  @override
+  String perAppSummaryMore(String names, int count) {
+    return '$names and $count more';
+  }
+
+  @override
+  String get perAppSummaryList => 'app list';
+
+  @override
+  String get perAppSaveReconnectsApps =>
+      'Saving reconnects the apps whose route changes. Other apps keep their connections.';
+
+  @override
+  String get perAppSaveRestarts =>
+      'Saving restarts the connection for a few seconds; open connections drop.';
+
+  @override
+  String get perAppLeaveTitle => 'Save changes?';
+
+  @override
+  String get perAppLeaveStay => 'Stay';
+
+  @override
+  String get perAppLeaveDiscard => 'Don\'t save';
+
+  @override
+  String networkRouteSummaryOn(String name) {
+    return '$name → on';
+  }
+
+  @override
+  String networkRouteSummaryOff(String name) {
+    return '$name → off';
+  }
 
   @override
   String get perAppOnlySelected => 'Only selected';
@@ -2134,7 +2230,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get killSwitchMacHelp =>
-      'macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel.';
+      'macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel. Direct rules and directly dialled DNS do not work: macOS blocks them.';
 
   @override
   String get killSwitchDesktopHelp =>
@@ -2144,12 +2240,78 @@ class AppLocalizationsEn extends AppLocalizations {
   String get killSwitch => 'Kill switch';
 
   @override
+  String get killSwitchOff => 'Off';
+
+  @override
+  String get killSwitchStandard => 'Standard';
+
+  @override
+  String get killSwitchStrict => 'Strict';
+
+  @override
+  String get killSwitchOffLine =>
+      'If the VPN fails, traffic goes outside the tunnel.';
+
+  @override
+  String get killSwitchStandardLine =>
+      'If the VPN fails, traffic the tunnel\'s routes cover is blocked. Direct rules work.';
+
+  @override
+  String get killSwitchStrictLine =>
+      'The system sends every connection into the tunnel. Route exclusions do not apply.';
+
+  @override
+  String get killSwitchOffHelp =>
+      'After a failure Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile.';
+
+  @override
+  String get killSwitchStandardHelp =>
+      'If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel\'s routes (your route exclusions, the VPN server\'s own address, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.';
+
+  @override
+  String get strictDirectWarningTitle =>
+      'In Strict mode macOS blocks Direct connections';
+
+  @override
+  String strictDirectWarningBody(String sources) {
+    return 'Going Direct now: $sources. Standard removes the system-level block and keeps Direct working.';
+  }
+
+  @override
+  String get directSourceRules => 'routing rules';
+
+  @override
+  String get directSourceDefaultRoute => 'the default route';
+
+  @override
+  String get directSourcePerApp => 'per-app rules';
+
+  @override
+  String get directSourceProfileOwn => 'the provider profile\'s own rules';
+
+  @override
+  String directSourcePossibly(String source) {
+    return '$source (possibly)';
+  }
+
+  @override
+  String get switchToStandard => 'Switch to Standard';
+
+  @override
+  String get trafficInRoutesBlockedUntilReconnect =>
+      'Traffic the tunnel\'s routes cover is blocked until you reconnect';
+
+  @override
   String get connectWithoutAdminApprovalHelp =>
       'The Elarni VPN service starts the VPN helper for this Windows account, so connecting asks for no approval. Turning this on or off asks for approval once.';
 
   @override
   String get connectWithoutAdminApproval =>
       'Connect without administrator approval';
+
+  @override
+  String get connectWithoutAdminApprovalLinuxHelp =>
+      'A system service starts the VPN helper for this account, so connecting asks for no password. Turning this on or off asks for approval once.';
 
   @override
   String get accentColor => 'Accent color';
@@ -2317,6 +2479,9 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get hideDockWhenClosedHelp =>
       'Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.';
+
+  @override
+  String get startHiddenInMenuBar => 'Start hidden in the menu bar';
 
   @override
   String get windowsWifiLocationHelp =>
@@ -2837,7 +3002,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get routingEmptyHelp =>
-      'Use Import to add a routing file, link, or QR code.';
+      'Create one with New profile, or use Import to add a routing file, link, or QR code.';
 
   @override
   String get noRoutingProfiles => 'No routing profiles';
@@ -3731,6 +3896,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get oneNetworkPerLine => 'One network name per line';
 
   @override
+  String get wifiConnectedNow => 'Connected now';
+
+  @override
+  String get trustWifi => 'Trust';
+
+  @override
+  String get wifiNotTrustedHere => 'Not trusted. The VPN connects here.';
+
+  @override
+  String get wifiTrustedHere => 'Trusted. The VPN stays as it is here.';
+
+  @override
   String get oneCidrPerLine => 'One CIDR per line';
 
   @override
@@ -3875,9 +4052,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String managedListsError(String error) {
     return 'Managed lists: $error';
   }
-
-  @override
-  String get serverName => 'Server name';
 
   @override
   String get diagnosticsSection => 'Diagnostics';
@@ -4693,7 +4867,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get dnsOnlySomeSitesHelp =>
-      'On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.';
+      'On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn.';
 
   @override
   String get dnsAddSiteHint => 'Add a site or a list…';
@@ -4795,4 +4969,239 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get autoUpdateNeedsFeed =>
       'Set an update feed address above to turn on automatic updates.';
+
+  @override
+  String get enterSubscriptionUrl => 'Enter subscription URL';
+
+  @override
+  String get subscriptionUrlLabel => 'Subscription URL';
+
+  @override
+  String get addSubscriptionAction => 'Add';
+
+  @override
+  String get enterSubscriptionLink =>
+      'Enter the subscription link your provider gave you.';
+
+  @override
+  String get notSubscriptionLink =>
+      'This is not a subscription link. A link without a path is an HTTP proxy, and a server\'s link goes in through Import.';
+
+  @override
+  String get invalidSubscriptionUrl =>
+      'This is not a valid link. Use the https:// or http:// address your provider gave you.';
+
+  @override
+  String get newRoutingProfile => 'New profile';
+
+  @override
+  String get newServer => 'New server';
+
+  @override
+  String get newServerHelp =>
+      'Type the details of a server you run or your provider gave you. Nothing is downloaded.';
+
+  @override
+  String get serverFormFields => 'Fields';
+
+  @override
+  String get serverFormAdvanced => 'Advanced';
+
+  @override
+  String get serverName => 'Name';
+
+  @override
+  String get serverProtocol => 'Protocol';
+
+  @override
+  String get serverHost => 'Address';
+
+  @override
+  String get serverPort => 'Port';
+
+  @override
+  String get serverUsername => 'User name';
+
+  @override
+  String get serverPassword => 'Password';
+
+  @override
+  String get serverUuid => 'UUID';
+
+  @override
+  String get serverFlow => 'Flow';
+
+  @override
+  String get serverTransport => 'Transport';
+
+  @override
+  String get serverPath => 'Path';
+
+  @override
+  String get serverHostHeader => 'Host header';
+
+  @override
+  String get serverServiceName => 'Service name';
+
+  @override
+  String get serverSecurity => 'Security';
+
+  @override
+  String get serverSni => 'Server name (SNI)';
+
+  @override
+  String get serverFingerprint => 'Fingerprint';
+
+  @override
+  String get serverPublicKey => 'Public key';
+
+  @override
+  String get serverShortId => 'Short ID';
+
+  @override
+  String get serverCipher => 'Cipher';
+
+  @override
+  String get serverNone => 'None';
+
+  @override
+  String get serverConfigLabel => 'Server link or Xray configuration';
+
+  @override
+  String get serverFieldRequired => 'Required';
+
+  @override
+  String get serverFieldInvalid => 'Check this value';
+
+  @override
+  String get serverPortInvalid => 'Use a port from 1 to 65535';
+
+  @override
+  String get serverNotUsable =>
+      'These settings do not make a server Elarni can use.';
+
+  @override
+  String get serverConfigInvalid =>
+      'Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL.';
+
+  @override
+  String get routingDnsLater =>
+      'Used when the ones before fail or take over 2 s';
+
+  @override
+  String get dnsAskedForOthers => 'Asked for every other site';
+
+  @override
+  String dnsResolverNumber(int number) {
+    return 'Resolver $number';
+  }
+
+  @override
+  String get dnsMoveUp => 'Move up';
+
+  @override
+  String get dnsMoveDown => 'Move down';
+
+  @override
+  String get dnsKeepOneGeneral =>
+      'Keep one resolver for every other site: add another before removing this one or giving it only some sites.';
+
+  @override
+  String get dnsMoveListsFirst =>
+      'Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced.';
+
+  @override
+  String get dnsRemoveResolver => 'Remove resolver';
+
+  @override
+  String dnsListAnsweredBy(int number) {
+    return 'Answered by resolver $number';
+  }
+
+  @override
+  String get dnsListOnlyHere =>
+      'Answered by this resolver: no other one has sites of its own';
+
+  @override
+  String get dnsListMove => 'Choose the resolver that answers this list';
+
+  @override
+  String dnsNameInvalid(String name) {
+    return '\"$name\" is not a site name: use one like nas.home.arpa or *.internal.lan.';
+  }
+
+  @override
+  String get dnsSystemTitle => 'System DNS';
+
+  @override
+  String get dnsSystemRemove => 'Remove System DNS';
+
+  @override
+  String get dnsSystemOnly =>
+      'Only these domains · DNS goes directly to your network';
+
+  @override
+  String get dnsSystemFallback =>
+      'If the network cannot answer, the next resolver may see this name.';
+
+  @override
+  String get dnsSystemEncryptedProtected =>
+      'Windows encrypts DNS on this network, and the kill switch, Include all networks or Enforce tunnel routes blocks it outside the VPN: while they are on, these names go to the resolvers below. The list stays saved.';
+
+  @override
+  String get dnsSystemEncryptedNoNative =>
+      'Windows encrypts DNS on this network, and this version of Windows cannot take lookups from the VPN: these names go to the resolvers below. The list stays saved.';
+
+  @override
+  String get dnsSystemNoNetwork =>
+      'Your network has no DNS server right now: these names go to the resolvers below. The list stays saved.';
+
+  @override
+  String get dnsSystemStrict =>
+      'The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.';
+
+  @override
+  String get dnsSystemAddHint => 'Add a name, like *.internal.lan';
+
+  @override
+  String get dnsSystemNeedsName => 'System DNS needs at least one name.';
+
+  @override
+  String dnsSystemTooMany(int count) {
+    return 'System DNS takes at most $count names.';
+  }
+
+  @override
+  String get dnsAddResolver => 'Resolver';
+
+  @override
+  String get dnsAddLookup => 'Add lookup';
+
+  @override
+  String get dnsListsNeedSites =>
+      'Downloaded DNS lists are used only by a resolver that answers some sites.';
+
+  @override
+  String get dnsHostNameHint => 'example.com or *.internal.lan';
+
+  @override
+  String checkDnsFixed(String address, String name) {
+    return 'DNS: $address from the fixed address $name; nothing is asked.';
+  }
+
+  @override
+  String checkDnsSystem(String name, String resolvers) {
+    return 'DNS: your network first ($name), then $resolvers.';
+  }
+
+  @override
+  String checkDnsResolvers(String resolvers) {
+    return 'DNS: $resolvers.';
+  }
+
+  @override
+  String get checkDnsFake => 'Apps get a Fake DNS address first.';
+
+  @override
+  String get checkDnsUncertain => 'A list not read yet may change this.';
 }

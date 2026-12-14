@@ -436,7 +436,7 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
           l10n.recoveryAddBackup,
           style: TextStyle(
             color: unsupported
-                ? s.onSurface.withValues(alpha: 0.38)
+                ? s.onSurface.withValues(alpha: ElarniPalette.disabledOpacity)
                 : s.primary,
             fontWeight: FontWeight.w500,
           ),

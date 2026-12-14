@@ -405,9 +405,11 @@ final class DesktopCatalog {
       }
     }
     for (final route in catalogList(backup['routes'])) {
+      // The user's own profile: its System DNS names stay.
       final decoded = catalogMap(
         domain('decodeRouting', {
           'content': jsonEncode(route['profile']),
+          'keepSystemDns': true,
         })['import'],
       );
       final profile = catalogMap(decoded['profile']);
@@ -1537,7 +1539,12 @@ final class DesktopCatalog {
   }
 
   String addSource(String url) {
-    if (safeURL(url) == null) throw desktopError('invalid_url');
+    // The feed download refuses a port outside 1-65535: such a link is never
+    // kept to retry.
+    if (safeURL(url) == null ||
+        Uri.parse(url).port < 1 ||
+        Uri.parse(url).port > 65535)
+      throw desktopError('invalid_url');
     final normalized = Uri.parse(url);
     final duplicate = sources
         .where(
@@ -2039,10 +2046,26 @@ final class DesktopCatalog {
     if (byUser) putSource({...current, 'manualRouting': true});
   }
 
-  String? importRouting(String content, {String? provider, String? update}) {
+  /// [update] is the user's own save of that profile: its System DNS names
+  /// stay. An import or a provider's profile cannot turn System DNS on.
+  /// [asNew] is New profile's save: one more local profile, under a free name
+  /// when another has its name, never replacing or assigning one; as the
+  /// user's own, it keeps its System DNS names too.
+  String? importRouting(
+    String content, {
+    String? provider,
+    String? update,
+    bool asNew = false,
+  }) {
     final parsed = catalogMap(
-      domain('decodeRouting', {'content': content})['import'],
+      domain('decodeRouting', {
+        'content': content,
+        if ((update != null || asNew) && provider == null)
+          'keepSystemDns': true,
+      })['import'],
     );
+    if (asNew && (parsed['action'] == 'off' || parsed['activate'] == true))
+      throw desktopError('invalid_profile');
     final target =
         provider ??
         sources
@@ -2059,7 +2082,16 @@ final class DesktopCatalog {
       return null;
     }
     final profile = catalogMap(parsed['profile']);
-    final previous = update != null
+    if (asNew) {
+      final base = display(profile['Name']) ?? 'Routing profile';
+      var name = base;
+      for (var suffix = 2; routes.any((item) => item['name'] == name); suffix++)
+        name = '$base $suffix';
+      profile['Name'] = name;
+    }
+    final previous = asNew
+        ? null
+        : update != null
         ? route(update)
         : provider == null
         ? routes

@@ -26,6 +26,34 @@ class CatalogTest {
         assertNull(Catalog.safeURL("javascript:alert(1)#x", fragment = true))
     }
 
+    // A new subscription whose first download failed keeps what the import stored, nothing the download or a review brought,
+    // and never replaces a stored subscription.
+    @Test fun aFailedFirstDownloadKeepsOnlyTheLinkAndNames() {
+        val url = "https://provider.example/sub/new"
+        val importing = Catalog(obj("subscriptions" to JSONArray()))
+        val id = importing.addSource(url, obj("name" to "Typed name", "shareLink" to url))
+        // What a review or half a refresh leaves in the import's candidate.
+        val added = importing.source(id).put("status", "needsApproval").put("riskCodes", JSONArray(listOf("cleartext_http")))
+            .put("approvedChain", JSONArray(listOf("fingerprint"))).put("nextRefreshAt", 1.0).put("fetchOptions", obj("userAgent" to "x"))
+            .put("nodes", JSONArray(listOf(obj("id" to "half")))).put("hiddenNodes", JSONArray(listOf(obj("id" to "hidden"))))
+            .put("metadata", obj("hideURL" to true)).put("links", obj("source" to url, "raw" to "https://redirect.example/raw"))
+        val record = Catalog(obj("subscriptions" to JSONArray())).failedImport(added)!!
+        assertEquals(setOf("id", "url", "name", "importedName", "shareLink", "format", "status", "nodes", "links"), record.keys().asSequence().toSet())
+        assertEquals(listOf(id, url, "Typed name", "Typed name", url, "source", "pending"),
+            listOf("id", "url", "name", "importedName", "shareLink", "format", "status").map { record.string(it) })
+        assertEquals(0, record.getJSONArray("nodes").length())
+        assertEquals(Catalog.canonical(obj("source" to url)), Catalog.canonical(record.getJSONObject("links")))
+        // Without a name the import gave, the link's host names it.
+        assertEquals("provider.example", Catalog(obj("subscriptions" to JSONArray())).failedImport(added.copy().apply { remove("name") })!!.string("name"))
+        // A subscription stored meanwhile, by its id or its link, stays as it is.
+        assertNull(Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "other", "url" to url))))).failedImport(added))
+        assertNull(Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to id, "url" to "https://provider.example/other"))))).failedImport(added))
+        // A link addSource refuses, one whose port the download always refuses, or no id, keeps nothing.
+        for (bad in listOf(added.copy().put("url", "ftp://provider.example/sub"), added.copy().put("url", "https://u@provider.example/sub"),
+            added.copy().put("url", "https://provider.example:0/sub"), added.copy().put("url", "https://provider.example:65536/sub"), added.copy().put("id", "")))
+            assertNull(Catalog(obj("subscriptions" to JSONArray())).failedImport(bad))
+    }
+
     // D-4: what an account page says of the subscription is stored; the account's own state is not.
     @Test fun anAccountPageStoresItsFormatsAndSharingRestrictionOnly() {
         fun catalog() = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "s", "url" to "https://provider.example/sub/a", "format" to "json",

@@ -28,11 +28,18 @@ data class PathRule(val text: String, val field: String, val label: PathLabel, v
 data class PathGroup(val action: PathAction, val rules: List<PathRule>)
 /** A downloaded list and where its sites go. */
 data class PathList(val action: PathAction, val url: String)
-/** A resolver in the order the core asks them: "DoH" or "DoU", the host to show, where its own lookups go; [role] "remote" or "domestic". */
-data class PathResolver(val type: String, val host: String, val route: PathAction?, val role: String = "")
-/** What the second resolver answers: "fallback", "sites" (its [sites] and [lists] only) or "none". */
-data class PathSecond(val answers: String, val sites: List<PathRule>, val lists: List<String>)
-data class PathDns(val resolvers: List<PathResolver>, val second: PathSecond?, val hosts: List<Pair<String, String>>, val fakeDns: Boolean)
+/** A resolver in the order the core asks them: "DoH" or "DoU", the host to show, where its own lookups go, and what it
+ *  answers: "all" (every name no resolver has as its own, in turn), "sites" (its [sites] and [lists] only) or "none". */
+data class PathResolver(val type: String, val host: String, val route: PathAction?, val answers: String = "all", val sites: List<PathRule> = emptyList(),
+    val lists: List<String> = emptyList())
+/** A fixed address: [name] exact, or a "*." name for the names below it. */
+data class PathHost(val name: String, val address: String, val wildcard: Boolean = false)
+/** The profile's DNS: [system] the names its network is asked for first (null when System DNS is off). */
+data class PathDns(val resolvers: List<PathResolver>, val system: List<String>?, val hosts: List<PathHost>, val fakeDns: Boolean)
+/** How a checked name is looked up: the [fixed] address that answers it without a lookup, else the System DNS name that
+ *  takes it first ([system]) and the [resolvers] (indexes into [PathDns.resolvers]) asked in turn; [fake] when apps get a
+ *  Fake DNS address first; [uncertain] when a list not read may change it. */
+data class PathDnsCheck(val fixed: PathHost?, val system: String?, val fake: Boolean, val resolvers: List<Int>, val uncertain: Boolean)
 /** One name or network an earlier group takes, and the rule there that takes it. */
 data class PathOverlapExample(val item: String, val action: PathAction, val rule: String)
 /** What earlier groups take of a rule: how many of its sites (else networks, [sites] false) or networks, or all of it
@@ -51,7 +58,7 @@ data class PathOverview(val groups: List<PathGroup>, val managed: List<PathList>
 /** routingCheck's answer for one typed text: the site [name] or [address] it is (neither when it is no site), whether the
  *  network routes keep it out of the VPN, where it goes and by which rule ([hit]), the rules the check cannot see, and a note. */
 data class PathCheck(val name: String?, val address: String?, val outsideVpn: Boolean, val action: PathAction?, val hit: Pair<PathAction, String>?,
-    val unchecked: List<String>, val note: String?, val also: List<Pair<PathAction, String>> = emptyList(), val uncertain: Boolean = false) {
+    val unchecked: List<String>, val note: String?, val also: List<Pair<PathAction, String>> = emptyList(), val uncertain: Boolean = false, val dns: PathDnsCheck? = null) {
     val valid get() = name != null || address != null
 }
 
@@ -85,11 +92,11 @@ object RoutingExplain {
             list?.getString("kind"), list?.takeUnless { it.isNull("count") }?.getInt("count"), value.optBoolean("inverted"), value.optBoolean("plain"))
     }
     private fun JSONArray?.rules() = this?.objects()?.map(::rule) ?: emptyList()
+    private fun host(value: JSONObject) = PathHost(value.getString("name"), value.getString("address"), value.optBoolean("wildcard"))
 
     /** Reads a routingOverview response. */
     fun overview(response: JSONObject): PathOverview {
         val dns = response.getJSONObject("dns")
-        val second = dns.optJSONObject("second")
         val overlaps = response.optJSONArray("overlaps")?.objects()?.mapNotNull { item ->
             PathAction.of(item.opt("action"))?.let { (it to item.getString("rule")) to PathOverlap(item.optBoolean("never"), item.optInt("taken"), item.optBoolean("sites", true),
                 item.optJSONArray("examples")?.objects()?.mapNotNull { example -> PathAction.of(example.opt("action"))?.let { PathOverlapExample(example.getString("item"), it, example.getString("rule")) } } ?: emptyList()) }
@@ -102,9 +109,12 @@ object RoutingExplain {
             proxyFallback = response.optBoolean("proxyFallback", true),
             networkNote = response.text("networkNote"),
             dns = PathDns(
-                resolvers = dns.optJSONArray("resolvers")?.objects()?.map { PathResolver(it.getString("type"), it.getString("host"), PathAction.of(it.opt("route")), it.string("role")) } ?: emptyList(),
-                second = second?.let { PathSecond(it.getString("answers"), it.optJSONArray("sites").rules(), it.optJSONArray("lists")?.strings() ?: emptyList()) },
-                hosts = dns.optJSONArray("hosts")?.objects()?.map { it.getString("name") to it.getString("address") } ?: emptyList(),
+                resolvers = dns.optJSONArray("resolvers")?.objects()?.map {
+                    PathResolver(it.getString("type"), it.getString("host"), PathAction.of(it.opt("route")), it.string("answers", "all"), it.optJSONArray("sites").rules(),
+                        it.optJSONArray("lists")?.strings() ?: emptyList())
+                } ?: emptyList(),
+                system = dns.optJSONObject("system")?.let { it.optJSONArray("names")?.strings() ?: emptyList() },
+                hosts = dns.optJSONArray("hosts")?.objects()?.map(::host) ?: emptyList(),
                 fakeDns = dns.optBoolean("fakeDns"),
             ),
             overlaps = overlaps,
@@ -115,11 +125,14 @@ object RoutingExplain {
     fun check(response: JSONObject): PathCheck {
         val target = response.optJSONObject("target")
         val hit = response.optJSONObject("hit")
+        val dns = response.optJSONObject("dns")
         return PathCheck(target?.text("name"), target?.text("address"), response.optBoolean("outsideVpn"), PathAction.of(response.opt("action")),
             hit?.let { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } },
             response.optJSONArray("unchecked")?.strings() ?: emptyList(), response.text("note"),
             response.optJSONArray("alsoMatch")?.objects()?.mapNotNull { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } } ?: emptyList(),
-            response.optBoolean("uncertain"))
+            response.optBoolean("uncertain"),
+            dns?.let { PathDnsCheck(it.optJSONObject("fixed")?.let(::host), it.text("system"), it.optBoolean("fake"),
+                it.optJSONArray("resolvers")?.let { items -> (0 until items.length()).map(items::getInt) } ?: emptyList(), it.optBoolean("uncertain")) })
     }
 
     /** Reads a routingDescribe response. */

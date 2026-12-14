@@ -93,7 +93,7 @@ final class _ControlledExplain implements RoutingExplain {
   }) => _run('overview', profile, () => RoutingOverviewData(
     groups: const [], managed: const [], proxyFallback: serverCarriesUdp,
     domainStrategy: DomainStrategy.asIs, networkNote: null,
-    dns: const DnsView(resolvers: [], second: null, hosts: [], fakeDns: false), overlaps: null,
+    dns: const DnsView(resolvers: [], hosts: [], fakeDns: false), overlaps: null,
   ));
 
   @override
