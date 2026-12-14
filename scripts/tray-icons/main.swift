@@ -114,6 +114,11 @@ func check() {
       }
     }
   }
+  // The pulse's frame stays in range for any time, also one before its start.
+  let frames = [-0.1, 0, 0.9, 1.8, 1e9].map { MenuBarMark.busyFrame(elapsed: $0) }
+  if frames != [0, 0, 16, 0, frames[4]] || !MenuBarMark.busyFrames.indices.contains(frames[4]) {
+    failures.append("busy frames at -0.1, 0, 0.9, 1.8 and 1e9 s: \(frames)")
+  }
   if !failures.isEmpty { fail(failures.joined(separator: "\n")) }
   print("PASS \(looks.count) menu bar looks fill their \(size.width) x \(size.height) pt image at 1x and 2x")
 }

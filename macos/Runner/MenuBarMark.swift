@@ -49,4 +49,8 @@ enum MenuBarMark {
     let step = CGFloat(index <= 16 ? index : 32 - index) / 16
     return image(archAlpha: 0.3 + 0.7 * (1 - cos(.pi * step)) / 2, problem: false)
   }
+  /// The frame `elapsed` seconds into the pulse; a time before its start is its first frame.
+  static func busyFrame(elapsed: TimeInterval) -> Int {
+    Int(max(0, elapsed) / frameInterval) % busyFrames.count
+  }
 }

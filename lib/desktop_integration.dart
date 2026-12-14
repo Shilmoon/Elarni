@@ -1231,7 +1231,8 @@ final class DesktopIntegration extends ChangeNotifier {
     required bool canConnect,
     required bool canDisconnect,
   }) {
-    if (_closed || !available) return;
+    // The tray shows the connection even when the preferences are unreadable.
+    if (_closed || !hostAvailable) return;
     final next = (
       state: state,
       canConnect: canConnect,

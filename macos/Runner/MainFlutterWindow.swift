@@ -245,10 +245,11 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
                                        problem: look == "warning" || look == "failed")
       return
     }
-    let start = Date(), frames = MenuBarMark.busyFrames
+    // Uptime, not the wall clock: a clock set back must not move the pulse before its start.
+    let start = ProcessInfo.processInfo.systemUptime, frames = MenuBarMark.busyFrames
     button.image = frames[0]
     let timer = Timer(timeInterval: MenuBarMark.frameInterval, repeats: true) { [weak self] _ in
-      self?.statusItem?.button?.image = frames[Int(Date().timeIntervalSince(start) / MenuBarMark.frameInterval) % frames.count]
+      self?.statusItem?.button?.image = frames[MenuBarMark.busyFrame(elapsed: ProcessInfo.processInfo.systemUptime - start)]
     }
     RunLoop.main.add(timer, forMode: .common)
     busyTimer = timer
