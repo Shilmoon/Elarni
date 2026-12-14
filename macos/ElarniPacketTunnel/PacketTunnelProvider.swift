@@ -406,7 +406,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       ]
       // Where the core stands among its servers; the app follows it (TunnelMethodChannel.followCore).
       // A group's spent selector is a failed connection to the apps (IOSVPNController.groupExhausted).
-      if let failover {
+      if case .running = lifecycleState, let failover {
         var status = failover.map
         if group { status["reserveGroup"] = true }
         status["instance"] = "\(instanceID):\(lifecycleState.generation ?? 0):\(stops)"

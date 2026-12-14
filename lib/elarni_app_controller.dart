@@ -43,7 +43,11 @@ extension _HomeController on _ElarniHomeState {
 
   /// A connection that came up, or one that was stopped, ends a local port's
   /// streak: that port failing again later is said again.
-  void _endListenerStreak(TunnelState state) {
+  void _noteTunnelState(TunnelState state) {
+    if ((state == TunnelState.disconnected || state == TunnelState.prepared) &&
+        _probePath != null) {
+      _applyAutomation({..._automation}..remove('core'));
+    }
     if (state == TunnelState.connected || state == TunnelState.disconnected)
       _listenerSaid = null;
   }
@@ -861,7 +865,7 @@ extension _HomeController on _ElarniHomeState {
       }
       _pingPending.addAll(nodeIds);
     });
-    final obsolete = <String>{};
+    final settled = <String>{};
     // Cap concurrent probes and space starts that share a name or address.
     final queues = {
       for (final id in nodeIds) id: _findNode(id)?.probeKeys ?? const {},
@@ -918,12 +922,13 @@ extension _HomeController on _ElarniHomeState {
           ).timeout(bulkTimeout);
           if (mounted && run == _pingRun) {
             _set(() {
+              settled.add(nodeId);
               _pingResults[nodeId] = result;
             });
           }
         } on Object catch (error) {
           if (path != _probePathFor(nodeId) || _obsoleteProbe(error)) {
-            obsolete.add(nodeId);
+            settled.add(nodeId);
           } else if (mounted && run == _pingRun) {
             _set(() {
               if (_skippedProbe(error)) {
@@ -941,6 +946,7 @@ extension _HomeController on _ElarniHomeState {
                             watch.elapsed >= Duration(seconds: bound)),
                   )
                   case final failure?) {
+                settled.add(nodeId);
                 _pingUnavailable[nodeId] = failure;
               }
             });
@@ -974,11 +980,10 @@ extension _HomeController on _ElarniHomeState {
       );
       if (mounted && run == _pingRun) {
         _set(() {
-          // A server left without a result (its test was busy or cancelled)
-          // shows as unavailable, as before, but says nothing about it.
+          // A finished result cleared by a move stays clear.
           final at = DateTime.now();
           for (final id in nodeIds) {
-            if (obsolete.contains(id)) continue;
+            if (settled.contains(id)) continue;
             if (!_pingResults.containsKey(id) && !_pingSkipped.contains(id)) {
               _pingUnavailable.putIfAbsent(
                 id,
@@ -2200,7 +2205,7 @@ extension _HomeController on _ElarniHomeState {
           _state = _parseState(value.state);
           _stateAvailable = true;
           _lastKnownState = _state;
-          _endListenerStreak(_state);
+          _noteTunnelState(_state);
           // A notice the backend sent while the tunnel restarted on the new
           // server stays, as after Connect.
           _message = _connectNotice;
@@ -2253,7 +2258,7 @@ extension _HomeController on _ElarniHomeState {
           _state = _parseState(state);
           _stateAvailable = true;
           _lastKnownState = _state;
-          _endListenerStreak(_state);
+          _noteTunnelState(_state);
           // A notice the backend sent while connecting stays.
           _message = _connectNotice;
         });
@@ -2318,7 +2323,7 @@ extension _HomeController on _ElarniHomeState {
           _state = _parseState(state);
           _stateAvailable = true;
           _lastKnownState = _state;
-          _endListenerStreak(_state);
+          _noteTunnelState(_state);
           _message = null;
         });
         await _pollTransition(revision);
@@ -2354,7 +2359,7 @@ extension _HomeController on _ElarniHomeState {
       if (!mounted || revision != _stateRevision || onlyWhenIdle && _busy)
         return;
       final state = _parseState(value);
-      _endListenerStreak(state);
+      _noteTunnelState(state);
       final liveness = state == TunnelState.connected
           ? widget.tunnelControl.liveness
           : null;

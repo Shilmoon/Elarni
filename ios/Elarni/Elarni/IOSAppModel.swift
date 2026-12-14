@@ -2258,7 +2258,9 @@ final class IOSAppModel {
       let outcome: Result<[String: Any], Error>
       do { outcome = .success(try await nativeProbeReply(payload)) } catch { outcome = .failure(error) }
       try Task.checkCancellation()
-      try await vpn.refreshProvider()
+      do { try await vpn.refreshProvider() }
+      catch is CancellationError { throw CancellationError() }
+      catch { throw AutomationFailure.staleContext }
       try contextHolds()
       return try outcome.get()
     } else {

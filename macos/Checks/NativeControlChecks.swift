@@ -3681,6 +3681,12 @@ struct NativeControlChecks {
     guard spent["state"] as? String == "connected", spent["liveness"] as? String == "exhausted" else {
       throw Failure(message: "exhaustion lost the live tunnel or its failed verdict")
     }
+    session.dropState = true
+    let missed = try await messenger.call("state")
+    session.dropState = false
+    guard missed["liveness"] as? String == "exhausted" else {
+      throw Failure(message: "a missing reply cleared the exhausted verdict")
+    }
     session.failover?["exhausted"] = false
     session.failover?["active"] = try ref(nl)
     _ = try await messenger.call("state")

@@ -2967,6 +2967,14 @@ final class ElarniTests: XCTestCase {
     tunnel.session.failStateQuery = true
     do { try await model.vpn.refreshProvider(); XCTFail("the state read should fail") } catch {}
     tunnel.session.failStateQuery = false
+    model.probeReplyOverride = { _ in
+      tunnel.session.failStateQuery = true
+      return ["delay": 10, "exit": ["ip": "127.0.0.1", "country": "DE"]]
+    }
+    try await move(own, 5)
+    try await check(entry)
+    XCTAssertFalse(model.exitFailures.contains(entry.id))
+    tunnel.session.failStateQuery = false
     tunnel.session.failover = nil
     try await model.vpn.refreshProvider()
     XCTAssertNil(model.exits[entry.id])

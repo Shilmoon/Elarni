@@ -1227,7 +1227,10 @@ final class TunnelMethodChannel {
     }
     guard let response = try await sendProviderMessage(Data("state".utf8), session: session),
           let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
-      coreFailover = nil
+      // No reply says nothing about a live group's recovery.
+      if coreFailover?["reserveGroup"] as? Bool != true || coreFailover?["exhausted"] as? Bool != true {
+        coreFailover = nil
+      }
       return [:]
     }
     coreFailover = object["state"] as? String == "connected" ? object["failover"] as? [String: Any] : nil
