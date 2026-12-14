@@ -543,7 +543,10 @@ extension _ProxyRuntime on DesktopProxy {
         (failover.spec['reserve'] != null ||
             DesktopAutomation.providerGroup(catalog) != null);
     // A rules-only reload retains the live selector and its DNS request.
-    if (ready == null) _coreResolve = _restoreAsked = null;
+    if (ready == null) {
+      _coreResolve = _restoreAsked = null;
+      _lastActiveMove.clear();
+    }
     _coreNodes = failover?.nodes ?? const {};
     _coreLayout = failover == null
         ? null
@@ -1003,6 +1006,7 @@ extension _ProxyRuntime on DesktopProxy {
     _pathGeneration = generation;
     if (known == null || known == generation) return;
     _pathEpoch++;
+    _restoreAsked = null;
     final suspected = _livenessFailures > 0 || _transferStalls > 0;
     final stalled = _transferStalls > 0;
     _livenessFailures = 0;

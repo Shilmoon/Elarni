@@ -2281,6 +2281,30 @@ void main() {
     expect(catalogMap(group.started.last['failover'])['missing'], ['proxy']);
   });
 
+  test('an old queued restore cannot cross a network change', () async {
+    final group = _ReserveGroup();
+    await group.open();
+    await group.proxy.request('connect');
+    group.emit('path', {'generation': 1});
+    final gate = Completer<void>();
+    group.saving = () => gate.future;
+    final edit = group.proxy.control.updateTunnelSettings(
+      TunnelSettings.fromMap(catalogMap(group.committed['settings']! as Map))
+          .copyWith(logLevel: group.started.single['logLevel'] == 'debug' ? 'info' : 'debug'),
+    );
+    await pumpEventQueue();
+    group.lookup = () async => ['192.0.2.10'];
+    group.ask(1, 'old');
+    group.emit('path', {'generation': 2});
+    await pumpEventQueue();
+    gate.complete();
+    await edit;
+    await pumpEventQueue();
+    group.ask(2, 'new');
+    await group.until(() => group.reloads.isNotEmpty);
+    expect(group.reloads.single['restoreToken'], 'new');
+  });
+
   test(
     'a missing entry\'s address found before a path change is not kept for a later start under the kill switch',
     () async {
@@ -2391,7 +2415,7 @@ void main() {
     });
     move(1, 'elarni-failover-b');
     await pumpEventQueue();
-    final pending = Completer<String?>();
+    var pending = Completer<String?>();
     var calls = 0;
     group.ping = () { calls++; return pending.future; };
     Future<Object?> check(String id) async {
@@ -2411,6 +2435,15 @@ void main() {
     await pumpEventQueue();
     pending.complete(jsonEncode({'success': true, 'data': {'delay': 1}}));
     expect(await Future.wait([entry, next]), ['node-a', 'cancelled']);
+    pending = Completer<String?>();
+    final previous = calls;
+    final late = check('node-a');
+    await group.until(() => calls > previous);
+    move(3, 'proxy');
+    move(4, 'elarni-failover-b');
+    await pumpEventQueue();
+    pending.complete(jsonEncode({'success': true, 'data': {'delay': 1}}));
+    expect(await late, 'cancelled');
   });
 
   test('a live reserve owns both the packet path and the exit check', () async {

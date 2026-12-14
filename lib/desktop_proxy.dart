@@ -167,6 +167,7 @@ final class DesktopProxy {
   // How often a provider group's core moved to another member: what was seen
   // through the tunnel before a move is not of the member it runs on.
   int _coreMoves = 0;
+  final _lastActiveMove = <String, int>{};
   bool _followingCore = false;
   bool _proxyReleased = false;
   Future<void>? _proxyRelease;

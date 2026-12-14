@@ -283,6 +283,9 @@ extension _ProxyAutomation on DesktopProxy {
     if (moved && _coreGroup) {
       // Checks still running through the tunnel end unheard.
       _coreMoves++;
+      if (_coreNodes[status['active']] case final node?) {
+        _lastActiveMove[node] = _coreMoves;
+      }
       _liveness = _livenessAt = null;
       _livenessFailures = 0;
       _transferStalls = 0;

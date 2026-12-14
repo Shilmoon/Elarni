@@ -91,7 +91,7 @@ extension _ProxyProbes on DesktopProxy {
         : Duration(seconds: timeout);
     final moves = _coreMoves;
     bool obsolete() => moves != _coreMoves &&
-        (active || _coreNodes[_coreStatus?['active']] == id);
+        (active || (_lastActiveMove[id] ?? 0) > moves);
     void fits() {
       if (deadline != null && _now + limit.inMilliseconds / 1000 > deadline)
         throw desktopError('deadline');
