@@ -4795,4 +4795,25 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get autoUpdateNeedsFeed =>
       'Set an update feed address above to turn on automatic updates.';
+
+  @override
+  String get enterSubscriptionUrl => 'Enter subscription URL';
+
+  @override
+  String get subscriptionUrlLabel => 'Subscription URL';
+
+  @override
+  String get addSubscriptionAction => 'Add';
+
+  @override
+  String get enterSubscriptionLink =>
+      'Enter the subscription link your provider gave you.';
+
+  @override
+  String get notSubscriptionLink =>
+      'This is not a subscription link. A link without a path is an HTTP proxy, and a server\'s link goes in through Import.';
+
+  @override
+  String get invalidSubscriptionUrl =>
+      'This is not a valid link. Use the https:// or http:// address your provider gave you.';
 }

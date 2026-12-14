@@ -4882,4 +4882,25 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get autoUpdateNeedsFeed =>
       'Укажите адрес ленты обновлений выше, чтобы включить автообновление.';
+
+  @override
+  String get enterSubscriptionUrl => 'Ввести адрес подписки';
+
+  @override
+  String get subscriptionUrlLabel => 'Адрес подписки';
+
+  @override
+  String get addSubscriptionAction => 'Добавить';
+
+  @override
+  String get enterSubscriptionLink =>
+      'Введите ссылку на подписку, которую дал провайдер.';
+
+  @override
+  String get notSubscriptionLink =>
+      'Это не ссылка на подписку. Ссылка без пути — это HTTP-прокси, а ссылку на сервер добавьте через «Импорт».';
+
+  @override
+  String get invalidSubscriptionUrl =>
+      'Это неверная ссылка. Используйте адрес https:// или http://, который дал провайдер.';
 }

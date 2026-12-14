@@ -121,6 +121,17 @@ struct SubscriptionChecks {
         } catch SubscriptionError.invalidURL {}
       }
       try expect((candidate.snapshot()["subscriptions"] as! [[String: Any]]).count == count, "an unfetchable port was kept")
+      // Entered as a subscription's link, a server's link, an HTTP proxy or a routing link adds nothing.
+      for text in ["http://127.0.0.1:8080", "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#S",
+                   "happ://routing/onadd/e30=", "not a link"] {
+        do {
+          _ = try candidate.registerSubscription(urlText: text)
+          throw Failure(message: "\(text) was registered as a subscription")
+        } catch SubscriptionError.notSubscriptionURL {}
+      }
+      try expect((candidate.snapshot()["subscriptions"] as! [[String: Any]]).count == count, "a refused link was kept")
+      try expect(candidate.registerSubscription(urlText: "  https://example.org/added\n") == added,
+        "a typed subscription link did not find its stored subscription")
     }
 
     try check("a snapshot past the 4096-name location cache cap keeps every node's domain location") {

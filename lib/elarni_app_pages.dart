@@ -2201,6 +2201,7 @@ extension _HomePages on _ElarniHomeState {
               runSpacing: 8,
               children: [
                 for (final (source, label, icon) in [
+                  ('url', l10n.enterSubscriptionUrl, CupertinoIcons.link),
                   (
                     'clipboard',
                     l10n.importFromClipboard,

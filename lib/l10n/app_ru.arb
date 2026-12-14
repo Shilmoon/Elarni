@@ -1273,5 +1273,11 @@
   "clearCheck": "Очистить",
   "noMatchingLists": "Подходящих списков нет.",
   "recoverySelectServerFirst": "Сначала выберите сервер.",
-  "autoUpdateNeedsFeed": "Укажите адрес ленты обновлений выше, чтобы включить автообновление."
+  "autoUpdateNeedsFeed": "Укажите адрес ленты обновлений выше, чтобы включить автообновление.",
+  "enterSubscriptionUrl": "Ввести адрес подписки",
+  "subscriptionUrlLabel": "Адрес подписки",
+  "addSubscriptionAction": "Добавить",
+  "enterSubscriptionLink": "Введите ссылку на подписку, которую дал провайдер.",
+  "notSubscriptionLink": "Это не ссылка на подписку. Ссылка без пути — это HTTP-прокси, а ссылку на сервер добавьте через «Импорт».",
+  "invalidSubscriptionUrl": "Это неверная ссылка. Используйте адрес https:// или http://, который дал провайдер."
 }

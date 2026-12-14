@@ -774,6 +774,7 @@ class ElarniImportButton extends StatelessWidget {
   Widget build(BuildContext context) => MenuAnchor(
     menuChildren: [
       for (final source in [
+        ('url', l10n.enterSubscriptionUrl, CupertinoIcons.link),
         ('file', l10n.importFromFile, CupertinoIcons.doc),
         (
           'clipboard',
@@ -797,6 +798,99 @@ class ElarniImportButton extends StatelessWidget {
           : () => controller.isOpen ? controller.close() : controller.open(),
       icon: const Icon(CupertinoIcons.square_arrow_down, size: 18),
       label: Text(importing ? l10n.importingEllipsis : l10n.importAction),
+    ),
+  );
+}
+
+/// Enter subscription URL: one link the user types or pastes, added only by
+/// Add. [onSubmit] adds it and gives the error to show under the field, which
+/// keeps the draft, or null once the dialog may close. The dialog never reads
+/// or writes the clipboard, and it clears the link when it closes.
+class SubscriptionUrlDialog extends StatefulWidget {
+  const SubscriptionUrlDialog({required this.onSubmit, super.key});
+
+  final Future<String?> Function(String url) onSubmit;
+
+  @override
+  State<SubscriptionUrlDialog> createState() => _SubscriptionUrlDialogState();
+}
+
+class _SubscriptionUrlDialogState extends State<SubscriptionUrlDialog> {
+  final _link = TextEditingController();
+  String? _error;
+  // One add at a time; the dialog stays open until it answers.
+  bool _pending = false;
+
+  @override
+  void dispose() {
+    _link
+      ..clear()
+      ..dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final url = _link.text.trim();
+    if (_pending || url.isEmpty) return;
+    setState(() {
+      _pending = true;
+      _error = null;
+    });
+    final error = await widget.onSubmit(url);
+    if (!mounted) return;
+    if (error == null) {
+      Navigator.pop(context);
+      return;
+    }
+    setState(() {
+      _pending = false;
+      _error = error;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_pending,
+    child: AlertDialog(
+      title: Text(l10n.enterSubscriptionUrl),
+      content: SizedBox(
+        width: 440,
+        child: TextField(
+          key: const Key('subscription-url-field'),
+          controller: _link,
+          autofocus: true,
+          readOnly: _pending,
+          keyboardType: TextInputType.url,
+          textInputAction: TextInputAction.done,
+          autocorrect: false,
+          enableSuggestions: false,
+          smartDashesType: SmartDashesType.disabled,
+          smartQuotesType: SmartQuotesType.disabled,
+          onChanged: (_) => setState(() => _error = null),
+          onSubmitted: (_) => _submit(),
+          decoration: InputDecoration(
+            labelText: l10n.subscriptionUrlLabel,
+            helperText: l10n.enterSubscriptionLink,
+            helperMaxLines: 2,
+            errorText: _error,
+            errorMaxLines: 4,
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('subscription-url-cancel'),
+          onPressed: _pending ? null : () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+        FilledButton(
+          key: const Key('subscription-url-add'),
+          onPressed: _pending || _link.text.trim().isEmpty ? null : _submit,
+          child: Text(
+            _pending ? l10n.importingEllipsis : l10n.addSubscriptionAction,
+          ),
+        ),
+      ],
     ),
   );
 }

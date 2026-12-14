@@ -939,11 +939,19 @@ extension _ProxyCommands on DesktopProxy {
           }
         case 'addSubscription':
         case 'refreshSubscription':
-          final id = method == 'addSubscription'
-              ? addSource(
-                  await _native('normalizeClientInput', {'text': args['url']}),
-                )
-              : args['id']! as String;
+          final String id;
+          if (method == 'addSubscription') {
+            final input = await _native('normalizeClientInput', {
+              'text': args['url'],
+            });
+            // Only what the shared reader calls a subscription comes in as
+            // one: a server's link, an HTTP proxy or a routing link does not.
+            if (input['kind'] != 'subscription')
+              throw desktopError('not_subscription_url');
+            id = addSource(input);
+          } else {
+            id = args['id']! as String;
+          }
           await refresh(id, explicitImport: method == 'addSubscription');
         case 'selectNode':
           if (candidate.node(args['id']! as String)['format'] != 'xrayProfile')

@@ -1225,4 +1225,9 @@
     <string name="used_only_with_system_vpn">Включите системный VPN в разделе «Настройки &gt; Подключение», чтобы использовать эти настройки.</string>
     <string name="auto_update_needs_feed">Укажите адрес ленты обновлений выше, чтобы включить автообновление.</string>
     <string name="included_routes_overridden">Переопределено, пока включён захват всех IP-маршрутов.</string>
+    <string name="enter_subscription_url">Ввести адрес подписки</string>
+    <string name="subscription_url">Адрес подписки</string>
+    <string name="add_action">Добавить</string>
+    <string name="enter_the_subscription_link">Введите ссылку на подписку, которую дал провайдер.</string>
+    <string name="not_a_subscription_link">Это не ссылка на подписку. Ссылка без пути — это HTTP-прокси, а ссылку на сервер добавьте через «Импорт».</string>
 </resources>

@@ -231,6 +231,52 @@ final class ElarniUITests: XCTestCase {
     XCTAssertFalse(steps.exists)
   }
 
+  // Enter subscription URL takes only a subscription's link: a refused one stays in the field with the reason, Cancel
+  // adds nothing, and a subscription whose first download fails stays in Subscriptions to retry.
+  @MainActor
+  func testEnterSubscriptionURLKeepsTheDraftAndAddsOnlyASubscription() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    let enter = app.buttons.matching(NSPredicate(format: "label == 'Enter subscription URL'")).firstMatch
+    XCTAssertTrue(enter.waitForExistence(timeout: 10))
+    enter.tap()
+    let field = app.textFields["subscriptionURL.field"], add = app.buttons["subscriptionURL.add"]
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    XCTAssertFalse(add.isEnabled)
+    field.tap()
+    field.typeText("http://127.0.0.1:8080")
+    add.tap()
+    let error = app.staticTexts["subscriptionURL.error"]
+    XCTAssertTrue(error.waitForExistence(timeout: 5))
+    XCTAssertTrue(error.label.contains("not a subscription link"), error.label)
+    XCTAssertEqual(field.value as? String, "http://127.0.0.1:8080")
+    app.buttons["Cancel"].tap()
+    XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Get connected in three steps"].exists)
+
+    // From the Import menu.
+    app.buttons["import"].tap()
+    let item = app.buttons.matching(NSPredicate(format: "identifier == 'link' AND label == 'Enter subscription URL'")).firstMatch
+    XCTAssertTrue(item.waitForExistence(timeout: 5))
+    item.tap()
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    XCTAssertFalse(add.isEnabled, "the last draft came back")
+    field.tap()
+    field.typeText("https://typed-link.invalid/feed")
+    add.tap()
+    XCTAssertTrue(field.waitForNonExistence(timeout: 10))
+    let alert = app.alerts["Couldn’t complete the operation"]
+    XCTAssertTrue(alert.waitForExistence(timeout: 15))
+    alert.buttons["OK"].tap()
+    app.tabBars.buttons["Subscriptions"].tap()
+    // iPhone names a subscription that never downloaded by its place in the list.
+    let kept = app.buttons.matching(NSPredicate(format: "label CONTAINS '0 servers' AND label CONTAINS 'Last update failed'"))
+    XCTAssertTrue(kept.firstMatch.waitForExistence(timeout: 5))
+    XCTAssertEqual(kept.count, 1)
+  }
+
   // A lock sends the app to the background and an unlock brings back the same Home. The Simulator has no
   // tunnel, so this covers the app's side; the VPN across a lock needs a signed iPhone build.
   @MainActor

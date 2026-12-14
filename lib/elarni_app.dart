@@ -2519,6 +2519,18 @@ class _ElarniHomeState extends State<ElarniHome> {
                           Text(l10n.noSubscriptionsYet),
                           const SizedBox(height: 8),
                           Text(l10n.addSubscriptionToStart),
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: OutlinedButton.icon(
+                              key: const Key('subscriptions-enter-url'),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _importProfiles('url'),
+                              icon: const Icon(CupertinoIcons.link, size: 18),
+                              label: Text(l10n.enterSubscriptionUrl),
+                            ),
+                          ),
                         ],
                         // Built only here: the table parses every server name.
                         if (_shownGroup case final group?)
