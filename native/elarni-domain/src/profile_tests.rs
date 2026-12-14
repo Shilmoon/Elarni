@@ -2615,7 +2615,11 @@ fn a_failover_balancer_outlives_its_first_server_without_an_address() {
     .unwrap();
     assert_eq!(prepared["outbounds"][0]["protocol"], "blackhole");
     assert_eq!(prepared["routing"]["balancers"][0]["tag"], "pool");
-    assert_eq!(prepared["routing"]["balancers"][0]["selector"], json!([]));
+    // Xray refuses a balancer without a selector: the closed one stays.
+    assert_eq!(
+        prepared["routing"]["balancers"][0]["selector"],
+        json!(["elarni-exact:A"])
+    );
     assert!(
         prepared["routing"]["rules"]
             .as_array()

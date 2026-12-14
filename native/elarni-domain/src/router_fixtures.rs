@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use crate::compiler::compile_xray_outbound_config_with_options;
 use crate::model::{PacketBackend, PerAppMode, PreferredIp, RouteModel, RuntimeOptions};
-use crate::profile::{compile_profile, prepare_config, profile_endpoints};
+use crate::profile::{
+    compile_profile, prepare_config, prepare_config_with_failover, profile_endpoints,
+};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -227,6 +229,7 @@ fn compiled_fixtures() -> Value {
     ];
     let mut fixtures = json!({
         "rule-sets": rule_sets_fixture(),
+        "reserve-missing-anchor": reserve_missing_anchor_fixture(),
         "fake-dns": serde_json::from_slice::<Value>(&fake_dns).unwrap(),
         "tun": tun(&RuntimeOptions::default()),
         "tun-per-app": tun(&RuntimeOptions {
@@ -378,6 +381,64 @@ fn rule_sets_fixture() -> Value {
         "addresses": ["198.51.100.20", "203.0.113.10", "192.0.2.99", "192.0.2.53", "192.0.2.63",
             "10.0.0.5", "127.0.0.1"],
     })
+}
+
+/// A provider's reserve group (anchor A, primary B, reserve R) that starts while the names of A
+/// and B have no address, prepared as the app prepares it with its failover balancer. libXray's
+/// xray/reserve_prepared_test.go loads it into the real core and moves the selector to R.
+fn reserve_missing_anchor_fixture() -> Value {
+    let server = |host: &str| {
+        json!({"outbounds": [{"tag": "proxy", "protocol": "vless", "settings": {"address": host,
+            "port": 443, "id": "00000000-0000-4000-8000-000000000004", "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "tls"}}]})
+    };
+    let routes: RouteModel = serde_json::from_value(json!({
+        "rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"}))
+    .unwrap();
+    let candidates: Vec<Value> = ["b.reserve.test", "r.reserve.test"]
+        .iter()
+        .map(|host| json!({"server": server(host), "sameRoutes": true}))
+        .collect();
+    let compiled = compile_profile(
+        server("a.reserve.test"),
+        Some(&routes),
+        10890,
+        PacketBackend::XrayTun,
+        1500,
+        &serde_json::from_value::<RuntimeOptions>(json!({"failoverCandidates": candidates}))
+            .unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(compiled.left_out.is_empty(), "{:?}", compiled.left_out);
+    let failover = compiled.failover.unwrap();
+    let members: BTreeSet<String> = failover
+        .members
+        .iter()
+        .map(|member| member.tag.clone())
+        .collect();
+    assert_eq!(members.len(), 3);
+    let (missing, resolved): (Vec<_>, Vec<_>) = compiled
+        .endpoints
+        .iter()
+        .filter(|endpoint| endpoint.physical)
+        .partition(|endpoint| endpoint.host != "r.reserve.test");
+    let prepared = prepare_config_with_failover(
+        serde_json::from_slice(&compiled.config).unwrap(),
+        &resolved
+            .iter()
+            .map(|endpoint| (endpoint.address_path.clone(), "127.0.0.1".to_owned()))
+            .collect(),
+        &missing
+            .iter()
+            .map(|endpoint| endpoint.host.clone())
+            .collect(),
+        true,
+        &BTreeSet::new(),
+        Some((&failover.balancer, &members)),
+    )
+    .unwrap();
+    json!({"config": prepared, "failover": failover})
 }
 
 #[test]
