@@ -454,6 +454,10 @@ func queryUDP(ctx context.Context, dialer *net.Dialer, address string, query []b
 	reply := make([]byte, maxUDPReply+1)
 	for {
 		n, err := conn.Read(reply)
+		if err != nil && datagramTooLong(err) {
+			// The buffer holds the datagram's first bytes: enough to match it, and too long.
+			n, err = len(reply), nil
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
