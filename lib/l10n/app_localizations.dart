@@ -6356,6 +6356,30 @@ abstract class AppLocalizations {
   /// **'One network name per line'**
   String get oneNetworkPerLine;
 
+  /// No description provided for @wifiConnectedNow.
+  ///
+  /// In en, this message translates to:
+  /// **'Connected now'**
+  String get wifiConnectedNow;
+
+  /// No description provided for @trustWifi.
+  ///
+  /// In en, this message translates to:
+  /// **'Trust'**
+  String get trustWifi;
+
+  /// No description provided for @wifiNotTrustedHere.
+  ///
+  /// In en, this message translates to:
+  /// **'Not trusted. The VPN connects here.'**
+  String get wifiNotTrustedHere;
+
+  /// No description provided for @wifiTrustedHere.
+  ///
+  /// In en, this message translates to:
+  /// **'Trusted. The VPN stays as it is here.'**
+  String get wifiTrustedHere;
+
   /// No description provided for @oneCidrPerLine.
   ///
   /// In en, this message translates to:

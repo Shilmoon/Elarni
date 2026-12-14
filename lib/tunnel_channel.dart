@@ -209,6 +209,11 @@ abstract interface class TunnelControl implements RoutingExplain {
 
   /// Desktop core only: releases a reservation from [reserveIdleUpdate].
   Future<void> releaseIdleUpdate();
+
+  /// Desktop core only: the Wi-Fi network this computer has joined, read now,
+  /// `{'name': String?, 'denied': bool}`. The name is null off Wi-Fi and when
+  /// the system keeps it from Elarni (`denied`).
+  Future<Map<String, Object?>> currentWiFi();
   Future<Map<String, Object?>> shareClient(
     String id, {
     bool subscription = false,
@@ -636,6 +641,10 @@ final class NativeTunnelControl implements TunnelControl {
   Future<void> releaseIdleUpdate() async {
     await _mapResult('releaseIdleUpdate', <String, Object?>{});
   }
+
+  @override
+  Future<Map<String, Object?>> currentWiFi() =>
+      _mapResult('currentWiFi', <String, Object?>{});
 
   @override
   Future<Map<String, Object?>> shareClient(

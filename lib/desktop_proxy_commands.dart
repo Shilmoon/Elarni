@@ -102,6 +102,11 @@ extension _ProxyCommands on DesktopProxy {
       _updateReserved = false;
       return <String, Object?>{};
     }
+    // The trusted Wi-Fi editor shows the joined network; it needs no catalog.
+    if (method == 'currentWiFi') {
+      final reading = await _wifiNetwork();
+      return <String, Object?>{'name': reading.name, 'denied': reading.denied};
+    }
     // Why the catalog cannot be read: asking never starts a load, it only
     // waits for the one in flight.
     if (method == 'storageStatus') {

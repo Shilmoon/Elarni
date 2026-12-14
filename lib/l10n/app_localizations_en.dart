@@ -3892,6 +3892,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get oneNetworkPerLine => 'One network name per line';
 
   @override
+  String get wifiConnectedNow => 'Connected now';
+
+  @override
+  String get trustWifi => 'Trust';
+
+  @override
+  String get wifiNotTrustedHere => 'Not trusted. The VPN connects here.';
+
+  @override
+  String get wifiTrustedHere => 'Trusted. The VPN stays as it is here.';
+
+  @override
   String get oneCidrPerLine => 'One CIDR per line';
 
   @override
