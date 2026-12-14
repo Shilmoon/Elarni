@@ -650,7 +650,7 @@ class Repository(private val app: ElarniApplication) {
         followPath()
         if (!livenessCheck.counts(begun)) return true
         // The restart goes with the path it was decided on, and a newer one drops it before the core stops.
-        if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
+        if (checked(ok) && !engine.providerSelector && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
         return true
     }
     /** Shows a check of the connected server and says whether its core should restart; the traffic baseline starts after the check's own requests. */
@@ -666,7 +666,7 @@ class Repository(private val app: ElarniApplication) {
     /** The server a provider group's core used at the last tick ([forgetChecks] when it moves). */
     private var coreActive: String? = null
     /** The core's last ask to look up its missing servers' names again, and whether a restore runs ([Engine.restore]). */
-    private var coreResolve: Pair<Map<String, String>, Long>? = null
+    private var coreResolve: Pair<String, Long>? = null
     private val restoring = java.util.concurrent.atomic.AtomicBoolean(false)
     /** The running core moved to another of the servers it was started with ([Engine.coreNodes]): the selection follows it
      *  without a start, as recovery's own move does with one, so the next start begins from the server that works. A review
@@ -938,11 +938,11 @@ class Repository(private val app: ElarniApplication) {
         // no longer use, leaves it only with a new start, and one that was added enters it so.
         fun coreInputs(catalog: Catalog) = Automation.coreInputs(catalog.coreConfig() ?: JSONObject(), catalog.coreBackups())
         // The running core keeps the servers it was started with, whatever the selection has followed it to: what a start from
-        // either catalog would take says nothing of those. A config a refresh brought waits for the next start, as on
-        // desktop: a restart for it would cut every connection, and a server that no longer answers is passed over.
+        // either catalog would take says nothing of those. A provider group takes new configurations at refresh,
+        // including changes to members that did not have an address at startup.
         fun revision(catalog: Catalog, id: String) = catalog.nodeOrNull(id)?.string("configurationRevision", id)
         fun coreLeft() = engine.coreNodes?.values?.let { running ->
-            candidate.coreServersChanged(running) { !refresh && revision(before, it) != revision(candidate, it) } } == true
+            candidate.coreServersChanged(running) { (!refresh || engine.providerSelector) && revision(before, it) != revision(candidate, it) } } == true
         // The core holds each of its servers as the tunnel its own start compiled: its routing profile and IP preference too.
         fun coreRules(catalog: Catalog) = engine.coreNodes?.values?.let { catalog.coreRules(it.first(), it) }
         // And reads the geofiles of the server it was started with, wherever the selection has followed it since.
@@ -1842,19 +1842,26 @@ class Repository(private val app: ElarniApplication) {
                 }
                 if (engine.running && mutable.value.connection == "connected") engine.coreNodes?.let { nodes ->
                     val core = runCatching { Automation.coreState(Native.call("readFailover"), nodes) }.getOrNull() ?: return@let
-                    coreSelects = core.selects
+                    coreSelects = core.selects || engine.providerSelector
                     // A provider's reserve group keeps its automatic entry selected: the core owns the choice among the group,
                     // and this app only forgets what it checked of the server the core left.
-                    val group = catalog.providerGroup() != null
+                    val group = engine.providerSelector
                     if (group && core.active != coreActive) { coreActive = core.active; forgetChecks(time) }
                     // The core asks again for the names of the group's servers that had no address: those that have one now take
                     // their outbounds back, off this tick, one restore at a time.
-                    // Each core counts its asks from the start: a new one is told apart by its servers.
-                    if (nodes to core.resolve != coreResolve) {
-                        coreResolve = nodes to core.resolve
-                        val missing = core.missing; val snapshot = catalog
-                        if (missing.isNotEmpty() && restoring.compareAndSet(false, true))
-                            scope.launch { try { runCatching { engine.restore(snapshot, missing) } } finally { restoring.set(false) } }
+                    val request = core.restoreToken to core.resolve
+                    if (group && core.resolve > 0 && core.restoreToken.isNotEmpty() && core.missing.isNotEmpty() &&
+                        request != coreResolve && restoring.compareAndSet(false, true)) {
+                        coreResolve = request
+                        val snapshot = catalog
+                        scope.launch {
+                            try { runCatching { engine.restore(snapshot, core.missing, core.restoreToken) } }
+                            finally { restoring.set(false) }
+                        }
+                    }
+                    if (group && !core.selects) {
+                        if (mutable.value.liveness != "noTraffic") checked(false)
+                        probed = true
                     }
                     if (!group && core.active != catalog.selected) followCore(core.active, time)
                     // What this app's transfer checks said while the core had no server to move to lapses once it selects
@@ -1865,7 +1872,7 @@ class Repository(private val app: ElarniApplication) {
                     }
                 }
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
-                if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessCheck.at == null || !config.optBoolean("enabled")))
+                if (!probed && engine.running && mutable.value.connection == "connected" && automation.online && (livenessCheck.at == null || !config.optBoolean("enabled")))
                     probed = liveness(catalog, generation)
                 // About 100 KB, so none starts in a tick that probed.
                 if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)

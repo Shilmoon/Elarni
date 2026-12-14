@@ -116,13 +116,16 @@ class Handler(BaseHTTPRequestHandler):
                 body = "".join(f"vless://00000000-0000-4000-8000-000000000001@192.0.2.1:{443 + i}"
                                f"?encryption=none&security=tls&sni=example.com&type=tcp#{name}\n"
                                for i, name in enumerate(["First", "Second", "Third"])).encode()
-            elif version in ("reserve_first", "reserve_moved"):
+            elif version in ("reserve_first", "reserve_moved", "reserve_visible"):
                 # A provider's reserve policy (docs/PROVIDERS.md) as the feed's own line; reserve_moved names another entry.
                 body = "".join(f"vless://00000000-0000-4000-8000-000000000001@192.0.2.{20 + i}:443"
                                f"?encryption=none&security=tls&sni=example.com&type=tcp#{name}\n"
                                for i, name in enumerate(["Auto", "NL", "Mobile"])).encode()
                 primary = ["Auto", "NL"] if version == "reserve_first" else ["NL", "Auto"]
-                policy = json.dumps({"v": 1, "primary": primary, "reserve": ["Mobile"]}, separators=(",", ":")).encode()
+                reserve = ["Mobile"]
+                if version == "reserve_visible":
+                    primary, reserve = ["NL"], ["Auto"]
+                policy = json.dumps({"v": 1, "primary": primary, "reserve": reserve}, separators=(",", ":")).encode()
                 body += b"#elarni-reserve: " + base64.urlsafe_b64encode(policy).rstrip(b"=") + b"\n"
             elif version == "duplicate_servers":
                 line = ("vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443"

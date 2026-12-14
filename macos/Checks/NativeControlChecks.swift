@@ -3543,6 +3543,22 @@ struct NativeControlChecks {
       accessGroup: { "TEST.com.elarni.reserve-refresh-checks" })
     let store = try SubscriptionStore(directory: directory,
       routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+    // The local HTTP fixture supplies the body. Simulate the metadata from a final HTTPS response
+    // at the fetch/import boundary. The Go fetch tests exercise the transport restriction.
+    let invoke = store.invokeCore
+    store.invokeCore = { requests in
+      try await invoke(requests.map { request in
+        let prefix = "#elarni-reserve: "
+        guard request.method == "importClientProfiles", let body = request.payload["text"] as? String,
+              let line = body.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) else { return request }
+        var payload = request.payload
+        var headers = payload["headers"] as? [String: String] ?? [:]
+        headers["elarni-reserve"] = String(line.dropFirst(prefix.count))
+        payload["headers"] = headers
+        payload["sourceURL"] = "https://127.0.0.1/feed"
+        return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
+      })
+    }
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }

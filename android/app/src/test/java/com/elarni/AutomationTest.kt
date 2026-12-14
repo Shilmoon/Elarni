@@ -1131,15 +1131,18 @@ class AutomationTest {
         assertEquals(mapOf("proxy" to "own", "f-1" to "x", "f-2" to "z"), plan("proxy")!!.nodes)
         assertEquals(listOf("proxy", "f-1"), plan("proxy", "f-1")!!.spec.strings("missing"))
         assertNull(plan("proxy", "f-1", "f-2"))
+        assertNull(Automation.corePlan(prepared("f-1"), compiled, "own", listOf("x", "z"), targets, transfers,
+            setOf("z"), listOf("x", "z"), excluded = setOf("f-1")))
         // Without a group the selected server's own outbound is still needed.
         assertNull(Automation.corePlan(prepared("proxy"), compiled, "own", listOf("x", "z"), targets, transfers))
         assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1","f-2"]}""",
             Catalog.canonical(Automation.preparedFailover(compiled, setOf("z"))!!))
         assertNull(Automation.preparedFailover(compiled, emptySet()))
         // The core's ask, and the outbounds that have an address now.
-        val reply = obj("running" to true, "status" to obj("active" to "f-2", "resolve" to 3, "members" to JSONArray(listOf(
+        val reply = obj("running" to true, "status" to obj("active" to "f-2", "resolve" to 3, "restoreToken" to "path-3", "members" to JSONArray(listOf(
             obj("tag" to "proxy", "state" to "missing"), obj("tag" to "f-1", "state" to "standby"), obj("tag" to "f-2", "state" to "active")))))
         val state = Automation.coreState(reply, plan("proxy")!!.nodes)!!
+        assertEquals("path-3", state.restoreToken)
         assertEquals(3L, state.resolve); assertEquals(setOf("proxy"), state.missing)
         val running = prepared("proxy", "f-1")
         val restored = Automation.restoredOutbounds(running, prepared(), setOf("proxy", "f-1", "f-2"))

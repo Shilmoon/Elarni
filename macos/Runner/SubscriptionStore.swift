@@ -1865,7 +1865,9 @@ final class SubscriptionStore {
         "explicitImport": merge.explicitImport, "now": now().timeIntervalSince1970]
       // The feed's reserve policy, and the automatic entry of the last one.
       if let reserve = merge.reserve { request["reserve"] = reserve }
-      if let anchor = old.reserve?.primary.first { request["previousAnchor"] = anchor }
+      if let anchor = old.reserve?.primary.first, providerGroup(nodeID: anchor)?.subscriptionID == old.id {
+        request["previousAnchor"] = anchor
+      }
       let reply = try MergeDecision.merge(request, selected: catalog.selectedNodeID)
       // Every server refused is a failed refresh, not an empty subscription (M-13).
       if reply.status == ELARNI_STATUS_COMPILE_ERROR {

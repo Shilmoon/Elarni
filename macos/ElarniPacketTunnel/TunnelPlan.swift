@@ -22,7 +22,7 @@ struct TunnelPlan: Codable, Sendable {
   var failover: TunnelFailover? = nil
 
   /// How long the provider gives this plan's start or switch. A provider's reserve group starts only once its core
-  /// has a verdict (libXray's failoverVerdictBudget, 75 s), after the servers' lookups; the app waits as long
+  /// has a verdict (libXray's failoverVerdictBudget, 62 s), after the servers' lookups; the app waits as long
   /// (AutomationPolicy.startSeconds).
   var startSeconds: Int { failover?.reserve?.isEmpty == false ? 90 : 15 }
 

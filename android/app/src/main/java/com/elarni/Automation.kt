@@ -503,7 +503,7 @@ class Automation(saved: JSONObject) {
          *  the reserve is left out. A whole group keeps the members whose names had no address, the selected one too, as
          *  "missing": the core starts on another and asks for them again (docs/PROVIDERS.md). */
         fun corePlan(prepared: JSONObject, compiled: JSONObject?, selected: String, backups: List<String>, targets: List<JSONObject>, transfers: List<JSONObject>,
-                     reserve: Set<String> = emptySet(), group: List<String> = emptyList()): CorePlan? {
+                     reserve: Set<String> = emptySet(), group: List<String> = emptyList(), excluded: Set<String> = emptySet()): CorePlan? {
             val balancer = compiled?.string("balancer").orEmpty(); val members = compiled?.optJSONArray("members") ?: return null
             if (balancer.isEmpty() || prepared.mapObject("routing").objects("balancers").none { it.string("tag") == balancer }) return null
             val open = prepared.objects("outbounds").filter { it.string("protocol") != "blackhole" }.map { it.string("tag") }.toSet()
@@ -515,7 +515,8 @@ class Automation(saved: JSONObject) {
                 if (index == 0) taken[tag] = selected
                 else if (member.opt("candidate") is Int && member.getInt("candidate") in backups.indices) taken.putIfAbsent(tag, backups[member.getInt("candidate")])
             }
-            val strict = reserve.isNotEmpty() && (listOf(selected) + group + reserve).all(taken.values::contains) && taken.keys.any(open::contains)
+            val strict = reserve.isNotEmpty() && taken.keys.none(excluded::contains) &&
+                (listOf(selected) + group + reserve).all(taken.values::contains) && taken.keys.any(open::contains)
             val nodes = if (strict) taken else {
                 // Without a whole group the tunnel does not start without the selected server's own outbound, and no metered
                 // server takes the traffic.
@@ -552,6 +553,7 @@ class Automation(saved: JSONObject) {
         fun coreState(reply: JSONObject, nodes: Map<String, String>): CoreState? {
             val status = reply.optJSONObject("status")?.takeIf { reply.optBoolean("running") } ?: return null
             return nodes[status.string("active")]?.let { CoreState(it, selects = !status.optBoolean("exhausted"), resolve = status.optLong("resolve"),
+                restoreToken = status.string("restoreToken"),
                 missing = status.objects("members").filter { member -> member.string("state") == "missing" }.map { member -> member.string("tag") }.toSet()) }
         }
         private fun validateTargets(targets: List<JSONObject>) {
@@ -592,7 +594,8 @@ class CorePlan(val spec: JSONObject, val nodes: Map<String, String>)
  *  left that answers it stays where it is, and recovery is this app's again. */
 /** The running core's selector: the server it uses, whether it has one that answers, how many times it asked to look up the
  *  names of its [missing] servers again ([resolve]), and their outbounds. */
-data class CoreState(val active: String, val selects: Boolean, val resolve: Long = 0, val missing: Set<String> = emptySet())
+data class CoreState(val active: String, val selects: Boolean, val resolve: Long = 0, val missing: Set<String> = emptySet(),
+                     val restoreToken: String = "")
 
 /** Resolved recovery check targets ([Automation.planTargets]), with the second check's host when one will be sent. */
 data class PlannedTargets(val targets: List<JSONObject>, val secondHost: String? = null, val secondAutomatic: Boolean = false)

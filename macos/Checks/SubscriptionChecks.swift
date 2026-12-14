@@ -2106,6 +2106,22 @@ struct SubscriptionChecks {
     let secrets = MemorySecrets()
     let store = try SubscriptionStore(directory: directory,
       routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    // The local HTTP fixture supplies the body. Simulate the metadata from a final HTTPS response
+    // at the fetch/import boundary. The Go fetch tests exercise the transport restriction.
+    let invoke = store.invokeCore
+    store.invokeCore = { requests in
+      try await invoke(requests.map { request in
+        let prefix = "#elarni-reserve: "
+        guard request.method == "importClientProfiles", let body = request.payload["text"] as? String,
+              let line = body.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) else { return request }
+        var payload = request.payload
+        var headers = payload["headers"] as? [String: String] ?? [:]
+        headers["elarni-reserve"] = String(line.dropFirst(prefix.count))
+        payload["headers"] = headers
+        payload["sourceURL"] = "https://127.0.0.1/feed"
+        return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
+      })
+    }
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw Failure(message: "reserve fixture store released") }
       _ = try store.beginPublication(candidate)
@@ -2153,6 +2169,11 @@ struct SubscriptionChecks {
     try expect(store.providerGroup(nodeID: auto) == nil, "a group ran without its hidden reserve")
     _ = try store.showNode(id: mobile)
     try expect(store.providerGroup(nodeID: auto)?.reserve == [mobile], "a shown member did not restore the group")
+    _ = try store.deleteNode(id: mobile)
+    try await mode("reserve_visible")
+    try await refresh(id)
+    try expect(store.providerGroup(nodeID: nl)?.reserve == [auto] && store.selectedNodeID() == auto,
+      "a disabled group moved the selection when a new group used only visible servers")
     // A feed without a policy ends it.
     try await mode("three_servers")
     try await refresh(id)

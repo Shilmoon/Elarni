@@ -23,7 +23,7 @@ protocol XrayCore: AnyObject, Sendable {
   func failover() async -> ProviderFailoverStatus?
   /// Gives the running core the outbounds of missing members that have an address now (PreparedFailover.restoring);
   /// it checks each before it moves traffic there.
-  func restoreFailover(_ outbounds: [Data]) async throws
+  func restoreFailover(_ outbounds: [Data], token: String) async throws
   /// Tells the running core its network moved, so it checks pooled connections and dials new ones on the
   /// current path. False when the core cannot take the signal.
   func socketPathChanged() async -> Bool
@@ -303,6 +303,7 @@ struct PreparedXray: Sendable {
   var failover: PreparedFailover? = nil
   /// Whether a per-app target server's hostname failed resolution and was closed to a blackhole outbound.
   var perAppTargetUnresolved: Bool = false
+  var addressesByTag: [String: Set<String>] = [:]
 
   private static let perAppOutboundTag = try! NSRegularExpression(pattern: "\\Aelarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?\\z")
 
@@ -369,7 +370,7 @@ struct PreparedFailover: Sendable, Equatable {
   /// configuration once its addresses are resolved, where a server that has none is a closed
   /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
   init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
-        targets: [String], transfers: [String], reserve metered: [String] = []) {
+        targets: [String], transfers: [String], reserve metered: [String] = [], excluded: Set<String> = []) {
     guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
           let named = compiled["members"] as? [[String: Any]],
           let outbounds = config["outbounds"] as? [[String: Any]],
@@ -392,7 +393,7 @@ struct PreparedFailover: Sendable, Equatable {
     // A provider's reserve group holds only whole: with a member the compiler left out, no metered server takes traffic.
     // A whole group keeps a member whose name has no address for now, the plan's own too: the core starts on another.
     let reserveTags = members.filter { servers[$0].map(metered.contains) == true }
-    let strict = !reserveTags.isEmpty && (order + metered).allSatisfy(taken.contains) && members.contains(where: open.contains)
+    let strict = !reserveTags.isEmpty && excluded.isDisjoint(with: members) && (order + metered).allSatisfy(taken.contains) && members.contains(where: open.contains)
     if !strict {
       // The plan's own server; the tunnel does not start without it.
       guard let first = members.first, open.contains(first) else { return nil }
@@ -496,7 +497,8 @@ struct PreparedFailover: Sendable, Equatable {
       return .init(server: server, state: member["state"] as? String ?? "", reason: member["reason"] as? String)
     }
     return ProviderFailoverStatus(active: active, switches: (core["switches"] as? NSNumber)?.intValue ?? 0,
-      exhausted: core["exhausted"] as? Bool == true, members: members, resolve: (core["resolve"] as? NSNumber)?.uint64Value ?? 0)
+      exhausted: core["exhausted"] as? Bool == true, members: members, resolve: (core["resolve"] as? NSNumber)?.uint64Value ?? 0,
+      restoreToken: core["restoreToken"] as? String)
   }
 }
 
@@ -516,6 +518,7 @@ struct ProviderFailoverStatus: Sendable, Equatable {
   let members: [Member]
   /// How many times the core asked for its missing members' names again (PreparedFailover.missing).
   var resolve: UInt64 = 0
+  var restoreToken: String? = nil
 
   /// A member of a reserve group runs without an address for now.
   var missing: Bool { members.contains { $0.state == "missing" } }

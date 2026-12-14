@@ -21,7 +21,8 @@ show the same servers as before.
 
 ### Where the policy goes
 
-Send the policy with the final subscription response, in one of two places:
+Send the policy with the final HTTPS subscription response. Cleartext HTTP
+responses cannot activate a reserve. Choose one of these two places:
 
 - one `Elarni-Reserve` HTTP header, or
 - one line `#elarni-reserve: <value>` in the body, plain or base64-encoded.
@@ -40,7 +41,9 @@ at most 4096 encoded bytes:
 - `v` is `1`. Any other version, an unknown field, a repeated key or trailing
   data makes the whole policy count as absent.
 - `primary` lists one to three ordinary servers. The first is the automatic
-  entry. `reserve` lists one or two reserve servers.
+  entry. Put that server first in the feed so a new subscriber can use it
+  immediately. Give it a stable, recognizable name such as "Auto".
+  `reserve` lists one or two reserve servers.
 - Names are the exact server names in the same response, such as a link's
   `#name`. Each must name exactly one server. A name may be up to 128 bytes, with
   no control characters, and may appear only once in the policy. A server
@@ -72,8 +75,9 @@ The policy takes effect when the user has selected the automatic entry and has
 not turned on their own connection recovery. A user's own recovery, even a
 fixed server, wins. Hiding or deleting any server of the group turns the policy
 off until the server is shown again. When a refresh names a
-new automatic entry and the old one is selected, the selection moves to the new
-one.
+new automatic entry and the old group is active, the selection follows the new
+entry. A manual selection stays in place. If a member is blocked by configuration
+or the group exceeds the client's limits, the client leaves out the reserves.
 
 - Elarni checks each server through itself with its own HTTPS pages, which must
   answer `204` with a verified certificate and no redirect. Pages a provider or
@@ -94,7 +98,7 @@ one.
   name resolves, and looks the name up again after 30 seconds, 1 minute and
   then every 3 minutes, and at once after a network change or wake. Once it
   resolves, the server passes the same checks before Elarni moves back to it.
-- Connecting waits for the first verdict, up to 75 seconds. If no server passes
+- After resolving the servers, Elarni waits up to 62 seconds for the first verdict. If no server passes
   at connect time, the connection fails.
 
 The policy is a preference, not a quota: Elarni does not cap, meter or bill

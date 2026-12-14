@@ -327,7 +327,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         // Hidden servers are matched too, so that a refresh keeps them out.
         val previous = source.objects("nodes") + source.objects("hiddenNodes")
         val hiddenIDs = source.objects("hiddenNodes").mapTo(HashSet()) { it.string("id") }
-        val anchor = source.optJSONObject("reserve")?.strings("primary")?.firstOrNull()
+        val anchor = providerGroup()?.takeIf { it.subscription == source.string("id") }?.primary?.firstOrNull()
         var merged = mergeNodes(imported, previous, hiddenIDs, emptySet(), explicitImport, anchor)
         val usage = provider.mapObject("usage")
         // A known sharing restriction stays (D-9b): an answer without one, in another format say, does not lift it.

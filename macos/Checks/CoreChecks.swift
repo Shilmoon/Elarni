@@ -133,7 +133,7 @@ private final class LostCore: XrayCore, @unchecked Sendable {
   func passesTraffic(url: String, timeout: Int) async -> Bool { false }
   func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "inconclusive" }
   func failover() async -> ProviderFailoverStatus? { nil }
-  func restoreFailover(_ outbounds: [Data]) async throws {}
+  func restoreFailover(_ outbounds: [Data], token: String) async throws {}
   func socketPathChanged() async -> Bool { false }
   func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
   #if DEBUG
@@ -750,7 +750,7 @@ struct CoreChecks {
       let grouped = try plan(base.merging(["failover": failover.merging(["reserve": ["fixture.backup"]]) { $1 }]) { $1 })
       try grouped.validate()
       try expect(grouped.failover?.reserve == ["fixture.backup"] && valid.failover?.reserve == nil, "a reserve group decoded")
-      // A group's start waits for the core's verdict (75 s in libXray's failoverVerdictBudget) after its lookups: the
+      // A group's start waits for the core's verdict (62 s in libXray's failoverVerdictBudget) after its lookups: the
       // provider's switch and the app's wait for it are longer, and the same in both.
       try expect(grouped.startSeconds == 90 && valid.startSeconds == 15 && (try plan()).startSeconds == 15,
         "a plan's start bound: \(grouped.startSeconds), \(valid.startSeconds)")
@@ -1093,9 +1093,9 @@ struct CoreChecks {
            ["tag": $0, "protocol": closed.contains($0) ? "blackhole" : "vless"]
          }]
       }
-      func make(_ config: [String: Any], order: [String] = ["ref.b", "ref.r"], compiled: Any? = compiled) -> PreparedFailover? {
+      func make(_ config: [String: Any], order: [String] = ["ref.b", "ref.r"], compiled: Any? = compiled, excluded: Set<String> = []) -> PreparedFailover? {
         PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: ["ref.b", "ref.r"], order: order,
-          targets: ["https://edited.invalid/"], transfers: ["https://big.invalid/"], reserve: ["ref.r"])
+          targets: ["https://edited.invalid/"], transfers: ["https://big.invalid/"], reserve: ["ref.r"], excluded: excluded)
       }
       guard let whole = make(config()) else { throw Failure(message: "no failover request for a reserve group") }
       try expect(whole.reserve == ["elarni-failover-2"] && whole.spec as NSDictionary == ["balancer": "elarni-failover",
@@ -1109,6 +1109,8 @@ struct CoreChecks {
       try expect(unresolved?.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] && unresolved?.reserve == ["elarni-failover-2"] &&
         unresolved?.missing == ["elarni-failover-1"] && (unresolved?.spec["missing"] as? [String]) == ["elarni-failover-1"],
         "an unresolved primary: \(String(describing: unresolved?.spec))")
+      try expect(make(config(closed: ["elarni-failover-1"]), excluded: ["elarni-failover-1"]) == nil,
+        "an intentionally blocked primary must not enable the reserve")
       // The plan's own server too: the group does not fall apart for its entry's lookup.
       let entry = make(config(closed: ["proxy"]))
       try expect(entry?.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] && entry?.missing == ["proxy"] &&
@@ -1199,8 +1201,9 @@ struct CoreChecks {
         "a member's outbound came back from another server")
       try expect(failover.restoring(running: running, next: next, nextFailover: nil) == nil, "a configuration without a group")
       // The core counts its requests for the names; the provider asks again when the count moves.
-      let status = failover.status(["active": "elarni-failover-2", "switches": 0, "exhausted": false, "resolve": 3, "members": [
+      let status = failover.status(["active": "elarni-failover-2", "switches": 0, "exhausted": false, "resolve": 3, "restoreToken": "path-3", "members": [
         ["tag": "proxy", "state": "missing"], ["tag": "elarni-failover-1", "state": "missing"], ["tag": "elarni-failover-2", "state": "active"]]])
+      try expect(status?.restoreToken == "path-3", "the restore must carry the path that requested it")
       try expect(status?.resolve == 3 && status?.missing == true && status?.active == "ref.r", "the core's lookups: \(String(describing: status))")
       let settled = failover.status(["active": "proxy", "switches": 1, "exhausted": false, "members": [["tag": "proxy", "state": "active"]]])
       try expect(settled?.resolve == 0 && settled?.missing == false, "a core with every address")
