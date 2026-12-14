@@ -131,6 +131,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     @Volatile var providerSelector = false
         private set
     @Volatile private var coreStart: CoreStart? = null
+    /** The server a provider group's core uses when it is not the selected one ([Repository] reads the core); null otherwise. */
+    @Volatile var activeNode: String? = null
+    /** Whether a check of [id] goes through the running core: it is the server that core uses. */
+    fun usesRunningCore(catalog: Catalog, id: String) = running && (activeNode ?: catalog.selected) == id
     private class CoreStart(val config: JSONObject, val selected: String, val backups: List<String>, val revisions: Map<String, String>)
     /** What the running core's start applied for its server endpoints; a restart replaces it, so it also tells one running
      *  core from the next. Null while none runs. */
@@ -400,7 +404,11 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             if (prepared.objects("outbounds").none { it.string("tag") == entry && it.string("protocol") != "blackhole" })
                 throw AppFailure("connection_failed", unanswered)
         }
-        return Prepared(prepared, selector, table, perAppOnlyEndpoint(config, unavailable))
+        // The members the selector holds as missing it asks for again itself: a network move does not restart the core for them.
+        val missing = selector?.spec?.strings("missing").orEmpty().toSet()
+        val endpointTable = if (missing.isEmpty()) table else EndpointTable(table.entries.map { entry ->
+            if (entry.selected == null && Automation.endpointOutbound(config, obj("addressPath" to entry.path)) in missing) entry.copy(managed = true) else entry })
+        return Prepared(prepared, selector, endpointTable, perAppOnlyEndpoint(config, unavailable))
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
     // instead of leaving the device while automatic recovery retries; not one this app alone enters ([stop]). answers: as for addresses().
@@ -461,13 +469,16 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val start = coreStart ?: return; val nodes = coreNodes ?: return
         val wanted = missing.filter { tag -> nodes[tag]?.let { id -> start.revisions[id] == catalog.nodeOrNull(id)?.string("configurationRevision", id) } == true }.toSet()
         if (wanted.isEmpty() || catalog.selected != start.selected) return
-        val next = prepareTunnel(catalog, start.selected, sessionAuth, emptyMap(), start.backups).config
+        val prepared = prepareTunnel(catalog, start.selected, sessionAuth, emptyMap(), start.backups); val next = prepared.config
         val outbounds = Automation.restoredOutbounds(start.config, next, wanted)
         if (outbounds.isEmpty()) return
         synchronized(Native.runtimeLock) {
             if (!running || coreStart !== start) return
             Native.call("restoreFailover", obj("outbounds" to JSONArray(outbounds), "restoreToken" to token))
             val byTag = outbounds.associateBy { it.string("tag") }
+            // What the core took now for those endpoints, which a network move judges as a start's.
+            fun tag(config: JSONObject, path: String) = Automation.endpointOutbound(config, obj("addressPath" to path))
+            endpoints?.restored(prepared.endpoints.entries.filter { entry -> tag(next, entry.path).let { it in byTag && it == tag(start.config, entry.path) } })
             val config = JSONObject(start.config.toString())
             config.put("outbounds", JSONArray(config.objects("outbounds").map { byTag[it.string("tag")] ?: it }))
             coreStart = CoreStart(config, start.selected, start.backups, start.revisions)
@@ -481,7 +492,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         try { Native.call("stopXray") }
         finally {
             running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null; coreNodes = null; perAppTargetUnresolved = false
-            coreStart = null
+            coreStart = null; activeNode = null
             providerSelector = false
             runCatching { LibXray.setTunFD(-1) }
             resolver.reset()
@@ -562,7 +573,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 } finally { process.destroyForcibly() }
             }
         } else {
-            val active = running && catalog.selected == id
+            val active = usesRunningCore(catalog, id)
             if (method == "activeProxy" && !active) throw AppFailure("not_connected")
             val request = if (transfer) obj("timeout" to timeout, "url" to args.getString("url"), "method" to "GET", "transfer" to true)
                 .apply { if (args.has("transferIdleMs")) put("transferIdleMs", args.getInt("transferIdleMs")) }
@@ -602,7 +613,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** One transfer check of server [id] over the transfer targets ([TransferCheck.combine]): through the running core when it
      *  is the selected one, else through a probe core. A target the check could not reach says nothing about a freeze. */
     fun transfer(catalog: Catalog, id: String): String = TransferCheck.over(transferTargets()) { target ->
-        val args = target.copy().put("protocol", if (running && catalog.selected == id) "activeProxy" else "proxy").put("timeout", 8).put("transfer", true)
+        val args = target.copy().put("protocol", if (usesRunningCore(catalog, id)) "activeProxy" else "proxy").put("timeout", 8).put("transfer", true)
         TransferCheck.idleMs?.let { args.put("transferIdleMs", it) }
         probe(catalog, id, args).getString("verdict")
     }

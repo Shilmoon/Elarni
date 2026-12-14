@@ -581,4 +581,30 @@ class NetworkMoveTest {
         assertFalse(spurious.noteDozeExit(120_000L))
         assertTrue("Uninterrupted sleep still fires at 10m", spurious.noteWake(SleepClock.LONG_SLEEP_MS))
     }
+
+    // A provider group's live selector restores a member whose name had no address at the start ([Engine.restore]); a network
+    // move never restarts the core for it, whichever comes first, and once restored its address follows the usual rules.
+    @Test fun aClosedMemberTheSelectorRestoresTakesNoRestart() {
+        val member = entry(null, host = "member.example", written = false, closed = "lookup", path = "/outbounds/1/settings/address").copy(managed = true)
+        val other = entry("192.168.1.10")
+        // The move comes first: the member is not looked up, and its answer is no reason.
+        val table = EndpointTable(listOf(other, member))
+        val move = MoveLookups(table)
+        assertEquals(listOf("server.example"), move.pending)
+        assertNull(NetworkMove.restartReason(table, answer("203.0.113.9", host = "member.example"), dualStack))
+        assertNotNull("Unrelated endpoints restart as before", NetworkMove.restartReason(table, answer("203.0.113.7"), dualStack))
+        // The restore comes during the move: the table stays the running core's, and its entry now says what was applied.
+        val restored = entry("203.0.113.9", host = "member.example", path = "/outbounds/1/settings/address")
+        table.restored(listOf(restored))
+        assertEquals(listOf(other, restored), table.entries)
+        assertNull(move.answered(answer("192.168.1.10") + answer("203.0.113.9", host = "member.example"), dualStack))
+        assertTrue(move.complete)
+        // The restore came first: a later move judges the restored address like any written one.
+        val later = EndpointTable(listOf(member)).apply { restored(listOf(restored)) }
+        assertEquals(listOf("member.example"), MoveLookups(later).pending)
+        assertNull("A public address that changed", NetworkMove.restartReason(later, answer("198.51.100.9", host = "member.example"), dualStack))
+        assertNotNull("No route for it", NetworkMove.restartReason(later, answer("2001:db8:2::7", host = "member.example"), ipv6Only(nat64 = false)))
+        // Without the selector a closed outbound that resolves still restarts the core.
+        assertNotNull(NetworkMove.restartReason(EndpointTable(listOf(member.copy(managed = false))), answer("203.0.113.9", host = "member.example"), dualStack))
+    }
 }
