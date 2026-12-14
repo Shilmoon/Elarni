@@ -3788,6 +3788,12 @@ abstract class AppLocalizations {
   /// **'Connect without administrator approval'**
   String get connectWithoutAdminApproval;
 
+  /// No description provided for @connectWithoutAdminApprovalLinuxHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'A system service starts the VPN helper for this account, so connecting asks for no password. Turning this on or off asks for approval once.'**
+  String get connectWithoutAdminApprovalLinuxHelp;
+
   /// No description provided for @accentColor.
   ///
   /// In en, this message translates to:

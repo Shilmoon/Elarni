@@ -4301,19 +4301,75 @@ void main() {
     expect(find.textContaining('Elarni 0.3.6+9'), findsOneWidget);
   });
 
-  testWidgets('Linux has no administrator approval service row', (
+  String connectionModeHelp(WidgetTester tester) => tester
+      .widget<ElarniHelpLabel>(
+        find.widgetWithText(ElarniHelpLabel, 'Connection mode'),
+      )
+      .help;
+
+  // The service needs systemd; without it the row would only fail.
+  testWidgets('Linux has no administrator approval row without the service', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1200, 900));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      ElarniApp(tunnelControl: FakeTunnelControl(), linux: true),
-    );
-    await tester.pumpAndSettle();
+    final control = FakeTunnelControl()
+      ..systemInfoValue = {'vpnService': false, 'vpnServiceSupported': false};
+    await pumpApp(tester, control, linux: true);
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.connection);
     await reveal(tester, find.text('Connection mode'));
     expect(find.text('Connection mode'), findsOneWidget);
+    expect(find.text('Connect without administrator approval'), findsNothing);
+    expect(
+      connectionModeHelp(tester),
+      isNot(contains('Connect without administrator approval')),
+    );
+  });
+
+  testWidgets('Linux lets this account connect without the approval prompt', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..systemInfoValue = {'vpnService': false, 'vpnServiceSupported': true};
+    await pumpApp(tester, control, linux: true);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    final row = find.widgetWithText(
+      ElarniSwitchTile,
+      'Connect without administrator approval',
+    );
+    await reveal(tester, row);
+    expect(row, findsOneWidget);
+    expect(
+      tester
+          .widget<ElarniHelpLabel>(
+            find.widgetWithText(
+              ElarniHelpLabel,
+              'Connect without administrator approval',
+            ),
+          )
+          .help,
+      startsWith('A system service starts the VPN helper for this account'),
+    );
+    expect(
+      connectionModeHelp(tester),
+      contains('unless Connect without administrator approval is on'),
+    );
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(control.vpnServiceChanges, [true]);
+    expect(tester.widget<ElarniSwitchTile>(row).value, isTrue);
+  });
+
+  testWidgets('macOS has no administrator approval service row', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()
+      ..systemInfoValue = {'vpnService': true, 'vpnServiceSupported': true};
+    await pumpApp(tester, control);
+    await openSettings(tester);
+    await selectCategory(tester, SettingsCategory.connection);
+    await reveal(tester, find.text('Kill switch'));
+    expect(find.text('Kill switch'), findsOneWidget);
     expect(find.text('Connect without administrator approval'), findsNothing);
   });
 

@@ -40,6 +40,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
 - macOS: "Start hidden in the menu bar" under "Launch app at login" starts Elarni at login with only its menu bar item, as Windows and Linux start in the tray (and out of the Dock with Hide from the Dock on); the menu bar item, the Dock or opening Elarni again shows the window, and a start by the user, or one with the menu bar icon off, always shows it.
 - Windows and Linux: the Trusted Wi-Fi networks editor shows the network this computer has joined ("Connected now") and whether it is trusted, with a Trust button that adds it to the list.
+- Linux: **Connect without administrator approval** (Settings > Connection, with systemd) lets an administrator approve once so this account connects System-wide VPN without a password, as on Windows.
 
 ### Fixed
 

@@ -260,11 +260,15 @@ extension _ProxyCommands on DesktopProxy {
         // The UI reloads on every backend event, so this one is asked again
         // only after half a minute.
         final known = _vpnService;
-        if (Platform.isWindows &&
+        final vpnServicePlatform = Platform.isWindows || Platform.isLinux;
+        if (vpnServicePlatform &&
             (known == null || _clock.elapsedMilliseconds - known.at >= 30000)) {
           try {
+            final status = await _native('vpnServiceStatus', {});
             _vpnService = (
-              enabled: (await _native('vpnServiceStatus', {}))['enabled'],
+              enabled: status['enabled'],
+              // Windows always has its service; Linux needs systemd.
+              supported: Platform.isWindows || status['supported'] == true,
               at: _clock.elapsedMilliseconds,
             );
           } on Object {
@@ -278,9 +282,14 @@ extension _ProxyCommands on DesktopProxy {
           'appVersion': ?desktopAppVersion,
           'coreVersion': ?_coreVersion,
           'vpnService': ?_vpnService?.enabled,
+          if (vpnServicePlatform)
+            'vpnServiceSupported':
+                Platform.isWindows || _vpnService?.supported == true,
         };
       case 'setVPNService':
-        if (!Platform.isWindows) throw desktopError('unsupported_method');
+        if (!Platform.isWindows && !Platform.isLinux) {
+          throw desktopError('unsupported_method');
+        }
         _vpnService = null;
         // The consent prompt waits for the user.
         final service = await _native('setVPNService', {
@@ -288,6 +297,7 @@ extension _ProxyCommands on DesktopProxy {
         }, timeout: const Duration(seconds: 90));
         _vpnService = (
           enabled: service['enabled'],
+          supported: Platform.isWindows || service['supported'] == true,
           at: _clock.elapsedMilliseconds,
         );
         return {'vpnService': service['enabled']};

@@ -265,9 +265,13 @@ def main():
             # A running root daemon must not keep serving replaced files after an upgrade.
             'postinst':refresh+'  if [ "$1" = configure ]; then systemctl try-restart elarni.service || true; fi\nfi\n',
             'postrm':refresh+'fi\n',
+            # The VPN service the app's setting installs goes with the package; postrm reloads systemd.
             'prerm':'#!/bin/sh\nset -e\nif [ "$1" = remove ] && [ -d /run/systemd/system ]; then\n'
                 '  systemctl stop elarni.service || true\n'
-                '  systemctl disable elarni.service || true\nfi\n',
+                '  systemctl disable elarni.service || true\n'
+                '  systemctl disable --now elarni-vpn.socket || true\nfi\n'
+                'if [ "$1" = remove ]; then\n'
+                '  rm -f /etc/systemd/system/elarni-vpn.socket /etc/systemd/system/elarni-vpn@.service\nfi\n',
         }
         for script,body in scripts.items():
             path=control/script

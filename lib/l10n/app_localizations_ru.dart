@@ -2341,6 +2341,10 @@ class AppLocalizationsRu extends AppLocalizations {
       'Подключаться без разрешения администратора';
 
   @override
+  String get connectWithoutAdminApprovalLinuxHelp =>
+      'Системная служба запускает помощник VPN для этой учётной записи, поэтому подключение не спрашивает пароль. Включение и выключение один раз запросят разрешение.';
+
+  @override
   String get accentColor => 'Цвет акцента';
 
   @override

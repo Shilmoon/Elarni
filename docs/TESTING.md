@@ -132,6 +132,10 @@ rules of either platform change.
 
 - Linux: `scripts/check-headless`, `check-linux-vpn`, `check-linux-elevation`
   (as root), `check-linux-storage` and `check-linux-desktop` (as a normal user).
+  `check-linux-elevation` also runs the VPN service case: with polkit answering no, a root
+  acceptor on `/run/elarni-vpn.sock` stands in for systemd's socket and a unit in a private
+  mount over `/etc/systemd/system` lists the user, so Connect needs no prompt and reuses
+  its root supervisor; without the user in the unit it ends in `elevation_denied`.
 - Windows: `python scripts/check-windows-vpn` from an elevated terminal.
 - macOS: `python3 scripts/check-extension --disposable-machine --fixture <file>` on a disposable Mac
   account, with `macos/Checks/AcceptanceResponder.py` serving the network
