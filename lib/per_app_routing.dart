@@ -15,6 +15,7 @@ import 'elarni_widgets.dart';
 import 'per_app_presets.dart';
 import 'tunnel_channel.dart';
 import 'strings.dart';
+import 'elarni_palette.dart';
 
 /// The rule inside "children:<rule>", which also takes the programs that its
 /// program starts; else the rule itself.
@@ -3710,7 +3711,9 @@ class PerAppSaveBar extends StatelessWidget {
         boxShadow: [
           if (pinned)
             BoxShadow(
-              color: Colors.black.withValues(alpha: 0.14),
+              color: ElarniPalette.shadow
+                  .of(Theme.of(context).brightness)
+                  .withValues(alpha: 0.14),
               blurRadius: 14,
               offset: const Offset(0, -6),
             ),

@@ -83,9 +83,8 @@ struct ContentView: View {
   @ToolbarContentBuilder private var refreshAllToolbar: some ToolbarContent {
     if model.subscriptions.contains(where: { !$0.local }) {
       ToolbarItem(placement: .topBarTrailing) {
-        // In Import's color: a toolbar button takes the app tint, the Import menu does not.
         Button("Refresh all subscriptions", systemImage: "arrow.clockwise") { Task { await model.refreshAll() } }
-          .labelStyle(.iconOnly).tint(.primary).accessibilityIdentifier("refreshAllSubscriptions")
+          .labelStyle(.iconOnly).appToolbarIcon().accessibilityIdentifier("refreshAllSubscriptions")
           .disabled(!model.loaded || model.busy || model.refreshingAll)
       }
     }
@@ -136,7 +135,7 @@ private struct SubscriptionURLSheet: View {
             .submitLabel(.done).onSubmit(add).focused($focused).disabled(pending)
             .accessibilityIdentifier("subscriptionURL.field")
         } footer: {
-          if let problem { Text(problem).foregroundStyle(.red).accessibilityIdentifier("subscriptionURL.error") }
+          if let problem { Text(problem).foregroundStyle(AppPalette.danger).accessibilityIdentifier("subscriptionURL.error") }
           else { Text("Enter the subscription link your provider gave you.") }
         }
       }
@@ -251,7 +250,7 @@ private struct NewServerSheet: View {
         } footer: { Text("Type the details of a server you run or your provider gave you. Nothing is downloaded.") }
         // At the top, in view after Add: the form's last rows are off screen.
         if let problem {
-          Section { Text(problem).foregroundStyle(.red).accessibilityIdentifier("newServer.error") }
+          Section { Text(problem).foregroundStyle(AppPalette.danger).accessibilityIdentifier("newServer.error") }
         }
         if advanced {
           Section {

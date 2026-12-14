@@ -612,7 +612,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 // Every subscription with a link, from Home as on the iPhone; pull and the freshness line do the same.
                                 if (detail.isEmpty() && page == "home") catalog.sources.filter { it.has("url") }.map { it.string("id") }.takeIf { it.isNotEmpty() }?.let { remote ->
                                     IconButton({ activity.refreshAll(remote) }, Modifier.testTag("refresh-all-subscriptions"), enabled = !state.loading && !state.busy,
-                                        colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.primary)) {
+                                        colors = actionIconColors()) {
                                         RouteIcon("refresh", tr(R.string.refresh_all_subscriptions), LocalContentColor.current)
                                     }
                                 }
