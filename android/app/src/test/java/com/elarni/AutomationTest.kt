@@ -814,6 +814,11 @@ class AutomationTest {
         assertNotEquals(inputs(config()), inputs(config("targets" to JSONArray(listOf(obj("id" to "one", "url" to "https://two.example/"))))))
         assertNotEquals(inputs(config()), inputs(config("enabled" to false)))
         assertEquals("Without a server to move to, the pages are nobody's", inputs(config("enabled" to false)), inputs(config("policy" to "fixed", "targets" to JSONArray())))
+        // A provider's refresh that only moves a server between its tiers, with the same servers in the same order.
+        val tiers = config("reserveNodeIDs" to JSONArray(listOf("d")))
+        assertEquals(Automation.coreBackups(tiers, "b", stands::contains), Automation.coreBackups(config("reserveNodeIDs" to JSONArray(listOf("a", "d"))), "b", stands::contains))
+        assertNotEquals(inputs(tiers), inputs(config("reserveNodeIDs" to JSONArray(listOf("a", "d")))))
+        assertNotEquals(inputs(config()), inputs(tiers))
     }
 
     // The core keeps the servers it was started with, whatever the selection has followed it to since. A tunnel starts again
@@ -1070,6 +1075,76 @@ class AutomationTest {
         assertNull(plan(prepared(), reply = null))
         assertNull("The rules do not go through the balancer", plan(prepared(balancer = "other")))
         assertFalse(Automation.corePlan(prepared(), compiled, "own", listOf("x", "y", "z"), targets, emptyList())!!.spec.has("transfers"))
+    }
+
+    // A provider's reserve group (docs/PROVIDERS.md) runs the core's selector on its automatic entry only, with the app's own
+    // pages; the saved recovery stays off, and the user's own recovery, or a member that is gone, ends the group.
+    @Test fun aProviderReserveGroupRunsOnlyOnItsEntry() {
+        fun catalog(selected: String, automation: JSONObject? = null, shown: List<String> = listOf("a", "b", "c", "d")) = obj(
+            "selectedNodeId" to selected, "subscriptions" to JSONArray(listOf(obj("id" to "s",
+                "nodes" to JSONArray(shown.map { obj("id" to it, "format" to "xrayProfile") }),
+                "reserve" to obj("primary" to JSONArray(listOf("a", "b")), "reserve" to JSONArray(listOf("d"))))))).apply {
+            if (automation != null) put("automation", automation) }.let(::Catalog)
+        val group = catalog("a").providerGroup()!!
+        assertEquals(listOf("a", "b"), group.primary); assertEquals(listOf("d"), group.reserve)
+        val config = catalog("a").coreConfig()!!
+        assertEquals(listOf("a", "b", "d"), config.strings("nodeIDs")); assertEquals(listOf("d"), config.strings("reserveNodeIDs"))
+        assertEquals(Catalog.canonical(Automation.defaultTargets), Catalog.canonical(config.getJSONArray("targets")))
+        assertEquals(listOf("b", "d"), Automation.coreBackups(config, "a", { true }))
+        assertFalse(catalog("a").data.has("automation"))
+        assertNull("A server picked by hand connects as it is", catalog("b").providerGroup())
+        assertNull("A hidden member ends the group", catalog("a", shown = listOf("a", "b", "c")).providerGroup())
+        val own = obj("enabled" to true, "policy" to "fixed", "nodeIDs" to JSONArray(listOf("a")))
+        assertNull("The user's own recovery wins", catalog("a", own).providerGroup())
+        assertEquals(Catalog.canonical(own), Catalog.canonical(catalog("a", own).coreConfig()!!))
+    }
+
+    @Test fun theCoreIsToldAReserveGroupOnlyWhenTheCompilerTookEveryMember() {
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"),
+            obj("tag" to "f-1", "candidate" to 0), obj("tag" to "f-2", "candidate" to 2))))
+        val prepared = obj("routing" to obj("balancers" to JSONArray(listOf(obj("tag" to "elarni-failover")))),
+            "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2").map { obj("tag" to it, "protocol" to "vless") }))
+        val targets = listOf(obj("id" to "one", "url" to "https://one.example/", "expectedStatus" to 204))
+        val transfers = listOf(obj("id" to "big", "url" to "https://big.example/file"))
+        val plan = Automation.corePlan(prepared, compiled, "own", listOf("x", "y", "z"), targets, transfers, setOf("z"), listOf("x", "z"))!!
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1","f-2"],"reserve":["f-2"],"targets":[{"expectedStatus":204,"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
+            Catalog.canonical(plan.spec))
+        // y, a member, was not compiled: the ordinary servers carry on without the reserve.
+        val left = Automation.corePlan(prepared, compiled, "own", listOf("x", "y", "z"), targets, transfers, setOf("z"), listOf("x", "y", "z"))!!
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1"],"targets":[{"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
+            Catalog.canonical(left.spec))
+    }
+
+    // A name that has no address now is not a member the group lost: the core keeps it as missing (the entry too), starts on
+    // another member and asks for it again; the app then hands it the outbounds that resolved.
+    @Test fun aReserveGroupKeepsMembersWithoutAnAddress() {
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"),
+            obj("tag" to "f-1", "candidate" to 0), obj("tag" to "f-2", "candidate" to 1))))
+        fun prepared(vararg closed: String) = obj("routing" to obj("balancers" to JSONArray(listOf(obj("tag" to "elarni-failover")))),
+            "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2").map { obj("tag" to it, "protocol" to if (it in closed) "blackhole" else "vless") }))
+        val targets = listOf(obj("id" to "one", "url" to "https://one.example/", "expectedStatus" to 204))
+        val transfers = listOf(obj("id" to "big", "url" to "https://big.example/file"))
+        fun plan(vararg closed: String) = Automation.corePlan(prepared(*closed), compiled, "own", listOf("x", "z"), targets, transfers,
+            setOf("z"), listOf("x", "z"))
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1","f-2"],"missing":["proxy"],"reserve":["f-2"],"targets":[{"expectedStatus":204,"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
+            Catalog.canonical(plan("proxy")!!.spec))
+        assertEquals(mapOf("proxy" to "own", "f-1" to "x", "f-2" to "z"), plan("proxy")!!.nodes)
+        assertEquals(listOf("proxy", "f-1"), plan("proxy", "f-1")!!.spec.strings("missing"))
+        assertNull(plan("proxy", "f-1", "f-2"))
+        // Without a group the selected server's own outbound is still needed.
+        assertNull(Automation.corePlan(prepared("proxy"), compiled, "own", listOf("x", "z"), targets, transfers))
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1","f-2"]}""",
+            Catalog.canonical(Automation.preparedFailover(compiled, setOf("z"))!!))
+        assertNull(Automation.preparedFailover(compiled, emptySet()))
+        // The core's ask, and the outbounds that have an address now.
+        val reply = obj("running" to true, "status" to obj("active" to "f-2", "resolve" to 3, "members" to JSONArray(listOf(
+            obj("tag" to "proxy", "state" to "missing"), obj("tag" to "f-1", "state" to "standby"), obj("tag" to "f-2", "state" to "active")))))
+        val state = Automation.coreState(reply, plan("proxy")!!.nodes)!!
+        assertEquals(3L, state.resolve); assertEquals(setOf("proxy"), state.missing)
+        val running = prepared("proxy", "f-1")
+        val restored = Automation.restoredOutbounds(running, prepared(), setOf("proxy", "f-1", "f-2"))
+        assertEquals(listOf("proxy", "f-1"), restored.map { it.string("tag") })
+        assertEquals(emptyList<String>(), Automation.restoredOutbounds(running, prepared("proxy", "f-1"), setOf("proxy")).map { it.string("tag") })
     }
 
     @Test fun theSelectionFollowsTheServerTheCoreUses() {

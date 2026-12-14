@@ -663,6 +663,11 @@ class Repository(private val app: ElarniApplication) {
         publish()
         return dead
     }
+    /** The server a provider group's core used at the last tick ([forgetChecks] when it moves). */
+    private var coreActive: String? = null
+    /** The core's last ask to look up its missing servers' names again, and whether a restore runs ([Engine.restore]). */
+    private var coreResolve: Pair<Map<String, String>, Long>? = null
+    private val restoring = java.util.concurrent.atomic.AtomicBoolean(false)
     /** The running core moved to another of the servers it was started with ([Engine.coreNodes]): the selection follows it
      *  without a start, as recovery's own move does with one, so the next start begins from the server that works. A review
      *  that waits was built on the server that was left, and lapses as it does when recovery moves. */
@@ -672,8 +677,11 @@ class Repository(private val app: ElarniApplication) {
         // The tunnel runs on that server either way; a failed save leaves the next start to the server that was left.
         runCatching { persist(candidate) }.onFailure { if (it is Exception) report(it) }
         catalog = candidate; revision++; approval = null
+        forgetChecks(time)
+    }
+    /** The server that was left: its checks say nothing of the one the core uses now. */
+    private fun forgetChecks(time: Double) {
         automation.lastSwitch = time; automation.healthy(time)
-        // The checks of the server that was left say nothing of this one.
         livenessCheck.reset(); transfer.started(Automation.clock(), runningServer())
         mutable.update { value -> value.copy(liveness = null, noTrafficSince = null, stalled = false,
             pings = value.pings.filter { (_, result) -> result.string("protocol") != "activeProxy" }, exits = value.exits.filter { (_, result) -> result.string("protocol") != "activeProxy" }) }
@@ -928,7 +936,7 @@ class Repository(private val app: ElarniApplication) {
         fun runtimeSettings(catalog: Catalog) = Catalog.canonical(Settings.runtime(catalog.settings).apply { if (targetsMoved) remove("perAppTargets") })
         // The servers the tunnel's core moves to by itself are part of the tunnel: one that was deleted, or that recovery may
         // no longer use, leaves it only with a new start, and one that was added enters it so.
-        fun coreInputs(catalog: Catalog) = Automation.coreInputs(catalog.data.mapObject("automation"), catalog.coreBackups())
+        fun coreInputs(catalog: Catalog) = Automation.coreInputs(catalog.coreConfig() ?: JSONObject(), catalog.coreBackups())
         // The running core keeps the servers it was started with, whatever the selection has followed it to: what a start from
         // either catalog would take says nothing of those. A config a refresh brought waits for the next start, as on
         // desktop: a restart for it would cut every connection, and a server that no longer answers is passed over.
@@ -1835,7 +1843,20 @@ class Repository(private val app: ElarniApplication) {
                 if (engine.running && mutable.value.connection == "connected") engine.coreNodes?.let { nodes ->
                     val core = runCatching { Automation.coreState(Native.call("readFailover"), nodes) }.getOrNull() ?: return@let
                     coreSelects = core.selects
-                    if (core.active != catalog.selected) followCore(core.active, time)
+                    // A provider's reserve group keeps its automatic entry selected: the core owns the choice among the group,
+                    // and this app only forgets what it checked of the server the core left.
+                    val group = catalog.providerGroup() != null
+                    if (group && core.active != coreActive) { coreActive = core.active; forgetChecks(time) }
+                    // The core asks again for the names of the group's servers that had no address: those that have one now take
+                    // their outbounds back, off this tick, one restore at a time.
+                    // Each core counts its asks from the start: a new one is told apart by its servers.
+                    if (nodes to core.resolve != coreResolve) {
+                        coreResolve = nodes to core.resolve
+                        val missing = core.missing; val snapshot = catalog
+                        if (missing.isNotEmpty() && restoring.compareAndSet(false, true))
+                            scope.launch { try { runCatching { engine.restore(snapshot, missing) } } finally { restoring.set(false) } }
+                    }
+                    if (!group && core.active != catalog.selected) followCore(core.active, time)
                     // What this app's transfer checks said while the core had no server to move to lapses once it selects
                     // again, with a check in flight: none of this app's runs meanwhile to take a stall back.
                     else if (coreSelects) {

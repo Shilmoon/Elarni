@@ -122,12 +122,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     private fun unusableFormat(node: JSONObject) = node.string("format") !in listOf("xrayProfile", "telegram") || node.optJSONObject("config") == null
     /** A refresh's servers as [mergeNodes] continues the stored ones: the shown and the [hidden] ones, the selection to apply
      *  ([action] keep leaves it; replace or select takes [selected], or none), and what the refresh left out ([skipped]). */
-    class Merged(val nodes: List<JSONObject>, val hidden: List<JSONObject>, val action: String, val selected: String?, val skipped: JSONObject)
+    class Merged(val nodes: List<JSONObject>, val hidden: List<JSONObject>, val action: String, val selected: String?, val skipped: JSONObject,
+        val reserve: JSONObject? = null)
     /** The servers of [imported] as the stored [previous] ones continue them. The shared domain code pairs them and picks the
      *  selection (subscriptionMerge), as on every platform; this keeps each pair's user state. [refused] are the positions of
      *  imported servers the compiler refuses: they take no ID and count as skipped. Fails with unsupported_profile when every
      *  server was refused. [explicitImport] is the user's import, which selects a server when none is selected (D-6). */
-    fun mergeNodes(imported: JSONObject, previous: List<JSONObject>, hidden: Set<String>, refused: Set<Int>, explicitImport: Boolean): Merged {
+    fun mergeNodes(imported: JSONObject, previous: List<JSONObject>, hidden: Set<String>, refused: Set<Int>, explicitImport: Boolean,
+                   previousAnchor: String? = null): Merged {
         val parsed = imported.objects("profiles").map { it.copy().apply {
             if (string("format") == "telegram" && has("url")) put("config", obj("url" to get("url")))
         } }
@@ -151,7 +153,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 "kinds" to JSONArray(imported.objects("skipped").map { it.string("kind") }.filter(String::isNotEmpty))),
             "selected" to selected.ifEmpty { null },
             "automation" to obj("enabled" to automation.optBoolean("enabled"), "nodeIDs" to JSONArray(listed), "eligibleElsewhere" to JSONArray(listed.filter(elsewhere::contains))),
-            "explicitImport" to explicitImport, "now" to now()))
+            "explicitImport" to explicitImport, "now" to now()).apply {
+                // The feed's reserve policy, by its positions, and the automatic entry of the last one.
+                imported.mapObject("provider").optJSONObject("reserve")?.let { put("reserve", it) }
+                previousAnchor?.let { put("previousAnchor", it) }
+            })
         // A position indexes the servers not refused, in feed order.
         val accepted = parsed.filterIndexed { index, _ -> index !in refused }
         val byID = previous.associateBy { it.string("id") }
@@ -180,7 +186,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             first.has("id") -> first.getString("id")
             else -> positions[first.optInt("position", -1)]
         }
-        return Merged(shown, kept, selection.string("action", "keep"), choice, reply.mapObject("skipped"))
+        val group = reply.optJSONObject("reserve")
+        fun ids(key: String) = JSONArray(group?.optJSONArray(key)?.let { list -> (0 until list.length()).map { positions[list.getInt(it)] } }.orEmpty())
+        return Merged(shown, kept, selection.string("action", "keep"), choice, reply.mapObject("skipped"),
+            group?.let { obj("primary" to ids("primary"), "reserve" to ids("reserve")) })
     }
     internal fun importText(
         text: String,
@@ -318,7 +327,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         // Hidden servers are matched too, so that a refresh keeps them out.
         val previous = source.objects("nodes") + source.objects("hiddenNodes")
         val hiddenIDs = source.objects("hiddenNodes").mapTo(HashSet()) { it.string("id") }
-        var merged = mergeNodes(imported, previous, hiddenIDs, emptySet(), explicitImport)
+        val anchor = source.optJSONObject("reserve")?.strings("primary")?.firstOrNull()
+        var merged = mergeNodes(imported, previous, hiddenIDs, emptySet(), explicitImport, anchor)
         val usage = provider.mapObject("usage")
         // A known sharing restriction stays (D-9b): an answer without one, in another format say, does not lift it.
         val metadata = obj("hideURL" to (provider.optBoolean("hideURL") || source.mapObject("metadata").optBoolean("hideURL")))
@@ -366,11 +376,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         try { validateNodes(only = id, ids = (merged.nodes + merged.hidden).mapTo(HashSet()) { it.string("id") }, refused = refused, hidden = true) }
         catch (_: OutOfMemoryError) { throw AppFailure("input_too_large") }
         if (refused.isNotEmpty()) {
-            merged = mergeNodes(imported, previous, hiddenIDs, refused.mapTo(HashSet()) { it.getInt("feedIndex") }, explicitImport)
+            merged = mergeNodes(imported, previous, hiddenIDs, refused.mapTo(HashSet()) { it.getInt("feedIndex") }, explicitImport, anchor)
             source.put("nodes", JSONArray(merged.nodes)).put("hiddenNodes", JSONArray(merged.hidden))
             putSkipped(metadata, merged.skipped)
         }
-        // The shared rule picks the server that follows a removed selection (D-5) or the first one of an import (D-6).
+        // The provider's reserve policy, by server; each refresh replaces it.
+        if (merged.reserve == null) source.remove("reserve") else source.put("reserve", merged.reserve)
+        // The shared rule picks the server that follows a removed selection (D-5), the first one of an import (D-6), or the
+        // provider's new automatic entry for its last one.
         if (merged.action != "keep") data.put("selectedNodeId", merged.selected ?: JSONObject.NULL)
         reconcileSelection()
         return null
@@ -608,9 +621,30 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
     /** The servers a core runs, each with the routing profile that is on for it ([Automation.coreRunnable]). */
     private fun coreRunnable() = once("coreRunnable") { Automation.coreRunnable(sources, routes, assignments) }
+    /** A provider's reserve group (docs/PROVIDERS.md) for the selected server: its subscription's policy when the selected
+     *  server is the group's automatic entry, every member is still one of that subscription's shown Xray servers, and the
+     *  user's own recovery is off. Null otherwise: any other server, the entry's group after a member was hidden or deleted,
+     *  and every server while the user's recovery is on connect as before. */
+    fun providerGroup(): ProviderGroup? {
+        if (data.mapObject("automation").optBoolean("enabled") || selected.isEmpty()) return null
+        for (source in sources) {
+            val policy = source.optJSONObject("reserve") ?: continue
+            val primary = policy.strings("primary"); val reserve = policy.strings("reserve")
+            if (primary.firstOrNull() != selected || reserve.isEmpty()) continue
+            val shown = source.objects("nodes").filter { it.string("format") == "xrayProfile" }.mapTo(HashSet()) { it.string("id") }
+            return if ((primary + reserve).all(shown::contains)) ProviderGroup(source.string("id"), primary, reserve) else null
+        }
+        return null
+    }
+    /** What the core's failover is built from: the user's recovery when it is on; else a provider's reserve group, checked by
+     *  the app's own pages; else the saved recovery, which asks for none. The saved one is never changed. */
+    fun coreConfig(): JSONObject? = providerGroup()?.let { group ->
+        obj("schemaVersion" to 1, "enabled" to true, "policy" to "orderedFallback", "subscriptionID" to group.subscription,
+            "nodeIDs" to JSONArray(group.primary + group.reserve), "targets" to Automation.defaultTargets, "reserveNodeIDs" to JSONArray(group.reserve))
+    } ?: data.optJSONObject("automation")
     /** The servers the tunnel's core may move to by itself when the selected one stops answering ([Automation.coreBackups]). */
     fun coreBackups(): List<String> {
-        val config = data.optJSONObject("automation") ?: return emptyList()
+        val config = coreConfig() ?: return emptyList()
         val runs = coreRunnable()
         if (!config.optBoolean("enabled") || selected !in runs) return emptyList()
         // A profile is written out once, whichever of the servers run under it.
@@ -621,7 +655,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     /** Whether a tunnel whose core changes between the servers [running] starts again under this catalog
      *  ([Automation.coreServersChanged]); [revised] says which of them the change gave another config. */
     fun coreServersChanged(running: Collection<String>, revised: (String) -> Boolean): Boolean =
-        Automation.coreServersChanged(running, data.optJSONObject("automation") ?: Automation.defaults(), selected, coreRunnable()::containsKey, revised)
+        Automation.coreServersChanged(running, coreConfig() ?: Automation.defaults(), selected, coreRunnable()::containsKey, revised)
     /** What a core that the server [started] started holds of its servers [running] besides their configs ([Automation.coreRules]). */
     fun coreRules(started: String, running: Collection<String>) = Automation.coreRules(sources, routes, assignments, settings, started, running)
     /** What the geofiles of routing profile [id] are reduced to ([Automation.assetSelectors]). */
@@ -1100,3 +1134,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
     }
 }
+
+/** A provider's reserve group ([Catalog.providerGroup]): its subscription, its ordinary servers (the first is its automatic entry)
+ *  and its metered reserve servers, in the provider's order. */
+class ProviderGroup(val subscription: String, val primary: List<String>, val reserve: List<String>)

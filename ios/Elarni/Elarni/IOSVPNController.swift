@@ -202,7 +202,8 @@ final class IOSVPNController {
     try Task.checkCancellation()
     try session.startTunnel()
     updateStatus()
-    let deadline = Date().addingTimeInterval(30)
+    // A provider's reserve group connects once its core has a verdict (TunnelPlan.startSeconds).
+    let deadline = Date().addingTimeInterval(max(30, AutomationPolicy.startSeconds(plan: data) + 5))
     var started = active
     while true {
       try Task.checkCancellation()
@@ -409,7 +410,8 @@ final class IOSVPNController {
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "switch", "operationID": id,
       "envelope": ["payload": data.base64EncodedString(), "digest": digest.base64EncodedString()]])
     let response: [String: Any]
-    do { response = try await message(request, timeout: 20) }
+    // The provider bounds a switch (TunnelPlan.startSeconds) and then says whether the old core still runs.
+    do { response = try await message(request, timeout: AutomationPolicy.startSeconds(plan: data) + 5) }
     catch {
       if let session = manager?.connection as? NETunnelProviderSession,
          let cancel = try? JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "cancelSwitch", "operationID": id]) {

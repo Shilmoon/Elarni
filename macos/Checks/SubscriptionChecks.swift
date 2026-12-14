@@ -1206,6 +1206,7 @@ struct SubscriptionChecks {
         "plain approved subscription did not inherit same-origin approval for ?format=info")
     }
     passed += try await subscriptionNameChecks(fixture: url)
+    passed += try await providerReserveChecks(fixture: url)
     passed += try await refreshChecks(fixture: url)
     passed += try await transactionChecks(fixture: url)
     passed += try await selectionPublicationChecks()
@@ -2097,6 +2098,69 @@ struct SubscriptionChecks {
       (try Data(contentsOf: raceAssets.appendingPathComponent("\(reservedRev)/geosite.dat"))) == testOnly, "racing prepare did not publish reserved revision")
     print("PASS reclaim racing an in-flight prepare preserves the pending revision")
     return 6
+  }
+
+  static func providerReserveChecks(fixture: URL) async throws -> Int {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let secrets = MemorySecrets()
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw Failure(message: "reserve fixture store released") }
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    func mode(_ value: String) async throws {
+      let session = URLSession(configuration: .ephemeral)
+      defer { session.invalidateAndCancel() }
+      _ = try await session.data(from: fixture.appendingPathComponent("mode")
+        .appending(queryItems: [URLQueryItem(name: "value", value: value)]))
+    }
+    func refresh(_ id: String, explicitImport: Bool = false) async throws {
+      var result = try await store.refresh(id: id, explicitImport: explicitImport)
+      for _ in 0..<8 {
+        guard let challenge = result.warning?.challenge else { break }
+        result = try await store.refresh(id: id, challenge: challenge, explicitImport: explicitImport)
+      }
+      try expect(result.warning == nil, "the reserve feed's refresh was not approved")
+    }
+    func server(_ name: String) -> String {
+      let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+      return nodes.first { $0["name"] as? String == name }?["id"] as? String ?? "missing \(name)"
+    }
+    try await mode("reserve_first")
+    let id = try store.register(urlText: fixture.appendingPathComponent("feed").absoluteString + "?reserve=1")
+    try await refresh(id, explicitImport: true)
+    let auto = server("Auto"), nl = server("NL"), mobile = server("Mobile")
+    let first = store.providerGroup(nodeID: auto)
+    try expect(store.selectedNodeID() == auto && first?.subscriptionID == id && first?.primary == [auto, nl] &&
+      first?.reserve == [mobile], "the feed's reserve policy: \(String(describing: first))")
+    try expect(store.providerGroup(nodeID: nl) == nil && store.providerGroup(nodeID: mobile) == nil, "a group on another server")
+    // The provider names another entry: the selected old one follows it, and the servers keep their IDs.
+    try await mode("reserve_moved")
+    try await refresh(id)
+    let moved = store.providerGroup(nodeID: nl)
+    try expect(server("Auto") == auto && store.selectedNodeID() == nl && moved?.primary == [nl, auto] && moved?.reserve == [mobile] &&
+      store.providerGroup(nodeID: auto) == nil, "the selection did not follow the new entry: \(String(describing: moved))")
+    // A server the user picked stays picked.
+    try store.commitSelection(nodeID: auto)
+    try await mode("reserve_first")
+    try await refresh(id)
+    try expect(store.selectedNodeID() == auto && store.providerGroup(nodeID: auto)?.primary == [auto, nl], "the user's pick moved")
+    // A hidden member ends the group until it is shown again.
+    _ = try store.deleteNode(id: mobile)
+    try expect(store.providerGroup(nodeID: auto) == nil, "a group ran without its hidden reserve")
+    _ = try store.showNode(id: mobile)
+    try expect(store.providerGroup(nodeID: auto)?.reserve == [mobile], "a shown member did not restore the group")
+    // A feed without a policy ends it.
+    try await mode("three_servers")
+    try await refresh(id)
+    try expect(store.providerGroup(nodeID: auto) == nil && store.providerGroup(nodeID: server("First")) == nil,
+      "a feed without a policy kept a group")
+    try await mode("baseline")
+    print("PASS a provider's reserve policy is kept by server, its selected entry follows a new one, and hiding ends it")
+    return 1
   }
 
   static func subscriptionNameChecks(fixture: URL) async throws -> Int {

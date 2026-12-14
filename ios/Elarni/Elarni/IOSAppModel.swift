@@ -1371,7 +1371,7 @@ final class IOSAppModel {
   /// checks (`requireRecoveryPolicy`): the core's probes go through the server they check. The extension works while
   /// the app is closed, which recovery does not.
   private func coreFailover(nodeID: String, subscriptionID: String, automation: AutomationConfiguration,
-                            store: SubscriptionStore, edited: Bool,
+                            store: SubscriptionStore, edited: Bool, reserve: [String] = [],
                             settings: IOSTunnelSettings? = nil) -> TunnelFailover? {
     let effectiveSettings = settings ?? self.settings
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
@@ -1408,8 +1408,15 @@ final class IOSAppModel {
       if let reference = try? store.outboundRef(nodeID: nodeID), named.contains(reference) { kept = named }
     }
     let servers = AutomationPolicy.standIns(eligible, kept: kept, limit: TunnelFailover.maxServers)
-    return servers.isEmpty ? nil : TunnelFailover(servers: servers, targets: automation.targets.map(\.url),
-                                                  members: servers.map { members[$0] ?? .init(sameGeofiles: false) })
+    guard !servers.isEmpty else { return nil }
+    var failover = TunnelFailover(servers: servers, targets: automation.targets.map(\.url),
+                                  members: servers.map { members[$0] ?? .init(sameGeofiles: false) })
+    // A provider's reserve group names its metered servers, only while the core holds the whole group.
+    let group = automation.nodeIDs.filter { $0 != nodeID }.compactMap { try? store.outboundRef(nodeID: $0) }
+    if !reserve.isEmpty, group.count == automation.nodeIDs.count - 1, Set(group).isSubset(of: servers) {
+      failover.reserve = reserve.compactMap { try? store.outboundRef(nodeID: $0) }
+    }
+    return failover
   }
 
   /// `automation`: recovery's configuration the plan is for, when it is not the saved one yet. `edited`: the plan
@@ -1428,14 +1435,17 @@ final class IOSAppModel {
     _ = try compile(try store.outbound(nodeID: nodeID), routes: try store.routing.previewRoutes(subscriptionID: source),
                     preference: preference, port: effectiveSettings.socksPort, settings: effectiveSettings)
     let format = OutboundFormat(rawValue: try store.outboundFormat(secretRef: ref))
+    // A provider's reserve group runs the core's selector on its automatic entry while the user's recovery is off.
+    let core = AutomationConfiguration.core(automation ?? preferences.automation, group: store.providerGroup(nodeID: nodeID))
     let plan = TunnelPlan(schemaVersion: 1, secretRef: ref, socksPort: UInt16(effectiveSettings.socksPort), mtu: 1500,
       dnsServers: TunnelSettingsFactory.dnsServers(includedRoutes: effectiveSettings.includedRoutes, excludedRoutes: effectiveSettings.effectiveExcludedRoutes), controlledRoutes: [], staticHosts: [:],
       outboundFormat: format, fallbackAction: .proxy,
       routingRevision: routes?.name, routingDigest: routes?.digest, assetRevision: routes?.assetRevision,
       backend: .nativeTun2Proxy, settings: try effectiveSettings.runtime(nodePreference: preference),
       failover: format == .xrayProfile ? coreFailover(nodeID: nodeID, subscriptionID: source,
-                                                      automation: automation ?? preferences.automation, store: store,
-                                                      edited: edited || recoveryEdited, settings: effectiveSettings) : nil)
+                                                      automation: core.configuration, store: store,
+                                                      edited: edited || recoveryEdited, reserve: core.reserve,
+                                                      settings: effectiveSettings) : nil)
     try plan.validate()
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
     let data = try encoder.encode(plan)

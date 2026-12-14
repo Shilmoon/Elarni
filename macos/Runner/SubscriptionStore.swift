@@ -535,7 +535,7 @@ final class SubscriptionStore {
         previousTitle: old.lastSuccessfulFetch == nil ? nil : old.providerName,
         finalURL: fetched.finalURL, data: fetched.data, notices: imported.notices,
         merge: MergeInput(refused: imported.refused, skippedCount: imported.importSkippedCount,
-          skippedKinds: imported.importSkippedKinds, explicitImport: explicit))
+          skippedKinds: imported.importSkippedKinds, explicitImport: explicit, reserve: imported.reserve))
       replacement.record.preferredFormat = imported.newSourceURL == nil ? requestedFormat : "source"
       replacement.record.isLocal = old.isLocal
       newRefs = replacement.newSecretRefs
@@ -754,6 +754,11 @@ final class SubscriptionStore {
       catalog.subscriptions[index] = record
       catalog.publishedRevision = record.publishedRevision
       if removed { catalog.selectedNodeID = nil }
+      // A selected automatic entry follows the provider's new one, unless the user picked a server since the merge.
+      if !removed, candidate.selection?.action == .anchor, catalog.selectedNodeID == candidate.merge?.selected,
+         let first = candidate.selection?.candidates.first, record.nodes.contains(where: { $0.id == first }) {
+        catalog.selectedNodeID = first
+      }
       // The user's import selects its first tunnel server when nothing is selected (D-6).
       if catalog.selectedNodeID == nil, candidate.selection?.action == .select,
          let first = candidate.selection?.candidates.first,
@@ -955,6 +960,18 @@ final class SubscriptionStore {
   /// reads) and deriving from the already-loaded `outbound` only for legacy records saved before `probeKeys`.
   func pacingKeys(nodeID: String, outbound: [String: Any]) -> Set<String> {
     persistedPacingKeys(nodeID: nodeID) ?? probeKeys(outbound: outbound)
+  }
+
+  /// A provider's reserve group (docs/PROVIDERS.md) whose automatic entry is `nodeID`: its subscription's policy while
+  /// every member is still one of that subscription's shown Xray servers; nil for any other server, and once a member
+  /// was hidden or deleted.
+  func providerGroup(nodeID: String) -> (subscriptionID: String, primary: [String], reserve: [String])? {
+    for record in catalog.subscriptions {
+      guard let policy = record.reserve, policy.primary.first == nodeID else { continue }
+      let shown = Set(record.nodes.filter { $0.format == "xrayProfile" }.map(\.id))
+      return (policy.primary + policy.reserve).allSatisfy(shown.contains) ? (record.id, policy.primary, policy.reserve) : nil
+    }
+    return nil
   }
 
   /// The servers of `allowed`, in that order, that the core of `nodeID`'s tunnel can hold behind it, each as its own
@@ -1842,10 +1859,13 @@ final class SubscriptionStore {
         guard elsewhere.contains(id), let ref = try? outboundRef(nodeID: id) else { return false }
         return ((try? storedSecret(ref: ref)) ?? nil) != nil
       }
-      let request: [String: Any] = ["previous": previous, "imported": imported,
+      var request: [String: Any] = ["previous": previous, "imported": imported,
         "importSkipped": ["count": merge.skippedCount, "kinds": merge.skippedKinds],
         "automation": ["enabled": recovery.enabled, "nodeIDs": recovery.nodeIDs, "eligibleElsewhere": eligible],
         "explicitImport": merge.explicitImport, "now": now().timeIntervalSince1970]
+      // The feed's reserve policy, and the automatic entry of the last one.
+      if let reserve = merge.reserve { request["reserve"] = reserve }
+      if let anchor = old.reserve?.primary.first { request["previousAnchor"] = anchor }
       let reply = try MergeDecision.merge(request, selected: catalog.selectedNodeID)
       // Every server refused is a failed refresh, not an empty subscription (M-13).
       if reply.status == ELARNI_STATUS_COMPILE_ERROR {
@@ -1868,6 +1888,7 @@ final class SubscriptionStore {
       }
       decision = MergeDecision(selected: catalog.selectedNodeID)
       decision?.selectionAnswer = response["selection"] as? [String: Any]
+      decision?.reserveAnswer = response["reserve"] as? [String: [Int]]
     } else {
       guard old.nodes.count == parsed.count else { throw SubscriptionError.invalidState }
       for node in old.nodes { oldConfigurations[node.id] = try runtimeConfiguration(readSecret(ref: node.outboundRef)) }
@@ -1939,6 +1960,16 @@ final class SubscriptionStore {
         decision.positionIDs = positionIDs
         decision.selection = decision.selectionAnswer.flatMap(decision.selection(_:))
       }
+      // The provider's reserve policy, by server; each refresh replaces it, and a group choice keeps it.
+      let reserve = merge == nil ? old.reserve : decision?.reserveAnswer.flatMap { answer -> ProviderReserve? in
+        func ids(_ key: String) -> [String]? {
+          let places = answer[key] ?? []
+          let found = places.compactMap { positionIDs.indices.contains($0) ? positionIDs[$0] : nil }
+          return found.count == places.count && !found.isEmpty ? found : nil
+        }
+        guard let primary = ids("primary"), let reserve = ids("reserve") else { return nil }
+        return ProviderReserve(primary: primary, reserve: reserve)
+      }
       return (
         SubscriptionRecord(
           id: old.id,
@@ -1957,7 +1988,8 @@ final class SubscriptionStore {
           importedName: old.importedName,
           hiddenNodes: hiddenNodes.isEmpty ? nil : hiddenNodes,
           deviceSalt: old.deviceSalt,
-          notices: notices.isEmpty ? nil : notices
+          notices: notices.isEmpty ? nil : notices,
+          reserve: reserve
         ),
         refs,
         decision
@@ -2087,10 +2119,14 @@ final class SubscriptionStore {
     feed.fallbackURL = imported["fallbackURL"] as? String
     feed.notices = imported["notices"] as? [String] ?? []
     feed.provider = imported["provider"] as? [String: Any]
+    // Where each of the core's profiles goes in the merge's list: the accepted ones, then the refused ones.
+    var places: [(refused: Bool, index: Int)?] = []
     for profile in profiles {
+      places.append(nil)
       guard let format = profile["format"] as? String else { throw SubscriptionError.invalidFeed }
       if format == "telegram" {
         guard let url = profile["url"] as? String else { throw SubscriptionError.invalidFeed }
+        places[places.count - 1] = (false, feed.nodes.count)
         feed.nodes.append(ParsedNode(name: "Telegram proxy", protocolName: "MTProto", transport: "Telegram", security: "MTProto",
           outbound: try JSONSerialization.data(withJSONObject: ["url": url], options: [.sortedKeys]), format: format))
         continue
@@ -2104,6 +2140,7 @@ final class SubscriptionStore {
       catch {
         // Left out before the merge, so it never takes a stored server's ID (N-7); the merge counts it (M-13).
         feed.refusal = .incompatibleProfile("The profile contains an invalid or unsupported routing graph, dependency, or endpoint. The entire import was rejected.")
+        places[places.count - 1] = (true, feed.refused.count)
         feed.refused.append((config: config, name: name ?? "", kind: protocolName))
         continue
       }
@@ -2118,6 +2155,7 @@ final class SubscriptionStore {
       let security = quic ? "TLS" : (stream?["security"] as? String).flatMap(usableDisplayText) ?? (wireguard ? "encrypted" : "none")
       let encoded = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
       guard encoded.count <= Self.maxFeedBytes else { throw SubscriptionError.invalidFeed }
+      places[places.count - 1] = (false, feed.nodes.count)
       feed.nodes.append(ParsedNode(
         name: name ?? "\(displayProtocol) · \(transport) · \(security)",
         protocolName: displayProtocol,
@@ -2128,6 +2166,21 @@ final class SubscriptionStore {
         groups: try profileGroups(config),
         serverRouting: Self.hasServerRouting(config)
       ))
+    }
+    // The provider's reserve policy names the core's profiles; the merge reads its own list.
+    if let group = feed.provider?["reserve"] as? [String: Any] {
+      // Every name must land; one that does not ends the policy.
+      func mapped(_ key: String) -> [Int]? {
+        guard let indexes = group[key] as? [Int] else { return nil }
+        let found = indexes.compactMap { index -> Int? in
+          guard places.indices.contains(index), let place = places[index] else { return nil }
+          return place.refused ? feed.nodes.count + place.index : place.index
+        }
+        return found.count == indexes.count ? found : nil
+      }
+      if let primary = mapped("primary"), let reserve = mapped("reserve") {
+        feed.reserve = ["primary": primary, "reserve": reserve]
+      }
     }
     return feed
   }
@@ -2737,6 +2790,8 @@ final class MergeDecision {
   /// The ID each position of the feed got.
   fileprivate var positionIDs: [String] = []
   fileprivate var selectionAnswer: [String: Any]?
+  /// The merge's reserve policy, by positions in the feed.
+  fileprivate var reserveAnswer: [String: [Int]]?
   fileprivate(set) var selection: RefreshSelection?
   fileprivate var removedAtPublication: Bool?
 
@@ -2809,6 +2864,14 @@ private struct SubscriptionRecord: Codable {
   var deviceSalt: String? = nil
   /// The provider's message lines of the last refresh, such as the traffic left; each refresh replaces them.
   var notices: [String]? = nil
+  /// The provider's reserve policy (docs/PROVIDERS.md) by server ID; each refresh replaces it.
+  var reserve: ProviderReserve? = nil
+}
+
+/// A provider's reserve policy: its ordinary servers, the first being its automatic entry, and its metered reserve ones.
+struct ProviderReserve: Codable, Equatable {
+  let primary: [String]
+  let reserve: [String]
 }
 
 private struct SubscriptionNode: Codable {
@@ -2875,6 +2938,8 @@ struct ImportedFeed {
   var notices: [String] = []
   /// What the provider said beside its servers (importClientProfiles' `provider`), when the request sent headers.
   var provider: [String: Any]?
+  /// The provider's reserve policy by places in the merge's list (`nodes`, then `refused`).
+  var reserve: [String: [Int]]?
 }
 
 /// What a refresh's merge needs beside the servers.
@@ -2883,12 +2948,15 @@ struct MergeInput {
   var skippedCount = 0
   var skippedKinds: [String] = []
   var explicitImport = false
+  /// The feed's reserve policy (ImportedFeed.reserve).
+  var reserve: [String: [Int]]?
 }
 
 /// The shared merge's answer for the selection (D-5, D-6): `replace` when the refresh removed the selected server,
 /// with the servers to hand over to in order; `select` for an import into an empty selection.
 struct RefreshSelection {
-  enum Action: String { case keep, replace, select }
+  /// anchor: the provider named a new automatic entry for the selected one of its last reserve policy.
+  enum Action: String { case keep, replace, select, anchor }
   let action: Action
   let candidates: [String]
 }

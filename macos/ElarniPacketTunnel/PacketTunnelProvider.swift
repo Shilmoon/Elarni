@@ -781,13 +781,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     return try? JSONSerialization.data(withJSONObject: response)
   }
 
-  /// runSwitch within 15 s. Cancelled (by the bound or `cancelled`) before it committed, the old
+  /// runSwitch within the plan's start bound (TunnelPlan.startSeconds). Cancelled (by the bound or `cancelled`) before it committed, the old
   /// core keeps running; after, the switch ends in a protected failure.
   private func boundedSwitch(plan: TunnelPlan, digest: Data? = nil, generation: ProviderLifecycleGeneration, refreshOnly: Bool = false,
                              operationID: UUID? = nil, onDeadline: @escaping () -> Bool = { true },
                              cancelled: () -> Bool = { false }) async -> String {
     let deadline = Task { [weak self] in
-      do { try await Task.sleep(for: .seconds(15)) } catch { return }
+      do { try await Task.sleep(for: .seconds(plan.startSeconds)) } catch { return }
       guard let self, onDeadline() else { return }
       self.runtime.cancelStartup(generation)
     }
@@ -840,36 +840,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     do {
       // Resolve/compile while the old path can still carry DNS. Rollback uses
       // the retained configuration and never depends on new DNS or Keychain work.
-      var endpoint = try await ProviderLifecycleRuntime.runBlocking {
-        try self.secretStore.resolve(secretRef: plan.secretRef, attempt: attempt)
-      }
-      defer { endpoint.clear() }
-      var servers = try await resolvePerAppServers(plan, attempt: attempt)
-      defer { for ref in Array(servers.keys) { servers[ref]?.clear() } }
-      var credentials: InboundCredentials?
-      if plan.runtimeSettings.inboundAuthEnabled == true {
-        guard let reference = plan.runtimeSettings.inboundCredentialRef else {
-          throw TunnelPlanError.invalidBounds
-        }
-        var secret = try await ProviderLifecycleRuntime.runBlocking {
-          try self.secretStore.resolve(secretRef: reference, attempt: attempt)
-        }
-        defer { secret.clear() }
-        credentials = try InboundCredentials(data: secret.bytes)
-      } else {
-        // The bridge keeps the login it started with.
-        credentials = backendLock.withLock { sessionCredentials }
-        guard credentials != nil else { throw TunnelPlanError.invalidBounds }
-      }
-      defer { credentials?.clear() }
-      let candidate = try await xray.prepare(
-        plan: plan, endpoint: &endpoint, servers: servers, inboundCredentials: credentials, attempt: attempt
-      )
+      let candidate = try await prepareAgain(plan, attempt: attempt)
       try requireActive(generation)
       let settingsChanged = plan.dnsServers != oldPlan.dnsServers ||
         candidate.addresses.sorted() != oldCore.addresses.sorted()
       // The core keeps its connections; one that cannot be told restarts.
       if refreshOnly, told, plan.secretRef == oldPlan.secretRef, !settingsChanged {
+        guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
+        return "unchanged"
+      }
+      // A reserve group's member whose name has an address again comes back to the core, which keeps the server it
+      // runs on until that member passes its checks; a restart would drop a working reserve. Anything else that
+      // changed restarts as before.
+      if refreshOnly, told, plan.secretRef == oldPlan.secretRef, plan.dnsServers == oldPlan.dnsServers,
+         (try? await restoreMissing(plan: oldPlan, running: oldCore, next: candidate, onlyMissing: true)) == true {
+        try requireActive(generation)
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
         return "unchanged"
       }
@@ -962,6 +947,77 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
   }
 
+  /// `plan` prepared again for the core that runs it: its secrets read and its servers' addresses looked up now.
+  private func prepareAgain(_ plan: TunnelPlan, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+    var endpoint = try await ProviderLifecycleRuntime.runBlocking {
+      try self.secretStore.resolve(secretRef: plan.secretRef, attempt: attempt)
+    }
+    defer { endpoint.clear() }
+    var servers = try await resolvePerAppServers(plan, attempt: attempt)
+    defer { for ref in Array(servers.keys) { servers[ref]?.clear() } }
+    var credentials: InboundCredentials?
+    if plan.runtimeSettings.inboundAuthEnabled == true {
+      guard let reference = plan.runtimeSettings.inboundCredentialRef else {
+        throw TunnelPlanError.invalidBounds
+      }
+      var secret = try await ProviderLifecycleRuntime.runBlocking {
+        try self.secretStore.resolve(secretRef: reference, attempt: attempt)
+      }
+      defer { secret.clear() }
+      credentials = try InboundCredentials(data: secret.bytes)
+    } else {
+      // The bridge keeps the login it started with.
+      credentials = backendLock.withLock { sessionCredentials }
+      guard credentials != nil else { throw TunnelPlanError.invalidBounds }
+    }
+    defer { credentials?.clear() }
+    return try await xray.prepare(
+      plan: plan, endpoint: &endpoint, servers: servers, inboundCredentials: credentials, attempt: attempt
+    )
+  }
+
+  /// Gives the running core the members of its reserve group that have an address in `next`, the running plan
+  /// prepared again (PreparedFailover.restoring), with no restart: their addresses leave the tunnel first, and the
+  /// core checks each before it moves traffic there. With `onlyMissing`, only when nothing else in `next` changed.
+  /// False when none came back.
+  private func restoreMissing(plan: TunnelPlan, running: PreparedXray, next: PreparedXray, onlyMissing: Bool) async throws -> Bool {
+    func object(_ config: String) -> [String: Any]? {
+      (try? JSONSerialization.jsonObject(with: Data(config.utf8))) as? [String: Any]
+    }
+    guard let failover = running.failover, !failover.missing.isEmpty,
+          let ran = object(running.config), let coming = object(next.config),
+          let back = failover.restoring(running: ran, next: coming, nextFailover: next.failover),
+          back.same || !onlyMissing else { return false }
+    let addresses = Set(running.addresses).union(next.addresses).sorted()
+    if !Set(addresses).isSubset(of: running.addresses) {
+      try await apply(TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: addresses,
+                                                 keepDiscovery: protocolConfiguration.includeAllNetworks))
+    }
+    try await xray.restoreFailover(try back.outbounds.map { try JSONSerialization.data(withJSONObject: $0) })
+    let config = String(decoding: try JSONSerialization.data(withJSONObject: back.config, options: [.sortedKeys]), as: UTF8.self)
+    backendLock.withLock {
+      // Beside an adoption, which keeps this core and reorders its request.
+      guard let (current, core) = activeConfiguration, core.config == running.config else { return }
+      activeConfiguration = (current, PreparedXray(config: config, addresses: addresses, memoryLimitBytes: core.memoryLimitBytes,
+        failover: core.failover?.restored(back.tags), perAppTargetUnresolved: core.perAppTargetUnresolved))
+    }
+    DiagnosticLog.record("core_servers_restored", ["count": Int64(back.tags.count)])
+    return true
+  }
+
+  /// The running core asked again for its reserve group's names that had no address: whatever has one now comes back.
+  private func restoreMissing(generation: ProviderLifecycleGeneration, attempt: ProviderBoundaryAttempt) async {
+    let read = backendLock.withLock { (activeConfiguration, coreStops) }
+    guard lifecycle.state == .running(generation), let (plan, running) = read.0, running.failover?.missing.isEmpty == false,
+          let next = try? await prepareAgain(plan, attempt: attempt), !Task.isCancelled,
+          lifecycle.state == .running(generation), backendLock.withLock({ coreStops == read.1 }) else { return }
+    do {
+      _ = try await restoreMissing(plan: plan, running: running, next: next, onlyMissing: false)
+    } catch {
+      DiagnosticLog.record("core_servers_restore_failed")
+    }
+  }
+
   // Waits up to 30 s while idle; core notifications and wake() end the wait early (see ProviderMonitorWake).
   private func runMonitor(
     generation: ProviderLifecycleGeneration,
@@ -979,6 +1035,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 #endif
     ProviderMonitorWake.shared.reset()
     var delay = ProviderMonitorWake.pace
+    // The core's count of its requests for its missing members' names (ProviderFailoverStatus.resolve).
+    var resolveSeen: UInt64 = 0
     while !Task.isCancelled {
       await ProviderMonitorWake.shared.wait(seconds: delay)
       guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
@@ -1027,6 +1085,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           return true
         }
         if stalled { DiagnosticLog.record("core_stalled", ["failures": Int64(failures)]) }
+      }
+      // A reserve group's member whose name had no address: the core asks for its name again on a schedule, at once
+      // after a network change or a wake, and the member comes back without a restart once it has one.
+      if !backendLock.withLock({ sleeping }), let status = await xray.failover(), status.resolve != resolveSeen {
+        resolveSeen = status.resolve
+        if status.missing { await restoreMissing(generation: generation, attempt: attempt) }
+        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
       }
       // A core that changes servers by itself checks their transfers itself. What this loop found of the
       // server that was in use says nothing of the one the core is on once it has none left to move to:

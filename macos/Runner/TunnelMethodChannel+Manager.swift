@@ -534,8 +534,8 @@ extension TunnelMethodChannel {
     onMutated()
     do {
       responseData = try await withTaskCancellationHandler {
-        // The provider bounds a switch at 15 s and then says whether the old core still runs.
-        try await sendProviderMessage(request, session: session, timeout: 20)
+        // The provider bounds a switch (TunnelPlan.startSeconds) and then says whether the old core still runs.
+        try await sendProviderMessage(request, session: session, timeout: AutomationPolicy.startSeconds(plan: plan) + 5)
       } onCancel: {
         Task { @MainActor in try? session.sendProviderMessage(cancellation) { _ in } }
       }
@@ -762,7 +762,9 @@ extension TunnelMethodChannel {
   @MainActor
   func waitForConnected() async throws {
     let selected = try await loadManager()
-    for attempt in 0..<300 {
+    // A provider's reserve group connects once its core has a verdict: as long as the provider gives its start.
+    let plan = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    for attempt in 0..<Int(AutomationPolicy.startSeconds(plan: plan) / 0.05) {
       try Task.checkCancellation()
       if selected.connection.status == .connected { return }
       if attempt > 10 && [.disconnected, .invalid].contains(selected.connection.status) {
@@ -869,7 +871,7 @@ extension TunnelMethodChannel {
   /// check.
   /// `edited`: for recovery as the user is changing it, whose order is taken as given.
   func coreFailover(nodeID: String, routingRevision: RuntimeRoutingRevision?, store: SubscriptionStore,
-                    automation: AutomationConfiguration, edited: Bool,
+                    automation: AutomationConfiguration, edited: Bool, reserve: [String] = [],
                     settings overrideSettings: AppTunnelSettings? = nil) -> [String: Any]? {
     let effectiveSettings = overrideSettings ?? settingsStore.current
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
@@ -910,7 +912,13 @@ extension TunnelMethodChannel {
     }
     let servers = AutomationPolicy.standIns(eligible, kept: kept, limit: AutomationPolicy.coreServerLimit)
     guard !servers.isEmpty else { return nil }
-    return ["servers": servers, "targets": automation.targets.map(\.url), "members": servers.map { members[$0] ?? [:] }]
+    var failover: [String: Any] = ["servers": servers, "targets": automation.targets.map(\.url), "members": servers.map { members[$0] ?? [:] }]
+    // A provider's reserve group names its metered servers, only while the core holds the whole group.
+    let group = automation.nodeIDs.filter { $0 != nodeID }.compactMap { try? store.outboundRef(nodeID: $0) }
+    if !reserve.isEmpty, group.count == automation.nodeIDs.count - 1, Set(group).isSubset(of: servers) {
+      failover["reserve"] = reserve.compactMap { try? store.outboundRef(nodeID: $0) }
+    }
+    return failover
   }
 
   /// Recovery's configuration once the user picked `node` by hand: it becomes the primary, and the
@@ -959,9 +967,12 @@ extension TunnelMethodChannel {
     if baseSettings.xrayTunEnabled {
       plan["backend"] = "xrayTun"
     }
+    // A provider's reserve group runs the core's selector on its automatic entry while the user's recovery is off.
+    let core = AutomationConfiguration.core(automation ?? automationConfiguration,
+                                            group: store.providerGroup(nodeID: nodeID))
     if format == "xrayProfile", let failover = coreFailover(nodeID: nodeID, routingRevision: routingRevision, store: store,
-         automation: automation ?? automationConfiguration,
-         edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false,
+         automation: core.configuration,
+         edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false, reserve: core.reserve,
          settings: baseSettings) {
       plan["failover"] = failover
     }

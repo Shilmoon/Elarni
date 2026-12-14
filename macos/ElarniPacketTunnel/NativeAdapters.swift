@@ -151,14 +151,20 @@ private struct CompiledEndpoint: Sendable {
       guard let data = config.data(using: .utf8),
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
       else { throw NativeAdapterError.invalidResponse }
-      let result = try ElarniDomainCompiler.request("prepareConfig", payload: ["config": object,
-        "resolved": resolved, "unavailable": unavailable, "pin": pin, "pinHosts": pinHosts])
+      let compiled = failover.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+      var payload: [String: Any] = ["config": object, "resolved": resolved, "unavailable": unavailable, "pin": pin, "pinHosts": pinHosts]
+      // A provider's reserve group keeps its balancer while its entry's name has no address: the core starts on another.
+      if plan.failover?.reserve?.isEmpty == false, let compiled, let balancer = compiled["balancer"] as? String,
+         let members = compiled["members"] as? [[String: Any]] {
+        payload["failover"] = ["balancer": balancer, "members": members.compactMap { $0["tag"] as? String }]
+      }
+      let result = try ElarniDomainCompiler.request("prepareConfig", payload: payload)
       guard let config = result["config"] as? [String: Any] else { throw NativeAdapterError.invalidResponse }
       let rewritten = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
       let selector = plan.failover.flatMap { asked in
-        PreparedFailover(compiled: failover.flatMap { try? JSONSerialization.jsonObject(with: $0) }, config: config,
+        PreparedFailover(compiled: compiled, config: config,
           selected: plan.secretRef, backups: backups, candidates: candidates, order: asked.servers, targets: asked.targets,
-          transfers: ProviderTransferCheck.targets)
+          transfers: ProviderTransferCheck.targets, reserve: asked.reserve ?? [])
       }
       return (String(decoding: rewritten, as: UTF8.self), selector,
               PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable))
@@ -849,6 +855,14 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       let read = try Self.invokeObject(method: "readFailover", payload: [:])
       guard read["running"] as? Bool == true, let status = read["status"] as? [String: Any] else { return nil }
       return asked.status(status)
+    }
+  }
+
+  func restoreFailover(_ outbounds: [Data]) async throws {
+    guard lock.withLock({ running }) else { throw NativeAdapterError.notRunning }
+    let objects = try outbounds.map { try JSONSerialization.jsonObject(with: $0) }
+    _ = try await ProviderLifecycleRuntime.runBlocking {
+      try Self.invokeObject(method: "restoreFailover", payload: ["outbounds": objects])
     }
   }
 

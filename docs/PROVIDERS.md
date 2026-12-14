@@ -11,3 +11,91 @@ lines in the body. When a response carries `elarni://routing/` links, only those
 apply and `happ://` or `incy://` links are ignored, so one response can carry
 routing for Happ and for Elarni side by side. Some panels, such as 3x-ui, send
 their Happ routing to every client.
+
+## Reserve servers
+
+A provider can name a few ordinary servers and one or two reserve servers, such
+as metered mobile-network exits, that clients should use only when no ordinary
+server works. Older Elarni versions and other clients ignore the policy and
+show the same servers as before.
+
+### Where the policy goes
+
+Send the policy with the final subscription response, in one of two places:
+
+- one `Elarni-Reserve` HTTP header, or
+- one line `#elarni-reserve: <value>` in the body, plain or base64-encoded.
+
+A header wins over a body line, even when the header is invalid. Two headers or
+two lines count as no policy. Redirects, account pages and single pasted links
+never carry one.
+
+The value is the UTF-8 JSON object below, base64url-encoded without padding,
+at most 4096 encoded bytes:
+
+```json
+{"v":1,"primary":["Auto","NL","FI"],"reserve":["Mobile A","Mobile B"]}
+```
+
+- `v` is `1`. Any other version, an unknown field, a repeated key or trailing
+  data makes the whole policy count as absent.
+- `primary` lists one to three ordinary servers. The first is the automatic
+  entry. `reserve` lists one or two reserve servers.
+- Names are the exact server names in the same response, such as a link's
+  `#name`. Each must name exactly one server. A name may be up to 128 bytes, with
+  no control characters, and may appear only once in the policy. A server
+  without a name of its own, a Telegram proxy, or a reserve that shares an
+  address and port with an ordinary server makes the policy absent.
+
+To encode, for example in Python:
+
+```python
+import base64, json
+policy = {"v": 1, "primary": ["Auto", "NL", "FI"], "reserve": ["Mobile A", "Mobile B"]}
+data = json.dumps(policy, separators=(",", ":"), sort_keys=True).encode()
+print(base64.urlsafe_b64encode(data).rstrip(b"=").decode())
+```
+
+This prints the value that the libXray test `TestProviderReserveGuideRoundTrip`
+serves from a loopback feed and reads back:
+
+```text
+Elarni-Reserve: eyJwcmltYXJ5IjpbIkF1dG8iLCJOTCIsIkZJIl0sInJlc2VydmUiOlsiTW9iaWxlIEEiLCJNb2JpbGUgQiJdLCJ2IjoxfQ
+```
+
+When the policy changes, also change the response's `ETag` or `Last-Modified`.
+A `304 Not Modified` answer keeps the stored copy, including its old policy.
+
+### What clients do
+
+The policy takes effect when the user has selected the automatic entry and has
+not turned on their own connection recovery. A user's own recovery, even a
+fixed server, wins. Hiding or deleting any server of the group turns the policy
+off until the server is shown again. When a refresh names a
+new automatic entry and the old one is selected, the selection moves to the new
+one.
+
+- Elarni checks each server through itself with its own HTTPS pages, which must
+  answer `204` with a verified certificate and no redirect. Pages a provider or
+  user supplies are not used for the group.
+- Every ordinary server is tried before a reserve. Moving between ordinary and
+  reserve servers also needs a successful download check of a public file of at
+  least 128 KB.
+- On a reserve, Elarni checks one ordinary server at a time after 30 seconds,
+  1 minute and then every 3 minutes, and at once after a network change. It moves
+  back after two successful checks a few seconds apart and a download check.
+- Only new connections move. Connections already open on a reserve keep using
+  it until they close, so a long call or download can still consume reserve
+  traffic.
+- Checks of a reserve server, when Elarni tries it and while it is in use,
+  consume some of its data.
+- A server whose name does not resolve for now stays in the group. Elarni
+  starts on the next ordinary server, or on a reserve when no ordinary server's
+  name resolves, and looks the name up again after 30 seconds, 1 minute and
+  then every 3 minutes, and at once after a network change or wake. Once it
+  resolves, the server passes the same checks before Elarni moves back to it.
+- Connecting waits for the first verdict, up to 75 seconds. If no server passes
+  at connect time, the connection fails.
+
+The policy is a preference, not a quota: Elarni does not cap, meter or bill
+reserve traffic.
