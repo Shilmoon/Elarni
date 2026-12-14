@@ -26,8 +26,9 @@ import (
 //     settings and its name rules (NRPT) in the DNS Client service. A name under a name rule always
 //     goes this way: the rule, not P's servers, decides where Windows sends it.
 //   - With protected routes (Block traffic without VPN, Include all networks, Enforce routes) the
-//     guard also blocks the DNS Client service's encrypted connections outside the tunnel, so an
-//     encrypted network has no System DNS then; nothing is permitted through the guard for it.
+//     guard also blocks the DNS Client service's encrypted connections to them outside the tunnel,
+//     so an encrypted network whose servers all lie in them has no System DNS then; nothing is
+//     permitted through the guard for it.
 //
 // A name System DNS does not answer goes on to the profile's name servers in the core: no other
 // resolver, and never P's servers in plaintext when Windows would have encrypted.
@@ -37,7 +38,7 @@ import (
 // Why System DNS is unavailable on the Windows VPN; the app shows it (vpnReply.SystemDNS).
 const (
 	systemDNSNoNetwork          = "no_network"          // no physical default route, or no DNS servers on it
-	systemDNSEncryptedProtected = "encrypted_protected" // Windows encrypts P's DNS and the guard blocks it off the tunnel
+	systemDNSEncryptedProtected = "encrypted_protected" // Windows encrypts P's DNS and the guard blocks every server of it off the tunnel
 	systemDNSEncryptedNoNative  = "encrypted_no_native" // Windows encrypts P's DNS and has no DnsQueryRaw
 )
 
@@ -66,7 +67,9 @@ type windowsDNSFacts struct {
 	discovery bool
 	rules     []string // the namespaces of the name rules (NRPT)
 	native    bool     // DnsQueryRaw is there
-	protected bool     // the guard blocks every connection off the tunnel to the protected routes
+	// The protected routes: the guard blocks every connection off the tunnel to them.
+	protected []netip.Prefix
+	path      uint64 // the socket path's generation when the facts were read
 }
 
 // plaintext reports whether Windows itself would send P's DNS in plaintext: only when every
@@ -103,7 +106,7 @@ func (f windowsDNSFacts) route(name string) (windowsDNSRoute, string) {
 	if f.plaintext() && !nameRuleCovers(f.rules, name) {
 		return routeServers, ""
 	}
-	if f.protected {
+	if f.serversProtected() {
 		return routeNone, systemDNSEncryptedProtected
 	}
 	if !f.native {
@@ -112,9 +115,27 @@ func (f windowsDNSFacts) route(name string) (windowsDNSRoute, string) {
 	return routeNative, ""
 }
 
-// signature changes whenever a lookup would be asked differently.
+// serversProtected reports whether every one of P's servers lies in a protected route, so the guard
+// blocks the DNS Client service's connections to each of them.
+func (f windowsDNSFacts) serversProtected() bool {
+	if len(f.protected) == 0 {
+		return false
+	}
+	for _, server := range f.servers {
+		server = server.WithZone("")
+		if !slices.ContainsFunc(f.protected, func(prefix netip.Prefix) bool { return prefix.Contains(server) }) {
+			return false
+		}
+	}
+	return true
+}
+
+// signature changes with every fact read: another network (a new path generation, also on the same
+// adapter with the same servers) or another setting gets a resolver of its own, without the answers
+// the previous one keeps.
 func (f windowsDNSFacts) signature() string {
-	return fmt.Sprintf("%d|%v|%v|%v|%v|%v", f.index, f.servers, f.plaintext(), f.protected, f.native, f.rules)
+	return fmt.Sprintf("%d|%v|%v|%d|%v|%v|%v|%q|%v|%v|%d", f.index, f.servers, f.unread, f.policy, f.encryptedServers,
+		f.interfaceEncryption, f.discovery, f.rules, f.native, f.protected, f.path)
 }
 
 // nameRuleCovers reports whether a name rule may decide where Windows sends domain. It is wider
@@ -137,12 +158,13 @@ func nameRuleCovers(rules []string, domain string) bool {
 }
 
 // windowsSystemDNS keeps one System DNS resolver registered for the current facts. Nothing tells
-// the worker that P's DNS settings changed: a lookup reads them again when they are older than ttl,
-// and a change registers a new resolver, so the core drops what the replaced one still answers.
+// the worker that P's DNS settings changed: a question for P's servers in plaintext reads them again
+// first, one for Windows' own resolver when they are older than ttl, and a change registers a new
+// resolver, so the core drops what the replaced one still answers.
 type windowsSystemDNS struct {
 	read     func() windowsDNSFacts
 	native   func(ctx context.Context, query []byte, index uint32) ([]byte, error)
-	servers  func(servers []netip.Addr) (resolver features_dns.SystemResolver, closeResolver func(), err error)
+	servers  func(index uint32, servers []netip.Addr) (resolver features_dns.SystemResolver, closeResolver func(), err error)
 	register func(features_dns.SystemResolver) (remove func())
 	now      func() time.Time
 	ttl      time.Duration
@@ -184,7 +206,7 @@ func (s *windowsSystemDNS) replaceLocked(facts windowsDNSFacts) {
 	s.readAt = s.now()
 	next := &windowsDNSConfig{owner: s, facts: facts, signature: facts.signature()}
 	if facts.plaintext() && facts.index != 0 {
-		resolver, closeResolver, err := s.servers(facts.servers)
+		resolver, closeResolver, err := s.servers(facts.index, facts.servers)
 		if err == nil {
 			next.servers, next.closeServers = resolver, closeResolver
 		}
@@ -235,10 +257,18 @@ func (s *windowsSystemDNS) unavailable(maxAge time.Duration) string {
 }
 
 // Exchange asks for query as the facts this resolver was registered for say, unless they changed.
+// Plaintext goes only on facts read for this question: encryption turned on a moment ago, or another
+// network, replaces the resolver first.
 func (c *windowsDNSConfig) Exchange(ctx context.Context, query []byte) ([]byte, error) {
 	s := c.owner
+	name := queryName(query)
+	route, _ := c.facts.route(name)
+	maxAge := s.ttl
+	if route == routeServers {
+		maxAge = 0
+	}
 	s.mu.Lock()
-	s.refreshLocked(s.ttl)
+	s.refreshLocked(maxAge)
 	current, stopped := s.current, s.stopped
 	s.mu.Unlock()
 	if stopped {
@@ -247,11 +277,9 @@ func (c *windowsDNSConfig) Exchange(ctx context.Context, query []byte) ([]byte, 
 	if current != c {
 		return nil, errSystemDNSChanged
 	}
-	name := queryName(query)
 	if name == "" {
 		return nil, errSystemDNSUnavailable
 	}
-	route, _ := c.facts.route(name)
 	switch route {
 	case routeServers:
 		if c.servers == nil {

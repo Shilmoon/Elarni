@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -84,6 +85,79 @@ func TestInterfaceDNSPropertiesAreReadOnThisWindows(t *testing.T) {
 	}
 	if read == 0 {
 		t.Skip("no interface is up")
+	}
+}
+
+// A build with DoH and DoT server properties whose settings API cannot be found has not shown that P
+// has none: the network counts as encrypted. Below that build there are none to read.
+func TestAMissingInterfaceSettingsAPIIsNoRead(t *testing.T) {
+	below := windows.RtlGetVersion().BuildNumber < dnsInterfaceSettings3Build
+	for _, proc := range []**windows.LazyProc{&procGetInterfaceDnsSettings, &procFreeInterfaceDnsSettings} {
+		saved := *proc
+		*proc = iphlpapi.NewProc("ElarniNoSuchProcedure")
+		found, known := interfaceDNSProperties(windows.GUID{})
+		*proc = saved
+		if found || known != below {
+			t.Errorf("build %d without %s: found %v, read %v; want read only below build %d",
+				windows.RtlGetVersion().BuildNumber, saved.Name, found, known, dnsInterfaceSettings3Build)
+		}
+	}
+}
+
+// P's servers are asked on P alone: a more specific route to a server on another adapter does not
+// carry the question, so it never leaves by a network whose DNS settings were not read.
+func TestPhysicalServerSocketsStayOnTheNetwork(t *testing.T) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p, other uint32
+	for _, iface := range interfaces {
+		addresses, _ := iface.Addrs()
+		switch {
+		case iface.Flags&net.FlagLoopback != 0:
+			other = uint32(iface.Index)
+		case p == 0 && iface.Flags&net.FlagUp != 0 && len(addresses) > 0:
+			p = uint32(iface.Index)
+		}
+	}
+	if p == 0 || other == 0 {
+		t.Skip("no physical or loopback interface")
+	}
+	luid := func(index uint32) winipcfg.LUID {
+		value, err := winipcfg.LUIDFromIndex(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	saved := physicalNetwork.snapshot.Load()
+	t.Cleanup(func() {
+		physicalNetwork.snapshot.Store(saved)
+		physicalNetwork.dirty.Store(true)
+	})
+	physicalNetwork.dirty.Store(false)
+	physicalNetwork.snapshot.Store(&physicalNetworkSnapshot{captured: time.Now(), routes: []physicalRoute{
+		{prefix: netip.MustParsePrefix("0.0.0.0/0"), index: p, metric: 25, luid: luid(p)},
+		{prefix: netip.MustParsePrefix("192.0.2.0/24"), index: other, metric: 1, luid: luid(other)},
+	}})
+	for _, server := range []string{"192.0.2.7:53", "198.51.100.7:53"} {
+		conn, err := net.ListenPacket("udp4", "0.0.0.0:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := conn.(*net.UDPConn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := physicalServerControl(p)("udp", server, raw); err != nil {
+			t.Fatalf("%s: %v", server, err)
+		}
+		bound, ok := boundInterface(raw, false)
+		conn.Close()
+		if !ok || bound != p {
+			t.Errorf("a question to %s leaves by interface %d, not P (%d)", server, bound, p)
+		}
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/common/flightrecorder"
 	features_dns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
@@ -28,9 +29,9 @@ import (
 // Elarni: the Windows calls behind System DNS in the VPN worker (windows_system_dns.go): reading
 // the physical network's servers and Windows' encrypted DNS settings, and DnsQueryRaw.
 
-// newWindowsSystemDNS is System DNS for a tunnel; protected is whether the guard blocks every
-// connection off the tunnel to the protected routes.
-func newWindowsSystemDNS(protected bool) *windowsSystemDNS {
+// newWindowsSystemDNS is System DNS for a tunnel; protected are the routes the guard blocks every
+// connection to off the tunnel.
+func newWindowsSystemDNS(protected []netip.Prefix) *windowsSystemDNS {
 	return &windowsSystemDNS{
 		read:     func() windowsDNSFacts { return readWindowsDNSFacts(protected) },
 		native:   dnsQueryRaw,
@@ -42,14 +43,43 @@ func newWindowsSystemDNS(protected bool) *windowsSystemDNS {
 	}
 }
 
-// physicalServerResolver asks P's servers over the worker's sockets, bound to the physical
-// network as the tunnel's own sockets are; the guard lets them out.
-func physicalServerResolver(servers []netip.Addr) (features_dns.SystemResolver, func(), error) {
+// physicalServerResolver asks P's servers over the worker's sockets, bound to P; the guard lets
+// them out.
+func physicalServerResolver(index uint32, servers []netip.Addr) (features_dns.SystemResolver, func(), error) {
 	list := make([]string, len(servers))
 	for i, server := range servers {
 		list[i] = netip.AddrPortFrom(server, 53).String()
 	}
-	return libdns.NewServerSystemResolver(strings.Join(list, ","), physicalNetwork.bind)
+	return libdns.NewServerSystemResolver(strings.Join(list, ","), physicalServerControl(index))
+}
+
+// physicalServerControl binds a socket to one of P's servers to P, the interface index, whatever
+// route another adapter has to the server: the question leaves only by the network whose DNS
+// settings were read. A socket that cannot be bound there is not used. A loopback server (a local
+// resolver Windows sends P's DNS to) is asked unbound, as physicalNetwork.bind leaves it.
+func physicalServerControl(index uint32) func(network, address string, conn syscall.RawConn) error {
+	return func(_, address string, conn syscall.RawConn) error {
+		target, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return err
+		}
+		ip := target.Addr().Unmap()
+		if ip.IsLoopback() {
+			return nil
+		}
+		var socketError error
+		if err := conn.Control(func(fd uintptr) {
+			// IPV6_UNICAST_IF takes the index in host byte order, IP_UNICAST_IF in network byte order.
+			if ip.Is6() {
+				socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31, int(index))
+			} else {
+				socketError = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31, int(binary.NativeEndian.Uint32(binary.BigEndian.AppendUint32(nil, index))))
+			}
+		}); err != nil {
+			return err
+		}
+		return socketError
+	}
 }
 
 // Where Windows keeps its encrypted DNS settings; each was found on Windows 11 26200 by changing
@@ -62,8 +92,9 @@ const (
 	dnsZeroTrust         = dnsClientParameters + `\ZTDNS`
 )
 
-func readWindowsDNSFacts(protected bool) windowsDNSFacts {
-	facts := windowsDNSFacts{protected: protected, native: dnsQueryRawAvailable()}
+func readWindowsDNSFacts(protected []netip.Prefix) windowsDNSFacts {
+	// The generation first: a move while the rest is read leaves these facts on the older one.
+	facts := windowsDNSFacts{protected: protected, native: dnsQueryRawAvailable(), path: internet.PathGeneration()}
 	indexes := physicalNetwork.defaults()
 	facts.index = indexes[0]
 	if facts.index == 0 {
@@ -313,10 +344,13 @@ var (
 
 // interfaceDNSProperties reports DoH or DoT server properties on P (IPv4 and IPv6).
 func interfaceDNSProperties(guid windows.GUID) (bool, bool) {
-	if procGetInterfaceDnsSettings.Find() != nil || procFreeInterfaceDnsSettings.Find() != nil ||
-		windows.RtlGetVersion().BuildNumber < dnsInterfaceSettings3Build {
+	if windows.RtlGetVersion().BuildNumber < dnsInterfaceSettings3Build {
 		// No DoH or DoT server properties on this build; its encryption entries were read.
 		return false, true
+	}
+	if procGetInterfaceDnsSettings.Find() != nil || procFreeInterfaceDnsSettings.Find() != nil {
+		// The build has them, but they cannot be read here.
+		return false, false
 	}
 	for _, flags := range []uint64{0, dnsSettingIPv6} {
 		settings := &dnsInterfaceSettings3{version: dnsInterfaceSettingsVersion3, flags: flags}

@@ -1127,7 +1127,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	// System DNS asks for the names the profile lists for it on the physical network, as long as
 	// the tunnel runs (windows_system_dns.go).
-	systemDNS := newWindowsSystemDNS(len(protected) > 0)
+	systemDNS := newWindowsSystemDNS(protected)
 	defer systemDNS.start()()
 	fallback := fallbackRoutes(tunnelRoutes, request.RoutePolicy != nil && request.RoutePolicy.BlockWithoutVPN)
 	// Taken before the routes are placed, so the app gets a warning about them with the tunnel's first lines.
