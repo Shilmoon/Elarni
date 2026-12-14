@@ -40,17 +40,12 @@ func readReservePolicy(value string) *reservePolicy {
 		return nil
 	}
 	data, err := base64.RawURLEncoding.Strict().DecodeString(value)
-	if err != nil || !utf8.Valid(data) || !uniqueKeys(data) {
+	if err != nil || !utf8.Valid(data) || !validReserveKeys(data) {
 		return nil
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
 	var policy reservePolicy
-	if decoder.Decode(&policy) != nil || decoder.More() || policy.V == nil || *policy.V != 1 ||
+	if json.Unmarshal(data, &policy) != nil || policy.V == nil || *policy.V != 1 ||
 		len(policy.Primary) < 1 || len(policy.Primary) > 3 || len(policy.Reserve) < 1 || len(policy.Reserve) > 2 {
-		return nil
-	}
-	if _, err := decoder.Token(); err == nil {
 		return nil
 	}
 	seen := map[string]bool{}
@@ -63,8 +58,9 @@ func readReservePolicy(value string) *reservePolicy {
 	return &policy
 }
 
-// uniqueKeys reports a JSON object whose top-level keys are each given once: the policy has one meaning.
-func uniqueKeys(data []byte) bool {
+// Check exact keys before decoding into a struct. The JSON decoder otherwise accepts
+// case variants and lets a later field replace the previously decoded server list.
+func validReserveKeys(data []byte) bool {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return false
@@ -76,7 +72,12 @@ func uniqueKeys(data []byte) bool {
 		if err != nil || !isKey || keys[key] {
 			return false
 		}
-		keys[key] = true
+		switch key {
+		case "v", "primary", "reserve":
+			keys[key] = true
+		default:
+			return false
+		}
 		var skip json.RawMessage
 		if decoder.Decode(&skip) != nil {
 			return false
