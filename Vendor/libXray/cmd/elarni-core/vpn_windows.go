@@ -65,6 +65,8 @@ type vpnRequest struct {
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
 	// The servers the core changes between by itself (failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover"`
+	// A reload's: the failover status's restoreToken its missing servers were looked up under.
+	RestoreToken string `json:"restoreToken,omitempty"`
 }
 type vpnHandshake struct {
 	Version           int                       `json:"version"`
@@ -83,6 +85,7 @@ type vpnHandshake struct {
 	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
 	Failover          *xray.FailoverSpec        `json:"failover,omitempty"`
+	RestoreToken      string                    `json:"restoreToken,omitempty"`
 }
 
 type vpnReply struct {
@@ -294,6 +297,9 @@ var (
 	// 30 s core start, fallback routes, DNS protection) while staying below Dart's
 	// 120 s runVPN timeout (15 s write + 95 s reply = 110 s, matching Linux).
 	vpnStartWait = 95 * time.Second
+	// A start with a reserve policy also waits for the selector's first verdict
+	// (xray.FailoverVerdictBudget) after the 30 s core start: 15 s + 102 s stays below 120 s.
+	vpnPolicyStartWait = 102 * time.Second
 )
 
 // sendVPNStart writes a start and the geofiles that follow it, then waits for the child's answer.
@@ -330,10 +336,14 @@ func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshak
 		}
 		return vpnReply{}, false, errors.New("vpn_timeout")
 	}
+	wait := vpnStartWait
+	if handshake.Failover != nil && len(handshake.Failover.Reserve) != 0 {
+		wait = vpnPolicyStartWait
+	}
 	select {
 	case reply, ok := <-replies:
 		return reply, ok, nil
-	case <-awakeAfter(vpnStartWait):
+	case <-awakeAfter(wait):
 		return vpnReply{}, false, errors.New("vpn_timeout")
 	}
 }
@@ -343,7 +353,8 @@ func sendVPNStart(pipe io.Writer, replies <-chan vpnReply, handshake vpnHandshak
 func (request vpnRequest) handshake(action string) vpnHandshake {
 	return vpnHandshake{Version: 1, Action: action, Config: request.Config, AssetRevision: request.AssetRevision, MemoryLimitMB: request.MemoryLimitMB,
 		LogLevel: request.LogLevel, StreamMetrics: request.StreamMetrics, TCPMaxConnections: request.TCPMaxConnections, UDPMaxConnections: request.UDPMaxConnections,
-		RoutePolicy: request.RoutePolicy, RecordDiagnostics: request.RecordDiagnostics, Failover: request.Failover}
+		RoutePolicy: request.RoutePolicy, RecordDiagnostics: request.RecordDiagnostics, Failover: request.Failover,
+		RestoreToken: request.RestoreToken}
 }
 
 // reloadVPN hands the running tunnel another configuration. vpn_reload_restart says the tunnel
@@ -959,7 +970,7 @@ func tunnelInterface(guid *windows.GUID) (*winipcfg.MibIfRow2, error) {
 // tunnel was started with must be the same: its adapter, routes and limits stay as they are.
 func reloadVPNTunnel(running *vpnCommand, next vpnCommand, adapter string) error {
 	strip := func(handshake *vpnHandshake) {
-		handshake.Action, handshake.Config, handshake.Assets, handshake.ReuseAssets = "", "", nil, false
+		handshake.Action, handshake.Config, handshake.Assets, handshake.ReuseAssets, handshake.RestoreToken = "", "", nil, false, ""
 	}
 	if !sameSession(running.vpnHandshake, next.vpnHandshake, strip) {
 		return xray.ErrRestartNeeded
@@ -968,7 +979,7 @@ func reloadVPNTunnel(running *vpnCommand, next vpnCommand, adapter string) error
 	if err != nil {
 		return err
 	}
-	if err := xray.ReloadRouting(string(config)); err != nil {
+	if err := xray.ReloadRoutingRestoring(string(config), next.RestoreToken); err != nil {
 		return err
 	}
 	running.Config = next.Config

@@ -235,8 +235,10 @@ func TestLocalProxyCoreTakesRestoresOnly(t *testing.T) {
 	go func() {
 		done <- serve(input, child, func(raw string) response {
 			if strings.Contains(raw, "restoreFailover") {
-				restored <- raw
-				return response{text: `{"success":true}`}
+				// The production dispatch takes it to the core, which has no selector here.
+				result := dispatch(raw)
+				restored <- result.text
+				return result
 			}
 			return response{text: `{"success":true}`, run: true}
 		}, func() error { return nil }, func() bool { return true }, nil)
@@ -246,9 +248,12 @@ func TestLocalProxyCoreTakesRestoresOnly(t *testing.T) {
 	if line, err := reader.ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
 		t.Fatal("missing readiness response")
 	}
-	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"restoreFailover","payload":{"outbounds":[]}}`+"\n")
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"restoreFailover","payload":{"restoreToken":"t","outbounds":[]}}`+"\n")
 	select {
-	case <-restored:
+	case text := <-restored:
+		if text != `{"success":false,"error":"failover_restore_failed"}` {
+			t.Fatalf("the restore did not reach the core: %s", text)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the restore was not taken")
 	}

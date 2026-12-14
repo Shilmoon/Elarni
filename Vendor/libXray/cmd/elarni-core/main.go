@@ -107,6 +107,9 @@ func dispatch(raw string) (result response) {
 		}
 	case libxray.LibXrayMethodPing:
 		code = "ping_failed"
+	case libxray.LibXrayMethodRestoreFailover:
+		// A running local proxy core's restore (serve); its outcome shows in the failover status.
+		code = "failover_restore_failed"
 	default:
 		return
 	}

@@ -52,7 +52,19 @@ type vpnRequest struct {
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
 	// The servers the core changes between by itself (failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+	// A reload's: the failover status's restoreToken its missing servers were looked up under.
+	RestoreToken string `json:"restoreToken,omitempty"`
 }
+
+// linuxWorkerStartWait bounds a worker's start, and linuxWorkerPolicyStartWait one with a reserve
+// policy, which also waits for the selector's first verdict (xray.FailoverVerdictBudget) after
+// the core's 30 s start; both stay below linuxStartWait, which the broker waits for the supervisor.
+const (
+	linuxWorkerStartWait       = 40 * time.Second
+	linuxWorkerPolicyStartWait = 100 * time.Second
+	linuxStartWait             = 110 * time.Second
+)
+
 type linuxCommand struct {
 	// start, stop and reload come from the broker; pause goes only from the supervisor to its
 	// worker, whose firewall keeper then stops, before the supervisor removes the firewall.
@@ -472,7 +484,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 	linuxBroker.Unlock()
 	// The last tunnel's selector went with it.
 	relayFailover(nil)
-	reply, err := child.request(linuxCommand{Action: "start", Request: request, assets: assets}, 110*time.Second)
+	reply, err := child.request(linuxCommand{Action: "start", Request: request, assets: assets}, linuxStartWait)
 	if err != nil {
 		// A supervisor that answered failed only this tunnel and waits for the next connect.
 		if reply.Error != "" && platformRunning() {
@@ -1013,8 +1025,12 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 				} else {
 					starting = true
 					started := make(chan error, 1)
+					wait := linuxWorkerStartWait
+					if command.Request.Failover != nil && len(command.Request.Failover.Reserve) != 0 {
+						wait = linuxWorkerPolicyStartWait
+					}
 					go func(child *linuxChild, command linuxCommand) {
-						_, err := child.request(command, 40*time.Second)
+						_, err := child.request(command, wait)
 						started <- err
 					}(worker, command)
 					select {
@@ -1068,7 +1084,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 // reloadLinuxTunnel gives the running tunnel the next configuration's routing. Everything else the
 // tunnel was started with must be the same: its network, routes and limits stay as they are.
 func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) error {
-	strip := func(request *vpnRequest) { request.Config, request.ReuseSession = "", false }
+	strip := func(request *vpnRequest) { request.Config, request.ReuseSession, request.RestoreToken = "", false, "" }
 	if next.Network != running.Network || !sameSession(running.Request, next.Request, strip) {
 		return xray.ErrRestartNeeded
 	}
@@ -1076,7 +1092,7 @@ func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) error {
 	if err != nil {
 		return err
 	}
-	if err := xray.ReloadRouting(string(config)); err != nil {
+	if err := xray.ReloadRoutingRestoring(string(config), next.Request.RestoreToken); err != nil {
 		return err
 	}
 	running.Request.Config = next.Request.Config
