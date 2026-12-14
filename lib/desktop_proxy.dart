@@ -138,6 +138,9 @@ final class DesktopProxy {
   // core's last status of it: null until its first, and with no failover.
   Map<String, String> _coreNodes = const {};
   CatalogMap? _coreStatus;
+  // Why System DNS cannot ask the network on the running tunnel, as its
+  // Windows VPN worker last said: null while it can, and with no tunnel.
+  String? _systemDnsUnavailable;
   // The servers that tunnel was started with: the one selected then and the
   // backups behind it. The selection follows the core to a backup, and the
   // tunnel is still the one of the server it started with.
@@ -295,7 +298,7 @@ final class DesktopProxy {
   int _manualProbeGeneration = 0;
   int _interruptingProbes = 0;
   String? _coreVersion;
-  ({Object? enabled, int at})? _vpnService;
+  ({Object? enabled, bool supported, int at})? _vpnService;
   Timer? _timer, _initRetry;
   // Why the last load failed, until one succeeds: its error code, and the
   // revision of a stored catalog that decrypted but was not one ('' else).
@@ -1062,6 +1065,8 @@ final class DesktopProxy {
         'sniffingEnabled': settings.sniffingEnabled,
         'useDnsFromJson': settings.useDNSFromJSON,
         'profileDnsMode': settings.profileDNSMode,
+        if (settings.profileDNSMode == 'custom' && settings.customDNS != null)
+          'customDns': settings.customDNS,
         'perAppMode': settings.perAppMode,
         'perAppProcesses': settings.perAppProcesses,
         'perAppTargets': catalog.perAppTargets(settings),

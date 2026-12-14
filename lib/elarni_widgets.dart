@@ -2,38 +2,44 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'elarni_palette.dart';
 import 'tunnel_channel.dart';
 import 'strings.dart';
 
+export 'elarni_palette.dart';
+
 ThemeData elarniTheme({
   required Brightness brightness,
-  required Color accent,
+  required PaletteAccent accent,
   required bool windows,
   bool linux = false,
 }) {
   final dark = brightness == Brightness.dark;
-  final surface = dark ? const Color(0xff202124) : Colors.white;
-  final secondary = dark ? const Color(0xffaeb3bf) : const Color(0xff626a7c);
-  final border = dark ? const Color(0xff3b3e45) : const Color(0xffdfe2e9);
+  final surface = ElarniPalette.page.of(brightness);
+  final secondary = ElarniPalette.secondary.of(brightness);
+  final border = ElarniPalette.border.of(brightness);
   final scheme =
       ColorScheme.fromSeed(
-        seedColor: accent,
+        seedColor: accent.light,
         brightness: brightness,
         surface: surface,
       ).copyWith(
-        primary: dark ? Color.lerp(accent, Colors.white, .45)! : accent,
-        onPrimary: dark ? const Color(0xff10151d) : Colors.white,
-        onSurface: dark ? const Color(0xfff3f4f7) : const Color(0xff111827),
+        primary: accent.tint(brightness),
+        onPrimary: ElarniPalette.onTint.of(brightness),
+        onSurface: ElarniPalette.text.of(brightness),
         onSurfaceVariant: secondary,
         outline: border,
         outlineVariant: border,
-        surfaceContainerLow: dark
-            ? const Color(0xff25272c)
-            : const Color(0xfff6f7f9),
-        surfaceContainerHighest: dark
-            ? const Color(0xff34373e)
-            : const Color(0xffe8eaf0),
+        surfaceContainerLow: ElarniPalette.raised.of(brightness),
+        surfaceContainerHighest: ElarniPalette.field.of(brightness),
+        error: ElarniPalette.danger.of(brightness),
+        onError: ElarniPalette.dangerBackground.of(brightness),
+        errorContainer: ElarniPalette.dangerBackground.of(brightness),
+        onErrorContainer: ElarniPalette.danger.of(brightness),
       );
+  final disabled = scheme.onSurface.withValues(
+    alpha: ElarniPalette.disabledOpacity,
+  );
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(8));
   OutlineInputBorder fieldBorder(Color color, [double width = 1]) =>
       OutlineInputBorder(
@@ -54,6 +60,10 @@ ThemeData elarniTheme({
         : '.AppleSystemUIFont',
     colorScheme: scheme,
     scaffoldBackgroundColor: surface,
+    disabledColor: disabled,
+    // Action icons are grey, as IconButton draws them: PopupMenuButton and
+    // plain icons would take Flutter's black otherwise.
+    iconTheme: IconThemeData(color: secondary),
     visualDensity: VisualDensity.standard,
   );
   final titleLarge = base.textTheme.titleLarge?.copyWith(
@@ -124,14 +134,14 @@ ThemeData elarniTheme({
     iconButtonTheme: IconButtonThemeData(
       style: IconButton.styleFrom(
         foregroundColor: scheme.onSurfaceVariant,
-        disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
+        disabledForegroundColor: disabled,
         minimumSize: const Size(40, 40),
         iconSize: 21,
         shape: shape,
       ).copyWith(
         iconColor: WidgetStateProperty.resolveWith(
           (states) => states.contains(WidgetState.disabled)
-              ? scheme.onSurface.withValues(alpha: 0.38)
+              ? disabled
               : scheme.onSurfaceVariant,
         ),
       ),
@@ -148,7 +158,7 @@ ThemeData elarniTheme({
       border: fieldBorder(border),
       enabledBorder: fieldBorder(border),
       disabledBorder: fieldBorder(border),
-      focusedBorder: fieldBorder(accent, 2),
+      focusedBorder: fieldBorder(scheme.primary, 2),
       errorBorder: fieldBorder(scheme.error),
       focusedErrorBorder: fieldBorder(scheme.error, 2),
     ),
@@ -169,7 +179,10 @@ ThemeData elarniTheme({
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
       titleTextStyle: titleLarge,
-      constraints: const BoxConstraints(minWidth: 280, maxWidth: 480),
+      constraints: const BoxConstraints(
+        minWidth: 280,
+        maxWidth: elarniDialogMaxWidth,
+      ),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
     menuTheme: MenuThemeData(
@@ -184,6 +197,7 @@ ThemeData elarniTheme({
       ),
     ),
     popupMenuTheme: PopupMenuThemeData(
+      iconColor: secondary,
       color: surface,
       surfaceTintColor: Colors.transparent,
       elevation: 2,
@@ -193,7 +207,7 @@ ThemeData elarniTheme({
       ),
     ),
     progressIndicatorTheme: ProgressIndicatorThemeData(
-      color: dark ? const Color(0xff70c4bd) : const Color(0xff58aaa5),
+      color: scheme.primary,
       linearTrackColor: scheme.surfaceContainerHighest,
       borderRadius: BorderRadius.circular(8),
     ),
@@ -206,7 +220,9 @@ ThemeData elarniTheme({
         border: Border.all(color: scheme.outlineVariant),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? .35 : .12),
+            color: ElarniPalette.shadow
+                .of(brightness)
+                .withValues(alpha: dark ? .35 : .12),
             blurRadius: 12,
             offset: const Offset(0, 4),
           ),
@@ -256,6 +272,12 @@ const elarniMonoStyle = TextStyle(
 
 /// Vertical gap between a field or selector label and its control.
 const double elarniFieldLabelGap = 4;
+
+/// The widest a desktop page's list grows, centred in a wider pane.
+const double elarniPageMaxWidth = 920;
+
+/// The widest a dialog grows for its text.
+const double elarniDialogMaxWidth = 480;
 
 /// Shared label text style above desktop fields and selectors: 13, onSurfaceVariant.
 TextStyle elarniFieldLabelStyle(BuildContext context) => TextStyle(
@@ -340,6 +362,7 @@ class ElarniSelect<T> extends StatefulWidget {
     this.hint,
     this.selectedChild,
     this.isExpanded = false,
+    this.borderColor,
     super.key,
   });
 
@@ -355,6 +378,10 @@ class ElarniSelect<T> extends StatefulWidget {
   /// Shown in the closed control in place of the chosen item's child.
   final Widget? selectedChild;
   final bool isExpanded;
+
+  /// The closed control's border in place of the outline colour, such as
+  /// for a value that is not saved yet.
+  final Color? borderColor;
 
   @override
   State<ElarniSelect<T>> createState() => _ElarniSelectState<T>();
@@ -434,7 +461,9 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
             surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
             elevation: const WidgetStatePropertyAll(2),
             shadowColor: WidgetStatePropertyAll(
-              Colors.black.withValues(alpha: .3),
+              ElarniPalette.shadow
+                  .of(Theme.of(context).brightness)
+                  .withValues(alpha: .3),
             ),
             side: WidgetStatePropertyAll(BorderSide(color: scheme.outline)),
             shape: WidgetStatePropertyAll(
@@ -531,7 +560,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                   textStyle: textStyle,
                   foregroundColor: scheme.onSurface,
                   backgroundColor: scheme.surfaceContainerLow,
-                  side: BorderSide(color: scheme.outline),
+                  side: BorderSide(color: widget.borderColor ?? scheme.outline),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(8),
                   ),
@@ -774,6 +803,8 @@ class ElarniImportButton extends StatelessWidget {
   Widget build(BuildContext context) => MenuAnchor(
     menuChildren: [
       for (final source in [
+        ('url', l10n.enterSubscriptionUrl, CupertinoIcons.link),
+        ('server', l10n.newServer, CupertinoIcons.add),
         ('file', l10n.importFromFile, CupertinoIcons.doc),
         (
           'clipboard',
@@ -797,6 +828,99 @@ class ElarniImportButton extends StatelessWidget {
           : () => controller.isOpen ? controller.close() : controller.open(),
       icon: const Icon(CupertinoIcons.square_arrow_down, size: 18),
       label: Text(importing ? l10n.importingEllipsis : l10n.importAction),
+    ),
+  );
+}
+
+/// Enter subscription URL: one link the user types or pastes, added only by
+/// Add. [onSubmit] adds it and gives the error to show under the field, which
+/// keeps the draft, or null once the dialog may close. The dialog never reads
+/// or writes the clipboard, and it clears the link when it closes.
+class SubscriptionUrlDialog extends StatefulWidget {
+  const SubscriptionUrlDialog({required this.onSubmit, super.key});
+
+  final Future<String?> Function(String url) onSubmit;
+
+  @override
+  State<SubscriptionUrlDialog> createState() => _SubscriptionUrlDialogState();
+}
+
+class _SubscriptionUrlDialogState extends State<SubscriptionUrlDialog> {
+  final _link = TextEditingController();
+  String? _error;
+  // One add at a time; the dialog stays open until it answers.
+  bool _pending = false;
+
+  @override
+  void dispose() {
+    _link
+      ..clear()
+      ..dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final url = _link.text.trim();
+    if (_pending || url.isEmpty) return;
+    setState(() {
+      _pending = true;
+      _error = null;
+    });
+    final error = await widget.onSubmit(url);
+    if (!mounted) return;
+    if (error == null) {
+      Navigator.pop(context);
+      return;
+    }
+    setState(() {
+      _pending = false;
+      _error = error;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_pending,
+    child: AlertDialog(
+      title: Text(l10n.enterSubscriptionUrl),
+      content: SizedBox(
+        width: 440,
+        child: TextField(
+          key: const Key('subscription-url-field'),
+          controller: _link,
+          autofocus: true,
+          readOnly: _pending,
+          keyboardType: TextInputType.url,
+          textInputAction: TextInputAction.done,
+          autocorrect: false,
+          enableSuggestions: false,
+          smartDashesType: SmartDashesType.disabled,
+          smartQuotesType: SmartQuotesType.disabled,
+          onChanged: (_) => setState(() => _error = null),
+          onSubmitted: (_) => _submit(),
+          decoration: InputDecoration(
+            labelText: l10n.subscriptionUrlLabel,
+            helperText: l10n.enterSubscriptionLink,
+            helperMaxLines: 2,
+            errorText: _error,
+            errorMaxLines: 4,
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('subscription-url-cancel'),
+          onPressed: _pending ? null : () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+        FilledButton(
+          key: const Key('subscription-url-add'),
+          onPressed: _pending || _link.text.trim().isEmpty ? null : _submit,
+          child: Text(
+            _pending ? l10n.importingEllipsis : l10n.addSubscriptionAction,
+          ),
+        ),
+      ],
     ),
   );
 }
@@ -878,6 +1002,7 @@ class ElarniSwitchTile extends StatelessWidget {
     required this.onChanged,
     this.subtitle,
     this.contentPadding,
+    this.tag,
     super.key,
   });
   final Widget title;
@@ -886,10 +1011,23 @@ class ElarniSwitchTile extends StatelessWidget {
   final bool value;
   final ValueChanged<bool>? onChanged;
 
+  /// Shown after the title, such as that the value is not saved; the
+  /// switch is still named by the title alone.
+  final Widget? tag;
+
   @override
   Widget build(BuildContext context) => ListTile(
     contentPadding: contentPadding,
-    title: title,
+    title: switch (tag) {
+      null => title,
+      final tag => Row(
+        children: [
+          Flexible(child: title),
+          const SizedBox(width: 7),
+          tag,
+        ],
+      ),
+    },
     subtitle: subtitle,
     onTap: onChanged == null ? null : () => onChanged!(!value),
     trailing: Semantics(
@@ -1593,21 +1731,13 @@ enum StatusTone { good, warning, bad }
 /// The text and background colours of a state shown in colour: the latency
 /// badge's green, amber and red.
 (Color, Color) statusToneColors(BuildContext context, StatusTone tone) {
-  final dark = Theme.of(context).brightness == Brightness.dark;
-  return switch (tone) {
-    StatusTone.good =>
-      dark
-          ? (const Color(0xff86efac), const Color(0xff173b29))
-          : (const Color(0xff166534), const Color(0xffdcfce7)),
-    StatusTone.warning =>
-      dark
-          ? (const Color(0xfffde047), const Color(0xff453810))
-          : (const Color(0xff854d0e), const Color(0xfffef9c3)),
-    StatusTone.bad =>
-      dark
-          ? (const Color(0xfffca5a5), const Color(0xff492326))
-          : (const Color(0xff991b1b), const Color(0xfffee2e2)),
+  final brightness = Theme.of(context).brightness;
+  final (foreground, background) = switch (tone) {
+    StatusTone.good => (ElarniPalette.good, ElarniPalette.goodBackground),
+    StatusTone.warning => (ElarniPalette.warning, ElarniPalette.warningBackground),
+    StatusTone.bad => (ElarniPalette.danger, ElarniPalette.dangerBackground),
   };
+  return (foreground.of(brightness), background.of(brightness));
 }
 
 /// A state in a few words, with a dot in its colour.
@@ -1654,13 +1784,15 @@ class StatusPill extends StatelessWidget {
 }
 
 /// One thing the subscription details have to say, with its icon: amber for
-/// a [warning], tinted with the accent otherwise.
+/// a [warning], tinted with the accent otherwise, and the one [action] it
+/// offers.
 class DetailNotice extends StatelessWidget {
   const DetailNotice({
     required this.icon,
     required this.title,
     this.body,
     this.warning = false,
+    this.action,
     super.key,
   });
 
@@ -1668,6 +1800,7 @@ class DetailNotice extends StatelessWidget {
   final String title;
   final String? body;
   final bool warning;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
@@ -1711,6 +1844,10 @@ class DetailNotice extends StatelessWidget {
                         color: scheme.onSurfaceVariant,
                       ),
                     ),
+                  ],
+                  if (action case final action?) ...[
+                    const SizedBox(height: 8),
+                    action,
                   ],
                 ],
               ),

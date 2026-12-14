@@ -132,6 +132,8 @@ func bindPhysicalRoutes() error {
 			return s.dns.Dial(ctx, network, address)
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
+		// The physical bootstrap dialer always uses port 53 and is never System DNS, which
+		// follows Windows' encrypted DNS settings (windows_system_dns.go).
 	})
 	watchPhysicalRoutes()
 	return nil

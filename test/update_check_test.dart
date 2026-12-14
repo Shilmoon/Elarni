@@ -1249,7 +1249,7 @@ void main() {
       );
 
     testWidgets(
-      'an Install that ends the app saves the per-app list edited during its download, and a refused list keeps the release waiting',
+      'an Install that ends the app asks about the per-app list edited during its download, and a refused save keeps the release waiting',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 1100));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1291,6 +1291,11 @@ void main() {
         await tester.pumpAndSettle();
         downloading.complete();
         await tester.pumpAndSettle();
+        // Asked as a quit asks; Save is refused.
+        expect(find.text('Save changes?'), findsOneWidget);
+        expect(control.installRelaunches, isEmpty);
+        await tester.tap(find.byKey(const Key('per-app-leave-save')));
+        await tester.pumpAndSettle();
         expect(control.installRelaunches, isEmpty);
         expect(quits, isEmpty);
         expect(find.textContaining('draft is kept'), findsOneWidget);
@@ -1299,6 +1304,8 @@ void main() {
         // Saved on the way to Home, the release still waits for Install.
         control.onUpdate = null;
         await tester.tap(find.byKey(const Key('nav-home')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('per-app-leave-save')));
         await tester.pumpAndSettle();
         expect(control.settings.perAppProcesses, ['browser.exe']);
         expect(find.text('Elarni 0.7.0 is ready to install'), findsOneWidget);

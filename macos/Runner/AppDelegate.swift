@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import ServiceManagement
 
 #if !ELARNI_CONTROL_CHECKS
 @main
@@ -56,6 +57,12 @@ class AppDelegate: FlutterAppDelegate {
     return false
   }
 
+  // Start hidden in the menu bar: the open-application event tells a start by the login item only
+  // while this runs. FlutterAppDelegate does not implement it, so there is no super to call.
+  override func applicationDidFinishLaunching(_ notification: Notification) {
+    (mainFlutterWindow as? MainFlutterWindow)?.finishStart(event: NSAppleEventManager.shared().currentAppleEvent)
+  }
+
   // A Dock click brings the closed window back, as does opening Elarni again while a close took it
   // out of the Dock.
   override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -66,6 +73,54 @@ class AppDelegate: FlutterAppDelegate {
 
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
     return true
+  }
+}
+
+/// "Start hidden in the menu bar" under "Launch app at login". The login item starts the app with no
+/// argument, so the choice is kept in the defaults, and the login item's open-application event marks
+/// its start. A start by the user always shows the window.
+enum LoginStart {
+  static let hiddenKey = "ElarniLaunchHiddenV1"
+
+  static func chosen(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: hiddenKey) }
+
+  /// Settings' `launchHidden`: the choice, while the login item starts the app or awaits approval.
+  static func reported(in defaults: UserDefaults, loginItem: SMAppService.Status) -> Bool {
+    chosen(in: defaults) && (loginItem == .enabled || loginItem == .requiresApproval)
+  }
+
+  /// Makes the login item change and stores the choice once macOS took it: a registration keeps
+  /// `hidden`, or the current choice without it (as from elarni-cli); a removal clears it.
+  @MainActor
+  static func apply(enabled: Bool, hidden: Bool?, in defaults: UserDefaults,
+                    change: @MainActor () async throws -> Void) async rethrows {
+    try await change()
+    if !enabled {
+      defaults.set(false, forKey: hiddenKey)
+    } else if let hidden {
+      defaults.set(hidden, forKey: hiddenKey)
+    }
+  }
+
+  /// Whether the window waits for the launch event instead of showing at once: only with the choice
+  /// on, the menu bar item there to show it, and the login item enabled.
+  static func waits(chosen: Bool, loginItem: @autoclosure () -> SMAppService.Status, menuBarItem: Bool) -> Bool {
+    chosen && menuBarItem && loginItem() == .enabled
+  }
+
+  /// Whether the event is the login item's open-application event.
+  static func launchedAsLoginItem(_ event: NSAppleEventDescriptor?) -> Bool {
+    event?.eventID == AEEventID(kAEOpenApplication)
+      && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+  }
+
+  /// Ends a start that waited for the launch event. The login item's start keeps the window hidden,
+  /// so it runs the engine itself, which Flutter otherwise starts when the window first appears, and
+  /// then tells Dart the window is hidden. Any other start, or an engine that did not start, shows
+  /// the window.
+  static func finish(loginItem: Bool, run: () -> Bool, hidden: () -> Void, show: () -> Void) {
+    guard loginItem, run() else { return show() }
+    hidden()
   }
 }
 

@@ -215,6 +215,9 @@ class InstalledVPNTestCase: XCTestCase {
         "fixture cleanup left an active or rearming profile")
       let restored = try await call("subscriptions")
       try require(restored["selectedNodeId"] as? String == initialNode, "fixture cleanup retained the wrong selection")
+      let level = try await call("tunnelSettings")
+      try require(["includeAllNetworks", "protectOnFailure"].allSatisfy { level[$0] as? Bool == settings[$0] as? Bool },
+        "fixture cleanup did not restore the kill switch level")
     } catch { XCTFail("cleanup verification failed; inspect the disposable account") }
     if let testError { throw testError }
   }

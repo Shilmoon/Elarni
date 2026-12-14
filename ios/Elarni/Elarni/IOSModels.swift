@@ -319,6 +319,9 @@ struct IOSTunnelSettings: Codable, Equatable {
   var connectOnUntrustedWiFi: Bool?
   var trustedWiFiNetworks: [String]?
   var includeAllNetworks = false
+  /// A failed tunnel keeps its routes and its On Demand Connect rule, and the app never stops it by itself, without
+  /// Include all networks; nil is off. Optional: older saved settings lack it. Not part of the plan.
+  var protectOnFailure: Bool?
   var enforceRoutes = false
   /// The route exclusions of the hide-icon workaround; nil is off. Optional: older saved settings lack it.
   var hideVPNIcon: Bool?
@@ -326,6 +329,9 @@ struct IOSTunnelSettings: Codable, Equatable {
   var preferredIP = "ipv4"
   var profilePreferredIP = "inherit"
   var profileDNSMode = "inherit"
+  /// Settings > DNS's own resolvers as the domain's checked JSON text (RoutingDomainDecoder.customDNSText); in
+  /// force only while profileDNSMode is "custom", and kept as a draft under another choice.
+  var customDNS: String?
   var resolveServer = false
   var fragmentationEnabled = false
   var fragmentPackets = "tlshello"
@@ -342,6 +348,46 @@ struct IOSTunnelSettings: Codable, Equatable {
   var udpMaxConnections = 1_024
   var includedRoutes = ["0.0.0.0/0", "::/0"]
   var excludedRoutes: [String] = []
+
+  /// Custom DNS's resolvers in a line, as the Routing tab's DNS card names them; nil when it is not set up.
+  var customDNSSummary: String? {
+    guard let fields = RoutingDomainDecoder.customDNSFields(customDNS) else { return nil }
+    func resolver(_ role: String) -> String {
+      let doh = fields["\(role)DNSType"] as? String == "DoH"
+      let host = doh ? URL(string: fields["\(role)DNSDomain"] as? String ?? "")?.host ?? "" : ""
+      return "\(host.isEmpty ? fields["\(role)DNSIP"] as? String ?? "" : host) · \(doh ? "DoH" : "UDP")"
+    }
+    let remote = resolver("Remote"), domestic = resolver("Domestic")
+    return remote == domestic ? remote : "\(remote), \(domestic)"
+  }
+  /// Failure protection at either level: Include all networks (strict) or protectOnFailure (standard). What needs
+  /// the OS to force every socket into the tunnel reads includeAllNetworks alone.
+  var retainsProtection: Bool { includeAllNetworks || protectOnFailure == true }
+
+  enum KillSwitch: String { case off, standard, strict }
+  /// The level Settings shows, derived from both fields and never stored: Strict whatever protectOnFailure says.
+  /// Picking one writes both as one choice.
+  var killSwitch: KillSwitch {
+    get { includeAllNetworks ? .strict : protectOnFailure == true ? .standard : .off }
+    set { includeAllNetworks = newValue == .strict; protectOnFailure = newValue == .off ? nil : true }
+  }
+
+  /// Under Strict, what `directSources` says goes Direct, which iOS then drops; nil for another level, a list not known
+  /// or an empty one.
+  func strictDirectWarning(_ sources: [DirectSource]?) -> String? {
+    guard killSwitch == .strict, let sources, !sources.isEmpty else { return nil }
+    let names = sources.map { source in
+      let name = switch source.id {
+      case .rules: String(localized: "routing rules")
+      case .defaultRoute: String(localized: "the default route")
+      case .dns: String(localized: "DNS")
+      case .perApp: String(localized: "per-app rules")
+      case .profileOwn: String(localized: "the provider profile’s own rules")
+      }
+      return source.certainty == .possible ? String(localized: "\(name) (possibly)") : name
+    }
+    return String(localized: "In Strict mode iOS blocks Direct connections. Going Direct now: \(names.joined(separator: ", ")). Standard removes the system-level block and keeps Direct working.")
+  }
 
   static func validRange(_ text: String, low: Int, high: Int) -> Bool {
     let parts = text.split(separator: "-", omittingEmptySubsequences: false)
@@ -365,7 +411,8 @@ struct IOSTunnelSettings: Codable, Equatable {
           !httpInboundEnabled || socksPort != httpPort, !allowLAN || inboundAuthEnabled,
           !inboundAuthEnabled || inboundCredentialRef != nil,
           ["inherit", "automatic", "ipv4", "ipv6"].contains(profilePreferredIP),
-          ["inherit", "routing", "default"].contains(profileDNSMode),
+          ["inherit", "routing", "default", "custom"].contains(profileDNSMode),
+          customDNS == nil || RoutingDomainDecoder.customDNSFields(customDNS).flatMap(RoutingDomainDecoder.customDNSText) != nil,
           tlsFingerprint == nil || TunnelRuntimeSettings.tlsFingerprints.contains(tlsFingerprint!),
           Self.validFragmentPackets(fragmentPackets),
           Self.validRange(fragmentLength, low: 1, high: 65535), Self.validRange(fragmentInterval, low: 0, high: 1000),
@@ -389,17 +436,21 @@ struct IOSTunnelSettings: Codable, Equatable {
     if profilePreferredIP != "inherit" { map["profilePreferredIP"] = profilePreferredIP }
     if let nodePreference { map["profilePreferredIP"] = nodePreference; map["preferredIP"] = nodePreference }
     map["useDNSFromJSON"] = profileDNSMode != "default"
+    // A Custom DNS draft reaches the tunnel only while it is chosen.
+    if profileDNSMode == "custom", let customDNS { map["customDNS"] = customDNS }
     return try JSONDecoder().decode(TunnelRuntimeSettings.self, from: JSONSerialization.data(withJSONObject: map))
   }
 
   var compilerRuntime: [String: Any] {
-    ["fragmentationEnabled": fragmentationEnabled, "fragmentPackets": fragmentPackets,
+    var runtime: [String: Any] = ["fragmentationEnabled": fragmentationEnabled, "fragmentPackets": fragmentPackets,
      "fragmentLength": fragmentLength, "fragmentInterval": fragmentInterval, "muxEnabled": muxEnabled,
      "tlsFingerprint": tlsFingerprint ?? "server",
      "preferredIp": preferredIP, "connectionIdleSeconds": idleTimeoutSeconds, "sniffingEnabled": sniffingEnabled,
      "httpInboundEnabled": httpInboundEnabled, "httpPort": httpPort, "allowLan": allowLAN,
      "useDnsFromJson": profileDNSMode != "default", "profileDnsMode": profileDNSMode,
      "perAppMode": "off", "perAppProcesses": []]
+    if profileDNSMode == "custom", let custom = RoutingDomainDecoder.customDNSFields(customDNS) { runtime["customDns"] = custom }
+    return runtime
   }
 
   static func validCIDR(_ value: String) -> Bool {

@@ -12,7 +12,6 @@ import 'elarni_app_test.dart'
         openNetworkRoutes,
         openRoutingOverview,
         openPerAppRouting,
-        openRouting,
         openSettings,
         selectCategory,
         reveal;
@@ -101,11 +100,34 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    Future<void> answer(WidgetTester tester, String choice) async {
+      await tester.tap(find.byKey(Key('per-app-leave-$choice')));
+      await tester.pumpAndSettle();
+    }
+
+    // The Network routes save bar, as per-app routing's.
+    final routesBar = find.byKey(const Key('per-app-save-bar'));
+    Future<void> saveRoutes(WidgetTester tester, {bool settle = true}) async {
+      await tester.tap(find.byKey(const Key('per-app-save')));
+      if (settle) {
+        await tester.pumpAndSettle();
+      } else {
+        await tester.pump();
+      }
+    }
+
+    Future<void> flipRoute(WidgetTester tester, String title) async {
+      await reveal(tester, find.text(title));
+      await tester.tap(find.text(title));
+      await tester.pump();
+    }
+
     testWidgets(
-      'leaving the per-app page saves its draft, and a rejected draft stays open until cancelled ($windows)',
+      'leaving the per-app page with unsaved edits asks: Stay keeps them, a refused Save keeps the page, Save and Don\'t save leave ($windows)',
       (tester) async {
         final control = RejectableEditors();
         await mount(tester, control);
+        final asked = find.text('Save changes?');
         await openPerAppRouting(tester);
         await tester.tap(find.text('Add apps'));
         await tester.pumpAndSettle();
@@ -116,23 +138,37 @@ void main() {
         await tester.pumpAndSettle();
         final rules = fieldLabeled('Executable names or full paths');
         await tester.enterText(rules, 'browser.exe');
-        // Another page and another view both save first; the rejected draft
-        // keeps this page open with what was typed and the reason.
+        // Another page asks first, naming the edits; Stay keeps all of them.
         await openSettings(tester);
+        expect(asked, findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('+ Example Browser'),
+          ),
+          findsOneWidget,
+        );
+        await answer(tester, 'stay');
+        expect(control.writes, 0);
+        expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
+        // A refused Save keeps the page with what was typed and the reason,
+        // said once by the editor, nothing over the page.
+        await openSettings(tester);
+        await answer(tester, 'save');
         expect(control.writes, 1);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
-        // The editor says it, once; nothing is said over the page.
         expect(find.byTooltip('Dismiss message'), findsNothing);
         await tester.tap(find.byKey(const Key('nav-routing')));
         await tester.pumpAndSettle();
+        await answer(tester, 'save');
         expect(control.writes, 2);
         expect(tester.widget<TextField>(rules).controller!.text, 'browser.exe');
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(find.byTooltip('Dismiss message'), findsNothing);
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Done'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         expect(find.text('Example Browser'), findsOneWidget);
         // A setting saved elsewhere while this draft is open stays as saved.
@@ -145,22 +181,86 @@ void main() {
         control.reject = false;
         await tester.tap(find.byKey(const Key('nav-home')));
         await tester.pumpAndSettle();
+        await answer(tester, 'save');
         expect(control.writes, 3);
         expect(find.text('Example Browser'), findsNothing);
         expect(control.settings.perAppProcesses, ['browser.exe']);
         expect(control.settings.resolveServer, isTrue);
         expect(control.settings.excludedRoutes, ['192.168.0.0/16']);
-        // Nothing is left to save on the way out again.
-        await openRouting(tester);
+        // Nothing is left to save on the way out again: nothing is asked.
+        await openPerAppRouting(tester);
         await openSettings(tester);
+        expect(asked, findsNothing);
         expect(control.writes, 3);
+        // Don't save drops the edits and leaves; the page shows the saved.
+        await openPerAppRouting(tester);
+        await tester.tap(find.byTooltip('Remove Example Browser'));
+        await tester.pumpAndSettle();
+        await openSettings(tester);
+        await answer(tester, 'discard');
+        expect(find.byKey(const Key('per-app-routing-mode')), findsNothing);
+        expect(control.writes, 3);
+        await openPerAppRouting(tester);
+        expect(find.byTooltip('Remove Example Browser'), findsOneWidget);
+        expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
         expect(control.connectCalls + control.disconnectCalls, 0);
         await tester.pumpWidget(const SizedBox());
       },
     );
 
     testWidgets(
-      'Import saves the per-app draft first, and a rejected draft keeps the page and imports nothing ($windows)',
+      'leaving while a per-app save runs waits for it: saved leaves without asking, refused stays with the reason ($windows)',
+      (tester) async {
+        final control = RejectableEditors()..reject = false;
+        final quitGate = QuitGate();
+        await mount(tester, control, quitGate: quitGate);
+        final asked = find.text('Save changes?');
+        final page = find.byKey(const Key('per-app-routing-mode'));
+        await openPerAppRouting(tester);
+        await tester.tap(find.text('Add apps'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Example Browser'));
+        await tester.pumpAndSettle();
+        var running = control.pending = Completer<void>();
+        await tester.tap(find.byKey(const Key('per-app-save')));
+        await tester.pump();
+        expect(control.writes, 1);
+        // Another page waits for the save and asks nothing; saved, it leaves.
+        await tester.tap(find.byKey(const Key('nav-settings')));
+        await tester.pump();
+        expect(asked, findsNothing);
+        running.complete();
+        await tester.pumpAndSettle();
+        expect(asked, findsNothing);
+        expect(page, findsNothing);
+        expect(control.writes, 1);
+        expect(control.settings.perAppProcesses, ['browser.exe']);
+        // A quit waits the same way; refused, the page stays with the reason.
+        await openPerAppRouting(tester);
+        await tester.tap(find.byTooltip('Remove Example Browser'));
+        await tester.pumpAndSettle();
+        control.reject = true;
+        running = control.pending = Completer<void>();
+        await tester.tap(find.byKey(const Key('per-app-save')));
+        await tester.pump();
+        expect(control.writes, 2);
+        final quit = quitGate.allows();
+        await tester.pump();
+        expect(asked, findsNothing);
+        running.complete();
+        await tester.pumpAndSettle();
+        expect(await quit, isFalse);
+        expect(asked, findsNothing);
+        expect(page, findsOneWidget);
+        expect(find.textContaining('draft is kept'), findsOneWidget);
+        expect(control.writes, 2);
+        expect(control.settings.perAppProcesses, ['browser.exe']);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+
+    testWidgets(
+      'Import asks about the per-app edits first, and a refused Save keeps the page and imports nothing ($windows)',
       (tester) async {
         final control = RejectableEditors();
         await mount(tester, control);
@@ -184,11 +284,12 @@ void main() {
           savedAtImport = control.settings.perAppProcesses;
           return SubscriptionOperationResult(snapshot: control.snapshot);
         };
-        Future<void> import(String source) async {
+        Future<void> import(String source, String choice) async {
           await tester.tap(find.byKey(const Key('import-toggle')));
           await tester.pumpAndSettle();
           await tester.tap(find.byKey(Key('import-$source')));
           await tester.pumpAndSettle();
+          await answer(tester, choice);
         }
 
         await openPerAppRouting(tester);
@@ -196,13 +297,16 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('Example Browser'));
         await tester.pumpAndSettle();
-        // The rejected draft stops each import before the clipboard is read
-        // or a file is asked for; the page stays, with the reason, once.
-        await import('clipboard');
+        // Stay, and a refused Save, stop each import before the clipboard is
+        // read or a file is asked for; the page stays, with the reason, once.
+        await import('clipboard', 'stay');
+        expect(control.writes, 0);
+        expect(clipboardReads, 0);
+        await import('clipboard', 'save');
         expect(control.writes, 1);
         expect(clipboardReads, 0);
         expect(control.importedSources, isEmpty);
-        await import('file');
+        await import('file', 'save');
         expect(control.writes, 2);
         expect(control.importedSources, isEmpty);
         expect(find.textContaining('draft is kept'), findsOneWidget);
@@ -211,7 +315,7 @@ void main() {
         expect(find.text('Example Browser'), findsOneWidget);
         // A draft that saves is saved before the import, which lands on Home.
         control.reject = false;
-        await import('clipboard');
+        await import('clipboard', 'save');
         expect(control.writes, 3);
         expect(clipboardReads, 1);
         expect(control.importedSources, ['text']);
@@ -224,34 +328,49 @@ void main() {
     );
 
     testWidgets(
-      'a quit stays when a route checkbox flipped within the pause is refused ($windows)',
+      'a quit asks about a flipped route checkbox: Stay and a refused Save stay, Save quits ($windows)',
       (tester) async {
         final control = RejectableEditors()
           ..settings = const TunnelSettings(
             xrayTunEnabled: true,
             includedRoutes: ['10.0.0.0/8'],
           );
-        final quitGate = QuitGate();
+        var presented = 0;
+        final quitGate = QuitGate(onConfirming: () async => presented++);
         await mount(tester, control, quitGate: quitGate);
         await openNetworkRoutes(tester);
-        final enforce = find.text('Enforce tunnel routes');
-        await tester.ensureVisible(enforce);
-        await tester.tap(enforce);
-        await tester.pump();
-        // The quit saves it first; refused, the app stays.
-        final refused = quitGate.allows();
-        await tester.pumpAndSettle();
-        expect(await refused, isFalse);
+        await flipRoute(tester, 'Enforce tunnel routes');
+        Future<bool> quit(String choice) async {
+          final allowed = quitGate.allows();
+          await tester.pumpAndSettle();
+          expect(quitGate.confirming, isTrue);
+          expect(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.text('Enforce tunnel routes → on'),
+            ),
+            findsOneWidget,
+          );
+          await answer(tester, choice);
+          expect(quitGate.confirming, isFalse);
+          return allowed;
+        }
+
+        // Stay keeps the flip unsaved.
+        expect(await quit('stay'), isFalse);
+        expect(presented, 1);
+        expect(control.writes, 0);
+        expect(routesBar, findsOneWidget);
+        // Save, refused, stays with the flip in the bar.
+        expect(await quit('save'), isFalse);
         expect(control.writes, 1);
         expect(control.settings.enforceRoutes, isFalse);
+        expect(routesBar, findsOneWidget);
         control.reject = false;
-        await tester.tap(enforce);
-        await tester.pump();
-        final saved = quitGate.allows();
-        await tester.pumpAndSettle();
-        expect(await saved, isTrue);
+        expect(await quit('save'), isTrue);
         expect(control.writes, 2);
         expect(control.settings.enforceRoutes, isTrue);
+        expect(routesBar, findsNothing);
       },
     );
 
@@ -268,12 +387,9 @@ void main() {
         final quitGate = QuitGate();
         await mount(tester, control, quitGate: quitGate);
         await openNetworkRoutes(tester);
-        final enforce = find.text('Enforce tunnel routes');
-        await tester.ensureVisible(enforce);
-        await tester.tap(enforce);
-        await tester.pump();
-        // Let the debounce fire so the settings save is already in flight.
-        await tester.pump(settingsAutoApplyDelay);
+        await flipRoute(tester, 'Enforce tunnel routes');
+        // Save, so the settings save is already in flight.
+        await saveRoutes(tester, settle: false);
         expect(control.writes, 1);
         final refused = quitGate.allows();
         await tester.pump();
@@ -339,7 +455,7 @@ void main() {
     );
 
     testWidgets(
-      'pending route checkbox autosave resumes after a failed route-list save cancels quit ($windows)',
+      'a pending route checkbox stays in the save bar after a failed route-list save cancels quit ($windows)',
       (tester) async {
         final listWrite = Completer<void>();
         final control = RejectableEditors()
@@ -351,13 +467,10 @@ void main() {
         final quitGate = QuitGate();
         await mount(tester, control, quitGate: quitGate);
         await openNetworkRoutes(tester);
-        // Flip Enforce (pending in _routeChecks, debounce timer armed).
-        final enforce = find.text('Enforce tunnel routes');
-        await reveal(tester, enforce);
-        await tester.tap(enforce);
-        await tester.pump();
+        // Flip Enforce (pending in _routeChecks, in the save bar).
+        await flipRoute(tester, 'Enforce tunnel routes');
         expect(control.writes, 0);
-        // Open Excluded routes and start a save BEFORE Enforce's debounce fires.
+        // Open Excluded routes and start a save while Enforce is pending.
         await reveal(tester, find.text('Excluded routes'));
         await tester.tap(find.text('Excluded routes'));
         await tester.pump();
@@ -372,15 +485,16 @@ void main() {
         await tester.tap(find.widgetWithText(FilledButton, 'Save'));
         await tester.pump();
         expect(control.writes, 1);
-        // Quit while the route-list save is in flight: cancels debounce timer,
-        // awaits list save, which rejects and cancels quit.
+        // Quit while the route-list save is in flight: awaits the list save,
+        // which rejects and cancels quit.
         final quitResult = quitGate.allows();
         await tester.pump();
         control.pending = null;
         listWrite.complete();
         await tester.pumpAndSettle();
         expect(await quitResult, isFalse);
-        // Dismiss the failed dialog and allow writes: Enforce must still flush!
+        // Dismiss the failed dialog and allow writes: Enforce is still in the
+        // bar, and its Save saves it.
         await tester.tap(
           find.descendant(
             of: find.byType(AlertDialog),
@@ -388,9 +502,9 @@ void main() {
           ),
         );
         control.reject = false;
-        await tester.pump();
-        await tester.pump(settingsAutoApplyDelay);
         await tester.pumpAndSettle();
+        expect(routesBar, findsOneWidget);
+        await saveRoutes(tester);
         expect(control.writes, 2);
         expect(control.settings.enforceRoutes, isTrue);
         await tester.pumpWidget(const SizedBox());
@@ -398,9 +512,8 @@ void main() {
     );
 
     testWidgets(
-      'a quit takes ownership of a pending route checkbox before the timer fires ($windows)',
+      'leaving or quitting while a route checkbox save runs asks nothing: saved leaves, refused stays ($windows)',
       (tester) async {
-        final busyWrite = Completer<void>();
         final control = RejectableEditors()
           ..reject = false
           ..settings = const TunnelSettings(
@@ -410,51 +523,68 @@ void main() {
         final quitGate = QuitGate();
         await mount(tester, control, quitGate: quitGate);
         await openNetworkRoutes(tester);
-        // Flip Enforce, then open the Compatibility exclusions dialog BEFORE
-        // the debounce fires so the dialog is open while the Enforce save runs.
-        final enforce = find.text('Enforce tunnel routes');
-        await reveal(tester, enforce);
-        await tester.tap(enforce);
-        await tester.pump();
-        final compat = find.text('Compatibility route exclusions');
-        await reveal(tester, compat);
-        await tester.tap(compat);
-        await tester.pump();
-        control.pending = busyWrite;
-        await tester.pump(settingsAutoApplyDelay);
+        final asked = find.text('Save changes?');
+        // Starts a save of a flip and holds it.
+        Future<Completer<void>> saving() async {
+          final write = Completer<void>();
+          control.pending = write;
+          await saveRoutes(tester, settle: false);
+          return write;
+        }
+
+        // A quit waits for it; saved, the quit goes on without a question.
+        await flipRoute(tester, 'Enforce tunnel routes');
+        var write = await saving();
         expect(control.writes, 1);
-        // Confirm the dialog while the Enforce save is in flight.
-        await tester.tap(
-          find.widgetWithText(ElarniDangerButton, 'Continue'),
-        );
+        final quit = quitGate.allows();
         await tester.pump();
-        // Start quit BEFORE the debounce timer fires; advance past the debounce
-        // window while the first write is still held so the old timer would have
-        // fired if quit hadn't cancelled it.
-        final quitFuture = quitGate.allows();
-        await tester.pump(settingsAutoApplyDelay + const Duration(milliseconds: 50));
-        expect(control.writes, 1);
-        // Complete the first save and hold the second save (hideVPNIcon) so we
-        // can reject it deterministically: quit must run the second save and
-        // cancel on refusal.
-        final secondWrite = Completer<void>();
-        control.pending = secondWrite;
-        busyWrite.complete();
-        await tester.pump();
-        expect(control.writes, 2);
-        control.reject = true;
-        control.pending = null;
-        secondWrite.complete();
+        expect(quitGate.deciding, isTrue);
+        write.complete();
         await tester.pumpAndSettle();
-        expect(await quitFuture, isFalse);
+        expect(await quit, isTrue);
+        expect(asked, findsNothing);
+        expect(control.writes, 1);
         expect(control.settings.enforceRoutes, isTrue);
-        expect(control.settings.hideVPNIcon, isFalse);
+        // Refused, the quit stays and the flip stays in the bar.
+        await flipRoute(tester, 'Enforce tunnel routes');
+        control.reject = true;
+        write = await saving();
+        final refusedQuit = quitGate.allows();
+        await tester.pump();
+        write.complete();
+        await tester.pumpAndSettle();
+        expect(await refusedQuit, isFalse);
+        expect(asked, findsNothing);
+        expect(control.writes, 2);
+        expect(control.settings.enforceRoutes, isTrue);
+        expect(routesBar, findsOneWidget);
+        // Another page waits the same way: refused, Network routes stays.
+        write = await saving();
+        await tester.tap(find.byKey(const Key('nav-settings')));
+        await tester.pump();
+        write.complete();
+        await tester.pumpAndSettle();
+        expect(asked, findsNothing);
+        expect(control.writes, 3);
+        expect(find.text('Enforce tunnel routes'), findsOneWidget);
+        expect(routesBar, findsOneWidget);
+        // Saved, it leaves.
+        control.reject = false;
+        write = await saving();
+        await tester.tap(find.byKey(const Key('nav-settings')));
+        await tester.pump();
+        write.complete();
+        await tester.pumpAndSettle();
+        expect(asked, findsNothing);
+        expect(control.writes, 4);
+        expect(control.settings.enforceRoutes, isFalse);
+        expect(find.text('Enforce tunnel routes'), findsNothing);
         await tester.pumpWidget(const SizedBox());
       },
     );
 
     testWidgets(
-      'a compatibility exclusion confirmed during an in-flight checkbox write is preserved and flushed ($windows)',
+      'a compatibility exclusion confirmed during an in-flight checkbox write is preserved and saved with Save ($windows)',
       (tester) async {
         final inFlight = Completer<void>();
         final control = RejectableEditors()
@@ -463,31 +593,39 @@ void main() {
             xrayTunEnabled: true,
             includedRoutes: ['10.0.0.0/8'],
           );
-        await mount(tester, control);
+        final quitGate = QuitGate();
+        await mount(tester, control, quitGate: quitGate);
         await openNetworkRoutes(tester);
-        final enforce = find.text('Enforce tunnel routes');
-        await reveal(tester, enforce);
-        await tester.tap(enforce);
-        await tester.pump();
-        // Open Compatibility route exclusions dialog before Enforce's debounce fires.
-        final compat = find.text('Compatibility route exclusions');
-        await reveal(tester, compat);
-        await tester.tap(compat);
-        await tester.pump();
+        await flipRoute(tester, 'Enforce tunnel routes');
+        // Open Compatibility route exclusions dialog while Enforce is pending.
+        await flipRoute(tester, 'Compatibility route exclusions');
+        await tester.pumpAndSettle();
+        // A quit asks over it; Save starts the Enforce write, held.
         control.pending = inFlight;
-        await tester.pump(settingsAutoApplyDelay);
+        final quit = quitGate.allows();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('per-app-leave-save')));
+        await tester.pump();
         expect(control.writes, 1);
         // While Enforce is in flight, confirm Compatibility route exclusions.
         await tester.tap(
           find.widgetWithText(ElarniDangerButton, 'Continue'),
         );
         await tester.pump();
-        // Finish the Enforce write; hideVPNIcon must NOT be cleared and must flush.
+        // Finish the Enforce write; hideVPNIcon must NOT be cleared, and the
+        // quit stays, as it is not saved.
         control.pending = null;
         inFlight.complete();
-        await tester.pump();
-        await tester.pump(settingsAutoApplyDelay);
         await tester.pumpAndSettle();
+        expect(await quit, isFalse);
+        expect(control.writes, 1);
+        expect(control.settings.enforceRoutes, isTrue);
+        expect(control.settings.hideVPNIcon, isFalse);
+        expect(
+          find.textContaining('Compatibility route exclusions → on'),
+          findsOneWidget,
+        );
+        await saveRoutes(tester);
         expect(control.writes, 2);
         expect(control.settings.enforceRoutes, isTrue);
         expect(control.settings.hideVPNIcon, isTrue);
@@ -496,14 +634,22 @@ void main() {
     );
 
     testWidgets(
-      'a quit saves the per-app draft first, and a rejected draft cancels it with the page kept ($windows)',
+      'a quit asks about the per-app edits as leaving does: Stay and a refused Save cancel it ($windows)',
       (tester) async {
         final control = RejectableEditors();
-        final quitGate = QuitGate();
+        var presented = 0;
+        final quitGate = QuitGate(onConfirming: () async => presented++);
         await mount(tester, control, quitGate: quitGate);
-        Future<bool> quit() async {
+        // Answers the quit's question with [choice], or none is asked.
+        Future<bool> quit([String? choice]) async {
           final allowed = quitGate.allows();
           await tester.pumpAndSettle();
+          if (choice != null) {
+            expect(quitGate.confirming, isTrue);
+            await answer(tester, choice);
+          }
+          expect(find.text('Save changes?'), findsNothing);
+          expect(quitGate.confirming, isFalse);
           return allowed;
         }
 
@@ -511,25 +657,37 @@ void main() {
         expect(await quit(), isTrue);
         await openPerAppRouting(tester);
         expect(await quit(), isTrue);
-        expect(control.writes, 0);
+        expect(presented, 0);
         await tester.tap(find.text('Add apps'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Example Browser'));
         await tester.pumpAndSettle();
-        // A rejected draft cancels the quit; the page stays with the reason.
-        expect(await quit(), isFalse);
+        // The window is shown for the question; Stay cancels the quit.
+        expect(await quit('stay'), isFalse);
+        expect(presented, 1);
+        expect(control.writes, 0);
+        // A refused Save cancels it; the page stays with the reason.
+        expect(await quit('save'), isFalse);
         expect(control.writes, 1);
         expect(find.textContaining('draft is kept'), findsOneWidget);
         expect(find.byTooltip('Dismiss message'), findsNothing);
         expect(find.byKey(const Key('per-app-back')), findsOneWidget);
         expect(find.text('Example Browser'), findsOneWidget);
         control.reject = false;
-        expect(await quit(), isTrue);
+        expect(await quit('save'), isTrue);
         expect(control.writes, 2);
         expect(control.settings.perAppProcesses, ['browser.exe']);
-        // Saved: the next quit has nothing to save.
+        // Saved: the next quit has nothing to ask about.
         expect(await quit(), isTrue);
         expect(control.writes, 2);
+        // Saved from Add apps, the list is shown. Don't save drops the edits
+        // and quits without a write.
+        expect(find.byKey(const Key('per-app-back')), findsNothing);
+        await tester.tap(find.byTooltip('Remove Example Browser'));
+        await tester.pumpAndSettle();
+        expect(await quit('discard'), isTrue);
+        expect(control.writes, 2);
+        expect(control.settings.perAppProcesses, ['browser.exe']);
         await tester.pumpWidget(const SizedBox());
       },
     );
@@ -568,19 +726,19 @@ void main() {
         expect(checked('Enforce tunnel routes'), isFalse);
         expect(find.textContaining(needsRoutes), findsOneWidget);
         expect(control.writes, 0);
+        expect(routesBar, findsNothing);
         // A route list saves with its dialog's Save.
         await editRoutes('Included routes', '10.0.0.0/8');
         expect(find.byType(AlertDialog), findsNothing);
         expect(control.writes, 1);
         expect(control.settings.includedRoutes, ['10.0.0.0/8']);
         expect(find.textContaining(needsRoutes), findsNothing);
-        // A flipped checkbox saves itself once left alone.
+        // A flipped checkbox saves with the save bar's Save.
         await tester.tap(find.text('Enforce tunnel routes'));
         await tester.pump();
         expect(checked('Enforce tunnel routes'), isTrue);
         expect(control.writes, 1);
-        await tester.pump(settingsAutoApplyDelay);
-        await tester.pumpAndSettle();
+        await saveRoutes(tester);
         expect(control.writes, 2);
         expect(control.settings.enforceRoutes, isTrue);
         if (windows) {
@@ -620,9 +778,14 @@ void main() {
         await tester.tap(inDialog(find.text('Cancel')));
         await tester.pumpAndSettle();
         expect(control.settings.excludedRoutes, isEmpty);
-        // A refused checkbox goes back to what is saved.
+        // A refused checkbox stays flipped in the bar until discarded, which
+        // goes back to what is saved.
         await tester.tap(find.text('Enforce tunnel routes'));
-        await tester.pump(settingsAutoApplyDelay);
+        await tester.pump();
+        await saveRoutes(tester);
+        expect(control.writes, 4);
+        expect(checked('Enforce tunnel routes'), isFalse);
+        await tester.tap(find.byKey(const Key('per-app-revert')));
         await tester.pumpAndSettle();
         expect(control.writes, 4);
         expect(checked('Enforce tunnel routes'), isTrue);
@@ -632,7 +795,7 @@ void main() {
     );
 
     testWidgets(
-      'a quit within the pause saves a flipped route checkbox ($windows)',
+      'a quit asks about a flipped route checkbox and Save saves it ($windows)',
       (tester) async {
         final control = RejectableEditors()
           ..reject = false
@@ -649,6 +812,7 @@ void main() {
         expect(control.writes, 0);
         final allowed = quitGate.allows();
         await tester.pumpAndSettle();
+        await answer(tester, 'save');
         expect(await allowed, isTrue);
         expect(control.writes, 1);
         expect(control.settings.enforceRoutes, isTrue);
@@ -673,7 +837,8 @@ void main() {
         await openNetworkRoutes(tester);
         await reveal(tester, find.text('Enforce tunnel routes'));
         await tester.tap(find.text('Enforce tunnel routes'));
-        await tester.pump(settingsAutoApplyDelay);
+        await tester.pump();
+        await saveRoutes(tester, settle: false);
         expect(control.writes, 1);
         final allowed = quitGate.allows();
         await tester.pump();
@@ -686,6 +851,381 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       },
     );
+
+    group('Network routes save bar ($windows)', () {
+      const enforce = 'Enforce tunnel routes';
+      const compat = 'Compatibility route exclusions';
+      const specificRoutes = TunnelSettings(
+        xrayTunEnabled: true,
+        includedRoutes: ['10.0.0.0/8'],
+      );
+      final summary = find.byKey(const Key('per-app-unsaved-summary'));
+      final cost = find.byKey(const Key('per-app-save-cost'));
+      final asked = find.text('Save changes?');
+      bool checked(WidgetTester tester, String title) => tester
+          .widget<ElarniSwitchTile>(
+            find.widgetWithText(ElarniSwitchTile, title),
+          )
+          .value;
+      Finder tag(String title) => find.descendant(
+        of: find.widgetWithText(ElarniSwitchTile, title),
+        matching: find.text('Not saved'),
+      );
+      String summaryText(WidgetTester tester) =>
+          tester.widget<Text>(summary).textSpan!.toPlainText();
+      Future<void> confirmCompat(WidgetTester tester) async {
+        await flipRoute(tester, compat);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(ElarniDangerButton, 'Continue'));
+        await tester.pumpAndSettle();
+      }
+
+      testWidgets('a flip saves nothing by itself; Save writes it once', (
+        tester,
+      ) async {
+        final control = RejectableEditors()
+          ..reject = false
+          ..settings = specificRoutes;
+        await mount(tester, control);
+        await openNetworkRoutes(tester);
+        await flipRoute(tester, enforce);
+        await tester.pump(settingsAutoApplyDelay * 5);
+        await tester.pumpAndSettle();
+        expect(control.writes, 0);
+        expect(checked(tester, enforce), isTrue);
+        expect(routesBar, findsOneWidget);
+        expect(summaryText(tester), 'Not saved: Enforce tunnel routes → on');
+        expect(tag(enforce), findsOneWidget);
+        expect(tag(compat), findsNothing);
+        await saveRoutes(tester);
+        expect(control.writes, 1);
+        expect(control.settings.enforceRoutes, isTrue);
+        expect(routesBar, findsNothing);
+        expect(tag(enforce), findsNothing);
+        await tester.pump(settingsAutoApplyDelay * 5);
+        expect(control.writes, 1);
+        // Off is named as such.
+        await flipRoute(tester, enforce);
+        expect(summaryText(tester), 'Not saved: Enforce tunnel routes → off');
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets(
+        'a switch flipped back or saved elsewhere is no change; Discard all drops flips',
+        (tester) async {
+          final control = RejectableEditors()
+            ..reject = false
+            ..settings = specificRoutes;
+          await mount(tester, control);
+          await openNetworkRoutes(tester);
+          await flipRoute(tester, enforce);
+          expect(routesBar, findsOneWidget);
+          await flipRoute(tester, enforce);
+          await tester.pump(settingsAutoApplyDelay * 5);
+          await tester.pumpAndSettle();
+          expect(routesBar, findsNothing);
+          expect(tag(enforce), findsNothing);
+          expect(control.writes, 0);
+          // Leaving has nothing to ask about.
+          await tester.tap(find.byKey(const Key('routing-back')));
+          await tester.pumpAndSettle();
+          expect(asked, findsNothing);
+          await openNetworkRoutes(tester);
+          await flipRoute(tester, enforce);
+          await tester.tap(find.byKey(const Key('per-app-revert')));
+          await tester.pumpAndSettle();
+          expect(checked(tester, enforce), isFalse);
+          expect(routesBar, findsNothing);
+          expect(control.writes, 0);
+          // Saved so by another window meanwhile, it is no change once the
+          // settings are read again, here after a refused save.
+          await flipRoute(tester, enforce);
+          control
+            ..settings = control.settings.copyWith(enforceRoutes: true)
+            ..reject = true;
+          await saveRoutes(tester);
+          expect(control.writes, 1);
+          expect(checked(tester, enforce), isTrue);
+          expect(routesBar, findsNothing);
+          expect(tag(enforce), findsNothing);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+
+      testWidgets('two flips save in one write', (tester) async {
+        final control = RejectableEditors()
+          ..reject = false
+          ..settings = specificRoutes;
+        await mount(tester, control);
+        await openNetworkRoutes(tester);
+        await flipRoute(tester, enforce);
+        await confirmCompat(tester);
+        expect(
+          summaryText(tester),
+          'Not saved: Enforce tunnel routes → on · '
+          'Compatibility route exclusions → on',
+        );
+        expect(tag(enforce), findsOneWidget);
+        expect(tag(compat), findsOneWidget);
+        expect(control.writes, 0);
+        await saveRoutes(tester);
+        expect(control.writes, 1);
+        expect(control.settings.enforceRoutes, isTrue);
+        expect(control.settings.hideVPNIcon, isTrue);
+        expect(routesBar, findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets('the cost line shows only while connected', (tester) async {
+        for (final connected in [false, true]) {
+          final control = RejectableEditors()
+            ..reject = false
+            ..phase = connected ? 'connected' : 'disconnected'
+            ..settings = specificRoutes;
+          await mount(tester, control);
+          await openNetworkRoutes(tester);
+          await flipRoute(tester, enforce);
+          expect(routesBar, findsOneWidget);
+          if (connected) {
+            expect(tester.widget<Text>(cost).data, contains('restarts'));
+          } else {
+            expect(cost, findsNothing);
+          }
+          await tester.pumpWidget(const SizedBox());
+        }
+      });
+
+      testWidgets('a flip the routes cannot take says why and has no bar', (
+        tester,
+      ) async {
+        // The default routes include 0.0.0.0/0, which enforcement refuses.
+        final control = RejectableEditors()
+          ..reject = false
+          ..settings = const TunnelSettings(xrayTunEnabled: true);
+        await mount(tester, control);
+        await openNetworkRoutes(tester);
+        await flipRoute(tester, enforce);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('network-routes-notice')), findsOneWidget);
+        expect(checked(tester, enforce), isFalse);
+        expect(routesBar, findsNothing);
+        expect(tag(enforce), findsNothing);
+        expect(control.writes, 0);
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets('a refused save keeps the flip and the bar', (tester) async {
+        final control = RejectableEditors()..settings = specificRoutes;
+        await mount(tester, control);
+        await openNetworkRoutes(tester);
+        await flipRoute(tester, enforce);
+        await saveRoutes(tester);
+        expect(control.writes, 1);
+        expect(control.settings.enforceRoutes, isFalse);
+        expect(checked(tester, enforce), isTrue);
+        expect(routesBar, findsOneWidget);
+        expect(tag(enforce), findsOneWidget);
+        // The window says why, as for any refused settings save.
+        expect(find.textContaining('could not be applied'), findsOneWidget);
+        control.reject = false;
+        await saveRoutes(tester);
+        expect(control.writes, 2);
+        expect(control.settings.enforceRoutes, isTrue);
+        expect(routesBar, findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets(
+        'leaving for another page or Routing view asks: Stay, Don\'t save and Save',
+        (tester) async {
+          final control = RejectableEditors()
+            ..reject = false
+            ..settings = specificRoutes;
+          await mount(tester, control);
+          await openNetworkRoutes(tester);
+          await flipRoute(tester, enforce);
+          // Another page asks, naming the flip; Stay keeps the view and it.
+          await tester.tap(find.byKey(const Key('nav-settings')));
+          await tester.pumpAndSettle();
+          expect(asked, findsOneWidget);
+          expect(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.text('Enforce tunnel routes → on'),
+            ),
+            findsOneWidget,
+          );
+          await answer(tester, 'stay');
+          expect(control.writes, 0);
+          expect(checked(tester, enforce), isTrue);
+          expect(routesBar, findsOneWidget);
+          // Another Routing view asks too; Don't save drops it and leaves.
+          await tester.tap(find.byKey(const Key('routing-back')));
+          await tester.pumpAndSettle();
+          expect(asked, findsOneWidget);
+          await answer(tester, 'discard');
+          expect(control.writes, 0);
+          expect(find.byKey(const Key('routing-overview')), findsOneWidget);
+          await openNetworkRoutes(tester);
+          expect(checked(tester, enforce), isFalse);
+          expect(routesBar, findsNothing);
+          // Save saves it and leaves.
+          await flipRoute(tester, enforce);
+          await tester.tap(find.byKey(const Key('nav-settings')));
+          await tester.pumpAndSettle();
+          await answer(tester, 'save');
+          expect(control.writes, 1);
+          expect(control.settings.enforceRoutes, isTrue);
+          expect(find.text(enforce), findsNothing);
+          // Back on the view, nothing is left unsaved.
+          await openNetworkRoutes(tester);
+          expect(checked(tester, enforce), isTrue);
+          expect(routesBar, findsNothing);
+          // A refused Save stays with the flip.
+          control.reject = true;
+          await flipRoute(tester, enforce);
+          await tester.tap(find.byKey(const Key('routing-back')));
+          await tester.pumpAndSettle();
+          await answer(tester, 'save');
+          expect(control.writes, 2);
+          expect(control.settings.enforceRoutes, isTrue);
+          expect(find.byKey(const Key('routing-overview')), findsNothing);
+          expect(checked(tester, enforce), isFalse);
+          expect(routesBar, findsOneWidget);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+
+      testWidgets(
+        'a route list saved with a flip pending writes the list alone',
+        (tester) async {
+          final control = RejectableEditors()
+            ..reject = false
+            ..settings = specificRoutes;
+          await mount(tester, control);
+          await openNetworkRoutes(tester);
+          await flipRoute(tester, enforce);
+          await reveal(tester, find.text('Excluded routes'));
+          await tester.tap(find.text('Excluded routes'));
+          await tester.pumpAndSettle();
+          await tester.enterText(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(TextField),
+            ),
+            '192.168.0.0/16',
+          );
+          await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+          await tester.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(control.writes, 1);
+          expect(control.settings.excludedRoutes, ['192.168.0.0/16']);
+          expect(control.settings.enforceRoutes, isFalse);
+          expect(checked(tester, enforce), isTrue);
+          expect(routesBar, findsOneWidget);
+          expect(tag(enforce), findsOneWidget);
+          // A list the flip cannot go with saves on the saved switches; the
+          // flip's Save then drops it and says why.
+          await reveal(tester, find.text('Included routes'));
+          await tester.tap(find.text('Included routes'));
+          await tester.pumpAndSettle();
+          await tester.enterText(
+            find.descendant(
+              of: find.byType(AlertDialog),
+              matching: find.byType(TextField),
+            ),
+            '0.0.0.0/0',
+          );
+          await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+          await tester.pumpAndSettle();
+          expect(control.writes, 2);
+          expect(control.settings.includedRoutes, ['0.0.0.0/0']);
+          expect(routesBar, findsOneWidget);
+          await saveRoutes(tester);
+          expect(control.writes, 2);
+          expect(control.settings.enforceRoutes, isFalse);
+          expect(checked(tester, enforce), isFalse);
+          expect(routesBar, findsNothing);
+          expect(
+            find.byKey(const Key('network-routes-notice')),
+            findsOneWidget,
+          );
+          // With another flip pending, only the one in conflict goes: the
+          // other stays in the bar, and Save then writes it.
+          Future<void> saveIncluded(String routes) async {
+            await reveal(tester, find.text('Included routes'));
+            await tester.tap(find.text('Included routes'));
+            await tester.pumpAndSettle();
+            await tester.enterText(
+              find.descendant(
+                of: find.byType(AlertDialog),
+                matching: find.byType(TextField),
+              ),
+              routes,
+            );
+            await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+            await tester.pumpAndSettle();
+          }
+
+          await saveIncluded('10.0.0.0/8');
+          await flipRoute(tester, enforce);
+          await confirmCompat(tester);
+          await saveIncluded('0.0.0.0/0');
+          expect(control.writes, 4);
+          await saveRoutes(tester);
+          expect(control.writes, 4);
+          expect(
+            find.byKey(const Key('network-routes-notice')),
+            findsOneWidget,
+          );
+          expect(checked(tester, enforce), isFalse);
+          expect(checked(tester, compat), isTrue);
+          expect(summaryText(tester), 'Not saved: $compat → on');
+          await saveRoutes(tester);
+          expect(control.writes, 5);
+          expect(control.settings.hideVPNIcon, isTrue);
+          expect(control.settings.enforceRoutes, isFalse);
+          expect(routesBar, findsNothing);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+
+      testWidgets(
+        'a compatibility exclusion confirmed after its view was left records nothing',
+        (tester) async {
+          final control = RejectableEditors()
+            ..reject = false
+            ..settings = specificRoutes;
+          final quitGate = QuitGate();
+          await mount(tester, control, quitGate: quitGate);
+          await openNetworkRoutes(tester);
+          await flipRoute(tester, compat);
+          await tester.pumpAndSettle();
+          // The native Settings action (Cmd+,) leaves under the question.
+          const channel = MethodChannel('com.elarni/desktop');
+          await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+            channel.name,
+            channel.codec.encodeMethodCall(
+              const MethodCall('action', 'settings'),
+            ),
+            null,
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(ElarniSettings), findsOneWidget);
+          await tester.tap(find.widgetWithText(ElarniDangerButton, 'Continue'));
+          await tester.pumpAndSettle();
+          expect(control.writes, 0);
+          await openNetworkRoutes(tester);
+          expect(checked(tester, compat), isFalse);
+          expect(routesBar, findsNothing);
+          final quit = quitGate.allows();
+          await tester.pumpAndSettle();
+          expect(asked, findsNothing);
+          expect(await quit, isTrue);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+    });
 
     // Addresses are pasted from lists separated every which way, and a bare
     // address means that one host; the platforms take CIDR only.

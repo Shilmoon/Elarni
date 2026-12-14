@@ -624,6 +624,8 @@ func Retire(root string, keep []string, legacyUUID bool) error {
 	if err != nil {
 		return errAssetsUnavailable
 	}
+	// A revision that cannot be removed now stays for the next sweep and does not keep the others.
+	var failed error
 	for _, entry := range entries {
 		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !isRetirableRevision(entry.Name(), legacyUUID) || retained[entry.Name()] {
 			continue
@@ -632,8 +634,8 @@ func Retire(root string, keep []string, legacyUUID bool) error {
 			continue
 		}
 		if err := dir.RemoveAll(entry.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errAssetsUnavailable
+			failed = errAssetsUnavailable
 		}
 	}
-	return nil
+	return failed
 }

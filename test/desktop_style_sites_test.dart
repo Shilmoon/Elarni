@@ -38,7 +38,7 @@ Future<void> _mount(WidgetTester tester, FakeTunnelControl control) async {
 }
 
 ThemeData _lightTheme() =>
-    elarniTheme(brightness: Brightness.light, accent: Colors.blue, windows: true);
+    elarniTheme(brightness: Brightness.light, accent: ElarniPalette.accents['blue']!, windows: true);
 
 void main() {
   testWidgets(
@@ -192,7 +192,7 @@ void main() {
         );
       }
 
-      expectAbove('routing-field:RemoteDNSIP', 'Bootstrap IP');
+      expectAbove('routing-dns-ip:0', 'Bootstrap IP');
       await tester.tap(find.text('Advanced'));
       await tester.pumpAndSettle();
       expectAbove('routing-field:Name', 'Profile name');

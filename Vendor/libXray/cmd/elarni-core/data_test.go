@@ -26,7 +26,7 @@ func TestGeneratedQRSubscriptionRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			decoded, err := decodeQR(data)
+			decoded, err := share.DecodeQRImage(data)
 			if err != nil || decoded != text {
 				t.Fatalf("QR round trip = %q, %v; want %q", decoded, err, text)
 			}

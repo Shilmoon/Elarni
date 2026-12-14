@@ -32,10 +32,11 @@ class RoutingPathTest {
         "networkNote": "IPIfNonMatch",
         "dns": {
           "resolvers": [
-            {"role": "remote", "type": "DoH", "address": "https://cloudflare-dns.com/dns-query", "host": "cloudflare-dns.com", "route": "proxy", "forced": true},
-            {"role": "domestic", "type": "DoU", "address": "77.88.8.8", "host": "77.88.8.8", "route": null, "forced": false}],
-          "second": {"answers": "sites", "sites": [{"text": "domain:ru", "field": "sites", "label": {"kind": "tld", "value": "ru"}, "list": null, "inverted": false}], "lists": ["https://lists.example/ru.txt"]},
-          "hosts": [{"name": "router.lan", "address": "192.168.1.1"}],
+            {"type": "DoH", "address": "https://cloudflare-dns.com/dns-query", "host": "cloudflare-dns.com", "route": "proxy", "forced": true, "answers": "all", "sites": [], "lists": []},
+            {"type": "DoU", "address": "77.88.8.8", "host": "77.88.8.8", "route": null, "forced": false, "answers": "sites",
+             "sites": [{"text": "domain:ru", "field": "sites", "label": {"kind": "tld", "value": "ru"}, "list": null, "inverted": false}], "lists": ["https://lists.example/ru.txt"]}],
+          "system": {"names": ["*.corp.lan", "nas.home.arpa"]},
+          "hosts": [{"name": "*.internal.lan", "address": "192.0.2.11", "wildcard": true}, {"name": "router.lan", "address": "192.168.1.1", "wildcard": false}],
           "fakeDns": true
         },
         "overlaps": [
@@ -63,12 +64,13 @@ class RoutingPathTest {
         assertEquals("IPIfNonMatch", overview.networkNote)
         // Eight rules and one downloaded list.
         assertEquals(9, overview.ruleCount)
-        assertEquals(listOf(PathResolver("DoH", "cloudflare-dns.com", PathAction.Proxy, "remote"), PathResolver("DoU", "77.88.8.8", null, "domestic")), overview.dns.resolvers)
-        val second = requireNotNull(overview.dns.second)
-        assertEquals("sites", second.answers)
+        assertEquals(PathResolver("DoH", "cloudflare-dns.com", PathAction.Proxy), overview.dns.resolvers[0])
+        val second = overview.dns.resolvers[1]
+        assertEquals("sites", second.answers); assertNull(second.route)
         assertEquals(listOf("domain:ru"), second.sites.map { it.text })
         assertEquals(listOf("https://lists.example/ru.txt"), second.lists)
-        assertEquals(listOf("router.lan" to "192.168.1.1"), overview.dns.hosts)
+        assertEquals(listOf("*.corp.lan", "nas.home.arpa"), overview.dns.system)
+        assertEquals(listOf(PathHost("*.internal.lan", "192.0.2.11", true), PathHost("router.lan", "192.168.1.1")), overview.dns.hosts)
         assertTrue(overview.dns.fakeDns)
         assertEquals(PathOverlap(never = true, taken = 1, sites = true, examples = listOf(PathOverlapExample("www.google.cn", PathAction.Block, "geosite:google@cn"))),
             overview.overlaps[PathAction.Proxy to "full:www.google.cn"])
@@ -82,7 +84,7 @@ class RoutingPathTest {
         val unread = JSONObject(overviewJson).apply {
             getJSONArray("groups").getJSONObject(0).getJSONArray("rules").getJSONObject(0).getJSONObject("list").put("count", JSONObject.NULL)
             put("overlaps", JSONObject.NULL); put("networkNote", JSONObject.NULL)
-            getJSONObject("dns").put("second", JSONObject.NULL)
+            getJSONObject("dns").put("system", JSONObject.NULL)
         }
         val read = RoutingExplain.overview(unread)
         val rule = read.groups[0].rules.single()
@@ -90,7 +92,7 @@ class RoutingPathTest {
         assertNull(rule.count)
         assertTrue(read.overlaps.isEmpty())
         assertNull(read.networkNote)
-        assertNull(read.dns.second)
+        assertNull("System DNS off", read.dns.system)
     }
 
     @Test fun aRefusedProfileIsNoOverviewAndIsNotReadAgain() {
@@ -119,7 +121,14 @@ class RoutingPathTest {
         val outside = RoutingExplain.check(JSONObject("""{"target": {"address": "192.168.1.10"}, "outsideVpn": true, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
         assertEquals("192.168.1.10", outside.address); assertTrue(outside.outsideVpn); assertNull(outside.action); assertFalse(outside.uncertain)
         val none = RoutingExplain.check(JSONObject("""{"target": null, "outsideVpn": false, "action": null, "hit": null, "alsoMatch": [], "unchecked": [], "note": null}"""))
-        assertFalse(none.valid)
+        assertFalse(none.valid); assertNull(none.dns)
+        // How the name is looked up (native/elarni-domain/tests/fixtures/routing_explain.json's dns cases).
+        val fixed = RoutingExplain.check(JSONObject("""{"target": {"name": "db.internal.lan"}, "outsideVpn": false, "action": "proxy", "hit": null, "alsoMatch": [], "unchecked": [],
+            "note": null, "dns": {"fake": false, "fixed": {"address": "192.0.2.10", "name": "db.internal.lan", "wildcard": false}, "resolvers": [], "system": null, "uncertain": false}}"""))
+        assertEquals(PathDnsCheck(PathHost("db.internal.lan", "192.0.2.10"), null, false, emptyList(), false), fixed.dns)
+        val system = RoutingExplain.check(JSONObject("""{"target": {"name": "git.corp.lan"}, "outsideVpn": false, "action": "proxy", "hit": null, "alsoMatch": [], "unchecked": [],
+            "note": null, "dns": {"fake": true, "fixed": null, "resolvers": [0, 2], "system": "*.corp.lan", "uncertain": true}}"""))
+        assertEquals(PathDnsCheck(null, "*.corp.lan", true, listOf(0, 2), true), system.dns)
         val extIp = RoutingExplain.meaning(JSONObject("""{"form": "extFile", "file": "custom.dat", "kind": "networks"}"""))
         assertTrue(extIp.network)
         val extSite = RoutingExplain.meaning(JSONObject("""{"form": "extFile", "file": "custom.dat", "kind": "sites"}"""))

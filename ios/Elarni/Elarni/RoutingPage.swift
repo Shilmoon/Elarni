@@ -11,6 +11,7 @@ struct RoutingView: View {
   @State private var sheet: RoutingSheet?
   /// The rules editor pushed on this page.
   @State private var editing: RoutingEditorTarget?
+  @State private var editingCustomDNS = false
   @State private var details: String?
   @State private var routes = false
   @State private var deleting = false
@@ -19,6 +20,8 @@ struct RoutingView: View {
   @State private var showHosts = false
   /// Set by New profile and Duplicate: the profile they add is the one to look at.
   @State private var expectingNew = false
+  /// While the saved kill switch is Strict, the warning that what goes Direct is dropped.
+  @State private var strictWarning: String?
 
   /// The answer for a checked text, kept while the next one is worked out.
   struct CheckState: Equatable { let text: String; let outcome: RoutingCheckOutcome? }
@@ -63,6 +66,7 @@ struct RoutingView: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
         if model.routingProfiles.isEmpty { emptyState } else { profileSection }
+        if model.settings.killSwitch == .strict, let strictWarning { strictNote(strictWarning) }
         answer
         networkStep
         rulesStep
@@ -91,6 +95,9 @@ struct RoutingView: View {
       }
     }
     .sheet(item: $share) { ShareView(item: $0) }
+    .sheet(isPresented: $editingCustomDNS) {
+      NavigationStack { RoutingEditor(customDNS: RoutingDomainDecoder.customDNSFields(model.settings.customDNS)) }
+    }
     .confirmationDialog("Delete this routing profile?", isPresented: $deleting, titleVisibility: .visible, presenting: shown) { profile in
       Button("Delete profile", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.delete(id: profile.id) } } }
     }
@@ -98,6 +105,12 @@ struct RoutingView: View {
       Button("Reset edits", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.reset(id: profile.id) } } }
     }
     .task(id: overviewKey) { if let overviewKey { await cache.load(overviewKey) } }
+    // Asked again when the saved settings, the selected server or the routing changes.
+    .task(id: model.directSourcesKey()) {
+      guard model.settings.killSwitch == .strict else { strictWarning = nil; return }
+      let sources = await model.directSources()
+      if !Task.isCancelled { strictWarning = model.settings.strictDirectWarning(sources) }
+    }
     .task(id: model.routingProfiles.map(\.json)) { await cache.loadCounts(model.routingProfiles.map(\.json)) }
     .task(id: CheckKey(text: trimmed, profile: overviewState == .invalid ? nil : active?.json, files: active?.explainFiles ?? RoutingFiles(),
                        routes: networkRoutes, overview: rules)) { await runCheck() }
@@ -211,6 +224,10 @@ struct RoutingView: View {
       if data.note == "addressNext" { lines.append(String(localized: "No site rule takes it, so Xray checks its address against the network rules next. Enter the address to check that.")) }
       if data.note == "addressFirst" { lines.append(String(localized: "Network rules above are checked against its address first. Enter the address to check them.")) }
       if !data.unchecked.isEmpty { lines.append(String(localized: "Not checked, their contents are not read: \(data.unchecked.map(ruleName).joined(separator: ", "))")) }
+      // How the name is looked up, when the profile's DNS is in use.
+      if let dns = data.dns, dns.fixed != nil || (dnsFromProfile && !dns.resolvers.isEmpty) {
+        lines.append(RoutingWords.checkDNS(dns, rules?.dns, systemDNSUnavailable: model.settings.includeAllNetworks))
+      }
       return lines
     default: return []
     }
@@ -392,6 +409,23 @@ struct RoutingView: View {
     .background(RoutingColors.failure.background, in: RoundedRectangle(cornerRadius: 12))
   }
 
+  /// Strict drops what goes Direct; Standard keeps Direct working.
+  private func strictNote(_ text: String) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(text).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+      Button {
+        model.launch { try await model.saveSettings { $0.killSwitch = .standard } }
+      } label: { Text("Switch to Standard").underline() }
+      .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
+      .disabled(model.busy).accessibilityIdentifier("routing.switchToStandard")
+    }
+    .foregroundStyle(RoutingColors.caution.foreground)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.strictWarning")
+  }
+
   /// While the page shows a profile the subscription does not run: which one runs, and a button that gives the
   /// subscription this one.
   private func viewingStrip(_ profile: RoutingProfile, _ source: ServerSubscription) -> some View {
@@ -550,7 +584,7 @@ struct RoutingView: View {
 
   // MARK: DNS
 
-  private var dnsFromProfile: Bool { model.settings.profileDNSMode != "default" }
+  private var dnsFromProfile: Bool { !["default", "custom"].contains(model.settings.profileDNSMode) }
 
   private var dnsCard: some View {
     let open: (() -> Void)? = if let active, dnsFromProfile, !model.busy { { editing = RoutingEditorTarget(profileID: active.id, section: "dns") } } else { nil }
@@ -566,6 +600,16 @@ struct RoutingView: View {
         }
       }
       dnsContent
+      // Every state has a way on: the shown profile's DNS while a profile supplies it, even turned off, and Custom DNS,
+      // which is the app's, apart from any profile.
+      HStack(spacing: 8) {
+        if let shown, dnsFromProfile {
+          Button("Edit profile DNS") { editing = RoutingEditorTarget(profileID: shown.id, section: "dns") }
+            .accessibilityIdentifier("routing.dns.editProfile")
+        }
+        Button("Custom DNS") { editingCustomDNS = true }.accessibilityIdentifier("routing.dns.custom")
+      }
+      .buttonStyle(.bordered).controlSize(.small).font(.footnote).disabled(model.busy)
     }
     .padding(.horizontal, 12).padding(.vertical, 10)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -576,7 +620,12 @@ struct RoutingView: View {
   }
 
   @ViewBuilder private var dnsContent: some View {
-    if !dnsFromProfile {
+    if model.settings.profileDNSMode == "custom" {
+      subtle(String(localized: "Custom DNS, chosen in Settings → DNS."))
+      if let summary = model.settings.customDNSSummary {
+        dnsRow(String(localized: "Lookups")) { Text(verbatim: summary).accessibilityIdentifier("routing.dns.customSummary") }
+      }
+    } else if !dnsFromProfile {
       subtle(String(localized: "1.1.1.1, chosen in Settings → DNS."))
     } else if let rules {
       dnsRows(rules)
@@ -596,7 +645,19 @@ struct RoutingView: View {
 
   @ViewBuilder private func dnsRows(_ overview: RoutingOverviewData) -> some View {
     let dns = overview.dns
-    let names = (dns.second?.sites.map(RoutingWords.name) ?? []) + (dns.second?.lists.map(RoutingWords.managedList) ?? [])
+    if let system = dns.system {
+      dnsRow(String(localized: "System DNS")) {
+        Text(RoutingWords.join(system.names)).lineLimit(2)
+        Group {
+          if model.settings.includeAllNetworks {
+            Text("The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.")
+          } else {
+            Text("Only these domains · DNS goes directly to your network")
+          }
+        }.font(.caption).foregroundStyle(AppPalette.secondary)
+      }
+      .accessibilityElement(children: .combine).accessibilityIdentifier("routing.dns.system")
+    }
     dnsRow(String(localized: "Lookups")) {
       ForEach(Array(dns.resolvers.enumerated()), id: \.offset) { index, resolver in
         HStack(spacing: 6) {
@@ -604,14 +665,9 @@ struct RoutingView: View {
             .lineLimit(1).truncationMode(.middle)
           if let route = resolver.route { RuleTag(action: route, compact: true) }
         }
-        if index == 1 && dns.second?.answers == "sites" && !names.isEmpty {
-          Text(String(format: String(localized: "routing.dns.for %@", defaultValue: "For %@"), RoutingWords.join(names)))
-            .font(.caption).foregroundStyle(AppPalette.secondary)
+        if let caption = RoutingWords.resolverCaption(dns.resolvers, index) {
+          Text(caption).font(.caption).foregroundStyle(AppPalette.secondary).accessibilityIdentifier("routing.dns.caption.\(index)")
         }
-      }
-      if dns.resolvers.count > 1, names.isEmpty || dns.second?.answers != "sites" {
-        Text(dns.second?.answers == "none" ? String(localized: "Used for no site: its site list is empty") : String(localized: "Used when the first fails or takes over 2 s"))
-          .font(.caption).foregroundStyle(AppPalette.secondary)
       }
     }
     if !dns.hosts.isEmpty {
@@ -640,7 +696,7 @@ struct RoutingView: View {
       Button("Refresh routing data", systemImage: "arrow.clockwise") {
         if let shown { model.launch { try await model.refreshRoutingData(shown) } }
       }
-      .disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
+      .appToolbarIcon().disabled(shown == nil || model.busy).accessibilityIdentifier("routing.refresh")
     }
     ToolbarItem(placement: .topBarTrailing) {
       Menu {
@@ -672,7 +728,7 @@ struct RoutingView: View {
       } label: {
         Label(shown.map { String(localized: "Actions for \($0.name)") } ?? String(localized: "Routing"), systemImage: "ellipsis.circle")
       }
-      .disabled(model.busy).accessibilityIdentifier("routing.actions")
+      .appToolbarIcon().disabled(model.busy).accessibilityIdentifier("routing.actions")
     }
   }
 }

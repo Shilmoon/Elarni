@@ -1,23 +1,18 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'country_names.dart';
 import 'elarni_widgets.dart';
-import 'geodata.dart' show ListKind;
 import 'latest_request.dart';
 import 'per_app_routing.dart' show perAppRuleName, rulePath, serverLabels;
-import 'routing_explain.dart' hide ListKind, RuleHit;
+import 'routing_explain.dart';
 import 'routing_rule_text.dart';
-import 'rule_check.dart' show Overlap, isInvertedRule;
 import 'strings.dart';
 import 'tunnel_channel.dart';
 
 export 'routing_explain.dart' show RuleAction;
-export 'rule_check.dart' show resolverRoute;
 
 /// The group's name, as the interface writes it.
 String actionName(RuleAction action) => ruleActionName(action);
@@ -27,262 +22,6 @@ String ruleKey(RuleAction action) => switch (action) {
   RuleAction.block => 'Block',
   RuleAction.direct => 'Direct',
   RuleAction.proxy => 'Proxy',
-};
-
-/// One rule group: the sites and addresses it matches, and the managed domain
-/// lists that add to it.
-typedef RuleGroup = ({RuleAction action, List<String> sites, List<String> ips});
-
-/// A downloaded list of a routing profile: its link and where its sites go.
-typedef ManagedList = ({RuleAction action, String url});
-
-/// A resolver of a routing profile: "DoH" with its URL, or "DoU" with its IP.
-typedef ProfileResolver = ({String type, String address});
-
-/// A routing profile as the overview reads it, with the fields, aliases and
-/// defaults native decode_routing uses (native/elarni-domain/src/routing.rs).
-final class RoutingRules {
-  const RoutingRules._({
-    required this.groups,
-    required this.managed,
-    required this.proxyFallback,
-    required this.remoteDns,
-    required this.domesticDns,
-    required this.directDnsDomains,
-    required this.directDnsLists,
-    required this.hosts,
-    required this.fakeDns,
-    required this.domainStrategy,
-  });
-
-  /// The rule groups in the order they run; one with no rules is left out.
-  final List<RuleGroup> groups;
-
-  /// The downloaded lists that route sites, in the profile's order: the core
-  /// checks them after every rule of [groups] (merge_managed_routing in
-  /// native/elarni-domain/src/routing.rs).
-  final List<ManagedList> managed;
-
-  /// Whether a connection no rule takes goes to the server.
-  final bool proxyFallback;
-  final ProfileResolver? remoteDns, domesticDns;
-
-  /// The domains the direct resolver answers; null when it answers none of
-  /// its own and is asked after the remote one.
-  final List<String>? directDnsDomains;
-  final List<String> directDnsLists;
-  final Map<String, String> hosts;
-  final bool fakeDns;
-  final String domainStrategy;
-
-  static const _orders = {
-    'block-direct-proxy',
-    'block-proxy-direct',
-    'direct-block-proxy',
-    'direct-proxy-block',
-    'proxy-block-direct',
-    'proxy-direct-block',
-  };
-
-  /// The profile [json] holds; null when it is not a profile's JSON object.
-  static RoutingRules? tryParse(String json) {
-    final Object? value;
-    try {
-      value = jsonDecode(json);
-    } on FormatException {
-      return null;
-    }
-    if (value is! Map) return null;
-    final profile = Map<String, Object?>.from(value);
-    String text(String key, [String? alias]) =>
-        '${profile[key] ?? (alias == null ? null : profile[alias]) ?? ''}'
-            .trim();
-    bool flag(String key, {required bool fallback}) {
-      final value = profile[key];
-      return value == null ? fallback : '$value'.toLowerCase() == 'true';
-    }
-
-    List<String> list(String key) => [
-      if (profile[key] case final List items)
-        for (final item in items)
-          if (item is String && item.trim().isNotEmpty) item.trim(),
-    ];
-    final managed = <ManagedList>[];
-    final dnsLists = <String>[];
-    if (profile['ManagedSources'] case final List sources) {
-      for (final source in sources) {
-        if (source case {
-          'url': final String url,
-          'destination': final String to,
-        } when url.isNotEmpty) {
-          switch (to.toLowerCase()) {
-            case 'dns':
-              dnsLists.add(url);
-            case final name
-                when RuleAction.values.any((action) => action.name == name):
-              managed.add((action: RuleAction.values.byName(name), url: url));
-          }
-        }
-      }
-    }
-    final order = text('RouteOrder').toLowerCase();
-    final groups = <RuleGroup>[
-      for (final name
-          in (_orders.contains(order) ? order : 'block-proxy-direct').split(
-            '-',
-          ))
-        (
-          action: RuleAction.values.byName(name),
-          sites: list('${ruleKey(RuleAction.values.byName(name))}Sites'),
-          ips: list('${ruleKey(RuleAction.values.byName(name))}Ip'),
-        ),
-    ];
-    ProfileResolver? resolver(String role) {
-      final type = text('${role}DNSType').toLowerCase() == 'dou'
-          ? 'DoU'
-          : 'DoH';
-      final ip = switch (text('${role}DNSIP', '${role}DNSIp')) {
-        '' => text('${role}Dns'),
-        final ip => ip,
-      };
-      final address = type == 'DoH' ? text('${role}DNSDomain') : ip;
-      return address.isEmpty && ip.isEmpty
-          ? null
-          : (type: type, address: address.isEmpty ? ip : address);
-    }
-
-    return RoutingRules._(
-      groups: [
-        for (final group in groups)
-          if (group.sites.isNotEmpty || group.ips.isNotEmpty) group,
-      ],
-      managed: managed,
-      proxyFallback: flag('GlobalProxy', fallback: true),
-      remoteDns: resolver('Remote'),
-      domesticDns: resolver('Domestic'),
-      directDnsDomains: profile['DomesticDNSDomains'] is List
-          ? list('DomesticDNSDomains')
-          : null,
-      directDnsLists: dnsLists,
-      hosts: {
-        if (profile['DnsHosts'] case final Map hosts)
-          for (final MapEntry(:key, :value) in hosts.entries) '$key': '$value',
-      },
-      fakeDns:
-          flag('FakeDNS', fallback: false) || flag('FakeDns', fallback: false),
-      domainStrategy: switch (text('DomainStrategy')) {
-        '' => 'IPIfNonMatch',
-        final strategy => strategy,
-      },
-    );
-  }
-}
-
-/// A readable name for a routing [rule]: a list's name, with what kind of
-/// list it is and its code ("geosite:youtube") to look its size up by; else
-/// the site or address as written. Names are made up only where their meaning
-/// is fixed: the rule's own form ("domain:ru"), country codes, the local
-/// network, and how well-known services write their names. Any other list is
-/// named by its code, which in the common list files is the list's name.
-({String label, ListKind? kind, String? code}) ruleLabel(String rule) {
-  final text = rule.trim();
-  final body = text.replaceFirst(RegExp('^!+'), '');
-  final leadingBang = body.length != text.length;
-  final colon = body.indexOf(':');
-  final prefix = colon < 0 ? '' : body.substring(0, colon).toLowerCase();
-  final rawValue = colon < 0 ? body : body.substring(colon + 1);
-  final code = rawValue.toLowerCase();
-  switch (prefix) {
-    case 'geosite' when !leadingBang:
-      return (
-        label: code == 'private' ? l10n.localNetwork : _brands[code] ?? rawValue,
-        kind: ListKind.sites,
-        code: 'geosite:$code',
-      );
-    case 'geoip':
-      final cleanValue = rawValue.replaceFirst(RegExp('^!+'), '');
-      final cleanCode = cleanValue.toLowerCase();
-      // Geoip files name a country's networks by its two-letter code.
-      final country = RegExp(r'^[a-z]{2}$').hasMatch(cleanCode)
-          ? countryName(cleanCode)
-          : null;
-      final base = cleanCode == 'private'
-          ? l10n.localNetwork
-          : country ?? _brands[cleanCode] ?? cleanValue;
-      return (
-        label: isInvertedRule(text) ? l10n.routingOutside(base) : base,
-        kind: ListKind.networks,
-        code: 'geoip:$cleanCode',
-      );
-    case 'domain' when !leadingBang && !rawValue.contains('.') && rawValue.isNotEmpty:
-      return (label: l10n.allTldSites(code), kind: null, code: null);
-    case 'domain' || 'full' when !leadingBang:
-      return (label: rawValue, kind: null, code: null);
-    default:
-      return (label: rule, kind: null, code: null);
-  }
-}
-
-/// How a chip shows [rule]: its name, and for a list what it holds, with its
-/// size when [counts] has the list.
-({String name, String? size}) ruleText(
-  String rule, [
-  Map<String, int> counts = const {},
-]) {
-  final label = ruleLabel(rule);
-  final count = counts[label.code];
-  final size = switch (label.kind) {
-    null => null,
-    ListKind.sites when count != null => l10n.routingSitesCount(
-      count,
-      l10n.routingEntryCount(count),
-    ),
-    ListKind.networks when count != null => l10n.routingNetworksCount(
-      count,
-      l10n.routingEntryCount(count),
-    ),
-    ListKind.sites => l10n.routingSitesKind,
-    ListKind.networks => l10n.routingNetworksKind,
-  };
-  return (name: label.label, size: size);
-}
-
-/// How a rule reads in a chip or a line: its name, with a list's size.
-String ruleName(String rule, [Map<String, int> counts = const {}]) =>
-    switch (ruleText(rule, counts)) {
-      (:final name, size: null) => name,
-      (:final name, size: final size?) => l10n.routingListLabel(name, size),
-    };
-
-/// Codes of the common lists (v2fly domain-list-community and the lists made
-/// from it) that name one service.
-const _brands = {
-  'amazon': 'Amazon',
-  'apple': 'Apple',
-  'cloudflare': 'Cloudflare',
-  'discord': 'Discord',
-  'epicgames': 'Epic Games',
-  'escapefromtarkov': 'Escape from Tarkov',
-  'facebook': 'Facebook',
-  'faceit': 'FACEIT',
-  'github': 'GitHub',
-  'google': 'Google',
-  'google-deepmind': 'Google DeepMind',
-  'google-play': 'Google Play',
-  'instagram': 'Instagram',
-  'microsoft': 'Microsoft',
-  'netflix': 'Netflix',
-  'openai': 'OpenAI',
-  'pinterest': 'Pinterest',
-  'riot': 'Riot Games',
-  'spotify': 'Spotify',
-  'steam': 'Steam',
-  'telegram': 'Telegram',
-  'tiktok': 'TikTok',
-  'twitch': 'Twitch',
-  'twitter': 'X (Twitter)',
-  'whatsapp': 'WhatsApp',
-  'youtube': 'YouTube',
 };
 
 /// The rows of the Apps step: the listed [apps] grouped by [target], the
@@ -360,6 +99,7 @@ class RoutingOverview extends StatefulWidget {
     required this.settings,
     required this.desktopCore,
     this.linux = false,
+    this.systemDnsNotice,
     required this.profiles,
     required this.assignedId,
     required this.subscriptionName,
@@ -368,6 +108,8 @@ class RoutingOverview extends StatefulWidget {
     required this.onEditNetworkRoutes,
     required this.onEditApps,
     required this.onEditProfile,
+    this.onNewProfile,
+    this.onCustomDns,
     required this.onAssign,
     required this.explain,
     this.files,
@@ -379,6 +121,7 @@ class RoutingOverview extends StatefulWidget {
     this.usedBy = const {},
     this.serverCarriesUdp = true,
     this.serverRouting = false,
+    this.notice,
   });
 
   /// The settings as saved, with network route checkboxes flipped and not
@@ -386,6 +129,10 @@ class RoutingOverview extends StatefulWidget {
   final TunnelSettings settings;
   final bool desktopCore;
   final bool linux;
+
+  /// Why the running tunnel's System DNS cannot ask the network (Windows
+  /// VPN); null while it can.
+  final String? systemDnsNotice;
   final List<RoutingProfile> profiles;
 
   /// The profile the chosen server's subscription uses, or null.
@@ -403,6 +150,12 @@ class RoutingOverview extends StatefulWidget {
   final bool enabled;
   final VoidCallback onEditNetworkRoutes, onEditApps;
   final void Function(RoutingProfile profile, {int section}) onEditProfile;
+
+  /// New profile: an empty draft whose Save adds one more profile.
+  final VoidCallback? onNewProfile;
+
+  /// Opens Settings > DNS's Custom DNS, whose Save chooses it for every server.
+  final VoidCallback? onCustomDns;
 
   /// Gives the chosen server's subscription a profile, turning it on when
   /// it is off.
@@ -442,6 +195,9 @@ class RoutingOverview extends StatefulWidget {
   /// running, its own routing decides what the steps above do not.
   final bool serverRouting;
 
+  /// What the page says over the steps about the kill switch, or null.
+  final Widget? notice;
+
   @override
   State<RoutingOverview> createState() => _RoutingOverviewState();
 }
@@ -463,6 +219,10 @@ typedef _Found = ({
 class _RoutingOverviewState extends State<RoutingOverview> {
   TunnelSettings get settings => widget.settings;
   bool get desktopCore => widget.desktopCore;
+  String? get _systemDnsNotice {
+    if (!desktopCore && settings.includeAllNetworks) return l10n.dnsSystemStrict;
+    return widget.systemDnsNotice;
+  }
   List<RoutingProfile> get profiles => widget.profiles;
   String? get assignedId => widget.assignedId;
   String? get subscriptionName => widget.subscriptionName;
@@ -704,12 +464,15 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           subtitle: subscriptionName == null || _viewing
               ? null
               : l10n.routingForSubscription(subscriptionName!),
-          // A turned-off profile can still be edited before it is turned on.
-          onEdit: shown != null && enabled
+          // A turned-off profile can still be edited before it is turned on;
+          // with none shown, the rules are a new profile's.
+          onEdit: !enabled
+              ? null
+              : shown != null
               ? () => widget.onEditProfile(shown)
-              : null,
+              : widget.onNewProfile,
           editKey: const Key('routing-edit-rules'),
-          showEdit: shown != null,
+          showEdit: shown != null || widget.onNewProfile != null,
           children: _rules(
             context,
             overview,
@@ -750,6 +513,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
             ?_problemNote(context),
             ?_viewingStrip(context),
           ],
+          if (widget.notice case final notice?)
+            Padding(padding: const EdgeInsets.only(top: 10), child: notice),
           const SizedBox(height: 16),
           if (constraints.maxWidth >= 760)
             Row(
@@ -1006,6 +771,14 @@ class _RoutingOverviewState extends State<RoutingOverview> {
                   .map((rule) => overviewRuleName(overview, rule))
                   .join(', '),
             ),
+            style: subtle,
+          ),
+        // How the name is looked up, apart from where it goes; Settings'
+        // own DNS replaces the profile's.
+        if (check.dns case final dns? when dns.fixed != null || (settings.useDNSFromJSON && dns.resolvers.isNotEmpty))
+          Text(
+            checkDnsText(dns, overview?.dns, systemDnsUnavailable: _systemDnsNotice != null),
+            key: const Key('routing-check-dns'),
             style: subtle,
           ),
       ],
@@ -1317,7 +1090,18 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           ],
         ),
       ),
+      if (widget.onNewProfile case final create?) ...[
+        const SizedBox(width: 12),
+        _newProfileButton(create),
+      ],
     ],
+  );
+
+  Widget _newProfileButton(VoidCallback create) => OutlinedButton.icon(
+    key: const Key('routing-new-profile'),
+    onPressed: enabled ? create : null,
+    icon: const Icon(CupertinoIcons.add, size: 16),
+    label: Text(l10n.newRoutingProfile),
   );
 
   /// The picker and, for the profile shown, a switch that turns it on or
@@ -1337,6 +1121,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         ),
         _profileMenu(context, shown, act),
       ],
+      if (widget.onNewProfile case final create?)
+        IconButton(
+          key: const Key('routing-new-profile'),
+          tooltip: l10n.newRoutingProfile,
+          onPressed: enabled ? create : null,
+          icon: const Icon(CupertinoIcons.add, size: 19),
+        ),
     ];
     return LayoutBuilder(
       builder: (context, constraints) =>
@@ -1883,17 +1674,26 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     RoutingProfile? active,
     RoutingOverviewData? overview, {
     required bool dim,
-  }) => _DnsPanel(
-    key: const Key('routing-dns-panel'),
-    fromProfile: settings.useDNSFromJSON,
-    hasProfile: active != null,
-    dns: overview?.dns,
-    pending: active != null && _overview.pending,
-    dim: dim,
-    onEdit: active != null && enabled && settings.useDNSFromJSON
-        ? () => widget.onEditProfile(active, section: 1)
-        : null,
-  );
+  }) {
+    final custom = settings.profileDNSMode == 'custom';
+    final shown = _shown;
+    return _DnsPanel(
+      key: const Key('routing-dns-panel'),
+      fromProfile: settings.useDNSFromJSON && !custom,
+      custom: custom ? settings.customDNS ?? const {} : null,
+      systemDnsNotice: _systemDnsNotice,
+      hasProfile: active != null,
+      dns: overview?.dns,
+      pending: active != null && _overview.pending,
+      dim: dim,
+      // A turned-off profile's DNS can be edited before it is turned on.
+      onEditProfile:
+          shown != null && enabled && settings.useDNSFromJSON && !custom
+          ? () => widget.onEditProfile(shown, section: 1)
+          : null,
+      onCustomDns: enabled ? widget.onCustomDns : null,
+    );
+  }
 }
 
 /// The profile's DNS: one fact a row, with where each resolver's own
@@ -1902,22 +1702,34 @@ class _DnsPanel extends StatefulWidget {
   const _DnsPanel({
     super.key,
     required this.fromProfile,
+    required this.custom,
+    required this.systemDnsNotice,
     required this.hasProfile,
     required this.dns,
     required this.pending,
     required this.dim,
-    required this.onEdit,
+    required this.onEditProfile,
+    required this.onCustomDns,
   });
 
   /// Whether the DNS is the profile's; Settings > DNS can set its own.
   final bool fromProfile;
+  final String? systemDnsNotice;
+
+  /// Custom DNS's fields while Settings > DNS chooses it, else null.
+  final Map<String, Object?>? custom;
 
   /// Whether an enabled profile is shown.
   final bool hasProfile;
   final DnsView? dns;
   final bool pending;
   final bool dim;
-  final VoidCallback? onEdit;
+
+  /// The shown profile's DNS, which the profile has whether or not it is on.
+  final VoidCallback? onEditProfile;
+
+  /// Settings > DNS's own resolvers, for every server, apart from any profile.
+  final VoidCallback? onCustomDns;
 
   @override
   State<_DnsPanel> createState() => _DnsPanelState();
@@ -1947,7 +1759,16 @@ class _DnsPanelState extends State<_DnsPanel> {
       ),
     );
     final List<Widget> children;
-    if (!widget.fromProfile) {
+    if (widget.custom case final custom?) {
+      children = [
+        Text(l10n.routingDnsCustom, style: subtle),
+        if (custom.isNotEmpty)
+          row(
+            l10n.routingDnsLookups,
+            Text(customDnsSummary(custom), key: const Key('routing-dns-custom-summary')),
+          ),
+      ];
+    } else if (!widget.fromProfile) {
       children = [Text(l10n.routingDnsFromSettings, style: subtle)];
     } else if (!widget.hasProfile) {
       children = [Text(l10n.routingDnsNoProfile, style: subtle)];
@@ -1955,15 +1776,53 @@ class _DnsPanelState extends State<_DnsPanel> {
       children = [Text(widget.pending ? l10n.checkReading : l10n.checkUnreadable, style: subtle)];
     } else {
       final servers = dns.resolvers;
-      final second = dns.second;
-      final directNames = [
-        for (final site in second?.sites ?? const <RuleView>[])
-          ruleViewName(site),
-        for (final url in second?.lists ?? const <String>[])
-          managedListName(url),
-      ];
       final hosts = dns.hosts;
+      // What a resolver is asked for, under its address.
+      String? caption(int index) {
+        final server = servers[index];
+        switch (server.answers) {
+          case ResolverAnswers.none:
+            return l10n.routingDnsNoSites;
+          case ResolverAnswers.sites:
+            final names = [
+              for (final site in server.sites) ruleViewName(site),
+              for (final url in server.lists) managedListName(url),
+            ];
+            return names.isEmpty
+                ? null
+                : l10n.routingDnsFor(_RoutingOverviewState._join(names));
+          case ResolverAnswers.all:
+            // The first asked for every name needs no note; a later one
+            // stands in for those before it.
+            final earlier = servers
+                .take(index)
+                .where((item) => item.answers == ResolverAnswers.all)
+                .length;
+            return switch (earlier) {
+              0 => null,
+              1 => l10n.routingDnsSecond,
+              _ => l10n.routingDnsLater,
+            };
+        }
+      }
+
       children = [
+        if (dns.system case final names?)
+          row(
+            l10n.dnsSystemTitle,
+            Column(
+              key: const Key('routing-dns-system'),
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  _RoutingOverviewState._join(names),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(widget.systemDnsNotice ?? l10n.dnsSystemOnly, style: small),
+              ],
+            ),
+          ),
         row(
           l10n.routingDnsLookups,
           Column(
@@ -1987,24 +1846,13 @@ class _DnsPanelState extends State<_DnsPanel> {
                     ],
                   ],
                 ),
-                if (index == 1 && directNames.isNotEmpty)
+                if (caption(index) case final text?)
                   Text(
-                    l10n.routingDnsFor(
-                      _RoutingOverviewState._join(directNames),
-                    ),
+                    text,
+                    key: Key('routing-dns-caption-$index'),
                     style: small,
                   ),
               ],
-              // A site list set but empty leaves it no site, and the core
-              // skips it as a fallback too (compiler.rs skipFallback).
-              if (second != null && second.answers != SecondAnswers.sites)
-                Text(
-                  second.answers == SecondAnswers.fallback
-                      ? l10n.routingDnsSecond
-                      : l10n.routingDnsNoSites,
-                  key: const Key('routing-dns-second'),
-                  style: small,
-                ),
             ],
           ),
         ),
@@ -2073,13 +1921,50 @@ class _DnsPanelState extends State<_DnsPanel> {
         ),
       ];
     }
+    // Every state has a way on: the profile's DNS while a profile supplies
+    // it, and Custom DNS, which is the app's, apart from any profile.
+    final actions = [
+      if (widget.onEditProfile case final edit?)
+        OutlinedButton(
+          key: const Key('routing-dns-edit-profile'),
+          onPressed: edit,
+          child: Text(l10n.editProfileDns),
+        ),
+      if (widget.onCustomDns case final custom?)
+        OutlinedButton(
+          key: const Key('routing-dns-custom'),
+          onPressed: custom,
+          child: Text(l10n.customDns),
+        ),
+    ];
     return _Panel(
       title: SettingsCategory.dns.label,
       dim: widget.dim,
-      onEdit: widget.onEdit,
-      children: children,
+      children: [
+        ...children,
+        if (actions.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Wrap(spacing: 8, runSpacing: 6, children: actions),
+          ),
+      ],
     );
   }
+}
+
+/// Custom DNS's resolvers in a line: each one's address and kind, as the
+/// Routing page's DNS panel names them.
+String customDnsSummary(Map<String, Object?> fields) {
+  String resolver(String role) {
+    final doh = fields['${role}DNSType'] == 'DoH';
+    final host = doh
+        ? Uri.tryParse('${fields['${role}DNSDomain'] ?? ''}')?.host ?? ''
+        : '';
+    final address = host.isEmpty ? '${fields['${role}DNSIP'] ?? ''}' : host;
+    return '$address · ${doh ? 'DoH' : 'UDP'}';
+  }
+
+  return {resolver('Remote'), resolver('Domestic')}.join(', ');
 }
 
 TextStyle _subtle(BuildContext context) =>
@@ -2449,13 +2334,11 @@ class _Panel extends StatelessWidget {
     required this.title,
     required this.children,
     this.dim = false,
-    this.onEdit,
   });
 
   final String title;
   final List<Widget> children;
   final bool dim;
-  final VoidCallback? onEdit;
 
   @override
   Widget build(BuildContext context) {
@@ -2477,8 +2360,6 @@ class _Panel extends StatelessWidget {
                 ),
               ),
             ),
-            if (onEdit != null)
-              OutlinedButton(onPressed: onEdit, child: Text(l10n.edit)),
           ],
         ),
         const SizedBox(height: 6),
@@ -2696,32 +2577,33 @@ class RuleOutcome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final brightness = Theme.of(context).brightness;
+    // The same three colors on every accent and platform.
     final (label, icon, background, foreground) = switch (action) {
       RuleAction.block => (
         actionName(action),
         CupertinoIcons.nosign,
-        scheme.errorContainer,
-        scheme.onErrorContainer,
+        ElarniPalette.dangerBackground,
+        ElarniPalette.danger,
       ),
       RuleAction.direct => (
         actionName(action),
         CupertinoIcons.arrow_right,
-        scheme.tertiaryContainer,
-        scheme.onTertiaryContainer,
+        ElarniPalette.infoBackground,
+        ElarniPalette.info,
       ),
       RuleAction.proxy => (
         actionName(action),
         CupertinoIcons.lock,
-        scheme.primaryContainer,
-        scheme.onPrimaryContainer,
+        ElarniPalette.goodBackground,
+        ElarniPalette.good,
       ),
     };
     return _Tag(
       label: label,
       icon: compact ? null : icon,
-      background: background,
-      foreground: foreground,
+      background: background.of(brightness),
+      foreground: foreground.of(brightness),
       compact: compact,
     );
   }
@@ -2731,11 +2613,6 @@ class RuleOutcome extends StatelessWidget {
 /// earlier takes, or that it never applies.
 class OverlapBadge extends StatelessWidget {
   OverlapBadge.view(OverlapView overlap, {super.key})
-    : never = overlap.never,
-      taken = overlap.taken;
-
-  // Legacy constructor kept for routing_rules_editor.dart until PR 4a.
-  OverlapBadge(Overlap overlap, {super.key})
     : never = overlap.never,
       taken = overlap.taken;
 
@@ -2783,26 +2660,6 @@ class OverlapBadge extends StatelessWidget {
     );
   }
 }
-
-/// What a group checked earlier takes of a rule: a heading, then each
-/// example with where it goes and by which rule.
-({String heading, List<String> lines}) overlapWords(Overlap overlap) => (
-  heading: overlap.never
-      ? l10n.overlapNever
-      : overlap.sites
-      ? l10n.overlapSites(overlap.taken)
-      : l10n.overlapNetworks(overlap.taken),
-  lines: [
-    for (final example in overlap.examples)
-      l10n.overlapExample(
-        example.item,
-        actionName(example.hit.action),
-        ruleLabel(example.hit.rule).label,
-      ),
-    if (overlap.taken > overlap.examples.length)
-      l10n.overlapMore(overlap.taken - overlap.examples.length),
-  ],
-);
 
 /// A rounded word in its colours, with an optional icon before it.
 class _Tag extends StatelessWidget {

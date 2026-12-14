@@ -186,10 +186,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         text: String,
         normalize: (String) -> JSONObject = { Native.call("normalizeClientInput", obj("text" to it)) },
         decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
+        subscriptionOnly: Boolean = false,
         onSubscription: ((id: String, existing: Boolean) -> JSONObject?)? = null,
     ): JSONObject? {
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
         val input = normalize(text)
+        // A link entered as a subscription's ([subscriptionOnly]) comes in only as one: a server's link, an HTTP proxy or a
+        // routing link the shared reader tells apart adds nothing.
+        if (subscriptionOnly && input.string("kind") != "subscription") throw AppFailure("not_subscription_url")
         val content = input.getString("text")
         if (decodeRouting(content) != null) { importRouting(content); return null }
         // The core tells a subscription from a proxy link, as on every platform: an http(s) URL is an HTTP proxy at
@@ -257,6 +261,25 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             "importedName" to input.opt("name"), "shareLink" to input.opt("shareLink"),
             "format" to "source", "status" to "pending", "nodes" to JSONArray(), "links" to obj("source" to url)))
         return id
+    }
+    /** What [added], the subscription an import was adding, keeps when its first download fails: its id, link and names as
+     *  [addSource] stored them, and no server or anything else a download or a review brought (a redirect, an approved chain,
+     *  a schedule or risks). Null when [addSource] would refuse the link, or the download always would (a port outside
+     *  1-65535), or this catalog has the subscription or its link already: a failure neither replaces a stored subscription
+     *  nor brings back a deleted one. */
+    internal fun failedImport(added: JSONObject): JSONObject? {
+        val id = added.string("id"); val url = added.string("url")
+        if (id.isEmpty() || safeURL(url) == null || URI(url).port.let { it != -1 && it !in 1..65535 } ||
+            sources.any { it.string("id") == id || it.string("url") == url }) return null
+        return obj("id" to id, "url" to url, "name" to added.string("name", URI(url).host), "importedName" to added.opt("importedName"),
+            "shareLink" to added.opt("shareLink"), "format" to "source", "status" to "pending", "nodes" to JSONArray(), "links" to obj("source" to url))
+    }
+    /** Stores [added] ([failedImport]) with its failed first download [code], so that Download options and Refresh reach it;
+     *  [manual] starts the short retries. Returns whether it was stored. */
+    fun keepFailedImport(added: JSONObject, code: String, manual: Boolean = true): Boolean {
+        val record = failedImport(added) ?: return false
+        putSource(record); refreshFailed(record.getString("id"), code, manual)
+        return true
     }
     private fun feedURL(source: JSONObject, format: String) = if (format == "source") source.getString("url") else source.mapObject("links").getString(format)
     /** The X-HWID the next refresh of this subscription sends, named by the same Go code. */
@@ -454,8 +477,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (routeId == null) assignments.remove(sourceId) else assignments.put(sourceId, routeId)
         if (byUser) source.put("manualRouting", true)
     }
-    fun importRouting(content: String, provider: String? = null, update: String? = null, forceNew: Boolean = false): String? {
-        val parsed = Native.domain("decodeRouting", obj("content" to content)).getJSONObject("import")
+    /** [own] is the user's own profile (an editor's save, a copy, a backup): its System DNS names stay. An import or a
+     *  provider's profile cannot turn System DNS on: the decoder drops them. */
+    fun importRouting(content: String, provider: String? = null, update: String? = null, forceNew: Boolean = false, own: Boolean = false): String? {
+        val parsed = Native.domain("decodeRouting", obj("content" to content, "keepSystemDns" to (own && provider == null))).getJSONObject("import")
         val target = provider ?: nodes.firstOrNull { it.string("id") == selected }?.let { sourceFor(selected).string("id") }
         if (parsed.string("action") == "off") {
             if (target == null) throw AppFailure("no_selection")
@@ -574,6 +599,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             "perAppMode" to setting.getString("perAppMode"), "perAppProcesses" to JSONArray(setting.strings("perAppProcesses").map(::process)))
         // Validating every server leaves targets out: one deleted server must fail its app's connect, not every catalog change.
         if (perApp) runtime.put("perAppTargets", perAppTargets(setting, ::process))
+        if (setting.optString("profileDNSMode") == "custom") setting.optJSONObject("customDNS")?.let { runtime.put("customDns", it) }
         (if (setting.getBoolean("inboundAuthEnabled")) data.getJSONObject("inboundCredentials") else inboundAuth)?.let { runtime.put("inboundAuth", it) }
         val request = obj("socksPort" to setting.getInt("socksPort"), "packetBackend" to if (vpn) "xrayTun" else "nativeTun2Proxy", "tunMtu" to ElarniVpnService.MTU, "runtime" to runtime)
         route?.let { request.put("routes", it.getJSONObject("routeModel")) }
@@ -794,7 +820,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             value.put("nodes", JSONArray(values.take(shown))).put("hiddenNodes", JSONArray(values.drop(shown)))
         }
         backup.objects("routes").forEach { raw ->
-            val id = importRouting(raw.getJSONObject("profile").toString(), forceNew = true) ?: throw AppFailure("invalid_backup")
+            val id = importRouting(raw.getJSONObject("profile").toString(), forceNew = true, own = true) ?: throw AppFailure("invalid_backup")
             routeIDs[raw.getString("id")] = id
             route(id).put("enabled", raw.optBoolean("enabled")).put("edited", raw.optBoolean("edited"))
             if (raw.has("providerProfile")) route(id).put("original", Native.domain("decodeRouting", obj("content" to raw.getJSONObject("providerProfile").toString())).getJSONObject("import").getJSONObject("profile"))

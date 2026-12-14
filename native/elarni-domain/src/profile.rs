@@ -36,6 +36,8 @@ pub struct CompiledProfile {
     pub failover: Option<ProfileFailover>,
     /// The failover candidates that do not stand in, each with the reason.
     pub left_out: Vec<FailoverLeftOut>,
+    /// The prefix of the tags that are Elarni's in `config` (`Tunnel::prefix`).
+    pub(crate) prefix: String,
 }
 
 /// A server's identity for failover deduplication: its tag-stripped standing outbound plus the
@@ -60,7 +62,7 @@ pub(crate) type ServerIdentity = (Value, OutboundDnsView);
 /// (case-insensitively) without stripping trailing dots.
 pub(crate) fn exact_host_key(key: &str) -> Option<String> {
     let bare = key.strip_prefix("full:").unwrap_or(key);
-    if bare.contains(':') {
+    if bare.contains(':') || bare.starts_with("*.") {
         return None;
     }
     Some(bare.to_ascii_lowercase())
@@ -123,6 +125,21 @@ pub(crate) fn outbound_dns_view(
     let Some(map) = dns_hosts.as_object() else {
         return OutboundDnsView::default();
     };
+    // With wildcard hosts, Xray canonicalizes exact names, including alias targets.
+    // Without wildcards the legacy full matcher still distinguishes a trailing dot.
+    let wildcards = map
+        .keys()
+        .any(|key| key.strip_prefix("full:").unwrap_or(key).starts_with("*."));
+    let canonical = |name: String| {
+        if wildcards {
+            let bare = name.strip_suffix('.').unwrap_or(&name);
+            if let Ok(url::Host::Domain(domain)) = url::Host::parse(bare) {
+                return domain;
+            }
+            return bare.to_owned();
+        }
+        name
+    };
     let mut patterns = BTreeMap::new();
     for (key, value) in map {
         if exact_host_key(key).is_none() {
@@ -135,12 +152,13 @@ pub(crate) fn outbound_dns_view(
     let mut exact = BTreeMap::new();
     let mut visited = BTreeSet::new();
     while let Some(name) = queue.pop() {
+        let name = canonical(name);
         if !visited.insert(name.clone()) {
             continue;
         }
         let mut matched: Vec<Value> = map
             .iter()
-            .filter(|(key, _)| exact_host_key(key).as_deref() == Some(name.as_str()))
+            .filter(|(key, _)| exact_host_key(key).map(canonical).as_deref() == Some(name.as_str()))
             .map(|(_, value)| normalize_host_value(value))
             .collect();
         if matched.is_empty() {
@@ -564,7 +582,7 @@ fn normalize_xray_dns_address(address: &str) -> &str {
 // Xray normalizes each address via net.ParseAddress and parses it with Go's url.Parse (where
 // an empty trailing `#` fragment is omitted from u.String(), and non-ASCII runes are
 // percent-encoded so only ASCII case variants match "localhost").
-fn is_system_dns_address(address: &str) -> bool {
+pub(crate) fn is_system_dns_address(address: &str) -> bool {
     let normalized = normalize_xray_dns_address(address);
     let bare = normalized.strip_suffix('#').unwrap_or(normalized);
     bare.eq_ignore_ascii_case("localhost")
@@ -575,6 +593,10 @@ fn is_system_dns_address(address: &str) -> bool {
 
 fn without_system_resolver(dns: &Value) -> Value {
     let mut dns = dns.clone();
+    // Only the user's own routing profile asks the network's resolver first (System DNS).
+    if let Some(dns) = dns.as_object_mut() {
+        dns.remove("systemLookup");
+    }
     if let Some(servers) = dns.get_mut("servers").and_then(Value::as_array_mut) {
         servers.retain(|server| {
             !server
@@ -626,6 +648,7 @@ pub fn compile_profile(
     runtime: &RuntimeOptions,
     preferred_ip: Option<PreferredIp>,
 ) -> Result<CompiledProfile, CompileError> {
+    let prefix;
     let (config, failover, left_out) = if runtime.failover_candidates.is_empty() {
         let tunnel = compile_tunnel(
             profile,
@@ -636,6 +659,7 @@ pub fn compile_profile(
             runtime,
             preferred_ip,
         )?;
+        prefix = tunnel.prefix;
         (tunnel.config, tunnel.failover, Vec::new())
     } else {
         // A candidate's own tunnel is compiled as the tunnel is, by itself: the request its
@@ -652,6 +676,7 @@ pub fn compile_profile(
             &own,
             preferred_ip,
         )?;
+        prefix = tunnel.prefix.clone();
         own.failover_servers.clear();
         crate::rule_sets::stand_in(
             tunnel,
@@ -684,6 +709,7 @@ pub fn compile_profile(
         endpoints,
         failover,
         left_out,
+        prefix,
     })
 }
 
@@ -949,7 +975,11 @@ pub(crate) fn compile_tunnel(
     owned_runtime.per_app_mode = crate::model::PerAppMode::Off;
     owned_runtime.fragmentation_enabled = false;
     owned_runtime.preferred_ip = preferred_ip.unwrap_or(PreferredIp::Automatic);
-    if runtime.profile_dns_mode == ProfileDnsMode::Default {
+    // Custom without resolvers takes the app's default, as Default does.
+    if matches!(
+        runtime.profile_dns_mode,
+        ProfileDnsMode::Default | ProfileDnsMode::Custom
+    ) {
         owned_runtime.use_dns_from_json = false;
     }
     let provider_dns = profile
@@ -1466,7 +1496,7 @@ pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileE
     Ok(())
 }
 
-fn selector_matches(tag: &str, selector: &str) -> bool {
+pub(crate) fn selector_matches(tag: &str, selector: &str) -> bool {
     selector
         .strip_prefix("elarni-exact:")
         .map_or_else(|| tag.starts_with(selector), |exact| tag == exact)

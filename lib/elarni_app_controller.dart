@@ -11,6 +11,7 @@ extension _HomeController on _ElarniHomeState {
       _refreshAutomation(),
     ]);
     _firstLoaded = true;
+    _followDirectSources();
     if (mounted && _connectAfterLoad) {
       _connectAfterLoad = false;
       if (_canConnect) unawaited(_connect());
@@ -324,6 +325,7 @@ extension _HomeController on _ElarniHomeState {
         _set(() {
           _settings = value;
           _settingsLoaded = true;
+          _dropSavedRouteChecks();
         });
         _configureMonitoring();
         await _loadInboundLogin();
@@ -358,15 +360,144 @@ extension _HomeController on _ElarniHomeState {
       !_settings.inboundAuthEnabled;
 
   // Only while it blocks: the connection failed and the guard, or on macOS
-  // Include all networks, keeps traffic from leaving outside the tunnel. In
-  // System proxy mode the OS proxy stays on the closed listener.
+  // the kill switch at Standard or Strict, keeps traffic from leaving outside
+  // the tunnel. In System proxy mode the OS proxy stays on the closed listener.
   bool get _blockingWithoutVPN =>
       _stateAvailable &&
       _state == TunnelState.failed &&
       (widget.desktopCore
           ? (_settings.xrayTunEnabled || _settings.systemProxy) &&
                 _settings.blockWithoutVPN
-          : _settings.includeAllNetworks);
+          : _settings.killSwitchLevel != KillSwitchLevel.off);
+
+  /// Saves the macOS kill switch at [level], as its switch saved it.
+  void _saveKillSwitchLevel(KillSwitchLevel level) {
+    final next = _settings.withKillSwitchLevel(level);
+    if (next.routeEnforcementError case final error?) {
+      _set(() => _message = routeEnforcementText(error));
+    } else {
+      unawaited(_saveSettings(next));
+    }
+  }
+
+  /// macOS under Strict: asks where traffic goes Direct when what the answer
+  /// depends on changed, and says it once while something does.
+  void _followDirectSources() {
+    if (!mounted || widget.desktopCore || !_firstLoaded) return;
+    if (_settings.killSwitchLevel != KillSwitchLevel.strict) {
+      if (_directSourcesAsked != null) {
+        _directSourcesRun++;
+        _set(() {
+          _directSources = null;
+          _directSourcesAsked = _directSourcesFor = null;
+        });
+      }
+      return;
+    }
+    final inputs = (_settings, _subscriptions, _routing);
+    final asked = _directSourcesAsked;
+    if (asked != null && _sameDirectInputs(asked, inputs)) {
+      _offerStrictNotice();
+      return;
+    }
+    _directSourcesAsked = inputs;
+    final run = ++_directSourcesRun;
+    unawaited(() async {
+      List<DirectSource>? answer;
+      try {
+        answer = await widget.tunnelControl.directSources();
+      } on Object {
+        // Not known: no warning.
+      }
+      if (!mounted || run != _directSourcesRun) return;
+      _set(() {
+        _directSources = answer;
+        _directSourcesFor = inputs;
+      });
+    }());
+  }
+
+  // Periodic reads give new objects: equal values ask nothing.
+  static bool _sameDirectInputs(_DirectInputs a, _DirectInputs b) =>
+      (identical(a.$1, b.$1) || _sameJson(a.$1.toMap(), b.$1.toMap())) &&
+      (identical(a.$2, b.$2) ||
+          a.$2.signature != null && a.$2.signature == b.$2.signature) &&
+      identical(a.$3, b.$3);
+
+  /// Strict blocks what goes Direct: says from where, with the change to
+  /// Standard. Null while nothing is known to go Direct.
+  Widget? _strictDirectWarning() {
+    final sources = _directSources;
+    if (widget.desktopCore ||
+        _settings.killSwitchLevel != KillSwitchLevel.strict ||
+        sources == null ||
+        sources.isEmpty) {
+      return null;
+    }
+    return DetailNotice(
+      key: const Key('strict-direct-warning'),
+      icon: CupertinoIcons.exclamationmark_triangle,
+      title: l10n.strictDirectWarningTitle,
+      body: l10n.strictDirectWarningBody(directSourceNames(sources)),
+      warning: true,
+      action: OutlinedButton(
+        onPressed: _busy
+            ? null
+            : () => _saveKillSwitchLevel(KillSwitchLevel.standard),
+        child: Text(l10n.switchToStandard),
+      ),
+    );
+  }
+
+  /// Says once, over the window, that Strict blocks what goes Direct: for
+  /// those who had the kill switch on before its levels. Remembered once it
+  /// is on screen; while the answer is not known, the window is hidden or
+  /// another dialog is over the page, it waits and is offered every second.
+  void _offerStrictNotice() {
+    final sources = _directSources;
+    if (_strictNoticeOpen ||
+        _busy ||
+        !_windowShown ||
+        sources == null ||
+        sources.isEmpty ||
+        !identical(_directSourcesAsked, _directSourcesFor) ||
+        !widget.desktop.available ||
+        widget.desktop.strictDirectNoticeShown ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _strictNoticeOpen = true;
+    final choice = showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(l10n.strictDirectWarningTitle),
+        content: Text(l10n.strictDirectWarningBody(directSourceNames(sources))),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(l10n.notNow),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(l10n.switchToStandard),
+          ),
+        ],
+      ),
+    );
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => unawaited(widget.desktop.rememberStrictDirectNotice()),
+    );
+    unawaited(
+      choice.then((standard) {
+        _strictNoticeOpen = false;
+        if (standard == true &&
+            mounted &&
+            _settings.killSwitchLevel == KillSwitchLevel.strict) {
+          _saveKillSwitchLevel(KillSwitchLevel.standard);
+        }
+      }),
+    );
+  }
 
   Future<void> _allowAppsWithoutLogin() async {
     final ports = _settings.httpInboundEnabled
@@ -981,7 +1112,10 @@ extension _HomeController on _ElarniHomeState {
     try {
       final saved = await widget.tunnelControl.updateTunnelSettings(value);
       if (mounted) {
-        _set(() => _settings = saved);
+        _set(() {
+          _settings = saved;
+          _dropSavedRouteChecks();
+        });
         _configureMonitoring();
       }
       await _refreshState();
@@ -1125,13 +1259,39 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  /// Leaving the per-app page saves its unsaved edits first, as "Save changes"
-  /// does; so do an import, which lands on Home, and a quit. Edits that cannot
-  /// be saved keep the page open, where the editor says why; Cancel drops them.
+  /// Leaving the per-app page with edits not saved asks whether to save them,
+  /// as an import, which lands on Home, and a quit do. Stay keeps the page,
+  /// Don't save drops them, and Save saves as the save bar does: edits that
+  /// cannot be saved keep the page open, where the editor says why.
   /// Whether the Routing view open now may close: an editor's changes not
   /// saved are asked about, per-app edits are saved or not as asked.
   Future<bool> _leaveRoutingView({bool forQuit = false}) async {
     if (_page != DesktopPage.routing) return true;
+    // Network route switches flipped and not saved are asked about as
+    // per-app edits are; a save of them running decides instead, and only
+    // a switch flipped while it ran is still asked about.
+    if (_routingTab == 2) {
+      if (_routeChecksSave case final running?) {
+        if (!await running || !mounted) return false;
+      }
+      if (_routeChecks == null) return true;
+      if (forQuit) {
+        await widget.quitGate?.beginConfirming();
+        if (!mounted) return true;
+      }
+      final bool? save;
+      try {
+        save = await _askSavePerApp(_routeChecksSummary());
+      } finally {
+        if (forQuit) widget.quitGate?.confirming = false;
+      }
+      if (save == null || !mounted) return false;
+      if (!save) {
+        _set(() => _routeChecks = null);
+        return true;
+      }
+      return await _saveRouteChecks() && _routeChecks == null;
+    }
     if (_routingTab == 3) {
       final editing = _routingEditing;
       if (editing == null || !editing.draft.dirty) return true;
@@ -1151,6 +1311,9 @@ extension _HomeController on _ElarniHomeState {
     }
     final draft = _perAppDraft;
     if (_routingTab != 1 || draft == null) return true;
+    // A save running decides, and nothing is asked: saved, the page closes;
+    // refused, it stays, where the editor says why.
+    if (draft.saving case final running?) return await running;
     if (draft.hasUnsavedTextEdit) {
       if (forQuit) {
         await widget.quitGate?.beginConfirming();
@@ -1168,6 +1331,21 @@ extension _HomeController on _ElarniHomeState {
       }
     }
     if (!draft.dirty) return true;
+    if (forQuit) {
+      await widget.quitGate?.beginConfirming();
+      if (!mounted) return true;
+    }
+    final bool? save;
+    try {
+      save = await _askSavePerApp(draft.summary?.call() ?? '');
+    } finally {
+      if (forQuit) widget.quitGate?.confirming = false;
+    }
+    if (save == null || !mounted) return false;
+    if (!save) {
+      _set(draft.discard);
+      return true;
+    }
     return await draft.save?.call() ?? true;
   }
 
@@ -1229,7 +1407,7 @@ extension _HomeController on _ElarniHomeState {
 
   /// Flips a network route checkbox. One the routes as they are cannot take,
   /// such as enforcement of the default routes, stays as it is and the tab
-  /// says why; the rest save together, see [_routeToggled].
+  /// says why; the rest wait in the save bar until saved or discarded.
   void _flipRoute(TunnelSettings Function(TunnelSettings) update) {
     final before = _withRouteChecks(_settings);
     final next = update(before);
@@ -1255,19 +1433,48 @@ extension _HomeController on _ElarniHomeState {
             _routeChecks?.hideVPNIcon,
           ),
         );
+        _dropSavedRouteChecks();
       }
     });
-    if (error == null) _routeToggled();
   }
 
-  /// A flipped route checkbox saves itself once the checkboxes have been left
-  /// alone for a moment, so several flipped in a row make one save.
-  void _routeToggled() {
-    _routeToggleTimer?.cancel();
-    _routeToggleTimer = Timer(
-      settingsAutoApplyDelay,
-      () => unawaited(_saveRouteChecks()),
+  /// Keeps of [_routeChecks] only the switches that differ from the settings
+  /// as saved: one flipped back, or saved so meanwhile, is no change.
+  void _dropSavedRouteChecks() {
+    final checks = _routeChecks;
+    if (checks == null) return;
+    bool? unsaved(bool? flipped, bool saved) =>
+        flipped == saved ? null : flipped;
+    final kept = (
+      enforceRoutes: unsaved(checks.enforceRoutes, _settings.enforceRoutes),
+      includeAllNetworks: unsaved(
+        checks.includeAllNetworks,
+        _settings.includeAllNetworks,
+      ),
+      hideVPNIcon: unsaved(checks.hideVPNIcon, _settings.hideVPNIcon),
     );
+    _routeChecks =
+        kept ==
+            (enforceRoutes: null, includeAllNetworks: null, hideVPNIcon: null)
+        ? null
+        : kept;
+  }
+
+  /// What the route switches flipped and not saved change, as the save bar
+  /// and the question on leaving say it.
+  String _routeChecksSummary() {
+    final checks = _routeChecks;
+    String item(String name, bool on) => on
+        ? l10n.networkRouteSummaryOn(name)
+        : l10n.networkRouteSummaryOff(name);
+    return [
+      if (checks?.enforceRoutes case final on?)
+        item(l10n.enforceTunnelRoutes, on),
+      if (checks?.includeAllNetworks case final on?)
+        item(l10n.includeAllNetworks, on),
+      if (checks?.hideVPNIcon case final on?)
+        item(l10n.compatibilityRouteExclusions, on),
+    ].join(' · ');
   }
 
   /// Clears only the checkbox fields that belonged to the [sent] batch,
@@ -1297,44 +1504,39 @@ extension _HomeController on _ElarniHomeState {
         : remaining;
   }
 
-  /// Saves the flipped route checkboxes; false when they could not be saved
-  /// as flipped, and the page says why.
+  /// Saves the flipped route checkboxes, as the save bar's Save does; false
+  /// when they could not be saved as flipped, and the window says why. A
+  /// refused save keeps them in the bar.
   Future<bool> _saveRouteChecks() {
-    _routeToggleTimer?.cancel();
     if (_routeChecksSave case final active?) return active;
     if (!mounted) return Future.value(false);
     if (_routeChecks == null) return Future.value(true);
-    // Another save is running; this one follows it.
-    if (_busy) {
-      _routeToggled();
-      return Future.value(false);
-    }
+    // Another save is running; the bar keeps them.
+    if (_busy) return Future.value(false);
     final sent = _routeChecks!;
     final next = _withRouteChecks(_settings);
-    if (next.enforceRoutes == _settings.enforceRoutes &&
-        next.includeAllNetworks == _settings.includeAllNetworks &&
-        next.hideVPNIcon == _settings.hideVPNIcon) {
-      _set(() => _clearSentRouteChecks(sent));
-      return Future.value(true);
-    }
-    // Settings saved elsewhere since the flip, such as the kill switch.
+    // Settings saved elsewhere since the flip, such as the kill switch. Only
+    // the flip in conflict goes: Enforce, or else Include all networks while
+    // enforcement is saved on; the others stay in the bar.
     if (next.routeEnforcementError case final error?) {
       _set(() {
-        _clearSentRouteChecks(sent);
+        _routeChecks = (
+          enforceRoutes: null,
+          includeAllNetworks: sent.enforceRoutes == null
+              ? null
+              : sent.includeAllNetworks,
+          hideVPNIcon: sent.hideVPNIcon,
+        );
+        _dropSavedRouteChecks();
         _routesNotice = routeEnforcementText(error);
       });
-      if (_routeChecks != null) _routeToggled();
       return Future.value(false);
     }
     late final Future<bool> save;
     save = () async {
       final saved = await _saveSettings(next);
-      // Clear only the batch that was sent so edits confirmed mid-write stay
-      // queued and flush next.
-      if (mounted) {
-        _set(() => _clearSentRouteChecks(sent));
-        if (_routeChecks != null) _routeToggled();
-      }
+      // Clear only the batch that was sent.
+      if (saved && mounted) _set(() => _clearSentRouteChecks(sent));
       return saved;
     }().whenComplete(() {
       if (identical(_routeChecksSave, save)) _routeChecksSave = null;
@@ -1343,55 +1545,19 @@ extension _HomeController on _ElarniHomeState {
     return save;
   }
 
-  /// A quit takes ownership of pending route checkbox and route-list saves,
-  /// waits for any in-flight write, and stays when one is refused; then asks
-  /// what leaving the open routing view asks.
+  /// A quit waits for a route-list or route checkbox save already running
+  /// and stays when it is refused; then asks what leaving the open routing
+  /// view asks.
   Future<bool> _beforeQuit() async {
     final gate = widget.quitGate;
     gate?.deciding = true;
     try {
-      bool cancelQuit() {
-        // Quit cancelled the debounce timer before waiting; if pending checkbox
-        // edits remain when quit gives up ownership, resume autosaving them.
-        if (mounted && _routeChecks != null && _routeChecksSave == null) {
-          _routeToggled();
-        }
-        return false;
-      }
-
       for (var pass = 0; pass < 8; pass++) {
-        // Cancel the debounce timer before waiting so it cannot fire and clear
-        // _routeChecks behind quit's back.
-        _routeToggleTimer?.cancel();
-        if (_routeListSave case final active?) {
-          if (!await active) return cancelQuit();
-          continue;
-        }
-        if (_routeChecksSave case final active?) {
-          if (!await active) return cancelQuit();
-          continue;
-        }
-        if (_routeChecks == null) break;
-        // A running save ends within its own timeouts; this bounds the wait.
-        for (
-          var wait = 0;
-          _busy &&
-              _routeChecksSave == null &&
-              _routeListSave == null &&
-              mounted &&
-              wait < 600;
-          wait++
-        ) {
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        }
-        if (_routeListSave != null || _routeChecksSave != null) continue;
-        if (_busy || !await _saveRouteChecks()) return cancelQuit();
+        final active = _routeListSave ?? _routeChecksSave;
+        if (active == null) break;
+        if (!await active) return false;
       }
-      if (_routeListSave != null ||
-          _routeChecksSave != null ||
-          _routeChecks != null) {
-        return cancelQuit();
-      }
+      if (_routeListSave != null || _routeChecksSave != null) return false;
       return await _leaveRoutingView(forQuit: true);
     } finally {
       gate?.deciding = false;
@@ -1419,7 +1585,9 @@ extension _HomeController on _ElarniHomeState {
       );
       if (confirmed != true) return;
     }
-    if (!mounted) return;
+    // Confirmed after Network routes was left (Cmd+, an import): no bar would
+    // show the flip, so it is not kept.
+    if (!mounted || _page != DesktopPage.routing || _routingTab != 2) return;
     _flipRoute((settings) => settings.copyWith(hideVPNIcon: enabled));
   }
 
@@ -1685,14 +1853,25 @@ extension _HomeController on _ElarniHomeState {
     if (_busy) return;
     // Before the clipboard is read or a file is asked for.
     if (!await _leaveRoutingView() || !mounted || _busy) return;
+    var previousSubscriptions = {
+      for (final group in _subscriptions.subscriptions) group.id,
+    };
+    // A typed subscription link is added by its dialog; what that returned
+    // goes on as any import's result does.
+    final typed = switch (source) {
+      'url' => await _enterSubscriptionUrl(),
+      'server' => await _newServer(),
+      _ => null,
+    };
+    if (!mounted || (const {'url', 'server'}.contains(source) && typed == null))
+      return;
+    if (typed != null) previousSubscriptions = typed.before;
     _set(() {
       _busy = _importing = true;
       _message = null;
     });
-    final previousSubscriptions = {
-      for (final group in _subscriptions.subscriptions) group.id,
-    };
     try {
+      if (typed?.error case final error?) throw error;
       final clipboard = source == 'clipboard'
           ? (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim()
           : null;
@@ -1701,10 +1880,12 @@ extension _HomeController on _ElarniHomeState {
         _set(() => _message = l10n.clipboardEmpty);
         return;
       }
-      final result = await widget.tunnelControl.importClientProfiles(
-        source: source == 'clipboard' ? 'text' : source,
-        content: clipboard,
-      );
+      final result =
+          typed?.result ??
+          await widget.tunnelControl.importClientProfiles(
+            source: source == 'clipboard' ? 'text' : source,
+            content: clipboard,
+          );
       if (await _applySubscriptionOperation(result)) {
         await _refreshRouting();
         // An import lands on Home, even when it brings a routing profile; an
@@ -1724,31 +1905,155 @@ extension _HomeController on _ElarniHomeState {
         final added = _subscriptions.subscriptions.any(
           (group) => !previousSubscriptions.contains(group.id),
         );
-        final message = switch (error) {
-          // The provider sent what Elarni cannot read: no network problem.
-          PlatformException(code: 'unencrypted_server') when added =>
-            l10n.subscriptionAddedUnencrypted,
-          PlatformException(code: 'unsupported_profile') when added =>
-            l10n.subscriptionAddedUnreadable,
-          _ when added => l10n.subscriptionAddedFirstDownloadFailed,
-          PlatformException(code: 'unsupported_profile') =>
-            l10n.unsupportedProfileTryJson,
-          PlatformException(code: 'unencrypted_server') =>
-            l10n.unencryptedServer,
-          PlatformException(code: 'catalog_limit') => l10n.catalogLimit,
-          PlatformException(code: 'no_selected_subscription') =>
-            l10n.selectServerFirstRoutingLink,
-          PlatformException(code: 'import_too_large' || 'input_too_large') =>
-            l10n.importFileTooLarge,
-          PlatformException(code: 'invalid_qr_image') => l10n.noQrCodeInImage,
-          _ => l10n.couldNotImport,
-        };
-        _set(() => _message = message);
+        _set(() => _message = _importFailure(error, added: added));
       }
     } finally {
       if (mounted) _set(() => _busy = _importing = false);
     }
   }
+
+  /// Enter subscription URL: adds the link the user types as a subscription
+  /// only, never as a server, an HTTP proxy or a routing profile. Null when the
+  /// user cancels; otherwise what adding it returned, or the error of a first
+  /// download that failed after the subscription was kept, with the
+  /// subscriptions stored [before] that add. A link refused with nothing added
+  /// shows in the dialog, which keeps it.
+  Future<
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+  >
+  _enterSubscriptionUrl() async {
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+    outcome;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => SubscriptionUrlDialog(
+        onSubmit: (url) async {
+          _set(() {
+            _busy = _importing = true;
+            _message = null;
+          });
+          try {
+            // What is stored as this add starts: a subscription added while
+            // the dialog was open is not the typed link's.
+            await _refreshSubscriptions();
+            if (!mounted) return null;
+            final before = {
+              for (final group in _subscriptions.subscriptions) group.id,
+            };
+            try {
+              outcome = (
+                result: await widget.tunnelControl.addSubscription(url),
+                error: null,
+                before: before,
+              );
+              return null;
+            } on Object catch (error) {
+              // Only a link the shared reader calls no subscription is
+              // refused before anything is stored; any other failure may come
+              // from the first download of a subscription that was kept.
+              if (error case PlatformException(code: 'not_subscription_url')) {
+                return l10n.notSubscriptionLink;
+              }
+              if (!mounted) return null;
+              await _refreshSubscriptions();
+              if (!mounted) return null;
+              if (_subscriptions.subscriptions.any(
+                (group) => !before.contains(group.id),
+              )) {
+                outcome = (result: null, error: error, before: before);
+                return null;
+              }
+              return switch (error) {
+                PlatformException(
+                  code:
+                      'invalid_url' ||
+                      'invalid_input' ||
+                      'invalid_feed' ||
+                      'invalid_target',
+                ) =>
+                  l10n.invalidSubscriptionUrl,
+                _ => _importFailure(error, added: false),
+              };
+            }
+          } finally {
+            if (mounted) _set(() => _busy = _importing = false);
+          }
+        },
+      ),
+    );
+    return outcome;
+  }
+
+  /// New server: adds the one server the user typed, field by field or as
+  /// one link or Xray configuration, through the import a pasted link takes.
+  /// Nothing is downloaded. Null when the user cancels; otherwise what the
+  /// import returned. A server refused stays in the dialog with the reason.
+  Future<
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+  >
+  _newServer() async {
+    ({SubscriptionOperationResult? result, Object? error, Set<String> before})?
+    outcome;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => NewServerDialog(
+        onSubmit: ({fields, text}) async {
+          _set(() {
+            _busy = _importing = true;
+            _message = null;
+          });
+          try {
+            final composed = await widget.tunnelControl.composeServer(
+              fields: fields,
+              text: text,
+            );
+            final server = composed.text;
+            if (server == null || server.isEmpty) {
+              return (field: composed.field ?? 'server', message: null);
+            }
+            outcome = (
+              result: await widget.tunnelControl.importClientProfiles(
+                source: 'text',
+                content: server,
+              ),
+              error: null,
+              before: {
+                for (final group in _subscriptions.subscriptions) group.id,
+              },
+            );
+            return null;
+          } on Object catch (error) {
+            return (field: null, message: _importFailure(error, added: false));
+          } finally {
+            if (mounted) _set(() => _busy = _importing = false);
+          }
+        },
+      ),
+    );
+    return outcome;
+  }
+
+  /// What a failed import says; [added] when it kept a new subscription.
+  String _importFailure(Object error, {required bool added}) =>
+      switch (error) {
+      // The provider sent what Elarni cannot read: no network problem.
+      PlatformException(code: 'unencrypted_server') when added =>
+        l10n.subscriptionAddedUnencrypted,
+      PlatformException(code: 'unsupported_profile') when added =>
+        l10n.subscriptionAddedUnreadable,
+      _ when added => l10n.subscriptionAddedFirstDownloadFailed,
+      PlatformException(code: 'unsupported_profile') =>
+        l10n.unsupportedProfileTryJson,
+      PlatformException(code: 'unencrypted_server') =>
+        l10n.unencryptedServer,
+      PlatformException(code: 'catalog_limit') => l10n.catalogLimit,
+      PlatformException(code: 'no_selected_subscription') =>
+        l10n.selectServerFirstRoutingLink,
+      PlatformException(code: 'import_too_large' || 'input_too_large') =>
+        l10n.importFileTooLarge,
+      PlatformException(code: 'invalid_qr_image') => l10n.noQrCodeInImage,
+      _ => l10n.couldNotImport,
+    };
 
   Future<void> _openTelegram(String id) async {
     try {

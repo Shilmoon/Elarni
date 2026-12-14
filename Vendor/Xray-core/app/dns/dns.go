@@ -38,6 +38,8 @@ type DNS struct {
 	checkSystem            bool
 	script                 *scriptEngine
 	stopRetiring           func()
+	// Elarni: System DNS, nil when no name is listed for it (system.go).
+	system *systemLookup
 	// Elarni: the DNS of the other rule sets by name, held by the DNS of the tunnel's own rules,
 	// which is their parent (views.go). Under the mutex, with started and closed.
 	views   map[string]*DNS
@@ -102,6 +104,11 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 	hosts, err := NewStaticHosts(config.StaticHosts)
 	if err != nil {
 		return nil, errors.New("failed to create hosts").Base(err)
+	}
+
+	system, err := newSystemLookup(config.SystemLookup)
+	if err != nil {
+		return nil, err
 	}
 
 	defaultTag := config.Tag
@@ -210,6 +217,7 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		enableParallelQuery:    config.EnableParallelQuery,
 		checkSystem:            checkSystem,
 		script:                 script,
+		system:                 system,
 	}
 	server.ctx = context.WithValue(ctx, ownLinkKey{}, server)
 	return server, nil
@@ -227,6 +235,8 @@ func (s *DNS) Start() error {
 			return errors.New("failed to initialize DNS script").Base(err)
 		}
 	}
+	// Elarni: what System DNS asked on a path the device left is not taken (system.go).
+	s.system.start()
 	// Elarni: name server connections left on the old path after a network change stalled every query on them.
 	s.stopRetiring = onSocketPathChange(func(grace time.Duration) {
 		for _, client := range s.clients {
@@ -260,6 +270,7 @@ func (s *DNS) Close() error {
 	if s.stopRetiring != nil {
 		s.stopRetiring()
 	}
+	s.system.close()
 	if s.script != nil {
 		s.script.close()
 	}
@@ -367,6 +378,22 @@ func (s *DNS) lookupIP(domain string, option dns.IPOption, record bool) (result 
 			probe.Emit(s.ctx, "target_dns_hosts", nil, 0)
 		}
 		return ips, 10, nil // Hosts ttl is 10
+	}
+
+	// Elarni: System DNS for a name listed for it, before any name server; without a usable answer
+	// the lookup goes on as if the step were absent (system.go).
+	if s.system != nil && s.system.covers(domain) {
+		ips, ttl, ok := s.system.lookupIP(s.ctx, domain, option)
+		if err := s.ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if s.system.currentPath() == nil {
+			return nil, 0, context.Canceled
+		}
+		if ok {
+			errors.LogInfo(s.ctx, "System DNS returning ", len(ips), " IP(s) for domain ", domain, " -> ", ips)
+			return ips, ttl, nil
+		}
 	}
 
 	// Name servers lookup

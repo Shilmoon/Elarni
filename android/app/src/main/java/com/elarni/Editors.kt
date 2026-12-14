@@ -71,7 +71,7 @@ import org.json.JSONObject
 // A settings row with the value and its menu on the trailing edge, like the iPhone's menu pickers.
 @Composable fun ChoiceField(title: String, selected: String, choices: List<String>, labels: List<String> = choices, enabled: Boolean = true, change: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = Palette.DISABLED_OPACITY)
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(enabled = enabled, role = Role.DropdownList) { open = true },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = if (enabled) MaterialTheme.colorScheme.onSurface else tint)
@@ -80,7 +80,7 @@ import org.json.JSONObject
                 Text(labels.getOrNull(choices.indexOf(selected)) ?: selected, Modifier.widthIn(max = 200.dp), style = MaterialTheme.typography.bodyLarge, color = tint, textAlign = TextAlign.End)
                 RouteIcon("unfold", color = tint)
             }
-            AppMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }) } }
+            AppMenu(open, { open = false }) { choices.forEachIndexed { index, value -> DropdownMenuItem({ Text(labels.getOrElse(index) { value }) }, { open = false; change(value) }, enabled = enabled, trailingIcon = { if (value == selected) RouteIcon("check") }, colors = checkedItemColors()) } }
         }
     }
 }
@@ -102,19 +102,23 @@ import org.json.JSONObject
 @Composable fun SettingsTile(title: String, summary: String = "", icon: String = "", enabled: Boolean = true, titleColor: Color = MaterialTheme.colorScheme.onSurface,
     iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp),
     leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
-    val alpha = if (enabled) 1f else 0.38f
+    val alpha = if (enabled) 1f else Palette.DISABLED_OPACITY
+    val text = MaterialTheme.colorScheme.onSurface
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .then(modifier).then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (leading != null) leading() else if (icon.isNotEmpty()) RouteIcon(icon, color = iconColor.copy(alpha = alpha))
+        if (leading != null) leading() else if (icon.isNotEmpty()) RouteIcon(icon, color = tileInk(iconColor, enabled, text))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor.copy(alpha = alpha))
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = tileInk(titleColor, enabled, text))
             if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
             below?.invoke()
         }
         trailing?.invoke()
     }
 }
+/** A tile's own color while it works; a disabled one, an accent or destructive tile too, takes the text color at the
+ * palette's disabled opacity, as on the desktop and iPhone. */
+internal fun tileInk(color: Color, enabled: Boolean, text: Color): Color = if (enabled) color else text.copy(alpha = Palette.DISABLED_OPACITY)
 @Composable fun ActionTile(title: String, icon: String, summary: String = "", enabled: Boolean = true, destructive: Boolean = false,
     modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
     val tint = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
@@ -215,7 +219,7 @@ internal fun settingUnitSummary(
         SettingsGroup(tr(R.string.trusted), footer = tr(R.string.joining_a_trusted_network_leaves)) {
             if (trusted.isEmpty()) SettingsTile(tr(R.string.none_every_wi_fi_network_connects))
             trusted.forEach { name ->
-                SettingsTile(name, icon = "wifi", trailing = { IconButton({ save(trusted - name) }, enabled = !busy) { RouteIcon("clear", tr(R.string.remove_name, name)) } })
+                SettingsTile(name, icon = "wifi", trailing = { IconButton({ save(trusted - name) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("clear", tr(R.string.remove_name, name)) } })
             }
             SettingsText(tr(R.string.add_by_name), "", tr(R.string.for_a_network_that_is_not), detail = tr(R.string.for_a_network_that_is_not), icon = "add", label = tr(R.string.network_name)) { typed ->
                 val name = typed.trim()
@@ -278,6 +282,11 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     // What the draft started from: a save sends only the edits made here, so a setting changed elsewhere since, such as Home's sort, stays.
     val base = remember(section, activity.interaction) { activity.interaction.fields("settings-$section-base") { values.toMap() } }
     fun edited(key: String) = values[key] != base[key]
+    // A setting saved elsewhere while this page is open, such as Custom DNS's Save choosing it, is where an unedited
+    // field starts from, so picking the earlier value again is an edit to save.
+    LaunchedEffect(current) {
+        current.forEach { (key, value) -> if (key in values && !edited(key) && base[key] != value) { base[key] = value; values[key] = value } }
+    }
     var localError by remember { mutableStateOf<String?>(null) }
     var routesOpen by rememberSaveable { mutableStateOf(false) }
     var askOpenProxy by rememberSaveable { mutableStateOf(false) }
@@ -357,7 +366,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     "sort" -> listOf(tr(R.string.provider_order), tr(R.string.alphabetical), tr(R.string.lowest_latency))
                     "probeMode" -> listOf(tr(R.string.proxy), tr(R.string.direct_tcp_2), tr(R.string.direct_icmp_2))
                     "probeVariant" -> listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive")
-                    "profileDNSMode" -> listOf(tr(R.string.provider_profile), "1.1.1.1", tr(R.string.routing_profile))
+                    "profileDNSMode" -> listOf(tr(R.string.provider_profile), "1.1.1.1", tr(R.string.routing_profile), tr(R.string.custom_dns))
                     "tlsFingerprint" -> listOf(tr(R.string.from_the_server), "Chrome", "Firefox", "Safari", tr(R.string.random_browser), tr(R.string.randomized))
                     else -> field.choices
                 }
@@ -365,6 +374,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     { Text(field.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
                 SettingsChoice(field.title, value, field.choices, labels, below = detail) {
+                    // Custom DNS not set up yet opens its editor, whose Save chooses it; a saved one is chosen again as it was.
+                    if (field.key == "profileDNSMode" && it == "custom" && saved.optJSONObject("customDNS") == null) { navigate("customDNS", ""); return@SettingsChoice }
                     values[field.key] = it
                     if (field.key == "profilePreferredIP" && it != "inherit") values["preferredIP"] = it
                     if (field.key == "probeMethod" && it == "HEAD") values["probeExpectedBody"] = ""
@@ -466,10 +477,17 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                 }
             }
         }
+        // Opens with no server or profile, and keeps its resolvers while another choice is in force.
+        if (section == "DNS") SettingsGroup(footer = tr(R.string.custom_dns_help)) {
+            SettingsTile(tr(R.string.custom_dns), saved.optJSONObject("customDNS")?.let(DnsChoice::customSummary) ?: tr(R.string.custom_dns_not_set),
+                modifier = Modifier.testTag("settings-custom-dns"), enabled = !busy) { navigate("customDNS", "") }
+        }
         if (section == "DNS" && values["profileDNSMode"] == "routing") {
             val enabled = catalog.routes.filter { it.optBoolean("enabled", true) }
             SettingsGroup(tr(R.string.routing_profiles), if (enabled.isEmpty()) tr(R.string.no_enabled_routing_profiles_enable_a) else "") {
                 enabled.forEach { route -> SettingsTile(route.string("name"), tr(R.string.edit_dns)) { navigate("routeDNS", route.string("id")) } }
+                // A new profile opens on its DNS, which it has before it is used.
+                if (enabled.isEmpty()) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { navigate("routeDNS", "") }
             }
         }
         if (section == "General") SettingsGroup(tr(R.string.android_integration)) {
@@ -698,7 +716,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                         Text(tr(R.string.selected_apps, selectedApps.size + missingApps.size), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                         Button({ addTab = "installed"; showAddSheet = true }, enabled = !busy && !loading, modifier = Modifier.testTag("per-app-add"),
                             colors = accentButtonColors(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)) {
-                            RouteIcon("add", color = LocalContentColor.current, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_apps_action))
+                            RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_apps_action))
                         }
                     }
                     if (loading) Text(tr(R.string.loading_app_list), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -777,13 +795,13 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
             Column(Modifier.fillMaxWidth().fillMaxHeight(0.88f).padding(horizontal = 18.dp)) {
                 Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr(R.string.add_apps_title), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                    IconButton(::closeAddSheet) { RouteIcon("close", tr(R.string.close), scheme.onSurfaceVariant, 20.dp) }
+                    IconButton(::closeAddSheet, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
                 }
                 androidx.compose.material3.TextField(query, { query = it; if (addTab != "installed") addTab = "installed" },
                     Modifier.fillMaxWidth().padding(bottom = 8.dp).semantics { contentDescription = tr(R.string.search_installed_apps) }, singleLine = true,
                     placeholder = { Text(tr(R.string.search_installed_apps), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-                    trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }) { RouteIcon("close", tr(R.string.clear_search), scheme.onSurfaceVariant, 20.dp) } }},
+                    trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }, colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_search), iconSize = 20.dp) } }},
                     shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
                     colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
                         focusedContainerColor = scheme.surfaceContainerHighest, unfocusedContainerColor = scheme.surfaceContainerHighest))
@@ -842,8 +860,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                             val dark = LocalDarkTheme.current
                             Text(tr(R.string.these_apps_connect_directly_but_they),
                                 Modifier.fillMaxWidth().testTag("per-app-russian-note").clip(RoundedCornerShape(12.dp))
-                                    .background(if (dark) Color(0xFF453810) else Color(0xFFFEF9C3)).padding(12.dp),
-                                color = if (dark) Color(0xFFFDE047) else Color(0xFF854D0E), style = MaterialTheme.typography.bodyMedium)
+                                    .background(Palette.warningBackground.of(dark)).padding(12.dp),
+                                color = Palette.warning.of(dark), style = MaterialTheme.typography.bodyMedium)
                         }
                         Button({
                             val russianChipSelected = offeredPresets.firstOrNull { it.first == "russian" }?.third?.all { it in pendingSet } == true
@@ -867,7 +885,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr(R.string.package_profile_tools), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                    IconButton(::closeTools) { RouteIcon("close", tr(R.string.close), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) }
+                    IconButton(::closeTools, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
                 }
                 TextField(tr(R.string.android_packages_one_per_line), manual, 4) { typed = it; typedEdited = "true" }
                 TextButton({
@@ -910,7 +928,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     var menuOpen by remember { mutableStateOf(false) }
     val top = if (index == 0) 18.dp else 0.dp
     val bottom = if (index == count - 1) 18.dp else 0.dp
-    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = Palette.DISABLED_OPACITY)
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(top, top, bottom, bottom)).background(MaterialTheme.colorScheme.surfaceContainer)) {
         if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant)
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag(tag).clickable(enabled = enabled, role = if (showPicker) Role.DropdownList else Role.Button) { menuOpen = true }
@@ -933,7 +951,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                     if (showPicker) {
                         choices.forEach { value ->
                             DropdownMenuItem({ Text(if (value == "ask-proxy") tr(R.string.local_proxy_2) else targetLabel(value)) },
-                                { menuOpen = false; onPickTarget(value) }, enabled = enabled, trailingIcon = { if (value == currentTarget) RouteIcon("check") })
+                                { menuOpen = false; onPickTarget(value) }, enabled = enabled, trailingIcon = { if (value == currentTarget) RouteIcon("check") }, colors = checkedItemColors())
                         }
                         HorizontalDivider()
                     }
@@ -1353,15 +1371,15 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
                                 if (backups.size > 1) {
                                     val canUp = position > 0
                                     val canDown = position < backups.lastIndex
-                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }, enabled = canUp) {
-                                        RouteIcon("collapse", tr(R.string.move_group_up), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else 0.38f), 20.dp)
+                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }, enabled = canUp, colors = actionIconColors()) {
+                                        RouteIcon("collapse", tr(R.string.move_group_up), iconSize = 20.dp)
                                     }
-                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }, enabled = canDown) {
-                                        RouteIcon("expand", tr(R.string.move_group_down), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else 0.38f), 20.dp)
+                                    IconButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }, enabled = canDown, colors = actionIconColors()) {
+                                        RouteIcon("expand", tr(R.string.move_group_down), iconSize = 20.dp)
                                     }
                                 }
-                                IconButton({ setBackups(backups - id) }) {
-                                    RouteIcon("close", tr(R.string.remove_backup), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp)
+                                IconButton({ setBackups(backups - id) }, colors = actionIconColors()) {
+                                    RouteIcon("close", tr(R.string.remove_backup), iconSize = 20.dp)
                                 }
                             }
                         })

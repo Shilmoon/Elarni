@@ -282,7 +282,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get issueUnsupportedPolicyRemedy =>
-      'В macOS проверкам нужен полный туннель без исключений маршрутов и своих правил, а Xray TUN должен быть выключен. Настройки маршрутизации сохранены.';
+      'В macOS проверкам нужен «Kill switch» в режиме «Строгий», полный туннель без исключений маршрутов и своих правил, а Xray TUN должен быть выключен. Настройки маршрутизации сохранены.';
 
   @override
   String get issueUnsupportedPolicy =>
@@ -1071,6 +1071,29 @@ class AppLocalizationsRu extends AppLocalizations {
   String get routingDnsNoProfile => 'Из конфигурации сервера, иначе 1.1.1.1.';
 
   @override
+  String get customDns => 'Свой DNS';
+
+  @override
+  String get customDnsHelp =>
+      'Ваши DNS-серверы для всех серверов и профилей маршрутизации, пока выше выбран свой DNS. Профиль маршрутизации не нужен.';
+
+  @override
+  String get customDnsScope =>
+      'Используется для всех серверов и профилей маршрутизации, пока в Настройки → DNS выбран свой DNS. Сохранение выбирает его; правила и назначения профилей не меняются.';
+
+  @override
+  String get customDnsNotSet => 'Ещё не настроен';
+
+  @override
+  String get setUp => 'Настроить';
+
+  @override
+  String get routingDnsCustom => 'Свой DNS, выбран в Настройки → DNS.';
+
+  @override
+  String get editProfileDns => 'Изменить DNS профиля';
+
+  @override
   String routingProfilesCount(int count, int enabled) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
@@ -1163,7 +1186,80 @@ class AppLocalizationsRu extends AppLocalizations {
       'Приложения не выбраны. Добавьте приложения, чтобы создать правило маршрутизации.';
 
   @override
-  String get selectedApps => 'Выбранные приложения';
+  String selectedAppsCount(int count) {
+    return 'Выбранные приложения · $count';
+  }
+
+  @override
+  String get perAppUnsaved => 'Не сохранено:';
+
+  @override
+  String get perAppNotSavedTag => 'Не сохранено';
+
+  @override
+  String get perAppInList => 'В списке';
+
+  @override
+  String get perAppWillBeRemoved => 'Будет удалено при сохранении';
+
+  @override
+  String get perAppRestore => 'Вернуть';
+
+  @override
+  String get perAppDiscardAll => 'Отменить всё';
+
+  @override
+  String get perAppSavedMark => '✓ Сохранено';
+
+  @override
+  String perAppSummaryMode(String mode) {
+    return 'режим: $mode';
+  }
+
+  @override
+  String perAppSummaryTarget(String apps) {
+    return 'цель у $apps';
+  }
+
+  @override
+  String perAppSummaryRule(String apps) {
+    return 'правило у $apps';
+  }
+
+  @override
+  String perAppSummaryMore(String names, int count) {
+    return '$names и ещё $count';
+  }
+
+  @override
+  String get perAppSummaryList => 'список приложений';
+
+  @override
+  String get perAppSaveReconnectsApps =>
+      'При сохранении приложения, чей маршрут меняется, переподключатся. Остальные связь не потеряют.';
+
+  @override
+  String get perAppSaveRestarts =>
+      'При сохранении подключение перезапустится на пару секунд, открытые соединения оборвутся.';
+
+  @override
+  String get perAppLeaveTitle => 'Сохранить изменения?';
+
+  @override
+  String get perAppLeaveStay => 'Остаться';
+
+  @override
+  String get perAppLeaveDiscard => 'Не сохранять';
+
+  @override
+  String networkRouteSummaryOn(String name) {
+    return '$name → вкл.';
+  }
+
+  @override
+  String networkRouteSummaryOff(String name) {
+    return '$name → выкл.';
+  }
 
   @override
   String get perAppOnlySelected => 'Только выбранные';
@@ -2166,7 +2262,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get killSwitchMacHelp =>
-      'macOS держит трафик внутри туннеля, в том числе во время переподключения. Исключения маршрутов не действуют, а устройства в локальной сети (принтеры, AirPlay, общие папки) могут не находиться или быть недоступны. Начиная с macOS 13.3 сама macOS оставляет вне туннеля push-уведомления и iMessage.';
+      'macOS держит трафик внутри туннеля, в том числе во время переподключения. Исключения маршрутов не действуют, а устройства в локальной сети (принтеры, AirPlay, общие папки) могут не находиться или быть недоступны. Начиная с macOS 13.3 сама macOS оставляет вне туннеля push-уведомления и iMessage. Правила «Напрямую» и DNS, к которому обращаются напрямую, не работают: macOS их блокирует.';
 
   @override
   String get killSwitchDesktopHelp =>
@@ -2176,12 +2272,77 @@ class AppLocalizationsRu extends AppLocalizations {
   String get killSwitch => 'Kill switch';
 
   @override
+  String get killSwitchOff => 'Выкл';
+
+  @override
+  String get killSwitchStandard => 'Стандартный';
+
+  @override
+  String get killSwitchStrict => 'Строгий';
+
+  @override
+  String get killSwitchOffLine => 'При сбое VPN трафик идёт мимо туннеля.';
+
+  @override
+  String get killSwitchStandardLine =>
+      'При сбое трафик по маршрутам туннеля блокируется. Правила «Напрямую» работают.';
+
+  @override
+  String get killSwitchStrictLine =>
+      'Система направляет в туннель все соединения. Исключения маршрутов не действуют.';
+
+  @override
+  String get killSwitchOffHelp =>
+      'После сбоя Elarni может остановить и перезапустить туннель; в это время трафик может уходить мимо него.';
+
+  @override
+  String get killSwitchStandardHelp =>
+      'Если туннель даёт сбой, его маршруты остаются на месте, а Elarni не останавливает его сам, поэтому трафик по этим маршрутам блокируется, а не уходит мимо туннеля, и система снова запускает туннель, если он пропал. Правила «Напрямую» продолжают работать. Не защищено: трафик вне маршрутов туннеля (ваши исключения маршрутов, адрес самого VPN-сервера, приложения, привязанные к сетевому интерфейсу); переподключение, которое вы начинаете сами (смена сервера, изменение настроек, «Переподключить»); время до первого запуска туннеля, после неудачного запуска или при включённом «Отключаться в режиме сна».';
+
+  @override
+  String get strictDirectWarningTitle =>
+      'В строгом режиме macOS блокирует соединения «Напрямую»';
+
+  @override
+  String strictDirectWarningBody(String sources) {
+    return 'Сейчас напрямую идут: $sources. Стандартный режим снимает системную блокировку, а правила «Напрямую» продолжают работать.';
+  }
+
+  @override
+  String get directSourceRules => 'правила маршрутизации';
+
+  @override
+  String get directSourceDefaultRoute => 'маршрут по умолчанию';
+
+  @override
+  String get directSourcePerApp => 'правила для приложений';
+
+  @override
+  String get directSourceProfileOwn => 'собственные правила профиля провайдера';
+
+  @override
+  String directSourcePossibly(String source) {
+    return '$source (возможно)';
+  }
+
+  @override
+  String get switchToStandard => 'Перейти на «Стандартный»';
+
+  @override
+  String get trafficInRoutesBlockedUntilReconnect =>
+      'Трафик по маршрутам туннеля заблокирован до переподключения';
+
+  @override
   String get connectWithoutAdminApprovalHelp =>
       'Служба Elarni VPN запускает помощник VPN для этой учётной записи Windows, поэтому подключение не требует разрешения. Включение и выключение один раз запросят разрешение.';
 
   @override
   String get connectWithoutAdminApproval =>
       'Подключаться без разрешения администратора';
+
+  @override
+  String get connectWithoutAdminApprovalLinuxHelp =>
+      'Системная служба запускает помощник VPN для этой учётной записи, поэтому подключение не спрашивает пароль. Включение и выключение один раз запросят разрешение.';
 
   @override
   String get accentColor => 'Цвет акцента';
@@ -2349,6 +2510,9 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get hideDockWhenClosedHelp =>
       'Elarni продолжает работать в строке меню и возвращается в Dock, когда окно открывается. Если значок в строке меню тоже выключен, откройте Elarni снова из папки «Программы» или через Spotlight.';
+
+  @override
+  String get startHiddenInMenuBar => 'Запускать свёрнутым в строку меню';
 
   @override
   String get windowsWifiLocationHelp =>
@@ -2878,7 +3042,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get routingEmptyHelp =>
-      'Нажмите «Импорт», чтобы добавить файл, ссылку или QR-код маршрутизации.';
+      'Создайте его кнопкой «Новый профиль» или нажмите «Импорт», чтобы добавить файл, ссылку или QR-код маршрутизации.';
 
   @override
   String get noRoutingProfiles => 'Нет профилей маршрутизации';
@@ -3801,6 +3965,18 @@ class AppLocalizationsRu extends AppLocalizations {
   String get oneNetworkPerLine => 'Одно имя сети на строку';
 
   @override
+  String get wifiConnectedNow => 'Подключена сейчас';
+
+  @override
+  String get trustWifi => 'Доверять';
+
+  @override
+  String get wifiNotTrustedHere => 'Недоверенная. VPN здесь подключается.';
+
+  @override
+  String get wifiTrustedHere => 'Доверенная. VPN здесь остаётся как есть.';
+
+  @override
   String get oneCidrPerLine => 'Один CIDR на строку';
 
   @override
@@ -3947,9 +4123,6 @@ class AppLocalizationsRu extends AppLocalizations {
   String managedListsError(String error) {
     return 'Управляемые списки: $error';
   }
-
-  @override
-  String get serverName => 'Имя сервера';
 
   @override
   String get diagnosticsSection => 'Диагностика';
@@ -4778,7 +4951,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get dnsOnlySomeSitesHelp =>
-      'Вкл.: он отвечает только для этих сайтов, остальные — первый. Выкл.: он опрашивается, если первый не ответил или отвечает дольше 2 с.';
+      'Вкл.: он отвечает только для этих сайтов и своих DNS-списков, и следующие для них не опрашиваются. Выкл.: он опрашивается для всех остальных сайтов по очереди.';
 
   @override
   String get dnsAddSiteHint => 'Добавьте сайт или список…';
@@ -4882,4 +5055,240 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get autoUpdateNeedsFeed =>
       'Укажите адрес ленты обновлений выше, чтобы включить автообновление.';
+
+  @override
+  String get enterSubscriptionUrl => 'Ввести адрес подписки';
+
+  @override
+  String get subscriptionUrlLabel => 'Адрес подписки';
+
+  @override
+  String get addSubscriptionAction => 'Добавить';
+
+  @override
+  String get enterSubscriptionLink =>
+      'Введите ссылку на подписку, которую дал провайдер.';
+
+  @override
+  String get notSubscriptionLink =>
+      'Это не ссылка на подписку. Ссылка без пути — это HTTP-прокси, а ссылку на сервер добавьте через «Импорт».';
+
+  @override
+  String get invalidSubscriptionUrl =>
+      'Это неверная ссылка. Используйте адрес https:// или http://, который дал провайдер.';
+
+  @override
+  String get newRoutingProfile => 'Новый профиль';
+
+  @override
+  String get newServer => 'Новый сервер';
+
+  @override
+  String get newServerHelp =>
+      'Введите данные своего сервера или сервера, который дал провайдер. Ничего не загружается.';
+
+  @override
+  String get serverFormFields => 'Поля';
+
+  @override
+  String get serverFormAdvanced => 'Дополнительно';
+
+  @override
+  String get serverName => 'Название';
+
+  @override
+  String get serverProtocol => 'Протокол';
+
+  @override
+  String get serverHost => 'Адрес';
+
+  @override
+  String get serverPort => 'Порт';
+
+  @override
+  String get serverUsername => 'Имя пользователя';
+
+  @override
+  String get serverPassword => 'Пароль';
+
+  @override
+  String get serverUuid => 'UUID';
+
+  @override
+  String get serverFlow => 'Flow';
+
+  @override
+  String get serverTransport => 'Транспорт';
+
+  @override
+  String get serverPath => 'Путь';
+
+  @override
+  String get serverHostHeader => 'Заголовок Host';
+
+  @override
+  String get serverServiceName => 'Имя сервиса';
+
+  @override
+  String get serverSecurity => 'Безопасность';
+
+  @override
+  String get serverSni => 'Имя сервера (SNI)';
+
+  @override
+  String get serverFingerprint => 'Отпечаток';
+
+  @override
+  String get serverPublicKey => 'Открытый ключ';
+
+  @override
+  String get serverShortId => 'Short ID';
+
+  @override
+  String get serverCipher => 'Шифр';
+
+  @override
+  String get serverNone => 'Нет';
+
+  @override
+  String get serverConfigLabel => 'Ссылка на сервер или конфигурация Xray';
+
+  @override
+  String get serverFieldRequired => 'Обязательное поле';
+
+  @override
+  String get serverFieldInvalid => 'Проверьте значение';
+
+  @override
+  String get serverPortInvalid => 'Укажите порт от 1 до 65535';
+
+  @override
+  String get serverNotUsable =>
+      'С такими настройками Elarni не может использовать сервер.';
+
+  @override
+  String get serverConfigInvalid =>
+      'Введите одну ссылку на сервер или одну конфигурацию Xray с одним сервером. Ссылку на подписку добавьте через «Ввести адрес подписки».';
+
+  @override
+  String get routingDnsLater =>
+      'Если предыдущие не ответили или отвечают дольше 2 с';
+
+  @override
+  String get dnsAskedForOthers => 'Опрашивается для всех остальных сайтов';
+
+  @override
+  String dnsResolverNumber(int number) {
+    return 'Резолвер $number';
+  }
+
+  @override
+  String get dnsMoveUp => 'Выше';
+
+  @override
+  String get dnsMoveDown => 'Ниже';
+
+  @override
+  String get dnsKeepOneGeneral =>
+      'Нужен резолвер для всех остальных сайтов: добавьте другой, прежде чем удалить этот или оставить ему только некоторые сайты.';
+
+  @override
+  String get dnsMoveListsFirst =>
+      'Сначала передайте его DNS-списки другому резолверу или удалите их в разделе «Дополнительно».';
+
+  @override
+  String get dnsRemoveResolver => 'Удалить резолвер';
+
+  @override
+  String dnsListAnsweredBy(int number) {
+    return 'Отвечает резолвер $number';
+  }
+
+  @override
+  String get dnsListOnlyHere =>
+      'Отвечает этот резолвер: у других нет своих сайтов';
+
+  @override
+  String get dnsListMove => 'Выберите резолвер для этого списка';
+
+  @override
+  String dnsNameInvalid(String name) {
+    return '«$name» — не имя сайта: укажите имя вроде nas.home.arpa или *.internal.lan.';
+  }
+
+  @override
+  String get dnsSystemTitle => 'Системный DNS';
+
+  @override
+  String get dnsSystemRemove => 'Убрать системный DNS';
+
+  @override
+  String get dnsSystemOnly =>
+      'Только эти домены · DNS идёт напрямую в вашу сеть';
+
+  @override
+  String get dnsSystemFallback =>
+      'Если сеть не ответит, имя может увидеть следующий резолвер.';
+
+  @override
+  String get dnsSystemEncryptedProtected =>
+      'Windows шифрует DNS в этой сети, а Kill switch, «Включать все сети» или «Принудительные маршруты туннеля» блокируют его вне VPN: пока они включены, эти имена спрашиваются у резолверов ниже. Список сохраняется.';
+
+  @override
+  String get dnsSystemEncryptedNoNative =>
+      'Windows шифрует DNS в этой сети, а эта версия Windows не принимает запросы от VPN: эти имена спрашиваются у резолверов ниже. Список сохраняется.';
+
+  @override
+  String get dnsSystemNoNetwork =>
+      'Сейчас у вашей сети нет DNS-сервера: эти имена спрашиваются у резолверов ниже. Список сохраняется.';
+
+  @override
+  String get dnsSystemStrict =>
+      'Строгий kill switch не пускает запросы в вашу сеть: пока не выбран «Стандартный» или «Выкл», эти имена спрашиваются у резолверов ниже. Список сохраняется.';
+
+  @override
+  String get dnsSystemAddHint => 'Добавьте имя, например *.internal.lan';
+
+  @override
+  String get dnsSystemNeedsName => 'Для системного DNS нужно хотя бы одно имя.';
+
+  @override
+  String dnsSystemTooMany(int count) {
+    return 'Для системного DNS — не больше $count имён.';
+  }
+
+  @override
+  String get dnsAddResolver => 'Резолвер';
+
+  @override
+  String get dnsAddLookup => 'Добавить запрос';
+
+  @override
+  String get dnsListsNeedSites =>
+      'DNS-списки использует только резолвер, который отвечает для некоторых сайтов.';
+
+  @override
+  String get dnsHostNameHint => 'example.com или *.internal.lan';
+
+  @override
+  String checkDnsFixed(String address, String name) {
+    return 'DNS: $address из постоянного адреса $name, без запроса.';
+  }
+
+  @override
+  String checkDnsSystem(String name, String resolvers) {
+    return 'DNS: сначала ваша сеть ($name), затем $resolvers.';
+  }
+
+  @override
+  String checkDnsResolvers(String resolvers) {
+    return 'DNS: $resolvers.';
+  }
+
+  @override
+  String get checkDnsFake => 'Приложения сначала получают адрес Fake DNS.';
+
+  @override
+  String get checkDnsUncertain =>
+      'Ещё не прочитанный список может это изменить.';
 }

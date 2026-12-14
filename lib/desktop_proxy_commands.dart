@@ -102,6 +102,11 @@ extension _ProxyCommands on DesktopProxy {
       _updateReserved = false;
       return <String, Object?>{};
     }
+    // The trusted Wi-Fi editor shows the joined network; it needs no catalog.
+    if (method == 'currentWiFi') {
+      final reading = await _wifiNetwork();
+      return <String, Object?>{'name': reading.name, 'denied': reading.denied};
+    }
     // Why the catalog cannot be read: asking never starts a load, it only
     // waits for the one in flight.
     if (method == 'storageStatus') {
@@ -255,11 +260,15 @@ extension _ProxyCommands on DesktopProxy {
         // The UI reloads on every backend event, so this one is asked again
         // only after half a minute.
         final known = _vpnService;
-        if (Platform.isWindows &&
+        final vpnServicePlatform = Platform.isWindows || Platform.isLinux;
+        if (vpnServicePlatform &&
             (known == null || _clock.elapsedMilliseconds - known.at >= 30000)) {
           try {
+            final status = await _native('vpnServiceStatus', {});
             _vpnService = (
-              enabled: (await _native('vpnServiceStatus', {}))['enabled'],
+              enabled: status['enabled'],
+              // Windows always has its service; Linux needs systemd.
+              supported: Platform.isWindows || status['supported'] == true,
               at: _clock.elapsedMilliseconds,
             );
           } on Object {
@@ -273,9 +282,14 @@ extension _ProxyCommands on DesktopProxy {
           'appVersion': ?desktopAppVersion,
           'coreVersion': ?_coreVersion,
           'vpnService': ?_vpnService?.enabled,
+          if (vpnServicePlatform)
+            'vpnServiceSupported':
+                Platform.isWindows || _vpnService?.supported == true,
         };
       case 'setVPNService':
-        if (!Platform.isWindows) throw desktopError('unsupported_method');
+        if (!Platform.isWindows && !Platform.isLinux) {
+          throw desktopError('unsupported_method');
+        }
         _vpnService = null;
         // The consent prompt waits for the user.
         final service = await _native('setVPNService', {
@@ -283,6 +297,7 @@ extension _ProxyCommands on DesktopProxy {
         }, timeout: const Duration(seconds: 90));
         _vpnService = (
           enabled: service['enabled'],
+          supported: Platform.isWindows || service['supported'] == true,
           at: _clock.elapsedMilliseconds,
         );
         return {'vpnService': service['enabled']};
@@ -619,6 +634,12 @@ extension _ProxyCommands on DesktopProxy {
         if (text is! String || text.isEmpty)
           throw desktopError('invalid_request');
         return _native('clientQR', {'text': text});
+      case 'composeServer':
+        return _native('composeServer', {
+          if (args['fields'] case final Map<Object?, Object?> fields)
+            'fields': fields,
+          if (args['text'] case final String text) 'text': text,
+        });
       case 'openTelegramProxy':
         final node = _catalog!.node(args['id']! as String);
         if (node['format'] != 'telegram') throw desktopError('invalid_profile');
@@ -689,6 +710,7 @@ extension _ProxyCommands on DesktopProxy {
       'updateTunnelSettings',
       'updateInboundCredentials',
       'importRouting',
+      'createRoutingProfile',
       'updateRoutingProfile',
       'duplicateRoutingProfile',
       'deleteRoutingProfile',
@@ -873,7 +895,7 @@ extension _ProxyCommands on DesktopProxy {
         }
       }
 
-      String? duplicatedId;
+      String? duplicatedId, createdId;
       switch (method) {
         case 'importClientProfiles':
           final input = await _native('normalizeClientInput', {
@@ -939,11 +961,19 @@ extension _ProxyCommands on DesktopProxy {
           }
         case 'addSubscription':
         case 'refreshSubscription':
-          final id = method == 'addSubscription'
-              ? addSource(
-                  await _native('normalizeClientInput', {'text': args['url']}),
-                )
-              : args['id']! as String;
+          final String id;
+          if (method == 'addSubscription') {
+            final input = await _native('normalizeClientInput', {
+              'text': args['url'],
+            });
+            // Only what the shared reader calls a subscription comes in as
+            // one: a server's link, an HTTP proxy or a routing link does not.
+            if (input['kind'] != 'subscription')
+              throw desktopError('not_subscription_url');
+            id = addSource(input);
+          } else {
+            id = args['id']! as String;
+          }
           await refresh(id, explicitImport: method == 'addSubscription');
         case 'selectNode':
           if (candidate.node(args['id']! as String)['format'] != 'xrayProfile')
@@ -1111,6 +1141,11 @@ extension _ProxyCommands on DesktopProxy {
               'enabled': false,
             };
         case 'updateTunnelSettings':
+          // Custom DNS is fields or nothing: anything else, such as text from
+          // headless control, would read as no resolvers.
+          if (args['customDNS'] case final custom? when custom is! Map) {
+            throw desktopError('invalid_settings');
+          }
           final settings = TunnelSettings.fromMap(args);
           candidate.data['settings'] = settings
               .copyWith(
@@ -1145,6 +1180,11 @@ extension _ProxyCommands on DesktopProxy {
             update: method == 'updateRoutingProfile'
                 ? args['id']! as String
                 : null,
+          );
+        case 'createRoutingProfile':
+          createdId = candidate.importRouting(
+            await _importContent('text', args['content']),
+            asNew: true,
           );
         case 'duplicateRoutingProfile':
           final old = candidate.route(args['id']! as String);
@@ -1247,6 +1287,10 @@ extension _ProxyCommands on DesktopProxy {
           ...candidate.routingSnapshot(),
           'duplicatedId': duplicatedId,
         },
+        'createRoutingProfile' => {
+          ...candidate.routingSnapshot(),
+          'createdId': createdId,
+        },
         _ => candidate.routingSnapshot(),
       };
     }, isSubscriptionRefresh: () => refreshedSubscription, automatic: automatic);
@@ -1300,6 +1344,7 @@ extension _ProxyCommands on DesktopProxy {
       return {
         ..._catalog!.routingSnapshot(),
         if (result['duplicatedId'] case final String id) 'duplicatedId': id,
+        if (result['createdId'] case final String id) 'createdId': id,
       };
     }
     return result;

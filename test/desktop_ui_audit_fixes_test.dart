@@ -28,7 +28,7 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final theme = elarniTheme(
       brightness: Brightness.light,
-      accent: const Color(0xFF284D42),
+      accent: ElarniPalette.accents['evergreen']!,
       windows: true,
     );
     final resolvedDisabled = theme.iconButtonTheme.style!.iconColor!.resolve({
@@ -37,7 +37,14 @@ void main() {
     final resolvedEnabled = theme.iconButtonTheme.style!.iconColor!.resolve(
       const <WidgetState>{},
     )!;
-    expect(resolvedDisabled.a, lessThan(0.5));
+    // The palette's disabled role: text at its disabled opacity, as theme.disabledColor.
+    expect(
+      resolvedDisabled,
+      theme.colorScheme.onSurface.withValues(
+        alpha: ElarniPalette.disabledOpacity,
+      ),
+    );
+    expect(theme.disabledColor, resolvedDisabled);
     expect(resolvedEnabled.a, 1.0);
 
     await tester.pumpWidget(
@@ -240,14 +247,9 @@ void main() {
       expect(find.byKey(const Key('per-app-mode-summary')), findsOneWidget);
       expect(find.byKey(const Key('per-app-other-apps')), findsNothing);
       expect(find.byKey(const Key('per-app-target:chrome.exe')), findsNothing);
-      expect(
-        tester
-            .widget<FilledButton>(
-              find.widgetWithText(FilledButton, 'Save changes'),
-            )
-            .onPressed,
-        isNull,
-      );
+      // Nothing to save: no save bar.
+      expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
+      expect(find.text('Save changes'), findsNothing);
 
       // Entering Add apps and leaving via sidebar resets back to Selected apps.
       await tester.tap(find.text('Add apps'));

@@ -1,5 +1,6 @@
 package com.elarni
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -457,6 +458,42 @@ class RepositoryTest {
         assertEquals("per_app_target_server_chained", Repository.eventMessage(state, opened = state.event))
         assertNull(Repository.eventMessage(state.copy(error = null), opened = state.event))
         runDue(); assertEquals(1L, state.event)
+    }
+    // A typed or pasted subscription link: a new one goes to its first download as the import stored it, the same link again
+    // refreshes the stored one, and a link addSource refuses adds nothing.
+    @Test fun importOfASubscriptionLinkAddsOneRecordOrRefreshesTheStoredOne() {
+        val url = "https://provider.example/sub/new"
+        fun normalize(text: String) = obj("kind" to "subscription", "text" to text.trim())
+        val candidate = Catalog(obj("subscriptions" to JSONArray()))
+        var first: JSONObject? = null
+        val (published, warning) = Repository.importSubscription(candidate, "  $url\n", normalize = ::normalize, decodeRouting = { null },
+            publishExisting = { error("a new link has no stored subscription") }, refreshNew = { id -> first = candidate.source(id).copy(); null })
+        assertNull(published); assertNull(warning)
+        assertEquals(url, first!!.string("url"))
+        assertEquals(listOf("pending", "0"), listOf(first!!.string("status"), first!!.getJSONArray("nodes").length().toString()))
+        // The same link again refreshes the stored subscription and adds no second one.
+        val stored = Catalog(candidate.data.copy())
+        var refreshed = ""
+        Repository.importSubscription(stored, url, normalize = ::normalize, decodeRouting = { null },
+            publishExisting = { id -> refreshed = id; obj("saved" to true) }, refreshNew = { error("the link is stored") })
+        assertEquals(first!!.string("id"), refreshed)
+        assertEquals(1, stored.sources.size)
+        // A link addSource refuses adds nothing and downloads nothing.
+        val refused = Catalog(obj("subscriptions" to JSONArray()))
+        assertEquals("invalid_target", assertThrows(AppFailure::class.java) {
+            Repository.importSubscription(refused, "https://user@provider.example/sub", normalize = ::normalize, decodeRouting = { null },
+                publishExisting = { error("not stored") }, refreshNew = { error("refused links download nothing") })
+        }.code)
+        assertTrue(refused.sources.isEmpty())
+        // Entered as a subscription's, a link the shared reader takes for a server, an HTTP proxy or a routing link adds nothing.
+        for ((text, kind) in listOf("http://203.0.113.5:8080" to "link", "vless://fixture" to "link", "happ://routing/add/e30=" to "link")) {
+            val typed = Catalog(obj("subscriptions" to JSONArray(), "profiles" to JSONArray()))
+            assertEquals(text, "not_subscription_url", assertThrows(AppFailure::class.java) {
+                Repository.importSubscription(typed, text, normalize = { obj("kind" to kind, "text" to it) }, decodeRouting = { error("not decoded") },
+                    publishExisting = { error("not stored") }, refreshNew = { error("nothing downloads") }, subscriptionOnly = true)
+            }.code)
+            assertTrue(typed.sources.isEmpty() && typed.routes.isEmpty())
+        }
     }
     @Test fun perAppTargetUnresolvedIsAOneShotNoticeWithLocalizedResource() {
         assertTrue("Localized string resource must exist", R.string.per_app_target_unresolved != 0)

@@ -63,33 +63,49 @@ struct ManagedListView: Decodable, Equatable, Sendable {
   let url: String
 }
 
+/// A resolver in the order the core asks them.
 struct ResolverView: Decodable, Equatable, Sendable {
-  let role: String
   /// "DoH" or "DoU".
   let type: String
   let address: String
   let host: String
   let route: RuleAction?
   let forced: Bool
-}
-
-struct SecondResolverView: Decodable, Equatable, Sendable {
-  /// "fallback", "sites" or "none".
+  /// "all" (every name no resolver has as its own, in turn), "sites" (its `sites` and `lists` only) or "none".
   let answers: String
   let sites: [RuleView]
   let lists: [String]
 }
 
+/// A fixed address: `name` exact, or a "*." name for the names below it.
 struct HostView: Decodable, Equatable, Sendable {
   let name: String
   let address: String
+  var wildcard = false
+}
+
+struct DNSSystemView: Decodable, Equatable, Sendable {
+  let names: [String]
 }
 
 struct DNSView: Decodable, Equatable, Sendable {
   let resolvers: [ResolverView]
-  let second: SecondResolverView?
+  /// The names the network is asked for first; nil when System DNS is off.
+  let system: DNSSystemView?
   let hosts: [HostView]
   let fakeDns: Bool
+}
+
+/// How a checked name is looked up: the `fixed` address that answers it without a lookup, else the System DNS name
+/// that takes it first and the resolvers (indexes into `DNSView.resolvers`) asked in turn.
+struct DNSCheckView: Decodable, Equatable, Sendable {
+  let fixed: HostView?
+  let system: String?
+  /// Apps get a Fake DNS address first.
+  let fake: Bool
+  let resolvers: [Int]
+  /// A list not read yet may change it.
+  let uncertain: Bool
 }
 
 /// One name or network an earlier group takes, with the rule that takes it.
@@ -167,7 +183,9 @@ struct RoutingCheckData: Decodable, Equatable, Sendable {
   let note: String?
   /// True when an earlier unread rule/list or a resolved-address check could change `action`.
   let uncertain: Bool
-  private enum CodingKeys: String, CodingKey { case target, outsideVpn, action, hit, alsoMatch, unchecked, note, uncertain }
+  /// How the name is looked up; nil for an address.
+  let dns: DNSCheckView?
+  private enum CodingKeys: String, CodingKey { case target, outsideVpn, action, hit, alsoMatch, unchecked, note, uncertain, dns }
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     target = try container.decodeIfPresent(Target.self, forKey: .target)
@@ -178,6 +196,7 @@ struct RoutingCheckData: Decodable, Equatable, Sendable {
     unchecked = try container.decodeIfPresent([String].self, forKey: .unchecked) ?? []
     note = try container.decodeIfPresent(String.self, forKey: .note)
     uncertain = try container.decodeIfPresent(Bool.self, forKey: .uncertain) ?? false
+    dns = try container.decodeIfPresent(DNSCheckView.self, forKey: .dns)
   }
 }
 
@@ -250,6 +269,31 @@ struct RoutingEntriesData: Decodable, Equatable, Sendable {
   var missing: Bool?
   var count: Int?
   var examples: [String]?
+}
+
+/// Where the selected server's traffic goes Direct (`directSources`, native/elarni-domain/src/direct_sources.rs).
+struct DirectSource: Equatable, Sendable {
+  enum ID: String, Sendable { case rules, defaultRoute, dns, perApp, profileOwn }
+  enum Certainty: String, Decodable, Sendable { case certain, possible }
+  let id: ID
+  let certainty: Certainty
+}
+
+/// `directSources`, in the domain's order (empty: nothing goes Direct). Another schema or an unknown certainty fails
+/// it, so the answer is not known; a source this version does not know is left out.
+struct DirectSourcesData: Decodable, Sendable {
+  let sources: [DirectSource]
+  private struct Item: Decodable { let id: String; let certainty: DirectSource.Certainty }
+  private enum Keys: CodingKey { case schemaVersion, sources }
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: Keys.self)
+    guard try container.decode(Int.self, forKey: .schemaVersion) == 1 else {
+      throw DecodingError.dataCorruptedError(forKey: .schemaVersion, in: container, debugDescription: "unsupported schemaVersion")
+    }
+    sources = try container.decode([Item].self, forKey: .sources).compactMap { item in
+      DirectSource.ID(rawValue: item.id).map { DirectSource(id: $0, certainty: item.certainty) }
+    }
+  }
 }
 
 /// The full original geofiles of a profile; either may be missing, and its lists are then unread.
@@ -365,6 +409,11 @@ enum RoutingExplain {
   static func overview(profile: String, files: RoutingFiles, serverCarriesUdp: Bool) async throws -> RoutingOverviewData {
     try await perform("routingOverview", ["profile": profile, "files": files.payload, "serverCarriesUdp": serverCarriesUdp],
       as: RoutingOverviewData.self)
+  }
+
+  /// `directSources` of a compile payload with its `files`; fails when the domain refuses the compile.
+  static func directSources(_ payload: [String: Any]) async throws -> DirectSourcesData {
+    try await perform("directSources", payload, as: DirectSourcesData.self)
   }
 
   static func lists(files: RoutingFiles) async throws -> RoutingListsData {
@@ -507,6 +556,40 @@ enum RoutingWords {
   /// A short list of names: all of them up to three, else the first two and how many more.
   static func join(_ items: [String]) -> String {
     items.count <= 3 ? items.joined(separator: ", ") : String(localized: "\(items.prefix(2).joined(separator: ", ")) and \(items.count - 2) more")
+  }
+
+  /// What resolver `index` is asked for, under its address; nil for the first asked for every name.
+  static func resolverCaption(_ resolvers: [ResolverView], _ index: Int) -> String? {
+    let resolver = resolvers[index]
+    switch resolver.answers {
+    // A site list set but empty leaves it no site, and the core skips it as a fallback too.
+    case "none": return String(localized: "Used for no site: its site list is empty")
+    case "sites":
+      let names = resolver.sites.map(name) + resolver.lists.map(managedList)
+      return names.isEmpty ? nil : String(format: String(localized: "routing.dns.for %@", defaultValue: "For %@"), join(names))
+    default:
+      // A later one asked for every name stands in for those before it.
+      switch resolvers.prefix(index).filter({ $0.answers == "all" }).count {
+      case 0: return nil
+      case 1: return String(localized: "Used when the first fails or takes over 2 s")
+      default: return String(localized: "Used when the ones before fail or take over 2 s")
+      }
+    }
+  }
+
+  /// How a checked name is looked up, in one line: the fixed address that answers it, else the network (System DNS)
+  /// and the resolvers asked in turn, named as `view` lists them.
+  static func checkDNS(_ dns: DNSCheckView, _ view: DNSView?, systemDNSUnavailable: Bool) -> String {
+    if let fixed = dns.fixed { return String(localized: "DNS: \(fixed.address) from the fixed address \(fixed.name); nothing is asked.") }
+    let servers = view?.resolvers ?? []
+    let names = dns.resolvers.map { index in
+      servers.indices.contains(index) ? (servers[index].host.isEmpty ? servers[index].address : servers[index].host) : String(localized: "Resolver \(index + 1)")
+    }.joined(separator: " → ")
+    let system = systemDNSUnavailable ? nil : dns.system
+    var lines = [system.map { String(localized: "DNS: your network first (\($0)), then \(names).") } ?? String(localized: "DNS: \(names).")]
+    if dns.fake { lines.append(String(localized: "Apps get a Fake DNS address first.")) }
+    if dns.uncertain { lines.append(String(localized: "A list not read yet may change this.")) }
+    return lines.joined(separator: " ")
   }
 
   /// A list's size: "1,234 sites".

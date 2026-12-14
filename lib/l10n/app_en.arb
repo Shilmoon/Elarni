@@ -88,7 +88,7 @@
   "issueMissingCredentials": "The server credentials are unavailable.",
   "issueRecoveryExhaustedRemedy": "Retry the selected server or review the backups you allowed.",
   "issueRecoveryExhausted": "Automatic recovery could not find working access.",
-  "issueUnsupportedPolicyRemedy": "On macOS, checks require a full tunnel, no route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.",
+  "issueUnsupportedPolicyRemedy": "On macOS, checks require the kill switch set to Strict, a full tunnel without route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.",
   "issueUnsupportedPolicy": "Automatic traffic checks do not support this routing setup.",
   "issueConnectionFailedRemedy": "Retry this server and check its configuration or subscription.",
   "issueConnectionFailed": "The selected server could not establish working access.",
@@ -522,6 +522,13 @@
   },
   "routingDnsFromSettings": "1.1.1.1, chosen in Settings → DNS.",
   "routingDnsNoProfile": "From the server’s configuration, else 1.1.1.1.",
+  "customDns": "Custom DNS",
+  "customDnsHelp": "Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile.",
+  "customDnsScope": "Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.",
+  "customDnsNotSet": "Not set up yet",
+  "setUp": "Set up",
+  "routingDnsCustom": "Custom DNS, chosen in Settings → DNS.",
+  "editProfileDns": "Edit profile DNS",
   "routingProfilesCount": "{count, plural, =1{1 profile} other{{count} profiles}}, {enabled} enabled",
   "@routingProfilesCount": {
     "placeholders": {
@@ -588,7 +595,78 @@
   "executableRule": "Executable rule",
   "appBundleIncludesHelpers": "App bundle · includes helpers",
   "noAppsSelected": "No apps selected. Add apps to create a routing rule.",
-  "selectedApps": "Selected apps",
+  "selectedAppsCount": "Selected apps · {count}",
+  "@selectedAppsCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "perAppUnsaved": "Not saved:",
+  "perAppNotSavedTag": "Not saved",
+  "perAppInList": "In list",
+  "perAppWillBeRemoved": "Will be removed on save",
+  "perAppRestore": "Restore",
+  "perAppDiscardAll": "Discard all",
+  "perAppSavedMark": "✓ Saved",
+  "perAppSummaryMode": "mode: {mode}",
+  "@perAppSummaryMode": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppSummaryTarget": "target of {apps}",
+  "@perAppSummaryTarget": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppSummaryRule": "rule of {apps}",
+  "@perAppSummaryRule": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppSummaryMore": "{names} and {count} more",
+  "@perAppSummaryMore": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "perAppSummaryList": "app list",
+  "perAppSaveReconnectsApps": "Saving reconnects the apps whose route changes. Other apps keep their connections.",
+  "perAppSaveRestarts": "Saving restarts the connection for a few seconds; open connections drop.",
+  "perAppLeaveTitle": "Save changes?",
+  "perAppLeaveStay": "Stay",
+  "perAppLeaveDiscard": "Don't save",
+  "networkRouteSummaryOn": "{name} → on",
+  "@networkRouteSummaryOn": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "networkRouteSummaryOff": "{name} → off",
+  "@networkRouteSummaryOff": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
   "perAppOnlySelected": "Only selected",
   "perAppBypassSelected": "Bypass selected",
   "perAppRouting": "Per-app routing",
@@ -1098,11 +1176,43 @@
   "defaultIpTypeHelp": "Used by servers without an override.",
   "defaultIpType": "Default IP type",
   "serverAddressing": "Server addressing",
-  "killSwitchMacHelp": "macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel.",
+  "killSwitchMacHelp": "macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel. Direct rules and directly dialled DNS do not work: macOS blocks them.",
   "killSwitchDesktopHelp": "If the VPN stops unexpectedly, nothing leaves this device outside it until you reconnect or use Repair VPN setup. Disconnecting lifts the block. In System proxy mode the system proxy stays on Elarni instead: apps that follow it get no connection until you reconnect or disconnect, and apps that ignore it are not covered. Not available with Local proxy only; cannot be combined with Enforce tunnel routes.",
   "killSwitch": "Kill switch",
+  "killSwitchOff": "Off",
+  "killSwitchStandard": "Standard",
+  "killSwitchStrict": "Strict",
+  "killSwitchOffLine": "If the VPN fails, traffic goes outside the tunnel.",
+  "killSwitchStandardLine": "If the VPN fails, traffic the tunnel's routes cover is blocked. Direct rules work.",
+  "killSwitchStrictLine": "The system sends every connection into the tunnel. Route exclusions do not apply.",
+  "killSwitchOffHelp": "After a failure Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile.",
+  "killSwitchStandardHelp": "If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel's routes (your route exclusions, the VPN server's own address, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.",
+  "strictDirectWarningTitle": "In Strict mode macOS blocks Direct connections",
+  "strictDirectWarningBody": "Going Direct now: {sources}. Standard removes the system-level block and keeps Direct working.",
+  "@strictDirectWarningBody": {
+    "placeholders": {
+      "sources": {
+        "type": "String"
+      }
+    }
+  },
+  "directSourceRules": "routing rules",
+  "directSourceDefaultRoute": "the default route",
+  "directSourcePerApp": "per-app rules",
+  "directSourceProfileOwn": "the provider profile's own rules",
+  "directSourcePossibly": "{source} (possibly)",
+  "@directSourcePossibly": {
+    "placeholders": {
+      "source": {
+        "type": "String"
+      }
+    }
+  },
+  "switchToStandard": "Switch to Standard",
+  "trafficInRoutesBlockedUntilReconnect": "Traffic the tunnel's routes cover is blocked until you reconnect",
   "connectWithoutAdminApprovalHelp": "The Elarni VPN service starts the VPN helper for this Windows account, so connecting asks for no approval. Turning this on or off asks for approval once.",
   "connectWithoutAdminApproval": "Connect without administrator approval",
+  "connectWithoutAdminApprovalLinuxHelp": "A system service starts the VPN helper for this account, so connecting asks for no password. Turning this on or off asks for approval once.",
   "accentColor": "Accent color",
   "accentEvergreen": "Evergreen",
   "accentBlue": "Blue",
@@ -1197,6 +1307,7 @@
   "showMenuBarIconHelp": "You can also remove the icon by dragging it out of the menu bar while holding Command (⌘). Turn this on to bring it back.",
   "hideDockWhenClosed": "Hide from the Dock when the window is closed",
   "hideDockWhenClosedHelp": "Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.",
+  "startHiddenInMenuBar": "Start hidden in the menu bar",
   "windowsWifiLocationHelp": "Windows keeps the Wi-Fi name from Elarni. Turn on Location services and Let desktop apps access your location in Settings › Privacy & security › Location. Until then every Wi-Fi network counts as untrusted.",
   "linuxWifiNameHelp": "Elarni cannot read the Wi-Fi name on this system: it needs NetworkManager's nmcli or iw. Until then every Wi-Fi network counts as untrusted.",
   "noTrustedWifi": "None. Every Wi-Fi network connects.",
@@ -1498,7 +1609,7 @@
   "managedListsNeedAttention": "Managed lists need attention",
   "downloadNeedsAttention": "Download needs attention",
   "otherProfiles": "Other profiles",
-  "routingEmptyHelp": "Use Import to add a routing file, link, or QR code.",
+  "routingEmptyHelp": "Create one with New profile, or use Import to add a routing file, link, or QR code.",
   "noRoutingProfiles": "No routing profiles",
   "deviceIdHelp": "Elarni sends each provider a different device ID, made from a random key on this device. Providers can't link your IDs to each other. A renamed subscription, a changed refresh interval and your routing choice stay after a refresh.",
   "registeredByProvider": "Registered · set by your provider",
@@ -2141,6 +2252,10 @@
   "restoreBackupReplacesHelp": "Automatic failover is disabled. Refresh subscriptions and downloaded routing data afterward. Tunnel settings and login credentials stay on this device.",
   "trustedWifiRules": "Use up to 64 names of at most 32 bytes each, without tabs.",
   "oneNetworkPerLine": "One network name per line",
+  "wifiConnectedNow": "Connected now",
+  "trustWifi": "Trust",
+  "wifiNotTrustedHere": "Not trusted. The VPN connects here.",
+  "wifiTrustedHere": "Trusted. The VPN stays as it is here.",
   "oneCidrPerLine": "One CIDR per line",
   "icmpDisconnectsTunnel": "Elarni will disconnect the tunnel for this test and restore it afterward.",
   "runIcmpTestQuestion": "Run ICMP test?",
@@ -2218,7 +2333,6 @@
       }
     }
   },
-  "serverName": "Server name",
   "diagnosticsSection": "Diagnostics",
   "recordConnectionDiagnostics": "Record connection diagnostics",
   "recordConnectionDiagnosticsHelp": "Records connection timing, byte counts and errors while connected, so a problem can be traced. No sites, addresses, credentials or content. Uses little CPU; changing it reconnects.",
@@ -2873,7 +2987,7 @@
   "@dnsTypeUdp": {"description": "Plain DNS over UDP, as a short switch label."},
   "dnsLookupsGo": "its lookups go",
   "dnsOnlySomeSites": "Use it only for some sites",
-  "dnsOnlySomeSitesHelp": "On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.",
+  "dnsOnlySomeSitesHelp": "On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn.",
   "dnsAddSiteHint": "Add a site or a list…",
   "dnsFixedAddresses": "Fixed addresses",
   "dnsFixedHint": "answered without a lookup",
@@ -2930,5 +3044,80 @@
   "clearCheck": "Clear",
   "noMatchingLists": "No matching lists.",
   "recoverySelectServerFirst": "Select a server first.",
-  "autoUpdateNeedsFeed": "Set an update feed address above to turn on automatic updates."
+  "autoUpdateNeedsFeed": "Set an update feed address above to turn on automatic updates.",
+  "enterSubscriptionUrl": "Enter subscription URL",
+  "subscriptionUrlLabel": "Subscription URL",
+  "addSubscriptionAction": "Add",
+  "enterSubscriptionLink": "Enter the subscription link your provider gave you.",
+  "notSubscriptionLink": "This is not a subscription link. A link without a path is an HTTP proxy, and a server's link goes in through Import.",
+  "invalidSubscriptionUrl": "This is not a valid link. Use the https:// or http:// address your provider gave you.",
+  "newRoutingProfile": "New profile",
+  "newServer": "New server",
+  "newServerHelp": "Type the details of a server you run or your provider gave you. Nothing is downloaded.",
+  "serverFormFields": "Fields",
+  "serverFormAdvanced": "Advanced",
+  "serverName": "Name",
+  "serverProtocol": "Protocol",
+  "serverHost": "Address",
+  "serverPort": "Port",
+  "serverUsername": "User name",
+  "serverPassword": "Password",
+  "serverUuid": "UUID",
+  "serverFlow": "Flow",
+  "serverTransport": "Transport",
+  "serverPath": "Path",
+  "serverHostHeader": "Host header",
+  "serverServiceName": "Service name",
+  "serverSecurity": "Security",
+  "serverSni": "Server name (SNI)",
+  "serverFingerprint": "Fingerprint",
+  "serverPublicKey": "Public key",
+  "serverShortId": "Short ID",
+  "serverCipher": "Cipher",
+  "serverNone": "None",
+  "serverConfigLabel": "Server link or Xray configuration",
+  "serverFieldRequired": "Required",
+  "serverFieldInvalid": "Check this value",
+  "serverPortInvalid": "Use a port from 1 to 65535",
+  "serverNotUsable": "These settings do not make a server Elarni can use.",
+  "serverConfigInvalid": "Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL.",
+  "routingDnsLater": "Used when the ones before fail or take over 2 s",
+  "dnsAskedForOthers": "Asked for every other site",
+  "dnsResolverNumber": "Resolver {number}",
+  "@dnsResolverNumber": {"placeholders": {"number": {"type": "int"}}},
+  "dnsMoveUp": "Move up",
+  "dnsMoveDown": "Move down",
+  "dnsKeepOneGeneral": "Keep one resolver for every other site: add another before removing this one or giving it only some sites.",
+  "dnsMoveListsFirst": "Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced.",
+  "dnsRemoveResolver": "Remove resolver",
+  "dnsListAnsweredBy": "Answered by resolver {number}",
+  "@dnsListAnsweredBy": {"placeholders": {"number": {"type": "int"}}},
+  "dnsListOnlyHere": "Answered by this resolver: no other one has sites of its own",
+  "dnsListMove": "Choose the resolver that answers this list",
+  "dnsNameInvalid": "\"{name}\" is not a site name: use one like nas.home.arpa or *.internal.lan.",
+  "@dnsNameInvalid": {"placeholders": {"name": {"type": "String"}}},
+  "dnsSystemTitle": "System DNS",
+  "dnsSystemRemove": "Remove System DNS",
+  "dnsSystemOnly": "Only these domains · DNS goes directly to your network",
+  "dnsSystemFallback": "If the network cannot answer, the next resolver may see this name.",
+  "dnsSystemEncryptedProtected": "Windows encrypts DNS on this network, and the kill switch, Include all networks or Enforce tunnel routes blocks it outside the VPN: while they are on, these names go to the resolvers below. The list stays saved.",
+  "dnsSystemEncryptedNoNative": "Windows encrypts DNS on this network, and this version of Windows cannot take lookups from the VPN: these names go to the resolvers below. The list stays saved.",
+  "dnsSystemNoNetwork": "Your network has no DNS server right now: these names go to the resolvers below. The list stays saved.",
+  "dnsSystemStrict": "The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.",
+  "dnsSystemAddHint": "Add a name, like *.internal.lan",
+  "dnsSystemNeedsName": "System DNS needs at least one name.",
+  "dnsSystemTooMany": "System DNS takes at most {count} names.",
+  "@dnsSystemTooMany": {"placeholders": {"count": {"type": "int"}}},
+  "dnsAddResolver": "Resolver",
+  "dnsAddLookup": "Add lookup",
+  "dnsListsNeedSites": "Downloaded DNS lists are used only by a resolver that answers some sites.",
+  "dnsHostNameHint": "example.com or *.internal.lan",
+  "checkDnsFixed": "DNS: {address} from the fixed address {name}; nothing is asked.",
+  "@checkDnsFixed": {"placeholders": {"address": {"type": "String"}, "name": {"type": "String"}}},
+  "checkDnsSystem": "DNS: your network first ({name}), then {resolvers}.",
+  "@checkDnsSystem": {"placeholders": {"name": {"type": "String"}, "resolvers": {"type": "String"}}},
+  "checkDnsResolvers": "DNS: {resolvers}.",
+  "@checkDnsResolvers": {"placeholders": {"resolvers": {"type": "String"}}},
+  "checkDnsFake": "Apps get a Fake DNS address first.",
+  "checkDnsUncertain": "A list not read yet may change this."
 }

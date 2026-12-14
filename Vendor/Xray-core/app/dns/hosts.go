@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -9,18 +10,42 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/dns"
+	"golang.org/x/net/idna"
 )
 
 // StaticHosts represents static domain-ip mapping in DNS server.
 type StaticHosts struct {
 	responses [][]net.Address
 	matcher   geodata.DomainMatcher
+	// Elarni: which of the rules are exact names, and the "*.suffix" names apart from the rules,
+	// by ".suffix". For a name below a wildcard an exact name wins over it, a longer wildcard over
+	// a shorter one, and a wildcard over the other rules; the winner's answer is the whole answer.
+	// For any other name all matching rules answer together, as they always did.
+	exact     []bool
+	wildcards map[string][]net.Address
+}
+
+// wildcardSuffix returns ".suffix" for a rule "*.suffix" (Elarni): an exact name with a leading
+// "*." stands for every name below suffix, not for suffix itself.
+func wildcardSuffix(rule *geodata.DomainRule) (string, bool) {
+	custom := rule.GetCustom()
+	if custom == nil || custom.Type != geodata.Domain_Full {
+		return "", false
+	}
+	value := strings.ToLower(strings.TrimSuffix(custom.Value, "."))
+	suffix, ok := strings.CutPrefix(value, "*")
+	if !ok || len(suffix) < 2 || suffix[0] != '.' || strings.Contains(suffix, "*") {
+		return "", false
+	}
+	return suffix, true
 }
 
 // NewStaticHosts creates a new StaticHosts instance.
 func NewStaticHosts(hosts []*Config_HostMapping) (*StaticHosts, error) {
 	reps := make([][]net.Address, 0, len(hosts))
 	rules := make([]*geodata.DomainRule, 0, len(hosts))
+	exact := make([]bool, 0, len(hosts))
+	var wildcards map[string][]net.Address
 
 	for _, mapping := range hosts {
 		rep := make([]net.Address, 0, len(mapping.Ip))
@@ -45,12 +70,24 @@ func NewStaticHosts(hosts []*Config_HostMapping) (*StaticHosts, error) {
 				rep = append(rep, addr)
 			}
 		}
+		if suffix, ok := wildcardSuffix(mapping.Domain); ok {
+			if wildcards == nil {
+				wildcards = make(map[string][]net.Address)
+			}
+			if _, duplicate := wildcards[suffix]; duplicate {
+				return nil, errors.New("duplicate DNS wildcard ", suffix)
+			}
+			wildcards[suffix] = rep
+			continue
+		}
 		reps = append(reps, rep)
 		rules = append(rules, mapping.Domain)
+		custom := mapping.Domain.GetCustom()
+		exact = append(exact, custom != nil && custom.Type == geodata.Domain_Full)
 	}
 
 	if len(rules) == 0 {
-		return &StaticHosts{}, nil
+		return &StaticHosts{wildcards: wildcards}, nil
 	}
 
 	matcher, err := geodata.DomainReg.BuildDomainMatcher(rules)
@@ -60,7 +97,25 @@ func NewStaticHosts(hosts []*Config_HostMapping) (*StaticHosts, error) {
 	return &StaticHosts{
 		responses: reps,
 		matcher:   matcher,
+		exact:     exact,
+		wildcards: wildcards,
 	}, nil
+}
+
+// wildcardFor returns the answer of the longest "*." suffix domain is below, nil without one.
+func (h *StaticHosts) wildcardFor(domain string) []net.Address {
+	if len(h.wildcards) == 0 {
+		return nil
+	}
+	for i := 1; i < len(domain); i++ {
+		if domain[i] != '.' {
+			continue
+		}
+		if rep, ok := h.wildcards[domain[i:]]; ok {
+			return rep
+		}
+	}
+	return nil
 }
 
 func filterIP(ips []net.Address, option dns.IPOption) []net.Address {
@@ -74,9 +129,31 @@ func filterIP(ips []net.Address, option dns.IPOption) []net.Address {
 }
 
 func (h *StaticHosts) lookupInternal(domain string) ([]net.Address, error) {
+	var matches []uint32
+	if h.matcher != nil {
+		matches = h.matcher.Match(domain)
+	}
+	// Elarni: where a wildcard is below which domain is, the exact name answers alone, else the
+	// longest wildcard does; the other rules have no say.
+	if wildcard := h.wildcardFor(domain); wildcard != nil {
+		exact := slices.DeleteFunc(slices.Clone(matches), func(idx uint32) bool { return !h.exact[idx] })
+		if len(exact) > 0 {
+			matches = exact
+		} else {
+			for _, rep := range wildcard {
+				if err, ok := rep.(dns.RCodeError); ok {
+					if uint16(err) == 0 {
+						return nil, dns.ErrEmptyResponse
+					}
+					return nil, err
+				}
+			}
+			return append(make([]net.Address, 0, len(wildcard)), wildcard...), nil
+		}
+	}
 	ips := make([]net.Address, 0)
 	found := false
-	for _, idx := range h.matcher.Match(domain) {
+	for _, idx := range matches {
 		for _, rep := range h.responses[idx] {
 			if err, ok := rep.(dns.RCodeError); ok {
 				if uint16(err) == 0 {
@@ -96,6 +173,16 @@ func (h *StaticHosts) lookupInternal(domain string) ([]net.Address, error) {
 
 func (h *StaticHosts) lookup(domain string, option dns.IPOption, maxDepth int) ([]net.Address, error) {
 	domain = strings.ToLower(domain)
+	if len(h.wildcards) > 0 {
+		domain = strings.TrimSuffix(domain, ".")
+		ascii, err := idna.Lookup.ToASCII(domain)
+		if err != nil && strings.Contains(domain, "_") {
+			ascii, err = idna.Punycode.ToASCII(domain)
+		}
+		if err == nil {
+			domain = ascii
+		}
+	}
 	switch addrs, err := h.lookupInternal(domain); {
 	case err != nil:
 		return nil, err
@@ -122,7 +209,7 @@ func (h *StaticHosts) lookup(domain string, option dns.IPOption, maxDepth int) (
 
 // Lookup returns IP addresses or proxied domain for the given domain, if exists in this StaticHosts.
 func (h *StaticHosts) Lookup(domain string, option dns.IPOption) ([]net.Address, error) {
-	if h.matcher == nil {
+	if h.matcher == nil && len(h.wildcards) == 0 {
 		return nil, nil
 	}
 	return h.lookup(domain, option, 5)

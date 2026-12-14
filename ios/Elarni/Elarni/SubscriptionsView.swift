@@ -2,9 +2,17 @@ import SwiftUI
 
 struct SubscriptionsView: View {
   @Environment(IOSAppModel.self) private var model
+  var enterURL: () -> Void = {}
+  var newServer: () -> Void = {}
   var body: some View {
     AppList {
-      if model.subscriptions.isEmpty { AppEmptyState(title: "No subscriptions", systemImage: "rectangle.stack", message: "Import a provider link or local server configuration.") }
+      if model.subscriptions.isEmpty {
+        AppEmptyState(title: "No subscriptions", systemImage: "rectangle.stack", message: "Import a provider link or local server configuration.")
+        Button("Enter subscription URL", systemImage: "link", action: enterURL).buttonStyle(.bordered)
+          .frame(maxWidth: .infinity).disabled(!model.loaded || model.busy)
+        Button("New server", systemImage: "plus", action: newServer).buttonStyle(.bordered)
+          .frame(maxWidth: .infinity).disabled(!model.loaded || model.busy)
+      }
       ForEach(ordered) { source in
         NavigationLink { SubscriptionDetailView(sourceID: source.id) } label: {
           HStack(alignment: .top, spacing: 12) {
@@ -15,7 +23,7 @@ struct SubscriptionsView: View {
               // A working provider shows only its server count; one that needs attention says why.
               Group {
                 if source.local { Text("\(count) · Local group") }
-                else if source.attention.needed { Text("\(count) · \(Text(source.statusText).fontWeight(.medium).foregroundStyle(source.attention.severe ? Color.red : AppPalette.warning))") }
+                else if source.attention.needed { Text("\(count) · \(Text(source.statusText).fontWeight(.medium).foregroundStyle(source.attention.severe ? AppPalette.danger : AppPalette.warning))") }
                 else { Text(count) }
               }.font(.subheadline).foregroundStyle(AppPalette.secondary)
               ProviderNoticeLines(notices: source.notices)
@@ -134,7 +142,7 @@ struct SubscriptionDetailView: View {
             HStack {
               Button("Copy", systemImage: "doc.on.doc", action: copyDeviceID).disabled(deviceID == nil)
               Spacer()
-              Button("Reset device ID", role: .destructive) { resettingDevice = true }.foregroundStyle(.red).disabled(model.busy)
+              Button("Reset device ID", role: .destructive) { resettingDevice = true }.foregroundStyle(AppPalette.danger).disabled(model.busy)
             }.buttonStyle(.borderless)
           }
           if source.metadata["routingEnabled"] as? Bool == false { LabeledContent("Provider routing", value: String(localized: "Disabled")) }
@@ -311,7 +319,7 @@ private struct SubscriptionMenu: ViewModifier {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(.red)
+          Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(AppPalette.danger)
         }.disabled(model.busy)
       }
       .alert(source.local ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
@@ -511,6 +519,7 @@ struct RoutingAssignment: View {
   @Environment(IOSAppModel.self) private var model
   let sourceID: String
   var local = false
+  @State private var creating = false
   var body: some View {
     Picker("Routing profile", selection: Binding(get: { model.assignments[sourceID] ?? "" }, set: { value in
       model.launch { try await model.editRouting { _ = try $0.assign(subscriptionID: sourceID, profileID: value.isEmpty ? nil : value) } }
@@ -518,6 +527,12 @@ struct RoutingAssignment: View {
       Text(local ? String(localized: "App default") : String(localized: "Provider defaults")).tag("")
       ForEach(model.routingProfiles) { Text($0.name).tag($0.id) }
     }.disabled(model.busy || model.routingProfiles.isEmpty)
+      .sheet(isPresented: $creating) { NavigationStack { RoutingEditor(profile: nil, inSheet: true) } }
+    // Nothing to choose yet: New profile makes the first one, which the picker then offers.
+    if model.routingProfiles.isEmpty {
+      Button("New profile", systemImage: "plus") { creating = true }.disabled(model.busy)
+        .accessibilityIdentifier("subscription.newRoutingProfile")
+    }
   }
 }
 

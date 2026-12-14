@@ -302,3 +302,37 @@ NetworkRoutes? effectiveRoutes(
     includeAll: includeAll,
   );
 }
+
+/// What the window says while the running tunnel's System DNS cannot ask the
+/// network, for the reason its Windows VPN worker gave
+/// (Vendor/libXray/cmd/elarni-core/windows_system_dns.go); null while it can.
+String? systemDnsUnavailableText(Object? reason) => switch (reason) {
+  'encrypted_protected' => l10n.dnsSystemEncryptedProtected,
+  'encrypted_no_native' => l10n.dnsSystemEncryptedNoNative,
+  'no_network' => l10n.dnsSystemNoNetwork,
+  _ => null,
+};
+
+/// How [dns] answers the checked name, told apart from where its connection
+/// goes: a fixed address, else System DNS and the resolvers in the order
+/// they are asked, named as [view] lists them.
+String checkDnsText(DnsCheckView dns, DnsView? view, {required bool systemDnsUnavailable}) {
+  if (dns.fixed case final fixed?) {
+    return l10n.checkDnsFixed(fixed.address, fixed.name);
+  }
+  final servers = view?.resolvers ?? const <ResolverView>[];
+  final names = [
+    for (final index in dns.resolvers)
+      index < servers.length
+          ? (servers[index].host.isEmpty ? servers[index].address : servers[index].host)
+          : l10n.dnsResolverNumber(index + 1),
+  ].join(' → ');
+  return [
+    if (dns.system case final system? when !systemDnsUnavailable)
+      l10n.checkDnsSystem(system, names)
+    else
+      l10n.checkDnsResolvers(names),
+    if (dns.fake) l10n.checkDnsFake,
+    if (dns.uncertain) l10n.checkDnsUncertain,
+  ].join(' ');
+}

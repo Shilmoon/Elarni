@@ -1,7 +1,8 @@
 //! Geofiles (geosite.dat, geoip.dat) as Xray reads them: the lists a file holds, their sizes and
 //! a few entries to show, and a list's entries to check a name or an address against.
 //!
-//! Ported from the desktop app's `lib/geodata.dart`, which stays the behavioural specification.
+//! Ported from the desktop app's former `lib/geodata.dart`; this module is now the behavioural
+//! specification.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -576,6 +577,10 @@ impl<'a> Reader<'a> {
             }
             let byte = self.bytes[self.position];
             self.position += 1;
+            // The tenth byte may hold only the top bit, as protowire.ConsumeVarint requires.
+            if shift == 63 && byte > 0x01 {
+                return Err(FormatError("varint overflow"));
+            }
             value |= u64::from(byte & 0x7f).wrapping_shl(shift);
             if byte < 0x80 {
                 return Ok(value);

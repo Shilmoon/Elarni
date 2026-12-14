@@ -82,10 +82,36 @@ func SetDNS(controller DialerController, server string) error {
 	})
 }
 
-// ResetDNS restores the resolver that was active before SetDNS.
+// ResetDNS restores the resolver that was active before SetDNS, and leaves System DNS without one.
 func ResetDNS() {
 	dns.ResetDNS()
 }
+
+// SystemDNSNetwork is the physical network's own resolver as the app reaches it (Elarni): Android's
+// DnsResolver.rawQuery on that Network, which applies the network's Private DNS, strict or
+// opportunistic, itself. Ask sends a whole DNS message and returns at once; the app answers through
+// SystemDNSAnswer or SystemDNSFailed with the same id. Cancel ends a question nothing waits for.
+type SystemDNSNetwork interface {
+	Ask(id int64, query []byte)
+	Cancel(id int64)
+}
+
+// SetSystemDNSNetwork makes network what System DNS asks for the names a profile lists for it; nil
+// leaves System DNS without one, so those names go to the profile's resolvers. Each call ends the
+// questions of the network it replaces, and the core takes none of their answers.
+func SetSystemDNSNetwork(network SystemDNSNetwork) {
+	if network == nil {
+		dns.SetSystemDNSNetwork(nil)
+		return
+	}
+	dns.SetSystemDNSNetwork(network)
+}
+
+// SystemDNSAnswer gives the network's reply to the question id; an answer nothing waits for is dropped.
+func SystemDNSAnswer(id int64, reply []byte) { dns.SystemDNSAnswer(id, reply) }
+
+// SystemDNSFailed ends the question id without an answer, so the name goes to the profile's resolvers.
+func SystemDNSFailed(id int64) { dns.SystemDNSFailed(id) }
 
 // ProcessFinder -> implemented by apps to resolve UID from connection details.
 // See RegisterProcessFinder.

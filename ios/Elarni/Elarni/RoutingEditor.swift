@@ -11,6 +11,8 @@ struct RoutingEditor: View {
   var backTitle: String
   /// Shown as a sheet's root (Settings › DNS): Cancel instead of Back.
   var inSheet = false
+  /// Settings › DNS's Custom DNS: the DNS tab alone, for every server, saved into the settings.
+  private var custom = false
 
   @State private var draft: RoutingDraft
   @State private var baseline: [String: Any]
@@ -28,7 +30,10 @@ struct RoutingEditor: View {
   @State private var asText: GroupSelection?
   @State private var showChanges = false
   @State private var showAll: Set<RuleAction> = []
-  @State private var dnsAdd = ""
+  /// What each resolver's site field holds before it is added, by row.
+  @State private var systemAdd = ""
+  /// A System DNS name that is no name, kept in the field.
+  @State private var systemInvalid: String?
 
   init(profile: RoutingProfile?, initialSection: String = "rules", backTitle: String = String(localized: "Routing"), inSheet: Bool = false) {
     self.profile = profile
@@ -38,6 +43,18 @@ struct RoutingEditor: View {
     _draft = State(initialValue: draft)
     _baseline = State(initialValue: draft.composed())
     _section = State(initialValue: initialSection)
+  }
+
+  /// Custom DNS's editor, as a sheet: its saved fields, or the app's default resolver to start from.
+  init(customDNS fields: [String: Any]?) {
+    profile = nil
+    backTitle = String(localized: "Settings")
+    inSheet = true
+    custom = true
+    let draft = RoutingDraft(object: fields ?? RoutingDraft.newCustomDNS)
+    _draft = State(initialValue: draft)
+    _baseline = State(initialValue: draft.composed())
+    _section = State(initialValue: "dns")
   }
 
   struct RuleSelection: Identifiable { let action: RuleAction; let rule: String; var id: String { "\(action.rawValue):\(rule)" } }
@@ -51,6 +68,7 @@ struct RoutingEditor: View {
   private var changes: [RoutingChange] { RoutingChanges.describe(baseline, composed, name: ruleName) }
   private var dirty: Bool { !changes.isEmpty || !RoutingChanges.same(baseline, composed) }
   private var title: String {
+    if custom { return String(localized: "Custom DNS") }
     let name = draft.string("Name").trimmingCharacters(in: .whitespaces)
     return name.isEmpty ? (profile == nil ? String(localized: "New routing profile") : String(localized: "Edit routing")) : name
   }
@@ -58,12 +76,20 @@ struct RoutingEditor: View {
   var body: some View {
     let changes = changes
     AppForm {
-      Section {
-        Picker("Section", selection: $section) {
-          Text("Rules").tag("rules"); Text("DNS").tag("dns"); Text("Advanced").tag("advanced")
-        }.pickerStyle(.segmented).accessibilityIdentifier("routing.editor.section")
+      if custom {
+        // Its scope, before Save: every server, while it is chosen.
+        Section {} footer: {
+          Text("Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.")
+            .accessibilityIdentifier("routing.editor.customScope")
+        }
+      } else {
+        Section {
+          Picker("Section", selection: $section) {
+            Text("Rules").tag("rules"); Text("DNS").tag("dns"); Text("Advanced").tag("advanced")
+          }.pickerStyle(.segmented).accessibilityIdentifier("routing.editor.section")
+        }
       }
-      switch section {
+      switch custom ? "dns" : section {
       case "dns": dnsTab
       case "advanced": advancedTab
       default: rulesTab
@@ -143,7 +169,7 @@ struct RoutingEditor: View {
       let data = try await RoutingExplain.overview(profile: input, files: files, serverCarriesUdp: serverCarriesUdp)
       overview = data; invalid = false
       for group in data.groups { for rule in group.rules { labels[RuleViewKey(field: rule.field, text: rule.text)] = rule } }
-      for item in data.dns.second?.sites ?? [] { labels[RuleViewKey(field: item.field, text: item.text)] = item }
+      for resolver in data.dns.resolvers { for item in resolver.sites { labels[RuleViewKey(field: item.field, text: item.text)] = item } }
     } catch RoutingExplain.Failure.invalidRouting { invalid = true }
     catch {}
   }
@@ -218,6 +244,10 @@ struct RoutingEditor: View {
               : String(localized: "Network rules above are checked against its address first. Enter the address to check them."))
           }
           if !check.unchecked.isEmpty { Text("Not checked, their contents are not read: \(check.unchecked.map(ruleName).joined(separator: ", "))") }
+          if let dns = check.dns {
+            Text(RoutingWords.checkDNS(dns, overview?.dns, systemDNSUnavailable: model.settings.includeAllNetworks))
+              .accessibilityIdentifier("routing.editor.check.dns")
+          }
         }.font(.footnote).foregroundStyle(AppPalette.secondary)
       }
       .accessibilityElement(children: .combine).accessibilityIdentifier("routing.editor.check.result")
@@ -307,23 +337,37 @@ struct RoutingEditor: View {
 
   // MARK: DNS
 
-  private func resolverRoute(_ role: String) -> RuleAction? { overview?.dns.resolvers.first { $0.role == role }?.route }
-
   @ViewBuilder private var dnsTab: some View {
+    let rows = draft.dnsRows
+    let dnsLists = Dictionary(draft.sources.filter { $0["destination"] as? String == "dns" }.compactMap { source -> (String, String)? in
+      (source["id"] as? String).map { ($0, (source["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)) }
+    }, uniquingKeysWith: { first, _ in first })
     Section {
-      resolver(1, role: "Remote", caption: String(localized: "Asked first"))
-      resolver(2, role: "Domestic", caption: secondCaption)
-      Toggle("Use it only for some sites", isOn: $draft.explicitDNS).accessibilityIdentifier("routing.editor.dns.explicit")
-      if draft.explicitDNS { directSites }
+      if let names = draft.system { systemDNS(names) }
+      ForEach(Array(rows.enumerated()), id: \.offset) { index, row in resolver(index, row, rows: rows, dnsLists: dnsLists) }
+      if !dnsLists.isEmpty && rows.allSatisfy(\.general) {
+        Text("Downloaded DNS lists are used only by a resolver that answers some sites.").font(.footnote).foregroundStyle(AppPalette.secondary)
+          .accessibilityIdentifier("routing.editor.dns.listsUnused")
+      }
+      Menu {
+        Button("Resolver") { draft.addDNSRow() }.disabled(rows.count >= DNSLookups.maxRows).accessibilityIdentifier("routing.editor.dns.addResolver")
+        Button { draft.system = [] } label: {
+          Text("System DNS"); Text("Only these domains · DNS goes directly to your network")
+        }.disabled(draft.system != nil).accessibilityIdentifier("routing.editor.dns.addSystem")
+      } label: {
+        // The whole row opens it, and it takes the tint of the other add rows (AppActionRow).
+        Label("Add lookup", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+      }
+        .appActionTint().disabled(model.busy).accessibilityIdentifier("routing.editor.dns.addLookup")
     } header: {
       HStack(spacing: 6) { Text("Lookups"); Text("asked in this order").foregroundStyle(AppPalette.secondary) }.textCase(nil)
-    } footer: { Text("On: answers only these sites. Off: asked when the first server fails or is slow.") }
+    } footer: { Text("On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn.") }
     .textInputAutocapitalization(.never).autocorrectionDisabled()
     Section {
       ForEach($draft.hosts) { $entry in
         HStack(alignment: .center, spacing: 8) {
           VStack(alignment: .leading, spacing: 6) {
-            InlineField(title: "Hostname", prompt: "example.com", text: $entry.host)
+            InlineField(title: "Hostname", prompt: "example.com or *.internal.lan", text: $entry.host)
             InlineField(title: "Address", prompt: "IPv4 or IPv6", text: $entry.address)
           }
           Button { draft.hosts.removeAll { $0.id == entry.id } } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(AppPalette.secondary) }
@@ -346,73 +390,172 @@ struct RoutingEditor: View {
     }
   }
 
-  /// What the second resolver answers, as the desktop says it.
-  private var secondCaption: String {
-    let hosts = draft.sources.filter { $0["destination"] as? String == "dns" }.compactMap { source -> String? in
-      let url = (source["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
-      return url.isEmpty ? nil : RoutingWords.managedList(url)
-    }
-    if !draft.explicitDNS {
-      return hosts.isEmpty ? String(localized: "Used when the first fails or takes over 2 s")
-        : String(format: String(localized: "routing.dns.for %@", defaultValue: "For %@"), hosts.joined(separator: ", "))
-    }
-    return draft.lines("DomesticDNSDomains").isEmpty && hosts.isEmpty ? String(localized: "Used for no site: its site list is empty")
-      : String(localized: "Asked for these sites only")
+  private func badge<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    content().font(.caption.weight(.bold)).frame(width: 22, height: 22).background(Circle().fill(AppPalette.field)).accessibilityHidden(true)
   }
 
-  private func resolver(_ number: Int, role: String, caption: String) -> some View {
-    let type = Binding(get: { draft.string("\(role)DNSType", default: "DoU") }, set: { draft["\(role)DNSType"] = $0 })
-    let doh = type.wrappedValue == "DoH"
+  private func rowAction(_ systemImage: String, _ label: String, identifier: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) { Image(systemName: systemImage).font(.footnote.weight(.semibold)).frame(minWidth: 32, minHeight: 32) }
+      .buttonStyle(.borderless).disabled(!enabled || model.busy).accessibilityLabel(Text(label)).accessibilityIdentifier(identifier)
+  }
+
+  /// A removable name: a site, a list or a System DNS name.
+  private func removableChip(_ chip: RuleChip, remove: @escaping () -> Void) -> some View {
+    HStack(spacing: 4) {
+      RuleChipView(chip: chip)
+      Button(action: remove) { Image(systemName: "xmark.circle.fill").foregroundStyle(AppPalette.secondary) }
+        .buttonStyle(.borderless).accessibilityLabel(Text("Remove \(chip.rule)"))
+    }
+  }
+
+  /// System DNS: the names the network's own resolver is asked for first, before the resolvers.
+  private func systemDNS(_ names: [String]) -> some View {
+    func add() {
+      var next = names
+      var keys = Set(names.compactMap(DNSLookups.nameKey))
+      for item in systemAdd.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init) {
+        guard let key = DNSLookups.nameKey(item) else { systemInvalid = item; return }
+        if keys.insert(key).inserted { next.append(item) }
+      }
+      draft.system = next; systemAdd = ""; systemInvalid = nil
+    }
     return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
-        Text("\(number)").font(.caption.weight(.bold)).frame(width: 22, height: 22).background(Circle().fill(AppPalette.field)).accessibilityHidden(true)
-        Text(caption).font(.subheadline)
+        badge { Image(systemName: "wifi") }
+        Text("System DNS").font(.subheadline)
         Spacer(minLength: 4)
-        if let route = resolverRoute(role == "Remote" ? "remote" : "domestic") {
-          Text("its lookups go").font(.caption).foregroundStyle(AppPalette.secondary)
-          RuleTag(action: route, compact: true)
+        rowAction("xmark", String(localized: "Remove System DNS"), identifier: "routing.editor.dns.system.remove", enabled: true) {
+          draft.system = nil; systemAdd = ""; systemInvalid = nil
         }
       }
-      Picker(role == "Remote" ? String(localized: "Remote DNS") : String(localized: "Direct DNS"), selection: type) {
-        Text("DoH").tag("DoH"); Text("UDP").tag("DoU")
-      }.pickerStyle(.segmented).accessibilityIdentifier("routing.editor.dns.\(role).type")
-      if doh {
-        TextField("HTTPS URL", text: binding("\(role)DNSDomain")).keyboardType(.URL)
-        LabeledContent("Bootstrap IP") { TextField("Bootstrap IP", text: binding("\(role)DNSIP")).multilineTextAlignment(.trailing) }
+      // Include all networks keeps every lookup inside the tunnel.
+      if model.settings.includeAllNetworks {
+        Text("The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.")
+          .font(.footnote).foregroundStyle(AppPalette.danger).accessibilityIdentifier("routing.editor.dns.system.strict")
       } else {
-        LabeledContent("Resolver IP") { TextField("Resolver IP", text: binding("\(role)DNSIP")).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing) }
+        Group {
+          Text("Only these domains · DNS goes directly to your network")
+          Text("If the network cannot answer, the next resolver may see this name.")
+        }.font(.footnote).foregroundStyle(AppPalette.secondary)
       }
-    }
-    .padding(.vertical, 4)
-    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.editor.dns.\(role)")
-  }
-
-  private var directSites: some View {
-    let sites = draft.lines("DomesticDNSDomains")
-    func add(_ text: String) {
-      let added = text.split(whereSeparator: \.isWhitespace).map(String.init)
-      draft.write("DomesticDNSDomains", sites + added)
-      dnsAdd = ""
-    }
-    return VStack(alignment: .leading, spacing: 8) {
-      if !sites.isEmpty {
+      if !names.isEmpty {
         FlowLayout(spacing: 6, lineSpacing: 6) {
-          ForEach(sites, id: \.self) { site in
-            let siteView = labels[RuleViewKey(field: "sites", text: site)]
-            HStack(spacing: 4) {
-              RuleChipView(chip: RuleChip(rule: site, name: siteView.map { RoutingWords.label($0) } ?? site, detail: RoutingWords.size(siteView?.list), overlap: nil))
-              Button { draft.write("DomesticDNSDomains", sites.filter { $0 != site }) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(AppPalette.secondary) }
-                .buttonStyle(.borderless).accessibilityLabel(Text("Remove \(site)"))
-            }
+          ForEach(names, id: \.self) { name in
+            removableChip(RuleChip(rule: name, name: name, detail: nil, overlap: nil)) { draft.system = names.filter { $0 != name } }
+              .accessibilityIdentifier("routing.editor.dns.system.\(name)")
           }
         }
       }
       HStack {
-        TextField("Add a site or a list…", text: $dnsAdd).onSubmit { add(dnsAdd) }
-          .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("routing.editor.dns.add")
-        Button("Add") { add(dnsAdd) }.buttonStyle(.borderless).disabled(dnsAdd.trimmingCharacters(in: .whitespaces).isEmpty)
+        TextField("Add a name, like *.internal.lan", text: $systemAdd).onSubmit(add)
+          .onChange(of: systemAdd) { if systemInvalid != nil && systemAdd != systemInvalid { systemInvalid = nil } }
+          .accessibilityIdentifier("routing.editor.dns.system.add")
+        Button("Add", action: add).buttonStyle(.borderless).disabled(systemAdd.trimmingCharacters(in: .whitespaces).isEmpty)
+      }
+      if let systemInvalid {
+        Text("“\(systemInvalid)” is not a site name: use one like nas.home.arpa or *.internal.lan.").font(.footnote).foregroundStyle(AppPalette.danger)
       }
     }
+    .padding(.vertical, 4)
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.editor.dns.system")
+  }
+
+  private func resolver(_ index: Int, _ row: DNSRow, rows: [DNSRow], dnsLists: [String: String]) -> some View {
+    let generals = rows.filter(\.general).count
+    let lastGeneral = row.general && generals == 1
+    let earlier = rows.prefix(index).filter(\.general).count
+    let caption = switch (row.domains, earlier) {
+    case (nil, 0): index == 0 ? String(localized: "Asked first") : String(localized: "Asked for every other site")
+    case (nil, 1): String(localized: "Used when the first fails or takes over 2 s")
+    case (nil, _): String(localized: "Used when the ones before fail or take over 2 s")
+    case (let sites?, _) where sites.isEmpty && row.lists.isEmpty: String(localized: "Used for no site: its site list is empty")
+    default: String(localized: "Asked for these sites only")
+    }
+    let route = overview?.dns.resolvers.indices.contains(index) == true ? overview?.dns.resolvers[index].route : nil
+    let type = Binding(get: { draft.dnsRows.indices.contains(index) ? draft.dnsRows[index].type ?? "DoU" : "DoU" }, set: { draft.setDNSType(index, $0) })
+    func field(_ key: WritableKeyPath<DNSRow, String>) -> Binding<String> {
+      Binding(get: { draft.dnsField(index, key) }, set: { draft.setDNSField(index, key, $0) })
+    }
+    let reason = lastGeneral ? String(localized: "Keep one resolver for every other site: add another before removing this one or giving it only some sites.")
+      : row.lists.isEmpty ? nil : String(localized: "Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced.")
+    let others = rows.indices.filter { $0 != index && !rows[$0].general }
+    return VStack(alignment: .leading, spacing: 8) {
+      // The caption and the lookups' route under it; the row's actions on the right, so a long caption keeps its width.
+      HStack(alignment: .top, spacing: 8) {
+        badge { Text("\(index + 1)") }
+        VStack(alignment: .leading, spacing: 4) {
+          Text(caption).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("routing.editor.dns.caption.\(index)")
+          if let route {
+            HStack(spacing: 6) {
+              Text("its lookups go").font(.caption).foregroundStyle(AppPalette.secondary)
+              RuleTag(action: route, compact: true)
+            }
+          }
+        }
+        Spacer(minLength: 4)
+        rowAction("chevron.up", String(localized: "Move up"), identifier: "routing.editor.dns.up.\(index)", enabled: index > 0) { draft.moveDNSRow(index, by: -1) }
+        rowAction("chevron.down", String(localized: "Move down"), identifier: "routing.editor.dns.down.\(index)", enabled: index < rows.count - 1) { draft.moveDNSRow(index, by: 1) }
+        rowAction("xmark", reason ?? String(localized: "Remove resolver"), identifier: "routing.editor.dns.remove.\(index)", enabled: reason == nil && rows.count > 1) {
+          draft.removeDNSRow(index)
+        }
+      }
+      Picker(String(localized: "Resolver \(index + 1)"), selection: type) {
+        Text("DoH").tag("DoH"); Text("UDP").tag("DoU")
+      }.pickerStyle(.segmented).accessibilityIdentifier("routing.editor.dns.type.\(index)")
+      if type.wrappedValue == "DoH" {
+        TextField("HTTPS URL", text: field(\.url)).keyboardType(.URL).accessibilityIdentifier("routing.editor.dns.url.\(index)")
+        LabeledContent("Bootstrap IP") { TextField("Bootstrap IP", text: field(\.ip)).multilineTextAlignment(.trailing).accessibilityIdentifier("routing.editor.dns.ip.\(index)") }
+      } else {
+        LabeledContent("Resolver IP") {
+          TextField("Resolver IP", text: field(\.ip)).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing).accessibilityIdentifier("routing.editor.dns.ip.\(index)")
+        }
+      }
+      Toggle("Use it only for some sites", isOn: Binding(get: { !row.general }, set: { draft.setDNSScope(index, $0) }))
+        .disabled(reason != nil || model.busy).accessibilityIdentifier("routing.editor.dns.explicit.\(index)")
+      if let reason { Text(reason).font(.footnote).foregroundStyle(AppPalette.secondary) }
+      if let sites = row.domains {
+        if !sites.isEmpty || !row.lists.isEmpty {
+          FlowLayout(spacing: 6, lineSpacing: 6) {
+            ForEach(sites, id: \.self) { site in
+              let siteView = labels[RuleViewKey(field: "sites", text: site)]
+              removableChip(RuleChip(rule: site, name: siteView.map { RoutingWords.label($0) } ?? site, detail: RoutingWords.size(siteView?.list), overlap: nil)) {
+                draft.setDNSSites(index, sites.filter { $0 != site })
+              }
+            }
+            ForEach(row.lists, id: \.self) { id in
+              let url = dnsLists[id] ?? ""
+              let chip = RuleChipView(chip: RuleChip(rule: id, name: url.isEmpty ? String(localized: "downloaded list") : RoutingWords.managedList(url), detail: nil, overlap: nil))
+              if others.isEmpty {
+                chip.accessibilityHint(Text("Answered by this resolver: no other one has sites of its own"))
+              } else {
+                Menu {
+                  ForEach(others, id: \.self) { other in
+                    Button(String(localized: "Answered by resolver \(other + 1)")) { draft.moveDNSList(id, to: other) }
+                  }
+                } label: { chip }
+                  .accessibilityHint(Text("Choose the resolver that answers this list")).accessibilityIdentifier("routing.editor.dns.list.\(index).\(id)")
+              }
+            }
+          }
+        }
+        let added = field(\.pending)
+        let add = {
+          let items = added.wrappedValue.split(whereSeparator: \.isWhitespace).map(String.init)
+          var seen = Set(sites)
+          if !items.isEmpty { draft.setDNSSites(index, sites + items.filter { seen.insert($0).inserted }) }
+          added.wrappedValue = ""
+        }
+        HStack {
+          // Custom DNS has no profile whose geodata files a list reads.
+          TextField(custom ? "Add a site…" : "Add a site or a list…", text: added).onSubmit(add)
+            .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("routing.editor.dns.add.\(index)")
+          Button("Add", action: add).buttonStyle(.borderless).disabled(added.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+      }
+    }
+    .padding(.vertical, 4)
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.editor.dns.\(index)")
   }
 
   // MARK: Advanced
@@ -497,6 +640,7 @@ struct RoutingEditor: View {
 
   /// Saves as the previous editor did; a profile the store refuses keeps the page open with the error.
   private func save() {
+    if custom { return saveCustomDNS() }
     model.launch {
       let text = try prettyJSON(draft.validated())
       let known = Set(model.routingProfiles.map(\.id))
@@ -511,6 +655,24 @@ struct RoutingEditor: View {
         if let id = model.routingProfiles.map(\.id).first(where: { !known.contains($0) }) { model.routingViewedID = id }
       }
       // A page under a sheet does not go back: the change list closes first.
+      if showChanges { showChanges = false; try? await Task.sleep(for: .milliseconds(450)) }
+      dismiss()
+    }
+  }
+}
+
+extension RoutingEditor {
+  /// Custom DNS's Save: its DNS fields as the domain checks them, and the choice of them for every server, in one
+  /// settings change. A refusal keeps the page open with the error and the working settings as they were.
+  fileprivate func saveCustomDNS() {
+    model.launch {
+      let fields = try draft.validated().filter { RoutingDraft.customDNSFields.contains($0.key) }
+      guard let text = RoutingDomainDecoder.customDNSText(fields) else { throw IOSAppError.invalidSettings }
+      var next = model.settings
+      next.customDNS = text
+      next.profileDNSMode = "custom"
+      try await model.saveSettings(next)
+      baseline = draft.composed()
       if showChanges { showChanges = false; try? await Task.sleep(for: .milliseconds(450)) }
       dismiss()
     }

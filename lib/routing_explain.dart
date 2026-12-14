@@ -63,6 +63,39 @@ Map<String, Object?> routingEntriesPayload(GeoFilePaths files, String rule, {int
 Map<String, Object?> routingDescribePayload(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
     {'rule': rule, 'files': files.toMap()};
 
+/// Where the selected server's traffic goes Direct (`directSources` in
+/// `native/elarni-domain/src/direct_sources.rs`), in the domain's order.
+enum DirectSourceId { rules, defaultRoute, dns, perApp, profileOwn }
+
+enum DirectCertainty { certain, possible }
+
+final class DirectSource extends _Value {
+  const DirectSource(this.id, this.certainty);
+  final DirectSourceId id;
+  final DirectCertainty certainty;
+  @override
+  List<Object?> get _props => [id, certainty];
+}
+
+/// The sources of a `directSources` reply (empty: nothing goes Direct), or
+/// null when it is not known: another schemaVersion, an unknown certainty or a
+/// reply that is not one. A source this version does not know is left out.
+List<DirectSource>? decodeDirectSources(Object? reply) {
+  try {
+    final map = _asMap(reply, 'directSources');
+    map.checkSchema('directSources');
+    final sources = <DirectSource>[];
+    for (final item in map.objs('sources')) {
+      final certainty = item.en('certainty', DirectCertainty.values);
+      final id = DirectSourceId.values.asNameMap()[item.str('id')];
+      if (id != null) sources.add(DirectSource(id, certainty));
+    }
+    return sources;
+  } on FormatException {
+    return null;
+  }
+}
+
 abstract class _Value {
   const _Value();
   List<Object?> get _props;
@@ -137,8 +170,9 @@ enum RuleField { sites, ips }
 enum ListKind { sites, networks }
 enum DomainStrategy { asIs, ipIfNonMatch, ipOnDemand }
 enum DnsType { doH, doU }
-enum ResolverRole { remote, domestic }
-enum SecondAnswers { fallback, sites, none }
+/// Which names a resolver is asked for: every name no resolver has as its own,
+/// in turn; its own sites only; or none (its site list is set but empty).
+enum ResolverAnswers { all, sites, none }
 enum CheckNote { addressNext, addressFirst }
 enum ListState { read, missing, unread }
 enum RuleLabelKind { private, brand, country, list, tld, site, raw }
@@ -158,15 +192,9 @@ typedef RuleView = ({
   bool plain,
 });
 typedef ManagedListView = ({RuleAction action, String url});
-typedef ResolverView = ({
-  ResolverRole role,
-  DnsType type,
-  String address,
-  String host,
-  RuleAction? route,
-  bool forced,
-});
-typedef HostView = ({String name, String address});
+/// A fixed address: a name, or "*." and a suffix ([wildcard]), and the
+/// address it answers.
+typedef HostView = ({String name, String address, bool wildcard});
 typedef OverlapExampleView = ({String item, RuleAction action, String rule});
 typedef RuleHit = ({RuleAction action, String rule});
 
@@ -189,14 +217,8 @@ RuleView _ruleView(Map<String, Object?> m) {
   );
 }
 
-ResolverView _resolverView(Map<String, Object?> m) => (
-  role: m.en('role', ResolverRole.values),
-  type: _dnsType(m['type']),
-  address: m.str('address'),
-  host: m.str('host'),
-  route: m['route'] == null ? null : m.en('route', RuleAction.values),
-  forced: m.flag('forced'),
-);
+HostView _hostView(Map<String, Object?> m) =>
+    (name: m.str('name'), address: m.str('address'), wildcard: m.flag('wildcard'));
 
 final class RuleGroupView extends _Value {
   const RuleGroupView({required this.action, required this.rules});
@@ -210,34 +232,104 @@ final class RuleGroupView extends _Value {
   List<Object?> get _props => [action, rules];
 }
 
-final class SecondResolverView extends _Value {
-  const SecondResolverView({required this.answers, required this.sites, required this.lists});
-  factory SecondResolverView.fromMap(Map<String, Object?> m) => SecondResolverView(
-    answers: m.en('answers', SecondAnswers.values),
+/// A resolver, in the order the profile's resolvers are asked.
+final class ResolverView extends _Value {
+  const ResolverView({
+    required this.type,
+    required this.address,
+    required this.host,
+    required this.route,
+    required this.forced,
+    required this.answers,
+    this.sites = const [],
+    this.lists = const [],
+  });
+  factory ResolverView.fromMap(Map<String, Object?> m) => ResolverView(
+    type: _dnsType(m['type']),
+    address: m.str('address'),
+    host: m.str('host'),
+    route: m['route'] == null ? null : m.en('route', RuleAction.values),
+    forced: m.flag('forced'),
+    answers: m.en('answers', ResolverAnswers.values),
     sites: [for (final item in m.objs('sites')) _ruleView(item)],
     lists: m.strs('lists'),
   );
-  final SecondAnswers answers;
+  final DnsType type;
+
+  /// A DoH URL or a DoU address; [host] is what to show.
+  final String address, host;
+
+  /// Where its own lookups go; null while that cannot be told.
+  final RuleAction? route;
+
+  /// The compiler sends its lookups through the server whatever the rules say.
+  final bool forced;
+  final ResolverAnswers answers;
+
+  /// Its site rules and its downloaded DNS lists' links.
   final List<RuleView> sites;
   final List<String> lists;
   @override
-  List<Object?> get _props => [answers, sites, lists];
+  List<Object?> get _props => [type, address, host, route, forced, answers, sites, lists];
 }
 
 final class DnsView extends _Value {
-  const DnsView({required this.resolvers, required this.second, required this.hosts, required this.fakeDns});
+  const DnsView({required this.resolvers, this.system, required this.hosts, required this.fakeDns});
   factory DnsView.fromMap(Map<String, Object?> m) => DnsView(
-    resolvers: [for (final item in m.objs('resolvers')) _resolverView(item)],
-    second: m.objOrNull('second') == null ? null : SecondResolverView.fromMap(m.obj('second')),
-    hosts: [for (final item in m.objs('hosts')) (name: item.str('name'), address: item.str('address'))],
+    resolvers: [for (final item in m.objs('resolvers')) ResolverView.fromMap(item)],
+    system: m.objOrNull('system')?.strs('names'),
+    hosts: [for (final item in m.objs('hosts')) _hostView(item)],
     fakeDns: m.flag('fakeDns'),
   );
   final List<ResolverView> resolvers;
-  final SecondResolverView? second;
+
+  /// The names the network's own resolver is asked for first (System DNS);
+  /// null when it is asked for none.
+  final List<String>? system;
   final List<HostView> hosts;
   final bool fakeDns;
   @override
-  List<Object?> get _props => [resolvers, second, hosts, fakeDns];
+  List<Object?> get _props => [resolvers, system, hosts, fakeDns];
+}
+
+/// How a profile's DNS answers a name, without asking anyone (`DnsCheckView`).
+final class DnsCheckView extends _Value {
+  const DnsCheckView({
+    this.fixed,
+    this.system,
+    required this.fake,
+    required this.resolvers,
+    required this.uncertain,
+  });
+  factory DnsCheckView.fromMap(Map<String, Object?> m) => DnsCheckView(
+    fixed: m.objOrNull('fixed') == null ? null : _hostView(m.obj('fixed')),
+    system: m['system'] == null ? null : m.str('system'),
+    fake: m.flag('fake'),
+    resolvers: [
+      for (final item in m.arr('resolvers'))
+        item is int ? item : throw const FormatException('Expected int in resolvers'),
+    ],
+    uncertain: m.flag('uncertain'),
+  );
+
+  /// The fixed address that answers it: nothing below is asked.
+  final HostView? fixed;
+
+  /// The System DNS name that covers it: the network is asked first, and the
+  /// resolvers only when it has no answer.
+  final String? system;
+
+  /// Fake DNS gives apps an address of its own first.
+  final bool fake;
+
+  /// The resolvers asked when nothing above answers, by their index in the
+  /// overview's list, in order.
+  final List<int> resolvers;
+
+  /// A list the check cannot read could change [resolvers].
+  final bool uncertain;
+  @override
+  List<Object?> get _props => [fixed, system, fake, resolvers, uncertain];
 }
 
 final class OverlapView extends _Value {
@@ -356,6 +448,7 @@ final class RoutingCheckData extends _Value {
     required this.unchecked,
     required this.note,
     required this.uncertain,
+    this.dns,
   });
 
   factory RoutingCheckData.fromMap(Map<String, Object?> m) {
@@ -369,9 +462,13 @@ final class RoutingCheckData extends _Value {
       unchecked: m.strs('unchecked'),
       note: m['note'] == null ? null : m.en('note', CheckNote.values),
       uncertain: m.flag('uncertain'),
+      dns: m.objOrNull('dns') == null ? null : DnsCheckView.fromMap(m.obj('dns')),
     );
   }
 
+  /// How the profile's DNS answers the name, apart from where its
+  /// connection goes; null for an address.
+  final DnsCheckView? dns;
   final CheckTarget? target;
   final bool outsideVpn, uncertain;
   final RuleAction? action;
@@ -380,7 +477,7 @@ final class RoutingCheckData extends _Value {
   final List<String> unchecked;
   final CheckNote? note;
   @override
-  List<Object?> get _props => [target, outsideVpn, action, hit, alsoMatch, unchecked, note, uncertain];
+  List<Object?> get _props => [target, outsideVpn, action, hit, alsoMatch, unchecked, note, uncertain, dns];
 }
 
 final class RuleListItem extends _Value {

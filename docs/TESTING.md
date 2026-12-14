@@ -83,19 +83,18 @@ cd Vendor/libXray && go test -run='^$' -fuzz='^FuzzImportClientProfiles$' -fuzzt
 ELARNI_FUZZ_ITERATIONS=200000 cargo test -p elarni-domain fuzz_ -- --nocapture
 ```
 
-The other Go targets are `FuzzClientLink`, `FuzzSubscriptionMigration` and
-`FuzzSubscriptionFetchOptions`. Keep the input Go writes to `testdata/fuzz/` for a
-failure as a regression seed; a Rust failure prints its input.
+The other Go targets are `FuzzClientLink`, `FuzzSubscriptionMigration`,
+`FuzzSubscriptionFetchOptions` and `FuzzProviderReply`. Keep the input Go writes
+to `testdata/fuzz/` for a failure as a regression seed; a Rust failure prints its
+input.
 
-Helper tools have loopback self-tests: `scripts/check-macos-harness` (the macOS
-acceptance fixture) and `scripts/check-protocol-benchmark` (the live-server
-`scripts/benchmark-protocols`, with Chromium).
+The macOS acceptance fixture has a loopback self-test: `scripts/check-macos-harness`.
 
 ## Server cores
 
 `python scripts/check-server-cores` downloads the newest Xray-core, 3x-ui and
 Remnawave cores, verifies their checksums and checks that imported clients carry
-TCP and UDP through each. Run it on every OS before a release.
+TCP and UDP through each. Development checks runs it on Linux, Windows and macOS.
 
 ## TUIC fixture
 
@@ -133,11 +132,21 @@ rules of either platform change.
 
 - Linux: `scripts/check-headless`, `check-linux-vpn`, `check-linux-elevation`
   (as root), `check-linux-storage` and `check-linux-desktop` (as a normal user).
+  `check-linux-elevation` also runs the VPN service case: with polkit answering no, a root
+  acceptor on `/run/elarni-vpn.sock` stands in for systemd's socket and a unit in a private
+  mount over `/etc/systemd/system` lists the user, so Connect needs no prompt and reuses
+  its root supervisor; without the user in the unit it ends in `elevation_denied`.
 - Windows: `python scripts/check-windows-vpn` from an elevated terminal.
 - macOS: `python3 scripts/check-extension --disposable-machine --fixture <file>` on a disposable Mac
   account, with `macos/Checks/AcceptanceResponder.py` serving the network
   fixture (`--list` shows the cases, `--build-only` only compiles).
+  The `standard-protection` case selects the Standard kill switch (Include all networks off,
+  `protectOnFailure` on) on both backends, holds a stopped core and contrasts Strict. Its fixture
+  adds `network.directRoutedIPv4` and `directRoutedIPv6`: a second responder pair on the same
+  ports that the fixture's routing profile sends Direct (`DirectIp`) while `ipv4`/`ipv6` stay
+  proxied. The case asks each responder (`seen <nonce>` on its TCP port) whether a datagram sent
+  while traffic was blocked arrived, and prints what Standard does not cover as `RECORD` lines.
+  The wildcard DNS zones must also resolve with no tunnel up: the case reads a failed lookup during
+  the failure as a query that met no resolver. It does not see a query whose answer was lost.
 - Android: `scripts/check-android`, see [android/README.md](../android/README.md).
 - iOS: `scripts/check-ios <simulator-udid>`, see [ios/README.md](../ios/README.md).
-- Sleep and idle cost: with Elarni connected, `python scripts/measure-wake`
-  (close and open the lid) and `python scripts/measure-idle`.

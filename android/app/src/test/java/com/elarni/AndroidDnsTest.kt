@@ -265,4 +265,182 @@ class AndroidDnsTest {
         assertEquals("dot.test", state.privateDnsHost)
         assertEquals("192.0.2.9:53", applied.last())
     }
+
+    // System DNS asks the identified physical network's own resolver (DnsResolver on that Network), whatever its Private
+    // DNS: Android applies strict or opportunistic Private DNS there itself. Never a list of servers this app would ask in
+    // plain text, and nothing without an identified network (Elarni: System DNS).
+    @Test fun systemDnsAsksTheIdentifiedNetworkWhateverItsPrivateDns() {
+        var active: Long? = 1L
+        val links = mutableMapOf(
+            1L to ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null),
+            2L to ResolverLink(listOf(address(2)), privateDnsActive = true, privateDnsServer = "dot.test"),
+            3L to ResolverLink(listOf(address(3)), privateDnsActive = true, privateDnsServer = null),
+        )
+        val system = mutableListOf<Long?>()
+        val state = ResolverState(currentNetwork = { active }, readLink = { links[it] }, apply = {}, clear = {}, applySystem = system::add)
+        state.install(address(9), useDefault = true)
+        assertEquals(listOf<Long?>(1L), system)
+        // The same network and DNS again: nothing to bind.
+        state.update()
+        assertEquals(1, system.size)
+        // Strict Private DNS: the network's resolver still, which sends the question over TLS.
+        active = 2L
+        state.networkChanged()
+        assertEquals(listOf<Long?>(1L, 2L), system)
+        // Opportunistic Private DNS: the same.
+        active = 3L
+        state.networkChanged()
+        assertEquals(3L, system.last())
+        // Offline: none.
+        active = null
+        state.networkChanged()
+        assertEquals(listOf<Long?>(1L, 2L, 3L, null), system)
+        state.update()
+        assertEquals("Still none: nothing to bind", 4, system.size)
+        // Stopping the core leaves System DNS without a network; later callbacks bind nothing.
+        active = 1L
+        state.networkChanged()
+        assertEquals(1L, system.last())
+        state.reset()
+        assertEquals(listOf<Long?>(1L, 2L, 3L, null, 1L, null), system)
+        active = 2L
+        state.networkChanged()
+        assertFalse(state.linkChanged(2L))
+        assertEquals("After the reset nothing is bound", 6, system.size)
+    }
+
+    // Inside the app's own VPN (self-only) no physical network is identified: no System DNS, and the profile's resolvers
+    // answer the listed names.
+    @Test fun withoutAnIdentifiedNetworkSystemDnsHasNone() {
+        val system = mutableListOf<Long?>()
+        val state = ResolverState<Long>(currentNetwork = { null }, readLink = { ResolverLink(listOf(address(1)), false, null) },
+            apply = {}, clear = {}, applySystem = system::add)
+        state.install(address(9), useDefault = true)
+        assertEquals(listOf<Long?>(null), system)
+        state.update()
+        assertEquals(1, system.size)
+    }
+
+    // A DNS change of the bound network (its servers, Private DNS turned on or off, another strict host) binds it again,
+    // so the core takes no answer the earlier configuration gives; another link change of that network binds nothing.
+    @Test fun aDnsChangeOfTheBoundNetworkBindsItAgain() {
+        var link = ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null)
+        val system = mutableListOf<Long?>()
+        val state = ResolverState(currentNetwork = { 1L }, readLink = { link }, apply = {}, clear = {}, applySystem = system::add)
+        state.install(address(9), useDefault = true)
+        assertEquals(1, system.size)
+        assertFalse("The same DNS", state.linkChanged(1L))
+        assertEquals(1, system.size)
+        for (next in listOf(
+            ResolverLink(listOf(address(2)), privateDnsActive = false, privateDnsServer = null),
+            ResolverLink(listOf(address(2)), privateDnsActive = true, privateDnsServer = null),
+            ResolverLink(listOf(address(2)), privateDnsActive = true, privateDnsServer = "dot.test"),
+            ResolverLink(listOf(address(2)), privateDnsActive = true, privateDnsServer = "other.test"),
+            ResolverLink(listOf(address(2)), privateDnsActive = false, privateDnsServer = null),
+        )) {
+            val before = system.size
+            link = next
+            state.linkChanged(1L)
+            assertEquals("Bound again for $next", before + 1, system.size)
+            assertEquals(1L, system.last())
+        }
+    }
+
+    @Test fun changingNetworksBindsTheNewOneEvenWithTheSameServers() {
+        var active = 1L
+        val system = mutableListOf<Long?>()
+        val state = ResolverState(currentNetwork = { active }, readLink = { ResolverLink(listOf(address(1)), false, null) },
+            apply = {}, clear = {}, applySystem = system::add)
+        state.install(address(9), useDefault = true)
+        active = 2L
+        state.networkChanged()
+        assertEquals(listOf<Long?>(1L, 2L), system)
+    }
+
+    // A network System DNS cannot bind leaves it without one rather than with the network that was left, and the core's own
+    // resolver still gets its list.
+    @Test fun aNetworkSystemDnsCannotBindLeavesItWithNone() {
+        var active: Long? = 1L
+        val links = mapOf(
+            1L to ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null),
+            2L to ResolverLink(listOf(address(2)), privateDnsActive = false, privateDnsServer = null),
+        )
+        val system = mutableListOf<Long?>()
+        val applied = mutableListOf<String>()
+        val state = ResolverState(currentNetwork = { active }, readLink = { links[it] }, apply = applied::add, clear = {},
+            applySystem = { network -> if (network == 2L) error("refused"); system.add(network) })
+        state.install(address(9), useDefault = true)
+        active = 2L
+        state.networkChanged()
+        assertEquals(listOf<Long?>(1L, null), system)
+        assertEquals("192.0.2.2:53,192.0.2.9:53", applied.last())
+    }
+
+    // The resolver of one network: each question asked on it is cancellable, answered or failed once, and closing it (another
+    // network, a DNS change, the core's stop) cancels every question still open and fails any asked after.
+    @Test fun theNetworksResolverAnswersCancelsAndCloses() {
+        val queried = mutableListOf<Pair<Long, ByteArray>>()
+        val callbacks = mutableMapOf<Int, Pair<(ByteArray) -> Unit, () -> Unit>>()
+        val cancelled = mutableListOf<Int>()
+        val answers = mutableListOf<Pair<Long, String>>()
+        val failures = mutableListOf<Long>()
+        val asker = SystemDnsAsker(network = 7L,
+            query = { network, query, onAnswer, onError ->
+                queried += network to query
+                val token = queried.size
+                callbacks[token] = onAnswer to onError
+                ({ cancelled += token })
+            },
+            answer = { id, reply -> answers += id to String(reply) },
+            failed = failures::add)
+        asker.ask(1, "q1".toByteArray())
+        asker.ask(2, "q2".toByteArray())
+        asker.ask(3, "q3".toByteArray())
+        assertEquals(listOf(7L, 7L, 7L), queried.map { it.first })
+        assertEquals("q2", String(queried[1].second))
+        callbacks.getValue(1).first("a1".toByteArray())
+        callbacks.getValue(2).second()
+        assertEquals(listOf(1L to "a1"), answers)
+        assertEquals(listOf(2L), failures)
+        // Answered once only.
+        callbacks.getValue(1).first("again".toByteArray())
+        callbacks.getValue(2).second()
+        assertEquals(1, answers.size)
+        assertEquals(1, failures.size)
+        // A cancelled question is cancelled on the network and its late answer dropped.
+        asker.cancel(3)
+        assertEquals(listOf(3), cancelled)
+        callbacks.getValue(3).first("late".toByteArray())
+        assertEquals(1, answers.size)
+        asker.cancel(3)
+        assertEquals("Cancelled once", 1, cancelled.size)
+        // Closing cancels what is open and fails what is asked later, without asking the network.
+        asker.ask(4, "q4".toByteArray())
+        asker.close()
+        assertEquals(listOf(3, 4), cancelled)
+        callbacks.getValue(4).first("late".toByteArray())
+        assertEquals(1, answers.size)
+        asker.ask(5, "q5".toByteArray())
+        assertEquals(4, queried.size)
+        assertEquals(listOf(2L, 5L), failures)
+    }
+
+    // A network whose resolver refuses the question at once (the network went) fails it, and it is not left open.
+    @Test fun aQuestionTheNetworkRefusesFails() {
+        val failures = mutableListOf<Long>()
+        val asker = SystemDnsAsker(network = 7L, query = { _, _, _, _ -> throw IllegalStateException("gone") },
+            answer = { _, _ -> error("answered") }, failed = failures::add)
+        asker.ask(1, byteArrayOf(1))
+        assertEquals(listOf(1L), failures)
+        asker.close()
+    }
+
+    // A network that answers inside the query call answers the question it was asked.
+    @Test fun anAnswerGivenWhileAskingIsTaken() {
+        val answers = mutableListOf<Long>()
+        val asker = SystemDnsAsker(network = 7L, query = { _, query, onAnswer, _ -> onAnswer(query); ({}) },
+            answer = { id, _ -> answers += id }, failed = { error("failed") })
+        asker.ask(1, byteArrayOf(1))
+        assertEquals(listOf(1L), answers)
+    }
 }

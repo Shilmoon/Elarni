@@ -40,6 +40,16 @@
     "%@ %@" : {
       "shouldTranslate" : false
     },
+    "%@ (possibly)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (возможно)"
+          }
+        }
+      }
+    },
     "%@ and %lld more" : {
       "localizations" : {
         "en" : {
@@ -1105,6 +1115,16 @@
         }
       }
     },
+    "A list not read yet may change this." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ещё не прочитанный список может это изменить."
+          }
+        }
+      }
+    },
     "A previous update was interrupted. Disconnect to finish catalog recovery." : {
       "localizations" : {
         "ru" : {
@@ -1255,6 +1275,16 @@
         }
       }
     },
+    "Add a name, like *.internal.lan" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавьте имя, например *.internal.lan"
+          }
+        }
+      }
+    },
     "Add a site or a list…" : {
       "localizations" : {
         "ru" : {
@@ -1271,6 +1301,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Добавьте сайт, адрес или список…"
+          }
+        }
+      }
+    },
+    "Add a site…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить сайт…"
           }
         }
       }
@@ -1301,6 +1341,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Добавьте её здесь."
+          }
+        }
+      }
+    },
+    "Add lookup" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить запрос"
           }
         }
       }
@@ -1517,6 +1567,26 @@
         }
       }
     },
+    "Answered by resolver %lld" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отвечает резолвер %lld"
+          }
+        }
+      }
+    },
+    "Answered by this resolver: no other one has sites of its own" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отвечает этот резолвер: у других нет своих сайтов"
+          }
+        }
+      }
+    },
     "Any" : {
       "localizations" : {
         "ru" : {
@@ -1599,6 +1669,16 @@
         }
       }
     },
+    "Apps get a Fake DNS address first." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приложения сначала получают адрес Fake DNS."
+          }
+        }
+      }
+    },
     "Apps get stand-in addresses, so the rules always see the site's name." : {
       "localizations" : {
         "ru" : {
@@ -1615,6 +1695,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Опрашивается первым"
+          }
+        }
+      }
+    },
+    "Asked for every other site" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Опрашивается для всех остальных сайтов"
           }
         }
       }
@@ -1863,16 +1953,6 @@
         }
       }
     },
-    "Blocks traffic outside the tunnel, even while reconnecting. iOS exempts some." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Без утечек мимо туннеля и при переподключении. Кроме служб iOS."
-          }
-        }
-      }
-    },
     "Blue" : {
       "localizations" : {
         "ru" : {
@@ -2033,6 +2113,16 @@
         }
       }
     },
+    "Check this value" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверьте значение"
+          }
+        }
+      }
+    },
     "Check your subscription in Elarni before it expires." : {
       "localizations" : {
         "ru" : {
@@ -2133,12 +2223,32 @@
         }
       }
     },
+    "Choose the resolver that answers this list" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите резолвер для этого списка"
+          }
+        }
+      }
+    },
     "Choose the selected server and allowed servers from the same subscription. Automatic selection needs at least two servers and health targets with different hostnames." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выберите основной и разрешённые серверы из одной подписки. Для автовыбора нужны как минимум два сервера и цели проверки с разными именами хостов."
+          }
+        }
+      }
+    },
+    "Cipher" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Шифр"
           }
         }
       }
@@ -2574,6 +2684,26 @@
         }
       }
     },
+    "Custom DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Свой DNS"
+          }
+        }
+      }
+    },
+    "Custom DNS, chosen in Settings → DNS." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Свой DNS, выбран в Настройки → DNS."
+          }
+        }
+      }
+    },
     "DNS" : {
       "shouldTranslate" : false
     },
@@ -2593,6 +2723,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Настройки DNS"
+          }
+        }
+      }
+    },
+    "DNS: %@ from the fixed address %@; nothing is asked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS: %@ из постоянного адреса %@, без запроса."
+          }
+        }
+      }
+    },
+    "DNS: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS: %@."
+          }
+        }
+      }
+    },
+    "DNS: your network first (%@), then %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS: сначала ваша сеть (%@), затем %@."
           }
         }
       }
@@ -3180,6 +3340,16 @@
         }
       }
     },
+    "Downloaded DNS lists are used only by a resolver that answers some sites." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS-списки использует только резолвер, который отвечает для некоторых сайтов."
+          }
+        }
+      }
+    },
     "Downloaded domain lists" : {
       "localizations" : {
         "ru" : {
@@ -3256,6 +3426,16 @@
         }
       }
     },
+    "Edit Custom DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить свой DNS"
+          }
+        }
+      }
+    },
     "Edit DNS: %@" : {
       "localizations" : {
         "ru" : {
@@ -3282,6 +3462,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Изменить как текст"
+          }
+        }
+      }
+    },
+    "Edit profile DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить DNS профиля"
           }
         }
       }
@@ -3392,12 +3582,12 @@
         }
       }
     },
-    "Enforce routes is for specific networks and cannot be combined with the kill switch or a default /0 route." : {
+    "Enforce routes is for specific networks and cannot be combined with the Strict kill switch or a default /0 route." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Только для отдельных сетей. Не работает с Kill switch и маршрутом по умолчанию /0."
+            "value" : "Только для отдельных сетей. Не работает с Kill switch «Строгий» и маршрутом по умолчанию /0."
           }
         }
       }
@@ -3422,12 +3612,42 @@
         }
       }
     },
+    "Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Введите одну ссылку на сервер или одну конфигурацию Xray с одним сервером. Ссылку на подписку добавьте через «Ввести адрес подписки»."
+          }
+        }
+      }
+    },
+    "Enter subscription URL" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ввести адрес подписки"
+          }
+        }
+      }
+    },
     "Enter the backup password above to restore." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Введите пароль резервной копии выше, чтобы восстановить."
+          }
+        }
+      }
+    },
+    "Enter the subscription link your provider gave you." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Введите ссылку на подписку, которую дал провайдер."
           }
         }
       }
@@ -3773,6 +3993,16 @@
         }
       }
     },
+    "Fields" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Поля"
+          }
+        }
+      }
+    },
     "File" : {
       "localizations" : {
         "ru" : {
@@ -3783,12 +4013,32 @@
         }
       }
     },
+    "Fingerprint" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отпечаток"
+          }
+        }
+      }
+    },
     "Fixed addresses" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Постоянные адреса"
+          }
+        }
+      }
+    },
+    "Flow" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flow"
           }
         }
       }
@@ -4141,6 +4391,16 @@
         }
       }
     },
+    "Host header" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Заголовок Host"
+          }
+        }
+      }
+    },
     "Hostname" : {
       "localizations" : {
         "ru" : {
@@ -4307,12 +4567,42 @@
         }
       }
     },
+    "If the VPN fails, traffic goes outside the tunnel." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При сбое VPN трафик идёт мимо туннеля."
+          }
+        }
+      }
+    },
+    "If the VPN fails, traffic the tunnel’s routes cover is blocked. Direct rules work." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При сбое трафик по маршрутам туннеля блокируется. Правила «Напрямую» работают."
+          }
+        }
+      }
+    },
     "If the connection drops" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Если подключение пропадёт"
+          }
+        }
+      }
+    },
+    "If the network cannot answer, the next resolver may see this name." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если сеть не ответит, имя может увидеть следующий резолвер."
           }
         }
       }
@@ -4363,6 +4653,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "В Командах: действие «URL» с одной из ссылок, затем «Открыть URL»."
+          }
+        }
+      }
+    },
+    "In Strict mode iOS blocks Direct connections. Going Direct now: %@. Standard removes the system-level block and keeps Direct working." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В строгом режиме iOS блокирует соединения «Напрямую». Сейчас напрямую идут: %@. Стандартный режим снимает системную блокировку, а правила «Напрямую» продолжают работать."
           }
         }
       }
@@ -4428,16 +4728,6 @@
         }
       }
     },
-    "Internet traffic is blocked until the VPN reconnects. Open Elarni to reconnect." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Интернет-трафик заблокирован, пока VPN не переподключится. Откройте Elarni, чтобы переподключиться."
-          }
-        }
-      }
-    },
     "Interval range (ms)" : {
       "localizations" : {
         "ru" : {
@@ -4464,6 +4754,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Она обращается к этому устройству."
+          }
+        }
+      }
+    },
+    "Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сначала передайте его DNS-списки другому резолверу или удалите их в разделе «Дополнительно»."
           }
         }
       }
@@ -4504,6 +4804,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Не разрешать имена"
+          }
+        }
+      }
+    },
+    "Keep one resolver for every other site: add another before removing this one or giving it only some sites." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нужен резолвер для всех остальных сайтов: добавьте другой, прежде чем удалить этот или оставить ему только некоторые сайты."
           }
         }
       }
@@ -4963,6 +5273,16 @@
         }
       }
     },
+    "Mode" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Режим"
+          }
+        }
+      }
+    },
     "Model" : {
       "localizations" : {
         "ru" : {
@@ -5225,6 +5545,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Новый профиль"
+          }
+        }
+      }
+    },
+    "New server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Новый сервер"
           }
         }
       }
@@ -5519,6 +5849,16 @@
         }
       }
     },
+    "Not covered: traffic outside the tunnel’s routes, a reconnect you start yourself, and the time before the tunnel starts or after a failed start." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не защищает: трафик вне маршрутов туннеля, переподключение, которое вы начали сами, и время до запуска туннеля или после неудачного запуска."
+          }
+        }
+      }
+    },
     "Not downloaded" : {
       "localizations" : {
         "ru" : {
@@ -5629,12 +5969,12 @@
         }
       }
     },
-    "On: answers only these sites. Off: asked when the first server fails or is slow." : {
+    "On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Вкл.: только для этих сайтов. Выкл.: запасной, если первый не ответил или медлит."
+            "value" : "Вкл.: он отвечает только для этих сайтов и своих DNS-списков, и следующие для них не опрашиваются. Выкл.: он опрашивается для всех остальных сайтов по очереди."
           }
         }
       }
@@ -5695,6 +6035,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Только %@, без поддоменов."
+          }
+        }
+      }
+    },
+    "Only these domains · DNS goes directly to your network" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Только эти домены · DNS идёт напрямую в вашу сеть"
           }
         }
       }
@@ -5936,6 +6286,16 @@
         }
       }
     },
+    "Path" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Путь"
+          }
+        }
+      }
+    },
     "Physical memory" : {
       "localizations" : {
         "ru" : {
@@ -5962,6 +6322,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Наведите камеру на QR-код конфигурации."
+          }
+        }
+      }
+    },
+    "Port" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Порт"
           }
         }
       }
@@ -6216,6 +6586,16 @@
         }
       }
     },
+    "Public key" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Открытый ключ"
+          }
+        }
+      }
+    },
     "Purple" : {
       "localizations" : {
         "ru" : {
@@ -6366,22 +6746,22 @@
         }
       }
     },
-    "Recovery requires the kill switch and no bypass routes." : {
+    "Recovery requires the Strict kill switch and no bypass routes." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Для восстановления нужны «Kill switch» и отсутствие правил обхода."
+            "value" : "Для восстановления нужны Kill switch «Строгий» и отсутствие правил обхода."
           }
         }
       }
     },
-    "Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects." : {
+    "Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require the Strict kill switch and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Восстановление работает, пока приложение открыто: не более 6 попыток за 2 минуты. Резервным серверам нужны «Включать все сети» и оба маршрута по умолчанию без правил обхода. С правилами маршрутизации приложение само не проверяет трафик; туннель всё равно переходит на резервный сервер с теми же правилами. «Оставлять выбранный сервер» может переподключаться с пользовательскими маршрутами, не подтверждая трафик. Фоновым переподключением iOS управляет «По требованию» в общих настройках."
+            "value" : "Восстановление работает, пока приложение открыто: не более 6 попыток за 2 минуты. Резервным серверам нужны Kill switch «Строгий» и оба маршрута по умолчанию без правил обхода. С правилами маршрутизации приложение само не проверяет трафик; туннель всё равно переходит на резервный сервер с теми же правилами. «Оставлять выбранный сервер» может переподключаться с пользовательскими маршрутами, не подтверждая трафик. Фоновым переподключением iOS управляет «По требованию» в общих настройках."
           }
         }
       }
@@ -6452,6 +6832,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Обновить все списки"
+          }
+        }
+      }
+    },
+    "Refresh all subscriptions" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновить все подписки"
           }
         }
       }
@@ -6576,6 +6966,16 @@
         }
       }
     },
+    "Remove System DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Убрать системный DNS"
+          }
+        }
+      }
+    },
     "Remove favorite" : {
       "localizations" : {
         "ru" : {
@@ -6602,6 +7002,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удалить список"
+          }
+        }
+      }
+    },
+    "Remove resolver" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить резолвер"
           }
         }
       }
@@ -6716,6 +7126,16 @@
         }
       }
     },
+    "Required" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обязательное поле"
+          }
+        }
+      }
+    },
     "Reset" : {
       "localizations" : {
         "ru" : {
@@ -6792,6 +7212,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Эти имена хостов разрешаются в указанные вами адреса. Имена хостов не должны повторяться."
+          }
+        }
+      }
+    },
+    "Resolver" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Резолвер"
+          }
+        }
+      }
+    },
+    "Resolver %lld" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Резолвер %lld"
           }
         }
       }
@@ -7216,6 +7656,26 @@
         }
       }
     },
+    "Server link or Xray configuration" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ссылка на сервер или конфигурация Xray"
+          }
+        }
+      }
+    },
+    "Server name (SNI)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имя сервера (SNI)"
+          }
+        }
+      }
+    },
     "Server not answering; moving to a backup" : {
       "localizations" : {
         "ru" : {
@@ -7287,12 +7747,32 @@
         }
       }
     },
+    "Service name" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имя сервиса"
+          }
+        }
+      }
+    },
     "Set by your provider" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Задано провайдером"
+          }
+        }
+      }
+    },
+    "Set up Custom DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настроить свой DNS"
           }
         }
       }
@@ -7421,6 +7901,16 @@
         }
       }
     },
+    "Short ID" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Short ID"
+          }
+        }
+      }
+    },
     "Shortcuts" : {
       "localizations" : {
         "ru" : {
@@ -7521,6 +8011,16 @@
         }
       }
     },
+    "Standard" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Стандартный"
+          }
+        }
+      }
+    },
     "Static DNS hosts" : {
       "localizations" : {
         "ru" : {
@@ -7607,12 +8107,32 @@
         }
       }
     },
+    "Strict" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Строгий"
+          }
+        }
+      }
+    },
     "Subscription" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подписка"
+          }
+        }
+      }
+    },
+    "Subscription URL" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Адрес подписки"
           }
         }
       }
@@ -7703,6 +8223,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Поддерживается"
+          }
+        }
+      }
+    },
+    "Switch to Standard" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перейти на «Стандартный»"
+          }
+        }
+      }
+    },
+    "System DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Системный DNS"
+          }
+        }
+      }
+    },
+    "System DNS needs at least one name." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для системного DNS нужно хотя бы одно имя."
+          }
+        }
+      }
+    },
+    "System DNS takes at most %lld names." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для системного DNS — не больше %lld имён."
           }
         }
       }
@@ -7873,6 +8433,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Размер текста и анимация — как в «Универсальном доступе» iPhone."
+          }
+        }
+      }
+    },
+    "The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Строгий kill switch не пускает запросы в вашу сеть: пока не выбран «Стандартный» или «Выкл.», эти имена спрашиваются у резолверов ниже. Список сохраняется."
           }
         }
       }
@@ -8277,6 +8847,16 @@
         }
       }
     },
+    "The system sends every connection into the tunnel; Direct does not work. iOS exempts some traffic." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все соединения только через туннель; «Напрямую» не работает. Часть трафика iOS исключает."
+          }
+        }
+      }
+    },
     "The test address could not be resolved." : {
       "localizations" : {
         "ru" : {
@@ -8337,6 +8917,16 @@
         }
       }
     },
+    "These settings do not make a server Elarni can use." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "С такими настройками Elarni не может использовать сервер."
+          }
+        }
+      }
+    },
     "They are removed from %@." : {
       "localizations" : {
         "ru" : {
@@ -8383,6 +8973,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "В экспорте могут быть учётные данные серверов. Делитесь с теми, кому доверяете."
+          }
+        }
+      }
+    },
+    "This is not a subscription link. A link without a path is an HTTP proxy, and a server’s link goes in through Import." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Это не ссылка на подписку. Ссылка без пути — это HTTP-прокси, а ссылку на сервер добавьте через «Импорт»."
           }
         }
       }
@@ -8577,6 +9177,16 @@
         }
       }
     },
+    "Traffic inside the VPN’s routes is blocked until the VPN reconnects. Open Elarni to reconnect." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Трафик по маршрутам VPN заблокирован, пока VPN не переподключится. Откройте Elarni, чтобы переподключиться."
+          }
+        }
+      }
+    },
     "Transport" : {
       "localizations" : {
         "ru" : {
@@ -8697,6 +9307,16 @@
         }
       }
     },
+    "Type the details of a server you run or your provider gave you. Nothing is downloaded." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Введите данные своего сервера или сервера, который дал провайдер. Ничего не загружается."
+          }
+        }
+      }
+    },
     "UDP" : {
       "shouldTranslate" : false
     },
@@ -8726,6 +9346,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сеансы UDP, отклонённые из-за лимита"
+          }
+        }
+      }
+    },
+    "UUID" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UUID"
           }
         }
       }
@@ -8830,6 +9460,16 @@
         }
       }
     },
+    "Use a port from 1 to 65535" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Укажите порт от 1 до 65535"
+          }
+        }
+      }
+    },
     "Use domains for" : {
       "localizations" : {
         "ru" : {
@@ -8920,6 +9560,16 @@
         }
       }
     },
+    "Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется для всех серверов и профилей маршрутизации, пока в Настройки → DNS выбран свой DNS. Сохранение выбирает его; правила и назначения профилей не меняются."
+          }
+        }
+      }
+    },
     "Used for no site: its site list is empty" : {
       "localizations" : {
         "ru" : {
@@ -8940,12 +9590,32 @@
         }
       }
     },
+    "Used when the ones before fail or take over 2 s" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если предыдущие не ответили или отвечают дольше 2 с"
+          }
+        }
+      }
+    },
     "User agent" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "User agent"
+          }
+        }
+      }
+    },
+    "User name" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Имя пользователя"
           }
         }
       }
@@ -9228,6 +9898,16 @@
         }
       }
     },
+    "Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ваши DNS-серверы для всех серверов и профилей маршрутизации, пока выше выбран свой DNS. Профиль маршрутизации не нужен."
+          }
+        }
+      }
+    },
     "Your provider asks you to keep its settings. You can still change them." : {
       "localizations" : {
         "ru" : {
@@ -9320,6 +10000,16 @@
     },
     "example.com" : {
       "shouldTranslate" : false
+    },
+    "example.com or *.internal.lan" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "example.com или *.internal.lan"
+          }
+        }
+      }
     },
     "for %@" : {
       "localizations" : {
@@ -9424,6 +10114,22 @@
         }
       }
     },
+    "killSwitch.off" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выкл"
+          }
+        }
+      }
+    },
     "networks" : {
       "localizations" : {
         "ru" : {
@@ -9480,6 +10186,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "нигде не используется"
+          }
+        }
+      }
+    },
+    "per-app rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "правила для приложений"
+          }
+        }
+      }
+    },
+    "routing rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "правила маршрутизации"
           }
         }
       }
@@ -9722,12 +10448,32 @@
         }
       }
     },
+    "the default route" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "маршрут по умолчанию"
+          }
+        }
+      }
+    },
     "the network changed" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "сеть изменилась"
+          }
+        }
+      }
+    },
+    "the provider profile’s own rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "собственные правила профиля провайдера"
           }
         }
       }
@@ -9778,6 +10524,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "неизвестная страна"
+          }
+        }
+      }
+    },
+    "“%@” is not a site name: use one like nas.home.arpa or *.internal.lan." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "«%@» — не имя сайта: укажите имя вроде nas.home.arpa или *.internal.lan."
           }
         }
       }

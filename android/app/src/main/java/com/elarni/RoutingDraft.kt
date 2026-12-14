@@ -10,37 +10,56 @@ import org.json.JSONObject
  * trimmed and once each, and the DNS hosts are checked before they are sent. No Android classes, so JVM tests can call it.
  */
 
-/** The draft: the profile as edited, its DNS host rows (which may be empty or repeat a name until saved), and the direct-DNS
- *  sites kept while "only some sites" is off, so turning it on again brings them back. Each edit returns a new draft. */
-class RoutingDraft private constructor(private val profile: JSONObject, val hosts: List<Pair<String, String>>, private val dnsStash: List<String>) {
+/** The draft: the profile as edited, its DNS host rows (which may be empty or repeat a name until saved), and its resolvers
+ *  and System DNS names ([DnsLookups], written into the profile on [compose]). Each edit returns a new draft. */
+class RoutingDraft private constructor(private val profile: JSONObject, val hosts: List<Pair<String, String>>, val dns: DnsLookupsDraft) {
     companion object {
         /** What a new profile starts with, as the earlier editor opened it. */
         val DEFAULTS: JSONObject get() = obj("Name" to "My routing", "GlobalProxy" to "true", "RouteOrder" to "block-direct-proxy", "DomainStrategy" to "AsIs",
             "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "1.1.1.1", "UseChunkFiles" to "true")
-        /** The rule lists and the direct-DNS sites, written one rule per entry, trimmed and once each. */
-        val LIST_KEYS = listOf("DirectSites", "DirectIp", "ProxySites", "ProxyIp", "BlockSites", "BlockIp", "DomesticDNSDomains")
+        /** The rule lists, written one rule per entry, trimmed and once each. */
+        val LIST_KEYS = listOf("DirectSites", "DirectIp", "ProxySites", "ProxyIp", "BlockSites", "BlockIp")
         /** The most downloaded lists the decoder accepts. */
         const val MAX_SOURCES = 125
         /** The flags the decoder reads as true or false, and what it takes when one is missing. */
         private val FLAGS = mapOf("GlobalProxy" to true, "UseChunkFiles" to true, "FakeDNS" to false)
 
-        /** The draft of [original], or of a new profile. The compiler falls back to a legacy RemoteDns/DomesticDns IP, which
-         *  would bring back one cleared here; the draft keeps only the current key, as the earlier editor did. */
+        /** The draft of [original], or of a new profile. The compiler falls back to a legacy RemoteDns/DomesticDns IP (and
+         *  reads RemoteDNSIp as RemoteDNSIP), which would bring back one cleared here, or name it twice; the draft keeps only
+         *  the current key, as the earlier editor did. */
         fun open(original: JSONObject?): RoutingDraft {
             val profile = (original ?: DEFAULTS).copy()
-            for (prefix in listOf("Remote", "Domestic")) {
-                val legacy = profile.string("${prefix}Dns"); profile.remove("${prefix}Dns")
+            for (prefix in listOf("Remote", "Domestic")) for (alias in listOf("${prefix}DNSIp", "${prefix}Dns")) {
+                val legacy = profile.string(alias); profile.remove(alias)
                 if (profile.string("${prefix}DNSIP").isEmpty() && legacy.isNotEmpty()) profile.put("${prefix}DNSIP", legacy)
             }
-            return RoutingDraft(profile, hostRows(profile, sorted = true), profile.strings("DomesticDNSDomains"))
+            return RoutingDraft(profile, hostRows(profile, sorted = true), stashed(DnsLookups.read(profile), null))
         }
-        /** [composed] (a profile as [compose] writes it, such as an undo gives) in the editor; [stash] as it was. */
-        fun load(composed: JSONObject, stash: List<String> = emptyList()) =
-            RoutingDraft(composed.copy(), hostRows(composed, sorted = false), if (composed.has("DomesticDNSDomains")) composed.strings("DomesticDNSDomains") else stash)
+        /** [composed] (a profile as [compose] writes it, such as an undo gives) in the editor; the sites [previous]'s
+         *  resolvers kept while they answered every name stay kept. */
+        fun load(composed: JSONObject, previous: RoutingDraft? = null) =
+            RoutingDraft(composed.copy().apply {
+                // Undo changes editable rows, never which keys came from the imported profile.
+                if (previous != null) put("DnsHosts", previous.profile.mapObject("DnsHosts"))
+            }, hostRows(composed, sorted = false), stashed(DnsLookups.read(composed), previous?.dns))
+        /** Only carry unsaved sites to the same resolver, even when Undo changes row order. */
+        private fun stashed(dns: DnsLookupsDraft, previous: DnsLookupsDraft?) =
+            dns.copy(rows = dns.rows.mapIndexed { index, row ->
+                fun matches(old: DnsRow) = old.type == row.type && old.ip == row.ip && old.url == row.url
+                val old = previous?.rows?.getOrNull(index)?.takeIf { matches(it) && it.domains == row.domains }
+                    ?: previous?.rows?.singleOrNull(::matches)
+                row.copy(stash = row.domains ?: old?.stash.orEmpty(), pending = old?.pending.orEmpty())
+            })
         fun decode(text: String): RoutingDraft {
             val value = JSONObject(text)
             val hosts = value.optJSONArray("hosts")?.let { rows -> (0 until rows.length()).map { rows.getJSONArray(it).let { row -> row.optString(0) to row.optString(1) } } } ?: emptyList()
-            return RoutingDraft(value.getJSONObject("profile"), hosts, value.strings("dnsStash"))
+            val profile = value.getJSONObject("profile")
+            val dns = value.optJSONObject("dns")?.let { saved ->
+                DnsLookupsDraft(saved.objects("rows").map { row ->
+                    DnsRow(row.opt("type") as? String, row.string("url"), row.string("ip"), row.optJSONArray("domains")?.let { row.strings("domains") }, row.strings("lists"), row.strings("stash"), row.string("pending"))
+                }, saved.optJSONArray("system")?.let { saved.strings("system") }, saved.optBoolean("domesticDomainsAbsent"))
+            } ?: stashed(DnsLookups.read(profile), null)
+            return RoutingDraft(profile, hosts, dns)
         }
         private fun hostRows(profile: JSONObject, sorted: Boolean): List<Pair<String, String>> = profile.mapObject("DnsHosts").let { map ->
             map.keys().asSequence().toList().let { if (sorted) it.sorted() else it }.map { it to map.optString(it) }
@@ -51,8 +70,15 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
         fun lines(text: String) = text.lines().map(String::trim).filter(String::isNotEmpty)
     }
 
-    fun encode(): String = obj("profile" to profile, "hosts" to JSONArray(hosts.map { JSONArray(listOf(it.first, it.second)) }), "dnsStash" to JSONArray(dnsStash)).toString()
-    private fun edit(change: JSONObject.() -> Unit) = RoutingDraft(profile.copy().apply(change), hosts, dnsStash)
+    fun encode(): String = obj("profile" to profile, "hosts" to JSONArray(hosts.map { JSONArray(listOf(it.first, it.second)) }), "dns" to JSONObject().apply {
+        put("rows", JSONArray(dns.rows.map { row ->
+            JSONObject().put("type", row.type).put("url", row.url).put("ip", row.ip).put("domains", row.domains?.let { JSONArray(it) })
+                .put("lists", JSONArray(row.lists)).put("stash", JSONArray(row.stash)).put("pending", row.pending)
+        }))
+        put("system", dns.system?.let { JSONArray(it) }); put("domesticDomainsAbsent", dns.domesticDomainsAbsent)
+    }).toString()
+    private fun edit(change: JSONObject.() -> Unit) = RoutingDraft(profile.copy().apply(change), hosts, dns)
+    private fun dns(next: DnsLookupsDraft) = RoutingDraft(profile, hosts, next)
 
     fun string(key: String, fallback: String = "") = profile.string(key, fallback)
     /** A flag as the decoder reads it: true, "true", false or "false" (Fake DNS also under its legacy key); else its default. */
@@ -110,17 +136,45 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
 
     val proxyFallback get() = flag("GlobalProxy")
 
-    // The second resolver's own sites; the key is there only while it answers just those.
-    val explicitDns get() = profile.has("DomesticDNSDomains")
-    val dnsSites get() = list("DomesticDNSDomains")
-    fun explicitDns(on: Boolean) = when {
-        on == explicitDns -> this
-        on -> edit { put("DomesticDNSDomains", JSONArray(dnsStash)) }
-        else -> RoutingDraft(profile.copy().apply { remove("DomesticDNSDomains") }, hosts, dnsSites)
+    // The resolvers, in the order the core asks them, with their DNS lists placed as Save writes them.
+    val dnsRows: List<DnsRow> get() = DnsLookups.place(dns, DnsLookups.listIds(profile))
+    /** [change] made to the resolvers as shown: a second resolver that answers the DNS lists' sites because the profile
+     *  names none for it keeps them once the resolvers change around it. */
+    private fun rows(change: MutableList<DnsRow>.() -> Unit) = dns(dns.copy(rows = dnsRows.toMutableList().apply(change)))
+    /** [change] made to resolver [index]'s type or addresses, its sites as stored. */
+    fun dnsRow(index: Int, change: (DnsRow) -> DnsRow) =
+        if (index !in dns.rows.indices) this else dns(dns.copy(rows = dns.rows.mapIndexed { at, row -> if (at == index) change(row) else row }))
+    /** One more resolver (DoU, no address yet), asked after the others; null when no more fit. */
+    fun addDnsRow(): RoutingDraft? = if (dns.rows.size >= DnsLookups.MAX_ROWS) null else rows { add(DnsRow("DoU")) }
+    /** Removes resolver [index]; its DNS lists go to the first resolver left with sites of its own. */
+    fun removeDnsRow(index: Int) = if (index !in dns.rows.indices || dns.rows.size == 1) this else rows { removeAt(index) }
+    /** Moves resolver [index] by [step]: up is -1. */
+    fun moveDnsRow(index: Int, step: Int): RoutingDraft {
+        val to = index + step
+        if (index !in dns.rows.indices || to !in dns.rows.indices || step == 0) return this
+        return rows { add(to, removeAt(index)) }
     }
-    fun dnsSites(sites: List<String>) = edit { put("DomesticDNSDomains", JSONArray(sites)) }
+    /** Resolver [index] answers only its sites ([on]) or every name no resolver has as its own; its sites stay kept while off. */
+    fun dnsScope(index: Int, on: Boolean): RoutingDraft {
+        val row = dnsRows.getOrNull(index) ?: return this
+        if (on == !row.general) return this
+        val next = rows { set(index, if (on) row.copy(domains = row.stash) else row.copy(domains = null, stash = row.domains.orEmpty(), lists = emptyList())) }
+        return dns(next.dns.copy(domesticDomainsAbsent = false))
+    }
+    fun dnsSites(index: Int, sites: List<String>): RoutingDraft {
+        val row = dnsRows.getOrNull(index)?.takeUnless { it.general } ?: return this
+        val distinct = sites.distinct()
+        return rows { set(index, row.copy(domains = distinct, stash = distinct)) }
+    }
+    /** DNS list [id] is answered by resolver [to], which has sites of its own. */
+    fun moveDnsList(id: String, to: Int): RoutingDraft {
+        if (dnsRows.getOrNull(to)?.general != false) return this
+        return rows { replaceAll { row -> row.copy(lists = row.lists - id) }; set(to, this[to].copy(lists = this[to].lists + id)) }
+    }
+    /** The names the network's own resolver is asked for first; null turns System DNS off. */
+    fun system(names: List<String>?) = dns(dns.copy(system = names))
 
-    fun hosts(rows: List<Pair<String, String>>) = RoutingDraft(profile, rows, dnsStash)
+    fun hosts(rows: List<Pair<String, String>>) = RoutingDraft(profile, rows, dns)
 
     val sources: List<JSONObject> get() = profile.objects("ManagedSources")
     fun sources(items: List<JSONObject>) = edit { put("ManagedSources", JSONArray(items)) }
@@ -136,20 +190,47 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     fun addSource(url: String, destination: String): RoutingDraft? = if (sources.size >= MAX_SOURCES) null
         else sources(sources + obj("id" to newId(), "url" to url, "destination" to destination, "matchMode" to "subdomains"))
 
-    /** The profile as Save writes it: each rule list trimmed and once each, the DNS hosts as a map. [strict] refuses hosts
-     *  without a name or an address, or a name twice, ignoring case (AppFailure "invalid_input"), as Save does. */
+    /** Why Save cannot write the resolvers and System DNS as they are; null when it can. The decoder checks each resolver's
+     *  type and addresses. */
+    fun dnsProblem(): DnsProblem? {
+        if (dns.rows.none(DnsRow::general)) return DnsProblem.NoGeneral
+        val names = dns.system ?: return null
+        if (names.isEmpty()) return DnsProblem.NoSystemName
+        if (names.size > DnsLookups.MAX_SYSTEM_NAMES) return DnsProblem.TooManySystemNames
+        val seen = mutableSetOf<String>()
+        return names.firstOrNull { name -> DnsLookups.nameKey(name)?.let(seen::add) != true }?.let(DnsProblem::BadName)
+    }
+
+    /** The profile as Save writes it: each rule list and resolver's sites trimmed and once each, the DNS hosts as a map,
+     *  the resolvers as [DnsLookups.write] puts them. [strict] refuses a [dnsProblem], and hosts without a name or an
+     *  address, a name twice (ignoring case and a final dot) or a "*." name that is none (AppFailure "invalid_input"). */
     fun compose(strict: Boolean = false): JSONObject {
+        if (strict && dns.rows.any { if (it.type == "DoH") it.url.isBlank() else it.type == "DoU" && it.ip.isBlank() }) {
+            throw AppFailure("invalid_input")
+        }
+        if (strict && dnsProblem() != null) throw AppFailure("invalid_input")
         val value = profile.copy()
-        LIST_KEYS.filter { it != "DomesticDNSDomains" || value.has(it) }.forEach { value.put(it, JSONArray(value.strings(it).map(String::trim).filter(String::isNotEmpty).distinct())) }
+        LIST_KEYS.forEach { value.put(it, JSONArray(value.strings(it).map(String::trim).filter(String::isNotEmpty).distinct())) }
         val map = JSONObject(); val seen = mutableSetOf<String>()
         hosts.forEach { (host, address) ->
-            if (strict && (host.isBlank() || address.isBlank() || !seen.add(host.trim().lowercase()))) throw AppFailure("invalid_input")
+            val key = if (profile.mapObject("DnsHosts").has(host.trim())) DnsLookups.hostKey(host) else DnsLookups.nameKey(host)
+            if (strict && (address.isBlank() || key?.let(seen::add) != true)) throw AppFailure("invalid_input")
             map.put(host.trim(), address.trim())
         }
-        return value.put("DnsHosts", map)
+        value.put("DnsHosts", map)
+        val rows = dns.rows.map { row -> row.copy(url = row.url.trim(), ip = row.ip.trim(), domains = row.domains?.map(String::trim)?.filter(String::isNotEmpty)?.distinct()) }
+        DnsLookups.write(value, dns.copy(rows = rows, system = dns.system?.map(String::trim)))
+        return value
     }
-    /** The stash, for an undo that loads another composed profile. */
-    val stash get() = dnsStash
+}
+
+/** Why Save cannot write the DNS tab: no resolver for every other name, System DNS without names or with too many, or
+ *  a System DNS name that is none. */
+sealed interface DnsProblem {
+    data object NoGeneral : DnsProblem
+    data object NoSystemName : DnsProblem
+    data object TooManySystemNames : DnsProblem
+    data class BadName(val name: String) : DnsProblem
 }
 
 /** What a change Save makes is. */
@@ -168,6 +249,8 @@ class RoutingChange(val sign: Char, val kind: ChangeKind, val subject: String, v
 
 object RoutingChanges {
     private val ruleKeys = setOf("BlockSites", "BlockIp", "DirectSites", "DirectIp", "ProxySites", "ProxyIp", "RouteOrder", "GlobalProxy", "ManagedSources")
+    /** The keys a profile's resolvers are written in: with DnsLookups on either side, one change, undone together. */
+    private val dnsKeys = listOf("RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain", "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain", "DomesticDNSDomains", "DnsLookups")
 
     /** The groups in the order [profile] checks them, as its RouteOrder names them, else the decoder's default. */
     fun routeOrder(profile: JSONObject): List<PathAction> {
@@ -184,6 +267,7 @@ object RoutingChanges {
         "RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain" -> "remoteDns"
         "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain" -> "directDns"
         "DomesticDNSDomains" -> "domainsUsingDirectDns"
+        "DnsLookups" -> "dnsLookups"
         "FakeDNS", "FakeDns" -> "keepDomainIdentity"
         "DnsHosts" -> "staticDnsHosts"
         "DomainStrategy" -> "resolveDomainsForRouting"
@@ -268,6 +352,29 @@ object RoutingChanges {
                 else -> current.add(at.coerceIn(0, current.size), sources(before)[at].copy())
             }
             put("ManagedSources", JSONArray(current))
+            val previous = DnsLookups.read(before).rows
+            val index = previous.indexOfFirst { id in it.lists }
+            val original = previous.getOrNull(index) ?: return
+            val rows = optJSONObject("DnsLookups")?.optJSONArray("Resolvers") ?: return
+            fun endpoint(row: JSONObject, old: DnsRow) = row.string("Type") == old.type &&
+                row.string("IP") == old.ip && row.string("Url") == old.url
+            val available = (0 until rows.length()).map(rows::getJSONObject).filter { it.has("Domains") }.toMutableList()
+            // Keep unchanged siblings out of the candidates even when they shared the owner's old endpoint.
+            for ((position, old) in previous.withIndex()) {
+                if (position == index || old.general) continue
+                val unchanged = available.singleOrNull { endpoint(it, old) &&
+                    it.strings("Domains") == old.domains && it.strings("Lists") == old.lists }
+                if (unchanged != null) available.remove(unchanged)
+            }
+            val candidates = available.filter { endpoint(it, original) }.ifEmpty { available }
+            val related = candidates.filter { it.strings("Lists") == original.lists - id }.ifEmpty { candidates }
+            val scoped = related.filter { it.strings("Domains") == original.domains }.ifEmpty { related }
+            val owner = rows.optJSONObject(index)?.takeIf { it in scoped } ?: scoped.firstOrNull() ?: return
+            if ((0 until rows.length()).none { id in rows.getJSONObject(it).strings("Lists") }) {
+                val ids = owner.strings("Lists").toMutableList()
+                ids.add(original.lists.indexOf(id).coerceIn(0,ids.size),id)
+                owner.put("Lists", JSONArray(ids))
+            }
         }
         fun JSONObject.restoreSourceOrder() {
             val current = sources(this)
@@ -301,10 +408,12 @@ object RoutingChanges {
         if (wasProxy != null && proxy != null && wasProxy != proxy) lines += RoutingChange('~', ChangeKind.Fallback, "GlobalProxy", proxy = proxy, revert = reset(listOf("GlobalProxy")))
         // Settings changed, by their name.
         val settings = linkedMapOf<String, MutableList<String>>()
+        val lookups = before.has("DnsLookups") || after.has("DnsLookups")
         (before.keys().asSequence() + after.keys().asSequence()).distinct().filter { it !in ruleKeys }.forEach { key ->
-            if (!same(before.opt(key), after.opt(key))) settings.getOrPut(settingLabel(key)) { mutableListOf() } += key
+            val label = if (lookups && key in dnsKeys) "dnsLookups" else settingLabel(key)
+            if (!same(before.opt(key), after.opt(key))) settings.getOrPut(label) { mutableListOf() } += key
         }
-        settings.forEach { (label, keys) -> lines += RoutingChange('~', ChangeKind.Setting, label, revert = reset(keys)) }
+        settings.forEach { (label, keys) -> lines += RoutingChange('~', ChangeKind.Setting, label, revert = reset(if (label == "dnsLookups") dnsKeys else keys)) }
         return lines
     }
 }

@@ -10,8 +10,8 @@ class ThemeAccentTest {
     private val lightAccents = mapOf(
         "evergreen" to Color(0xFF284D42),
         "teal" to Color(0xFF006B60),
-        "purple" to Color(0xFF65429E),
-        "orange" to Color(0xFF944600),
+        "purple" to Color(0xFF5546E8),
+        "orange" to Color(0xFF8C5000),
         "blue" to Color(0xFF205BB5),
     )
 
@@ -55,5 +55,12 @@ class ThemeAccentTest {
         val expected = mapOf("evergreen" to Color(0xFF89A69A), "teal" to Color(0xFF68DBCB), "purple" to Color(0xFFD2BCFF),
             "orange" to Color(0xFFFFB685), "blue" to Color(0xFFA8C7FF))
         for ((name, color) in expected) assertEquals("$name light inversePrimary", color, lightInversePrimary(name))
+    }
+
+    @Test fun disabledTilesTakeTheTextColorAtTheDisabledOpacity() {
+        val text = Palette.text.light
+        val danger = Palette.danger.light
+        assertEquals(danger, tileInk(danger, enabled = true, text = text))
+        assertEquals(text.copy(alpha = Palette.DISABLED_OPACITY), tileInk(danger, enabled = false, text = text))
     }
 }

@@ -34,8 +34,9 @@ internal fun java.io.InputStream.readBounded(limit: Int): ByteArray {
 
 /** [cause] says more than [code] for the app itself, such as a server name without an answer; the UI shows only [code].
  *  [apps] are the packages the failure is about, such as those per_app_target_missing names: its report keeps them, so its
- *  message names them as they were when it failed. */
-class AppFailure(val code: String, cause: Throwable? = null, val apps: List<String> = emptyList()) : Exception(code, cause)
+ *  message names them as they were when it failed. [source] is the subscription the failure is about when the command that
+ *  failed did not name it, as an import whose subscription stayed with its failed first download. */
+class AppFailure(val code: String, cause: Throwable? = null, val apps: List<String> = emptyList(), val source: String? = null) : Exception(code, cause)
 
 object NativeBindings {
     init { System.loadLibrary("elarni_jni") }
@@ -73,14 +74,19 @@ object Native {
     // A download failure keeps its class, so the app can say whose fault it is.
     private val passedThrough = setOf("hwid_required", "hwid_limit", "invalid_target", "fetch_cancelled", "invalid_backup", "invalid_backup_password", "probe_cancelled", "probe_busy",
         "fetch_failed", "dns_failed", "provider_unreachable", "provider_error", "rate_limited", "subscription_denied", "subscription_unavailable", "recording_empty",
-        "input_too_large", "unencrypted_server", "encrypted_feed")
+        "input_too_large", "unencrypted_server", "encrypted_feed", "invalid_assets", "assets_unavailable", "invalid_geodata", "missing_geodata")
 
-    fun call(method: String, payload: JSONObject = JSONObject()): JSONObject {
-        val raw = LibXray.invoke(obj("apiVersion" to 1, "method" to method, "payload" to payload).toString())
+    internal fun decode(method: String, raw: String): JSONObject {
         val response = JSONObject(raw)
         if (!response.optBoolean("success")) {
-            // A cancelled server test returns the transport code "canceled".
-            val code = response.string("error").let { if (it == "canceled") "probe_cancelled" else it }
+            // A cancelled server test returns the transport code "canceled"; a cancelled asset preparation maps to fetch_cancelled.
+            val code = response.string("error").let {
+                if (it == "canceled") if (method == "ping") "probe_cancelled" else "fetch_cancelled" else it
+            }
+            if (code == "missing_geodata") {
+                val missing = response.optJSONObject("data")?.strings("missing").orEmpty()
+                if (missing.isNotEmpty()) throw AppFailure("missing_geodata:" + missing.joinToString(","))
+            }
             throw AppFailure(if (code in passedThrough) code else when(method) {
                 "importClientProfiles", "normalizeClientInput" -> "unsupported_profile"
                 "runXrayFromJson" -> "connection_failed"
@@ -92,6 +98,15 @@ object Native {
         }
         return response.optJSONObject("data") ?: JSONObject()
     }
+
+    internal fun resourceReview(reply: JSONObject, catalog: Catalog, routeID: String, sources: Map<String, String>): ResourceReview? {
+        val warning = reply.optJSONObject("warning") ?: return null
+        val url = sources[reply.string("file")] ?: throw AppFailure("invalid_assets")
+        return ResourceReview(catalog, routeID, url, warning, "geofile")
+    }
+
+    fun call(method: String, payload: JSONObject = JSONObject()): JSONObject =
+        decode(method, LibXray.invoke(obj("apiVersion" to 1, "method" to method, "payload" to payload).toString()))
 
     fun cancellable(method: String, payload: JSONObject): JSONObject {
         val kind = if (method == "ping") "Probe" else "Fetch"

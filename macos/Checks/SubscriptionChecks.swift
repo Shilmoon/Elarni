@@ -112,6 +112,26 @@ struct SubscriptionChecks {
       let added = try candidate.register(urlText: "https://example.org/added")
       try expect(added != restored, "the new URL matched the unreadable subscription")
       try expect(candidate.register(urlText: "https://example.org/added") == added, "a readable duplicate was added again")
+      // A port the feed download refuses adds nothing to retry.
+      let count = (candidate.snapshot()["subscriptions"] as! [[String: Any]]).count
+      for bad in ["https://example.org:0/feed", "https://example.org:65536/feed"] {
+        do {
+          _ = try candidate.register(urlText: bad)
+          throw Failure(message: "\(bad) was registered")
+        } catch SubscriptionError.invalidURL {}
+      }
+      try expect((candidate.snapshot()["subscriptions"] as! [[String: Any]]).count == count, "an unfetchable port was kept")
+      // Entered as a subscription's link, a server's link, an HTTP proxy or a routing link adds nothing.
+      for text in ["http://127.0.0.1:8080", "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:18080?encryption=none#S",
+                   "happ://routing/onadd/e30=", "not a link"] {
+        do {
+          _ = try candidate.registerSubscription(urlText: text)
+          throw Failure(message: "\(text) was registered as a subscription")
+        } catch SubscriptionError.notSubscriptionURL {}
+      }
+      try expect((candidate.snapshot()["subscriptions"] as! [[String: Any]]).count == count, "a refused link was kept")
+      try expect(candidate.registerSubscription(urlText: "  https://example.org/added\n") == added,
+        "a typed subscription link did not find its stored subscription")
     }
 
     try check("a snapshot past the 4096-name location cache cap keeps every node's domain location") {
@@ -414,6 +434,21 @@ struct SubscriptionChecks {
       _ = try routes.importContent(draft("third.example"), selectedSubscriptionID: nil)
       try expect(blocked() == ["My routing": ["third.example"], "My routing 2": ["second.example"]],
         "a repeated import no longer replaced its profile")
+      // New profile's save (createRoutingProfile) adds one more profile and names it; it assigns nothing and
+      // refuses a link that would turn routing off or assign its profile.
+      let made = try routes.create(draft("fourth.example"))
+      let listed = (routes.snapshot()["profiles"] as! [[String: Any]]).first { $0["id"] as? String == made }
+      try expect(listed?["name"] as? String == "My routing 3" && blocked()["My routing 3"] == ["fourth.example"],
+        "create did not add and return its own profile")
+      try expect((routes.snapshot()["assignments"] as? [String: String] ?? [:]).isEmpty, "a new profile was assigned")
+      let encoded = Data(draft("fifth.example").utf8).base64EncodedString()
+      for refused in ["happ://routing/off", "happ://routing/onadd/" + encoded] {
+        do {
+          _ = try routes.create(refused)
+          throw Failure(message: "create accepted \(refused)")
+        } catch RoutingStoreError.invalidImport {}
+      }
+      try expect((routes.snapshot()["profiles"] as! [[String: Any]]).count == 3, "a refused create stored a profile")
     }
 
     try check("assigned routing deletion persists detachment and supports rollback") {
@@ -467,6 +502,34 @@ struct SubscriptionChecks {
       let turnedOn = (assigned["profiles"] as! [[String: Any]]).first { $0["id"] as? String == id }!
       try expect(turnedOn["enabled"] as? Bool == true, "atomic assign did not enable the profile")
       try expect((assigned["assignments"] as? [String: String])?["sub"] == id, "atomic assign did not assign the profile")
+    }
+
+    try check("System DNS names stay only in the user's own routing saves") {
+      let routes = try RoutingStore(directory: directory.appendingPathComponent("routing-system-dns"))
+      func profile(_ name: String) -> String {
+        #"{"Name":""# + name + #"","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DnsLookups":{"Version":1,"Resolvers":[{"Type":"DoU","IP":"1.1.1.1"},{"Type":"DoU","IP":"8.8.8.8"}],"SystemDomains":["*.internal.lan"]}}"#
+      }
+      func entry(_ snapshot: [String: Any], _ name: String) throws -> (id: String, system: [String]?) {
+        guard let record = (snapshot["profiles"] as? [[String: Any]])?.first(where: { $0["name"] as? String == name }),
+              let id = record["id"] as? String, let json = record["json"] as? String,
+              let saved = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+          throw Failure(message: "routing profile \(name) is missing")
+        }
+        return (id, (saved["DnsLookups"] as? [String: Any])?["SystemDomains"] as? [String])
+      }
+      // An imported or a provider's profile cannot send names to the network's own DNS.
+      let imported = try routes.importContent(profile("Imported"), selectedSubscriptionID: nil)
+      try expect(try entry(imported, "Imported").system == nil, "an imported profile kept its System DNS names")
+      try routes.importProvider(profile("Provided"), subscriptionID: "fixture")
+      try expect(try entry(routes.snapshot(), "Provided").system == nil, "a provider's profile kept its System DNS names")
+      // The editor's New profile and Save keep the user's own.
+      let created = try routes.importContent(profile("Mine"), selectedSubscriptionID: nil, asNew: true)
+      try expect(try entry(created, "Mine").system == ["*.internal.lan"], "a new profile lost its System DNS names")
+      let saved = try routes.update(id: try entry(created, "Imported").id, content: profile("Imported"))
+      try expect(try entry(saved, "Imported").system == ["*.internal.lan"], "saving in the editor lost the System DNS names")
+      // A repeated import over the user's profile brings none again.
+      let reimported = try routes.importContent(profile("Imported"), selectedSubscriptionID: nil)
+      try expect(try entry(reimported, "Imported").system == nil, "a repeated import kept System DNS names")
     }
 
     try check("plaintext subscription accepts companion metadata") {

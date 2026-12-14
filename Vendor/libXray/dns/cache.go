@@ -31,6 +31,7 @@ type question struct {
 	name  string // lower case
 	qtype dnsmessage.Type
 	class dnsmessage.Class
+	wire  string // the whole query but its ID, where a reply answers only that query (configExchange)
 }
 
 type cachedAnswer struct {
@@ -227,7 +228,7 @@ func parseQuery(b []byte) (question, uint16, bool) {
 		return question{}, 0, false
 	}
 	q, err := parser.Question()
-	return question{strings.ToLower(q.Name.String()), q.Type, q.Class}, header.ID, err == nil
+	return question{name: strings.ToLower(q.Name.String()), qtype: q.Type, class: q.Class}, header.ID, err == nil
 }
 
 func (c *cachedConn) Write(b []byte) (int, error) {

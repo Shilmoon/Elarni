@@ -37,7 +37,8 @@ class AndroidVpnE2E {
         call("reject")
         snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
         snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-        call("settings", obj("settings" to Settings.defaults()))
+        // Defaults hold no Custom DNS; a draft one test saved would outlive the merge.
+        call("settings", obj("settings" to Settings.defaults().put("customDNS", JSONObject.NULL)))
         // Liveness probes the recovery targets when there are any; an earlier test's would be counted as traffic.
         call("automation", obj("configuration" to Automation.defaults()))
         // The liveness check goes through the selected server; SocksFixture answers it and leaves it out of its count.

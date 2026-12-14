@@ -818,6 +818,83 @@ func TestVPNSessionReportsTheTunnelsPathGeneration(t *testing.T) {
 	}
 }
 
+// readSystemDNSEvent reads the core's lines up to its next System DNS report and returns why it is
+// unavailable ("" when it is available).
+func readSystemDNSEvent(t *testing.T, reader *bufio.Reader) string {
+	t.Helper()
+	lines := make(chan string, 1)
+	for {
+		go func() {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				line = ""
+			}
+			lines <- line
+		}()
+		var line string
+		select {
+		case line = <-lines:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no System DNS report")
+		}
+		var event struct {
+			Event string `json:"event"`
+			Data  struct {
+				Unavailable *string `json:"unavailable"`
+			} `json:"data"`
+		}
+		if line == "" || json.Unmarshal([]byte(line), &event) != nil {
+			t.Fatalf("the core wrote %q", line)
+		}
+		if event.Event == "systemDNS" {
+			if event.Data.Unavailable == nil {
+				t.Fatalf("a System DNS report without its state: %q", line)
+			}
+			return *event.Data.Unavailable
+		}
+	}
+}
+
+// In VPN mode the tunnel's helper decides whether System DNS can ask Windows for the listed names
+// without sending them in plaintext; the session tells the app first and on each change.
+func TestVPNSessionReportsWhySystemDNSIsUnavailable(t *testing.T) {
+	var reason atomic.Value
+	reason.Store("encrypted_protected")
+	previous := platformSystemDNSState
+	platformSystemDNSState = func() (string, bool) { return reason.Load().(string), true }
+	defer func() { platformSystemDNSState = previous }()
+	input, parent := io.Pipe()
+	output, child := io.Pipe()
+	defer input.Close()
+	defer parent.Close()
+	defer output.Close()
+	defer child.Close()
+	done := make(chan int, 1)
+	go func() {
+		done <- serve(input, child, func(raw string) response {
+			return response{text: `{"success":true}`, run: true, session: true}
+		}, func() error { return nil }, func() bool { return true }, func() bool { return true })
+	}()
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"runVPN","payload":{"reuseSession":true,"streamMetrics":true}}`+"\n")
+	reader := bufio.NewReader(output)
+	if line, err := reader.ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
+		t.Fatal("missing start response", line, err)
+	}
+	if got := readSystemDNSEvent(t, reader); got != "encrypted_protected" {
+		t.Fatalf("the session reported %q, want encrypted_protected", got)
+	}
+	reason.Store("")
+	if got := readSystemDNSEvent(t, reader); got != "" {
+		t.Fatalf("the session reported %q once System DNS became available", got)
+	}
+	_ = parent.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the session survived its owner")
+	}
+}
+
 // An import refusal keeps the unsupported_profile code every app knows and adds only a fixed category for
 // Clash and WireGuard, never the core's text, which may name the provider's servers.
 func TestImportRefusalCategories(t *testing.T) {

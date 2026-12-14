@@ -4,6 +4,7 @@ package libXray
 import (
 	"encoding/json"
 	"github.com/xtls/libxray/nodep"
+	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 )
 
@@ -15,6 +16,7 @@ const (
 	LibXrayMethodConvertShareLinksToXrayJson LibXrayMethod = "convertShareLinksToXrayJson"
 	LibXrayMethodImportClientProfiles        LibXrayMethod = "importClientProfiles"
 	LibXrayMethodNormalizeClientInput        LibXrayMethod = "normalizeClientInput"
+	LibXrayMethodComposeServer               LibXrayMethod = "composeServer"
 	LibXrayMethodClientQR                    LibXrayMethod = "clientQR"
 	LibXrayMethodProfileHostMappings         LibXrayMethod = "profileHostMappings"
 	LibXrayMethodConvertXrayJsonToShareLinks LibXrayMethod = "convertXrayJsonToShareLinks"
@@ -51,6 +53,12 @@ type LibXrayInvokeRequest struct {
 	APIVersion int             `json:"apiVersion,omitempty"`
 	Method     LibXrayMethod   `json:"method,omitempty"`
 	Payload    json.RawMessage `json:"payload,omitempty"`
+}
+
+// ComposeServerRequest is New server's form (Fields) or, without it, its advanced Text.
+type ComposeServerRequest struct {
+	Fields *share.ServerFields `json:"fields,omitempty"`
+	Text   string              `json:"text,omitempty"`
 }
 
 type SetMemoryLimitRequest struct {

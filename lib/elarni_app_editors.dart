@@ -597,6 +597,7 @@ extension _HomeEditors on _ElarniHomeState {
       if (mounted)
         _set(() {
           _settings = settings;
+          _dropSavedRouteChecks();
           _message = null;
         });
       await _loadInboundLogin();
@@ -630,9 +631,10 @@ extension _HomeEditors on _ElarniHomeState {
       ) ??
       false;
 
-  /// Edits the included or excluded routes; Save saves them, with the route
-  /// checkboxes flipped and not saved yet. A list the checkboxes cannot take,
-  /// or one the platform refuses, keeps the dialog open with the reason.
+  /// Edits the included or excluded routes; Save saves the list alone, on the
+  /// route checkboxes as saved: ones flipped stay in the save bar. A list the
+  /// saved checkboxes cannot take, or one the platform refuses, keeps the
+  /// dialog open with the reason.
   Future<void> _editRoutes({required bool included}) async {
     final shown = _withRouteChecks(_settings);
     final controller = TextEditingController(
@@ -690,7 +692,7 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () async {
                 if (_busy) return;
                 final routes = parse(controller.text);
-                final base = _withRouteChecks(_settings);
+                final base = _settings;
                 final next = included
                     ? base.copyWith(includedRoutes: routes)
                     : base.copyWith(excludedRoutes: routes);
@@ -698,22 +700,11 @@ extension _HomeEditors on _ElarniHomeState {
                   update(() => error = routeEnforcementText(code));
                   return;
                 }
-                final sentChecks = _routeChecks;
                 await _commitEditor(context, () {
                   late final Future<bool> save;
                   save = () async {
                     final saved = await _saveSettings(next);
-                    if (saved && mounted) {
-                      _set(() {
-                        _clearSentRouteChecks(sentChecks);
-                        _routesNotice = null;
-                      });
-                      if (_routeChecks == null) {
-                        _routeToggleTimer?.cancel();
-                      } else {
-                        _routeToggled();
-                      }
-                    }
+                    if (saved && mounted) _set(() => _routesNotice = null);
                     return saved;
                   }().whenComplete(() {
                     if (identical(_routeListSave, save)) _routeListSave = null;
@@ -738,6 +729,75 @@ extension _HomeEditors on _ElarniHomeState {
       text: _settings.trustedWiFiNetworks.join('\n'),
     );
     String? error;
+    // Windows and Linux read the joined network's name, and a failed or late
+    // reading shows nothing. The read starts once the dialog's first frame is
+    // drawn: the Windows reader answers on this isolate, and a slow one must
+    // not keep the dialog from opening.
+    final joined = widget.desktopCore
+        ? WidgetsBinding.instance.endOfFrame
+              .then((_) => widget.tunnelControl.currentWiFi())
+              .then<String?>(
+                (reading) => switch (reading) {
+                  {'name': final String name, 'denied': false}
+                      when name.isNotEmpty =>
+                    name,
+                  _ => null,
+                },
+                onError: (Object _) => null,
+              )
+        : null;
+    void trust(String name) {
+      final text = controller.text;
+      final lines = text.isEmpty || text.endsWith('\n') ? text : '$text\n';
+      controller.value = TextEditingValue(
+        text: '$lines$name',
+        selection: TextSelection.collapsed(offset: lines.length + name.length),
+      );
+    }
+
+    Widget joinedNetwork(BuildContext context, String name) =>
+        ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) {
+            final trusted = controller.text
+                .split('\n')
+                .any((line) => line.trim() == name);
+            // Save trims each line and splits at line ends: a name that would
+            // not come back as itself is shown, and cannot be trusted here.
+            final savable =
+                name == name.trim() &&
+                _settings
+                    .copyWith(trustedWiFiNetworks: [name])
+                    .validTrustedWiFi;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  l10n.wifiConnectedNow,
+                  style: elarniFieldLabelStyle(context),
+                ),
+                const SizedBox(height: elarniFieldLabelGap),
+                // A plain ListTile: the scrollable AlertDialog measures its
+                // content's intrinsic size, which a LayoutBuilder cannot give.
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(name),
+                  subtitle: Text(
+                    trusted ? l10n.wifiTrustedHere : l10n.wifiNotTrustedHere,
+                  ),
+                  onTap: trusted || !savable ? null : () => trust(name),
+                  trailing: trusted || !savable
+                      ? const SizedBox.shrink()
+                      : OutlinedButton(
+                          onPressed: () => trust(name),
+                          child: Text(l10n.trustWifi),
+                        ),
+                ),
+                const SizedBox(height: 12),
+              ],
+            );
+          },
+        );
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -747,18 +807,32 @@ extension _HomeEditors on _ElarniHomeState {
           scrollable: true,
           content: SizedBox(
             width: 460,
-            child: Semantics(
-              label: l10n.trustedWifiNetworks,
-              child: TextField(
-                controller: controller,
-                minLines: 6,
-                maxLines: 12,
-                decoration: InputDecoration(
-                  hintText: l10n.oneNetworkPerLine,
-                  errorText: error,
-                  errorMaxLines: 4,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (joined != null)
+                  FutureBuilder<String?>(
+                    future: joined,
+                    builder: (context, reading) => switch (reading.data) {
+                      final name? => joinedNetwork(context, name),
+                      null => const SizedBox.shrink(),
+                    },
+                  ),
+                Semantics(
+                  label: l10n.trustedWifiNetworks,
+                  child: TextField(
+                    controller: controller,
+                    minLines: 6,
+                    maxLines: 12,
+                    decoration: InputDecoration(
+                      hintText: l10n.oneNetworkPerLine,
+                      errorText: error,
+                      errorMaxLines: 4,
+                    ),
+                  ),
                 ),
-              ),
+              ],
             ),
           ),
           actions: <Widget>[
@@ -1865,7 +1939,10 @@ extension _HomeEditors on _ElarniHomeState {
           previous,
         );
         if (mounted) {
-          _set(() => _settings = restored);
+          _set(() {
+            _settings = restored;
+            _dropSavedRouteChecks();
+          });
           _configureMonitoring();
         }
       } on Object {
@@ -2256,29 +2333,66 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   /// Opens [profile]'s editor as a view of the Routing page; Cancel and Save
-  /// go back to the view it was opened from.
+  /// go back to the view it was opened from. Without a profile it is New
+  /// profile: a draft with the defaults Android and iOS start from, which
+  /// Save adds as one more profile and Cancel leaves unsaved.
   Future<void> _editStructuredRouting(
-    RoutingProfile profile, {
+    RoutingProfile? profile, {
     int initialSection = 0,
   }) async {
     if (!await _leaveRoutingView() || !mounted) return;
     _set(() {
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
-        id: profile.id,
-        name: profile.name,
-        json: profile.json,
+        id: profile?.id,
+        name: profile?.name ?? l10n.newRoutingProfile,
+        json: profile?.json ?? jsonEncode(_newRoutingProfile),
         section: initialSection,
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
         draft: RoutingEditorDraft(),
+        customDns: false,
       );
       _page = DesktopPage.routing;
       _routingTab = 3;
       _routesNotice = null;
     });
   }
+
+  /// Opens Custom DNS's editor as a view of the Routing page, as a profile's
+  /// DNS opens: Settings > DNS's own resolvers for every server. Save stores
+  /// them and chooses Custom DNS; Cancel and Save go back to the view it was
+  /// opened from.
+  Future<void> _editCustomDns() async {
+    if (!await _leaveRoutingView() || !mounted) return;
+    _set(() {
+      final reopened = _page == DesktopPage.routing && _routingTab == 3;
+      _routingEditing = (
+        id: null,
+        name: l10n.customDns,
+        json: jsonEncode(_settings.customDNS ?? newCustomDns),
+        section: 1,
+        from: reopened ? _routingEditing?.from ?? _page : _page,
+        back: reopened ? _routingEditing?.back : _routingTab,
+        draft: RoutingEditorDraft(),
+        customDns: true,
+      );
+      _page = DesktopPage.routing;
+      _routingTab = 3;
+      _routesNotice = null;
+    });
+  }
+
+  /// Custom DNS's Save: its fields, checked by the domain where they are
+  /// saved, and the choice of them for every server, in one settings change.
+  Future<bool> _saveCustomDns(String content) => _saveSettings(
+    _settings.copyWith(
+      customDNS: Map<String, Object?>.from(jsonDecode(content) as Map),
+      profileDNSMode: 'custom',
+      useDNSFromJSON: true,
+    ),
+  );
 
   Widget _routingEditor(_RoutingEditing editing) => RoutingEditor(
     // Each opening starts from the profile as saved.
@@ -2294,11 +2408,51 @@ extension _HomeEditors on _ElarniHomeState {
         const [],
     draft: editing.draft,
     serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
-    onSave: (content) => _runRouting(
-      () => widget.tunnelControl.updateRoutingProfile(editing.id, content),
+    customDns: editing.customDns,
+    // macOS's kill switch is Include all networks: no lookup reaches the
+    // network's own resolver.
+    systemDnsUnavailable: !widget.desktopCore && _settings.includeAllNetworks,
+    systemDnsNotice: systemDnsUnavailableText(
+      _automation['systemDnsUnavailable'],
     ),
+    onSave: (content) => switch (editing.id) {
+      _ when editing.customDns => _saveCustomDns(content),
+      final id? => _runRouting(
+        () => widget.tunnelControl.updateRoutingProfile(id, content),
+      ),
+      null => _createRouting(content),
+    },
     onClose: (_) => _set(() => _closeRoutingEditor(editing)),
   );
+
+  /// What a new profile starts with, as on Android and iOS.
+  static const _newRoutingProfile = {
+    'Name': 'My routing',
+    'GlobalProxy': 'true',
+    'RouteOrder': 'block-direct-proxy',
+    'DomainStrategy': 'AsIs',
+    'RemoteDNSType': 'DoU',
+    'RemoteDNSIP': '1.1.1.1',
+    'DomesticDNSType': 'DoU',
+    'DomesticDNSIP': '1.1.1.1',
+    'UseChunkFiles': 'true',
+    'FakeDNS': 'false',
+  };
+
+  /// New profile's Save: one more profile, which the Routing page then shows
+  /// with Use for the subscription it shows; nothing is assigned.
+  Future<bool> _createRouting(String content) async {
+    String? created;
+    final saved = await _runRouting(() async {
+      final value = await widget.tunnelControl.createRoutingProfile(content);
+      created = value.createdId;
+      return value;
+    });
+    if (saved && mounted && created != null) {
+      _set(() => _viewedRoutingProfile = created);
+    }
+    return saved;
+  }
 
   /// Shows what the editor [editing] was opened from: a Routing view, or
   /// Settings with Routing as it was.
@@ -2340,6 +2494,54 @@ extension _HomeEditors on _ElarniHomeState {
         ),
       ) ==
       true;
+
+  /// Asks whether to save the per-app edits that [summary] names before the
+  /// page closes: true saves them, false drops them, null stays.
+  Future<bool?> _askSavePerApp(String summary) => showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      // Wider than the theme lets it where its three buttons need it and the
+      // window has room; the summary still wraps at the theme's width.
+      constraints: const BoxConstraints(minWidth: 280),
+      title: Text(l10n.perAppLeaveTitle),
+      // Long app names can make it longer than the window.
+      content: summary.isEmpty
+          ? null
+          : ConstrainedBox(
+              // Less the dialog's content padding.
+              constraints: const BoxConstraints(
+                maxWidth: elarniDialogMaxWidth - 48,
+              ),
+              child: SingleChildScrollView(child: Text(summary)),
+            ),
+      actionsAlignment: MainAxisAlignment.spaceBetween,
+      actions: <Widget>[
+        TextButton(
+          key: const Key('per-app-leave-stay'),
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.perAppLeaveStay),
+        ),
+        // A Wrap would leave its spacing out of the width the dialog takes,
+        // and the buttons would no longer fit one row.
+        OverflowBar(
+          spacing: 8,
+          overflowAlignment: OverflowBarAlignment.end,
+          children: [
+            OutlinedButton(
+              key: const Key('per-app-leave-discard'),
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(l10n.perAppLeaveDiscard),
+            ),
+            FilledButton(
+              key: const Key('per-app-leave-save'),
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(l10n.save),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
 
   Future<void> _showRoutingDetails(String id) async {
     String? refreshError;
