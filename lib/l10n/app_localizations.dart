@@ -4082,6 +4082,12 @@ abstract class AppLocalizations {
   /// **'Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.'**
   String get hideDockWhenClosedHelp;
 
+  /// No description provided for @startHiddenInMenuBar.
+  ///
+  /// In en, this message translates to:
+  /// **'Start hidden in the menu bar'**
+  String get startHiddenInMenuBar;
+
   /// No description provided for @windowsWifiLocationHelp.
   ///
   /// In en, this message translates to:

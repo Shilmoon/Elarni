@@ -2477,6 +2477,9 @@ class AppLocalizationsEn extends AppLocalizations {
       'Elarni keeps running in the menu bar and returns to the Dock when its window opens. With the menu bar icon off too, open Elarni again from Applications or Spotlight.';
 
   @override
+  String get startHiddenInMenuBar => 'Start hidden in the menu bar';
+
+  @override
   String get windowsWifiLocationHelp =>
       'Windows keeps the Wi-Fi name from Elarni. Turn on Location services and Let desktop apps access your location in Settings › Privacy & security › Location. Until then every Wi-Fi network counts as untrusted.';
 

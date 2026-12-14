@@ -334,9 +334,10 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<Map<String, Object?>> systemInfo();
   Future<Map<String, Object?>> routeTable();
 
-  /// Registers or removes the start at login. Windows and Linux write [hidden]
-  /// into the login entry, which then starts the app hidden in the tray, and
-  /// report it back as `launchHidden`; macOS ignores it.
+  /// Registers or removes the start at login. With [hidden] the login entry
+  /// starts the app hidden in the tray (the menu bar on macOS); Windows and Linux
+  /// write it into the login entry, macOS keeps it beside its login item. All
+  /// report it back as `launchHidden`.
   Future<Map<String, Object?>> setLaunchAtLogin(
     bool enabled, {
     bool hidden = false,

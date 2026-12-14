@@ -396,17 +396,20 @@ final class TunnelMethodChannel {
             case "systemInfo":
               result(await Self.systemInfo())
             case "setLaunchAtLogin":
-              guard let enabled = try Self.arguments(call)["enabled"] as? Bool else {
+              let arguments = try Self.arguments(call)
+              guard let enabled = arguments["enabled"] as? Bool else {
                 throw RunnerTunnelError.invalidSettings
               }
               do {
-                let service = SMAppService.mainApp
-                if enabled {
-                  if service.status != .enabled && service.status != .requiresApproval {
-                    try service.register()
+                try await LoginStart.apply(enabled: enabled, hidden: arguments["hidden"] as? Bool, in: .standard) {
+                  let service = SMAppService.mainApp
+                  if enabled {
+                    if service.status != .enabled && service.status != .requiresApproval {
+                      try service.register()
+                    }
+                  } else if service.status != .notRegistered {
+                    try await service.unregister()
                   }
-                } else if service.status != .notRegistered {
-                  try await service.unregister()
                 }
                 result(await Self.systemInfo())
               } catch {
@@ -2238,8 +2241,9 @@ final class TunnelMethodChannel {
 
   nonisolated private static func systemInfo() async -> [String: Any] {
     let process = ProcessInfo.processInfo
+    let loginItem = SMAppService.mainApp.status
     let loginStatus: String
-    switch SMAppService.mainApp.status {
+    switch loginItem {
     case .notRegistered: loginStatus = "notRegistered"
     case .enabled: loginStatus = "enabled"
     case .requiresApproval: loginStatus = "requiresApproval"
@@ -2260,6 +2264,7 @@ final class TunnelMethodChannel {
       "activeProcessorCount": process.activeProcessorCount,
       "physicalMemoryBytes": process.physicalMemory,
       "launchAtLoginStatus": loginStatus,
+      "launchHidden": LoginStart.reported(in: .standard, loginItem: loginItem),
     ]
     if let version = bundleVersion { info["appVersion"] = version }
     if let version = await coreVersion() { info["coreVersion"] = version }
