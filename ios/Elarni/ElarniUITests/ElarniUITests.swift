@@ -712,8 +712,32 @@ final class ElarniUITests: XCTestCase {
     // The other tabs.
     app.swipeDown(); app.swipeDown()
     app.segmentedControls["routing.editor.section"].buttons[words.dns].tap()
-    XCTAssertTrue(element("routing.editor.dns.Remote").waitForExistence(timeout: 5))
+    XCTAssertTrue(element("routing.editor.dns.0").waitForExistence(timeout: 5))
+    XCTAssertTrue(element("routing.editor.dns.1").exists)
     shot("dns")
+    // Add lookup › System DNS: the network's own DNS first, only for the names typed into it.
+    let addLookup = element("routing.editor.dns.addLookup")
+    app.swipeUp()
+    reach(addLookup)
+    shot("dns-add")
+    let addSystem = app.buttons["routing.editor.dns.addSystem"]
+    // A tap while the list still scrolls only stops it: tap again until the menu is open.
+    for _ in 0..<3 where !addSystem.exists {
+      addLookup.tap()
+      _ = addSystem.waitForExistence(timeout: 3)
+    }
+    XCTAssertTrue(addSystem.exists, "Add lookup did not open its menu")
+    addSystem.tap()
+    let systemName = app.textFields["routing.editor.dns.system.add"]
+    XCTAssertTrue(systemName.waitForExistence(timeout: 5))
+    // The new row is at the top of the list: bring it out from under the bar.
+    for _ in 0..<4 where systemName.frame.minY < 200 { app.swipeDown() }
+    reach(systemName)
+    systemName.tap()
+    systemName.typeText("*.internal.lan\n")
+    XCTAssertTrue(element("routing.editor.dns.system.*.internal.lan").waitForExistence(timeout: 5))
+    shot("dns-system")
+    for _ in 0..<4 { app.swipeDown() }
     app.segmentedControls["routing.editor.section"].buttons[words.advanced].tap()
     XCTAssertTrue(element("routing.editor.strategy").waitForExistence(timeout: 5))
     shot("advanced")

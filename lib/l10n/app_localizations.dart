@@ -6644,12 +6644,6 @@ abstract class AppLocalizations {
   /// **'Managed lists: {error}'**
   String managedListsError(String error);
 
-  /// No description provided for @serverName.
-  ///
-  /// In en, this message translates to:
-  /// **'Name'**
-  String get serverName;
-
   /// No description provided for @diagnosticsSection.
   ///
   /// In en, this message translates to:
@@ -7859,7 +7853,7 @@ abstract class AppLocalizations {
   /// No description provided for @dnsOnlySomeSitesHelp.
   ///
   /// In en, this message translates to:
-  /// **'On: it answers only these sites, and the first answers the rest. Off: it is asked when the first fails or takes over 2 s.'**
+  /// **'On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn.'**
   String get dnsOnlySomeSitesHelp;
 
   /// No description provided for @dnsAddSiteHint.
@@ -8102,6 +8096,12 @@ abstract class AppLocalizations {
   /// **'Advanced'**
   String get serverFormAdvanced;
 
+  /// No description provided for @serverName.
+  ///
+  /// In en, this message translates to:
+  /// **'Name'**
+  String get serverName;
+
   /// No description provided for @serverProtocol.
   ///
   /// In en, this message translates to:
@@ -8245,6 +8245,186 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL.'**
   String get serverConfigInvalid;
+
+  /// No description provided for @routingDnsLater.
+  ///
+  /// In en, this message translates to:
+  /// **'Used when the ones before fail or take over 2 s'**
+  String get routingDnsLater;
+
+  /// No description provided for @dnsAskedForOthers.
+  ///
+  /// In en, this message translates to:
+  /// **'Asked for every other site'**
+  String get dnsAskedForOthers;
+
+  /// No description provided for @dnsResolverNumber.
+  ///
+  /// In en, this message translates to:
+  /// **'Resolver {number}'**
+  String dnsResolverNumber(int number);
+
+  /// No description provided for @dnsMoveUp.
+  ///
+  /// In en, this message translates to:
+  /// **'Move up'**
+  String get dnsMoveUp;
+
+  /// No description provided for @dnsMoveDown.
+  ///
+  /// In en, this message translates to:
+  /// **'Move down'**
+  String get dnsMoveDown;
+
+  /// No description provided for @dnsKeepOneGeneral.
+  ///
+  /// In en, this message translates to:
+  /// **'Keep one resolver for every other site: add another before removing this one or giving it only some sites.'**
+  String get dnsKeepOneGeneral;
+
+  /// No description provided for @dnsMoveListsFirst.
+  ///
+  /// In en, this message translates to:
+  /// **'Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced.'**
+  String get dnsMoveListsFirst;
+
+  /// No description provided for @dnsRemoveResolver.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove resolver'**
+  String get dnsRemoveResolver;
+
+  /// No description provided for @dnsListAnsweredBy.
+  ///
+  /// In en, this message translates to:
+  /// **'Answered by resolver {number}'**
+  String dnsListAnsweredBy(int number);
+
+  /// No description provided for @dnsListOnlyHere.
+  ///
+  /// In en, this message translates to:
+  /// **'Answered by this resolver: no other one has sites of its own'**
+  String get dnsListOnlyHere;
+
+  /// No description provided for @dnsListMove.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose the resolver that answers this list'**
+  String get dnsListMove;
+
+  /// No description provided for @dnsNameInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'\"{name}\" is not a site name: use one like nas.home.arpa or *.internal.lan.'**
+  String dnsNameInvalid(String name);
+
+  /// No description provided for @dnsSystemTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'System DNS'**
+  String get dnsSystemTitle;
+
+  /// No description provided for @dnsSystemRemove.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove System DNS'**
+  String get dnsSystemRemove;
+
+  /// No description provided for @dnsSystemOnly.
+  ///
+  /// In en, this message translates to:
+  /// **'Only these domains · DNS goes directly to your network'**
+  String get dnsSystemOnly;
+
+  /// No description provided for @dnsSystemFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'If the network cannot answer, the next resolver may see this name.'**
+  String get dnsSystemFallback;
+
+  /// No description provided for @dnsSystemWindowsVpn.
+  ///
+  /// In en, this message translates to:
+  /// **'On Windows, System DNS is available only in local proxy mode. In VPN mode the resolvers below handle these names. Your list stays saved.'**
+  String get dnsSystemWindowsVpn;
+
+  /// No description provided for @dnsSystemStrict.
+  ///
+  /// In en, this message translates to:
+  /// **'The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.'**
+  String get dnsSystemStrict;
+
+  /// No description provided for @dnsSystemAddHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Add a name, like *.internal.lan'**
+  String get dnsSystemAddHint;
+
+  /// No description provided for @dnsSystemNeedsName.
+  ///
+  /// In en, this message translates to:
+  /// **'System DNS needs at least one name.'**
+  String get dnsSystemNeedsName;
+
+  /// No description provided for @dnsSystemTooMany.
+  ///
+  /// In en, this message translates to:
+  /// **'System DNS takes at most {count} names.'**
+  String dnsSystemTooMany(int count);
+
+  /// No description provided for @dnsAddResolver.
+  ///
+  /// In en, this message translates to:
+  /// **'Resolver'**
+  String get dnsAddResolver;
+
+  /// No description provided for @dnsAddLookup.
+  ///
+  /// In en, this message translates to:
+  /// **'Add lookup'**
+  String get dnsAddLookup;
+
+  /// No description provided for @dnsListsNeedSites.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloaded DNS lists are used only by a resolver that answers some sites.'**
+  String get dnsListsNeedSites;
+
+  /// No description provided for @dnsHostNameHint.
+  ///
+  /// In en, this message translates to:
+  /// **'example.com or *.internal.lan'**
+  String get dnsHostNameHint;
+
+  /// No description provided for @checkDnsFixed.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: {address} from the fixed address {name}; nothing is asked.'**
+  String checkDnsFixed(String address, String name);
+
+  /// No description provided for @checkDnsSystem.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: your network first ({name}), then {resolvers}.'**
+  String checkDnsSystem(String name, String resolvers);
+
+  /// No description provided for @checkDnsResolvers.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: {resolvers}.'**
+  String checkDnsResolvers(String resolvers);
+
+  /// No description provided for @checkDnsFake.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps get a Fake DNS address first.'**
+  String get checkDnsFake;
+
+  /// No description provided for @checkDnsUncertain.
+  ///
+  /// In en, this message translates to:
+  /// **'A list not read yet may change this.'**
+  String get checkDnsUncertain;
 }
 
 class _AppLocalizationsDelegate

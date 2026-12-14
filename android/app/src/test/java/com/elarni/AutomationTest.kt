@@ -971,6 +971,15 @@ class AutomationTest {
         assertEquals("Nor does one hold another's lists", setOf("geoip:us", "geosite:home"), selectors("r1", first = false).second)
     }
 
+    // A resolver's own sites only choose who answers a name, as the domestic resolver's do: the files may lack their lists.
+    @Test fun aResolversOwnSitesMayBeMissingFromTheFiles() {
+        val route = obj("id" to "r1", "enabled" to true, "profile" to JSONObject(), "routeModel" to obj(
+            "rules" to JSONArray(listOf(obj("action" to "proxy", "domains" to JSONArray(listOf("geosite:youtube"))))),
+            "dnsPolicy" to obj("lookups" to JSONArray(listOf(obj("address" to "1.1.1.1"),
+                obj("address" to "8.8.8.8", "domains" to JSONArray(listOf("geosite:category-ru"))))))))
+        assertEquals(setOf("geosite:youtube") to setOf("geosite:category-ru"), Automation.geodataNames(route, emptyList()))
+    }
+
     // A profile's files are reduced when a tunnel under it starts. Another profile over the same links that came since is not
     // in them, so the core could not take that profile's rules: the next start reduces them again.
     @Test fun filesReducedForOtherListsAreReducedAgain() {

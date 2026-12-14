@@ -132,6 +132,8 @@ func bindPhysicalRoutes() error {
 			return s.dns.Dial(ctx, network, address)
 		}}
 		xnet.DefaultResolver = net.DefaultResolver
+		// The physical bootstrap dialer always uses port 53. It cannot honor Windows
+		// encrypted DNS policy, so scoped System DNS stays unavailable in VPN mode.
 	})
 	watchPhysicalRoutes()
 	return nil

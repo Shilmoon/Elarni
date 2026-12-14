@@ -441,12 +441,16 @@ func addRule(rule *netlink.Rule) error {
 }
 
 func resolvectl(timeout time.Duration, arguments ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return resolvectlContext(ctx, arguments...)
+}
+
+func resolvectlContext(ctx context.Context, arguments ...string) (string, error) {
 	tool := linuxTool("resolvectl")
 	if tool == "" {
 		return "", errors.New("resolvectl is not installed")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
 	command := exec.CommandContext(ctx, tool, arguments...)
 	command.Env = []string{"LC_ALL=C", "SYSTEMD_COLORS=0", "SYSTEMD_PAGER="}
 	output, err := command.Output()
@@ -481,6 +485,23 @@ func linuxResolvedScopes() ([]resolvedScope, bool) {
 		answers[i] = answer
 	}
 	return resolvedScopes(answers[0], answers[1], answers[2])
+}
+
+// Do not send scoped names to an uplink unless it is still a plain DNS scope.
+// Unlike startup discovery these commands share the question's cancellation and deadline.
+func linuxDirectScopes(ctx context.Context) ([]resolvedScope, bool) {
+	var answers [5]string
+	for i, question := range []string{"dnssec", "dnsovertls", "dns", "domain", "default-route"} {
+		answer, err := resolvectlContext(ctx, question)
+		if err != nil {
+			return nil, false
+		}
+		answers[i] = answer
+		if i == 1 && !resolvedIsPlain(answers[0], answers[1]) {
+			return nil, false
+		}
+	}
+	return resolvedScopes(answers[2], answers[3], answers[4])
 }
 
 // linuxResolverDial is the dial of this process's own resolver: the tunnel's worker, which looks

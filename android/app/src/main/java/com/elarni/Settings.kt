@@ -18,7 +18,7 @@ data class SettingField(val key: String, val title: String, val initial: Any,
  */
 object DnsChoice {
     /** The routing profile's DNS keys Custom DNS keeps, as the domain's customDns check takes them. */
-    val CUSTOM_FIELDS = listOf("RemoteDNSType", "RemoteDNSDomain", "RemoteDNSIP", "DomesticDNSType", "DomesticDNSDomain", "DomesticDNSIP",
+    val CUSTOM_FIELDS = listOf("DnsLookups", "RemoteDNSType", "RemoteDNSDomain", "RemoteDNSIP", "DomesticDNSType", "DomesticDNSDomain", "DomesticDNSIP",
         "DomesticDNSDomains", "DnsHosts", "FakeDNS")
     /** What Custom DNS opens with before it is set up: 1.1.1.1 over UDP for both resolvers, as a new routing profile. */
     val CUSTOM_DEFAULTS: JSONObject get() = obj("RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU",

@@ -1115,6 +1115,16 @@
         }
       }
     },
+    "A list not read yet may change this." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ещё не прочитанный список может это изменить."
+          }
+        }
+      }
+    },
     "A previous update was interrupted. Disconnect to finish catalog recovery." : {
       "localizations" : {
         "ru" : {
@@ -1265,6 +1275,16 @@
         }
       }
     },
+    "Add a name, like *.internal.lan" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавьте имя, например *.internal.lan"
+          }
+        }
+      }
+    },
     "Add a site or a list…" : {
       "localizations" : {
         "ru" : {
@@ -1321,6 +1341,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Добавьте её здесь."
+          }
+        }
+      }
+    },
+    "Add lookup" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить запрос"
           }
         }
       }
@@ -1537,6 +1567,26 @@
         }
       }
     },
+    "Answered by resolver %lld" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отвечает резолвер %lld"
+          }
+        }
+      }
+    },
+    "Answered by this resolver: no other one has sites of its own" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отвечает этот резолвер: у других нет своих сайтов"
+          }
+        }
+      }
+    },
     "Any" : {
       "localizations" : {
         "ru" : {
@@ -1619,6 +1669,16 @@
         }
       }
     },
+    "Apps get a Fake DNS address first." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приложения сначала получают адрес Fake DNS."
+          }
+        }
+      }
+    },
     "Apps get stand-in addresses, so the rules always see the site's name." : {
       "localizations" : {
         "ru" : {
@@ -1635,6 +1695,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Опрашивается первым"
+          }
+        }
+      }
+    },
+    "Asked for every other site" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Опрашивается для всех остальных сайтов"
           }
         }
       }
@@ -2153,6 +2223,16 @@
         }
       }
     },
+    "Choose the resolver that answers this list" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите резолвер для этого списка"
+          }
+        }
+      }
+    },
     "Choose the selected server and allowed servers from the same subscription. Automatic selection needs at least two servers and health targets with different hostnames." : {
       "localizations" : {
         "ru" : {
@@ -2643,6 +2723,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Настройки DNS"
+          }
+        }
+      }
+    },
+    "DNS: %@ from the fixed address %@; nothing is asked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS: %@ из постоянного адреса %@, без запроса."
+          }
+        }
+      }
+    },
+    "DNS: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS: %@."
+          }
+        }
+      }
+    },
+    "DNS: your network first (%@), then %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS: сначала ваша сеть (%@), затем %@."
           }
         }
       }
@@ -3226,6 +3336,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Загружено"
+          }
+        }
+      }
+    },
+    "Downloaded DNS lists are used only by a resolver that answers some sites." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS-списки использует только резолвер, который отвечает для некоторых сайтов."
           }
         }
       }
@@ -4477,6 +4597,16 @@
         }
       }
     },
+    "If the network cannot answer, the next resolver may see this name." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если сеть не ответит, имя может увидеть следующий резолвер."
+          }
+        }
+      }
+    },
     "Import" : {
       "localizations" : {
         "ru" : {
@@ -4628,6 +4758,16 @@
         }
       }
     },
+    "Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сначала передайте его DNS-списки другому резолверу или удалите их в разделе «Дополнительно»."
+          }
+        }
+      }
+    },
     "Joining a trusted network leaves the VPN as it is." : {
       "localizations" : {
         "ru" : {
@@ -4664,6 +4804,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Не разрешать имена"
+          }
+        }
+      }
+    },
+    "Keep one resolver for every other site: add another before removing this one or giving it only some sites." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нужен резолвер для всех остальных сайтов: добавьте другой, прежде чем удалить этот или оставить ему только некоторые сайты."
           }
         }
       }
@@ -5819,12 +5969,12 @@
         }
       }
     },
-    "On: answers only these sites. Off: asked when the first server fails or is slow." : {
+    "On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Вкл.: только для этих сайтов. Выкл.: запасной, если первый не ответил или медлит."
+            "value" : "Вкл.: он отвечает только для этих сайтов и своих DNS-списков, и следующие для них не опрашиваются. Выкл.: он опрашивается для всех остальных сайтов по очереди."
           }
         }
       }
@@ -5885,6 +6035,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Только %@, без поддоменов."
+          }
+        }
+      }
+    },
+    "Only these domains · DNS goes directly to your network" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Только эти домены · DNS идёт напрямую в вашу сеть"
           }
         }
       }
@@ -6806,6 +6966,16 @@
         }
       }
     },
+    "Remove System DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Убрать системный DNS"
+          }
+        }
+      }
+    },
     "Remove favorite" : {
       "localizations" : {
         "ru" : {
@@ -6832,6 +7002,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удалить список"
+          }
+        }
+      }
+    },
+    "Remove resolver" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить резолвер"
           }
         }
       }
@@ -7032,6 +7212,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Эти имена хостов разрешаются в указанные вами адреса. Имена хостов не должны повторяться."
+          }
+        }
+      }
+    },
+    "Resolver" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Резолвер"
+          }
+        }
+      }
+    },
+    "Resolver %lld" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Резолвер %lld"
           }
         }
       }
@@ -8037,6 +8237,36 @@
         }
       }
     },
+    "System DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Системный DNS"
+          }
+        }
+      }
+    },
+    "System DNS needs at least one name." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для системного DNS нужно хотя бы одно имя."
+          }
+        }
+      }
+    },
+    "System DNS takes at most %lld names." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для системного DNS — не больше %lld имён."
+          }
+        }
+      }
+    },
     "System info" : {
       "localizations" : {
         "ru" : {
@@ -8323,6 +8553,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подключение через этот сервер не удалось."
+          }
+        }
+      }
+    },
+    "The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kill switch не пускает запросы в вашу сеть: пока он включён, эти имена спрашиваются у резолверов ниже. Список сохраняется."
           }
         }
       }
@@ -9350,6 +9590,16 @@
         }
       }
     },
+    "Used when the ones before fail or take over 2 s" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если предыдущие не ответили или отвечают дольше 2 с"
+          }
+        }
+      }
+    },
     "User agent" : {
       "localizations" : {
         "ru" : {
@@ -9750,6 +10000,16 @@
     },
     "example.com" : {
       "shouldTranslate" : false
+    },
+    "example.com or *.internal.lan" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "example.com или *.internal.lan"
+          }
+        }
+      }
     },
     "for %@" : {
       "localizations" : {
@@ -10264,6 +10524,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "неизвестная страна"
+          }
+        }
+      }
+    },
+    "“%@” is not a site name: use one like nas.home.arpa or *.internal.lan." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "«%@» — не имя сайта: укажите имя вроде nas.home.arpa или *.internal.lan."
           }
         }
       }

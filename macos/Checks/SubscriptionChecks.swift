@@ -504,6 +504,34 @@ struct SubscriptionChecks {
       try expect((assigned["assignments"] as? [String: String])?["sub"] == id, "atomic assign did not assign the profile")
     }
 
+    try check("System DNS names stay only in the user's own routing saves") {
+      let routes = try RoutingStore(directory: directory.appendingPathComponent("routing-system-dns"))
+      func profile(_ name: String) -> String {
+        #"{"Name":""# + name + #"","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DnsLookups":{"Version":1,"Resolvers":[{"Type":"DoU","IP":"1.1.1.1"},{"Type":"DoU","IP":"8.8.8.8"}],"SystemDomains":["*.internal.lan"]}}"#
+      }
+      func entry(_ snapshot: [String: Any], _ name: String) throws -> (id: String, system: [String]?) {
+        guard let record = (snapshot["profiles"] as? [[String: Any]])?.first(where: { $0["name"] as? String == name }),
+              let id = record["id"] as? String, let json = record["json"] as? String,
+              let saved = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+          throw Failure(message: "routing profile \(name) is missing")
+        }
+        return (id, (saved["DnsLookups"] as? [String: Any])?["SystemDomains"] as? [String])
+      }
+      // An imported or a provider's profile cannot send names to the network's own DNS.
+      let imported = try routes.importContent(profile("Imported"), selectedSubscriptionID: nil)
+      try expect(try entry(imported, "Imported").system == nil, "an imported profile kept its System DNS names")
+      try routes.importProvider(profile("Provided"), subscriptionID: "fixture")
+      try expect(try entry(routes.snapshot(), "Provided").system == nil, "a provider's profile kept its System DNS names")
+      // The editor's New profile and Save keep the user's own.
+      let created = try routes.importContent(profile("Mine"), selectedSubscriptionID: nil, asNew: true)
+      try expect(try entry(created, "Mine").system == ["*.internal.lan"], "a new profile lost its System DNS names")
+      let saved = try routes.update(id: try entry(created, "Imported").id, content: profile("Imported"))
+      try expect(try entry(saved, "Imported").system == ["*.internal.lan"], "saving in the editor lost the System DNS names")
+      // A repeated import over the user's profile brings none again.
+      let reimported = try routes.importContent(profile("Imported"), selectedSubscriptionID: nil)
+      try expect(try entry(reimported, "Imported").system == nil, "a repeated import kept System DNS names")
+    }
+
     try check("plaintext subscription accepts companion metadata") {
       let nodes = try store.parseImport(Data(feed.utf8)).nodes
       try expect(nodes.map(\.protocolName) == ["VLESS", "Hysteria2"], "mixed feed node count/protocols")

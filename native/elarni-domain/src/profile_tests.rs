@@ -2390,6 +2390,10 @@ fn provider_keys_xray_reads_differently_are_rejected() {
     for profile in [
         json!({"outbounds": [reverse]}),
         json!({"outbounds": [folded_settings]}),
+        json!({"outbounds": [node("default", "one.example.com")], "dns": {
+            "servers": ["192.0.2.53"],
+            "SystemLookup": {"domains": ["printer.example"]}
+        }}),
         json!({"outbounds": [node("default", "one.example.com")], "routing": {
             "rules": [{"outboundTag": "default", "domain": ["example.com"]}],
             "rule\u{17F}": [{"inboundTag": ["r"], "outboundTag": "default"}]}}),
@@ -6764,6 +6768,48 @@ fn custom_dns_replaces_only_the_resolvers_while_chosen() {
 }
 
 // A server link takes Custom DNS as a full configuration does.
+// Custom DNS takes a profile's ordered lookups too (the DNS tab writes DnsLookups past a remote
+// and a domestic resolver): its resolvers in their order and its System DNS names.
+#[test]
+fn custom_dns_keeps_ordered_lookups() {
+    let custom = json!({"RemoteDNSType": "DoU", "RemoteDNSIP": "9.9.9.9", "DomesticDNSType": "DoU",
+        "DomesticDNSIP": "192.0.2.53", "DomesticDNSDomains": [],
+        "DnsLookups": {"Version": 1, "Resolvers": [
+            {"Type": "DoU", "IP": "192.0.2.53", "Domains": ["full:nas.example"]},
+            {"Type": "DoU", "IP": "9.9.9.9"},
+            {"Type": "DoU", "IP": "149.112.112.112"}],
+            "SystemDomains": ["*.internal.lan"]}});
+    let runtime: RuntimeOptions =
+        serde_json::from_value(json!({"profileDnsMode": "custom", "customDns": custom})).unwrap();
+    let profile = json!({"outbounds": [node("proxy", "edge.example.com"),
+        {"tag": "direct", "protocol": "freedom", "settings": {}}]});
+    let result = compile_profile(
+        profile,
+        None,
+        1080,
+        PacketBackend::NativeTun2Proxy,
+        1500,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    let config: Value = serde_json::from_slice(&result.config).unwrap();
+    let servers = config["dns"]["servers"].to_string();
+    let at = |ip: &str| {
+        servers
+            .find(ip)
+            .unwrap_or_else(|| panic!("{ip} missing: {servers}"))
+    };
+    assert!(
+        at("192.0.2.53") < at("9.9.9.9") && at("9.9.9.9") < at("149.112.112.112"),
+        "{servers}"
+    );
+    assert_eq!(
+        config["dns"]["systemLookup"],
+        json!({"domains": ["*.internal.lan"]})
+    );
+}
+
 #[test]
 fn custom_dns_applies_to_a_server_link() {
     let mut request = crate::tests::compile_request_for_tests();
@@ -6781,4 +6827,27 @@ fn custom_dns_applies_to_a_server_link() {
     let config: Value =
         serde_json::from_slice(&crate::compiler::compile_xray_config(&request).unwrap()).unwrap();
     assert_eq!(config["dns"]["servers"], json!(["192.0.2.53"]));
+}
+
+#[test]
+fn wildcard_host_keys_participate_in_the_pattern_view() {
+    assert!(crate::profile::exact_host_key("*.lan").is_none());
+    assert!(crate::profile::exact_host_key("full:*.lan").is_none());
+}
+
+#[test]
+fn wildcard_view_keeps_canonical_exact_targets_distinct() {
+    for suffix in ["example", "123"] {
+        let host = format!("edge.{suffix}");
+        let endpoints =
+            crate::profile::profile_endpoints(&json!({"outbounds":[node("proxy",&host)]})).unwrap();
+        let view = |ip: &str| {
+            crate::profile::outbound_dns_view(
+                &endpoints,
+                0,
+                &json!({format!("*.{suffix}"):"127.0.0.1",format!("{host}."):ip}),
+            )
+        };
+        assert_ne!(view("127.0.0.2"), view("127.0.0.3"));
+    }
 }

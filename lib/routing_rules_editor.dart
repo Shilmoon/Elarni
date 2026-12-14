@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
@@ -1369,14 +1370,15 @@ class _Box extends StatelessWidget {
 }
 
 /// A rule as a chip: its name and what it holds, a mark when groups checked
-/// earlier take some of it, and a button that removes it.
+/// earlier take some of it, and a button that removes it; without
+/// [onRemove], a chip that [onTap] opens a menu for.
 class RuleChip extends StatelessWidget {
   const RuleChip({
     super.key,
     required this.label,
     required this.onRemove,
     this.onTap,
-    required this.removeKey,
+    this.removeKey,
     this.detail,
     this.warn = false,
     this.selected = false,
@@ -1390,8 +1392,8 @@ class RuleChip extends StatelessWidget {
   final OverlapView? overlap;
   final String? tooltip;
   final VoidCallback? onTap;
-  final VoidCallback onRemove;
-  final Key removeKey;
+  final VoidCallback? onRemove;
+  final Key? removeKey;
 
   @override
   Widget build(BuildContext context) {
@@ -1444,21 +1446,34 @@ class RuleChip extends StatelessWidget {
                 OverlapBadge.view(overlap!),
               ],
               const SizedBox(width: 3),
-              IconButton(
-                key: removeKey,
-                tooltip: l10n.removeRule(label),
-                iconSize: 13,
-                constraints: const BoxConstraints.tightFor(
+              if (onRemove case final remove?)
+                IconButton(
+                  key: removeKey,
+                  tooltip: l10n.removeRule(label),
+                  iconSize: 13,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 20,
+                    height: 20,
+                  ),
+                  padding: EdgeInsets.zero,
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: remove,
+                  icon: const Icon(CupertinoIcons.xmark),
+                )
+              else
+                SizedBox(
                   width: 20,
                   height: 20,
+                  child: onTap == null
+                      ? null
+                      : Icon(
+                          CupertinoIcons.chevron_down,
+                          size: 12,
+                          color: scheme.outline,
+                        ),
                 ),
-                padding: EdgeInsets.zero,
-                style: IconButton.styleFrom(
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                onPressed: onRemove,
-                icon: const Icon(CupertinoIcons.xmark),
-              ),
             ],
           ),
         ),
@@ -1501,8 +1516,10 @@ class EditorPanel extends StatelessWidget {
 class RuleCheckPanel extends StatefulWidget {
   const RuleCheckPanel({
     super.key, required this.explain, required this.profileJson, this.files = GeoFilePaths.none,
+    this.systemDnsUnavailable = false,
     this.overview, this.labels = const {}, this.settle = const Duration(milliseconds: 150),
   });
+  final bool systemDnsUnavailable;
   final RoutingExplainClient explain;
   final String profileJson;
   final GeoFilePaths files;
@@ -1634,6 +1651,15 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
                 style: subtle,
               ),
             ),
+          if (check.dns case final dns?)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                checkDnsText(dns, widget.overview?.dns, systemDnsUnavailable: widget.systemDnsUnavailable),
+                key: const Key('routing-check-dns'),
+                style: subtle,
+              ),
+            ),
         ] else if (text.isNotEmpty && check != null && check.target == null)
           note(l10n.checkInvalid)
         else if (text.isNotEmpty && check != null)
@@ -1667,6 +1693,18 @@ const _ruleKeys = {
   'ManagedSources',
 };
 
+/// The keys that name a profile's resolvers.
+const _dnsKeys = {
+  'RemoteDNSType',
+  'RemoteDNSIP',
+  'RemoteDNSDomain',
+  'DomesticDNSType',
+  'DomesticDNSIP',
+  'DomesticDNSDomain',
+  'DomesticDNSDomains',
+  'DnsLookups',
+};
+
 String _settingLabel(String key) => switch (key) {
   'Name' => l10n.profileName,
   'RemoteDNSType' || 'RemoteDNSIP' || 'RemoteDNSDomain' => l10n.remoteDns,
@@ -1674,6 +1712,7 @@ String _settingLabel(String key) => switch (key) {
   'DomesticDNSDomains' => l10n.domainsUsingDirectDns,
   'FakeDNS' => l10n.keepDomainIdentity,
   'DnsHosts' => l10n.staticDnsHosts,
+  'DnsLookups' => l10n.routingDnsLookups,
   'DomainStrategy' => l10n.resolveDomainsForRouting,
   'UseChunkFiles' => l10n.reduceRoutingDataSize,
   'Geoipurl' || 'GeoipUrl' => l10n.geoipUrl,
@@ -1863,6 +1902,40 @@ List<ChangeLine> describeChanges(
     } else {
       profile['ManagedSources'] = items;
     }
+    // Restore the reference too. Missing references are otherwise assigned
+    // to the first scoped resolver when the editor reloads the profile.
+    final previous = (before['DnsLookups'] as Map?)?['Resolvers'] as List?;
+    final rows = (profile['DnsLookups'] as Map?)?['Resolvers'] as List?;
+    if (previous == null || rows == null) return;
+    final owner = previous.indexWhere((row) => (row['Lists'] as List?)?.contains(id) ?? false);
+    if (owner < 0 || rows.any((row) => (row['Lists'] as List?)?.contains(id) ?? false)) return;
+    final old = previous[owner] as Map;
+    final others = [...?old['Lists'] as List?]..remove(id);
+    // Exclude unchanged siblings first. The owner itself may have moved
+    // and had its address or sites edited since the profile was opened.
+    final scoped = rows.whereType<Map>().where((row) => row['Domains'] is List).toList();
+    for (final sibling in previous.whereType<Map>()) {
+      if (identical(sibling, old)) continue;
+      final unchanged = scoped.where((row) =>
+          row['Type'] == sibling['Type'] && row['IP'] == sibling['IP'] && row['Url'] == sibling['Url'] &&
+          listEquals(row['Domains'] as List, sibling['Domains'] as List?) &&
+          listEquals(row['Lists'] as List?, sibling['Lists'] as List?)).toList();
+      if (unchanged.length == 1) scoped.remove(unchanged.single);
+    }
+    if (scoped.isEmpty) return;
+    final matches = scoped.where((row) => row['Type'] == old['Type'] &&
+        row['IP'] == old['IP'] && row['Url'] == old['Url']).toList();
+    final possible = matches.isEmpty ? scoped : matches;
+    final sameLists = possible.where((row) =>
+        listEquals((row['Lists'] as List?) ?? const [], others)).toList();
+    final candidates = sameLists.isEmpty ? possible : sameLists;
+    final sameSites = candidates.where((row) =>
+        listEquals(row['Domains'] as List, old['Domains'] as List)).toList();
+    final owners = sameSites.isEmpty ? candidates : sameSites;
+    final target = owner < rows.length && owners.contains(rows[owner]) ? rows[owner] as Map : owners.first;
+    final lists = [...?target['Lists'] as List?];
+    lists.insert((old['Lists'] as List).indexOf(id).clamp(0, lists.length), id);
+    target['Lists'] = lists;
   }
 
   for (final MapEntry(key: id, value: source) in newSources.entries) {
@@ -1981,13 +2054,23 @@ List<ChangeLine> describeChanges(
       ),
     );
   }
-  // Settings changed, by their name: one name may cover several keys.
+  // Settings changed, by their name: one name may cover several keys. With
+  // DnsLookups the Remote and Domestic fields only repeat it for older
+  // readers: the resolvers are one change, undone together.
+  final listed =
+      before.containsKey('DnsLookups') || after.containsKey('DnsLookups');
   final settings = <String, List<String>>{};
   for (final key in {...before.keys, ...after.keys}) {
     if (_ruleKeys.contains(key)) continue;
     if (jsonEncode(before[key]) != jsonEncode(after[key])) {
-      (settings[_settingLabel(key)] ??= []).add(key);
+      final label = listed && _dnsKeys.contains(key)
+          ? l10n.routingDnsLookups
+          : _settingLabel(key);
+      (settings[label] ??= []).add(key);
     }
+  }
+  if (listed && settings[l10n.routingDnsLookups] != null) {
+    settings[l10n.routingDnsLookups] = _dnsKeys.toList();
   }
   for (final MapEntry(key: label, value: keys) in settings.entries) {
     lines.add(ChangeLine('~', l10n.changeSetting(label), reset(keys)));

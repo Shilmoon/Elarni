@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod client_input;
 pub mod compiler;
 mod direct_sources;
+pub mod dns_names;
 pub mod ffi;
 pub mod geodata;
 pub mod model;
@@ -45,3 +46,9 @@ mod client_input_tests;
 
 #[cfg(test)]
 mod direct_sources_tests;
+
+#[cfg(test)]
+mod dns_legacy_tests;
+
+#[cfg(test)]
+mod dns_lookups_tests;

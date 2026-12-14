@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	libxray "github.com/xtls/libxray"
+	libdns "github.com/xtls/libxray/dns"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -92,6 +95,11 @@ func dispatch(raw string) (result response) {
 		if json.Unmarshal(request.Payload, &limits) != nil || limits.MemoryLimitMB < 0 || limits.MemoryLimitMB > 4096 ||
 			limits.LogLevel != "" && xray.SetLogLevel(limits.LogLevel) != nil {
 			return
+		}
+		// This local-proxy process has no DNS redirect. Ask the OS resolver for
+		// scoped names, leaving the separate VPN workers to provide their own adapter.
+		if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+			libdns.UseNetResolverForSystemDNS(&net.Resolver{})
 		}
 		failover = limits.Failover
 		if limits.MemoryLimitMB > 0 {

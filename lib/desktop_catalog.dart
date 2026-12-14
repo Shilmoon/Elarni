@@ -405,9 +405,11 @@ final class DesktopCatalog {
       }
     }
     for (final route in catalogList(backup['routes'])) {
+      // The user's own profile: its System DNS names stay.
       final decoded = catalogMap(
         domain('decodeRouting', {
           'content': jsonEncode(route['profile']),
+          'keepSystemDns': true,
         })['import'],
       );
       final profile = catalogMap(decoded['profile']);
@@ -2044,8 +2046,11 @@ final class DesktopCatalog {
     if (byUser) putSource({...current, 'manualRouting': true});
   }
 
+  /// [update] is the user's own save of that profile: its System DNS names
+  /// stay. An import or a provider's profile cannot turn System DNS on.
   /// [asNew] is New profile's save: one more local profile, under a free name
-  /// when another has its name, never replacing or assigning one.
+  /// when another has its name, never replacing or assigning one; as the
+  /// user's own, it keeps its System DNS names too.
   String? importRouting(
     String content, {
     String? provider,
@@ -2053,7 +2058,11 @@ final class DesktopCatalog {
     bool asNew = false,
   }) {
     final parsed = catalogMap(
-      domain('decodeRouting', {'content': content})['import'],
+      domain('decodeRouting', {
+        'content': content,
+        if ((update != null || asNew) && provider == null)
+          'keepSystemDns': true,
+      })['import'],
     );
     if (asNew && (parsed['action'] == 'off' || parsed['activate'] == true))
       throw desktopError('invalid_profile');

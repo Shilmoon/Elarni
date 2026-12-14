@@ -192,6 +192,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         readLink = { network -> connectivity.getLinkProperties(network)?.let { ResolverLink(it.dnsServers, it.isPrivateDnsActive, it.privateDnsServerName) } },
         apply = { servers -> LibXray.setDNS(app.socketController, servers) },
         clear = { LibXray.resetDNS() },
+        applySystem = { servers -> LibXray.setSystemDNS(app.socketController, servers) },
     )
     /** The strict Private DNS provider of the identified physical network the running core's resolver follows, which apps
      *  ask instead of the tunnel's DNS; null otherwise. Read by the repository's publish. */

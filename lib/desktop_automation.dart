@@ -177,10 +177,21 @@ final class DesktopAutomation {
       );
     }
     collect(dns['domesticDomains'], skipped);
+    // A resolver's own sites, as the domestic resolver's: DNS only.
+    final lookups = catalogList(dns['lookups']);
+    for (final lookup in lookups) {
+      collect(lookup['domains'], skipped);
+    }
     collect({
       ...model,
       'rules': null,
-      'dnsPolicy': {...dns, 'domesticDomains': null},
+      'dnsPolicy': {
+        ...dns,
+        'domesticDomains': null,
+        'lookups': [
+          for (final lookup in lookups) {...lookup, 'domains': null},
+        ],
+      },
     }, needed);
     final assignments = catalog.data['assignments'];
     for (final source in catalog.sources) {

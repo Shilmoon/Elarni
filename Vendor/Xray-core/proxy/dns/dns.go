@@ -154,6 +154,21 @@ func fromHosts(client dns.Client, domain string) bool {
 	return ok && len(hosts.LookupHosts(domain)) != 0
 }
 
+// A forwarded wire message must not carry a second, unlisted question.
+func singleSystemQuestion(query []byte) bool {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(query)
+	if err != nil || header.Response || header.OpCode != 0 {
+		return false
+	}
+	q, err := parser.Question()
+	if err != nil || q.Class != dnsmessage.ClassINET {
+		return false
+	}
+	_, err = parser.Question()
+	return err == dnsmessage.ErrSectionDone
+}
+
 // parseQuery also returns the UDP payload size the query's OPT record announces, 0 without one.
 func parseQuery(b []byte) (id uint16, qType dnsmessage.Type, domain string, ednsSize uint16, ok bool) {
 	var parser dnsmessage.Parser
@@ -408,6 +423,61 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		return server, u, true
 	}
 
+	// forward sends b, a query for domain that the rules let through, on to its resolver: the
+	// scoped one its domain rules name, or the default upstream. forwardMu keeps the request loop
+	// and a query System DNS did not answer (systemOrForward) from writing to one at once.
+	var forwardMu sync.Mutex
+	forward := func(now context.Context, set *settings, b *buf.Buffer, domain string, id uint16, ednsSize uint16) error {
+		forwardMu.Lock()
+		defer forwardMu.Unlock()
+		if server, upstream, matched := scopedFor(now, set, domain); matched {
+			if upstream == nil {
+				b.Release()
+				return nil
+			}
+			limit := 0
+			if srcNetwork != net.Network_TCP && server.Network == net.Network_TCP {
+				limit = udpAnswerLimit(ednsSize)
+			}
+			q := scopedQuery{msg: b, domain: domain, id: id, limit: limit}
+			if !upstream.enqueue(q) {
+				if server, upstream, matched = scopedFor(now, set, domain); matched && upstream != nil {
+					if !upstream.enqueue(q) {
+						b.Release()
+					}
+				} else {
+					b.Release()
+				}
+			}
+			return nil
+		}
+		up, err := sent.of(now, set)
+		if err == nil {
+			err = up.writer.WriteMessage(b)
+		}
+		return err
+	}
+	// systemOrForward asks System DNS b, a query for a name listed for it, off the request loop
+	// (Elarni: app/dns/system.go). A usable answer is the reply; without one the query goes on
+	// as it would have without the step, with its own question and ID.
+	systemOrForward := func(lookup dns.SystemLookup, now context.Context, set *settings, b *buf.Buffer, domain string, id uint16, ednsSize uint16) {
+		if reply, ok := lookup.SystemExchange(ctx, domain, b.Bytes()); ok {
+			b.Release()
+			timer.Update()
+			if err := writeSystemReply(writer, reply, srcNetwork != net.Network_TCP, udpAnswerLimit(ednsSize)); err != nil {
+				errors.LogInfoInner(ctx, err, "failed to write the System DNS answer for ", domain)
+			}
+			return
+		}
+		if ctx.Err() != nil || now.Err() != nil {
+			b.Release()
+			return
+		}
+		if err := forward(now, set, b, domain, id, ednsSize); err != nil {
+			errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", domain)
+		}
+	}
+
 	request := func() error {
 		defer timer.SetTimeout(0)
 		for {
@@ -454,6 +524,15 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					return err
 				}
 			case RuleAction_Hijack:
+				// LookupIP can follow an alias or retry with a different resolver.
+				// Validate the original question before its scope can change.
+				if (qType == dnsmessage.TypeA || qType == dnsmessage.TypeAAAA) && !singleSystemQuestion(b.Bytes()) {
+					b.Release()
+					if err := h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeFormatError); err != nil {
+						return err
+					}
+					continue
+				}
 				b.Release()
 				if qType != dnsmessage.TypeA && qType != dnsmessage.TypeAAAA {
 					errors.LogError(ctx, "can only hijack A/AAAA records")
@@ -468,33 +547,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					go h.answerIPQuery(flow, now, id, qType, domain, inboundTag, asker, writer, timer, limit)
 				}
 			case RuleAction_Direct:
-				if server, upstream, matched := scopedFor(now, set, domain); matched {
-					if upstream == nil {
-						b.Release()
-						continue
-					}
-					limit := 0
-					if srcNetwork != net.Network_TCP && server.Network == net.Network_TCP {
-						limit = udpAnswerLimit(ednsSize)
-					}
-					q := scopedQuery{msg: b, domain: domain, id: id, limit: limit}
-					if !upstream.enqueue(q) {
-						if server, upstream, matched = scopedFor(now, set, domain); matched && upstream != nil {
-							if !upstream.enqueue(q) {
-								b.Release()
-							}
-						} else {
-							b.Release()
-						}
-					}
-				} else {
-					up, err := sent.of(now, set)
-					if err == nil {
-						err = up.writer.WriteMessage(b)
-					}
-					if err != nil {
-						return err
-					}
+				if lookup, ok := h.resolver(now).(dns.SystemLookup); ok && lookup.UsesSystemDNS(domain) && singleSystemQuestion(b.Bytes()) {
+					go systemOrForward(lookup, now, set, b, domain, id, ednsSize)
+					continue
+				}
+				if err := forward(now, set, b, domain, id, ednsSize); err != nil {
+					return err
 				}
 			default:
 				panic("unknown rule action")
@@ -522,6 +580,31 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	}
 
 	return nil
+}
+
+// writeSystemReply writes reply, the answer System DNS gave, to the asker (Elarni). A UDP asker
+// takes at most limit bytes: a longer answer goes as its header and question with the truncated
+// bit, which sends the asker to TCP, as a resolver over UDP does.
+func writeSystemReply(writer dns_proto.MessageWriter, reply []byte, udp bool, limit int) error {
+	if udp && len(reply) > limit {
+		truncated, ok := truncateUDPResponse(reply)
+		if !ok {
+			return errors.New("System DNS answer cannot be truncated")
+		}
+		return writer.WriteMessage(truncated)
+	}
+	if len(reply) > buf.Size {
+		if w, ok := writer.(interface{ WriteMultiMessage(buf.MultiBuffer) error }); ok {
+			return w.WriteMultiMessage(buf.MergeBytes(nil, reply))
+		}
+		return errors.New("DNS response message too large")
+	}
+	b := buf.New()
+	if _, err := b.Write(reply); err != nil {
+		b.Release()
+		return err
+	}
+	return writer.WriteMessage(b)
 }
 
 // Elarni: what is asked about a lookup that failed, see OnFailedLookup.

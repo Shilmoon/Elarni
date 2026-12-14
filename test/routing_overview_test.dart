@@ -61,17 +61,25 @@ Map<String, Object?> _rule(
 };
 
 Map<String, Object?> _res(
-  String role, String type, String address, {String? host, String? route, bool forced = false}
-) => {'role': role, 'type': type, 'address': address, 'host': host ?? address, 'route': route, 'forced': forced};
+  String type, String address, {
+  String? host, String? route, bool forced = false, String answers = 'all',
+  List<Map<String, Object?>> sites = const [], List<String> lists = const [],
+}) => {
+  'type': type, 'address': address, 'host': host ?? address, 'route': route, 'forced': forced,
+  'answers': answers, 'sites': sites, 'lists': lists,
+};
 
 Map<String, Object?> _overview({
   List<Map<String, Object?>> groups = const [], bool proxyFallback = true, String? networkNote,
-  List<Map<String, Object?>> resolvers = const [], Map<String, Object?>? second,
+  List<Map<String, Object?>> resolvers = const [], List<String>? system,
+  List<Map<String, Object?>> hosts = const [],
   bool fakeDns = false, List<Map<String, Object?>>? overlaps = const [],
 }) => {
   'schemaVersion': 1, 'groups': groups, 'managed': const [], 'proxyFallback': proxyFallback,
   'domainStrategy': 'IPIfNonMatch', 'networkNote': networkNote, 'overlaps': overlaps,
-  'dns': {'resolvers': resolvers, 'second': second, 'hosts': const [], 'fakeDns': fakeDns},
+  'dns': {
+    'resolvers': resolvers, 'system': system == null ? null : {'names': system}, 'hosts': hosts, 'fakeDns': fakeDns,
+  },
 };
 
 Map<String, Object?> _check({
@@ -117,6 +125,7 @@ void main() {
     Duration checkSettle = Duration.zero,
     bool settle = true,
     bool desktopCore = true,
+    bool linux = false,
     bool serverCarriesUdp = true,
     bool serverRouting = false,
     double textScale = 1,
@@ -155,6 +164,7 @@ void main() {
               checkSettle: checkSettle,
               settings: settings,
               desktopCore: desktopCore,
+              linux: linux,
               profiles: profiles ?? [_profile()],
               assignedId: assignedId,
               subscriptionName: subscriptionName,
@@ -343,7 +353,7 @@ void main() {
     Future<void> show(Map<String, Object?> response, {String tag = 'dns', bool udp = true}) async {
       final seenUdp = <bool>[];
       await pump(
-        tester, serverCarriesUdp: udp,
+        tester, serverCarriesUdp: udp, linux: true,
         profiles: [_profile(json: jsonEncode({'Name': tag}))],
         explainHandler: (op, p) {
           if (op != 'routingOverview') return null;
@@ -367,25 +377,24 @@ void main() {
     // the rules, and here no rule takes 8.8.4.4 and the rest goes direct.
     await show(_overview(
       proxyFallback: false, networkNote: 'IPIfNonMatch',
-      resolvers: [_res('remote', 'DoU', '1.1.1.1', route: 'proxy', forced: true), _res('domestic', 'DoU', '8.8.4.4', route: 'direct')],
-      second: {'answers': 'fallback', 'sites': const [], 'lists': const []},
+      resolvers: [_res('DoU', '1.1.1.1', route: 'proxy', forced: true), _res('DoU', '8.8.4.4', route: 'direct')],
     ), tag: 'udp-both');
     expect(find.text('1.1.1.1 · UDP'), findsOneWidget);
     expect((route(0), route(1)), ('proxy', 'direct'));
     // An HTTP server carries no UDP: the first follows the rules too.
     await show(_overview(
       proxyFallback: false, networkNote: 'IPIfNonMatch',
-      resolvers: [_res('remote', 'DoU', '1.1.1.1', route: 'direct')],
+      resolvers: [_res('DoU', '1.1.1.1', route: 'direct')],
     ), tag: 'http-no-udp', udp: false);
     expect(route(0), 'direct');
     // A resolver named by its host is reached through the server.
     await show(_overview(
       proxyFallback: false, networkNote: 'IPIfNonMatch',
       resolvers: [
-        _res('remote', 'DoH', 'https://dns.google/dns-query', host: 'dns.google', route: 'proxy', forced: true),
-        _res('domestic', 'DoH', 'https://77.88.8.8/dns-query', host: '77.88.8.8', route: 'direct'),
+        _res('DoH', 'https://dns.google/dns-query', host: 'dns.google', route: 'proxy', forced: true),
+        _res('DoH', 'https://77.88.8.8/dns-query', host: '77.88.8.8', route: 'direct',
+            answers: 'sites', sites: [_rule('domain:ru', kind: 'tld', label: 'ru')]),
       ],
-      second: {'answers': 'sites', 'sites': [_rule('domain:ru', kind: 'tld', label: 'ru')], 'lists': const []},
     ), tag: 'doh-sites');
     expect(find.text('dns.google · DoH'), findsOneWidget);
     expect((route(0), route(1)), ('proxy', 'direct'));
@@ -398,8 +407,7 @@ void main() {
     // A site list set but empty leaves the second no site at all.
     await show(_overview(
       proxyFallback: false, networkNote: 'IPIfNonMatch',
-      resolvers: [_res('remote', 'DoU', '1.1.1.1', route: 'proxy', forced: true), _res('domestic', 'DoU', '77.88.8.8', route: 'direct')],
-      second: {'answers': 'none', 'sites': const [], 'lists': const []},
+      resolvers: [_res('DoU', '1.1.1.1', route: 'proxy', forced: true), _res('DoU', '77.88.8.8', route: 'direct', answers: 'none')],
     ), tag: 'empty-second');
     expect(
       find.text('Used for no site: its site list is empty'),
@@ -409,6 +417,51 @@ void main() {
       find.text('Used when the first fails or takes over 2 s'),
       findsNothing,
     );
+    // Ordered resolvers: a scoped one first, then the ones every other name
+    // goes to in turn; System DNS before them all; "*." fixed addresses.
+    await show(_overview(
+      proxyFallback: false, networkNote: 'IPIfNonMatch',
+      system: ['*.corp.lan', 'nas.home.arpa'],
+      hosts: [
+        {'name': '*.internal.lan', 'address': '192.0.2.11', 'wildcard': true},
+        {'name': 'db.internal.lan', 'address': '192.0.2.10', 'wildcard': false},
+      ],
+      resolvers: [
+        _res('DoU', '198.51.100.53', route: 'direct', answers: 'sites',
+            sites: [_rule('domain:corp.example', kind: 'site', label: 'corp.example')],
+            lists: ['https://lists.example/corp.txt']),
+        _res('DoU', '1.1.1.1', route: 'proxy', forced: true),
+        _res('DoU', '8.8.8.8', route: 'proxy'),
+        _res('DoU', '9.9.9.9', route: 'proxy'),
+      ],
+    ), tag: 'ordered');
+    Finder caption(int index, String text) => find.descendant(
+      of: find.byKey(Key('routing-dns-caption-$index')),
+      matching: find.text(text),
+      matchRoot: true,
+    );
+    expect(find.byKey(const Key('routing-dns-caption-1')), findsNothing);
+    expect(caption(2, 'Used when the first fails or takes over 2 s'), findsOneWidget);
+    expect(caption(3, 'Used when the ones before fail or take over 2 s'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-dns-caption-0')),
+        matching: find.textContaining('For '),
+        matchRoot: true,
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing-dns-system')),
+        matching: find.text('*.corp.lan, nas.home.arpa'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Only these domains · DNS goes directly to your network'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('routing-dns-hosts')));
+    await tester.pumpAndSettle();
+    expect(find.text('*.internal.lan'), findsOneWidget);
     expect(
       find.descendant(
         of: find.byKey(const Key('routing-dns-fake')),
@@ -423,6 +476,44 @@ void main() {
       groups: [{'action': 'direct', 'rules': [_rule('domain:ru', kind: 'tld', label: 'ru')]}],
     ), tag: 'sites-only');
     expect(find.byKey(const Key('routing-network-matching')), findsNothing);
+  });
+
+  testWidgets('Windows VPN keeps scoped domains on profile resolvers', (tester) async {
+    await pump(tester, settings: const TunnelSettings(xrayTunEnabled: true),
+      explainHandler: (op, payload) => op == 'routingOverview'
+          ? _overview(resolvers: [_res('DoU', '127.0.0.1')], system: ['*.internal.lan'])
+          : null);
+    expect(find.textContaining('On Windows, System DNS is available only in local proxy mode.'), findsOneWidget);
+    expect(find.text('Only these domains · DNS goes directly to your network'), findsNothing);
+  });
+
+  testWidgets('macOS Strict skips System DNS in the summary and site check', (tester) async {
+    await pump(
+      tester,
+      desktopCore: false,
+      settings: const TunnelSettings(includeAllNetworks: true),
+      explainHandler: (operation, payload) async {
+        if (operation == 'routingOverview') {
+          return _overview(
+            resolvers: [_res('DoU', '192.0.2.53')],
+            system: ['*.internal.lan'],
+          );
+        }
+        if (operation == 'routingCheck') {
+          return _check(target: {'name': 'db.internal.lan'}, action: 'proxy')
+            ..['dns'] = {
+              'system': '*.internal.lan', 'fake': false, 'resolvers': [0], 'uncertain': false,
+            };
+        }
+        return null;
+      },
+    );
+    expect(find.text('*.internal.lan'), findsOneWidget);
+    expect(find.text(l10n.dnsSystemStrict), findsOneWidget);
+    expect(find.text(l10n.dnsSystemOnly), findsNothing);
+    await tester.enterText(find.byKey(const Key('routing-check')), 'db.internal.lan');
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.checkDnsResolvers('192.0.2.53')), findsOneWidget);
   });
 
   testWidgets('country codes name their country, other lists their code', (

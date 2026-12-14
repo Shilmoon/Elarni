@@ -29,6 +29,21 @@
 #define MAX_DNS_HOSTS 4096
 
 /**
+ * The version of `DnsLookups` this reader understands; another is refused, not guessed at.
+ */
+#define DNS_LOOKUPS_VERSION 1
+
+/**
+ * The most resolvers a profile lists, as the compiler takes them.
+ */
+#define MAX_DNS_LOOKUPS 4
+
+/**
+ * The most names the network's resolver is asked for first.
+ */
+#define MAX_SYSTEM_DNS_NAMES 1024
+
+/**
  * Owns nothing yet: every request is independent.
  */
 typedef struct ElarniHandle ElarniHandle;

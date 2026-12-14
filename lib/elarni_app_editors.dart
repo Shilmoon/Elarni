@@ -2409,6 +2409,10 @@ extension _HomeEditors on _ElarniHomeState {
     draft: editing.draft,
     serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
     customDns: editing.customDns,
+    // macOS's kill switch is Include all networks: no lookup reaches the
+    // network's own resolver.
+    systemDnsUnavailable: !widget.desktopCore && _settings.includeAllNetworks,
+    windowsVpn: widget.windows && _settings.xrayTunEnabled,
     onSave: (content) => switch (editing.id) {
       _ when editing.customDns => _saveCustomDns(content),
       final id? => _runRouting(

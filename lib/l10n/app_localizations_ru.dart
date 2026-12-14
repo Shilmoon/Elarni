@@ -4125,9 +4125,6 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
-  String get serverName => 'Название';
-
-  @override
   String get diagnosticsSection => 'Диагностика';
 
   @override
@@ -4954,7 +4951,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get dnsOnlySomeSitesHelp =>
-      'Вкл.: он отвечает только для этих сайтов, остальные — первый. Выкл.: он опрашивается, если первый не ответил или отвечает дольше 2 с.';
+      'Вкл.: он отвечает только для этих сайтов и своих DNS-списков, и следующие для них не опрашиваются. Выкл.: он опрашивается для всех остальных сайтов по очереди.';
 
   @override
   String get dnsAddSiteHint => 'Добавьте сайт или список…';
@@ -5097,6 +5094,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get serverFormAdvanced => 'Дополнительно';
 
   @override
+  String get serverName => 'Название';
+
+  @override
   String get serverProtocol => 'Протокол';
 
   @override
@@ -5169,4 +5169,118 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get serverConfigInvalid =>
       'Введите одну ссылку на сервер или одну конфигурацию Xray с одним сервером. Ссылку на подписку добавьте через «Ввести адрес подписки».';
+
+  @override
+  String get routingDnsLater =>
+      'Если предыдущие не ответили или отвечают дольше 2 с';
+
+  @override
+  String get dnsAskedForOthers => 'Опрашивается для всех остальных сайтов';
+
+  @override
+  String dnsResolverNumber(int number) {
+    return 'Резолвер $number';
+  }
+
+  @override
+  String get dnsMoveUp => 'Выше';
+
+  @override
+  String get dnsMoveDown => 'Ниже';
+
+  @override
+  String get dnsKeepOneGeneral =>
+      'Нужен резолвер для всех остальных сайтов: добавьте другой, прежде чем удалить этот или оставить ему только некоторые сайты.';
+
+  @override
+  String get dnsMoveListsFirst =>
+      'Сначала передайте его DNS-списки другому резолверу или удалите их в разделе «Дополнительно».';
+
+  @override
+  String get dnsRemoveResolver => 'Удалить резолвер';
+
+  @override
+  String dnsListAnsweredBy(int number) {
+    return 'Отвечает резолвер $number';
+  }
+
+  @override
+  String get dnsListOnlyHere =>
+      'Отвечает этот резолвер: у других нет своих сайтов';
+
+  @override
+  String get dnsListMove => 'Выберите резолвер для этого списка';
+
+  @override
+  String dnsNameInvalid(String name) {
+    return '«$name» — не имя сайта: укажите имя вроде nas.home.arpa или *.internal.lan.';
+  }
+
+  @override
+  String get dnsSystemTitle => 'Системный DNS';
+
+  @override
+  String get dnsSystemRemove => 'Убрать системный DNS';
+
+  @override
+  String get dnsSystemOnly =>
+      'Только эти домены · DNS идёт напрямую в вашу сеть';
+
+  @override
+  String get dnsSystemFallback =>
+      'Если сеть не ответит, имя может увидеть следующий резолвер.';
+
+  @override
+  String get dnsSystemWindowsVpn =>
+      'В Windows системный DNS доступен только в режиме локального прокси. В режиме VPN запросы для этих имён обрабатывают серверы ниже. Список сохраняется.';
+
+  @override
+  String get dnsSystemStrict =>
+      'Kill switch не пускает запросы в вашу сеть: пока он включён, эти имена спрашиваются у резолверов ниже. Список сохраняется.';
+
+  @override
+  String get dnsSystemAddHint => 'Добавьте имя, например *.internal.lan';
+
+  @override
+  String get dnsSystemNeedsName => 'Для системного DNS нужно хотя бы одно имя.';
+
+  @override
+  String dnsSystemTooMany(int count) {
+    return 'Для системного DNS — не больше $count имён.';
+  }
+
+  @override
+  String get dnsAddResolver => 'Резолвер';
+
+  @override
+  String get dnsAddLookup => 'Добавить запрос';
+
+  @override
+  String get dnsListsNeedSites =>
+      'DNS-списки использует только резолвер, который отвечает для некоторых сайтов.';
+
+  @override
+  String get dnsHostNameHint => 'example.com или *.internal.lan';
+
+  @override
+  String checkDnsFixed(String address, String name) {
+    return 'DNS: $address из постоянного адреса $name, без запроса.';
+  }
+
+  @override
+  String checkDnsSystem(String name, String resolvers) {
+    return 'DNS: сначала ваша сеть ($name), затем $resolvers.';
+  }
+
+  @override
+  String checkDnsResolvers(String resolvers) {
+    return 'DNS: $resolvers.';
+  }
+
+  @override
+  String get checkDnsFake => 'Приложения сначала получают адрес Fake DNS.';
+
+  @override
+  String get checkDnsUncertain =>
+      'Ещё не прочитанный список может это изменить.';
 }

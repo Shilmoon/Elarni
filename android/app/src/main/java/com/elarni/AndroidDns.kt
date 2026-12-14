@@ -11,17 +11,31 @@ import java.net.InetAddress
  *  lookups in plain text when Android sends them over TLS (or protected sockets leave over another network). */
 internal fun androidResolverServers(bootstrap: InetAddress, useDefault: Boolean, network: List<InetAddress>,
     privateDns: Boolean = false, identified: Boolean = true): String {
-    val networkServers = network.asSequence().filter { identified && !privateDns }
+    val networkServers = networkServers(network, privateDns, identified)
+    val fallback = requireNotNull(numericHost(bootstrap))
+    val ordered = if (useDefault) networkServers + fallback else listOf(fallback) + networkServers
+    return ordered.distinct().joinToString(",", transform = ::endpoint)
+}
+
+/** The servers System DNS asks (the core's SetSystemDNS): the physical network's own, up to three, and never the bootstrap
+ *  server, which knows none of the names only the network knows. None with Private DNS on ([privateDns]): Android sends the
+ *  network's lookups over TLS, and these would go in plain text. None when the physical network is not reliably identified
+ *  ([identified]): its servers may be another network's. Without servers the names listed for System DNS go to the profile's
+ *  resolvers, as every other name does. */
+internal fun androidSystemServers(network: List<InetAddress>, privateDns: Boolean = false, identified: Boolean = true): String =
+    networkServers(network, privateDns, identified).joinToString(",", transform = ::endpoint)
+
+/** Up to three of the physical network's usable [network] servers, in numeric text; none with Private DNS or unidentified. */
+private fun networkServers(network: List<InetAddress>, privateDns: Boolean, identified: Boolean): List<String> =
+    network.asSequence().filter { identified && !privateDns }
         .filterNot { it.isAnyLocalAddress || it.isLoopbackAddress || it.isMulticastAddress }
         .filterNot { it is Inet6Address && it.isLinkLocalAddress && it.scopeId == 0 }
         .mapNotNull(::numericHost)
         .distinct()
         .take(3)
         .toList()
-    val fallback = requireNotNull(numericHost(bootstrap))
-    val ordered = if (useDefault) networkServers + fallback else listOf(fallback) + networkServers
-    return ordered.distinct().joinToString(",") { if (':' in it) "[$it]:53" else "$it:53" }
-}
+
+private fun endpoint(host: String) = if (':' in host) "[$host]:53" else "$host:53"
 
 /** [address] in text the core parses: a scoped IPv6 address names its interface by number ("fe80::1%3"), as Go may not
  *  find an interface by the name Android writes. */
@@ -51,11 +65,14 @@ internal class ResolverState<N>(
     private val readLink: (N) -> ResolverLink?,
     private val apply: (String) -> Unit,
     private val clear: () -> Unit,
+    /** Gives System DNS the network's own servers ([androidSystemServers]), "" for none; [clear] removes them too. */
+    private val applySystem: (String) -> Unit = {},
 ) {
     private val resolverLock = Any()
     private var installed = false
     private var network: N? = null
     private var servers: String? = null
+    private var systemServers: String? = null
     private var bootstrap: InetAddress? = null
     private var useDefault = true
     /** The strict Private DNS provider of the identified physical network the installed resolver follows, which apps ask
@@ -76,6 +93,7 @@ internal class ResolverState<N>(
             installed = false
             network = null
             servers = null
+            systemServers = null
             bootstrap = null
             useDefault = true
             privateDnsHost = null
@@ -114,6 +132,8 @@ internal class ResolverState<N>(
         val nextHost = link?.takeIf { it.privateDnsActive }?.privateDnsServer
         val nextServers = androidResolverServers(bootstrap, useDefault,
             link?.dnsServers.orEmpty(), privateDns = link?.privateDnsActive == true, identified = identified)
+        // First, and apart: System DNS never keeps asking a network that was left, whatever the core says to the list below.
+        reapplySystem(target != network, androidSystemServers(link?.dnsServers.orEmpty(), privateDns = link?.privateDnsActive == true, identified = identified))
         if (target == network && nextServers == servers) {
             privateDnsHost = nextHost
             this.bootstrap = bootstrap
@@ -127,6 +147,12 @@ internal class ResolverState<N>(
         network = target
         servers = nextServers
         return true
+    }
+
+    /** Gives System DNS [next] when it changed; a list the core refuses leaves System DNS without servers. */
+    private fun reapplySystem(moved: Boolean, next: String) {
+        if (next == systemServers && (!moved || next.isEmpty())) return
+        systemServers = runCatching { applySystem(next); next }.getOrElse { runCatching { applySystem("") }; "" }
     }
 }
 

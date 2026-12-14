@@ -2268,12 +2268,23 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
         with(json!({"DnsHosts": {"REGEXP:[": "192.0.2.1"}})),
         with(json!({"DnsHosts": {"GeoSite:cn": "192.0.2.1"}})),
         with(json!({"DirectSites": ["domain:example.cn"]})),
+        // Ordered lookups: no downloaded DNS list or geodata site in a resolver either.
+        with(json!({"DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "192.0.2.53"},
+            {"Type": "DoU", "IP": "192.0.2.54", "Domains": [], "Lists": ["corp"]}]}})),
+        with(json!({"DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "192.0.2.53"},
+            {"Type": "DoU", "IP": "192.0.2.54", "Domains": ["geosite:cn"]}]}})),
         json!(["RemoteDNSIP"]),
     ] {
         let (status, response) = check(invalid.clone());
         assert_eq!(status, ELARNI_STATUS_PARSE_ERROR, "{invalid}");
         assert_eq!(response.unwrap()["code"], "invalidDns", "{invalid}");
     }
+    // Ordered lookups pass, as the routing editor's DNS tab writes them.
+    let lookups = with(json!({"DnsLookups": {"Version": 1, "Resolvers": [
+        {"Type": "DoU", "IP": "192.0.2.54", "Domains": ["full:nas.example"]},
+        {"Type": "DoU", "IP": "192.0.2.53"}, {"Type": "DoU", "IP": "192.0.2.55"}],
+        "SystemDomains": ["*.internal.lan"]}}));
+    assert_eq!(check(lookups.clone()).0, ELARNI_STATUS_OK, "{lookups}");
     // Fixed names that are patterns still pass when the tunnel reads them.
     let patterns = with(
         json!({"DnsHosts": {"domain:nas.home": "192.0.2.10", "regexp:^nas[0-9]+\\.home$": "192.0.2.11"}}),

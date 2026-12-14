@@ -477,8 +477,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (routeId == null) assignments.remove(sourceId) else assignments.put(sourceId, routeId)
         if (byUser) source.put("manualRouting", true)
     }
-    fun importRouting(content: String, provider: String? = null, update: String? = null, forceNew: Boolean = false): String? {
-        val parsed = Native.domain("decodeRouting", obj("content" to content)).getJSONObject("import")
+    /** [own] is the user's own profile (an editor's save, a copy, a backup): its System DNS names stay. An import or a
+     *  provider's profile cannot turn System DNS on: the decoder drops them. */
+    fun importRouting(content: String, provider: String? = null, update: String? = null, forceNew: Boolean = false, own: Boolean = false): String? {
+        val parsed = Native.domain("decodeRouting", obj("content" to content, "keepSystemDns" to (own && provider == null))).getJSONObject("import")
         val target = provider ?: nodes.firstOrNull { it.string("id") == selected }?.let { sourceFor(selected).string("id") }
         if (parsed.string("action") == "off") {
             if (target == null) throw AppFailure("no_selection")
@@ -818,7 +820,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             value.put("nodes", JSONArray(values.take(shown))).put("hiddenNodes", JSONArray(values.drop(shown)))
         }
         backup.objects("routes").forEach { raw ->
-            val id = importRouting(raw.getJSONObject("profile").toString(), forceNew = true) ?: throw AppFailure("invalid_backup")
+            val id = importRouting(raw.getJSONObject("profile").toString(), forceNew = true, own = true) ?: throw AppFailure("invalid_backup")
             routeIDs[raw.getString("id")] = id
             route(id).put("enabled", raw.optBoolean("enabled")).put("edited", raw.optBoolean("edited"))
             if (raw.has("providerProfile")) route(id).put("original", Native.domain("decodeRouting", obj("content" to raw.getJSONObject("providerProfile").toString())).getJSONObject("import").getJSONObject("profile"))

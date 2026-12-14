@@ -1423,6 +1423,62 @@ void main() {
     expect(catalog.replacedSelection(removed), isFalse);
   });
 
+  // A resolver's own sites only choose who answers a name, as the domestic
+  // resolver's do: a file that lacks their lists is read as empty ones.
+  test('resolver sites are skipped geodata, as domestic DNS domains', () {
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => throw StateError(operation),
+    );
+    final names = DesktopAutomation.geodataNames(catalog, {
+      'id': 'r',
+      'routeModel': {
+        'rules': [
+          {'action': 'proxy', 'domains': ['geosite:youtube'], 'ips': <String>[]},
+        ],
+        'dnsPolicy': {
+          'remote': {'address': '1.1.1.1'},
+          'domestic': {'address': '8.8.8.8'},
+          'lookups': [
+            {'address': '1.1.1.1'},
+            {'address': '8.8.8.8', 'domains': ['geosite:category-ru']},
+          ],
+        },
+      },
+    });
+    expect(names.needed, {'geosite:youtube'});
+    expect(names.skipped, {'geosite:category-ru'});
+  });
+
+  // Only the user turns System DNS on: their own save of a profile keeps its
+  // names; an import or a provider's profile has the decoder drop them.
+  test('only the user\'s own save keeps System DNS names', () {
+    final kept = <bool>[];
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => switch (operation) {
+        'decodeRouting' => () {
+          kept.add(payload['keepSystemDns'] == true);
+          return {
+            'import': {
+              'action': 'add',
+              'profile': jsonDecode(payload['content']! as String),
+            },
+          };
+        }(),
+        'mergeManagedRouting' => {'routeModel': <String, Object?>{}},
+        _ => throw StateError(operation),
+      },
+    );
+    final id = catalog.importRouting(jsonEncode({'Name': 'Mine'}))!;
+    catalog.importRouting(jsonEncode({'Name': 'Mine'}), update: id);
+    catalog.putSource({'id': 'feed', 'name': 'Feed', 'nodes': <Object?>[]});
+    catalog.importRouting(jsonEncode({'Name': 'Theirs'}), provider: 'feed');
+    expect(kept, [false, true, false]);
+  });
+
   // The core lists the provider's routing links, the header's first and links
   // addressed to Elarni over other clients' (3x-ui #5999). As on every
   // platform, only the last one Elarni accepts applies (N-4).

@@ -450,10 +450,11 @@ Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?>
     }
   }
   final directHasList = strs('DirectIp').contains('geoip:direct');
-  Map<String, Object?>? resolver(String role, bool first) {
-    final type = '${p['${role}DNSType'] ?? ''}'.toLowerCase() == 'dou' ? 'DoU' : 'DoH';
-    final ip = '${p['${role}DNSIP'] ?? p['${role}DNSIp'] ?? p['${role}Dns'] ?? ''}'.trim();
-    final addr = type == 'DoH' ? '${p['${role}DNSDomain'] ?? ''}'.trim() : ip;
+  // A resolver's view, as routing_explain.rs words it.
+  Map<String, Object?>? view(String rawType, String url, String ip, bool first, String answers,
+      List<Map<String, Object?>> sites, List<String> lists) {
+    final type = rawType.toLowerCase() == 'dou' ? 'DoU' : 'DoH';
+    final addr = type == 'DoH' ? url : ip;
     if (addr.isEmpty && ip.isEmpty) return null;
     final host = type == 'DoH' ? (Uri.tryParse(addr)?.host ?? addr) : ip;
     final forced = first && type == 'DoU' && udp;
@@ -462,19 +463,48 @@ Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?>
         : (host == '77.88.8.8' || ip == '77.88.8.8') && directHasList && hasNets
         ? 'direct'
         : fallback ? 'proxy' : 'direct';
-    return {'role': role.toLowerCase(), 'type': type, 'address': addr.isEmpty ? ip : addr, 'host': host.isEmpty ? ip : host, 'route': route, 'forced': forced};
+    return {
+      'type': type, 'address': addr.isEmpty ? ip : addr, 'host': host.isEmpty ? ip : host, 'route': route,
+      'forced': forced, 'answers': answers, 'sites': sites, 'lists': lists,
+    };
   }
-  final resolvers = [
-    if (resolver('Remote', true) case final r?) r,
-    if (resolver('Domestic', false) case final d?) d,
-  ];
-  final explicitDns = p['DomesticDNSDomains'] is List;
-  final dnsSites = explicitDns ? [for (final s in strs('DomesticDNSDomains')) siteView(s)] : <Map<String, Object?>>[];
-  final secondAnswers = dnsSites.isNotEmpty || dnsLists.isNotEmpty ? 'sites' : explicitDns ? 'none' : 'fallback';
+  final resolvers = <Map<String, Object?>>[];
+  Map<String, Object?>? system;
+  if (p['DnsLookups'] case {'Resolvers': final List rows} && final Map lookups) {
+    final ids = <String, String>{
+      if (p['ManagedSources'] case final List sources)
+        for (final s in sources)
+          if (s case {'id': final String id, 'url': final String url, 'destination': 'dns'}) id: url.trim(),
+    };
+    for (final (index, row) in rows.whereType<Map>().indexed) {
+      final domains = row['Domains'] is List ? [for (final d in row['Domains'] as List) '$d'] : null;
+      final named = [for (final id in (row['Lists'] as List? ?? const [])) ?ids['$id']];
+      if (view('${row['Type'] ?? ''}', '${row['Url'] ?? ''}'.trim(), '${row['IP'] ?? ''}'.trim(), index == 0,
+          domains == null ? 'all' : domains.isEmpty && named.isEmpty ? 'none' : 'sites',
+          [for (final d in domains ?? const <String>[]) siteView(d)], named) case final v?) {
+        resolvers.add(v);
+      }
+    }
+    if (lookups['SystemDomains'] case final List names) system = {'names': [for (final n in names) '$n']};
+  } else {
+    String ip(String role) => '${p['${role}DNSIP'] ?? p['${role}DNSIp'] ?? p['${role}Dns'] ?? ''}'.trim();
+    final explicitDns = p['DomesticDNSDomains'] is List;
+    final dnsSites = explicitDns ? [for (final s in strs('DomesticDNSDomains')) siteView(s)] : <Map<String, Object?>>[];
+    final secondAnswers = dnsSites.isNotEmpty || dnsLists.isNotEmpty ? 'sites' : explicitDns ? 'none' : 'all';
+    if (view('${p['RemoteDNSType'] ?? ''}', '${p['RemoteDNSDomain'] ?? ''}'.trim(), ip('Remote'), true, 'all',
+        const [], const []) case final r?) {
+      resolvers.add(r);
+    }
+    if (view('${p['DomesticDNSType'] ?? ''}', '${p['DomesticDNSDomain'] ?? ''}'.trim(), ip('Domestic'), false,
+        secondAnswers, dnsSites, secondAnswers == 'sites' ? dnsLists : const []) case final d?) {
+      resolvers.add(d);
+    }
+  }
   final hosts = <Map<String, Object?>>[
     if (p['DnsHosts'] case final Map h)
       for (final k in h.keys.map((e) => '$e').toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase())))
-        if (k.trim().isNotEmpty && '${h[k]}'.trim().isNotEmpty) {'name': k.trim().toLowerCase(), 'address': '${h[k]}'.trim()},
+        if (k.trim().isNotEmpty && '${h[k]}'.trim().isNotEmpty)
+          {'name': k.trim().toLowerCase(), 'address': '${h[k]}'.trim(), 'wildcard': k.trim().startsWith('*.')},
   ];
   final overlaps = !hasSites && !hasNets
       ? null
@@ -495,7 +525,7 @@ Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?>
     'domainStrategy': strategy, 'networkNote': hasIps ? strategy : null, 'overlaps': overlaps,
     'dns': {
       'resolvers': resolvers,
-      'second': resolvers.length >= 2 ? {'answers': secondAnswers, 'sites': dnsSites, 'lists': dnsLists} : null,
+      'system': system,
       'hosts': hosts,
       'fakeDns': p['FakeDNS'] == true || p['FakeDNS'] == 'true' || p['FakeDns'] == true || p['FakeDns'] == 'true',
     },

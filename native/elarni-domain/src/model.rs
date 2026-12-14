@@ -218,6 +218,10 @@ pub struct RuntimeOptions {
     /// boundary every platform hands a config over (8 MiB, 1024 outbounds).
     #[serde(default)]
     pub failover_budget: Option<FailoverBudget>,
+    /// The network's own resolver cannot be asked from here (the Apple kill switch's Strict level,
+    /// Include all networks): a profile's System DNS names go to its resolvers like any other.
+    #[serde(default)]
+    pub system_dns_unavailable: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -246,6 +250,7 @@ impl Default for RuntimeOptions {
             failover_servers: Vec::new(),
             failover_candidates: Vec::new(),
             failover_budget: None,
+            system_dns_unavailable: false,
         }
     }
 }
@@ -404,6 +409,54 @@ pub struct DnsPolicy {
     // these explicit domains, with remote as the default for everything else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domestic_domains: Option<Vec<String>>,
+    /// The resolvers in the order they are asked, of a profile that lists them (`DnsLookups`);
+    /// they replace remote, domestic and domestic_domains, which then only hold the first two.
+    /// Empty for a profile that names a remote and a domestic resolver.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lookups: Vec<DnsLookup>,
+    /// The names (exact, or "*." and a suffix) the network's own resolver is asked for first,
+    /// canonical (crate::dns_names). Empty when it is asked for none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_domains: Vec<String>,
+}
+
+/// A resolver of an ordered list: asked for every name in turn (`domains` None), or only for
+/// its own sites (`domains` Some, also empty), which no later resolver is asked for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsLookup {
+    pub address: String,
+    #[serde(default)]
+    pub bootstrap_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+    /// The downloaded DNS lists (ManagedSources ids) whose sites it answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<String>,
+}
+
+impl DnsPolicy {
+    /// The resolvers in the order they are asked, each with its sites: the listed ones, else
+    /// remote (all names) and domestic (its sites, else all names after remote).
+    pub fn ordered(&self) -> Vec<DnsLookup> {
+        if !self.lookups.is_empty() {
+            return self.lookups.clone();
+        }
+        vec![
+            DnsLookup {
+                address: self.remote.address.clone(),
+                bootstrap_ips: self.remote.bootstrap_ips.clone(),
+                domains: None,
+                lists: Vec::new(),
+            },
+            DnsLookup {
+                address: self.domestic.address.clone(),
+                bootstrap_ips: self.domestic.bootstrap_ips.clone(),
+                domains: self.domestic_domains.clone(),
+                lists: Vec::new(),
+            },
+        ]
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

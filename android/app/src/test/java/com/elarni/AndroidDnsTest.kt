@@ -265,4 +265,75 @@ class AndroidDnsTest {
         assertEquals("dot.test", state.privateDnsHost)
         assertEquals("192.0.2.9:53", applied.last())
     }
+
+    // System DNS asks the physical network's own servers only: never the bootstrap server, which knows no name only the
+    // network knows, and none with Private DNS on or without an identified network (Elarni: System DNS).
+    @Test fun systemDnsAsksTheNetworksOwnServersOnly() {
+        assertEquals("192.0.2.1:53,192.0.2.2:53,192.0.2.3:53",
+            androidSystemServers(listOf(InetAddress.getLoopbackAddress(), address(1), address(1), address(2), address(3), address(4))))
+        assertEquals("", androidSystemServers(emptyList()))
+        assertEquals("", androidSystemServers(listOf(address(1)), privateDns = true))
+        assertEquals("", androidSystemServers(listOf(address(1)), identified = false))
+    }
+
+    @Test fun systemDnsFollowsTheNetworkAndEndsWithTheResolver() {
+        var active: Long? = 1L
+        val links = mutableMapOf(
+            1L to ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null),
+            2L to ResolverLink(listOf(address(2)), privateDnsActive = true, privateDnsServer = "dot.test"),
+            3L to ResolverLink(listOf(address(3)), privateDnsActive = false, privateDnsServer = null),
+        )
+        val system = mutableListOf<String>()
+        val state = ResolverState(currentNetwork = { active }, readLink = { links[it] }, apply = {}, clear = {}, applySystem = system::add)
+        state.install(address(9), useDefault = true)
+        assertEquals(listOf("192.0.2.1:53"), system)
+        // The same network again: nothing to give.
+        state.update()
+        assertEquals(1, system.size)
+        // Private DNS: no servers.
+        active = 2L
+        state.networkChanged()
+        assertEquals(listOf("192.0.2.1:53", ""), system)
+        active = 3L
+        state.networkChanged()
+        assertEquals("192.0.2.3:53", system.last())
+        // Offline: no servers.
+        active = null
+        state.networkChanged()
+        assertEquals("", system.last())
+        state.reset()
+        active = 1L
+        state.networkChanged()
+        assertEquals("After the reset nothing is given", 4, system.size)
+    }
+
+    @Test fun changingNetworksReplacesSystemDnsEvenAtTheSameAddress() {
+        var active = 1L
+        val system = mutableListOf<String>()
+        val state = ResolverState(currentNetwork = { active }, readLink = { ResolverLink(listOf(address(1)), false, null) },
+            apply = {}, clear = {}, applySystem = system::add)
+        state.install(address(9), useDefault = true)
+        active = 2L
+        state.networkChanged()
+        assertEquals(listOf("192.0.2.1:53", "192.0.2.1:53"), system)
+    }
+
+    // A list the core refuses for System DNS leaves it without servers rather than with the network that was left, and the
+    // core's own resolver still gets its list.
+    @Test fun aRefusedSystemDnsListLeavesItWithoutServers() {
+        var active: Long? = 1L
+        val links = mapOf(
+            1L to ResolverLink(listOf(address(1)), privateDnsActive = false, privateDnsServer = null),
+            2L to ResolverLink(listOf(address(2)), privateDnsActive = false, privateDnsServer = null),
+        )
+        val system = mutableListOf<String>()
+        val applied = mutableListOf<String>()
+        val state = ResolverState(currentNetwork = { active }, readLink = { links[it] }, apply = applied::add, clear = {},
+            applySystem = { servers -> if (servers == "192.0.2.2:53") error("refused"); system.add(servers) })
+        state.install(address(9), useDefault = true)
+        active = 2L
+        state.networkChanged()
+        assertEquals(listOf("192.0.2.1:53", ""), system)
+        assertEquals("192.0.2.2:53,192.0.2.9:53", applied.last())
+    }
 }

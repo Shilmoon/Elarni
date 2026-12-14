@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	libdns "github.com/xtls/libxray/dns"
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
@@ -1126,6 +1127,13 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	plain := dns.throughResolved
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: linuxResolverDial(network.Mark, func() bool { return plain })}
 	xnet.DefaultResolver = net.DefaultResolver
+	// Ask only the current uplink. The bootstrap resolver's stub fallback
+	// would send a scoped lookup back into the tunnel.
+	scoped := &uplinkLookups{
+		directScopes: linuxDirectScopes, now: time.Now,
+		dial: (&net.Dialer{Control: linuxMarkControl(network.Mark)}).DialContext,
+	}
+	defer libdns.UseNetResolverForSystemDNS(&net.Resolver{PreferGo: true, Dial: scoped.dialer()})()
 	// Without protected routes the lookups that leave through another VPN's device are left to
 	// that VPN; the loop below follows those devices.
 	protected, err := linuxGuardedRoutes(network, command.Request.RoutePolicy)

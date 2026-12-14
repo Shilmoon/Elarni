@@ -245,6 +245,11 @@ func isNotFoundDNSError(err error) bool {
 // (answering when r has a reachable resolver, or returning r's transport error on stock Android
 // without /etc/resolv.conf, matching main). Only *net.DNSError{IsNotFound: true} maps to NXDOMAIN.
 func resolveViaFallback(ctx context.Context, r *net.Resolver, _ []byte, key question, id uint16) ([]byte, error) {
+	return resolveHost(ctx, r, key, id, strings.TrimSuffix(key.name, "."))
+}
+
+// Scoped system requests retain the final dot: search suffixes are outside the allowlist.
+func resolveHost(ctx context.Context, r *net.Resolver, key question, id uint16, host string) ([]byte, error) {
 	if r == nil {
 		return nil, errResolverClosed
 	}
@@ -253,8 +258,6 @@ func resolveViaFallback(ctx context.Context, r *net.Resolver, _ []byte, key ques
 		return nil, err
 	}
 	hdr := dnsmessage.ResourceHeader{Name: name, Type: key.qtype, Class: key.class, TTL: 60}
-	host := strings.TrimSuffix(key.name, ".")
-
 	switch key.qtype {
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
 		network := "ip4"
