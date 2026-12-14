@@ -2,6 +2,8 @@ package xray
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -39,6 +41,8 @@ import (
 // FailoverTarget is a page a server must fetch to count as working.
 type FailoverTarget struct {
 	URL string `json:"url"`
+	// ExpectedStatus is the status a server qualifies by under a reserve policy (204); 0 for none.
+	ExpectedStatus int `json:"expectedStatus,omitempty"`
 }
 
 // FailoverSpec names what the selector works with, all of it in the running core.
@@ -51,6 +55,10 @@ type FailoverSpec struct {
 	Targets []FailoverTarget `json:"targets"`
 	// Transfers are downloads of 96 KB or more for the transfer checks; without any there are none.
 	Transfers []FailoverTarget `json:"transfers,omitempty"`
+	// Reserve names the members that are a provider's metered reserve (docs/PROVIDERS.md): they
+	// take the traffic only when no other member qualifies, and the traffic goes back from them
+	// when one does again. Without it every member is ordinary.
+	Reserve []string `json:"reserve,omitempty"`
 }
 
 // FailoverMember is one server as the selector sees it.
@@ -65,6 +73,8 @@ type FailoverMember struct {
 	Reason string `json:"reason,omitempty"`
 	// When, in Unix milliseconds.
 	FailedAt int64 `json:"failedAt,omitempty"`
+	// Reserve: a provider's metered reserve server.
+	Reserve bool `json:"reserve,omitempty"`
 }
 
 // FailoverStatus is the selector at one moment. Seq grows with every change.
@@ -80,6 +90,8 @@ type FailoverStatus struct {
 	// Exhausted says no server answers: the traffic stays where it is until one does.
 	Exhausted bool             `json:"exhausted"`
 	Members   []FailoverMember `json:"members"`
+	// Pending: a reserve policy's start has not yet found the server it begins with.
+	Pending bool `json:"pending,omitempty"`
 }
 
 type failoverTimings struct {
@@ -125,6 +137,10 @@ type failoverTimings struct {
 	suspect time.Duration
 	// The limits of one transfer check.
 	transfer nodep.TransferLimits
+	// Under a reserve policy: the waits before each check of the way back to an ordinary server
+	// (the last repeats), and the wait before the second check that confirms a first that passed.
+	returns []time.Duration
+	confirm time.Duration
 }
 
 // How many servers a selector takes, and how many pages of each kind.
@@ -152,7 +168,12 @@ var defaultFailoverTimings = failoverTimings{
 	transferRecheck: 10 * time.Second,
 	suspect:         time.Minute,
 	transfer:        nodep.DefaultTransferLimits,
+	returns:         []time.Duration{30 * time.Second, time.Minute, 3 * time.Minute},
+	confirm:         5 * time.Second,
 }
+
+// failoverRoots are the certificates a strict probe's pages verify against; nil for the system's.
+var failoverRoots *x509.CertPool
 
 type failoverMember struct {
 	tag string
@@ -175,6 +196,8 @@ type failoverMember struct {
 	ended   bool
 	// It failed while it carried the traffic, and no round has asked it since.
 	carried bool
+	// A provider's metered reserve server.
+	reserve bool
 }
 
 type failover struct {
@@ -186,8 +209,9 @@ type failover struct {
 	members []*failoverMember
 	cancel  context.CancelFunc
 	done    chan struct{}
-	// The host saw the network change or the device wake.
-	changed atomic.Bool
+	// The host saw the network change or the device wake; generation counts those changes.
+	changed    atomic.Bool
+	generation atomic.Uint64
 
 	mu     sync.Mutex
 	status FailoverStatus
@@ -219,6 +243,24 @@ type failover struct {
 	rounds    int
 	// The server in use has not been probed since the last network change.
 	unchecked bool
+	// A reserve policy (FailoverSpec.Reserve): pending until the start's first verdict, which
+	// qualifying asks for at the next tick.
+	policy, pending, qualifying bool
+	// epoch changes with each round and each move: a check of the way back from a reserve that
+	// began before speaks for nothing.
+	epoch uint64
+	// The way back from a reserve: the next check's time, the step of its waits, the ordinary
+	// server it asks next, the one that passed a first check (or -1), the check under way and
+	// its results, and when the traffic last went back.
+	backAt     time.Time
+	backStep   int
+	backNext   int
+	backFirst  int
+	backCancel context.CancelFunc
+	backSerial uint64
+	backDone   sync.WaitGroup
+	backs      chan failoverBack
+	backLeft   time.Time
 	// The transfer checks of the server in use: how many, when the last ended and the next is
 	// due, and the stalls in a row. due: the next one waits for no traffic. suspected: a
 	// connection waited behind a probe that passed since the last one. doubts: the checks that
@@ -259,14 +301,31 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 		len(spec.Targets) == 0 || len(spec.Targets) > failoverPages || len(spec.Transfers) > failoverPages {
 		return errors.New("failover_invalid")
 	}
-	for _, target := range append(append([]FailoverTarget{}, spec.Targets...), spec.Transfers...) {
+	for index, target := range append(append([]FailoverTarget{}, spec.Targets...), spec.Transfers...) {
 		page, err := url.Parse(target.URL)
-		if err != nil || page.Scheme != "http" && page.Scheme != "https" || page.Hostname() == "" {
+		if err != nil || page.Scheme != "http" && page.Scheme != "https" || page.Hostname() == "" ||
+			index >= len(spec.Targets) && target.ExpectedStatus != 0 {
+			return errors.New("failover_invalid")
+		}
+		// A reserve policy's servers qualify by the app's own HTTPS pages answering 204, and its
+		// moves by a transfer that passed.
+		if len(spec.Reserve) != 0 && (page.Scheme != "https" || index < len(spec.Targets) && target.ExpectedStatus != 204) {
 			return errors.New("failover_invalid")
 		}
 	}
+	reserve := map[string]bool{}
+	for _, tag := range spec.Reserve {
+		if reserve[tag] || !slices.Contains(spec.Members, tag) || tag == spec.Members[0] {
+			return errors.New("failover_invalid")
+		}
+		reserve[tag] = true
+	}
+	if len(spec.Reserve) != 0 && len(spec.Transfers) == 0 {
+		return errors.New("failover_invalid")
+	}
 	f := &failover{spec: spec, timings: timings, server: coreServer, routes: routes, open: open, done: make(chan struct{}),
-		turn: make(chan struct{})}
+		turn: make(chan struct{}), backFirst: -1, backs: make(chan failoverBack, 1)}
+	leftOut := false
 	seen := map[string]bool{}
 	for i, tag := range spec.Members {
 		// Only the core's own handlers keep an account of their server.
@@ -290,9 +349,18 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 			}
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
 				"Failover: server [%s] is left out: %v", tag, err)})
+			leftOut = true
 			continue
 		}
-		f.members = append(f.members, &failoverMember{tag: tag, set: set, health: handler.Health()})
+		f.members = append(f.members, &failoverMember{tag: tag, set: set, health: handler.Health(), reserve: reserve[tag]})
+	}
+	// A reserve policy holds only for its whole group: with a server left out, the ordinary ones
+	// carry on without the reserve rather than spend metered traffic the provider did not plan.
+	f.policy = len(spec.Reserve) != 0
+	if f.policy && leftOut {
+		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "Failover: the reserve policy is off; a server was left out."})
+		f.policy = false
+		f.members = slices.DeleteFunc(f.members, func(member *failoverMember) bool { return member.reserve })
 	}
 	if len(f.members) < 2 {
 		return errors.New("failover_invalid")
@@ -313,13 +381,15 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 			return errors.New("failover_invalid")
 		}
 	}
-	// The app checked the server it connects with: no probe at the start.
+	// The app checked the server it connects with: no probe at the start. A reserve policy's start
+	// checks it strictly at once, and the host waits for that verdict (AwaitFailoverVerdict).
 	f.since = time.Now()
 	f.transferAt, f.due = f.since.Add(timings.transferDelay), true
+	f.pending, f.qualifying = f.policy, f.policy
 	f.publish()
 	ctx, cancel := context.WithCancel(context.Background())
 	// The host tells the core's sockets of a network change or a wake, on every platform.
-	forget := internet.OnSocketPathChange(func() { f.changed.Store(true) })
+	forget := internet.OnSocketPathChange(f.pathChanged)
 	// A lookup that fails while the server in use is failing is made again once the traffic moved.
 	lookups := proxydns.OnFailedLookup(f.lookupRetry)
 	f.cancel = func() {
@@ -371,7 +441,37 @@ func FailoverNetworkChanged() {
 	f := coreFailover
 	coreServerMu.Unlock()
 	if f != nil {
-		f.changed.Store(true)
+		f.pathChanged()
+	}
+}
+
+func (f *failover) pathChanged() {
+	f.generation.Add(1)
+	f.changed.Store(true)
+}
+
+// failoverVerdictBudget bounds how long a start waits for a reserve policy's first verdict.
+const failoverVerdictBudget = 20 * time.Second
+
+// FailoverStartWorks waits for a reserve policy's first verdict and reports false when no server
+// works. One still pending when the budget runs out lets the start go on; its status says pending
+// until a server qualifies. Without a policy it reports true at once.
+func FailoverStartWorks() bool {
+	status, running := AwaitFailoverVerdict(failoverVerdictBudget)
+	return !running || status.Pending || !status.Exhausted
+}
+
+// AwaitFailoverVerdict waits, at most budget, for the first verdict of a reserve policy's start:
+// the status then, still pending when the budget ran out, and running false without a selector.
+// A selector without a policy has its verdict at once.
+func AwaitFailoverVerdict(budget time.Duration) (FailoverStatus, bool) {
+	deadline := time.Now().Add(budget)
+	for {
+		status, running := ReadFailover()
+		if !running || !status.Pending || !time.Now().Before(deadline) {
+			return status, running
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -379,7 +479,7 @@ func FailoverNetworkChanged() {
 func (f *failover) publish() {
 	members := make([]FailoverMember, len(f.members))
 	for i, member := range f.members {
-		members[i] = FailoverMember{Tag: member.tag, Set: member.set, State: "standby", Reason: member.reason}
+		members[i] = FailoverMember{Tag: member.tag, Set: member.set, State: "standby", Reason: member.reason, Reserve: member.reserve}
 		if !member.failedAt.IsZero() {
 			members[i].State, members[i].FailedAt = "failed", member.failedAt.UnixMilli()
 		}
@@ -391,9 +491,10 @@ func (f *failover) publish() {
 	defer f.mu.Unlock()
 	// The host follows the server in use and whether one is left to move to: it is told when either
 	// changed, not of the start, which it made itself.
-	told := f.status.Seq != 0 && (f.status.Active != f.members[f.active].tag || f.status.Exhausted != f.exhausted)
+	told := f.status.Seq != 0 && (f.status.Active != f.members[f.active].tag || f.status.Exhausted != f.exhausted ||
+		f.status.Pending != f.pending)
 	f.status = FailoverStatus{Seq: f.status.Seq + 1, Active: f.members[f.active].tag, Since: f.since.UnixMilli(),
-		Switches: f.switches, Checks: f.checks, Transfers: f.transfers, Exhausted: f.exhausted, Members: members}
+		Switches: f.switches, Checks: f.checks, Transfers: f.transfers, Exhausted: f.exhausted, Members: members, Pending: f.pending}
 	if told {
 		coreChanged()
 	}
@@ -449,68 +550,86 @@ func (f *failover) pace(check context.Context) error {
 	}
 }
 
-// client fetches through a member, a new connection for each request, for a check that ends
-// with check. heard, when set, is told of any byte that comes back.
-func (f *failover) client(check context.Context, member *failoverMember, heard *atomic.Bool) *http.Client {
+// client fetches through a member, the outbound tag under its rule set, a new connection for each
+// request, for a check that ends with check. heard, when set, is told of any byte that comes back.
+func (f *failover) client(check context.Context, tag, set string, heard *atomic.Bool) *http.Client {
 	return &http.Client{
-		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			destination, err := xnet.ParseDestination(network + ":" + address)
-			if err != nil {
-				return nil, err
-			}
-			if err := f.pace(check); err != nil {
-				return nil, err
-			}
-			// Bind the outbound's lifetime to check rather than http.Transport's dial ctx (which
-			// net/http detaches from the request context): when the probe ends or times out, the
-			// physical socket opened by the outbound closes too instead of hanging in a handshake.
-			dialCtx, dialCancel := context.WithCancel(check)
-			stopTransport := context.AfterFunc(ctx, dialCancel)
-			defer stopTransport()
-			// The server resolves the name, no rule may send the fetch elsewhere, and the
-			// server's account takes it for what it is.
-			dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
-			dialCtx = session.SetForcedOutboundTagToContext(dialCtx, member.tag)
-			// It goes as the server's traffic would, by that server's rules and DNS, whichever
-			// server is in use: the DNS in use may not know where a backup's server is.
-			dialCtx, err = f.routes.PinTo(dialCtx, f.spec.Balancer, member.tag, member.set)
-			if err != nil {
-				dialCancel()
-				return nil, err
-			}
-			connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), f.server, destination)
-			if err != nil {
-				dialCancel()
-				return nil, err
-			}
-			// The HTTP client dials apart from its request and ends neither the dial nor the TLS
-			// handshake after it with the request: a server that takes the hello and says nothing
-			// would keep the connection for good. The check's end closes both the pipe and the
-			// physical outbound.
-			return &checkConnection{Conn: connection, heard: heard, cancel: dialCancel,
-				release: context.AfterFunc(check, func() {
+		Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{RootCAs: failoverRoots},
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				destination, err := xnet.ParseDestination(network + ":" + address)
+				if err != nil {
+					return nil, err
+				}
+				if err := f.pace(check); err != nil {
+					return nil, err
+				}
+				// Bind the outbound's lifetime to check rather than http.Transport's dial ctx (which
+				// net/http detaches from the request context): when the probe ends or times out, the
+				// physical socket opened by the outbound closes too instead of hanging in a handshake.
+				dialCtx, dialCancel := context.WithCancel(check)
+				stopTransport := context.AfterFunc(ctx, dialCancel)
+				defer stopTransport()
+				// The server resolves the name, no rule may send the fetch elsewhere, and the
+				// server's account takes it for what it is.
+				dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
+				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, tag)
+				// It goes as the server's traffic would, by that server's rules and DNS, whichever
+				// server is in use: the DNS in use may not know where a backup's server is.
+				dialCtx, err = f.routes.PinTo(dialCtx, f.spec.Balancer, tag, set)
+				if err != nil {
 					dialCancel()
-					_ = connection.Close()
-				})}, nil
-		}},
+					return nil, err
+				}
+				connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), f.server, destination)
+				if err != nil {
+					dialCancel()
+					return nil, err
+				}
+				// The HTTP client dials apart from its request and ends neither the dial nor the TLS
+				// handshake after it with the request: a server that takes the hello and says nothing
+				// would keep the connection for good. The check's end closes both the pipe and the
+				// physical outbound.
+				return &checkConnection{Conn: connection, heard: heard, cancel: dialCancel,
+					release: context.AfterFunc(check, func() {
+						dialCancel()
+						_ = connection.Close()
+					})}, nil
+			}},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
 // probe fetches the targets through a member and reports whether one of them sent anything back:
 // an answer the page did not expect, or a certificate that does not verify, still came through
-// the server. Each fetch is a new connection to the server, and a censor counts the handshakes
-// that come together: one target is asked at a time, the next when the one before it failed or
-// has not answered for hedge, and none once one answered; pace keeps them apart.
-func (f *failover) probe(parent context.Context, member *failoverMember) bool {
+// the server. A strict probe, which qualifies a server under a reserve policy, passes only on
+// the status the page expects, over a certificate that verifies, and without a redirect. Each
+// fetch is a new connection to the server, and a censor counts the handshakes that come
+// together: one target is asked at a time, the next when the one before it failed or has not
+// answered for hedge, and none once one answered; pace keeps them apart.
+func (f *failover) probe(parent context.Context, member *failoverMember, strict bool) bool {
 	began := time.Now()
+	passed := f.ask(parent, member.tag, member.set, strict)
+	member.probed = time.Now()
+	if passed {
+		member.cleared = began
+	}
+	return passed
+}
+
+// ask is the probe itself, which changes nothing of the member's: the way back from a reserve asks
+// apart from the selector's loop.
+func (f *failover) ask(parent context.Context, tag, set string, strict bool) bool {
 	ctx, cancel := context.WithTimeout(parent, f.timings.probe)
 	defer cancel()
 	var heard atomic.Bool
-	client := f.client(ctx, member, &heard)
+	listen := &heard
+	if strict {
+		listen = nil
+	}
+	client := f.client(ctx, tag, set, listen)
 	answers := make(chan bool, len(f.spec.Targets))
-	fetch := func(page string) {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, page, nil)
+	fetch := func(target FailoverTarget) {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.URL, nil)
 		if err != nil {
 			answers <- false
 			return
@@ -519,7 +638,7 @@ func (f *failover) probe(parent context.Context, member *failoverMember) bool {
 		if err == nil {
 			_ = response.Body.Close()
 		}
-		answers <- err == nil
+		answers <- err == nil && (!strict || response.StatusCode == target.ExpectedStatus)
 	}
 	passed := false
 	for asked, answered := 0, 0; !passed; {
@@ -527,7 +646,7 @@ func (f *failover) probe(parent context.Context, member *failoverMember) bool {
 			if asked == len(f.spec.Targets) || ctx.Err() != nil {
 				break
 			}
-			go fetch(f.spec.Targets[asked].URL)
+			go fetch(f.spec.Targets[asked])
 			asked++
 		}
 		var hedge <-chan time.Time
@@ -538,29 +657,24 @@ func (f *failover) probe(parent context.Context, member *failoverMember) bool {
 		case passed = <-answers:
 			answered++
 		case <-hedge:
-			go fetch(f.spec.Targets[asked].URL)
+			go fetch(f.spec.Targets[asked])
 			asked++
 		}
 	}
 	// The fetches still under way are not waited for.
 	cancel()
-	passed = passed || heard.Load()
-	member.probed = time.Now()
-	if passed {
-		member.cleared = began
-	}
-	return passed
+	return passed || !strict && heard.Load()
 }
 
 // transfer downloads through a member, one target after another: ok when one passed, stalled
 // when none did and one hung after its answer began, and else inconclusive, which says nothing
 // about the server.
-func (f *failover) transfer(parent context.Context, member *failoverMember) string {
+func (f *failover) transfer(parent context.Context, tag, set string) string {
 	verdict := nodep.TransferInconclusive
 	for _, target := range f.spec.Transfers {
 		// The limit of a probe for the connection and the request, then the transfer's own.
 		ctx, cancel := context.WithTimeout(parent, f.timings.probe+f.timings.transfer.Total)
-		result := nodep.TransferHTTPRequestContext(ctx, f.client(ctx, member, nil), target.URL, f.timings.transfer)
+		result := nodep.TransferHTTPRequestContext(ctx, f.client(ctx, tag, set, nil), target.URL, f.timings.transfer)
 		cancel()
 		if result.Verdict == nodep.TransferOK {
 			return nodep.TransferOK
@@ -575,16 +689,18 @@ func (f *failover) transfer(parent context.Context, member *failoverMember) stri
 	return verdict
 }
 
-// check probes the server in use.
-func (f *failover) check(ctx context.Context) bool {
+// check probes the server in use: loosely, as its own traffic is the first evidence, unless
+// strict, which qualifies it.
+func (f *failover) check(ctx context.Context, strict bool) bool {
 	f.checks++
-	return f.probe(ctx, f.members[f.active])
+	return f.probe(ctx, f.members[f.active], strict)
 }
 
 // transferCheck checks a transfer through the server in use; the next one is transferEvery away
 // unless the caller says otherwise.
 func (f *failover) transferCheck(ctx context.Context) string {
-	verdict := f.transfer(ctx, f.members[f.active])
+	active := f.members[f.active]
+	verdict := f.transfer(ctx, active.tag, active.set)
 	f.transfers++
 	f.transferred = time.Now()
 	f.transferAt = f.transferred.Add(f.timings.transferEvery)
@@ -717,16 +833,25 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 	if f.changed.Load() {
 		return
 	}
+	// A check of the way back from a reserve that is under way speaks for nothing now.
+	f.stopBack()
+	f.epoch++
 	now := time.Now()
 	failed := f.members[f.active]
 	failed.fail(reason, doubted)
 	failed.carried = true
 	// First the servers that did not fail lately, in the user's order; with none of them to take
 	// the traffic, those that failed at least revisit ago. One that failed in this round waits.
+	// Under a reserve policy every ordinary server is asked, in the provider's order, before the
+	// reserve servers are: the reserve's traffic is metered.
 	var candidates, cooling []int
 	for i, member := range f.members {
 		switch age := now.Sub(member.failedAt); {
 		case i == f.active:
+		case f.policy && !member.reserve:
+			candidates = append(candidates, i)
+		case f.policy:
+			cooling = append(cooling, i)
 		case member.failedAt.IsZero() || age >= f.timings.cooldown:
 			candidates = append(candidates, i)
 		case age >= f.timings.revisit:
@@ -738,15 +863,22 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		if ctx.Err() != nil || f.changed.Load() {
 			return
 		}
-		if !f.probe(ctx, member) {
+		if !f.probe(ctx, member, f.policy) {
 			member.fail("probe", time.Time{})
 			member.carried = false
 			continue
 		}
-		if len(f.spec.Transfers) != 0 && f.transfer(ctx, member) == nodep.TransferStalled {
-			member.fail("stalled", time.Time{})
-			member.carried = false
-			continue
+		if len(f.spec.Transfers) != 0 {
+			switch verdict := f.transfer(ctx, member.tag, member.set); {
+			case verdict == nodep.TransferStalled:
+				member.fail("stalled", time.Time{})
+				member.carried = false
+				continue
+			case f.policy && member.reserve != failed.reserve && verdict != nodep.TransferOK:
+				// A move between the ordinary servers and the reserve takes a transfer that passed;
+				// one that says nothing leaves the server as it was.
+				continue
+			}
 		}
 		// The move is the server, its rules and its DNS in one step, made when the checks that
 		// allowed it still speak for the network the device is on; one that cannot be made
@@ -764,8 +896,11 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
 			"Failover: server [%s] failed (%s); new connections go through [%s].", failed.tag, reason, member.tag)})
 		member.recovered()
-		f.active, f.since, f.switches = i, time.Now(), f.switches+1
-		f.exhausted, f.rounds, f.failures, f.passes, f.unchecked = false, 0, 0, 0, false
+		f.active, f.since, f.switches, f.epoch = i, time.Now(), f.switches+1, f.epoch+1
+		f.exhausted, f.rounds, f.failures, f.passes, f.unchecked, f.pending = false, 0, 0, 0, false, false
+		if member.reserve && !failed.reserve {
+			f.enterReserve(f.since)
+		}
 		// It passed a transfer check just now.
 		f.transferred, f.transferAt = f.since, f.since.Add(f.timings.transferEvery)
 		f.stalls, f.due, f.suspected, f.doubts = 0, false, false, 0
@@ -794,7 +929,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 				failed.tag, reason, f.timings.revisit)})
 		}
 	}
-	f.exhausted = true
+	f.exhausted, f.pending = true, false
 	f.retryAt = time.Now().Add(f.timings.retries[min(f.rounds, len(f.timings.retries)-1)])
 	// A server the traffic left that failed too lately to be asked in this round may be back: it is
 	// asked once its failure is revisit old, not at the next retry step. One that a round asked and
@@ -814,7 +949,12 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 }
 
 func (f *failover) run(ctx context.Context) {
-	defer close(f.done)
+	defer func() {
+		// The check of the way back ends before the selector does.
+		f.stopBack()
+		f.backDone.Wait()
+		close(f.done)
+	}()
 	ticker := time.NewTicker(f.timings.tick)
 	defer ticker.Stop()
 	transfers := len(f.spec.Transfers) != 0
@@ -822,6 +962,9 @@ func (f *failover) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case back := <-f.backs:
+			f.cameBack(back)
+			continue
 		case <-ticker.C:
 		}
 		if !f.server.IsHealthy() {
@@ -837,14 +980,35 @@ func (f *failover) run(ctx context.Context) {
 			member.probed = time.Time{}
 			f.exhausted, f.rounds, f.failures, f.passes, f.unchecked = false, 0, 0, 0, true
 			f.transferAt, f.stalls, f.due, f.suspected, f.doubts = now.Add(f.timings.transferDelay), 0, true, false, 0
+			// A way back that was being checked starts over on the new path, at once.
+			f.stopBack()
+			f.backFirst, f.backAt = -1, now
 			f.publish()
+		}
+		if f.qualifying {
+			// A reserve policy's start: the server it begins with is checked strictly at once, and
+			// a round finds another when it fails.
+			f.qualifying, f.unchecked = false, false
+			if f.check(ctx, true) {
+				f.pending = false
+				if member.reserve {
+					f.enterReserve(now)
+				}
+				f.publish()
+				continue
+			}
+			f.round(ctx, "probe", now)
+			// A round the network changed under has no verdict: the next tick asks again.
+			f.qualifying = f.pending
+			continue
 		}
 		if f.exhausted {
 			if now.Before(f.retryAt) {
 				continue
 			}
 			reason := member.reason
-			recovered := f.check(ctx)
+			// Under a reserve policy the server the traffic stays with qualifies as any other does.
+			recovered := f.check(ctx, f.policy)
 			// Its small probes passed all along: only a transfer that passes says the stall is
 			// over, and a check that says nothing leaves it as it was.
 			if recovered && reason == "stalled" && transfers {
@@ -853,12 +1017,16 @@ func (f *failover) run(ctx context.Context) {
 			if recovered {
 				member.recovered()
 				f.exhausted, f.rounds, f.failures, f.stalls = false, 0, 0, 0
+				if member.reserve {
+					f.enterReserve(now)
+				}
 				f.publish()
 				continue
 			}
 			f.round(ctx, reason, member.doubted)
 			continue
 		}
+		f.goBack(ctx, now)
 		f.reap(now)
 		view := member.health.View(member.cleared)
 		reason, began, alive := f.evidence(member, view, now)
@@ -873,7 +1041,7 @@ func (f *failover) run(ctx context.Context) {
 			if !member.asked.IsZero() && now.Sub(member.asked) < gap {
 				continue
 			}
-			passed := f.check(ctx)
+			passed := f.check(ctx, false)
 			member.asked = member.probed
 			if !passed {
 				// A server that takes no new connections may carry the ones it has: nothing
@@ -944,7 +1112,7 @@ func (f *failover) run(ctx context.Context) {
 			continue
 		}
 		began = time.Now()
-		if f.check(ctx) {
+		if f.check(ctx, false) {
 			f.failures, f.unchecked = 0, false
 			f.publish()
 			continue
@@ -956,4 +1124,128 @@ func (f *failover) run(ctx context.Context) {
 		}
 		f.round(ctx, "probe", f.failedAt)
 	}
+}
+
+// failoverBack is what a check of the way back from a reserve found, and what it began under: the
+// network path, the epoch, and the ordinary server it asked. transferred says it checked a
+// transfer too, with verdict.
+type failoverBack struct {
+	serial, generation, epoch uint64
+	candidate                 int
+	passed                    bool
+	transferred               bool
+	verdict                   string
+}
+
+// enterReserve schedules the way back after the traffic went to a reserve: soon, unless it came
+// back from one lately, which is flapping, and waits longer each time.
+func (f *failover) enterReserve(now time.Time) {
+	if !f.backLeft.IsZero() && now.Sub(f.backLeft) < f.timings.returns[len(f.timings.returns)-1] {
+		f.backStep = min(f.backStep+1, len(f.timings.returns)-1)
+	} else {
+		f.backStep = 0
+	}
+	f.backFirst, f.backAt = -1, now.Add(f.timings.returns[f.backStep])
+}
+
+// stopBack cancels the check of the way back under way; its result, if any, is stale.
+func (f *failover) stopBack() {
+	if f.backCancel != nil {
+		f.backCancel()
+		f.backCancel = nil
+	}
+}
+
+// ordinary are the places of the ordinary servers, in the provider's order.
+func (f *failover) ordinary() []int {
+	var places []int
+	for i, member := range f.members {
+		if !member.reserve {
+			places = append(places, i)
+		}
+	}
+	return places
+}
+
+// goBack starts the next check of the way back from a reserve when it is due: one ordinary server
+// at a time, strictly, through its own outbound and DNS, apart from the loop. A server that passed
+// once is asked again, and then a transfer through it must pass.
+func (f *failover) goBack(ctx context.Context, now time.Time) {
+	if !f.policy || !f.members[f.active].reserve || f.exhausted || f.pending || f.backCancel != nil || now.Before(f.backAt) {
+		return
+	}
+	places := f.ordinary()
+	candidate := f.backFirst
+	if candidate < 0 {
+		candidate = places[f.backNext%len(places)]
+	}
+	member := f.members[candidate]
+	tag, set, transfer := member.tag, member.set, f.backFirst >= 0
+	f.backSerial++
+	back := failoverBack{serial: f.backSerial, generation: f.generation.Load(), epoch: f.epoch, candidate: candidate}
+	work, cancel := context.WithCancel(ctx)
+	f.backCancel = cancel
+	f.backDone.Add(1)
+	go func() {
+		defer f.backDone.Done()
+		defer cancel()
+		back.passed = f.ask(work, tag, set, true)
+		if back.passed && transfer {
+			back.transferred, back.verdict = true, f.transfer(work, tag, set)
+		}
+		if work.Err() != nil {
+			return
+		}
+		select {
+		case f.backs <- back:
+		case <-work.Done():
+		}
+	}()
+}
+
+// cameBack takes a check of the way back on the loop: a stale one changes nothing; one that failed
+// asks the next ordinary server after a longer wait; a first that passed is confirmed soon; and a
+// second that passed with a transfer that passed moves new connections back. The reserve keeps
+// the flows it has, and nothing is held against it.
+func (f *failover) cameBack(back failoverBack) {
+	// Only the check under way speaks; one that was stopped before it ended does not.
+	if back.serial != f.backSerial || f.backCancel == nil {
+		return
+	}
+	f.stopBack()
+	now := time.Now()
+	if back.generation != f.generation.Load() || f.changed.Load() || back.epoch != f.epoch || !f.policy ||
+		!f.members[f.active].reserve || f.exhausted {
+		return
+	}
+	failed := func() {
+		places := f.ordinary()
+		f.backNext = (slices.Index(places, back.candidate) + 1) % len(places)
+		f.backFirst = -1
+		f.backStep = min(f.backStep+1, len(f.timings.returns)-1)
+		f.backAt = now.Add(f.timings.returns[f.backStep])
+	}
+	switch {
+	case !back.passed || back.transferred && back.verdict != nodep.TransferOK:
+		failed()
+		return
+	case !back.transferred:
+		f.backFirst, f.backAt = back.candidate, now.Add(f.timings.confirm)
+		return
+	}
+	member, left := f.members[back.candidate], f.members[f.active]
+	if _, err := f.routes.Select(f.spec.Balancer, member.tag, member.set); err != nil {
+		failed()
+		return
+	}
+	log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
+		"Failover: server [%s] answers again; new connections go through it instead of the reserve [%s].", member.tag, left.tag)})
+	member.recovered()
+	f.active, f.since, f.switches, f.epoch = back.candidate, now, f.switches+1, f.epoch+1
+	f.failures, f.passes, f.unchecked = 0, 0, false
+	// It passed a transfer check just now.
+	f.transferred, f.transferAt = now, now.Add(f.timings.transferEvery)
+	f.stalls, f.due, f.suspected, f.doubts = 0, false, false, 0
+	f.backFirst, f.backLeft = -1, now
+	f.publish()
 }

@@ -635,6 +635,12 @@ func invokeRunXrayFromJSON(payload json.RawMessage) string {
 		if refused := xray.StartFailover(*request.Failover); refused != nil {
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 				Content: "The core does not change servers by itself: " + refused.Error()})
+		} else if !xray.FailoverStartWorks() {
+			// A provider's reserve policy found no server that works: the start fails, as one on a
+			// server that does not answer does, rather than say it is connected.
+			xray.StopFailover()
+			_ = xray.StopXray()
+			err = errors.New("connection_failed")
 		}
 	}
 	return encodeInvokeNoDataResponse(err)

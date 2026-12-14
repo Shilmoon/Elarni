@@ -1231,12 +1231,15 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	if flightrecorder.Enabled() {
 		flightrecorder.Record(flightrecorder.Event{Name: "windows_vpn_ready", Values: map[string]int64{"interface_index": int64(iface.InterfaceIndex)}})
 	}
+	// Its probes leave by the servers' outbounds, whose sockets are bound to the physical network as
+	// the tunnel's are. It stops with the core. A provider's reserve policy that finds no server
+	// that works fails the start, as a core that does not start does.
+	if !startFailover(request.Failover) {
+		return fail("core", nil)
+	}
 	if writeFrame(pipe, map[string]any{"ready": true, "adapter": iface.Alias()}) != nil {
 		return 1, true, true
 	}
-	// Its probes leave by the servers' outbounds, whose sockets are bound to the physical network as
-	// the tunnel's are. It stops with the core.
-	startFailover(request.Failover)
 	// Windows keeps a connection on the network it was opened on: one opened before this tunnel
 	// would run outside it for as long as it lives, and a listed app that was already running
 	// would skip per-app routing until it reconnects.

@@ -1174,8 +1174,11 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
-	// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's do.
-	startFailover(command.Request.Failover)
+	// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's do. A
+	// provider's reserve policy that finds no server that works fails the start.
+	if !startFailover(command.Request.Failover) {
+		return 1
+	}
 	// With a per-app gate the connections opened before the tunnel that the mover leaves outside it
 	// keep their network, as on Windows, and the mover resets those of the programs the tunnel
 	// takes. Where it cannot reset them, a listed app's would go on outside the tunnel, so they all go

@@ -3,6 +3,7 @@ package xray
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -51,6 +52,12 @@ type failoverServer struct {
 	slow time.Duration
 	// unavailable: "/big" is answered with a 503, which says nothing about a transfer.
 	unavailable atomic.Bool
+	// tls, when set, serves a connection that begins with a TLS hello as one more connection.
+	tls *tls.Config
+	// fake: "/204" is answered with a 200, as a captive portal answers.
+	fake atomic.Bool
+	// answers, when above 0, is how many more "/204" answers come before the server goes silent.
+	answers atomic.Int64
 
 	// accepted counts the connections it took, and left those of them that began with a TLS hello
 	// and were closed from the other end.
@@ -152,6 +159,10 @@ func (s *failoverServer) answer(connection net.Conn) {
 	if err != nil {
 		return
 	}
+	if first[0] == 0x16 && s.tls != nil && !s.silent.Load() {
+		s.answer(tls.Server(&peekedConn{Conn: connection, reader: reader}, s.tls))
+		return
+	}
 	if first[0] == 0x16 {
 		_, _ = io.Copy(io.Discard, reader)
 		s.left.Add(1)
@@ -187,6 +198,18 @@ func (s *failoverServer) answer(connection net.Conn) {
 		_ = connection.Close()
 		return
 	}
+	if request.URL.Path == "/204" {
+		if s.answers.Load() > 0 && s.answers.Add(-1) == 0 {
+			defer s.silent.Store(true)
+		}
+		if s.fake.Load() {
+			send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+		} else {
+			send("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+		}
+		_ = connection.Close()
+		return
+	}
 	body := s.name
 	if request.URL.Path == "/big" {
 		if s.unavailable.Load() {
@@ -201,6 +224,14 @@ func (s *failoverServer) answer(connection net.Conn) {
 		_ = connection.Close()
 	}
 }
+
+// peekedConn reads what a reader already took from the connection first.
+type peekedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *peekedConn) Read(buffer []byte) (int, error) { return c.reader.Read(buffer) }
 
 // failoverCore is a running core whose SOCKS listener sends "direct.test" to its own outbound,
 // "looped.test" through a loopback outbound back to the router, as the app's routing profiles do,

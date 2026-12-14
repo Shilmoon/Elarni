@@ -27,15 +27,18 @@ func relayFailover(status *xray.FailoverStatus) {
 
 // startFailover starts the selector in the core this process runs. One the core cannot take costs
 // the tunnel nothing but the failover: a line says why, and the app, which then gets no status,
-// changes servers as it did before.
-func startFailover(spec *xray.FailoverSpec) {
+// changes servers as it did before. It reports false when a provider's reserve policy found no
+// server that works as it started (xray.FailoverStartWorks): the tunnel does not start on none.
+func startFailover(spec *xray.FailoverSpec) bool {
 	if spec == nil {
-		return
+		return true
 	}
 	if err := xray.StartFailover(*spec); err != nil {
 		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 			Content: "The core does not change servers by itself: " + err.Error()})
+		return true
 	}
+	return xray.FailoverStartWorks()
 }
 
 // failoverCursor tells a status its reader has from a new one. Each selector counts from one, and
