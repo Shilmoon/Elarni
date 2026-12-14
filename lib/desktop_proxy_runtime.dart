@@ -517,6 +517,8 @@ extension _ProxyRuntime on DesktopProxy {
   // [catalog]; null when none runs.
   void _coreRuns(DesktopCatalog catalog, _Prepared? ready) {
     final failover = ready?.failover;
+    _coreReady = ready;
+    _coreResolve = null;
     _coreNodes = failover?.nodes ?? const {};
     _coreLayout = failover == null
         ? null
@@ -527,9 +529,15 @@ extension _ProxyRuntime on DesktopProxy {
     };
   }
 
+  // A provider group's start waits in the core for a server that qualifies,
+  // the ordinary ones first and then the reserve (xray failoverVerdictBudget,
+  // 75 s): its reply may come that much later.
   Future<void> _startCore(DesktopCatalog catalog, _Prepared ready) => _native(
     catalog.settings.xrayTunEnabled ? 'runVPN' : 'runXrayFromJson',
     _corePayload(catalog, ready.config, failover: ready.failover?.spec),
+    timeout: ready.failover?.spec['reserve'] == null
+        ? null
+        : const Duration(seconds: 150),
   );
 
   // What a core is started with. [failover] names the servers it changes

@@ -148,6 +148,11 @@ final class DesktopProxy {
   // The revision of each of those servers' configs the core runs. A refresh
   // may give a backup another one, which the tunnel does not take.
   Map<String, Object?> _coreRevisions = const {};
+  // What the running core was started with, and the core's last ask to look
+  // up its missing servers' names again (a provider group, docs/PROVIDERS.md).
+  _Prepared? _coreReady;
+  Object? _coreResolve;
+  bool _restoring = false;
   bool _followingCore = false;
   bool _proxyReleased = false;
   Future<void>? _proxyRelease;
@@ -1159,7 +1164,8 @@ final class DesktopProxy {
     return _state == 'connected' &&
         active != null &&
         active != _catalog?.selected &&
-        !_followingCore;
+        !_followingCore &&
+        !_providerGroupRuns(_catalog!);
   }
 
   Duration _nextAutomationDelay() {

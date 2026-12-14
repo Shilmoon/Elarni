@@ -11,11 +11,13 @@ extension _ProxyCatalog on DesktopProxy {
   // The servers the selected one's core may move to by itself; none where
   // the core is not asked to.
   List<String> _coreBackups(DesktopCatalog catalog) => _coreFailover
-      ? DesktopAutomation.coreBackups(
-          catalogMap(catalog.data['automation'] ?? const {}),
-          catalog,
-        )
+      ? DesktopAutomation.coreBackups(_coreConfig(catalog), catalog)
       : const [];
+
+  // What the core's failover is built from: the user's recovery, or a
+  // provider's reserve group checked by the app's own pages.
+  CatalogMap _coreConfig(DesktopCatalog catalog) =>
+      DesktopAutomation.coreConfig(catalog, _livenessTargets);
 
   // Whether a tunnel started from [candidate] would give its core other
   // servers than one started from [before], or other pages to tell a working
@@ -28,11 +30,12 @@ extension _ProxyCatalog on DesktopProxy {
   ) async {
     final was = _coreBackups(before), now = _coreBackups(candidate);
     if (was.isEmpty && now.isEmpty) return false;
+    // The pages, and which servers are a provider's reserve: a refresh that
+    // only moves a server between the tiers changes the core's request too.
     List<Object?> pages(DesktopCatalog catalog) => [
-      for (final target in catalogList(
-        catalogMap(catalog.data['automation'] ?? const {})['targets'],
-      ))
+      for (final target in catalogList(_coreConfig(catalog)['targets']))
         target['url'],
+      ...?(_coreConfig(catalog)['reserveNodeIDs'] as List?),
     ];
     if (jsonEncode(pages(before)) != jsonEncode(pages(candidate))) return true;
     if (jsonEncode(was) == jsonEncode(now)) return false;
@@ -68,7 +71,7 @@ extension _ProxyCatalog on DesktopProxy {
     late final was = configs(before), now = configs(candidate);
     return DesktopAutomation.coreServersChanged(
       _coreNodes.values,
-      catalogMap(candidate.data['automation'] ?? const {}),
+      _coreConfig(candidate),
       candidate,
       revised: (id) => edited && was[id] != now[id],
     );
@@ -265,6 +268,11 @@ extension _ProxyCatalog on DesktopProxy {
           for (final endpoint in physical)
             if (mappings.containsKey(endpoint['addressPath'])) endpoint['host'],
         }.toList(),
+        // A provider group's balancer stays while its first server's name
+        // has no address: the core starts on another member.
+        'failover': ?DesktopAutomation.preparedFailover(compiled.failover, {
+          ...?(_coreConfig(catalog)['reserveNodeIDs'] as List?)?.cast<String>(),
+        }),
       });
     } on PlatformException catch (error) {
       // Without the servers that did not resolve, nothing is left to connect
@@ -298,10 +306,16 @@ extension _ProxyCatalog on DesktopProxy {
               compiled: compiled.failover,
               selected: node['id']! as String,
               backups: backups,
-              targets: catalogList(
-                catalogMap(catalog.data['automation'])['targets'],
-              ),
+              targets: catalogList(_coreConfig(catalog)['targets']),
               transfers: _transferTargets,
+              reserve: {
+                ...?(_coreConfig(catalog)['reserveNodeIDs'] as List?)
+                    ?.cast<String>(),
+              },
+              group: [
+                for (final id in _coreConfig(catalog)['nodeIDs'] as List? ?? [])
+                  if (id is String && id != node['id']) id,
+              ],
             ),
     );
   }
