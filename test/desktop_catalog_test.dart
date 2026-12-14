@@ -2097,6 +2097,25 @@ void main() {
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     expect(catalog.source('feed').containsKey('reserve'), false);
     expect(catalog.selected, ids[1]);
+    // The selected server is the entry again; the user hides its reserve,
+    // which ends the group. The next policy's entry does not move the
+    // selection, which is the user's own now.
+    policy = {
+      'primary': [1, 0],
+      'reserve': [2],
+    };
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    catalog.deleteNode(ids[2]! as String);
+    expect(catalog.source('feed')['reserve'], {
+      'primary': [ids[1], ids[0]],
+      'reserve': [ids[2]],
+    });
+    policy = {
+      'primary': [0, 1],
+      'reserve': [2],
+    };
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    expect(merges.last.containsKey('previousAnchor'), false);
   });
 
   test('a refresh leaves out the servers the compiler refuses', () async {

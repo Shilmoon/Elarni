@@ -260,6 +260,13 @@ extension _ProxyAutomation on DesktopProxy {
       _coreStatus != null &&
       _coreStatus!['exhausted'] != true;
 
+  // A provider group's core that tried every member and found none working.
+  // It keeps trying on its own until this controller's retry, the only one,
+  // stops it and starts the tunnel again; until then the connection reports
+  // no traffic, whatever the small checks through it say.
+  bool get _coreGroupExhausted =>
+      _coreGroup && _state == 'connected' && _coreStatus?['exhausted'] == true;
+
   // The core's failover status, each time it changes.
   void _coreChanged(CatalogMap status) {
     if (DesktopAutomation.coreStatus(status, _coreNodes) == null) return;
@@ -268,20 +275,22 @@ extension _ProxyAutomation on DesktopProxy {
     // A provider's reserve group keeps its automatic entry selected while the
     // core moves among the group's servers: the checks of the server it left
     // say nothing of the one it took.
-    if (moved && _catalog != null && _providerGroupRuns(_catalog!)) {
+    if (moved && _coreGroup) {
       _liveness = _livenessAt = null;
       _livenessFailures = 0;
       _transferStalls = 0;
       _stallRestart = null;
-      _checkLivenessChanged();
       _listener?.call(null);
     }
+    _checkLivenessChanged();
     // The core asks again for the names of a provider group's servers that
-    // had no address: those that have one now take their outbounds back.
+    // had no address: those that have one now take their outbounds back. An
+    // ask that comes while one is answered waits for it.
     final resolve = status['resolve'];
     if (resolve is int && resolve != _coreResolve) {
       _coreResolve = resolve;
-      unawaited(_restoreMissing(status));
+      _restoreAsked = status;
+      unawaited(_restoreMissing());
     }
     for (final member in status['members'] as List? ?? const []) {
       if (member is! Map) continue;
@@ -299,34 +308,64 @@ extension _ProxyAutomation on DesktopProxy {
     _scheduleAutomation();
   }
 
+  // Answers the core's asks to look its missing servers' names up again, the
+  // latest last; one at a time.
+  Future<void> _restoreMissing() async {
+    if (_restoring) return;
+    _restoring = true;
+    try {
+      for (var asked = _restoreAsked; asked != null; asked = _restoreAsked) {
+        _restoreAsked = null;
+        await _restoreOnce(asked);
+      }
+    } finally {
+      _restoring = false;
+    }
+  }
+
   // Looks up the names of the running core's missing servers again, as the
   // start did, and hands the core the outbounds of those that have an address
-  // now, pinned as at a start. The tunnel keeps running on the server it is
-  // on: a VPN tunnel takes them through its helper's reload, which frames them
-  // as its start did, and a local proxy core on its input. What fails leaves
-  // them missing; the core asks again on its next step or network change.
-  Future<void> _restoreMissing(CatalogMap status) async {
+  // now, pinned as at a start, with the token of the [status] that asked: the
+  // core takes them only on the path and for the selector it asked on. The
+  // tunnel keeps running on the server it is on: a VPN tunnel takes them
+  // through its helper's reload, in the session it was started with, and a
+  // local proxy core on its input. An answer found before a path change is
+  // not given, nor kept for the next. What fails leaves them missing; the
+  // core asks again on its next step or network change.
+  Future<void> _restoreOnce(CatalogMap status) async {
     final catalog = _catalog, ready = _coreReady, launch = _process;
+    final session = _coreSession, path = _pathEpoch;
+    final token = status['restoreToken'];
     final missing = {
       for (final member in status['members'] as List? ?? const [])
         if (member is Map && member['state'] == 'missing') member['tag'],
     };
-    if (_restoring ||
+    bool current() =>
+        _coreReady == ready &&
+        _process == launch &&
+        _pathEpoch == path &&
+        _state == 'connected' &&
+        _operation == null;
+    if (token is! String ||
+        token.isEmpty ||
         missing.isEmpty ||
         catalog == null ||
         ready?.failover == null ||
         launch == null ||
-        _state != 'connected' ||
-        _operation != null)
+        !current())
       return;
-    _restoring = true;
+    final tunnel = catalog.settings.xrayTunEnabled;
+    if (tunnel && session == null) return;
+    final keptAddresses = _tunnelAddresses, keptNames = _tunnelNames;
+    Map<String, String>? found;
     try {
-      final fresh = await _prepareTunnel(catalog, reload: true);
-      if (_coreReady != ready ||
-          _process != launch ||
-          _state != 'connected' ||
-          _operation != null)
-        return;
+      final fresh = await _prepareTunnel(
+        catalog,
+        reload: true,
+        current: current,
+      );
+      found = _tunnelAddresses;
+      if (!current()) throw desktopError('cancelled');
       final running = catalogMap(jsonDecode(ready!.config));
       final next = catalogMap(jsonDecode(fresh.config));
       // Only a server whose config is the one the core runs.
@@ -344,7 +383,7 @@ extension _ProxyAutomation on DesktopProxy {
               runs(outbound['tag']))
             outbound['tag']! as String: outbound,
       };
-      if (opened.isEmpty) return;
+      if (opened.isEmpty) throw desktopError('cancelled');
       final config = jsonEncode({
         ...running,
         'outbounds': [
@@ -352,19 +391,15 @@ extension _ProxyAutomation on DesktopProxy {
             if (outbound is Map) opened[outbound['tag']] ?? outbound,
         ],
       });
-      if (catalog.settings.xrayTunEnabled) {
+      if (tunnel) {
         // One session request at a time: no stop or reload meanwhile.
         final done = _operation = Completer<void>();
         try {
-          await _native(
-            'reloadVPN',
-            _corePayload(
-              catalog,
-              config,
-              failover: ready.failover!.spec,
-              running: true,
-            ),
-          );
+          await _native('reloadVPN', {
+            ...session!,
+            'configJSON': config,
+            'restoreToken': token,
+          });
         } finally {
           _operation = null;
           done.complete();
@@ -375,7 +410,10 @@ extension _ProxyAutomation on DesktopProxy {
           jsonEncode({
             'apiVersion': 1,
             'method': 'restoreFailover',
-            'payload': {'outbounds': opened.values.toList()},
+            'payload': {
+              'outbounds': opened.values.toList(),
+              'restoreToken': token,
+            },
           }),
         );
         await process.stdin.flush();
@@ -389,16 +427,14 @@ extension _ProxyAutomation on DesktopProxy {
           failover: ready.failover,
         );
     } on Object {
-      // The servers stay missing until the core asks again.
-    } finally {
-      _restoring = false;
+      // The servers stay missing until the core asks again, which looks
+      // their names up anew.
+      if (found != null && identical(_tunnelAddresses, found)) {
+        _tunnelAddresses = keptAddresses;
+        _tunnelNames = keptNames;
+      }
     }
   }
-
-  // Whether a provider's reserve group runs the selected server: its core
-  // owns the choice among the group, and the selection stays on the entry.
-  bool _providerGroupRuns(DesktopCatalog catalog) =>
-      _coreFailover && DesktopAutomation.providerGroup(catalog) != null;
 
   // The selection follows the core: the server it moved new connections to
   // becomes the selected one, as after a failover by restart, so the next
@@ -410,7 +446,7 @@ extension _ProxyAutomation on DesktopProxy {
     final catalog = _catalog;
     if (node == null ||
         catalog == null ||
-        _providerGroupRuns(catalog) ||
+        _coreGroup ||
         _followingCore ||
         _disposed ||
         _storageLost ||
@@ -1002,11 +1038,14 @@ extension _ProxyAutomation on DesktopProxy {
     // exit may refuse the check targets) is only reported, so it cannot
     // restart forever.
     // A core that changes servers by itself leaves this one without it.
+    // So does a provider group's core that found no member working: this
+    // controller's retry is then the one that starts the tunnel again.
     bool deadNow() =>
+        _coreGroupExhausted ||
         _state == 'connected' &&
-        !_coreSelecting &&
-        _livenessFailures >= 2 &&
-        _trafficServer == _serverRevision(_catalog!);
+            !_coreSelecting &&
+            _livenessFailures >= 2 &&
+            _trafficServer == _serverRevision(_catalog!);
     final dead = deadNow();
     // A plain session that is up needs no path reads or saves; one that
     // passes traffic again ends its episode.

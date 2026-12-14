@@ -62,6 +62,7 @@ final class DesktopProxy {
     bool? coreFailover,
     bool? linux,
     Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
+    Future<List<InternetAddress>> Function(String host)? hostLookup,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
@@ -102,7 +103,8 @@ final class DesktopProxy {
        _systemProxy = systemProxy,
        _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
        _linux = linux ?? Platform.isLinux,
-       _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel)));
+       _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel))),
+       _hostLookupIO = hostLookup ?? InternetAddress.lookup;
   final String corePath, domainPath;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
@@ -118,6 +120,8 @@ final class DesktopProxy {
   ]) => _invoke(method, arguments);
   final Future<Process> Function(String) _startProcess;
   final Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int) _tcpDial;
+  // The system resolver, for a name looked up outside a running VPN.
+  final Future<List<InternetAddress>> Function(String host) _hostLookupIO;
   final DesktopRequest? _catalogIO, _platformIO, _domainIO;
   final DomainRequest? _domainSync;
   final Future<String> Function(Future<String> Function(Uint8List))?
@@ -148,10 +152,16 @@ final class DesktopProxy {
   // The revision of each of those servers' configs the core runs. A refresh
   // may give a backup another one, which the tunnel does not take.
   Map<String, Object?> _coreRevisions = const {};
-  // What the running core was started with, and the core's last ask to look
-  // up its missing servers' names again (a provider group, docs/PROVIDERS.md).
+  // What the running core was started with, the session its helper compares
+  // a reload with, whether it runs a provider's reserve group (its selector
+  // then owns the choice among the group, docs/PROVIDERS.md), and the core's
+  // last ask to look up its missing servers' names again: the one being
+  // answered, and a newer one that waits for it.
   _Prepared? _coreReady;
+  CatalogMap? _coreSession;
+  bool _coreGroup = false;
   Object? _coreResolve;
+  CatalogMap? _restoreAsked;
   bool _restoring = false;
   bool _followingCore = false;
   bool _proxyReleased = false;
@@ -232,8 +242,13 @@ final class DesktopProxy {
   int? _pathGeneration;
   int _pathEpoch = 0;
   // What the connection reports: 'noTraffic' first, then a confirmed stall.
-  String? get _reportedLiveness =>
-      _liveness != 'noTraffic' && _transferStalls >= 2 ? 'stalled' : _liveness;
+  // A provider group's core that found no member working has none, whatever
+  // the small checks through it say.
+  String? get _reportedLiveness => _coreGroupExhausted
+      ? 'noTraffic'
+      : _liveness != 'noTraffic' && _transferStalls >= 2
+      ? 'stalled'
+      : _liveness;
   double _pathReadAt = -1000;
   final DateTime Function() _refreshClock;
   static final _platform = MethodChannel(
@@ -1165,7 +1180,7 @@ final class DesktopProxy {
         active != null &&
         active != _catalog?.selected &&
         !_followingCore &&
-        !_providerGroupRuns(_catalog!);
+        !_coreGroup;
   }
 
   Duration _nextAutomationDelay() {
@@ -1184,10 +1199,11 @@ final class DesktopProxy {
       } else {
         final enabled = _automationConfig['enabled'] == true;
         final dead =
+            _coreGroupExhausted ||
             _state == 'connected' &&
-            !_coreSelecting &&
-            _livenessFailures >= 2 &&
-            _trafficServer == _ProxyAutomation._serverRevision(catalog);
+                !_coreSelecting &&
+                _livenessFailures >= 2 &&
+                _trafficServer == _ProxyAutomation._serverRevision(catalog);
         if (!enabled && _state == 'connected' && !dead) {
           if (_liveness == 'ok' && _automation.recovering) consider(now);
         } else {

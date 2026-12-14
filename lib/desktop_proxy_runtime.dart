@@ -518,7 +518,15 @@ extension _ProxyRuntime on DesktopProxy {
   void _coreRuns(DesktopCatalog catalog, _Prepared? ready) {
     final failover = ready?.failover;
     _coreReady = ready;
-    _coreResolve = null;
+    // A reload keeps the session the tunnel was started in.
+    if (ready == null) _coreSession = null;
+    // Whose choice the running core's moves are: a provider group's stay
+    // its selector's for as long as it runs, whatever a later catalog says.
+    _coreGroup =
+        failover != null &&
+        (failover.spec['reserve'] != null ||
+            DesktopAutomation.providerGroup(catalog) != null);
+    _coreResolve = _restoreAsked = null;
     _coreNodes = failover?.nodes ?? const {};
     _coreLayout = failover == null
         ? null
@@ -532,13 +540,21 @@ extension _ProxyRuntime on DesktopProxy {
   // A provider group's start waits in the core for a server that qualifies,
   // the ordinary ones first and then the reserve (xray failoverVerdictBudget,
   // 75 s): its reply may come that much later.
-  Future<void> _startCore(DesktopCatalog catalog, _Prepared ready) => _native(
-    catalog.settings.xrayTunEnabled ? 'runVPN' : 'runXrayFromJson',
-    _corePayload(catalog, ready.config, failover: ready.failover?.spec),
-    timeout: ready.failover?.spec['reserve'] == null
-        ? null
-        : const Duration(seconds: 150),
-  );
+  Future<void> _startCore(DesktopCatalog catalog, _Prepared ready) {
+    final payload = _corePayload(
+      catalog,
+      ready.config,
+      failover: ready.failover?.spec,
+    );
+    _coreSession = payload;
+    return _native(
+      catalog.settings.xrayTunEnabled ? 'runVPN' : 'runXrayFromJson',
+      payload,
+      timeout: ready.failover?.spec['reserve'] == null
+          ? null
+          : const Duration(seconds: 150),
+    );
+  }
 
   // What a core is started with. [failover] names the servers it changes
   // between by itself; a tunnel takes a reload only with the one it has, and

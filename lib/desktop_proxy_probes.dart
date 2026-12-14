@@ -501,9 +501,7 @@ extension _ProxyProbes on DesktopProxy {
                     as List)
               InternetAddress(address as String),
           ]
-        : await InternetAddress.lookup(
-            host,
-          ).timeout(const Duration(seconds: 5));
+        : await _hostLookupIO(host).timeout(const Duration(seconds: 5));
     if (found.isNotEmpty) {
       // Servers that were deleted since leave their entries behind.
       if (_hostAddresses.length >= 2048) _hostAddresses.clear();
