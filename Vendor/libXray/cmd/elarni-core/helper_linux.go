@@ -45,30 +45,37 @@ func linuxTrusted(path string) bool {
 // .deb) as is, otherwise this build's protected copy, installed first behind
 // its own authentication when the build is new to this machine.
 func linuxHelper(executable string) (string, error) {
+	helper, _, err := installedLinuxHelper(executable)
+	return helper, err
+}
+
+// installedLinuxHelper is linuxHelper that also says whether it installed the helper just now.
+func installedLinuxHelper(executable string) (string, bool, error) {
 	if linuxTrusted(executable) {
-		return executable, nil
+		return executable, false, nil
 	}
 	digest, err := fileDigest(executable)
 	if err != nil {
-		return "", errors.New("native_unavailable")
+		return "", false, errors.New("native_unavailable")
 	}
 	helper := filepath.Join(helperDirectory(linuxHelperRoot, digest), "elarni-core")
 	if !linuxHelperTrusted(helper) {
 		installer, cleanup, err := linuxInstaller(executable, digest)
 		if err != nil {
-			return "", errors.New("native_unavailable")
+			return "", false, errors.New("native_unavailable")
 		}
 		defer cleanup()
 		err = linuxElevate(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), installer, "--install-helper")
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
-			return "", errors.New("elevation_denied")
+			return "", false, errors.New("elevation_denied")
 		}
 		if err != nil || !linuxHelperTrusted(helper) {
-			return "", errors.New("elevation_failed")
+			return "", false, errors.New("elevation_failed")
 		}
+		return helper, true, nil
 	}
-	return helper, nil
+	return helper, false, nil
 }
 
 // linuxElevate runs an elevation command (pkexec); tests count them.

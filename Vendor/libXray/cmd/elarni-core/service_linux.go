@@ -29,7 +29,7 @@ const (
 	linuxServiceUnits      = "/etc/systemd/system"
 	linuxServiceSocketPath = "/run/elarni-vpn.sock"
 	linuxServiceSocketUnit = "elarni-vpn.socket"
-	linuxServiceLock       = "/run/elarni-vpn.lock"
+	linuxServiceLock       = "/run/elarni-vpn-service.lock" // not linuxVPNLock: a running tunnel holds that one
 	linuxServiceUnit       = "elarni-vpn@.service"
 	linuxServiceMaxUsers   = 32
 )

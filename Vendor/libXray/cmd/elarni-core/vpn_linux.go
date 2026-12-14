@@ -371,17 +371,19 @@ func runVPN(payload json.RawMessage) (any, error) {
 
 // chooseLinuxSupervisor returns a connection to the supervisor the VPN service starts when an
 // administrator let this account use it, otherwise the pkexec command for this build's helper.
-func chooseLinuxSupervisor(executable string, connect func(executable string) *net.UnixConn, helper func(executable string) (string, error)) (*net.UnixConn, *exec.Cmd, error) {
+func chooseLinuxSupervisor(executable string, connect func(executable string) *net.UnixConn, helper func(executable string) (string, bool, error)) (*net.UnixConn, *exec.Cmd, error) {
 	if service := connect(executable); service != nil {
 		return service, nil, nil
 	}
-	path, err := helper(executable)
+	path, installed, err := helper(executable)
 	if err != nil {
 		return nil, nil, err
 	}
-	// The install may have pointed the service at this build's helper.
-	if service := connect(executable); service != nil {
-		return service, nil, nil
+	// The install may have pointed the service at this build's helper; without one, nothing changed.
+	if installed {
+		if service := connect(executable); service != nil {
+			return service, nil, nil
+		}
 	}
 	return nil, exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), path, "--linux-supervisor"), nil
 }
@@ -415,7 +417,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 		command = exec.Command(executable, "--linux-supervisor")
 		if os.Geteuid() != 0 {
 			// Installing the helper waits for authentication; keep the broker unlocked.
-			service, command, err = chooseLinuxSupervisor(executable, linuxServiceConnection, linuxHelper)
+			service, command, err = chooseLinuxSupervisor(executable, linuxServiceConnection, installedLinuxHelper)
 			if err != nil {
 				return nil, err
 			}

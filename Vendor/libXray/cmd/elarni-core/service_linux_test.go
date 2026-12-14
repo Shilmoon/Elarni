@@ -749,6 +749,13 @@ func TestLinuxServiceSettingAsksOnce(t *testing.T) {
 // Connect takes the VPN service when it admits this build, and asks pkexec otherwise. Installing
 // the helper on the pkexec path may point the service at this build: it is then taken, not a
 // second prompt for the supervisor.
+// A running tunnel holds linuxVPNLock for as long as it runs; the service's changes must not wait for it.
+func TestLinuxServiceLockIsNotTheTunnelLock(t *testing.T) {
+	if linuxServiceLock == linuxVPNLock {
+		t.Fatalf("the VPN service changes wait for the tunnel lock %s", linuxVPNLock)
+	}
+}
+
 func TestLinuxSupervisorChoiceTakesTheServiceAfterAnInstall(t *testing.T) {
 	_, client := linuxSocketPair(t)
 	file, err := net.FileConn(client)
@@ -761,12 +768,15 @@ func TestLinuxSupervisorChoiceTakesTheServiceAfterAnInstall(t *testing.T) {
 	for _, test := range []struct {
 		name            string
 		before, after   bool // the service admits this build before, and after, the helper install
+		fresh           bool // the helper is installed by this start
 		service         bool
 		dials, installs int
 	}{
-		{"listed", true, true, true, 1, 0},
-		{"listed by the install", false, true, true, 2, 1},
-		{"not listed", false, false, false, 2, 1},
+		{"listed", true, true, true, true, 1, 0},
+		{"listed by the install", false, true, true, true, 2, 1},
+		{"not listed", false, false, true, false, 2, 1},
+		// Without an install nothing could have changed: no second try, no second wait.
+		{"not listed, helper already installed", false, true, false, false, 1, 1},
 	} {
 		dials, installs := 0, 0
 		connect := func(path string) *net.UnixConn {
@@ -776,9 +786,9 @@ func TestLinuxSupervisorChoiceTakesTheServiceAfterAnInstall(t *testing.T) {
 			}
 			return connection
 		}
-		install := func(path string) (string, error) {
+		install := func(path string) (string, bool, error) {
 			installs++
-			return serviceHelperFixture, nil
+			return serviceHelperFixture, test.fresh, nil
 		}
 		service, command, err := chooseLinuxSupervisor(executable, connect, install)
 		if err != nil || (service != nil) != test.service || (command != nil) == test.service || dials != test.dials || installs != test.installs {
@@ -788,7 +798,7 @@ func TestLinuxSupervisorChoiceTakesTheServiceAfterAnInstall(t *testing.T) {
 			t.Fatalf("%s: pkexec runs %q", test.name, command.Args)
 		}
 	}
-	failed := func(string) (string, error) { return "", fmt.Errorf("elevation_denied") }
+	failed := func(string) (string, bool, error) { return "", false, fmt.Errorf("elevation_denied") }
 	if service, command, err := chooseLinuxSupervisor(executable, func(string) *net.UnixConn { return nil }, failed); err == nil ||
 		err.Error() != "elevation_denied" || service != nil || command != nil {
 		t.Fatalf("a refused install gave service %v, command %v, %v", service != nil, command, err)
