@@ -186,6 +186,7 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	logCursor := xray.LastLogSeq()
 	// EOF detection cannot wait for Invoke: startup can hold the core mutex.
 	requests := make(chan string, 1)
+	restores := make(chan string, 1)
 	closed := make(chan struct{})
 	// Written before the first request is sent, read after it is received.
 	var request struct {
@@ -209,6 +210,22 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 					default: // Only one outstanding session or lease command is allowed.
 						close(closed)
 						return
+					}
+				}
+			} else if request.Method == "runXrayFromJson" {
+				// A running local proxy core takes the outbounds of a reserve policy's missing
+				// servers (xray.RestoreFailover); any other command is a protocol violation.
+				for scanner.Scan() {
+					line := scanner.Text()
+					var next struct {
+						Method string `json:"method"`
+					}
+					if json.Unmarshal([]byte(line), &next) != nil || next.Method != "restoreFailover" {
+						break
+					}
+					select {
+					case restores <- line:
+					default: // One restore at a time; the core asks again for the next.
 					}
 				}
 			} else {
@@ -283,6 +300,11 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 		select {
 		case <-closed:
 			return 0
+		case raw := <-restores:
+			// Its outcome shows in the failover status the app reads; nothing answers it.
+			if result.run {
+				go invoke(raw)
+			}
 		case <-pathChanged:
 			if !request.Payload.StreamMetrics {
 				continue

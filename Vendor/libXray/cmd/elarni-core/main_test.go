@@ -221,6 +221,45 @@ func TestParentEOFAfterReadinessStopsCore(t *testing.T) {
 	<-stopped
 }
 
+// A running local proxy core takes the outbounds of a reserve policy's missing servers on its
+// input, without a reply; any other later line ends it, as a second one-shot command does.
+func TestLocalProxyCoreTakesRestoresOnly(t *testing.T) {
+	input, parent := io.Pipe()
+	output, child := io.Pipe()
+	defer input.Close()
+	defer parent.Close()
+	defer output.Close()
+	defer child.Close()
+	restored := make(chan string, 1)
+	done := make(chan int, 1)
+	go func() {
+		done <- serve(input, child, func(raw string) response {
+			if strings.Contains(raw, "restoreFailover") {
+				restored <- raw
+				return response{text: `{"success":true}`}
+			}
+			return response{text: `{"success":true}`, run: true}
+		}, func() error { return nil }, func() bool { return true }, nil)
+	}()
+	_, _ = io.WriteString(parent, `{"method":"runXrayFromJson","payload":{}}`+"\n")
+	reader := bufio.NewReader(output)
+	if line, err := reader.ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
+		t.Fatal("missing readiness response")
+	}
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"restoreFailover","payload":{"outbounds":[]}}`+"\n")
+	select {
+	case <-restored:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the restore was not taken")
+	}
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"stopXray"}`+"\n")
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("another command did not end the core")
+	}
+}
+
 type failedWriter struct{}
 
 func (failedWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }

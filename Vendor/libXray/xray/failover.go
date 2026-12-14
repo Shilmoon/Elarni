@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -15,16 +16,19 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
+	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/app/dispatcher"
 	appdns "github.com/xtls/xray-core/app/dns"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/infra/conf"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -59,6 +63,11 @@ type FailoverSpec struct {
 	// take the traffic only when no other member qualifies, and the traffic goes back from them
 	// when one does again. Without it every member is ordinary.
 	Reserve []string `json:"reserve,omitempty"`
+	// Missing are members of a reserve policy whose outbounds are closed: their servers' names had
+	// no address when the host prepared the start. They stay in the policy, are neither asked nor
+	// taken, and the selector asks the host to look them up again (FailoverStatus.Resolve) until
+	// RestoreFailover gives them their outbounds.
+	Missing []string `json:"missing,omitempty"`
 }
 
 // FailoverMember is one server as the selector sees it.
@@ -92,6 +101,9 @@ type FailoverStatus struct {
 	Members   []FailoverMember `json:"members"`
 	// Pending: a reserve policy's start has not yet found the server it begins with.
 	Pending bool `json:"pending,omitempty"`
+	// Resolve grows each time the selector asks the host to look up the names of its missing
+	// servers (FailoverSpec.Missing) again and restore those that have an address.
+	Resolve uint64 `json:"resolve,omitempty"`
 }
 
 type failoverTimings struct {
@@ -198,6 +210,8 @@ type failoverMember struct {
 	carried bool
 	// A provider's metered reserve server.
 	reserve bool
+	// Its outbound is closed until the host restores it (FailoverSpec.Missing).
+	missing bool
 }
 
 type failover struct {
@@ -215,6 +229,8 @@ type failover struct {
 
 	mu     sync.Mutex
 	status FailoverStatus
+	// The tags of the missing servers whose outbounds RestoreFailover has not put in place yet.
+	missingTags map[string]bool
 
 	// When the selector last opened a connection, or will: its probes ask their pages apart.
 	pacing sync.Mutex
@@ -261,6 +277,12 @@ type failover struct {
 	backDone   sync.WaitGroup
 	backs      chan failoverBack
 	backLeft   time.Time
+	// The missing servers: when the host is next asked to look them up, at which step of the
+	// waits, and how many times it was asked; and the outbounds RestoreFailover put in place.
+	resolveAt   time.Time
+	resolveStep int
+	resolves    uint64
+	restored    chan failoverRestored
 	// The transfer checks of the server in use: how many, when the last ended and the next is
 	// due, and the stalls in a row. due: the next one waits for no traffic. suspected: a
 	// connection waited behind a probe that passed since the last one. doubts: the checks that
@@ -323,8 +345,19 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 	if len(spec.Reserve) != 0 && len(spec.Transfers) == 0 {
 		return errors.New("failover_invalid")
 	}
+	missing := map[string]bool{}
+	for _, tag := range spec.Missing {
+		if missing[tag] || !slices.Contains(spec.Members, tag) || len(spec.Reserve) == 0 {
+			return errors.New("failover_invalid")
+		}
+		missing[tag] = true
+	}
+	if len(missing) == len(spec.Members) {
+		return errors.New("failover_invalid")
+	}
 	f := &failover{spec: spec, timings: timings, server: coreServer, routes: routes, open: open, done: make(chan struct{}),
-		turn: make(chan struct{}), backFirst: -1, backs: make(chan failoverBack, 1)}
+		turn: make(chan struct{}), backFirst: -1, backs: make(chan failoverBack, 1),
+		restored: make(chan failoverRestored, failoverMembers), missingTags: missing}
 	leftOut := false
 	seen := map[string]bool{}
 	for i, tag := range spec.Members {
@@ -352,7 +385,8 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 			leftOut = true
 			continue
 		}
-		f.members = append(f.members, &failoverMember{tag: tag, set: set, health: handler.Health(), reserve: reserve[tag]})
+		f.members = append(f.members, &failoverMember{tag: tag, set: set, health: handler.Health(), reserve: reserve[tag],
+			missing: missing[tag]})
 	}
 	// A reserve policy holds only for its whole group: with a server left out, the ordinary ones
 	// carry on without the reserve rather than spend metered traffic the provider did not plan.
@@ -360,7 +394,9 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 	if f.policy && leftOut {
 		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "Failover: the reserve policy is off; a server was left out."})
 		f.policy = false
-		f.members = slices.DeleteFunc(f.members, func(member *failoverMember) bool { return member.reserve })
+		// Nor do the servers without an address stay: nothing restores them.
+		f.members = slices.DeleteFunc(f.members, func(member *failoverMember) bool { return member.reserve || member.missing })
+		f.missingTags = map[string]bool{}
 	}
 	if len(f.members) < 2 {
 		return errors.New("failover_invalid")
@@ -369,15 +405,22 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 	// nothing has moved it since: the tunnel is on that server, and the first one is where a core
 	// before this one left it. Anything else the balancer holds is what an earlier selector of
 	// this core left, and the selector begins with the first server.
+	// A policy whose first server has no address begins with its first ordinary server that has
+	// one, or with its first reserve server when no ordinary one has: the start checks it strictly.
 	if seq, set, balancer, member := routes.Selected(); coreRuleSets != nil && seq != 0 && seq == coreRuleSets.startSeq &&
 		balancer == spec.Balancer {
-		f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool { return known.tag == member && known.set == set })
+		f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool {
+			return known.tag == member && known.set == set && !known.missing
+		})
 	} else {
 		f.active = -1
 	}
 	if f.active < 0 {
-		f.active = 0
-		if _, err := routes.Select(spec.Balancer, f.members[0].tag, f.members[0].set); err != nil {
+		f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool { return !known.missing && !known.reserve })
+		if f.active < 0 {
+			f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool { return !known.missing })
+		}
+		if _, err := routes.Select(spec.Balancer, f.members[f.active].tag, f.members[f.active].set); err != nil {
 			return errors.New("failover_invalid")
 		}
 	}
@@ -386,6 +429,9 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 	f.since = time.Now()
 	f.transferAt, f.due = f.since.Add(timings.transferDelay), true
 	f.pending, f.qualifying = f.policy, f.policy
+	if slices.ContainsFunc(f.members, func(member *failoverMember) bool { return member.missing }) {
+		f.resolveAt, f.resolveStep = f.since.Add(timings.returns[0]), min(1, len(timings.returns)-1)
+	}
 	f.publish()
 	ctx, cancel := context.WithCancel(context.Background())
 	// The host tells the core's sockets of a network change or a wake, on every platform.
@@ -450,15 +496,18 @@ func (f *failover) pathChanged() {
 	f.changed.Store(true)
 }
 
-// failoverVerdictBudget bounds how long a start waits for a reserve policy's first verdict.
-const failoverVerdictBudget = 20 * time.Second
+// failoverVerdictBudget bounds how long a start waits for a reserve policy's first verdict. It
+// holds a whole start round, every ordinary server and then each reserve one checked strictly with
+// its transfer (about 60 s at worst with three ordinary servers and two reserve ones), and the
+// hosts' start deadlines are longer.
+var failoverVerdictBudget = 75 * time.Second
 
 // FailoverStartWorks waits for a reserve policy's first verdict and reports false when no server
-// works. One still pending when the budget runs out lets the start go on; its status says pending
-// until a server qualifies. Without a policy it reports true at once.
+// works, or when none qualified within the budget: the start is never reported as working before
+// a server qualified. Without a policy it reports true at once.
 func FailoverStartWorks() bool {
 	status, running := AwaitFailoverVerdict(failoverVerdictBudget)
-	return !running || status.Pending || !status.Exhausted
+	return !running || !status.Pending && !status.Exhausted
 }
 
 // AwaitFailoverVerdict waits, at most budget, for the first verdict of a reserve policy's start:
@@ -480,7 +529,9 @@ func (f *failover) publish() {
 	members := make([]FailoverMember, len(f.members))
 	for i, member := range f.members {
 		members[i] = FailoverMember{Tag: member.tag, Set: member.set, State: "standby", Reason: member.reason, Reserve: member.reserve}
-		if !member.failedAt.IsZero() {
+		if member.missing {
+			members[i].State = "missing"
+		} else if !member.failedAt.IsZero() {
 			members[i].State, members[i].FailedAt = "failed", member.failedAt.UnixMilli()
 		}
 		if i == f.active {
@@ -492,9 +543,10 @@ func (f *failover) publish() {
 	// The host follows the server in use and whether one is left to move to: it is told when either
 	// changed, not of the start, which it made itself.
 	told := f.status.Seq != 0 && (f.status.Active != f.members[f.active].tag || f.status.Exhausted != f.exhausted ||
-		f.status.Pending != f.pending)
+		f.status.Pending != f.pending || f.status.Resolve != f.resolves)
 	f.status = FailoverStatus{Seq: f.status.Seq + 1, Active: f.members[f.active].tag, Since: f.since.UnixMilli(),
-		Switches: f.switches, Checks: f.checks, Transfers: f.transfers, Exhausted: f.exhausted, Members: members, Pending: f.pending}
+		Switches: f.switches, Checks: f.checks, Transfers: f.transfers, Exhausted: f.exhausted, Members: members, Pending: f.pending,
+		Resolve: f.resolves}
 	if told {
 		coreChanged()
 	}
@@ -847,7 +899,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 	var candidates, cooling []int
 	for i, member := range f.members {
 		switch age := now.Sub(member.failedAt); {
-		case i == f.active:
+		case i == f.active || member.missing:
 		case f.policy && !member.reserve:
 			candidates = append(candidates, i)
 		case f.policy:
@@ -965,6 +1017,9 @@ func (f *failover) run(ctx context.Context) {
 		case back := <-f.backs:
 			f.cameBack(back)
 			continue
+		case restored := <-f.restored:
+			f.restore(restored, time.Now())
+			continue
 		case <-ticker.C:
 		}
 		if !f.server.IsHealthy() {
@@ -980,11 +1035,14 @@ func (f *failover) run(ctx context.Context) {
 			member.probed = time.Time{}
 			f.exhausted, f.rounds, f.failures, f.passes, f.unchecked = false, 0, 0, 0, true
 			f.transferAt, f.stalls, f.due, f.suspected, f.doubts = now.Add(f.timings.transferDelay), 0, true, false, 0
-			// A way back that was being checked starts over on the new path, at once.
+			// A way back that was being checked starts over on the new path, at once, and so do the
+			// lookups of the missing servers' names.
 			f.stopBack()
 			f.backFirst, f.backAt = -1, now
+			f.resolveAt, f.resolveStep = now, 0
 			f.publish()
 		}
+		f.askLookups(now)
 		if f.qualifying {
 			// A reserve policy's start: the server it begins with is checked strictly at once, and
 			// a round finds another when it fails.
@@ -1126,6 +1184,243 @@ func (f *failover) run(ctx context.Context) {
 	}
 }
 
+// restoreMu keeps restores one at a time.
+var restoreMu sync.Mutex
+
+// restoring is a missing server's outbound on its way back: its tag, as built, and the outbounds
+// it leads through.
+type restoring struct {
+	tag    string
+	config *core.OutboundHandlerConfig
+	leads  []string
+}
+
+// outboundLeads are the outbounds an outbound's connections go through.
+func outboundLeads(raw json.RawMessage) ([]string, error) {
+	var leads struct {
+		ProxySettings *struct {
+			Tag string `json:"tag"`
+		} `json:"proxySettings"`
+		StreamSettings *struct {
+			Sockopt *struct {
+				DialerProxy string `json:"dialerProxy"`
+			} `json:"sockopt"`
+		} `json:"streamSettings"`
+	}
+	if err := json.Unmarshal(raw, &leads); err != nil {
+		return nil, err
+	}
+	var tags []string
+	if leads.ProxySettings != nil && leads.ProxySettings.Tag != "" {
+		tags = append(tags, leads.ProxySettings.Tag)
+	}
+	if leads.StreamSettings != nil && leads.StreamSettings.Sockopt != nil && leads.StreamSettings.Sockopt.DialerProxy != "" {
+		tags = append(tags, leads.StreamSettings.Sockopt.DialerProxy)
+	}
+	return tags, nil
+}
+
+// RestoreFailover gives the running selector the outbounds of missing servers (FailoverSpec.Missing)
+// whose names have an address now, each prepared by the host as it prepares a start, its address
+// pinned as there: each takes the place of its closed outbound, and the server stands by as any
+// other. The core does not restart and the server in use stays in use; on a reserve the way back
+// checks the restored server as it checks any other ordinary one before new connections move.
+// Nothing changes when one of them is not a missing server's, does not build, or leads through
+// an outbound that is closed too. A tunnel the desktop helpers run takes the same through
+// ReloadRouting, which frames the outbounds as the tunnel's start did.
+func RestoreFailover(outbounds []json.RawMessage) error {
+	var all []restoring
+	raws := map[string]json.RawMessage{}
+	for _, raw := range outbounds {
+		var detour conf.OutboundDetourConfig
+		leads, err := outboundLeads(raw)
+		if err != nil || json.Unmarshal(raw, &detour) != nil || detour.Tag == "" || raws[detour.Tag] != nil {
+			return errors.New("failover_invalid")
+		}
+		raws[detour.Tag] = raw
+		wrapped, err := json.Marshal(map[string]any{"outbounds": []json.RawMessage{raw}})
+		if err != nil {
+			return errors.New("failover_invalid")
+		}
+		if err := share.ValidateClientFileAccess(wrapped); err != nil {
+			return fmt.Errorf("xray_config_invalid: %w", err)
+		}
+		config, err := detour.Build()
+		if err != nil {
+			return fmt.Errorf("xray_config_invalid: %w", err)
+		}
+		all = append(all, restoring{tag: detour.Tag, config: config, leads: leads})
+	}
+	if len(all) == 0 {
+		return errors.New("failover_invalid")
+	}
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	if coreServer == nil || !coreServer.IsHealthy() {
+		return errors.New("xray is not running")
+	}
+	f, err := restorable(all)
+	if err != nil {
+		return err
+	}
+	done, err := restoreOutbounds(all)
+	for _, restored := range done {
+		runningConfig = withOutbound(runningConfig, restored.tag, raws[restored.tag])
+	}
+	f.restoredAll(done)
+	return err
+}
+
+// restorable is the selector the outbounds are restored to, when each is a missing server's and
+// leads through no closed outbound. Holds coreServerMu.
+func restorable(all []restoring) (*failover, error) {
+	f := coreFailover
+	if f == nil {
+		return nil, errors.New("failover_not_running")
+	}
+	closed := closedOutbounds(runningConfig)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, item := range all {
+		if !f.missingTags[item.tag] || slices.ContainsFunc(item.leads, func(tag string) bool { return closed[tag] || f.missingTags[tag] }) {
+			return nil, errors.New("failover_invalid")
+		}
+	}
+	return f, nil
+}
+
+// restoreOutbounds puts each outbound in the place of its closed one, up to the first that cannot
+// take it, which stays closed. Holds coreServerMu.
+func restoreOutbounds(all []restoring) (done []failoverRestored, err error) {
+	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !managed {
+		return nil, errors.New("failover_unsupported")
+	}
+	for _, item := range all {
+		old := manager.GetHandler(item.tag)
+		if err := manager.RemoveHandler(context.Background(), item.tag); err != nil {
+			return done, fmt.Errorf("xray_reload_failed: %w", err)
+		}
+		err := core.AddOutboundHandler(coreServer, item.config)
+		handler, watched := manager.GetHandler(item.tag).(*proxyman.Handler)
+		if err != nil || !watched {
+			// The closed outbound goes back: the server stays missing.
+			_ = manager.RemoveHandler(context.Background(), item.tag)
+			if old != nil {
+				_ = manager.AddHandler(context.Background(), old)
+			}
+			return done, fmt.Errorf("xray_reload_failed: %v", err)
+		}
+		if old != nil {
+			_ = common.Close(old)
+		}
+		done = append(done, failoverRestored{tag: item.tag, health: handler.Health()})
+	}
+	return done, nil
+}
+
+// restoredAll hands the restored servers to the loop, whose channel holds one for each member.
+func (f *failover) restoredAll(done []failoverRestored) {
+	f.mu.Lock()
+	for _, restored := range done {
+		delete(f.missingTags, restored.tag)
+	}
+	f.mu.Unlock()
+	for _, restored := range done {
+		f.restored <- restored
+	}
+}
+
+// closedOutbounds are the tags of the closed outbounds of a configuration.
+func closedOutbounds(configJSON string) map[string]bool {
+	var config struct {
+		Outbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+		} `json:"outbounds"`
+	}
+	closed := map[string]bool{}
+	if json.Unmarshal([]byte(configJSON), &config) == nil {
+		for _, item := range config.Outbounds {
+			if item.Protocol == "blackhole" {
+				closed[item.Tag] = true
+			}
+		}
+	}
+	return closed
+}
+
+// withOutbound is a configuration with its outbound tag replaced by raw; one it cannot read is
+// left as it is, which a later reload takes for another configuration.
+func withOutbound(configJSON, tag string, raw json.RawMessage) string {
+	var config map[string]json.RawMessage
+	var outbounds []json.RawMessage
+	if json.Unmarshal([]byte(configJSON), &config) != nil || json.Unmarshal(config["outbounds"], &outbounds) != nil {
+		return configJSON
+	}
+	for i, item := range outbounds {
+		var named struct {
+			Tag string `json:"tag"`
+		}
+		if json.Unmarshal(item, &named) == nil && named.Tag == tag {
+			outbounds[i] = raw
+		}
+	}
+	list, err := json.Marshal(outbounds)
+	if err != nil {
+		return configJSON
+	}
+	config["outbounds"] = list
+	text, err := json.Marshal(config)
+	if err != nil {
+		return configJSON
+	}
+	return string(text)
+}
+
+// askLookups asks the host, when it is time, to look up the missing servers' names again: 30 s
+// after the start, then 60 s and 180 s apart, and at once after a network change or a wake.
+func (f *failover) askLookups(now time.Time) {
+	if !f.policy || now.Before(f.resolveAt) || !slices.ContainsFunc(f.members, func(member *failoverMember) bool { return member.missing }) {
+		return
+	}
+	f.resolves++
+	f.resolveAt = now.Add(f.timings.returns[f.resolveStep])
+	f.resolveStep = min(f.resolveStep+1, len(f.timings.returns)-1)
+	f.publish()
+}
+
+// failoverRestored is a missing server's outbound RestoreFailover put in place, by its tag.
+type failoverRestored struct {
+	tag    string
+	health *proxyman.Health
+}
+
+// restore takes a missing server back on the loop: it stands by as any other. On a reserve, the
+// way back asks it next, at once, and with no server that answers the next retry is now.
+func (f *failover) restore(restored failoverRestored, now time.Time) {
+	i := slices.IndexFunc(f.members, func(member *failoverMember) bool { return member.tag == restored.tag && member.missing })
+	if i < 0 {
+		return
+	}
+	member := f.members[i]
+	member.missing, member.health = false, restored.health
+	member.recovered()
+	member.probed, member.cleared = time.Time{}, time.Time{}
+	log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
+		"Failover: server [%s] has an address again and stands by.", member.tag)})
+	switch {
+	case f.exhausted:
+		f.retryAt = now
+	case f.policy && f.members[f.active].reserve && !member.reserve && f.backCancel == nil:
+		f.backFirst, f.backAt = -1, now
+		f.backNext = slices.Index(f.ordinary(), i)
+	}
+	f.publish()
+}
+
 // failoverBack is what a check of the way back from a reserve found, and what it began under: the
 // network path, the epoch, and the ordinary server it asked. transferred says it checked a
 // transfer too, with verdict.
@@ -1160,7 +1455,7 @@ func (f *failover) stopBack() {
 func (f *failover) ordinary() []int {
 	var places []int
 	for i, member := range f.members {
-		if !member.reserve {
+		if !member.reserve && !member.missing {
 			places = append(places, i)
 		}
 	}
@@ -1175,6 +1470,10 @@ func (f *failover) goBack(ctx context.Context, now time.Time) {
 		return
 	}
 	places := f.ordinary()
+	// With no ordinary server that has an address, the way back waits for one to be restored.
+	if len(places) == 0 {
+		return
+	}
 	candidate := f.backFirst
 	if candidate < 0 {
 		candidate = places[f.backNext%len(places)]

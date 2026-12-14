@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"slices"
 	"testing"
@@ -40,14 +41,17 @@ func reserveCertificate(t *testing.T) (*tls.Config, *x509.CertPool) {
 }
 
 // reserveCore is a running core whose balancer holds the ordinary servers a and b and the
-// provider's reserve servers r and s, each answering the probe's HTTPS 204 page.
+// provider's reserve servers r and s, each answering the probe's HTTPS 204 page. A server named
+// closed has a closed outbound, as one whose name had no address at the start.
 type reserveCore struct {
 	*failoverCore
 	r, s    *failoverServer
 	servers map[string]*failoverServer
+	// The configuration the core started with.
+	raw string
 }
 
-func newReserveCore(t *testing.T) *reserveCore {
+func newReserveCore(t *testing.T, closed ...string) *reserveCore {
 	t.Helper()
 	trusted, pool := reserveCertificate(t)
 	previous := failoverRoots
@@ -60,6 +64,9 @@ func newReserveCore(t *testing.T) *reserveCore {
 		server.tls = trusted
 	}
 	outbound := func(tag string, server *failoverServer) any {
+		if slices.Contains(closed, tag) {
+			return map[string]any{"tag": tag, "protocol": "blackhole", "settings": map[string]any{}}
+		}
 		return map[string]any{"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": server.address}}
 	}
 	raw, err := json.Marshal(map[string]any{
@@ -78,8 +85,27 @@ func newReserveCore(t *testing.T) *reserveCore {
 	if err := RunXrayFromJSON(string(raw)); err != nil {
 		t.Fatal(err)
 	}
+	c.raw = string(raw)
 	t.Cleanup(func() { _ = StopXray() })
 	return c
+}
+
+// outbound is server tag's outbound as the host prepares it once its name has an address.
+func (c *reserveCore) outbound(tag string) map[string]any {
+	return map[string]any{"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": c.servers[tag].address}}
+}
+
+// restore gives the core the outbounds of servers whose names have an address now.
+func (c *reserveCore) restore(tags ...string) error {
+	var outbounds []json.RawMessage
+	for _, tag := range tags {
+		raw, err := json.Marshal(c.outbound(tag))
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		outbounds = append(outbounds, raw)
+	}
+	return RestoreFailover(outbounds)
 }
 
 // reserveTimings are the test timings with the way back from a reserve in milliseconds.
@@ -336,5 +362,226 @@ func TestReserveSpecIsChecked(t *testing.T) {
 				t.Fatalf("start: %v", err)
 			}
 		})
+	}
+}
+
+// missingSpec is the policy with servers whose names had no address at the start.
+func missingSpec(missing ...string) FailoverSpec {
+	spec := reserveSpec()
+	spec.Missing = missing
+	return spec
+}
+
+func (c *reserveCore) startMissing(timings failoverTimings, missing ...string) FailoverStatus {
+	c.t.Helper()
+	if err := startFailover(missingSpec(missing...), timings); err != nil {
+		c.t.Fatal(err)
+	}
+	return waitFailover(c.t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
+}
+
+func memberStates(status FailoverStatus) map[string]string {
+	states := map[string]string{}
+	for _, member := range status.Members {
+		states[member.Tag] = member.State
+	}
+	return states
+}
+
+// A first server whose name had no address leaves the policy whole: the next ordinary server takes
+// the traffic, the reserve is not asked, and the first one is told apart as missing.
+func TestReserveStartsWithoutTheFirstServersAddress(t *testing.T) {
+	c := newReserveCore(t, "a")
+	status := c.startMissing(reserveTimings(), "a")
+	if status.Active != "b" || status.Exhausted || memberStates(status)["a"] != "missing" {
+		t.Fatalf("after the start: %+v", status)
+	}
+	if !status.Members[2].Reserve || !status.Members[3].Reserve {
+		t.Fatalf("the policy is off: %+v", status.Members)
+	}
+	if !FailoverStartWorks() {
+		t.Fatal("the start does not work on the next ordinary server")
+	}
+	if c.r.accepted.Load() != 0 || c.s.accepted.Load() != 0 {
+		t.Fatalf("the reserve was asked: r %d, s %d", c.r.accepted.Load(), c.s.accepted.Load())
+	}
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
+		t.Fatalf("through the core: %q", answer)
+	}
+}
+
+// With no ordinary server's name resolved, the reserve takes the traffic once it qualified; the
+// core keeps asking for the missing names and, once the host restores one, goes back to it after
+// the checks of the way back, without a restart and with the reserve's flows kept.
+func TestReserveRunsWhileNoOrdinaryServerHasAnAddress(t *testing.T) {
+	c := newReserveCore(t, "a", "b")
+	timings := reserveTimings()
+	status := c.startMissing(timings, "a", "b")
+	if status.Active != "r" || status.Exhausted {
+		t.Fatalf("after the start: %+v", status)
+	}
+	if !FailoverStartWorks() {
+		t.Fatal("the start does not work on a qualified reserve")
+	}
+	asked := waitFailover(t, "a lookup of the missing names", func(status FailoverStatus) bool { return status.Resolve >= 2 })
+	held := c.hold("site.test")
+	if held.server != "r" {
+		t.Fatalf("held through %q", held.server)
+	}
+	if err := c.restore("a"); err != nil {
+		t.Fatal(err)
+	}
+	status = waitFailover(t, "the way back", func(status FailoverStatus) bool { return status.Active == "a" })
+	if memberStates(status)["a"] == "missing" || memberStates(status)["b"] != "missing" || status.Switches != asked.Switches+1 {
+		t.Fatalf("back on the first server: %+v", status)
+	}
+	if answer := c.fetch("site.test", "/", 5*time.Second); answer != "a" {
+		t.Fatalf("after the way back: %q", answer)
+	}
+	if !held.echoes() {
+		t.Fatal("the way back ended a flow of the reserve")
+	}
+}
+
+// A restored server that does not answer leaves a healthy reserve alone.
+func TestReserveKeepsAHealthyReserveForARestoredServerThatFails(t *testing.T) {
+	c := newReserveCore(t, "a", "b")
+	c.startMissing(reserveTimings(), "a", "b")
+	c.quiet("a")
+	if err := c.restore("a"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for c.a.accepted.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if status, _ := ReadFailover(); status.Active != "r" || status.Exhausted || memberStates(status)["a"] == "missing" {
+		t.Fatalf("after the restored server failed: %+v", status)
+	}
+}
+
+// The missing names are asked for again on the 30/60/180 s steps and at once on a network change.
+func TestReserveAsksForTheMissingNamesOnANetworkChange(t *testing.T) {
+	c := newReserveCore(t, "a")
+	timings := reserveTimings()
+	timings.returns = []time.Duration{time.Hour}
+	status := c.startMissing(timings, "a")
+	time.Sleep(100 * time.Millisecond)
+	if now, _ := ReadFailover(); now.Resolve != status.Resolve {
+		t.Fatalf("asked before its time: %+v", now)
+	}
+	internet.SocketPathChanged()
+	waitFailover(t, "after the network change", func(now FailoverStatus) bool { return now.Resolve > status.Resolve })
+	// Nothing is asked for once every name has an address.
+	if err := c.restore("a"); err != nil {
+		t.Fatal(err)
+	}
+	waitFailover(t, "after the restore", func(now FailoverStatus) bool { return memberStates(now)["a"] != "missing" })
+	before, _ := ReadFailover()
+	internet.SocketPathChanged()
+	time.Sleep(200 * time.Millisecond)
+	if now, _ := ReadFailover(); now.Resolve != before.Resolve {
+		t.Fatalf("asked with nothing missing: %+v", now)
+	}
+}
+
+// Only a missing server's outbound is restored, and only while the selector runs.
+func TestReserveRestoreIsChecked(t *testing.T) {
+	c := newReserveCore(t, "a")
+	c.startMissing(reserveTimings(), "a")
+	if err := c.restore("b"); err == nil {
+		t.Fatal("a server that has its address was restored")
+	}
+	if err := RestoreFailover([]json.RawMessage{json.RawMessage(`{"tag":"x","protocol":"freedom"}`)}); err == nil {
+		t.Fatal("an unknown outbound was restored")
+	}
+	if err := RestoreFailover([]json.RawMessage{json.RawMessage(`{"tag":"a","protocol":"nonsense"}`)}); err == nil {
+		t.Fatal("an outbound that does not build was restored")
+	}
+	if status, _ := ReadFailover(); memberStates(status)["a"] != "missing" {
+		t.Fatalf("a refused restore changed the server: %+v", status)
+	}
+	StopFailover()
+	if err := c.restore("a"); err == nil {
+		t.Fatal("a restore without a selector")
+	}
+}
+
+// Missing servers belong to a whole policy: not without one, not every ordinary and reserve one,
+// and only servers the policy names.
+func TestReserveMissingSpecIsChecked(t *testing.T) {
+	newReserveCore(t, "a", "b", "r", "s")
+	for name, change := range map[string]func(*FailoverSpec){
+		"no policy":    func(spec *FailoverSpec) { spec.Reserve = nil; spec.Missing = []string{"a"} },
+		"all missing":  func(spec *FailoverSpec) { spec.Missing = []string{"a", "b", "r", "s"} },
+		"unknown":      func(spec *FailoverSpec) { spec.Missing = []string{"x"} },
+		"repeated":     func(spec *FailoverSpec) { spec.Missing = []string{"a", "a"} },
+		"all reserves": func(spec *FailoverSpec) { spec.Missing = []string{"r", "s"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := reserveSpec()
+			change(&spec)
+			err := startFailover(spec, reserveTimings())
+			StopFailover()
+			if want := name == "all reserves"; (err == nil) != want {
+				t.Fatalf("start: %v", err)
+			}
+		})
+	}
+}
+
+// A start whose verdict does not come within the host's budget is no working start: the host
+// reports a failed connection rather than a connected one.
+func TestReservePendingStartDoesNotWork(t *testing.T) {
+	c := newReserveCore(t)
+	c.quiet("a")
+	timings := reserveTimings()
+	timings.probe = 3 * time.Second
+	previous := failoverVerdictBudget
+	failoverVerdictBudget = 200 * time.Millisecond
+	t.Cleanup(func() { failoverVerdictBudget = previous })
+	if err := startFailover(reserveSpec(), timings); err != nil {
+		t.Fatal(err)
+	}
+	if FailoverStartWorks() {
+		t.Fatal("a pending start works")
+	}
+}
+
+// A desktop tunnel restores through a reload: the configuration it started with, with the missing
+// server's outbound open. An outbound opened that is no missing server's needs a restart.
+func TestReserveReloadRestoresAMissingServer(t *testing.T) {
+	c := newReserveCore(t, "a", "s")
+	c.startMissing(reserveTimings(), "a")
+	reopen := func(tag string) string {
+		var config map[string]any
+		if err := json.Unmarshal([]byte(c.raw), &config); err != nil {
+			t.Fatal(err)
+		}
+		for i, item := range config["outbounds"].([]any) {
+			if item.(map[string]any)["tag"] == tag {
+				config["outbounds"].([]any)[i] = c.outbound(tag)
+			}
+		}
+		raw, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	if err := ReloadRouting(reopen("s")); !errors.Is(err, ErrRestartNeeded) {
+		t.Fatalf("an outbound that no missing server has was opened: %v", err)
+	}
+	if err := ReloadRouting(reopen("a")); err != nil {
+		t.Fatal(err)
+	}
+	status := waitFailover(t, "after the reload", func(status FailoverStatus) bool { return memberStates(status)["a"] != "missing" })
+	if status.Active != "b" {
+		t.Fatalf("the reload moved the traffic: %+v", status)
+	}
+	// What runs now is what the next reload compares with.
+	if err := ReloadRouting(reopen("a")); err != nil {
+		t.Fatal(err)
 	}
 }

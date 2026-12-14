@@ -34,6 +34,9 @@ var runningConfig string
 type routingChange struct {
 	added   []string
 	removed []string
+	// reopened are outbounds the running configuration has closed and the next one opens: a
+	// reserve policy's missing servers (RestoreFailover), or a restart.
+	reopened map[string]json.RawMessage
 }
 
 // canonical is the value's JSON with object keys in order, so equal settings compare equal
@@ -134,30 +137,32 @@ func routingDiff(running, next string) (routingChange, error) {
 	if !okBefore || !okAfter || restBefore != restAfter {
 		return change, ErrRestartNeeded
 	}
-	outbounds := func(raw json.RawMessage) (tags []string, byTag map[string]string, ok bool) {
+	outbounds := func(raw json.RawMessage) (tags []string, byTag map[string]string, raws map[string]json.RawMessage, ok bool) {
 		var list []json.RawMessage
 		if len(raw) > 0 && json.Unmarshal(raw, &list) != nil {
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
 		byTag = map[string]string{}
+		raws = map[string]json.RawMessage{}
 		for _, item := range list {
 			var named struct {
 				Tag string `json:"tag"`
 			}
 			// One without a tag cannot be told from another, nor removed.
 			if json.Unmarshal(item, &named) != nil || named.Tag == "" {
-				return nil, nil, false
+				return nil, nil, nil, false
 			}
 			if _, repeated := byTag[named.Tag]; repeated {
-				return nil, nil, false
+				return nil, nil, nil, false
 			}
 			tags = append(tags, named.Tag)
 			byTag[named.Tag] = canonical(item)
+			raws[named.Tag] = item
 		}
-		return tags, byTag, true
+		return tags, byTag, raws, true
 	}
-	tagsBefore, settingsBefore, okBefore := outbounds(before["outbounds"])
-	tagsAfter, settingsAfter, okAfter := outbounds(after["outbounds"])
+	tagsBefore, settingsBefore, _, okBefore := outbounds(before["outbounds"])
+	tagsAfter, settingsAfter, rawsAfter, okAfter := outbounds(after["outbounds"])
 	if !okBefore || !okAfter || len(tagsBefore) == 0 || len(tagsAfter) == 0 || tagsBefore[0] != tagsAfter[0] {
 		return change, ErrRestartNeeded
 	}
@@ -166,7 +171,16 @@ func routingDiff(running, next string) (routingChange, error) {
 		if !kept {
 			change.added = append(change.added, tag)
 		} else if settings != settingsAfter[tag] {
-			return change, ErrRestartNeeded
+			var closed struct {
+				Protocol string `json:"protocol"`
+			}
+			if json.Unmarshal([]byte(settings), &closed) != nil || closed.Protocol != "blackhole" {
+				return change, ErrRestartNeeded
+			}
+			if change.reopened == nil {
+				change.reopened = map[string]json.RawMessage{}
+			}
+			change.reopened[tag] = rawsAfter[tag]
 		}
 	}
 	for _, tag := range tagsBefore {
@@ -327,6 +341,24 @@ func ReloadRouting(configJSON string) error {
 	if runningConfig != running || coreRuleSets != held {
 		return ErrRestartNeeded
 	}
+	// An outbound the next configuration opens where the running one is closed is a reserve
+	// policy's missing server getting its address: the selector takes it back (RestoreFailover).
+	// Any other needs a restart.
+	var reopened []restoring
+	for tag, raw := range change.reopened {
+		leads, err := outboundLeads(raw)
+		index := slices.IndexFunc(config.Outbound, func(handler *core.OutboundHandlerConfig) bool { return handler.Tag == tag })
+		if err != nil || index < 0 {
+			return ErrRestartNeeded
+		}
+		reopened = append(reopened, restoring{tag: tag, config: config.Outbound[index], leads: leads})
+	}
+	var restoreTo *failover
+	if len(reopened) != 0 {
+		if restoreTo, err = restorable(reopened); err != nil {
+			return ErrRestartNeeded
+		}
+	}
 	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
 	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	if rules == nil || !ok || !managed {
@@ -376,6 +408,22 @@ func ReloadRouting(configJSON string) error {
 	}
 	for _, tag := range change.removed {
 		remove(tag)
+	}
+	if restoreTo != nil {
+		done, err := restoreOutbounds(reopened)
+		restoreTo.restoredAll(done)
+		if err != nil {
+			// The rules are in place; the outbounds that stayed closed are still closed, and the
+			// next reload compares with what runs.
+			runningConfig = configJSON
+			for _, item := range reopened {
+				if !slices.ContainsFunc(done, func(restored failoverRestored) bool { return restored.tag == item.tag }) {
+					closed, _ := json.Marshal(map[string]any{"tag": item.tag, "protocol": "blackhole", "settings": map[string]any{}})
+					runningConfig = withOutbound(runningConfig, item.tag, closed)
+				}
+			}
+			return err
+		}
 	}
 	runningConfig = configJSON
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}

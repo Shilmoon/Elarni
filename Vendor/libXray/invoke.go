@@ -303,6 +303,12 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 			response.Running, response.Status = true, &status
 		}
 		return encodeInvokeResponse(response, nil)
+	case LibXrayMethodRestoreFailover:
+		restore, err := decodePayload[RestoreFailoverRequest](request.Payload)
+		if err == nil {
+			err = xray.RestoreFailover(restore.Outbounds)
+		}
+		return encodeInvokeNoDataResponse(err)
 	default:
 		return encodeInvokeResponse(nil, errors.New("unknown method"))
 	}

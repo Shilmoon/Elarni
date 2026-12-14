@@ -518,6 +518,61 @@ func TestFailoverThroughInvoke(t *testing.T) {
 	}
 }
 
+// A host gives the running core the outbound of a server whose name had no address at the start.
+func TestInvokeRestoreFailover(t *testing.T) {
+	call := func(method string, payload any) bool {
+		body, err := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			Success bool `json:"success"`
+		}
+		if err := json.Unmarshal([]byte(Invoke(string(body))), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.Success
+	}
+	restore := map[string]any{"outbounds": []map[string]any{{"tag": "b", "protocol": "freedom"}}}
+	t.Cleanup(func() { _ = xray.StopXray() })
+	if call("restoreFailover", restore) {
+		t.Fatal("a restore without a core")
+	}
+	const config = `{"outbounds":[{"tag":"a","protocol":"freedom"},{"tag":"b","protocol":"blackhole","settings":{}},` +
+		`{"tag":"r","protocol":"freedom"}],` +
+		`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],` +
+		`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`
+	// The policy's start is checked by pages that do not answer here: it is not reported as working.
+	spec := map[string]any{"balancer": "elarni-failover", "members": []string{"a", "b", "r"}, "reserve": []string{"r"},
+		"missing": []string{"b"}, "targets": []map[string]any{{"url": "https://probe.test/204", "expectedStatus": 204}},
+		"transfers": []map[string]string{{"url": "https://probe.test/big"}}}
+	if err := xray.RunXrayFromJSON(config); err != nil {
+		t.Fatal(err)
+	}
+	if err := xray.StartFailover(*decodeSpec(t, spec)); err != nil {
+		t.Fatal(err)
+	}
+	if !call("restoreFailover", restore) {
+		t.Fatal("the missing server was not restored")
+	}
+	if call("restoreFailover", restore) {
+		t.Fatal("a server was restored twice")
+	}
+}
+
+func decodeSpec(t *testing.T, spec map[string]any) *xray.FailoverSpec {
+	t.Helper()
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded xray.FailoverSpec
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	return &decoded
+}
+
 func TestProfileHostMappingsUsesAssetDirectory(t *testing.T) {
 	dir := t.TempDir()
 	raw, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{
