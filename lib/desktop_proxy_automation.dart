@@ -238,7 +238,8 @@ extension _ProxyAutomation on DesktopProxy {
     // connections to and what it found of the others.
     if (_state == 'connected')
       if (_coreStatus case final status?)
-        'core': ?DesktopAutomation.coreStatus(status, _coreNodes),
+        if (DesktopAutomation.coreStatus(status, _coreNodes) case final core?)
+          'core': {...core, 'instance': _connectedAt?.microsecondsSinceEpoch},
     // Why the running tunnel's System DNS cannot ask the network, which the
     // DNS editor and the routing overview say.
     if (_state == 'connected')
@@ -270,7 +271,8 @@ extension _ProxyAutomation on DesktopProxy {
   // The core's failover status, each time it changes.
   void _coreChanged(CatalogMap status) {
     if (DesktopAutomation.coreStatus(status, _coreNodes) == null) return;
-    final moved = _coreStatus?['active'] != status['active'];
+    final moved = _coreStatus?['active'] != status['active'] ||
+        _coreStatus?['switches'] != status['switches'];
     _coreStatus = status;
     // A provider's reserve group keeps its automatic entry selected while the
     // core moves among the group's servers: the checks of the server it left
@@ -357,6 +359,8 @@ extension _ProxyAutomation on DesktopProxy {
         _process == launch &&
         _pathEpoch == path &&
         _coreResolve == status['resolve'] &&
+        (_coreStatus?['restoreToken'] == null ||
+            _coreStatus?['restoreToken'] == token) &&
         _state == 'connected';
     bool current() => asking() && _operation == null;
     if (token is! String ||
@@ -369,15 +373,13 @@ extension _ProxyAutomation on DesktopProxy {
       return;
     final tunnel = catalog.settings.xrayTunEnabled;
     if (tunnel && session == null) return;
-    final keptAddresses = _tunnelAddresses, keptNames = _tunnelNames;
-    Map<String, String>? found;
+    late void Function() publishAddresses;
     try {
       final fresh = await _prepareTunnel(
         catalog,
         reload: true,
-        current: current,
+        stageAddresses: (publish) => publishAddresses = publish,
       );
-      found = _tunnelAddresses;
       if (!current()) throw desktopError('cancelled');
       final running = catalogMap(jsonDecode(ready!.config));
       final next = catalogMap(jsonDecode(fresh.config));
@@ -419,6 +421,7 @@ extension _ProxyAutomation on DesktopProxy {
         }
       } else {
         final process = await launch;
+        if (!current()) throw desktopError('cancelled');
         process.stdin.writeln(
           jsonEncode({
             'apiVersion': 1,
@@ -432,20 +435,15 @@ extension _ProxyAutomation on DesktopProxy {
         await process.stdin.flush();
       }
       // What the core runs now, for the next restore to start from.
-      if (_coreReady == ready)
-        _coreReady = (
-          config: config,
-          server: ready.server,
-          backups: ready.backups,
-          failover: ready.failover,
-        );
+      if (!current()) throw desktopError('cancelled');
+      publishAddresses();
+      _coreReady = (
+        config: config,
+        server: ready.server,
+        backups: ready.backups,
+        failover: ready.failover,
+      );
     } on Object {
-      // The servers stay missing until the core asks again, which looks
-      // their names up anew.
-      if (found != null && identical(_tunnelAddresses, found)) {
-        _tunnelAddresses = keptAddresses;
-        _tunnelNames = keptNames;
-      }
       // An operation that began meanwhile goes first; the ask waits for it.
       if (asking() && _operation != null) _restoreAsked ??= status;
     }

@@ -109,6 +109,9 @@ final class _ReserveGroup {
   // answer (null: they pass).
   Future<void> Function()? saving;
   Future<String?> Function()? ping;
+  CatalogMap? tracePayload;
+  Future<void>? reloadReply;
+  bool perApp = false;
   // The members compileTunnel took (null: both), and the core's first status,
   // sent with its start's reply.
   List<CatalogMap>? members;
@@ -212,6 +215,11 @@ final class _ReserveGroup {
           ...(server('127.0.0.1', 1081)['outbounds']! as List).single as Map,
           'tag': 'elarni-failover-b',
         },
+        if (perApp)
+          {
+            ...(server('app.example', 1082)['outbounds']! as List).single as Map,
+            'tag': 'app-only',
+          },
       ],
       // Hosts that may name a server: its name is mapped first.
       'dns': {
@@ -283,6 +291,15 @@ final class _ReserveGroup {
                   'addresses': <String>[],
                   'domainStrategy': 'AsIs',
                 },
+                if (perApp)
+                  {
+                    'addressPath': '/outbounds/2/settings/servers/0/address',
+                    'host': 'app.example',
+                    'port': 1082,
+                    'physical': true,
+                    'addresses': <String>[],
+                    'domainStrategy': 'AsIs',
+                  },
               ],
             };
           case 'digests':
@@ -332,6 +349,7 @@ final class _ReserveGroup {
                 );
               case 'reloadVPN':
                 reloads.add(payload);
+                await reloadReply;
               // A running local proxy core answers no restore.
               case 'restoreFailover':
                 restores.add(payload);
@@ -341,6 +359,7 @@ final class _ReserveGroup {
                 await socks?.close();
                 socks = null;
               case 'ping':
+                if (payload['trace'] == true) tracePayload = payload;
                 return await ping?.call() ?? ok({'delay': 5});
             }
             return ok(<String, Object?>{});
@@ -2215,6 +2234,44 @@ void main() {
     },
   );
 
+  test('an unresolved per-app target is not a closed group entry', () async {
+    final group = _ReserveGroup()
+      ..mapping = {'addresses': ['192.0.2.10']}
+      ..perApp = true
+      ..members = [
+        {'tag': 'proxy'},
+      ];
+    await group.open();
+    await group.proxy.request('connect');
+    expect(group.started, hasLength(1));
+    expect(group.started.single['failover'], isNull);
+  });
+
+  test('a path change during a restore reply cannot seed a protected restart', () async {
+    final reply = Completer<void>();
+    final group = _ReserveGroup(block: true)..reloadReply = reply.future;
+    await group.open();
+    await group.proxy.request('connect');
+    group.emit('path', {'generation': 1});
+    await pumpEventQueue();
+    var lookups = 0;
+    group.lookup = () async {
+      if (++lookups == 1) return ['192.0.2.10'];
+      throw const SocketException('no answer');
+    };
+    group.ask(1, 'token-1');
+    await group.until(() => group.reloads.isNotEmpty);
+    group.emit('path', {'generation': 2});
+    group.ask(2, 'token-2');
+    await pumpEventQueue();
+    reply.complete();
+    await group.until(() => lookups >= 2);
+    group.emit('failover', exhausted(9));
+    await group.until(() => group.started.length == 2);
+    expect((group.prepared.last['resolved'] as Map).values, isNot(contains('192.0.2.10')));
+    expect(catalogMap(group.started.last['failover'])['missing'], ['proxy']);
+  });
+
   test(
     'a missing entry\'s address found before a path change is not kept for a later start under the kill switch',
     () async {
@@ -2314,6 +2371,36 @@ void main() {
     },
   );
 
+  test('a live reserve owns both the packet path and the exit check', () async {
+    final group = _ReserveGroup()
+      ..verdict = {
+        'seq': 1,
+        'active': 'elarni-failover-b',
+        'switches': 1,
+        'exhausted': false,
+        'members': [
+          {'tag': 'proxy', 'state': 'missing'},
+          {'tag': 'elarni-failover-b', 'state': 'active', 'reserve': true},
+        ],
+      };
+    await group.open();
+    await group.proxy.request('connect');
+    for (final protocol in ['activeProxy', 'proxy']) {
+      final result = await group.proxy.control.pingNode(
+        'node-b',
+        protocol: protocol,
+        method: 'GET',
+        mode: 'default',
+        timeout: 5,
+        url: 'https://127.0.0.1:9/204',
+        trace: true,
+      );
+      expect(result.nodeId, 'node-b');
+      expect(group.tracePayload?['packetPath'], isTrue);
+      expect(group.committed['selectedNodeId'], 'node-a');
+    }
+  });
+
   test(
     'checks through the tunnel that end after the core moved say nothing of the member it moved to',
     () async {
@@ -2358,7 +2445,7 @@ void main() {
       // exit of the member the core runs on now.
       answer = Completer<String?>();
       final exit = group.proxy.control.pingNode(
-        'node-a',
+        'node-b',
         protocol: 'proxy',
         method: 'GET',
         mode: 'default',
@@ -2379,7 +2466,7 @@ void main() {
           },
         }),
       );
-      await expectLater(exit, throwsA(isA<PlatformException>()));
+      await expectLater(exit, throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled')));
     },
   );
 

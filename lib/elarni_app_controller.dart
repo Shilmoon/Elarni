@@ -152,21 +152,24 @@ extension _HomeController on _ElarniHomeState {
           _ => null,
         },
       };
-      if (!_sameJson(shown(value), shown(_automation)))
-        _set(() => _automation = value);
-      // The core moved the selected server's traffic to another member: what
-      // was seen through the tunnel was of the one it left.
-      final was = previous['core'], now = value['core'];
-      if (was is Map &&
-          now is Map &&
-          (was['activeNodeID'] != now['activeNodeID'] ||
-              was['switches'] != now['switches']))
+      if (!_sameJson(shown(value), shown(_automation))) {
         _set(() {
-          _exitResults.remove(_selectedNode?.id);
-          _healthRun++;
-          _health = 'unknown';
-          _healthAt = null;
+          final old = _probePath;
+          _automation = value;
+          final next = _probePath;
+          if (old != next) {
+            _healthRun++;
+            _health = 'unknown';
+            _healthAt = null;
+            for (final id in [old?.$1, next?.$1]) {
+              _pingResults.remove(id);
+              _pingUnavailable.remove(id);
+              _exitResults.remove(id);
+              _exitFailed.remove(id);
+            }
+          }
         });
+      }
       // A connect the window did not start (a saved connection, recovery)
       // failed on a local port; only this status says which one and why.
       // Recovery retries it, so the window says so when the port or why
@@ -987,6 +990,12 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
+  (Object?, Object?, Object?)? get _probePath {
+    final core = _automation['core'];
+    if (core is! Map) return null;
+    return (core['activeNodeID'], core['switches'], core['instance']);
+  }
+
   /// Where a server reaches the internet, from Cloudflare's trace through it.
   Future<void> _checkExit(SubscriptionNode node) async {
     if (_busy || _exitPending.contains(node.id)) return;
@@ -1024,7 +1033,8 @@ extension _HomeController on _ElarniHomeState {
           _exitFailed.add(node.id);
         }
       });
-    } on Object {
+    } on Object catch (error) {
+      if (error is PlatformException && error.code == 'cancelled') return;
       if (mounted) _set(() => _exitFailed.add(node.id));
     } finally {
       if (mounted) _set(() => _exitPending.remove(node.id));

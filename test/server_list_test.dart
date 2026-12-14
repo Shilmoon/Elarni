@@ -908,6 +908,25 @@ void main() {
       await tester.pumpAndSettle();
       expect(exit('de'), findsNothing);
       expect(exit('nl-vless'), findsOneWidget);
+      control.automation = {
+        'core': {'activeNodeID': 'nl-vless', 'switches': 1, 'instance': 1},
+      };
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await serverMenu(tester, 'nl-vless', 'Check exit');
+      expect(exit('nl-vless'), findsOneWidget);
+      control.automation = {
+        'core': {'activeNodeID': 'nl-vless', 'switches': 1, 'instance': 2},
+      };
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(exit('nl-vless'), findsNothing);
+      await serverMenu(tester, 'nl-vless', 'Check exit');
+      expect(exit('nl-vless'), findsOneWidget);
+      control.automation = {};
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(exit('nl-vless'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },
   );

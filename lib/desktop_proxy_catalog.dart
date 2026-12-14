@@ -125,7 +125,7 @@ extension _ProxyCatalog on DesktopProxy {
   Future<_Prepared> _prepareTunnel(
     DesktopCatalog catalog, {
     bool reload = false,
-    bool Function()? current,
+    void Function(void Function())? stageAddresses,
     bool automatic = false,
   }) {
     final layout = reload ? _coreLayout : null;
@@ -134,7 +134,7 @@ extension _ProxyCatalog on DesktopProxy {
       catalog.node(layout?.server ?? catalog.selected!),
       reload: reload,
       backups: layout?.backups ?? _coreBackups(catalog),
-      current: current,
+      stageAddresses: stageAddresses,
       automatic: automatic,
     );
   }
@@ -142,15 +142,15 @@ extension _ProxyCatalog on DesktopProxy {
   // reload prepares a configuration for the running tunnel to take as it is:
   // with the login and the server addresses the tunnel started with, since
   // another login or address would differ from it in more than routing rules.
-  // Addresses found while [current] no longer holds are not kept, nor are
-  // the names they were looked up by. [automatic]: a start no user asked for.
+  // [stageAddresses] defers cache publication until a live restore succeeds.
+  // [automatic] is a start no user asked for.
   Future<_Prepared> _prepare(
     DesktopCatalog catalog,
     CatalogMap node, {
     bool reload = false,
     List<String> backups = const [],
     int? manualProbe,
-    bool Function()? current,
+    void Function(void Function())? stageAddresses,
     bool automatic = false,
   }) async {
     if (catalog.settings.xrayTunEnabled &&
@@ -208,7 +208,6 @@ extension _ProxyCatalog on DesktopProxy {
     // unreadable, or its own addresses none the settings take. Only a lookup
     // that failed may answer on the next try.
     final structural = <String>{};
-    var entryClosed = false;
     // A provider group's members and reserve (docs/PROVIDERS.md).
     final group = _coreConfig(catalog);
     final members = [
@@ -220,8 +219,9 @@ extension _ProxyCatalog on DesktopProxy {
     // its entry's name too, as for a backup's: the group starts on another
     // member and asks for the entry again.
     final keepGuard = automatic && reserve.isNotEmpty && backups.isNotEmpty;
-    // The names looked up for [current], kept only while it holds.
-    final names = current == null ? null : <String, List<InternetAddress>>{};
+    final names = stageAddresses == null
+        ? null
+        : <String, List<InternetAddress>>{};
     // A start begins anew: only what this tunnel resolved may be given to its
     // reloads, never an address an earlier tunnel had for the host.
     final addresses = <String, String>{if (reload) ..._tunnelAddresses};
@@ -248,7 +248,6 @@ extension _ProxyCatalog on DesktopProxy {
       if (failedMappings.contains(path)) {
         unavailable.add(path);
         structural.add(server);
-        entryClosed |= !optional;
         return;
       }
       // The endpoint as a whole, not only its host: its own address hints
@@ -280,7 +279,6 @@ extension _ProxyCatalog on DesktopProxy {
         if (manualProbe != null && _manualProbeGeneration != manualProbe)
           rethrow;
         unavailable.add(path);
-        entryClosed |= !optional;
         final mapping = mappings[path];
         if (mapping?['blocked'] == true ||
             (mapping?['addresses'] as List? ??
@@ -359,20 +357,35 @@ extension _ProxyCatalog on DesktopProxy {
           );
     // The balancer kept for a group's selector leads nowhere without one
     // while the entry is closed.
-    if (kept != null && entryClosed && plan?.spec['reserve'] == null)
-      throw desktopError('connection_failed');
-    if (current != null && !current()) throw desktopError('cancelled');
-    if (names != null) _hostAddresses.addAll(names);
-    if (catalog.settings.xrayTunEnabled) {
-      _tunnelAddresses = addresses;
-      _tunnelNames = {
-        for (final endpoint in physical)
-          if (mappings[endpoint['addressPath']]?['alias'] as String? ??
-                  endpoint['host']! as String
-              case final name)
-            if (_hostAddresses[name] case final found?)
-              name: [for (final address in found) address.address],
-      };
+    if (kept != null && plan?.spec['reserve'] == null) {
+      final anchor = (kept['members'] as List).firstOrNull;
+      final outbounds = catalogList(catalogMap(prepared['config'])['outbounds']);
+      if (anchor == null || !outbounds.any((outbound) =>
+          outbound['tag'] == anchor &&
+          !const {'blackhole', 'block'}.contains(
+            (outbound['protocol'] as String?)?.toLowerCase(),
+          ))) {
+        throw desktopError('connection_failed');
+      }
+    }
+    void publishAddresses() {
+      if (names != null) _hostAddresses.addAll(names);
+      if (catalog.settings.xrayTunEnabled) {
+        _tunnelAddresses = addresses;
+        _tunnelNames = {
+          for (final endpoint in physical)
+            if (mappings[endpoint['addressPath']]?['alias'] as String? ??
+                    endpoint['host']! as String
+                case final name)
+              if (_hostAddresses[name] case final found?)
+                name: [for (final address in found) address.address],
+        };
+      }
+    }
+    if (stageAddresses == null) {
+      publishAddresses();
+    } else {
+      stageAddresses(publishAddresses);
     }
     return (
       config: jsonEncode(prepared['config']),
@@ -817,7 +830,7 @@ extension _ProxyCatalog on DesktopProxy {
             }
             _Prepared? prepared;
             if (candidate.selected != null) {
-              prepared = await _prepareTunnel(candidate);
+              prepared = await _prepareTunnel(candidate, automatic: automatic);
               final validation = await _native('validateConfig', {
                 'configJSON': prepared.config,
                 ...DesktopProxy._runtimeAssets(candidate),
@@ -828,7 +841,7 @@ extension _ProxyCatalog on DesktopProxy {
             }
             if (!tunnel) await stop();
             if (candidate.selected != null)
-              await _start(candidate, generation, prepared: prepared);
+              await _start(candidate, generation, prepared: prepared, automatic: automatic);
             else {
               _state = 'disconnected';
             }
@@ -896,7 +909,7 @@ extension _ProxyCatalog on DesktopProxy {
               wasConnected &&
               generation == _generation &&
               !_disposed)
-            await _start(before, generation);
+            await _start(before, generation, automatic: automatic);
           if (runtimeChanged &&
               !wasConnected &&
               generation == _generation &&

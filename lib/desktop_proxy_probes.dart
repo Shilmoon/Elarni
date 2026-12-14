@@ -62,7 +62,10 @@ extension _ProxyProbes on DesktopProxy {
   }) async {
     final catalog = usingCatalog ?? _catalog!;
     final protocol = args['protocol']! as String;
-    final id = protocol == 'activeProxy' ? catalog.selected : args['nodeId'];
+    final running = _coreGroup && _state == 'connected'
+        ? _coreNodes[_coreStatus?['active']] ?? catalog.selected
+        : catalog.selected;
+    final id = protocol == 'activeProxy' ? running : args['nodeId'];
     if (id is! String || catalog.node(id)['format'] != 'xrayProfile')
       throw desktopError('invalid_profile');
     final timeout = args['timeout']! as int;
@@ -81,7 +84,7 @@ extension _ProxyProbes on DesktopProxy {
         : Duration(seconds: timeout);
     final active =
         _state == 'connected' &&
-        id == catalog.selected &&
+        id == running &&
         {'proxy', 'activeProxy'}.contains(protocol);
     final moves = _coreMoves;
     void fits() {
@@ -280,7 +283,9 @@ extension _ProxyProbes on DesktopProxy {
       }
       _checkGeneration(generation, manualProbe);
       // Through a tunnel whose core moved meanwhile: of no one member.
-      if (active && moves != _coreMoves) throw desktopError('cancelled');
+      if ((active || _coreGroup && id == catalog.selected) && moves != _coreMoves) {
+        throw desktopError('cancelled');
+      }
       return {
         'nodeId': id,
         'configurationRevision':
@@ -296,11 +301,12 @@ extension _ProxyProbes on DesktopProxy {
       };
     } on Object catch (error) {
       if (error is PlatformException &&
-          {'unsupported_ping_method', 'deadline'}.contains(error.code)) {
+          {'unsupported_ping_method', 'deadline', 'cancelled'}.contains(error.code)) {
         _checkGeneration(generation, manualProbe);
         rethrow;
       }
       _checkGeneration(generation, manualProbe);
+      if (active && moves != _coreMoves) throw desktopError('cancelled');
       const code = 'ping_failed';
       throw PlatformException(
         code: code,
@@ -515,7 +521,7 @@ extension _ProxyProbes on DesktopProxy {
         : await _hostLookupIO(host).timeout(const Duration(seconds: 5));
     if (found.isNotEmpty) {
       // Servers that were deleted since leave their entries behind.
-      if (_hostAddresses.length >= 2048) _hostAddresses.clear();
+      if (names == null && _hostAddresses.length >= 2048) _hostAddresses.clear();
       (names ?? _hostAddresses)[host] = found;
     }
     return found;
