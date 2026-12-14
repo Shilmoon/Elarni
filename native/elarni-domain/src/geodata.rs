@@ -576,6 +576,10 @@ impl<'a> Reader<'a> {
             }
             let byte = self.bytes[self.position];
             self.position += 1;
+            // The tenth byte may hold only the top bit, as protowire.ConsumeVarint requires.
+            if shift == 63 && byte > 0x01 {
+                return Err(FormatError("varint overflow"));
+            }
             value |= u64::from(byte & 0x7f).wrapping_shl(shift);
             if byte < 0x80 {
                 return Ok(value);
