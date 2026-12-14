@@ -928,5 +928,32 @@ void main() {
       });
       expect(DesktopAutomation.preparedFailover(compiled, const {}), null);
     });
+
+    // A member that cannot have an address on any network ends the group, but
+    // its reserve stays the provider's metered server: no ordinary failover
+    // takes it.
+    test('keeps the reserve out once the group is no longer whole', () {
+      const b = 'elarni-failover-00000000000000b1';
+      ({CatalogMap spec, Map<String, String> nodes})? made(
+        Set<String> closed,
+      ) => DesktopAutomation.corePlan(
+        prepared: prepared(closed: closed),
+        compiled: compiled,
+        selected: 'a',
+        backups: const ['b', 'c', 'd'],
+        targets: targets,
+        transfers: transfers,
+        reserve: const {'d'},
+        group: const ['b', 'd'],
+        whole: false,
+      );
+      final left = made({})!;
+      expect(left.spec['members'], ['proxy', b]);
+      expect(left.nodes.values, isNot(contains('d')));
+      expect(left.spec.containsKey('reserve'), false);
+      // Without the other primary only the metered server is left.
+      expect(made({b}), null);
+      expect(made({'proxy'}), null);
+    });
   });
 }

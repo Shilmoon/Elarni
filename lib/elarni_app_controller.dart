@@ -154,6 +154,19 @@ extension _HomeController on _ElarniHomeState {
       };
       if (!_sameJson(shown(value), shown(_automation)))
         _set(() => _automation = value);
+      // The core moved the selected server's traffic to another member: what
+      // was seen through the tunnel was of the one it left.
+      final was = previous['core'], now = value['core'];
+      if (was is Map &&
+          now is Map &&
+          (was['activeNodeID'] != now['activeNodeID'] ||
+              was['switches'] != now['switches']))
+        _set(() {
+          _exitResults.remove(_selectedNode?.id);
+          _healthRun++;
+          _health = 'unknown';
+          _healthAt = null;
+        });
       // A connect the window did not start (a saved connection, recovery)
       // failed on a local port; only this status says which one and why.
       // Recovery retries it, so the window says so when the port or why

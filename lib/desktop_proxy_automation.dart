@@ -276,6 +276,8 @@ extension _ProxyAutomation on DesktopProxy {
     // core moves among the group's servers: the checks of the server it left
     // say nothing of the one it took.
     if (moved && _coreGroup) {
+      // Checks still running through the tunnel end unheard.
+      _coreMoves++;
       _liveness = _livenessAt = null;
       _livenessFailures = 0;
       _transferStalls = 0;
@@ -309,12 +311,21 @@ extension _ProxyAutomation on DesktopProxy {
   }
 
   // Answers the core's asks to look its missing servers' names up again, the
-  // latest last; one at a time.
+  // latest last; one at a time. An ask waits for an operation that runs (a
+  // refresh, a restart), and is answered after it if its core still asks.
   Future<void> _restoreMissing() async {
     if (_restoring) return;
     _restoring = true;
     try {
-      for (var asked = _restoreAsked; asked != null; asked = _restoreAsked) {
+      for (
+        var asked = _restoreAsked;
+        asked != null && !_disposed;
+        asked = _restoreAsked
+      ) {
+        if (_operation case final busy?) {
+          await busy.future;
+          continue;
+        }
         _restoreAsked = null;
         await _restoreOnce(asked);
       }
@@ -340,12 +351,14 @@ extension _ProxyAutomation on DesktopProxy {
       for (final member in status['members'] as List? ?? const [])
         if (member is Map && member['state'] == 'missing') member['tag'],
     };
-    bool current() =>
+    // The core's latest ask, on the path, selector and core it asked on.
+    bool asking() =>
         _coreReady == ready &&
         _process == launch &&
         _pathEpoch == path &&
-        _state == 'connected' &&
-        _operation == null;
+        _coreResolve == status['resolve'] &&
+        _state == 'connected';
+    bool current() => asking() && _operation == null;
     if (token is! String ||
         token.isEmpty ||
         missing.isEmpty ||
@@ -433,6 +446,8 @@ extension _ProxyAutomation on DesktopProxy {
         _tunnelAddresses = keptAddresses;
         _tunnelNames = keptNames;
       }
+      // An operation that began meanwhile goes first; the ask waits for it.
+      if (asking() && _operation != null) _restoreAsked ??= status;
     }
   }
 
@@ -837,7 +852,7 @@ extension _ProxyAutomation on DesktopProxy {
     }
     _livenessBusy = true;
     final generation = _generation, catalog = _catalog!, runtime = _connectedAt;
-    final path = _pathEpoch;
+    final path = _pathEpoch, moves = _coreMoves;
     var result = 'noTraffic';
     try {
       for (final target in _livenessTargets) {
@@ -871,7 +886,8 @@ extension _ProxyAutomation on DesktopProxy {
     if (generation != _generation ||
         _state != 'connected' ||
         _connectedAt != runtime ||
-        path != _pathEpoch)
+        path != _pathEpoch ||
+        moves != _coreMoves)
       return;
     _liveness = result;
     _livenessFailures = result == 'ok' ? 0 : _livenessFailures + 1;

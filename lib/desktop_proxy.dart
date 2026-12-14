@@ -163,6 +163,9 @@ final class DesktopProxy {
   Object? _coreResolve;
   CatalogMap? _restoreAsked;
   bool _restoring = false;
+  // How often a provider group's core moved to another member: what was seen
+  // through the tunnel before a move is not of the member it runs on.
+  int _coreMoves = 0;
   bool _followingCore = false;
   bool _proxyReleased = false;
   Future<void>? _proxyRelease;

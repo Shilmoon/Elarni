@@ -100,13 +100,22 @@ final class _Requests implements IOSink {
 // that name (null: nothing, so it is looked up), [lookup] the answer of each
 // lookup of it, the system's before the tunnel runs and the core's after.
 final class _ReserveGroup {
-  _ReserveGroup({this.tun = true});
-  final bool tun;
+  _ReserveGroup({this.tun = true, this.block = false});
+  final bool tun, block;
   Map? mapping;
   Future<List<String>> Function() lookup = () async =>
       throw const SocketException('no answer');
+  // What each save waits for, and what the core's checks through the tunnel
+  // answer (null: they pass).
+  Future<void> Function()? saving;
+  Future<String?> Function()? ping;
+  // The members compileTunnel took (null: both), and the core's first status,
+  // sent with its start's reply.
+  List<CatalogMap>? members;
+  CatalogMap? verdict;
   final started = <CatalogMap>[], reloads = <CatalogMap>[];
   final restores = <CatalogMap>[], prepared = <CatalogMap>[];
+  final stops = <CatalogMap>[];
   final methods = <String>[];
   late CatalogMap committed;
   _FakeCore? core;
@@ -162,6 +171,7 @@ final class _ReserveGroup {
       'settings': {
         ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
         'xrayTunEnabled': tun,
+        'blockWithoutVPN': block,
         'httpInboundEnabled': false,
         'socksPort': socksPort,
         'perAppMode': 'off',
@@ -238,6 +248,7 @@ final class _ReserveGroup {
           };
         }
         if (method == 'saveCatalog') {
+          await saving?.call();
           committed = catalogMap(
             (payload['catalog'] as Map)['committed'] as Map,
           );
@@ -253,10 +264,12 @@ final class _ReserveGroup {
               'configUtf8': jsonEncode(compiled),
               'failover': {
                 'balancer': 'elarni-failover',
-                'members': [
-                  {'tag': 'proxy'},
-                  {'tag': 'elarni-failover-b', 'candidate': 0},
-                ],
+                'members':
+                    members ??
+                    [
+                      {'tag': 'proxy'},
+                      {'tag': 'elarni-failover-b', 'candidate': 0},
+                    ],
               },
             };
           case 'profileEndpoints':
@@ -312,6 +325,7 @@ final class _ReserveGroup {
               case 'runVPN' || 'runXrayFromJson':
                 started.add(payload);
                 core = process;
+                if (verdict case final status?) emit('failover', status);
                 socks ??= await ServerSocket.bind(
                   InternetAddress.loopbackIPv4,
                   socksPort,
@@ -323,10 +337,11 @@ final class _ReserveGroup {
                 restores.add(payload);
                 return null;
               case 'stopVPN':
+                stops.add(payload);
                 await socks?.close();
                 socks = null;
               case 'ping':
-                return ok({'delay': 5});
+                return await ping?.call() ?? ok({'delay': 5});
             }
             return ok(<String, Object?>{});
           },
@@ -2140,6 +2155,231 @@ void main() {
       final run = group.methods.indexOf('runVPN');
       expect(group.methods.indexOf('stopVPN'), inInclusiveRange(0, run));
       expect(group.committed['selectedNodeId'], 'node-a');
+    },
+  );
+
+  // The core's status of a provider group that found no member working.
+  CatalogMap exhausted(int seq) => {
+    'seq': seq,
+    'active': 'elarni-failover-b',
+    'switches': 0,
+    'exhausted': true,
+    'members': [
+      {'tag': 'proxy', 'state': 'missing'},
+      {'tag': 'elarni-failover-b', 'state': 'failed', 'reason': 'dial'},
+    ],
+  };
+
+  test(
+    'an automatic restart of a provider group keeps the kill switch while its entry\'s name has no address',
+    () async {
+      final group = _ReserveGroup(block: true);
+      await group.open();
+      await group.proxy.request('connect');
+      expect(catalogMap(group.started.single['failover'])['missing'], [
+        'proxy',
+      ]);
+      group.stops.clear();
+      group.emit('failover', exhausted(1));
+      await group.until(() => group.started.length == 2);
+      expect(group.started, hasLength(2));
+      // No stop between the two tunnels lifts the kill switch to look the
+      // entry's name up: the group starts again without it.
+      expect(group.stops, isNotEmpty);
+      expect(group.stops, everyElement(containsPair('hold', true)));
+      expect(catalogMap(group.started.last['failover'])['missing'], [
+        'proxy',
+      ]);
+    },
+  );
+
+  test(
+    'a provider group whose entry is closed and whose selector the compiler left out does not start',
+    () async {
+      final group = _ReserveGroup()
+        ..members = [
+          {'tag': 'proxy'},
+        ];
+      await group.open();
+      await expectLater(
+        group.proxy.request('connect'),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'connection_failed',
+          ),
+        ),
+      );
+      expect(group.started, isEmpty);
+    },
+  );
+
+  test(
+    'a missing entry\'s address found before a path change is not kept for a later start under the kill switch',
+    () async {
+      final group = _ReserveGroup(block: true);
+      await group.open();
+      await group.proxy.request('connect');
+      group.emit('path', {'generation': 1});
+      await pumpEventQueue();
+      final late = Completer<List<String>>();
+      var lookups = 0;
+      group.lookup = () {
+        lookups++;
+        return lookups == 1
+            ? late.future
+            : Future.error(const SocketException('no answer'));
+      };
+      group.ask(1, 'token-1');
+      await group.until(() => lookups == 1);
+      group.emit('path', {'generation': 2});
+      group.ask(2, 'token-2');
+      await pumpEventQueue();
+      late.complete(['192.0.2.10']);
+      await group.until(() => lookups == 2);
+      await pumpEventQueue();
+      expect(group.reloads, isEmpty);
+      group.emit('failover', exhausted(9));
+      await group.until(() => group.started.length == 2);
+      expect(group.started, hasLength(2));
+      expect(
+        (group.prepared.last['resolved'] as Map).values,
+        isNot(contains('192.0.2.10')),
+      );
+      expect(catalogMap(group.started.last['failover'])['missing'], [
+        'proxy',
+      ]);
+    },
+  );
+
+  test(
+    'a missing entry\'s ask that comes while another operation runs is answered after it, with its token',
+    () async {
+      final group = _ReserveGroup();
+      await group.open();
+      await group.proxy.request('connect');
+      final gate = Completer<void>();
+      group.saving = () => gate.future;
+      final start = group.started.single;
+      final edit = group.proxy.control.updateTunnelSettings(
+        TunnelSettings.fromMap(
+          catalogMap(group.committed['settings']! as Map),
+        ).copyWith(logLevel: start['logLevel'] == 'debug' ? 'info' : 'debug'),
+      );
+      await pumpEventQueue();
+      group.lookup = () async => ['192.0.2.10'];
+      group.ask(1, 'token-1');
+      await pumpEventQueue();
+      expect(group.reloads, isEmpty);
+      group.saving = null;
+      gate.complete();
+      await edit;
+      await group.until(() => group.reloads.isNotEmpty);
+      expect(group.reloads.single['restoreToken'], 'token-1');
+    },
+  );
+
+  test(
+    'a provider group\'s start records a success only for the member its core runs on',
+    () async {
+      CatalogMap entry(_ReserveGroup group) => catalogList(
+        catalogList(group.committed['subscriptions']).single['nodes'],
+      ).firstWhere((node) => node['id'] == 'node-a');
+      // The entry has no address: the core starts on the reserve.
+      final reserve = _ReserveGroup();
+      await reserve.open();
+      await reserve.proxy.request('connect');
+      expect(reserve.committed['selectedNodeId'], 'node-a');
+      expect(entry(reserve)['lastSuccessAt'], isNull);
+      expect(entry(reserve)['lastSuccessRevision'], isNull);
+      // The core's first verdict names the entry.
+      final ordinary = _ReserveGroup()
+        ..mapping = {
+          'addresses': ['192.0.2.10'],
+        }
+        ..verdict = {
+          'seq': 1,
+          'active': 'proxy',
+          'switches': 0,
+          'exhausted': false,
+          'members': [
+            {'tag': 'proxy', 'state': 'active'},
+            {'tag': 'elarni-failover-b', 'state': 'standby'},
+          ],
+        };
+      await ordinary.open();
+      await ordinary.proxy.request('connect');
+      expect(entry(ordinary)['lastSuccessRevision'], 'cfg-node-a');
+    },
+  );
+
+  test(
+    'checks through the tunnel that end after the core moved say nothing of the member it moved to',
+    () async {
+      final group = _ReserveGroup()
+        ..mapping = {
+          'addresses': ['192.0.2.10'],
+        };
+      var answer = Completer<String?>();
+      var pings = 0;
+      group.ping = () {
+        pings++;
+        return answer.future;
+      };
+      await group.open();
+      await group.proxy.request('connect');
+      CatalogMap on(int seq, String active) => {
+        'seq': seq,
+        'active': active,
+        'switches': seq - 1,
+        'exhausted': false,
+        'members': [
+          {'tag': 'proxy', 'state': active == 'proxy' ? 'active' : 'failed'},
+          {
+            'tag': 'elarni-failover-b',
+            'state': active == 'proxy' ? 'standby' : 'active',
+          },
+        ],
+      };
+      group.emit('failover', on(1, 'proxy'));
+      // A liveness check on the entry fails only after the core moved.
+      await group.until(() => pings == 1);
+      group.emit('failover', on(2, 'elarni-failover-b'));
+      await pumpEventQueue();
+      answer.complete(jsonEncode({'success': false, 'error': 'ping_failed'}));
+      await pumpEventQueue();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(
+        (await group.proxy.request('state'))['liveness'],
+        isNot('noTraffic'),
+      );
+      // An exit check through the tunnel that ends after a move is not the
+      // exit of the member the core runs on now.
+      answer = Completer<String?>();
+      final exit = group.proxy.control.pingNode(
+        'node-a',
+        protocol: 'proxy',
+        method: 'GET',
+        mode: 'default',
+        timeout: 5,
+        url: 'https://cp.cloudflare.com/cdn-cgi/trace',
+        expectedStatus: 200,
+        trace: true,
+      );
+      await group.until(() => pings == 2);
+      group.emit('failover', on(3, 'proxy'));
+      await pumpEventQueue();
+      answer.complete(
+        jsonEncode({
+          'success': true,
+          'data': {
+            'delay': 5,
+            'exit': {'ip': '203.0.113.9', 'country': 'NL'},
+          },
+        }),
+      );
+      await expectLater(exit, throwsA(isA<PlatformException>()));
     },
   );
 

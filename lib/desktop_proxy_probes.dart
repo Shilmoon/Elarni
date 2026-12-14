@@ -83,6 +83,7 @@ extension _ProxyProbes on DesktopProxy {
         _state == 'connected' &&
         id == catalog.selected &&
         {'proxy', 'activeProxy'}.contains(protocol);
+    final moves = _coreMoves;
     void fits() {
       if (deadline != null && _now + limit.inMilliseconds / 1000 > deadline)
         throw desktopError('deadline');
@@ -278,6 +279,8 @@ extension _ProxyProbes on DesktopProxy {
         if (transfer && verdict is! String) throw desktopError('ping_failed');
       }
       _checkGeneration(generation, manualProbe);
+      // Through a tunnel whose core moved meanwhile: of no one member.
+      if (active && moves != _coreMoves) throw desktopError('cancelled');
       return {
         'nodeId': id,
         'configurationRevision':
@@ -417,12 +420,14 @@ extension _ProxyProbes on DesktopProxy {
   }
 
   // An [optional] endpoint is a backup's: the tunnel starts without it.
+  // [names]: where the names looked up are kept, else _hostAddresses.
   Future<List<InternetAddress>> _endpointAddresses(
     CatalogMap endpoint,
     TunnelSettings settings, {
     Map? mapping,
     bool optional = false,
     int? manualProbe,
+    Map<String, List<InternetAddress>>? names,
   }) async {
     if (mapping?['blocked'] == true) throw desktopError('connection_failed');
     final host = mapping?['alias'] as String? ?? endpoint['host']! as String;
@@ -434,7 +439,12 @@ extension _ProxyProbes on DesktopProxy {
         ? hints.map(InternetAddress.new).toList()
         : literal != null
         ? [literal]
-        : await _hostLookup(host, optional: optional, manualProbe: manualProbe);
+        : await _hostLookup(
+            host,
+            optional: optional,
+            manualProbe: manualProbe,
+            names: names,
+          );
     final preferred = settings.profilePreferredIP == 'inherit'
         ? settings.preferredIP
         : settings.profilePreferredIP;
@@ -474,6 +484,7 @@ extension _ProxyProbes on DesktopProxy {
     String host, {
     bool optional = false,
     int? manualProbe,
+    Map<String, List<InternetAddress>>? names,
   }) async {
     if (_guardKept) {
       // A kept kill switch answers no lookup. A restart looked the name up
@@ -505,7 +516,7 @@ extension _ProxyProbes on DesktopProxy {
     if (found.isNotEmpty) {
       // Servers that were deleted since leave their entries behind.
       if (_hostAddresses.length >= 2048) _hostAddresses.clear();
-      _hostAddresses[host] = found;
+      (names ?? _hostAddresses)[host] = found;
     }
     return found;
   }

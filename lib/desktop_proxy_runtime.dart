@@ -2,8 +2,12 @@ part of 'desktop_proxy.dart';
 
 extension _ProxyRuntime on DesktopProxy {
   // [listsMissing]: the routing profile still lacks a list Connect could not
-  // download, which the window hears once the connection is up.
-  Future<CatalogMap> _connect({bool listsMissing = false}) async {
+  // download, which the window hears once the connection is up. [automatic]:
+  // recovery's connect, not the user's.
+  Future<CatalogMap> _connect({
+    bool listsMissing = false,
+    bool automatic = false,
+  }) async {
     if (_updateReserved ||
         _operation != null ||
         !{'disconnected', 'prepared', 'failed'}.contains(_state))
@@ -33,7 +37,7 @@ extension _ProxyRuntime on DesktopProxy {
         _checkGeneration(generation);
       }
       final candidate = _catalog!.copy();
-      await _start(candidate, generation);
+      await _start(candidate, generation, automatic: automatic);
       _recordConnection(candidate);
       // Only bookkeeping: a storage hiccup must not stop a working connection.
       String? unsaved;
@@ -78,7 +82,9 @@ extension _ProxyRuntime on DesktopProxy {
   // backup restore or failed initial download leaves a route with URLs but no
   // prepared revision yet. Prepare the selected route's files before starting,
   // and retry once if the cache lost a recorded revision.
-  Future<CatalogMap> _connectPreparingLostAssets() async {
+  Future<CatalogMap> _connectPreparingLostAssets({
+    bool automatic = false,
+  }) async {
     // Only a Connect with a list or geofiles to download waits for them:
     // without either, Connect keeps its turn in the hand-off from a refresh
     // that held the controller.
@@ -99,7 +105,7 @@ extension _ProxyRuntime on DesktopProxy {
       }
     }
     try {
-      return await _connect(listsMissing: listsMissing);
+      return await _connect(listsMissing: listsMissing, automatic: automatic);
     } on PlatformException catch (error) {
       if (error.code != 'assets_missing') rethrow;
     }
@@ -122,7 +128,7 @@ extension _ProxyRuntime on DesktopProxy {
     }
     // A Stop while the old revision was being retired still wins.
     if (stops != _linkStopGeneration) throw desktopError('cancelled');
-    return _connect(listsMissing: listsMissing);
+    return _connect(listsMissing: listsMissing, automatic: automatic);
   }
 
   // The selected server's enabled routing profile, or null.
@@ -319,9 +325,17 @@ extension _ProxyRuntime on DesktopProxy {
   // A connection that is up: the server's success, and under the Kill switch
   // setting what [_settleLeftGuard] needs to return to it.
   // [proven] is false for a server the running core moved to whose config is
-  // no longer the one that core has.
+  // no longer the one that core has. A provider group's start proves only the
+  // member its core said it runs on, which may not be the selected entry.
   void _recordConnection(DesktopCatalog candidate, {bool proven = true}) {
-    if (proven) candidate.recordSuccess(candidate.selected!);
+    final selected = candidate.selected!;
+    final status = _coreStatus;
+    final runs = !_coreGroup
+        ? selected
+        : status == null || status['exhausted'] == true
+        ? null
+        : _coreNodes[status['active']];
+    if (proven && runs == selected) candidate.recordSuccess(selected);
     final settings = candidate.settings;
     if (settings.xrayTunEnabled &&
         settings.blockWithoutVPN &&
@@ -375,7 +389,7 @@ extension _ProxyRuntime on DesktopProxy {
       _state = 'reconnecting';
       await _stopProcess(hold: true);
       _checkGeneration(generation);
-      await _start(_catalog!, generation);
+      await _start(_catalog!, generation, automatic: true);
     } on Object catch (error) {
       await _stopProcess(hold: true);
       if (generation == _generation ||
@@ -395,6 +409,7 @@ extension _ProxyRuntime on DesktopProxy {
     DesktopCatalog catalog,
     int generation, {
     _Prepared? prepared,
+    bool automatic = false,
   }) async {
     _listenerFailure = null;
     if (catalog.selected == null) throw desktopError('invalid_profile');
@@ -403,7 +418,8 @@ extension _ProxyRuntime on DesktopProxy {
     _coreStatus = null;
     _systemDnsUnavailable = null;
     _coreRuns(catalog, null);
-    final ready = prepared ?? await _prepareTunnel(catalog);
+    final ready =
+        prepared ?? await _prepareTunnel(catalog, automatic: automatic);
     _checkGeneration(generation);
     final listeners = catalog.settings.listeners;
     // The core reports a taken port like any start failure, which would blame
