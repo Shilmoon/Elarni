@@ -238,6 +238,10 @@ class AndroidUIE2E {
         assertEquals("", snapshot().assignments.string(source.string("id")))
         // Once there is one, the choice offers it instead.
         ui.onNode(hasText("New profile") and hasClickAction()).assertDoesNotExist()
+        // The Routing tab shows it, though no subscription runs it.
+        ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-actions").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasTestTag("routing-profile-picker") and (hasText("My routing") or hasAnyDescendant(hasText("My routing")))).assertExists()
 
         call("deleteRouting", obj("id" to snapshot().routes.single().string("id")))
         call("settings", obj("settings" to obj("profileDNSMode" to "routing")))
@@ -2534,8 +2538,10 @@ class AndroidUIE2E {
             .put("DirectSites", JSONArray(listOf("domain:example.ru", "full:bank.example"))).put("DirectIp", JSONArray(listOf("192.0.2.0/24")))
             .put("ProxySites", JSONArray(listOf("domain:video.example"))).toString()))
         val id = snapshot().routes.single().string("id")
-        call("saveRouting", obj("text" to profile("Other fixture").toString()))
-        val other = snapshot().routes.single { it.string("id") != id }.string("id")
+        // A save that makes a profile names it, whatever else the catalog holds; a save over one names none.
+        val other = call("saveRouting", obj("text" to profile("Other fixture").toString())).getString("routeId")
+        assertEquals(snapshot().routes.single { it.string("id") != id }.string("id"), other)
+        assertFalse(call("saveRouting", obj("id" to other, "text" to profile("Other fixture").toString())).has("routeId"))
         call("assignRouting", obj("id" to source, "routeId" to id))
         // Settings is in the Apps list with its own route: direct, as the list's Bypass mode sends it.
         call("settings", obj("settings" to Settings.defaults().put("perAppMode", "bypass").put("perAppProcesses", JSONArray(listOf("com.android.settings")))))

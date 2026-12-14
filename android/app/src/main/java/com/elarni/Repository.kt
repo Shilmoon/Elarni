@@ -1189,6 +1189,8 @@ class Repository(private val app: ElarniApplication) {
         }
         val candidate = catalog.copy()
         var warning: JSONObject? = null
+        // The routing profile a "saveRouting" without an id made, for the caller to show.
+        var createdRoute: String? = null
         // A delete or hide gave the apps routed through its servers the routing rules ([apply]).
         var targetsMoved = false
         when (command) {
@@ -1330,7 +1332,7 @@ class Repository(private val app: ElarniApplication) {
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
-            "saveRouting" -> { candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true) }
+            "saveRouting" -> { createdRoute = candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true).takeIf { id.isEmpty() } }
             "duplicateRouting" -> {
                 val profile = candidate.route(id).getJSONObject("profile").copy()
                 candidate.importRouting(profile.put("Name", profile.string("Name", "Routing profile") + " copy").toString(), forceNew = true, own = true)
@@ -1372,7 +1374,7 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         if (warning != null) return challenge(candidate, warning)
-        return apply(candidate, generation, targetsMoved = targetsMoved)
+        return apply(candidate, generation, targetsMoved = targetsMoved).also { result -> createdRoute?.let { result.put("routeId", it) } }
     }
     /** Publishes the refresh of [id] that [refresh] makes in [candidate]: it applies, or the warning it returns waits for the
      *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,

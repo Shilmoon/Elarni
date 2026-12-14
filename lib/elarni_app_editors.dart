@@ -2442,16 +2442,20 @@ extension _HomeEditors on _ElarniHomeState {
 
   /// New profile's Create, or Save of the draft Settings > DNS opens: one more
   /// profile, which the Routing page then shows with Use for the subscription
-  /// it shows; nothing is assigned.
-  Future<bool> _createRouting(String content) async {
-    String? created;
+  /// it shows; nothing is assigned. [created] gets the profile's ID.
+  Future<bool> _createRouting(
+    String content, {
+    void Function(String id)? created,
+  }) async {
+    String? id;
     final saved = await _runRouting(() async {
       final value = await widget.tunnelControl.createRoutingProfile(content);
-      created = value.createdId;
+      id = value.createdId;
       return value;
     });
-    if (saved && mounted && created != null) {
-      _set(() => _viewedRoutingProfile = created);
+    if (saved && id != null) {
+      created?.call(id!);
+      if (mounted) _set(() => _viewedRoutingProfile = id);
     }
     return saved;
   }
@@ -2463,7 +2467,8 @@ extension _HomeEditors on _ElarniHomeState {
     final initial = _newRoutingProfile['Name']!;
     final controller = TextEditingController(text: initial)
       ..selection = TextSelection(baseOffset: 0, extentOffset: initial.length);
-    final known = {for (final profile in _routing.profiles) profile.id};
+    // The profile this dialog made: a refresh may add others meanwhile.
+    String? made;
     String? error;
     await _showEditorDialog<void>(
       context: context,
@@ -2477,6 +2482,7 @@ extension _HomeEditors on _ElarniHomeState {
               context,
               () => _createRouting(
                 jsonEncode({..._newRoutingProfile, 'Name': name}),
+                created: (id) => made = id,
               ),
             );
             if (saved == false && context.mounted) {
@@ -2535,7 +2541,7 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
     if (!edit || !mounted) return;
     final created = _routing.profiles
-        .where((profile) => !known.contains(profile.id))
+        .where((profile) => profile.id == made)
         .firstOrNull;
     if (created != null) await _editStructuredRouting(created);
   }

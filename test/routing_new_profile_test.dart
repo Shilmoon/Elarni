@@ -192,6 +192,46 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('Rules opens the profile it made, not one a refresh added '
+      'meanwhile', (tester) async {
+    final control = await mount(tester);
+    final stored = control.onCreateRouting!;
+    control.onCreateRouting = (content) async {
+      // A provider's profile arrives while the dialog is open.
+      control.routingSnapshot = const RoutingSnapshot(
+        profiles: [
+          RoutingProfile(
+            id: 'provider',
+            name: 'Provider rules',
+            source: 'provider',
+            edited: false,
+            enabled: true,
+            geofileStatus: 'ready',
+            json: '{"Name":"Provider rules"}',
+          ),
+        ],
+        assignments: {},
+      );
+      return stored(content);
+    };
+    await openRoutingOverview(tester);
+    await tester.tap(find.byKey(const Key('routing-edit-rules')));
+    await tester.pumpAndSettle();
+    await create(tester, name: 'Home lab');
+    expect(control.routingSnapshot.profiles.map((profile) => profile.id), [
+      'provider',
+      'new-2',
+    ]);
+    expect(
+      find.descendant(
+        of: find.byType(RoutingEditor),
+        matching: find.text('Home lab'),
+      ),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('an empty subscription routing picker offers New profile', (
     tester,
   ) async {

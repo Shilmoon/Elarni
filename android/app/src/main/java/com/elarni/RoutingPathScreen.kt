@@ -261,7 +261,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 
 /** New profile: asks only for its name. Create adds a profile of the editor's defaults under it and gives [created] its
  *  id; nothing is assigned, and the screen it was asked on stays. */
-@Composable internal fun NewRoutingProfileDialog(activity: MainActivity, busy: Boolean, dismiss: () -> Unit, created: (String) -> Unit = {}) {
+@Composable internal fun NewRoutingProfileDialog(activity: MainActivity, busy: Boolean, dismiss: () -> Unit, created: (String) -> Unit) {
     val initial = RoutingDraft.DEFAULTS.string("Name")
     // The name is ready to be typed over.
     var name by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(initial, TextRange(0, initial.length))) }
@@ -275,11 +275,10 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         }, Modifier.fillMaxWidth().focusRequester(focus).testTag("routing-new-profile-name"), label = { Text(tr(R.string.profile_name)) }, singleLine = true)
     }, confirmButton = {
         TextButton({
-            val before = Catalog(activity.repository.state.value.catalog).routes.map { it.string("id") }.toSet()
             dismiss()
             // What the editor's Save writes of a new profile under that name.
-            activity.run("saveRouting", obj("id" to "", "text" to RoutingDraft.open(null).set("Name", name.text.trim()).compose(strict = true).toString())) {
-                Catalog(activity.repository.state.value.catalog).routes.firstOrNull { it.string("id") !in before }?.let { created(it.string("id")) }
+            activity.run("saveRouting", obj("id" to "", "text" to RoutingDraft.open(null).set("Name", name.text.trim()).compose(strict = true).toString())) { result ->
+                result.optString("routeId").takeIf(String::isNotEmpty)?.let(created)
             }
         }, Modifier.testTag("routing-new-profile-create"), enabled = !busy && name.text.isNotBlank()) { Text(tr(R.string.create)) }
     }, dismissButton = { TextButton(dismiss, enabled = !busy) { Text(tr(R.string.cancel)) } })
