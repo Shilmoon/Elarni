@@ -23,7 +23,8 @@ With a second VPN that carries only its own network:
 Elarni shows a notice that names the other VPN in both cases.
 
 - **The kill switch.** It blocks everything that does not leave through Elarni's adapter, and
-  that includes the other VPN's. Turn the kill switch off to use both.
+  that includes the other VPN's. Turn the kill switch off to use both. macOS and iPhone have
+  [kill switch levels](KILL_SWITCH.md), which were not measured beside another VPN.
 - **Two VPNs that take all traffic.** A WireGuard tunnel with `AllowedIPs = 0.0.0.0/0`, OpenVPN
   with `redirect-gateway`, a Tailscale exit node or a company client without a split tunnel
   wants every connection, and so does Elarni. Which one gets them depends on the programs and
