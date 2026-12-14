@@ -2587,6 +2587,73 @@ fn unavailable_balancer_members_close_their_routes_without_disabling_healthy_mem
 }
 
 #[test]
+fn a_failover_balancer_outlives_its_first_server_without_an_address() {
+    // A provider's reserve group starts while its first server's name has no address: the core's
+    // selector moves to another member, so its balancer stays, and the tunnel is usable through
+    // the members that have an address.
+    let config = compile(
+        json!({"outbounds": [node("A", "a.example.com"), node("B", "b.example.com"), node("R", "r.example.com")],
+        "routing": {"rules": [{"type":"field", "network":"tcp,udp", "balancerTag":"pool"}],
+            "balancers":[{"tag":"pool", "selector":["elarni-exact:A"]}]}}),
+        None,
+    );
+    let resolved: std::collections::BTreeMap<String, String> = [
+        ("b.example.com".into(), "192.0.2.2".into()),
+        ("r.example.com".into(), "192.0.2.3".into()),
+    ]
+    .into();
+    let unavailable: std::collections::BTreeSet<String> = ["a.example.com".into()].into();
+    let members: std::collections::BTreeSet<String> = ["A".into(), "B".into(), "R".into()].into();
+    let prepared = crate::profile::prepare_config_with_failover(
+        config.clone(),
+        &resolved,
+        &unavailable,
+        true,
+        &Default::default(),
+        Some(("pool", &members)),
+    )
+    .unwrap();
+    assert_eq!(prepared["outbounds"][0]["protocol"], "blackhole");
+    assert_eq!(prepared["routing"]["balancers"][0]["tag"], "pool");
+    assert_eq!(prepared["routing"]["balancers"][0]["selector"], json!([]));
+    assert!(
+        prepared["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| rule["balancerTag"] == "pool")
+    );
+    // Without the selector the balancer goes, and the tunnel has no usable path.
+    assert!(
+        crate::profile::prepare_config(
+            config.clone(),
+            &resolved,
+            &unavailable,
+            true,
+            &Default::default()
+        )
+        .is_err()
+    );
+    // With no member that has an address, nothing is usable either.
+    assert!(
+        crate::profile::prepare_config_with_failover(
+            config,
+            &Default::default(),
+            &[
+                "a.example.com".into(),
+                "b.example.com".into(),
+                "r.example.com".into()
+            ]
+            .into(),
+            true,
+            &Default::default(),
+            Some(("pool", &members)),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn an_unreachable_selected_member_closes_the_tunnel_even_with_an_unrouted_sibling() {
     // The group carries all traffic; the other member exists but nothing routes to it.
     let config = compile(
