@@ -1519,6 +1519,7 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 			{tag: "c", health: healthOf("c")},
 		},
 	}
+	f.observeFromNow()
 	f.round(context.Background(), "dial", time.Time{})
 	if f.active != 2 || f.switches != 1 || f.exhausted {
 		t.Fatalf("expected failover to skip refused b and select c: active=%d switches=%d exhausted=%v", f.active, f.switches, f.exhausted)
@@ -1550,6 +1551,7 @@ func TestFailoverRefusedSelectSkipsCandidateAndExhausts(t *testing.T) {
 			{tag: "b", set: "set-b", health: healthOf("b")},
 		},
 	}
+	f2.observeFromNow()
 	f2.round(context.Background(), "dial", time.Time{})
 	if f2.active != 0 || !f2.exhausted || f2.retryAt.IsZero() || f2.rounds != 1 {
 		t.Fatalf("expected exhausted round with retryAt set: active=%d exhausted=%v retryAt=%v rounds=%d",

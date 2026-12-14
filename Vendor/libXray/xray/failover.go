@@ -405,8 +405,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	f := &failover{spec: spec, timings: timings, server: coreServer, routes: routes, open: open, done: make(chan struct{}),
 		turn: make(chan struct{}), backFirst: -1, backs: make(chan failoverBack, 1),
 		restored: make(chan failoverRestored, failoverMembers), missingTags: missing, instance: hex.EncodeToString(identity)}
-	f.losses.Store(failoverLosses.Load())
-	f.socketGeneration.Store(socketPathGeneration())
+	f.observeFromNow()
 	// A missing server's outbound is closed, and only a missing server's is: any other closed one
 	// is a server the policy cannot count on, and an open one named missing one it cannot restore.
 	closed := closedOutbounds(runningConfig)
@@ -600,6 +599,13 @@ func (f *failover) observe() {
 	}
 	f.generation.Add(1)
 	f.changed.Store(true)
+}
+
+// observeFromNow takes the path losses and the core's path generation so far as the selector's
+// start: observe takes up those that come after.
+func (f *failover) observeFromNow() {
+	f.losses.Store(failoverLosses.Load())
+	f.socketGeneration.Store(socketPathGeneration())
 }
 
 // awaitsMove reports whether a loss of the path waits for the network change it leads to.
