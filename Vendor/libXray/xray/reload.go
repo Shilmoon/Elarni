@@ -393,6 +393,19 @@ func ReloadRouting(configJSON string) error {
 			}
 		}
 	}
+	// The missing servers' outbounds before the rules: a restore that fails changes no rule, and
+	// the ones it put in place before it failed are what runs.
+	if restoreTo != nil {
+		done, err := restoreOutbounds(reopened)
+		restoreTo.restoredAll(done)
+		for _, restored := range done {
+			runningConfig = withOutbound(runningConfig, restored.tag, change.reopened[restored.tag])
+		}
+		if err != nil {
+			undo()
+			return err
+		}
+	}
 	// Rules first, outbounds last: no rule may name an outbound that is gone. With rule sets, all
 	// of them or none. Reloading builds geodata matchers from the process asset reader/env, so it
 	// must serialize with WithAssetScope (e.g. concurrent profileHostMappings or probe startups).
@@ -408,22 +421,6 @@ func ReloadRouting(configJSON string) error {
 	}
 	for _, tag := range change.removed {
 		remove(tag)
-	}
-	if restoreTo != nil {
-		done, err := restoreOutbounds(reopened)
-		restoreTo.restoredAll(done)
-		if err != nil {
-			// The rules are in place; the outbounds that stayed closed are still closed, and the
-			// next reload compares with what runs.
-			runningConfig = configJSON
-			for _, item := range reopened {
-				if !slices.ContainsFunc(done, func(restored failoverRestored) bool { return restored.tag == item.tag }) {
-					closed, _ := json.Marshal(map[string]any{"tag": item.tag, "protocol": "blackhole", "settings": map[string]any{}})
-					runningConfig = withOutbound(runningConfig, item.tag, closed)
-				}
-			}
-			return err
-		}
 	}
 	runningConfig = configJSON
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
