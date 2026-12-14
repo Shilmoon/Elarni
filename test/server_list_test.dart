@@ -865,6 +865,15 @@ void main() {
         ),
         findsOneWidget,
       );
+      control.onPing = (_) async => throw PlatformException(code: 'automation_staleContext');
+      await tester.tap(
+        find.byKey(const ValueKey('node:unknown')),
+        buttons: kSecondaryButton,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Check exit'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Exit check failed'), findsNothing);
       expect(control.connectCalls, 0);
       expect(control.selectedIDs, isEmpty);
       expect(tester.takeException(), isNull);

@@ -345,6 +345,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       return
     }
     Task {
+      let stops = backendLock.withLock { coreStops }
       let lifecycleState = lifecycle.state
       let utunCount = backendLock.withLock {
         if let cached = utunDiagnostic, cached.state == lifecycleState { return cached.count }
@@ -361,12 +362,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
       // The core's own selector, when it has other servers to move to: its transfer checks stand in for
       // the provider's, and report a stall only once no server is left to move to.
-      let stops = backendLock.withLock { coreStops }
       let failover = await xray.failover()
       // The provider's last verdict is from before the selector had a server to move to again.
       let transferStalled = failover.map { $0.exhausted && (ownStalled || $0.stalled) } ?? ownStalled
       // What the apps show: no traffic first, then transfers cut off, as on desktop and Android.
       let group = backendLock.withLock { activeConfiguration?.1.failover?.reserve.isEmpty == false }
+      guard lifecycle.state == lifecycleState, backendLock.withLock({ coreStops == stops }),
+            !(group && lifecycleState.label == "connected" && failover == nil) else {
+        completionHandler?(nil)
+        return
+      }
       let exhausted = failover?.exhausted == true && group
       let liveness = checked != "noTraffic" && transferStalled ? "stalled" : (exhausted ? "noTraffic" : checked)
       let bridgeLost = lifecycleState.generation.map {

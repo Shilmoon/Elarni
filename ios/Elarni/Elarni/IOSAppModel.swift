@@ -2023,6 +2023,7 @@ final class IOSAppModel {
                 let delay = try await self.probe(node, mode: mode)
                 result = ProbeResult(milliseconds: delay, status: "Passed", revision: node.revision, date: Date(), mode: mode)
               } catch is CancellationError { throw CancellationError() }
+              catch AutomationFailure.staleContext { throw AutomationFailure.staleContext }
               catch {
                 try Task.checkCancellation()
                 if self.probeQuarantined { self.show(error); throw error }
@@ -2082,7 +2083,9 @@ final class IOSAppModel {
       defer { probeTask = nil; testingIDs = [] }
       testingIDs = [node.id]
       let checked = await perform(reportError: false) {
-        let exit = try await self.measure(node, mode: "proxy", target: .init(id: "exit", url: Self.exitTraceURL, expectedStatus: 200, expectedBody: ""), trace: true).exit
+        let exit: [String: Any]?
+        do { exit = try await self.measure(node, mode: "proxy", target: .init(id: "exit", url: Self.exitTraceURL, expectedStatus: 200, expectedBody: ""), trace: true).exit }
+        catch AutomationFailure.staleContext { return }
         guard let ip = exit?["ip"] as? String, let country = exit?["country"] as? String else { throw IOSAppError.nativeFailure }
         self.exits[node.id] = ExitResult(ip: ip, country: country, revision: node.revision)
       }

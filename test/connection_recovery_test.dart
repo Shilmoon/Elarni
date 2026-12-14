@@ -432,6 +432,24 @@ void main() {
       },
     );
 
+    testWidgets('a live reserve owns the health check ($windows)', (tester) async {
+      final control = FakeTunnelControl()..phase = 'connected';
+      control.automation['core'] = {'activeNodeID': 'b', 'switches': 1};
+      await start(tester, control, windows);
+      control.onPing = (id) async => PingResult(
+        nodeId: id,
+        status: 'success',
+        latencyMs: 10,
+        timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
+      );
+      await openTroubleshoot(tester);
+      await tester.tap(find.text('Check connection'));
+      await tester.pumpAndSettle();
+      expect(control.pingCalls.last.nodeId, 'b');
+      expect(find.textContaining('Connection check passed'), findsWidgets);
+      expect(control.snapshot.selectedNodeId, 'a');
+    });
+
     testWidgets(
       'retry restarts the selected server after a failed check ($windows)',
       (tester) async {

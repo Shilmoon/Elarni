@@ -7,7 +7,20 @@ import WidgetKit
 @MainActor @Observable
 final class IOSVPNController {
   private(set) var status: NEVPNStatus = .disconnected
-  private(set) var provider: [String: Any] = [:]
+  private(set) var provider: [String: Any] = [:] {
+    didSet { invalidateGroupChecks(after: oldValue) }
+  }
+  private func invalidateGroupChecks(after oldProvider: [String: Any]) {
+    let previous = oldProvider["failover"] as? [String: Any]
+    let current = provider["failover"] as? [String: Any]
+    if previous?["reserveGroup"] as? Bool == true || current?["reserveGroup"] as? Bool == true {
+      let old = previous?["active"] as? String, active = current?["active"] as? String
+      if old != active || previous?["instance"] as? String != current?["instance"] as? String ||
+          previous?["switches"] as? Int != current?["switches"] as? Int {
+        if let ref = old ?? active { onGroupMove?(ref, active ?? ref) }
+      }
+    }
+  }
   private(set) var connectedAt: Date?
   /// When the connected server started failing the extension's traffic check.
   private(set) var noTrafficSince: Date?
@@ -357,18 +370,9 @@ final class IOSVPNController {
     }
     guard request > stateReceived, connected else { return }
     stateReceived = request
-    let previous = provider["failover"] as? [String: Any]
     let wasExhausted = groupExhausted
     provider = reply
     noTrafficSince = noTraffic ? noTrafficSince ?? Date() : nil
-    let current = provider["failover"] as? [String: Any]
-    if previous?["reserveGroup"] as? Bool == true || current?["reserveGroup"] as? Bool == true {
-      let old = previous?["active"] as? String, active = current?["active"] as? String
-      if old != active || previous?["instance"] as? String != current?["instance"] as? String ||
-          previous?["switches"] as? Int != current?["switches"] as? Int {
-        if let ref = old ?? active { onGroupMove?(ref, active ?? ref) }
-      }
-    }
     if groupExhausted != wasExhausted { updateStatus() }
   }
 

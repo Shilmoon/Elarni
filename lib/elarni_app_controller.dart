@@ -137,6 +137,26 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
+  void _applyAutomation(Map<String, Object?> value) {
+    final old = _probePath;
+    _automation = value;
+    final next = _probePath;
+    if (old != next) {
+      _healthRun++;
+      _health = 'unknown';
+      _healthAt = null;
+      for (final id in [old?.$1, next?.$1]) {
+        _pingResults.remove(id);
+        _pingUnavailable.remove(id);
+        _exitResults.remove(id);
+        _exitFailed.remove(id);
+      }
+    }
+  }
+
+  bool _obsoleteProbe(Object error) => error is PlatformException &&
+      const {'cancelled', 'automation_staleContext', 'stale_probe'}.contains(error.code);
+
   Future<void> _refreshAutomation() async {
     final revision = _stateRevision;
     try {
@@ -153,22 +173,7 @@ extension _HomeController on _ElarniHomeState {
         },
       };
       if (!_sameJson(shown(value), shown(_automation))) {
-        _set(() {
-          final old = _probePath;
-          _automation = value;
-          final next = _probePath;
-          if (old != next) {
-            _healthRun++;
-            _health = 'unknown';
-            _healthAt = null;
-            for (final id in [old?.$1, next?.$1]) {
-              _pingResults.remove(id);
-              _pingUnavailable.remove(id);
-              _exitResults.remove(id);
-              _exitFailed.remove(id);
-            }
-          }
-        });
+        _set(() => _applyAutomation(value));
       }
       // A connect the window did not start (a saved connection, recovery)
       // failed on a local port; only this status says which one and why.
@@ -189,7 +194,7 @@ extension _HomeController on _ElarniHomeState {
         await _refreshSubscriptions();
     } on Object {
       // Failure to read recovery settings is not proof of connection failure.
-      if (mounted && revision == _stateRevision) _set(() => _automation = {});
+      if (mounted && revision == _stateRevision) _set(() => _applyAutomation({}));
     }
   }
 
@@ -207,7 +212,7 @@ extension _HomeController on _ElarniHomeState {
           final result = await widget.tunnelControl.configureAutomation(
             configuration,
           );
-          if (mounted) _set(() => _automation = result);
+          if (mounted) _set(() => _applyAutomation(result));
         },
       ),
     );
@@ -263,6 +268,10 @@ extension _HomeController on _ElarniHomeState {
     } on Object catch (error) {
       if (mounted && run == _healthRun)
         _set(() {
+          if (_obsoleteProbe(error)) {
+            _health = 'unknown';
+            return;
+          }
           final unavailable =
               error is PlatformException &&
               error.code == 'automation_unsupportedPolicy';
@@ -660,7 +669,7 @@ extension _HomeController on _ElarniHomeState {
       _pingUnavailable.remove(nodeId);
       _pingSkipped.remove(nodeId);
     });
-    final run = ++_pingRun;
+    final run = ++_pingRun, path = _probePathFor(nodeId);
     try {
       final result = await _measureNode(nodeId);
       if (mounted && run == _pingRun) {
@@ -670,6 +679,7 @@ extension _HomeController on _ElarniHomeState {
         });
       }
     } on PlatformException catch (error) {
+      if (path != _probePathFor(nodeId) || _obsoleteProbe(error)) return;
       if (mounted && run == _pingRun) {
         _set(() {
           if (_skippedProbe(error)) {
@@ -689,6 +699,7 @@ extension _HomeController on _ElarniHomeState {
         });
       }
     } on Object catch (error) {
+      if (path != _probePathFor(nodeId) || _obsoleteProbe(error)) return;
       if (mounted && run == _pingRun) {
         _set(() {
           if (pingFailureFor(error, DateTime.now()) case final failure?) {
@@ -742,7 +753,7 @@ extension _HomeController on _ElarniHomeState {
     final node = _findNode(nodeId);
     if (node == null) throw PlatformException(code: 'stale_probe');
     final protocol = _pingProtocol;
-    final path = _probePath;
+    final path = _probePathFor(nodeId);
     final result = await widget.tunnelControl.pingNode(
       nodeId,
       protocol: _pingProtocol,
@@ -753,7 +764,7 @@ extension _HomeController on _ElarniHomeState {
       expectedStatus: _expectedStatus,
       expectedBody: _pingExpectedBody.text,
     );
-    if (path != _probePath ||
+    if (path != _probePathFor(nodeId) ||
         _findNode(nodeId)?.revision != node.revision ||
         result.nodeId != nodeId ||
         (result.configurationRevision != null &&
@@ -850,6 +861,7 @@ extension _HomeController on _ElarniHomeState {
       }
       _pingPending.addAll(nodeIds);
     });
+    final obsolete = <String>{};
     // Cap concurrent probes and space starts that share a name or address.
     final queues = {
       for (final id in nodeIds) id: _findNode(id)?.probeKeys ?? const {},
@@ -898,6 +910,7 @@ extension _HomeController on _ElarniHomeState {
             ? const Duration(seconds: 7, milliseconds: 500)
             : const Duration(seconds: 7);
         final watch = Stopwatch()..start();
+        final path = _probePathFor(nodeId);
         try {
           final result = await _measureNode(
             nodeId,
@@ -909,7 +922,9 @@ extension _HomeController on _ElarniHomeState {
             });
           }
         } on Object catch (error) {
-          if (mounted && run == _pingRun) {
+          if (path != _probePathFor(nodeId) || _obsoleteProbe(error)) {
+            obsolete.add(nodeId);
+          } else if (mounted && run == _pingRun) {
             _set(() {
               if (_skippedProbe(error)) {
                 _pingSkipped.add(nodeId);
@@ -963,6 +978,7 @@ extension _HomeController on _ElarniHomeState {
           // shows as unavailable, as before, but says nothing about it.
           final at = DateTime.now();
           for (final id in nodeIds) {
+            if (obsolete.contains(id)) continue;
             if (!_pingResults.containsKey(id) && !_pingSkipped.contains(id)) {
               _pingUnavailable.putIfAbsent(
                 id,
@@ -998,6 +1014,9 @@ extension _HomeController on _ElarniHomeState {
     return (core['activeNodeID'], core['switches'], core['instance']);
   }
 
+  (Object?, Object?, Object?)? _probePathFor(String id) =>
+      _probePath?.$1 == id ? _probePath : null;
+
   /// Where a server reaches the internet, from Cloudflare's trace through it.
   Future<void> _checkExit(SubscriptionNode node) async {
     if (_busy || _exitPending.contains(node.id)) return;
@@ -1006,7 +1025,7 @@ extension _HomeController on _ElarniHomeState {
       _exitResults.remove(node.id);
       _exitFailed.remove(node.id);
     });
-    final path = _probePath;
+    final path = _probePathFor(node.id);
     try {
       final result = await widget.tunnelControl.pingNode(
         node.id,
@@ -1018,7 +1037,7 @@ extension _HomeController on _ElarniHomeState {
         expectedStatus: 200,
         trace: true,
       );
-      if (!mounted || path != _probePath) return;
+      if (!mounted || path != _probePathFor(node.id)) return;
       _set(() {
         if (result.status == 'success' &&
             result.exitCountry != null &&
@@ -1037,8 +1056,8 @@ extension _HomeController on _ElarniHomeState {
         }
       });
     } on Object catch (error) {
-      if (error is PlatformException && error.code == 'cancelled') return;
-      if (mounted && path == _probePath) {
+      if (_obsoleteProbe(error)) return;
+      if (mounted && path == _probePathFor(node.id)) {
         _set(() => _exitFailed.add(node.id));
       }
     } finally {
@@ -1679,7 +1698,7 @@ extension _HomeController on _ElarniHomeState {
           ),
         ))
       _locationFilter = null;
-    if (_healthRevision != _selectedNode?.revision) {
+    if (_healthRevision != _runningNode?.revision) {
       _healthRun++;
       _health = 'unknown';
       _healthAt = null;

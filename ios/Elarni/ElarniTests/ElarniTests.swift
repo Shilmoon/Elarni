@@ -2955,6 +2955,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertNil(model.exits[reserve.id])
     try await check(entry)
     XCTAssertEqual(calls, 3)
+    XCTAssertFalse(model.exitFailures.contains(entry.id))
     XCTAssertNil(model.exits[entry.id], "a probe spanning two moves was accepted")
     try await check(entry)
     XCTAssertNotNil(model.exits[entry.id])
@@ -2963,6 +2964,9 @@ final class ElarniTests: XCTestCase {
     XCTAssertNil(model.exits[entry.id])
     try await check(entry)
     XCTAssertNotNil(model.exits[entry.id])
+    tunnel.session.failStateQuery = true
+    do { try await model.vpn.refreshProvider(); XCTFail("the state read should fail") } catch {}
+    tunnel.session.failStateQuery = false
     tunnel.session.failover = nil
     try await model.vpn.refreshProvider()
     XCTAssertNil(model.exits[entry.id])
