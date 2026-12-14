@@ -916,11 +916,20 @@ final class IOSAppModel {
     return page.info
   }
   func resetDeviceID(subscriptionID: String) throws { _ = try catalog().resetDeviceID(subscriptionID: subscriptionID); deviceIDVersions[subscriptionID, default: 0] += 1 }
-  func deleteNode(_ node: ServerNode) throws { try deleteNodes([node]) }
+  func deleteNode(_ node: ServerNode) async throws { try await deleteNodes([node]) }
   /// Hides provider servers and deletes local ones, all or none.
-  func deleteNodes(_ values: [ServerNode]) throws {
+  func deleteNodes(_ values: [ServerNode]) async throws {
     let ids = values.map(\.id)
-    _ = try catalog().deleteNodes(ids: ids)
+    let store = try catalog()
+    if let group = vpn.savedPlan.flatMap({ try? JSONDecoder().decode(TunnelPlan.self, from: $0) })?.failover,
+       group.reserve != nil, try ids.contains(where: { try group.servers.contains(store.outboundRef(nodeID: $0)) }) {
+      // The hide and the plan must commit together, even if the app leaves the foreground before another tick.
+      try await changingTunnel { [self] in
+        _ = try await store.deleteNodes(ids: ids) { try await updateRecoveryPlan(automatic: false) }
+      }
+    } else {
+      _ = try store.deleteNodes(ids: ids)
+    }
     // One of them may be a server the tunnel's core moves to by itself (applyRecoveryPlan).
     recoveryPlanChanged()
     // Recovery requires every listed server, so it keeps the rest; one left is fixed recovery.
@@ -2660,17 +2669,21 @@ final class IOSAppModel {
     defer { applyingRecoveryPlan = false }
     let change = recoveryPlanChange
     if await perform(automatic: automatic, reportError: false, { try await self.changingTunnel { [self] in
-      guard idle else { return try await synchronize(automatic: automatic) }
-      guard !vpn.active else { throw IOSAppError.busy }
-      // A plan that cannot be made leaves no profile to start the group from.
-      if let node = try catalog().selectedNodeID(), let plan = try? await makePlan(nodeID: node) {
-        if !TunnelPlan.sameEffectivePlan(vpn.savedPlan, plan) { try await vpn.persist(plan, settings: settings, allowOnDemand: false) }
-      } else { try await vpn.clearSavedPlan() }
+      try await updateRecoveryPlan(automatic: automatic)
     } }) {
       if recoveryPlanChange == change { recoveryPlanStale = false; recoveryEdited = false }
     } else {
       recoveryPlanRetryAt = now + 60
     }
+  }
+
+  private func updateRecoveryPlan(automatic: Bool) async throws {
+    if vpn.active || onDemandWaiting { return try await synchronize(automatic: automatic) }
+    // A plan that cannot be made leaves no profile to start the group from.
+    if let node = try catalog().selectedNodeID(), let plan = try? await makePlan(nodeID: node) {
+      guard !vpn.active else { throw IOSAppError.busy }
+      if !TunnelPlan.sameEffectivePlan(vpn.savedPlan, plan) { try await vpn.persist(plan, settings: settings, allowOnDemand: false) }
+    } else { try await vpn.clearSavedPlan() }
   }
 
   /// The selection follows the extension's core: the server it moved new connections to becomes the selected one,

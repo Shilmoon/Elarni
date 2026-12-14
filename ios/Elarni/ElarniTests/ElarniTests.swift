@@ -2719,13 +2719,13 @@ final class ElarniTests: XCTestCase {
       targets: [.init(id: "a", url: "https://check-a.example/204", expectedStatus: 204, expectedBody: ""),
                 .init(id: "b", url: "https://check-b.example/204", expectedStatus: 204, expectedBody: "")])
     try model.savePreferences(next)
-    let deleted2 = await model.perform { try model.deleteNode(nodes[2]) }
+    let deleted2 = await model.perform { try await model.deleteNode(nodes[2]) }
     XCTAssertTrue(deleted2)
     XCTAssertTrue(model.preferences.automation.enabled)
     XCTAssertEqual(model.preferences.automation.policy, .lowestLatency)
     XCTAssertEqual(model.preferences.automation.nodeIDs, [nodes[0].id, nodes[1].id])
     // One server left is fixed recovery, which needs no alternatives.
-    let deleted1 = await model.perform { try model.deleteNode(nodes[1]) }
+    let deleted1 = await model.perform { try await model.deleteNode(nodes[1]) }
     XCTAssertTrue(deleted1)
     XCTAssertTrue(model.preferences.automation.enabled)
     XCTAssertEqual(model.preferences.automation.policy, .fixed)
@@ -2749,10 +2749,10 @@ final class ElarniTests: XCTestCase {
       targets: [.init(id: "a", url: "https://check-a.example/204", expectedStatus: 204, expectedBody: ""),
                 .init(id: "b", url: "https://check-b.example/204", expectedStatus: 204, expectedBody: "")])
     try model.savePreferences(next)
-    let refused = await model.perform(reportError: false) { try model.deleteNodes([nodes[1], nodes[0]]) }
+    let refused = await model.perform(reportError: false) { try await model.deleteNodes([nodes[1], nodes[0]]) }
     XCTAssertFalse(refused)
     XCTAssertEqual(model.subscriptions.first { $0.id == group.id }?.nodes.count, 3, "a refused selection deleted servers")
-    let deleted = await model.perform { try model.deleteNodes([nodes[1], nodes[2]]) }
+    let deleted = await model.perform { try await model.deleteNodes([nodes[1], nodes[2]]) }
     XCTAssertTrue(deleted)
     XCTAssertEqual(model.subscriptions.first { $0.id == group.id }?.nodes.map(\.id), [nodes[0].id])
     XCTAssertEqual(model.preferences.automation.nodeIDs, [nodes[0].id])
@@ -2899,7 +2899,7 @@ final class ElarniTests: XCTestCase {
     await model.applyRecoveryPlan()
     XCTAssertEqual(tunnel.session.switches, 4)
     XCTAssertEqual(try savedFailover()?.servers, [own.secretRef])
-    try model.deleteNode(first)
+    try await model.deleteNode(first)
     await model.applyRecoveryPlan()
     XCTAssertEqual(tunnel.session.switches, 5)
     XCTAssertNil(try savedFailover(), "a deleted backup stayed in the tunnel's plan")
@@ -2928,9 +2928,16 @@ final class ElarniTests: XCTestCase {
     grouped.failover = TunnelFailover(servers: [reserveRef], targets: ["https://www.gstatic.com/generate_204"])
     grouped.failover?.reserve = [reserveRef]
     let tunnel = FixtureTunnel(plan: try JSONEncoder().encode(grouped))
-    tunnel.session.fixtureStatus = .disconnected
     model.vpn.manager = tunnel
-    try model.deleteNode(reserve)
+    model.vpn.updateStatus()
+    tunnel.session.reply = "rejected"
+    let hidden = await model.perform(reportError: false) { try await model.deleteNode(reserve) }
+    XCTAssertFalse(hidden, "a rejected live replacement must undo the hide")
+    XCTAssertTrue(model.nodes.contains { $0.id == reserve.id })
+    XCTAssertEqual(tunnel.session.switches, 1)
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.updateStatus()
+    try await model.deleteNode(reserve)
     await model.applyRecoveryPlan()
     let saved = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan))
     XCTAssertEqual(saved.secretRef, grouped.secretRef)
@@ -4867,7 +4874,7 @@ final class ElarniTests: XCTestCase {
     let first = try XCTUnwrap(source.nodes.first { $0.name == "Shrink First" })
     let second = try XCTUnwrap(source.nodes.first { $0.name == "Shrink Second" })
     try await model.select(first)
-    try model.deleteNode(second)
+    try await model.deleteNode(second)
     try await model.refresh(source.id)
     model.reload()
     let refreshed = try XCTUnwrap(model.subscriptions.first { $0.id == source.id })

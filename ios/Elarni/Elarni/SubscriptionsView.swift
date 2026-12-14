@@ -278,7 +278,7 @@ struct SubscriptionDetailView: View {
       Button(source?.local == true ? String(localized: "Delete") : String(localized: "Hide"), role: .destructive) {
         guard let source else { return }
         let values = source.nodes.filter { chosen.contains($0.id) }
-        model.launch { try model.deleteNodes(values); selecting = false; chosen = [] }
+        model.launch { try await model.deleteNodes(values); selecting = false; chosen = [] }
       }
     } message: {
       Text(source?.local == true ? String(localized: "They are removed from \(source?.name ?? String(localized: "this group")).") : String(localized: "They stay hidden after refreshes. Show them again from Hidden servers."))

@@ -3901,6 +3901,21 @@ void main() {
     );
   });
 
+  testWidgets('a spent provider group reports failure and still allows Disconnect', (tester) async {
+    final statuses = <Map<Object?, Object?>>[];
+    final control = await pumpHidden(tester, statuses: statuses);
+    control.liveness = 'exhausted';
+    control.stateListener!();
+    await tester.pump();
+    expect(statuses.last, containsPair('state', 'failed'));
+    expect(statuses.last, containsPair('canConnect', false));
+    expect(statuses.last, containsPair('canDisconnect', true));
+    control.liveness = 'ok';
+    control.stateListener!();
+    await tester.pump();
+    expect(statuses.last, containsPair('state', 'connected'));
+  });
+
   testWidgets('hidden macOS window polls every 1 s when not calm', (
     tester,
   ) async {

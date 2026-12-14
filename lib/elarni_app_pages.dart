@@ -59,6 +59,10 @@ typedef _CountryGroup = ({
     };
 
 extension _HomePages on _ElarniHomeState {
+  // An exhausted group can recover in the same tunnel. Leave Disconnect available.
+  bool get _groupExhausted =>
+      _stateAvailable && _state == TunnelState.connected && _liveness == 'exhausted';
+
   bool get _noTraffic =>
       _stateAvailable &&
       _state == TunnelState.connected &&
@@ -85,7 +89,7 @@ extension _HomePages on _ElarniHomeState {
       return _lastKnownState == null
           ? l10n.refreshStatusToCheck
           : l10n.lastKnownState(_lastKnownState!.name);
-    if (_state != TunnelState.connected) return '';
+    if (_state != TunnelState.connected || _groupExhausted) return '';
     final currentCheck =
         _healthNodeId == _selectedNode?.id &&
         _healthRevision == _selectedNode?.revision;
@@ -1526,6 +1530,7 @@ extension _HomePages on _ElarniHomeState {
     final scheme = Theme.of(context).colorScheme;
     final iconSize = compact ? 80.0 : 108.0;
     final failed =
+        _groupExhausted ||
         _connectFailed ||
         _stateAvailable &&
             const {TunnelState.failed, TunnelState.invalid}.contains(_state);
@@ -1548,6 +1553,7 @@ extension _HomePages on _ElarniHomeState {
             TunnelState.prepared => l10n.stateReadyToConnect,
             TunnelState.preparing => l10n.statePreparing,
             TunnelState.connecting => l10n.stateConnecting,
+            TunnelState.connected when _groupExhausted => l10n.stateConnectionFailed,
             TunnelState.connected =>
               _noTraffic
                   ? l10n.stateConnectedNoTraffic
@@ -1619,7 +1625,7 @@ extension _HomePages on _ElarniHomeState {
           Semantics(
             liveRegion: true,
             label: l10n.connectionStateSemantics(
-              _stateAvailable ? _state.name : 'unavailable',
+              _groupExhausted ? 'failed' : _stateAvailable ? _state.name : 'unavailable',
             ),
             child: Text(
               status,

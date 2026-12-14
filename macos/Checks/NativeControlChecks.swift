@@ -3675,6 +3675,13 @@ struct NativeControlChecks {
         "mode": "default", "timeout": 5, "url": "https://127.0.0.1:9/generate_204"])
       throw Failure(message: "the entry's check went through the reserve")
     } catch let failure as Failure where failure.message == "pingNode: disconnect_to_test" {}
+    session.failover?["reserveGroup"] = true
+    session.failover?["exhausted"] = true
+    let spent = try await messenger.call("state")
+    guard spent["state"] as? String == "connected", spent["liveness"] as? String == "exhausted" else {
+      throw Failure(message: "exhaustion lost the live tunnel or its failed verdict")
+    }
+    session.failover?["exhausted"] = false
     session.failover?["active"] = try ref(nl)
     _ = try await messenger.call("state")
     guard let later = succeeded(), later > earlier ?? 0 else {

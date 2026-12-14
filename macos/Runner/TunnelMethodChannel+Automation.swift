@@ -1458,7 +1458,7 @@ extension TunnelMethodChannel {
           try await waitForConnected()
         } else {
           do {
-            try await switchProvider(plan: previous.plan, selected: currentManager, automatic: automatic, rollback: true)
+            try await switchProvider(plan: previous.plan, selected: currentManager, automatic: automatic, rollback: true, running: candidate.plan)
           } catch RunnerTunnelError.bridgeLost {
             if !automatic || allowsAutomaticProviderRestart(currentManager) {
               // Rollback restores previously committed safe state even when the automatic budget is full.

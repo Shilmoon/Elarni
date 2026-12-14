@@ -845,7 +845,9 @@ final class TunnelMethodChannel {
               // A successful preferences read with no Elarni profile is a
               // known disconnected state. Actual query errors still propagate.
               catch RunnerTunnelError.notPrepared { state = "disconnected"; self.perAppUnresolvedNotified = nil }
-              let liveness = state == "connected" ? metrics?["liveness"] as? String : nil
+              var liveness = state == "connected" ? metrics?["liveness"] as? String : nil
+              if state == "connected", self.coreFailover?["reserveGroup"] as? Bool == true,
+                 self.coreFailover?["exhausted"] as? Bool == true { liveness = "exhausted" }
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
                       "liveness": liveness.map { $0 as Any } ?? NSNull()])
@@ -1948,7 +1950,7 @@ final class TunnelMethodChannel {
               try await connect(automatic: automatic)
               try await waitForConnected()
             } else {
-              do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true) }
+              do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true, running: appliedPlan) }
               catch RunnerTunnelError.bridgeLost {
                 if !automatic || allowsAutomaticProviderRestart(current) {
                   try await fullRestartProvider(current, plan: previousPlan)
@@ -2099,7 +2101,7 @@ final class TunnelMethodChannel {
             try await connect(automatic: automatic)
             try await waitForConnected()
           } else {
-            do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true) }
+            do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true, running: plan) }
             catch RunnerTunnelError.bridgeLost {
               if !automatic || allowsAutomaticProviderRestart(current) {
                 // Rollback restores previously committed safe state even if the automatic budget is full.
