@@ -1075,7 +1075,8 @@ void main() {
         await openNetworkRoutes(tester);
         await reveal(tester, find.text('Enforce tunnel routes'));
         await tester.tap(find.text('Enforce tunnel routes'));
-        await tester.pump(settingsAutoApplyDelay);
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('per-app-save')));
         await tester.pumpAndSettle();
         expect(control.settings.enforceRoutes, isTrue);
         expect(find.byKey(const Key('network-routes-notice')), findsNothing);

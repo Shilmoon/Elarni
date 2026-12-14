@@ -597,6 +597,7 @@ extension _HomeEditors on _ElarniHomeState {
       if (mounted)
         _set(() {
           _settings = settings;
+          _dropSavedRouteChecks();
           _message = null;
         });
       await _loadInboundLogin();
@@ -630,9 +631,10 @@ extension _HomeEditors on _ElarniHomeState {
       ) ??
       false;
 
-  /// Edits the included or excluded routes; Save saves them, with the route
-  /// checkboxes flipped and not saved yet. A list the checkboxes cannot take,
-  /// or one the platform refuses, keeps the dialog open with the reason.
+  /// Edits the included or excluded routes; Save saves the list alone, on the
+  /// route checkboxes as saved: ones flipped stay in the save bar. A list the
+  /// saved checkboxes cannot take, or one the platform refuses, keeps the
+  /// dialog open with the reason.
   Future<void> _editRoutes({required bool included}) async {
     final shown = _withRouteChecks(_settings);
     final controller = TextEditingController(
@@ -690,7 +692,7 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () async {
                 if (_busy) return;
                 final routes = parse(controller.text);
-                final base = _withRouteChecks(_settings);
+                final base = _settings;
                 final next = included
                     ? base.copyWith(includedRoutes: routes)
                     : base.copyWith(excludedRoutes: routes);
@@ -698,22 +700,11 @@ extension _HomeEditors on _ElarniHomeState {
                   update(() => error = routeEnforcementText(code));
                   return;
                 }
-                final sentChecks = _routeChecks;
                 await _commitEditor(context, () {
                   late final Future<bool> save;
                   save = () async {
                     final saved = await _saveSettings(next);
-                    if (saved && mounted) {
-                      _set(() {
-                        _clearSentRouteChecks(sentChecks);
-                        _routesNotice = null;
-                      });
-                      if (_routeChecks == null) {
-                        _routeToggleTimer?.cancel();
-                      } else {
-                        _routeToggled();
-                      }
-                    }
+                    if (saved && mounted) _set(() => _routesNotice = null);
                     return saved;
                   }().whenComplete(() {
                     if (identical(_routeListSave, save)) _routeListSave = null;
@@ -1865,7 +1856,10 @@ extension _HomeEditors on _ElarniHomeState {
           previous,
         );
         if (mounted) {
-          _set(() => _settings = restored);
+          _set(() {
+            _settings = restored;
+            _dropSavedRouteChecks();
+          });
           _configureMonitoring();
         }
       } on Object {

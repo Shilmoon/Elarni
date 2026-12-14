@@ -514,9 +514,9 @@ class _ElarniHomeState extends State<ElarniHome> {
   // A quit asks what leaving the page asks; kept to unregister only this one.
   late final Future<bool> Function() _askQuit = _beforeQuit;
   Timer? _localStateTimer;
-  Timer? _routeToggleTimer;
   // Network route checkboxes flipped and not saved yet, each null when not
-  // flipped; they save together, onto the settings as saved by then.
+  // flipped or when it is as saved; the save bar saves them together, onto
+  // the settings as saved by then.
   ({bool? enforceRoutes, bool? includeAllNetworks, bool? hideVPNIcon})?
   _routeChecks;
   // An in-flight save of [_routeChecks], so quit can wait for its outcome.
@@ -746,7 +746,6 @@ class _ElarniHomeState extends State<ElarniHome> {
     _pingExpectedBody.dispose();
     _monitorTimer?.cancel();
     _localStateTimer?.cancel();
-    _routeToggleTimer?.cancel();
     final dispose = widget.onDispose;
     if (dispose != null) unawaited(dispose().catchError((Object _) {}));
     super.dispose();
@@ -951,14 +950,19 @@ class _ElarniHomeState extends State<ElarniHome> {
         widget.desktopCore && _settingsLoaded && !_settings.xrayTunEnabled;
     final routesEditable = !_busy && _settingsLoaded && !routesInactive;
     const routeRowPadding = EdgeInsets.symmetric(horizontal: 4);
+    // A switch flipped and not saved says so, as per-app rows do.
+    Widget? unsavedTag(bool? flipped) =>
+        flipped == null ? null : PerAppTag(l10n.perAppNotSavedTag);
     Widget routeToggle(
       String title,
       bool value,
       TunnelSettings Function(TunnelSettings, bool) update, {
       String? help,
+      bool? flipped,
     }) => ElarniSwitchTile(
       contentPadding: routeRowPadding,
       title: help == null ? Text(title) : ElarniHelpLabel(title, help: help),
+      tag: unsavedTag(flipped),
       value: value,
       onChanged: routesEditable
           ? (value) => _flipRoute((settings) => update(settings, value))
@@ -1168,6 +1172,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                   help: widget.desktopCore
                       ? l10n.enforceRoutesDesktopHelp
                       : l10n.enforceRoutesMacHelp,
+                  flipped: _routeChecks?.enforceRoutes,
                 ),
                 if (widget.desktopCore)
                   routeToggle(
@@ -1176,6 +1181,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                     (routes, value) =>
                         routes.copyWith(includeAllNetworks: value),
                     help: l10n.includeAllNetworksHelp,
+                    flipped: _routeChecks?.includeAllNetworks,
                   ),
                 if (!widget.linux)
                   ElarniSwitchTile(
@@ -1184,6 +1190,7 @@ class _ElarniHomeState extends State<ElarniHome> {
                       l10n.compatibilityRouteExclusions,
                       help: l10n.compatibilityRouteExclusionsHelp,
                     ),
+                    tag: unsavedTag(_routeChecks?.hideVPNIcon),
                     value: routes.hideVPNIcon,
                     onChanged: routesEditable ? _toggleHideVPNIcon : null,
                   ),
@@ -2346,21 +2353,37 @@ class _ElarniHomeState extends State<ElarniHome> {
         ],
       ),
     );
-    // The per-app view pins its save bar under the list; the other Routing
-    // views have none.
+    // The per-app view pins its save bar under the list, and Network routes
+    // one for its flipped switches; the other Routing views have none.
     Widget routingPage(
       bool narrowPage,
       Widget Function(Widget? perApp, Widget? saveBar) page,
-    ) => _routingTab == 1
-        ? perAppRouting(
-            pinnedLayout: page,
-            // Lined up with the editor: the list's padding and the pane's.
-            pinnedBarPadding: EdgeInsets.symmetric(
-              horizontal: narrowPage ? 16 : 44,
-              vertical: 10,
-            ),
-          )
-        : page(null, null);
+    ) {
+      // Lined up with the editor: the list's padding and the pane's.
+      final barPadding = EdgeInsets.symmetric(
+        horizontal: narrowPage ? 16 : 44,
+        vertical: 10,
+      );
+      return switch (_routingTab) {
+        1 => perAppRouting(pinnedLayout: page, pinnedBarPadding: barPadding),
+        2 when _routeChecks != null => page(
+          null,
+          PerAppSaveBar(
+            summary: _routeChecksSummary(),
+            cost: _state == TunnelState.connected
+                ? l10n.perAppSaveRestarts
+                : null,
+            enabled: !_busy,
+            pinned: true,
+            padding: barPadding,
+            onDiscard: () => _set(() => _routeChecks = null),
+            onSave: _saveRouteChecks,
+          ),
+        ),
+        _ => page(null, null),
+      };
+    }
+
     return ElarniShell(
       page: _page,
       onNavigate: (page) => unawaited(_navigate(page)),

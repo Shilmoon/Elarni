@@ -1252,6 +1252,16 @@ class AppLocalizationsRu extends AppLocalizations {
   String get perAppLeaveDiscard => 'Не сохранять';
 
   @override
+  String networkRouteSummaryOn(String name) {
+    return '$name → вкл.';
+  }
+
+  @override
+  String networkRouteSummaryOff(String name) {
+    return '$name → выкл.';
+  }
+
+  @override
   String get perAppOnlySelected => 'Только выбранные';
 
   @override

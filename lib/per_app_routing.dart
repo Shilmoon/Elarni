@@ -2430,25 +2430,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   );
 
   /// A short warning-toned or muted label after an app's name.
-  Widget _tag(String text, {bool warning = true}) {
-    final scheme = Theme.of(context).colorScheme;
-    final (color, background) = statusToneColors(context, StatusTone.warning);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
-      decoration: BoxDecoration(
-        color: warning ? background : scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 11.5,
-          fontWeight: FontWeight.w600,
-          color: warning ? color : scheme.onSurfaceVariant,
-        ),
-      ),
-    );
-  }
+  Widget _tag(String text, {bool warning = true}) =>
+      PerAppTag(text, warning: warning);
 
   /// An app's name with [tag] after it; a tag that does not fit goes under it.
   Widget _tagged(Widget name, Widget? tag) => tag == null
@@ -3586,6 +3569,35 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
       ),
     );
     return layout == null ? editor : layout(editor, bar);
+  }
+}
+
+/// A short warning-toned or muted label after a name, such as "Not saved".
+class PerAppTag extends StatelessWidget {
+  const PerAppTag(this.text, {super.key, this.warning = true});
+
+  final String text;
+  final bool warning;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final (color, background) = statusToneColors(context, StatusTone.warning);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+      decoration: BoxDecoration(
+        color: warning ? background : scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: warning ? color : scheme.onSurfaceVariant,
+        ),
+      ),
+    );
   }
 }
 

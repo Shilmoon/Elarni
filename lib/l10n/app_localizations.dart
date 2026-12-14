@@ -2012,6 +2012,18 @@ abstract class AppLocalizations {
   /// **'Don\'t save'**
   String get perAppLeaveDiscard;
 
+  /// No description provided for @networkRouteSummaryOn.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} → on'**
+  String networkRouteSummaryOn(String name);
+
+  /// No description provided for @networkRouteSummaryOff.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} → off'**
+  String networkRouteSummaryOff(String name);
+
   /// No description provided for @perAppOnlySelected.
   ///
   /// In en, this message translates to:
