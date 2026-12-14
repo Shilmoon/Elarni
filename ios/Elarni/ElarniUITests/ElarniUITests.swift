@@ -901,7 +901,7 @@ final class ElarniSettingsUITests: XCTestCase {
     // Its scope is said before Save, and it has no rules or other tabs.
     XCTAssertTrue(app.descendants(matching: .any)["routing.editor.customScope"].exists)
     XCTAssertFalse(app.segmentedControls["routing.editor.section"].exists)
-    let remote = app.descendants(matching: .any)["routing.editor.dns.Remote"].textFields.firstMatch
+    let remote = app.textFields["routing.editor.dns.ip.0"]
     XCTAssertTrue(remote.waitForExistence(timeout: 5))
     remote.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
     let saved = remote.value as? String ?? ""

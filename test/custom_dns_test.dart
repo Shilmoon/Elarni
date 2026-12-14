@@ -40,7 +40,7 @@ Future<void> openCustomDns(WidgetTester tester) async {
 
 Future<void> typeRemote(WidgetTester tester, String address) async {
   await tester.enterText(
-    find.byKey(const ValueKey('routing-field:RemoteDNSIP')),
+    find.byKey(const ValueKey('routing-dns-ip:0')),
     address,
   );
   await tester.pump();

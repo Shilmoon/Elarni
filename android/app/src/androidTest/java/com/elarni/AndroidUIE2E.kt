@@ -258,13 +258,13 @@ class AndroidUIE2E {
         ui.onNodeWithTag("settings-custom-dns").performScrollTo().assert(hasText("Not set up yet", substring = true))
         ui.onNodeWithTag("settings-custom-dns").performClick()
         ui.onNodeWithTag("custom-dns-scope").assertExists()
-        ui.onNodeWithTag("routing-dns-ip:Remote").performTextReplacement("203.0.113.53")
+        ui.onNodeWithTag("routing-dns-ip:0").performTextReplacement("203.0.113.53")
         leaveEditor()
         assertNull(customDns())
         assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
 
         ui.onNodeWithTag("settings-custom-dns").performScrollTo().performClick()
-        ui.onNodeWithTag("routing-dns-ip:Remote").assertTextContains("1.1.1.1")
+        ui.onNodeWithTag("routing-dns-ip:0").assertTextContains("1.1.1.1")
         ui.onNodeWithTag("routing-host-add").performScrollTo().performClick()
         ui.onNodeWithTag("routing-host:0").performTextInput("fixture.test")
         ui.onNodeWithTag("routing-host-address:0").performTextInput("not-an-address")
@@ -277,7 +277,7 @@ class AndroidUIE2E {
         ui.onNodeWithContentDescription("Dismiss").performClick()
 
         ui.onNodeWithTag("routing-host-remove:0").performScrollTo().performClick()
-        ui.onNodeWithTag("routing-dns-ip:Remote").performScrollTo().performTextReplacement("203.0.113.53")
+        ui.onNodeWithTag("routing-dns-ip:0").performScrollTo().performTextReplacement("203.0.113.53")
         dismissKeyboard()
         ui.onNodeWithTag("routing-editor-save").performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithTag("custom-dns-editor").fetchSemanticsNodes().isEmpty() }
@@ -299,8 +299,8 @@ class AndroidUIE2E {
         ui.onNodeWithTag("routing-dns-custom-summary", useUnmergedTree = true).assertTextContains("203.0.113.53 · UDP, 1.1.1.1 · UDP")
         ui.onNodeWithTag("routing-dns-edit-profile").assertDoesNotExist()
         ui.onNodeWithTag("routing-dns-custom").performClick()
-        ui.onNodeWithTag("routing-dns-ip:Remote").assertTextContains("203.0.113.53")
-        ui.onNodeWithTag("routing-dns-ip:Remote").performTextReplacement("203.0.113.54")
+        ui.onNodeWithTag("routing-dns-ip:0").assertTextContains("203.0.113.53")
+        ui.onNodeWithTag("routing-dns-ip:0").performTextReplacement("203.0.113.54")
         dismissKeyboard()
         ui.onNodeWithTag("routing-editor-save").performClick()
         ui.waitUntil(5000) { customDns()?.string("RemoteDNSIP") == "203.0.113.54" }
