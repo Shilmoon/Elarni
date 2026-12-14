@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -508,5 +509,44 @@ func TestLinuxHelperInstallRepointsTheService(t *testing.T) {
 	}
 	if text, _ := os.ReadFile(path); !bytes.Equal(text, garbage) || len(calls()) != 0 {
 		t.Fatalf("a foreign unit was rewritten:\n%s", text)
+	}
+}
+
+// The supervisor the VPN service starts is a --linux-broker process. Its tunnel's record must be a
+// live supervisor's: the next supervisor, or a guard clear, releases what a dead one left, and
+// would take down a running tunnel's routes and kill switch.
+func TestLinuxServiceSupervisorKeepsItsNetwork(t *testing.T) {
+	live := exec.Command("sh", "-c", "sleep 30; true", "--linux-broker", "1000")
+	if err := live.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { live.Process.Kill(); live.Wait() })
+	// Start can return before the new program's arguments are in /proc.
+	for deadline := time.Now().Add(5 * time.Second); !linuxSupervisorAlive(live.Process.Pid); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a service supervisor is not taken for a live supervisor")
+		}
+	}
+	directory := t.TempDir()
+	network := linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52562ee1, DNSPort: 35123}
+	data, err := json.Marshal(linuxNetworkRecord{network, live.Process.Pid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, network.Name+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reapLinuxNetworks(directory, func(network linuxNetwork) error {
+		t.Errorf("released the network of a live service supervisor: %s", network.Name)
+		return nil
+	})
+	if left, found := deadLinuxNetwork(directory); found {
+		t.Errorf("a live service supervisor's network was taken for a dead one's: %s", left.Name)
+	}
+	if entries, err := os.ReadDir(directory); err != nil || len(entries) != 1 {
+		t.Fatalf("remaining records: %v %v", entries, err)
+	}
+	if !linuxSupervisorRunning() {
+		t.Error("no supervisor found while a service supervisor runs")
 	}
 }

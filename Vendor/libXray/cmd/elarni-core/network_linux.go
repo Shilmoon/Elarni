@@ -122,9 +122,12 @@ func (network linuxNetwork) forget(directory string) {
 	_ = os.Remove(filepath.Join(directory, network.Name+".json"))
 }
 
+// linuxSupervisorAlive reports whether pid is a supervisor: the process pkexec or root started
+// (--linux-supervisor), or the one the VPN service started for a connection (--linux-broker).
 func linuxSupervisorAlive(pid int) bool {
 	cmdline, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
-	return err == nil && bytes.Contains(cmdline, []byte("\x00--linux-supervisor"))
+	return err == nil && (bytes.Contains(cmdline, []byte("\x00--linux-supervisor")) ||
+		bytes.Contains(cmdline, []byte("\x00--linux-broker\x00")))
 }
 
 // reapLinuxNetworks releases recorded resources whose supervisor has died.
