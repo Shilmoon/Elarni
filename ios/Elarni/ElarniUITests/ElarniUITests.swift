@@ -984,6 +984,19 @@ final class ElarniSettingsUITests: XCTestCase {
     // The page title says so: "Saving…", then "Saved" for a moment.
     XCTAssertTrue(app.navigationBars["Advanced"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
     XCTAssertEqual(mux.value as? String, "1")
+    // The kill switch's level is a menu that saves itself, as a switch does; the footnote follows the level.
+    settingsCategory(app, "Apps & routes")
+    let killSwitch = app.buttons["killSwitch"]
+    let offNote = app.staticTexts["If the VPN fails, traffic goes outside the tunnel."]
+    let standardNote = app.staticTexts["If the VPN fails, traffic the tunnel’s routes cover is blocked. Direct rules work."]
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Off"), killSwitch.label)
+    XCTAssertTrue(offNote.exists)
+    killSwitch.tap()
+    menuChoice(app, "Standard", forward: true)
+    XCTAssertTrue(app.navigationBars["Apps & routes"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
+    XCTAssertTrue(standardNote.waitForExistence(timeout: 5))
+    XCTAssertFalse(offNote.exists)
     // Back saves a picked value and a typed field.
     settingsCategory(app, "Server tests")
     app.buttons["probeTimeout"].tap()
@@ -1020,6 +1033,49 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(app.buttons["themePicker"].label.contains("Dark"))
     settingsCategory(app, "Connection")
     XCTAssertEqual(port.value as? String, "10890")
+    settingsCategory(app, "Apps & routes")
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Standard"), killSwitch.label)
+    XCTAssertTrue(standardNote.exists)
+  }
+
+  // Strict with a rule that goes Direct: Settings, the Routing page and Home warn. Switch to Standard on Home saves the
+  // level, and the warnings go.
+  @MainActor
+  func testStrictWithADirectRuleWarnsAndOffersStandard() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    importClipboard(app, text: #"{"Name":"Direct rules","DirectSites":["domain:example.com"],"RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
+    XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
+    app.buttons["routing.use"].tap()
+    XCTAssertTrue(element("routing.viewing").waitForNonExistence(timeout: 10))
+    XCTAssertFalse(element("routing.strictWarning").exists)
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "Apps & routes")
+    let killSwitch = app.buttons["killSwitch"]
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    killSwitch.tap()
+    menuChoice(app, "Strict", forward: true)
+    XCTAssertTrue(element("strictDirectWarning").waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["Apps & routes"].staticTexts["saveStatus"].waitForExistence(timeout: 10))
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(element("routing.strictWarning").waitForExistence(timeout: 10))
+    app.tabBars.buttons["Home"].tap()
+    let home = element("home.strictDirectWarning")
+    XCTAssertTrue(home.waitForExistence(timeout: 10))
+    let image = XCTAttachment(screenshot: app.screenshot()); image.name = "Home - Strict with Direct"; image.lifetime = .keepAlways; add(image)
+    app.buttons["home.switchToStandard"].tap()
+    XCTAssertTrue(home.waitForNonExistence(timeout: 10))
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(element("routing.strictWarning").waitForNonExistence(timeout: 10))
+    app.tabBars.buttons["Settings"].tap()
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    XCTAssertTrue(killSwitch.label.contains("Standard"), killSwitch.label)
   }
 
   @MainActor
@@ -1045,7 +1101,7 @@ final class ElarniSettingsUITests: XCTestCase {
     for (category, content) in [
       ("General", "Connection recovery"), ("Appearance", "themePicker"),
       ("Connection", "SOCKS port"), ("DNS", "DNS settings"),
-      ("Apps & routes", "Kill switch"), ("Advanced", "Fragmentation"),
+      ("Apps & routes", "killSwitch"), ("Advanced", "Fragmentation"),
       ("Server tests", "Test type"), ("Backup and repair", "Create encrypted backup"),
       ("System info", "Operating system"), ("Route table", "Configured included routes")
     ] {

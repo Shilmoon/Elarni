@@ -51,22 +51,22 @@
         }
       }
     },
-    "Internet traffic is blocked until the VPN reconnects. Open Elarni to reconnect." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Интернет-трафик заблокирован, пока VPN не переподключится. Откройте Elarni, чтобы переподключиться."
-          }
-        }
-      }
-    },
     "The VPN stopped unexpectedly. Open Elarni to reconnect." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "VPN неожиданно остановился. Откройте Elarni, чтобы переподключиться."
+          }
+        }
+      }
+    },
+    "Traffic inside the VPN’s routes is blocked until the VPN reconnects. Open Elarni to reconnect." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Трафик по маршрутам VPN заблокирован, пока VPN не переподключится. Откройте Elarni, чтобы переподключиться."
           }
         }
       }

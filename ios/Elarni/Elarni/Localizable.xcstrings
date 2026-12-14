@@ -40,6 +40,16 @@
     "%@ %@" : {
       "shouldTranslate" : false
     },
+    "%@ (possibly)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (возможно)"
+          }
+        }
+      }
+    },
     "%@ and %lld more" : {
       "localizations" : {
         "en" : {
@@ -1873,16 +1883,6 @@
         }
       }
     },
-    "Blocks traffic outside the tunnel, even while reconnecting. iOS exempts some." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Без утечек мимо туннеля и при переподключении. Кроме служб iOS."
-          }
-        }
-      }
-    },
     "Blue" : {
       "localizations" : {
         "ru" : {
@@ -3462,12 +3462,12 @@
         }
       }
     },
-    "Enforce routes is for specific networks and cannot be combined with the kill switch or a default /0 route." : {
+    "Enforce routes is for specific networks and cannot be combined with the Strict kill switch or a default /0 route." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Только для отдельных сетей. Не работает с Kill switch и маршрутом по умолчанию /0."
+            "value" : "Только для отдельных сетей. Не работает с Kill switch «Строгий» и маршрутом по умолчанию /0."
           }
         }
       }
@@ -4447,6 +4447,26 @@
         }
       }
     },
+    "If the VPN fails, traffic goes outside the tunnel." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При сбое VPN трафик идёт мимо туннеля."
+          }
+        }
+      }
+    },
+    "If the VPN fails, traffic the tunnel’s routes cover is blocked. Direct rules work." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При сбое трафик по маршрутам туннеля блокируется. Правила «Напрямую» работают."
+          }
+        }
+      }
+    },
     "If the connection drops" : {
       "localizations" : {
         "ru" : {
@@ -4503,6 +4523,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "В Командах: действие «URL» с одной из ссылок, затем «Открыть URL»."
+          }
+        }
+      }
+    },
+    "In Strict mode iOS blocks Direct connections. Going Direct now: %@. Standard removes the system-level block and keeps Direct working." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В строгом режиме iOS блокирует соединения «Напрямую». Сейчас напрямую идут: %@. Стандартный режим снимает системную блокировку, а правила «Напрямую» продолжают работать."
           }
         }
       }
@@ -4564,16 +4594,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Интерфейсы"
-          }
-        }
-      }
-    },
-    "Internet traffic is blocked until the VPN reconnects. Open Elarni to reconnect." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Интернет-трафик заблокирован, пока VPN не переподключится. Откройте Elarni, чтобы переподключиться."
           }
         }
       }
@@ -5679,6 +5699,16 @@
         }
       }
     },
+    "Not covered: traffic outside the tunnel’s routes, a reconnect you start yourself, and the time before the tunnel starts or after a failed start." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не защищает: трафик вне маршрутов туннеля, переподключение, которое вы начали сами, и время до запуска туннеля или после неудачного запуска."
+          }
+        }
+      }
+    },
     "Not downloaded" : {
       "localizations" : {
         "ru" : {
@@ -6556,22 +6586,22 @@
         }
       }
     },
-    "Recovery requires the kill switch and no bypass routes." : {
+    "Recovery requires the Strict kill switch and no bypass routes." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Для восстановления нужны «Kill switch» и отсутствие правил обхода."
+            "value" : "Для восстановления нужны Kill switch «Строгий» и отсутствие правил обхода."
           }
         }
       }
     },
-    "Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects." : {
+    "Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require the Strict kill switch and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Восстановление работает, пока приложение открыто: не более 6 попыток за 2 минуты. Резервным серверам нужны «Включать все сети» и оба маршрута по умолчанию без правил обхода. С правилами маршрутизации приложение само не проверяет трафик; туннель всё равно переходит на резервный сервер с теми же правилами. «Оставлять выбранный сервер» может переподключаться с пользовательскими маршрутами, не подтверждая трафик. Фоновым переподключением iOS управляет «По требованию» в общих настройках."
+            "value" : "Восстановление работает, пока приложение открыто: не более 6 попыток за 2 минуты. Резервным серверам нужны Kill switch «Строгий» и оба маршрута по умолчанию без правил обхода. С правилами маршрутизации приложение само не проверяет трафик; туннель всё равно переходит на резервный сервер с теми же правилами. «Оставлять выбранный сервер» может переподключаться с пользовательскими маршрутами, не подтверждая трафик. Фоновым переподключением iOS управляет «По требованию» в общих настройках."
           }
         }
       }
@@ -7771,6 +7801,16 @@
         }
       }
     },
+    "Standard" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Стандартный"
+          }
+        }
+      }
+    },
     "Static DNS hosts" : {
       "localizations" : {
         "ru" : {
@@ -7853,6 +7893,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Останавливается на шаге %lld:"
+          }
+        }
+      }
+    },
+    "Strict" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Строгий"
           }
         }
       }
@@ -7963,6 +8013,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Поддерживается"
+          }
+        }
+      }
+    },
+    "Switch to Standard" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перейти на «Стандартный»"
           }
         }
       }
@@ -8537,6 +8597,16 @@
         }
       }
     },
+    "The system sends every connection into the tunnel; Direct does not work. iOS exempts some traffic." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все соединения только через туннель; «Напрямую» не работает. Часть трафика iOS исключает."
+          }
+        }
+      }
+    },
     "The test address could not be resolved." : {
       "localizations" : {
         "ru" : {
@@ -8853,6 +8923,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Трафик"
+          }
+        }
+      }
+    },
+    "Traffic inside the VPN’s routes is blocked until the VPN reconnects. Open Elarni to reconnect." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Трафик по маршрутам VPN заблокирован, пока VPN не переподключится. Откройте Elarni, чтобы переподключиться."
           }
         }
       }
@@ -9764,6 +9844,22 @@
         }
       }
     },
+    "killSwitch.off" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выкл"
+          }
+        }
+      }
+    },
     "networks" : {
       "localizations" : {
         "ru" : {
@@ -9820,6 +9916,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "нигде не используется"
+          }
+        }
+      }
+    },
+    "per-app rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "правила для приложений"
+          }
+        }
+      }
+    },
+    "routing rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "правила маршрутизации"
           }
         }
       }
@@ -10062,12 +10178,32 @@
         }
       }
     },
+    "the default route" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "маршрут по умолчанию"
+          }
+        }
+      }
+    },
     "the network changed" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "сеть изменилась"
+          }
+        }
+      }
+    },
+    "the provider profile’s own rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "собственные правила профиля провайдера"
           }
         }
       }

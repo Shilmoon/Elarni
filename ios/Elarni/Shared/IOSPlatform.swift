@@ -78,7 +78,7 @@ enum IOSConnectionAlerts {
   }
 
   static func failed() {
-    schedule(String(localized: "Elarni connection lost"), String(localized: "Internet traffic is blocked until the VPN reconnects. Open Elarni to reconnect."), after: 1)
+    schedule(String(localized: "Elarni connection lost"), String(localized: "Traffic inside the VPN’s routes is blocked until the VPN reconnects. Open Elarni to reconnect."), after: 1)
   }
 
   // One identifier: each alert replaces the pending one instead of stacking.

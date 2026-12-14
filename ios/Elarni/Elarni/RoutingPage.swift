@@ -20,6 +20,8 @@ struct RoutingView: View {
   @State private var showHosts = false
   /// Set by New profile and Duplicate: the profile they add is the one to look at.
   @State private var expectingNew = false
+  /// While the saved kill switch is Strict, the warning that what goes Direct is dropped.
+  @State private var strictWarning: String?
 
   /// The answer for a checked text, kept while the next one is worked out.
   struct CheckState: Equatable { let text: String; let outcome: RoutingCheckOutcome? }
@@ -64,6 +66,7 @@ struct RoutingView: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
         if model.routingProfiles.isEmpty { emptyState } else { profileSection }
+        if model.settings.killSwitch == .strict, let strictWarning { strictNote(strictWarning) }
         answer
         networkStep
         rulesStep
@@ -102,6 +105,12 @@ struct RoutingView: View {
       Button("Reset edits", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.reset(id: profile.id) } } }
     }
     .task(id: overviewKey) { if let overviewKey { await cache.load(overviewKey) } }
+    // Asked again when the saved settings, the selected server or the routing changes.
+    .task(id: model.directSourcesKey()) {
+      guard model.settings.killSwitch == .strict else { strictWarning = nil; return }
+      let sources = await model.directSources()
+      if !Task.isCancelled { strictWarning = model.settings.strictDirectWarning(sources) }
+    }
     .task(id: model.routingProfiles.map(\.json)) { await cache.loadCounts(model.routingProfiles.map(\.json)) }
     .task(id: CheckKey(text: trimmed, profile: overviewState == .invalid ? nil : active?.json, files: active?.explainFiles ?? RoutingFiles(),
                        routes: networkRoutes, overview: rules)) { await runCheck() }
@@ -394,6 +403,24 @@ struct RoutingView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(.horizontal, 12).padding(.vertical, 9)
     .background(RoutingColors.failure.background, in: RoundedRectangle(cornerRadius: 12))
+  }
+
+  /// Strict drops what goes Direct; Standard keeps Direct working.
+  private func strictNote(_ text: String) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(text).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+      Button {
+        var next = model.settings; next.killSwitch = .standard
+        model.launch { try await model.saveSettings(next) }
+      } label: { Text("Switch to Standard").underline() }
+      .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
+      .disabled(model.busy).accessibilityIdentifier("routing.switchToStandard")
+    }
+    .foregroundStyle(RoutingColors.caution.foreground)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.strictWarning")
   }
 
   /// While the page shows a profile the subscription does not run: which one runs, and a button that gives the

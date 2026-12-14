@@ -1486,6 +1486,27 @@ final class IOSAppModel {
   /// Requests that reached the domain, for tests.
   @ObservationIgnored private(set) var directSourcesRequests = 0
 
+  /// What `directSources` answers from: the catalog, the selection and the routing (all change through `reload`) and
+  /// the settings. Views ask again when it changes; nothing polls.
+  struct DirectSourcesKey: Equatable { let loaded: Bool; let catalog: Int; let settings: IOSTunnelSettings }
+  func directSourcesKey(_ settings: IOSTunnelSettings? = nil) -> DirectSourcesKey {
+    DirectSourcesKey(loaded: loaded, catalog: catalogRevision, settings: settings ?? self.settings)
+  }
+
+  static let strictDirectNoticeKey = "ElarniStrictDirectNoticeShown"
+  /// After the update that brought the kill switch's levels: while the saved Strict meets a known answer with something
+  /// going Direct, Home shows this warning until it is answered once (`answerStrictDirect`). Its own field: another
+  /// notice never replaces it, and it goes with the level or the answer.
+  private(set) var strictDirectNotice: String?
+  func noteStrictDirect() async {
+    guard loaded, settings.killSwitch == .strict, !defaults.bool(forKey: Self.strictDirectNoticeKey) else { strictDirectNotice = nil; return }
+    let sources = await directSources()
+    guard !Task.isCancelled else { return }
+    strictDirectNotice = defaults.bool(forKey: Self.strictDirectNoticeKey) ? nil : settings.strictDirectWarning(sources)
+  }
+  /// Dismiss or Switch to Standard on Home: the warning was seen and is not said there again.
+  func answerStrictDirect() { defaults.set(true, forKey: Self.strictDirectNoticeKey); strictDirectNotice = nil }
+
   /// The joined Wi-Fi network's name, or nil without one. iOS tells it to an app that holds the Access Wi-Fi Information
   /// entitlement and has a VPN configuration installed, which is Elarni once it has connected.
   func joinedWiFi() async -> String? {
@@ -2780,7 +2801,7 @@ final class IOSAppModel {
       catch {
         let failure = error as? AutomationFailure ?? .indeterminate
         if failure == .unsupportedPolicy {
-          self.recoveryStatus = String(localized: "Recovery requires the kill switch and no bypass routes.")
+          self.recoveryStatus = String(localized: "Recovery requires the Strict kill switch and no bypass routes.")
           self.recovery.scheduleHealth(now: now, jitter: 0); return
         }
         let confirmedFailure = self.recovery.failedHealth(failure)

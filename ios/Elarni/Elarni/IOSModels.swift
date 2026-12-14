@@ -364,6 +364,31 @@ struct IOSTunnelSettings: Codable, Equatable {
   /// the OS to force every socket into the tunnel reads includeAllNetworks alone.
   var retainsProtection: Bool { includeAllNetworks || protectOnFailure == true }
 
+  enum KillSwitch: String { case off, standard, strict }
+  /// The level Settings shows, derived from both fields and never stored: Strict whatever protectOnFailure says.
+  /// Picking one writes both as one choice.
+  var killSwitch: KillSwitch {
+    get { includeAllNetworks ? .strict : protectOnFailure == true ? .standard : .off }
+    set { includeAllNetworks = newValue == .strict; protectOnFailure = newValue == .off ? nil : true }
+  }
+
+  /// Under Strict, what `directSources` says goes Direct, which iOS then drops; nil for another level, a list not known
+  /// or an empty one.
+  func strictDirectWarning(_ sources: [DirectSource]?) -> String? {
+    guard killSwitch == .strict, let sources, !sources.isEmpty else { return nil }
+    let names = sources.map { source in
+      let name = switch source.id {
+      case .rules: String(localized: "routing rules")
+      case .defaultRoute: String(localized: "the default route")
+      case .dns: String(localized: "DNS")
+      case .perApp: String(localized: "per-app rules")
+      case .profileOwn: String(localized: "the provider profile’s own rules")
+      }
+      return source.certainty == .possible ? String(localized: "\(name) (possibly)") : name
+    }
+    return String(localized: "In Strict mode iOS blocks Direct connections. Going Direct now: \(names.joined(separator: ", ")). Standard removes the system-level block and keeps Direct working.")
+  }
+
   static func validRange(_ text: String, low: Int, high: Int) -> Bool {
     let parts = text.split(separator: "-", omittingEmptySubsequences: false)
     guard (1...2).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),

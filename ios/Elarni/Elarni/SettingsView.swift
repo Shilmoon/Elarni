@@ -230,6 +230,8 @@ struct ConnectionEditor: View {
   @State private var creatingDNS = false
   @State private var editingCustomDNS = false
   @State private var advancedRoutesOpen = false
+  /// Under a Strict draft, the warning that what goes Direct is dropped.
+  @State private var strictWarning: String?
   init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
   enum SwitchSavePlan: Equatable {
     case switchesOnly(IOSTunnelSettings)
@@ -240,12 +242,15 @@ struct ConnectionEditor: View {
     switch kind {
     case .connection: [\.httpInboundEnabled, \.inboundAuthEnabled, \.allowLAN]
     case .dns: [\.resolveServer]
-    case .routes: [\.includeAllNetworks, \.enforceRoutes]
+    case .routes: [\.enforceRoutes]
     case .advanced: [\.fragmentationEnabled, \.muxEnabled, \.sniffingEnabled, \.monitoringEnabled]
     }
   }
   private var switches: [WritableKeyPath<IOSTunnelSettings, Bool>] { Self.switches(for: kind) }
-  private var flipped: [Bool?] { switches.map { Optional(value[keyPath: $0]) } + [value.recordDiagnostics, value.hideVPNIcon] }
+  /// The kill switch's level is picked, not flipped, but saves itself as the switches do.
+  private var flipped: [AnyHashable] {
+    switches.map { AnyHashable(value[keyPath: $0]) } + [value.recordDiagnostics, value.hideVPNIcon, value.killSwitch]
+  }
   /// The saved settings with the switches flipped here and, with `typed`, what was typed or picked here.
   /// Hidden fields of a turned-off feature keep their saved valid values when the hidden draft is invalid,
   /// so turning a feature off never locks leaving the page.
@@ -258,7 +263,8 @@ struct ConnectionEditor: View {
   ) -> IOSTunnelSettings {
     var next = saved
     func take<Value: Equatable>(_ key: WritableKeyPath<IOSTunnelSettings, Value>) { carry(key, from: value, since: base, to: &next) }
-    switches(for: kind).forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon)
+    // The kill switch's level is one choice: picking one writes both of its fields; picking the saved one again changes nothing.
+    switches(for: kind).forEach(take); take(\.recordDiagnostics); take(\.hideVPNIcon); take(\.killSwitch)
     guard typed else { return next }
     switch kind {
     case .connection:
@@ -291,8 +297,20 @@ struct ConnectionEditor: View {
     if (try? onlySwitches.validate()) != nil { return .switchesOnly(onlySwitches) }
     let full = merge(kind: kind, saved: saved, draft: value, base: base, typed: true)
     let keepsFlips = switches(for: kind).allSatisfy { full[keyPath: $0] == onlySwitches[keyPath: $0] }
+      && full.killSwitch == onlySwitches.killSwitch
     if keepsFlips, (try? full.validate()) != nil { return .fullDraft(full) }
     return .waitForEdit
+  }
+  /// The draft with what a refused switch save sent put back as `base` has it, unless it was changed again since.
+  static func revertSwitches(_ value: IOSTunnelSettings, sent: IOSTunnelSettings, base: IOSTunnelSettings, kind: Kind) -> IOSTunnelSettings {
+    var value = value
+    for key in switches(for: kind) where value[keyPath: key] == sent[keyPath: key] { value[keyPath: key] = base[keyPath: key] }
+    if value.recordDiagnostics == sent.recordDiagnostics { value.recordDiagnostics = base.recordDiagnostics }
+    if value.hideVPNIcon == sent.hideVPNIcon { value.hideVPNIcon = base.hideVPNIcon }
+    if value.killSwitch == sent.killSwitch {
+      value.includeAllNetworks = base.includeAllNetworks; value.protectOnFailure = base.protectOnFailure
+    }
+    return value
   }
   private func merged(typed: Bool) -> IOSTunnelSettings {
     Self.merge(kind: kind, saved: model.settings, draft: value, base: base, typed: typed)
@@ -321,11 +339,7 @@ struct ConnectionEditor: View {
       return
     }
     let sent = value
-    let revertSwitches: @MainActor () -> Void = {
-      for key in switches where value[keyPath: key] == sent[keyPath: key] { value[keyPath: key] = base[keyPath: key] }
-      if value.recordDiagnostics == sent.recordDiagnostics { value.recordDiagnostics = base.recordDiagnostics }
-      if value.hideVPNIcon == sent.hideVPNIcon { value.hideVPNIcon = base.hideVPNIcon }
-    }
+    let revertSwitches: @MainActor () -> Void = { value = Self.revertSwitches(value, sent: sent, base: base, kind: kind) }
     switch plan {
     case .waitForEdit:
       if model.saveStatus == .saving { model.saveStatus = nil }
@@ -335,6 +349,7 @@ struct ConnectionEditor: View {
         for key in switches { base[keyPath: key] = sent[keyPath: key] }
         base.recordDiagnostics = sent.recordDiagnostics
         base.hideVPNIcon = sent.hideVPNIcon
+        base.includeAllNetworks = sent.includeAllNetworks; base.protectOnFailure = sent.protectOnFailure
       }, failed: revertSwitches)
     case .fullDraft(let next):
       model.launchShown({
@@ -349,15 +364,32 @@ struct ConnectionEditor: View {
   }
   // Its own builder keeps the body within what the type checker solves in time.
   @ViewBuilder private var routeSections: some View {
-    Section("Protection") {
-      Toggle(isOn: $value.includeAllNetworks) {
-        VStack(alignment: .leading, spacing: 2) {
-          Text("Kill switch")
-          Text("Blocks traffic outside the tunnel, even while reconnecting. iOS exempts some.")
-            .font(.footnote).foregroundStyle(AppPalette.secondary)
+    Section {
+      Picker("Kill switch", selection: $value.killSwitch) {
+        Text(String(localized: "killSwitch.off", defaultValue: "Off")).tag(IOSTunnelSettings.KillSwitch.off)
+        Text("Standard").tag(IOSTunnelSettings.KillSwitch.standard)
+        Text("Strict").tag(IOSTunnelSettings.KillSwitch.strict)
+      }
+      .pickerStyle(.menu).accessibilityIdentifier("killSwitch")
+      .onChange(of: value.killSwitch) { _, level in if level == .strict { value.enforceRoutes = false } }
+    } header: { Text("Protection") } footer: {
+      VStack(alignment: .leading, spacing: 6) {
+        switch value.killSwitch {
+        case .off: Text("If the VPN fails, traffic goes outside the tunnel.")
+        case .standard:
+          Text("If the VPN fails, traffic the tunnel’s routes cover is blocked. Direct rules work.")
+          Text("Not covered: traffic outside the tunnel’s routes, a reconnect you start yourself, and the time before the tunnel starts or after a failed start.")
+        case .strict: Text("The system sends every connection into the tunnel; Direct does not work. iOS exempts some traffic.")
         }
       }
-      .onChange(of: value.includeAllNetworks) { _, on in if on { value.enforceRoutes = false } }
+    }
+    if value.killSwitch == .strict, let strictWarning {
+      Section {
+        Label { Text(strictWarning) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning) }
+          .accessibilityIdentifier("strictDirectWarning")
+        AppActionRow("Switch to Standard", systemImage: "shield.lefthalf.filled") { value.killSwitch = .standard }
+          .accessibilityIdentifier("switchToStandard")
+      }
     }
     Section {
       DisclosureGroup("Advanced network routes", isExpanded: $advancedRoutesOpen) {
@@ -371,7 +403,7 @@ struct ConnectionEditor: View {
     } footer: {
       if advancedRoutesOpen {
         VStack(alignment: .leading, spacing: 6) {
-          Text("Enforce routes is for specific networks and cannot be combined with the kill switch or a default /0 route.")
+          Text("Enforce routes is for specific networks and cannot be combined with the Strict kill switch or a default /0 route.")
           Text("Changes excluded network routes, not only the icon. Not verified to hide it.")
         }
       }
@@ -477,6 +509,12 @@ struct ConnectionEditor: View {
       try? await Task.sleep(for: autoApplyDelay)
       guard !Task.isCancelled else { return }
       saveSwitches()
+    }
+    // Asked again when the draft, the selected server or the routing changes.
+    .task(id: kind == .routes ? model.directSourcesKey(value) : nil) {
+      guard kind == .routes, value.killSwitch == .strict else { strictWarning = nil; return }
+      let sources = await model.directSources(settings: value)
+      if !Task.isCancelled { strictWarning = value.strictDirectWarning(sources) }
     }
     .onChange(of: model.settings.inboundCredentialRef) { _, ref in
       value.inboundCredentialRef = ref; value.inboundAuthEnabled = model.settings.inboundAuthEnabled
@@ -761,7 +799,7 @@ struct RecoveryEditor: View {
     _body1 = State(initialValue: initial.targets.first?.expectedBody ?? "")
   }
   private var recoveryFooter: Text {
-    Text("Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require Include all networks and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects.")
+    Text("Recovery runs while the app is open, with at most 6 attempts over 2 minutes. Backups require the Strict kill switch and both default routes with no bypass. With routing rules the app does not check traffic itself; the tunnel still moves to a backup server that has the same rules. Keep selected server can reconnect with custom routes without claiming verified traffic. On Demand in General settings controls iOS background reconnects.")
   }
   var body: some View {
     AppForm {
