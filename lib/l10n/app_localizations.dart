@@ -8363,7 +8363,7 @@ abstract class AppLocalizations {
   /// No description provided for @dnsSystemStrict.
   ///
   /// In en, this message translates to:
-  /// **'The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.'**
+  /// **'The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.'**
   String get dnsSystemStrict;
 
   /// No description provided for @dnsSystemAddHint.

@@ -430,7 +430,7 @@ struct RoutingEditor: View {
       }
       // Include all networks keeps every lookup inside the tunnel.
       if model.settings.includeAllNetworks {
-        Text("The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.")
+        Text("The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.")
           .font(.footnote).foregroundStyle(AppPalette.danger).accessibilityIdentifier("routing.editor.dns.system.strict")
       } else {
         Group {

@@ -3103,7 +3103,7 @@
   "dnsSystemEncryptedProtected": "Windows encrypts DNS on this network, and the kill switch, Include all networks or Enforce tunnel routes blocks it outside the VPN: while they are on, these names go to the resolvers below. The list stays saved.",
   "dnsSystemEncryptedNoNative": "Windows encrypts DNS on this network, and this version of Windows cannot take lookups from the VPN: these names go to the resolvers below. The list stays saved.",
   "dnsSystemNoNetwork": "Your network has no DNS server right now: these names go to the resolvers below. The list stays saved.",
-  "dnsSystemStrict": "The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.",
+  "dnsSystemStrict": "The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.",
   "dnsSystemAddHint": "Add a name, like *.internal.lan",
   "dnsSystemNeedsName": "System DNS needs at least one name.",
   "dnsSystemTooMany": "System DNS takes at most {count} names.",

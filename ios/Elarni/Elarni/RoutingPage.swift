@@ -650,7 +650,7 @@ struct RoutingView: View {
         Text(RoutingWords.join(system.names)).lineLimit(2)
         Group {
           if model.settings.includeAllNetworks {
-            Text("The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved.")
+            Text("The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved.")
           } else {
             Text("Only these domains · DNS goes directly to your network")
           }

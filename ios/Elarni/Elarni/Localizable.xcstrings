@@ -8437,6 +8437,16 @@
         }
       }
     },
+    "The Strict kill switch keeps lookups off your network: until you choose Standard or Off, these names go to the resolvers below. The list stays saved." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Строгий kill switch не пускает запросы в вашу сеть: пока не выбран «Стандартный» или «Выкл.», эти имена спрашиваются у резолверов ниже. Список сохраняется."
+          }
+        }
+      }
+    },
     "The VPN could not confirm cleanup. Tap Disconnect and check the VPN status in iPhone Settings before reconnecting." : {
       "localizations" : {
         "ru" : {
@@ -8553,16 +8563,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подключение через этот сервер не удалось."
-          }
-        }
-      }
-    },
-    "The kill switch keeps lookups off your network: until it is off, these names go to the resolvers below. The list stays saved." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Kill switch не пускает запросы в вашу сеть: пока он включён, эти имена спрашиваются у резолверов ниже. Список сохраняется."
           }
         }
       }

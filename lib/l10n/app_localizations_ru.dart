@@ -5244,7 +5244,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get dnsSystemStrict =>
-      'Kill switch не пускает запросы в вашу сеть: пока он включён, эти имена спрашиваются у резолверов ниже. Список сохраняется.';
+      'Строгий kill switch не пускает запросы в вашу сеть: пока не выбран «Стандартный» или «Выкл», эти имена спрашиваются у резолверов ниже. Список сохраняется.';
 
   @override
   String get dnsSystemAddHint => 'Добавьте имя, например *.internal.lan';
