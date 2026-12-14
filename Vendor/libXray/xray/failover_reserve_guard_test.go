@@ -583,3 +583,22 @@ func TestReserveFallbackTakesOnlyALiveOrdinaryServer(t *testing.T) {
 		}
 	})
 }
+
+// A transfer page that takes the connection and never answers leaves the other page time to qualify
+// a server at the start, within the time of one download.
+func TestReserveStartOutlastsASilentTransferPage(t *testing.T) {
+	spec := reserveSpec()
+	spec.Transfers = append(spec.Transfers, FailoverTarget{URL: "https://probe.test/big?again"})
+	c := newReserveCore(t)
+	c.quiet("a", "b")
+	first := ""
+	c.r.hung.Store(&first)
+	c.s.hung.Store(&first)
+	if err := startFailover(spec, reserveTimings()); err != nil {
+		t.Fatal(err)
+	}
+	status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
+	if status.Active != "r" || status.Exhausted {
+		t.Fatalf("after the start: %+v", status)
+	}
+}

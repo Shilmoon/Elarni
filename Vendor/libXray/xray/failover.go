@@ -852,25 +852,50 @@ func (f *failover) downloads(member *failoverMember) []FailoverTarget {
 
 // qualifies is the transfer check of a move: under a reserve policy, whose start must fit the
 // hosts' deadlines (failoverStartBound), the member's next page and, when that says nothing, the
-// others, all within the time of one download.
+// others, all within the time of one download. A page that takes the connection and does not
+// answer within a probe's time leaves the pages after it the rest of that time.
 func (f *failover) qualifies(ctx context.Context, member *failoverMember) string {
 	if !f.policy {
-		return f.transfer(ctx, member.tag, member.set, f.spec.Transfers)
+		return f.transfer(ctx, member.tag, member.set, f.spec.Transfers, 0)
 	}
 	within, cancel := context.WithTimeout(ctx, f.timings.probe+f.timings.transfer.Total)
 	defer cancel()
-	return f.transfer(within, member.tag, member.set, f.downloads(member))
+	return f.transfer(within, member.tag, member.set, f.downloads(member), f.timings.probe)
+}
+
+// answeredTransport tells answered when the headers of an answer came.
+type answeredTransport struct {
+	http.RoundTripper
+	answered func()
+}
+
+func (t answeredTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := t.RoundTripper.RoundTrip(request)
+	if err == nil {
+		t.answered()
+	}
+	return response, err
 }
 
 // transfer downloads through a member, one target after another: ok when one passed, stalled
 // when none did and one hung after its answer began, and else inconclusive, which says nothing
-// about the server.
-func (f *failover) transfer(parent context.Context, tag, set string, targets []FailoverTarget) string {
+// about the server. answer, when above 0, is how long a target with another after it may take
+// to begin its answer.
+func (f *failover) transfer(parent context.Context, tag, set string, targets []FailoverTarget, answer time.Duration) string {
 	verdict := nodep.TransferInconclusive
-	for _, target := range targets {
+	for i, target := range targets {
 		// The limit of a probe for the connection and the request, then the transfer's own.
 		ctx, cancel := context.WithTimeout(parent, f.timings.probe+f.timings.transfer.Total)
-		result := nodep.TransferHTTPRequestContext(ctx, f.client(ctx, tag, set, nil), target.URL, f.timings.transfer)
+		client := f.client(ctx, tag, set, nil)
+		var waiting *time.Timer
+		if answer > 0 && i < len(targets)-1 {
+			waiting = time.AfterFunc(answer, cancel)
+			client.Transport = answeredTransport{RoundTripper: client.Transport, answered: func() { waiting.Stop() }}
+		}
+		result := nodep.TransferHTTPRequestContext(ctx, client, target.URL, f.timings.transfer)
+		if waiting != nil {
+			waiting.Stop()
+		}
 		cancel()
 		if result.Verdict == nodep.TransferOK {
 			return nodep.TransferOK
@@ -896,7 +921,7 @@ func (f *failover) check(ctx context.Context, strict bool) bool {
 // unless the caller says otherwise.
 func (f *failover) transferCheck(ctx context.Context) string {
 	active := f.members[f.active]
-	verdict := f.transfer(ctx, active.tag, active.set, f.spec.Transfers)
+	verdict := f.transfer(ctx, active.tag, active.set, f.spec.Transfers, 0)
 	f.transfers++
 	f.transferred = time.Now()
 	f.transferAt = f.transferred.Add(f.timings.transferEvery)
@@ -1742,7 +1767,7 @@ func (f *failover) goBack(ctx context.Context, now time.Time) {
 		defer cancel()
 		back.passed = f.ask(work, tag, set, true)
 		if back.passed && transfer {
-			back.transferred, back.verdict = true, f.transfer(work, tag, set, downloads)
+			back.transferred, back.verdict = true, f.transfer(work, tag, set, downloads, 0)
 		}
 		if work.Err() != nil {
 			return
