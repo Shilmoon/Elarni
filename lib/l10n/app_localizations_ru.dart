@@ -5231,8 +5231,16 @@ class AppLocalizationsRu extends AppLocalizations {
       'Если сеть не ответит, имя может увидеть следующий резолвер.';
 
   @override
-  String get dnsSystemWindowsVpn =>
-      'В Windows системный DNS доступен только в режиме локального прокси. В режиме VPN запросы для этих имён обрабатывают серверы ниже. Список сохраняется.';
+  String get dnsSystemEncryptedProtected =>
+      'Windows шифрует DNS в этой сети, а Kill switch, «Включать все сети» или «Принудительные маршруты туннеля» блокируют его вне VPN: пока они включены, эти имена спрашиваются у резолверов ниже. Список сохраняется.';
+
+  @override
+  String get dnsSystemEncryptedNoNative =>
+      'Windows шифрует DNS в этой сети, а эта версия Windows не принимает запросы от VPN: эти имена спрашиваются у резолверов ниже. Список сохраняется.';
+
+  @override
+  String get dnsSystemNoNetwork =>
+      'Сейчас у вашей сети нет DNS-сервера: эти имена спрашиваются у резолверов ниже. Список сохраняется.';
 
   @override
   String get dnsSystemStrict =>

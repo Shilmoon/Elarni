@@ -360,7 +360,7 @@ func TestResolverRetryableAnswerAsksTheNextServer(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	reply, err := config.exchange(ctx, false, "", aQuery("y.ok.test.", 3), question{"y.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 3)
+	reply, err := config.exchange(ctx, false, "", aQuery("y.ok.test.", 3), question{"y.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET, ""}, 3)
 	if err != nil || len(reply) < 4 || dnsmessage.RCode(reply[3]&0x0f) == dnsmessage.RCodeSuccess {
 		t.Fatalf("all servers failing gave %v, %x", err, reply)
 	}
@@ -559,7 +559,7 @@ func TestResolverNextServerFollowsTheLatestFailureAtOnce(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	reply, err := config.exchange(ctx, false, "", aQuery("next.ok.test.", 13), question{"next.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 13)
+	reply, err := config.exchange(ctx, false, "", aQuery("next.ok.test.", 13), question{"next.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET, ""}, 13)
 	if _, a := replyA(reply); err != nil || a != healthy.a {
 		t.Fatalf("answered %v (%v), want the healthy server's %v", a, err, healthy.a)
 	}
@@ -593,7 +593,7 @@ func TestResolverLameReferralAsksTheNextServer(t *testing.T) {
 	_ = builder.StartQuestions()
 	_ = builder.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("empty.ok.test."), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET})
 	query, _ := builder.Finish()
-	if _, err := config.exchange(ctx, false, "", query, question{"empty.ok.test.", dnsmessage.TypeAAAA, dnsmessage.ClassINET}, 14); err != nil ||
+	if _, err := config.exchange(ctx, false, "", query, question{"empty.ok.test.", dnsmessage.TypeAAAA, dnsmessage.ClassINET, ""}, 14); err != nil ||
 		other.count("empty.ok.test.", dnsmessage.TypeAAAA) != 0 {
 		t.Fatalf("an empty answer was not taken: %v, the other server asked %d times", err, other.count("empty.ok.test.", dnsmessage.TypeAAAA))
 	}
@@ -604,7 +604,7 @@ func TestResolverLameReferralAsksTheNextServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, err := config.exchange(ctx, false, "", aQuery("missing.test.", 16), question{"missing.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 16)
+	reply, err := config.exchange(ctx, false, "", aQuery("missing.test.", 16), question{"missing.test.", dnsmessage.TypeA, dnsmessage.ClassINET, ""}, 16)
 	if rcode, _ := replyA(reply); err != nil || rcode != dnsmessage.RCodeNameError || second.count("missing.test.", dnsmessage.TypeA) != 0 {
 		t.Fatalf("NXDOMAIN gave %v %v and asked the other server %d times", rcode, err, second.count("missing.test.", dnsmessage.TypeA))
 	}
@@ -692,7 +692,7 @@ func TestResolverTruncatedReplyLetsAnotherServerAnswerOverUDP(t *testing.T) {
 	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	started := time.Now()
-	reply, err := config.exchange(ctx, false, "", aQuery("alltrunc.ok.test.", 15), question{"alltrunc.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 15)
+	reply, err := config.exchange(ctx, false, "", aQuery("alltrunc.ok.test.", 15), question{"alltrunc.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET, ""}, 15)
 	if err != nil || len(reply) < 3 || reply[2]&0x02 == 0 {
 		t.Fatalf("got %v %x, want the truncated reply", err, reply)
 	}
@@ -770,7 +770,7 @@ func TestResolverStaggerLeavesTheLastServerItsShare(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
 	defer cancel()
-	reply, err := config.exchange(ctx, false, "", aQuery("late.ok.test.", 4), question{"late.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 4)
+	reply, err := config.exchange(ctx, false, "", aQuery("late.ok.test.", 4), question{"late.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET, ""}, 4)
 	if _, a := replyA(reply); err != nil || a != last.a {
 		t.Fatalf("answered %v (%v), want the last server's %v", a, err, last.a)
 	}
@@ -785,7 +785,7 @@ func TestResolverExchangeJoinsItsQueries(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := config.exchange(ctx, false, "", aQuery("j.ok.test.", 5), question{"j.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET}, 5); err != nil {
+	if _, err := config.exchange(ctx, false, "", aQuery("j.ok.test.", 5), question{"j.ok.test.", dnsmessage.TypeA, dnsmessage.ClassINET, ""}, 5); err != nil {
 		t.Fatal(err)
 	}
 	stacks := make([]byte, 1<<20)
@@ -1275,7 +1275,7 @@ func TestResolverCacheKeepsItsSizeAndIgnoresForeignReplies(t *testing.T) {
 	clock := setClock(t, time.Unix(1_700_000_000, 0))
 	cache := newAnswerCache()
 	key := func(i int) question {
-		return question{fmt.Sprintf("n%d.ok.test.", i), dnsmessage.TypeA, dnsmessage.ClassINET}
+		return question{fmt.Sprintf("n%d.ok.test.", i), dnsmessage.TypeA, dnsmessage.ClassINET, ""}
 	}
 	store := func(i int, id uint16) {
 		q := key(i)

@@ -126,6 +126,7 @@ void main() {
     bool settle = true,
     bool desktopCore = true,
     bool linux = false,
+    String? systemDnsNotice,
     bool serverCarriesUdp = true,
     bool serverRouting = false,
     double textScale = 1,
@@ -165,6 +166,7 @@ void main() {
               settings: settings,
               desktopCore: desktopCore,
               linux: linux,
+              systemDnsNotice: systemDnsNotice,
               profiles: profiles ?? [_profile()],
               assignedId: assignedId,
               subscriptionName: subscriptionName,
@@ -478,13 +480,51 @@ void main() {
     expect(find.byKey(const Key('routing-network-matching')), findsNothing);
   });
 
-  testWidgets('Windows VPN keeps scoped domains on profile resolvers', (tester) async {
+  testWidgets('Windows VPN asks System DNS first while the tunnel can', (tester) async {
     await pump(tester, settings: const TunnelSettings(xrayTunEnabled: true),
       explainHandler: (op, payload) => op == 'routingOverview'
           ? _overview(resolvers: [_res('DoU', '127.0.0.1')], system: ['*.internal.lan'])
           : null);
-    expect(find.textContaining('On Windows, System DNS is available only in local proxy mode.'), findsOneWidget);
-    expect(find.text('Only these domains · DNS goes directly to your network'), findsNothing);
+    expect(find.text('Only these domains · DNS goes directly to your network'), findsOneWidget);
+  });
+
+  test('each reason the Windows VPN worker gives has its own text', () {
+    final texts = [
+      systemDnsUnavailableText('encrypted_protected'),
+      systemDnsUnavailableText('encrypted_no_native'),
+      systemDnsUnavailableText('no_network'),
+    ];
+    expect(texts, [l10n.dnsSystemEncryptedProtected, l10n.dnsSystemEncryptedNoNative, l10n.dnsSystemNoNetwork]);
+    expect(texts.toSet(), hasLength(3));
+    // Available, or no tunnel: nothing to say.
+    expect(systemDnsUnavailableText(''), isNull);
+    expect(systemDnsUnavailableText(null), isNull);
+  });
+
+  testWidgets('the running tunnel\'s System DNS notice replaces it in the summary and site check', (tester) async {
+    const notice = 'Windows encrypts DNS on this network.';
+    await pump(
+      tester,
+      settings: const TunnelSettings(xrayTunEnabled: true),
+      systemDnsNotice: notice,
+      explainHandler: (operation, payload) async {
+        if (operation == 'routingOverview') {
+          return _overview(resolvers: [_res('DoU', '192.0.2.53')], system: ['*.internal.lan']);
+        }
+        if (operation == 'routingCheck') {
+          return _check(target: {'name': 'db.internal.lan'}, action: 'proxy')
+            ..['dns'] = {
+              'system': '*.internal.lan', 'fake': false, 'resolvers': [0], 'uncertain': false,
+            };
+        }
+        return null;
+      },
+    );
+    expect(find.text(notice), findsOneWidget);
+    expect(find.text(l10n.dnsSystemOnly), findsNothing);
+    await tester.enterText(find.byKey(const Key('routing-check')), 'db.internal.lan');
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.checkDnsResolvers('192.0.2.53')), findsOneWidget);
   });
 
   testWidgets('macOS Strict skips System DNS in the summary and site check', (tester) async {

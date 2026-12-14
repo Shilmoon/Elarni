@@ -303,6 +303,16 @@ NetworkRoutes? effectiveRoutes(
   );
 }
 
+/// What the window says while the running tunnel's System DNS cannot ask the
+/// network, for the reason its Windows VPN worker gave
+/// (Vendor/libXray/cmd/elarni-core/windows_system_dns.go); null while it can.
+String? systemDnsUnavailableText(Object? reason) => switch (reason) {
+  'encrypted_protected' => l10n.dnsSystemEncryptedProtected,
+  'encrypted_no_native' => l10n.dnsSystemEncryptedNoNative,
+  'no_network' => l10n.dnsSystemNoNetwork,
+  _ => null,
+};
+
 /// How [dns] answers the checked name, told apart from where its connection
 /// goes: a fixed address, else System DNS and the resolvers in the order
 /// they are asked, named as [view] lists them.

@@ -561,6 +561,84 @@ func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
 	wait("forgot the status of a lost tunnel", func() bool { return relayed() == nil })
 }
 
+// The child says by itself whether System DNS is available; the broker keeps it for the app's
+// session as an event, not as the answer to a command, and forgets it with the tunnel.
+func TestVPNBrokerKeepsWhySystemDNSIsUnavailable(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := make(chan vpnReply, 1)
+	vpnBroker.Lock()
+	vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed = read, replies, false
+	vpnBroker.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		readVPNReplies(read, replies)
+	}()
+	t.Cleanup(func() {
+		write.Close()
+		<-done
+		read.Close()
+		vpnBroker.Lock()
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.systemDNS = nil, nil, false, false, nil
+		vpnBroker.Unlock()
+	})
+	wait := func(what string, reached func() bool) {
+		t.Helper()
+		for limit := time.Now().Add(5 * time.Second); !reached(); time.Sleep(time.Millisecond) {
+			if time.Now().After(limit) {
+				t.Fatalf("the broker never %s", what)
+			}
+		}
+	}
+	reason := systemDNSEncryptedProtected
+	if err := writeFrame(write, vpnReply{SystemDNS: &reason}); err != nil {
+		t.Fatal(err)
+	}
+	wait("kept why System DNS is unavailable", func() bool {
+		got, known := platformSystemDNS()
+		return known && got == systemDNSEncryptedProtected
+	})
+	select {
+	case reply := <-replies:
+		t.Fatalf("a System DNS state was taken for a command's answer: %+v", reply)
+	default:
+	}
+	available := ""
+	if err := writeFrame(write, vpnReply{SystemDNS: &available}); err != nil {
+		t.Fatal(err)
+	}
+	wait("heard System DNS became available", func() bool {
+		got, known := platformSystemDNS()
+		return known && got == ""
+	})
+	// A reply still is one.
+	if err := writeFrame(write, vpnReply{Ready: true, Adapter: "elarni-test"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reply := <-replies:
+		if !reply.Ready || reply.Adapter != "elarni-test" {
+			t.Fatalf("the reply came as %+v", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a reply after a System DNS state was not delivered")
+	}
+	if _, known := platformSystemDNS(); !known {
+		t.Fatal("a reply forgot the System DNS state")
+	}
+	// A tunnel that ended by itself took its resolver with it.
+	if err := writeFrame(write, vpnReply{Lost: true}); err != nil {
+		t.Fatal(err)
+	}
+	wait("forgot the System DNS state of a lost tunnel", func() bool {
+		_, known := platformSystemDNS()
+		return !known
+	})
+}
+
 // The next start runs another selector: the last one's status is not this tunnel's.
 func TestVPNStartForgetsTheLastTunnelsFailoverStatus(t *testing.T) {
 	cache := t.TempDir()

@@ -609,6 +609,11 @@ func platformStop() error {
 	}
 	return nil
 }
+
+// The Linux tunnel's worker asks System DNS through the host's resolver and has no
+// state to report.
+func platformSystemDNS() (string, bool) { return "", false }
+
 func platformPathGeneration() (uint64, bool) {
 	linuxBroker.Lock()
 	defer linuxBroker.Unlock()

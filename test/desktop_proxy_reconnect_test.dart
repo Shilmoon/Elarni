@@ -488,6 +488,145 @@ void main() {
 
   // Regression (4.8): handleSleep(true) must serialize disconnectOnSleep through
   // _disconnecting and must not overwrite post-wake status back to 'sleeping'.
+  // The Windows VPN worker says why System DNS cannot ask Windows on this
+  // network; the window shows it only while that tunnel runs.
+  test('the running tunnel\'s System DNS state is reported until it ends', () async {
+    final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final socksPort = probe.port;
+    await probe.close();
+    ServerSocket? socksServer;
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (_, _) async => {},
+      (_, _) => {},
+    );
+    catalog.putSource({
+      'id': 'source',
+      'name': 'Provider',
+      'format': 'source',
+      'status': 'ready',
+      'nodes': [
+        {
+          'id': 'node-a',
+          'name': 'Node A',
+          'format': 'xrayProfile',
+          'configurationRevision': 'rev-a',
+          'config': {'protocol': 'vless'},
+        },
+      ],
+    });
+    catalog.data['selectedNodeId'] = 'node-a';
+    catalog.data['settings'] = catalog.settings
+        .copyWith(xrayTunEnabled: true, socksPort: socksPort, httpInboundEnabled: false)
+        .toMap();
+    var committed = copyCatalog(catalog.data);
+    var revision = 1;
+    final compiledConfig = {
+      'inbounds': [
+        {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
+        {'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort},
+      ],
+      'outbounds': [
+        {
+          'tag': 'proxy',
+          'protocol': 'socks',
+          'settings': {
+            'servers': [
+              {'address': '127.0.0.1', 'port': 1080},
+            ],
+          },
+        },
+      ],
+    };
+    _FakeSessionProcess? session;
+    final proxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      replyTimeout: const Duration(seconds: 2),
+      helperExitGrace: const Duration(milliseconds: 200),
+      catalogIO: (method, payload) async {
+        if (method == 'loadCatalog') {
+          return {
+            'revision': '$revision',
+            'catalog': {'version': 1, 'committed': copyCatalog(committed)},
+          };
+        }
+        if (method == 'saveCatalog') {
+          committed = copyCatalog(catalogMap(catalogMap(payload['catalog'])['committed']));
+          revision++;
+          return {'revision': '$revision'};
+        }
+        if (method == 'staleVPNGuard') return {'stale': false};
+        return {'revision': '$revision'};
+      },
+      platformIO: (_, _) async => {},
+      domainIO: (operation, payload) async {
+        if (operation == 'compileTunnel' || operation == 'compileProfile') {
+          return {'configUtf8': jsonEncode(compiledConfig)};
+        }
+        if (operation == 'profileEndpoints') return {'endpoints': <Object?>[]};
+        if (operation == 'digests') {
+          final ids = (payload['nodeIds'] as List).cast<String>();
+          return {for (final id in ids) id: '$id-off'};
+        }
+        if (operation == 'prepareConfig') return {'config': payload['config']};
+        return {};
+      },
+      startProcess: (_) async {
+        final process = _FakeSessionProcess(
+          (request) async {
+            final method = request['method'] as String;
+            if (method == 'runVPN') {
+              socksServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, socksPort);
+              return {'success': true, 'data': {}};
+            }
+            if (method == 'stopVPN') {
+              await socksServer?.close();
+              socksServer = null;
+            }
+            return {'success': true, 'data': {}};
+          },
+          keepOpen: (request) => const {'runVPN', 'stopVPN'}.contains(request['method']),
+        );
+        session = process;
+        return process;
+      },
+    );
+    addTearDown(() async {
+      await proxy.dispose();
+      await socksServer?.close();
+    });
+    Future<Object?> reported() async =>
+        (await proxy.request('automationStatus'))['systemDnsUnavailable'];
+
+    await proxy.request('connect');
+    expect(await reported(), isNull);
+    session!.emit({
+      'event': 'systemDNS',
+      'data': {'unavailable': 'encrypted_protected'},
+    });
+    await pumpEventQueue();
+    expect(await reported(), 'encrypted_protected');
+    // Available again: nothing to say.
+    session!.emit({
+      'event': 'systemDNS',
+      'data': {'unavailable': ''},
+    });
+    await pumpEventQueue();
+    expect(await reported(), isNull);
+    session!.emit({
+      'event': 'systemDNS',
+      'data': {'unavailable': 'no_network'},
+    });
+    await pumpEventQueue();
+    expect(await reported(), 'no_network');
+    // The next tunnel starts without the last one's state.
+    await proxy.request('disconnect');
+    expect(await reported(), isNull);
+    await proxy.request('connect');
+    expect(await reported(), isNull);
+  });
+
   test(
     'handleSleep(true) serializes through _disconnecting and preserves post-wake status',
     () async {
@@ -1117,6 +1256,12 @@ class _FakeSessionProcess implements Process {
       await _stderrController.close();
       if (!_exit.isCompleted) _exit.complete(0);
     }
+  }
+
+  // A line the core writes by itself, such as an event.
+  void emit(Map<String, Object?> event) {
+    if (!_stdoutController.isClosed)
+      _stdoutController.add(utf8.encode('${jsonEncode(event)}\n'));
   }
 
   final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;

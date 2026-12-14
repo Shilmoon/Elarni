@@ -354,6 +354,9 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 	// The path generation of the running tunnel last reported to the app.
 	var pathReported bool
 	var pathLast uint64
+	// What the app last heard of System DNS on the running tunnel.
+	var systemDNSReported bool
+	var systemDNSLast string
 	write := func(value any) bool {
 		done := make(chan error, 1)
 		go func() { done <- json.NewEncoder(output).Encode(value) }()
@@ -413,6 +416,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 				streamMetrics = request.Payload.StreamMetrics
 				gate = metricsGate{} // a new tunnel reports at once
 				pathReported = false
+				systemDNSReported = false
 			case <-closed:
 				return 0
 			}
@@ -444,6 +448,12 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			if active {
 				if event := failoverEvent(&failover); event != nil && !write(event) {
 					return 1
+				}
+				if reason, known := platformSystemDNSState(); known && (!systemDNSReported || reason != systemDNSLast) {
+					if !write(systemDNSEvent(reason)) {
+						return 1
+					}
+					systemDNSReported, systemDNSLast = true, reason
 				}
 			}
 			if active && !up() {
@@ -485,6 +495,15 @@ func (gate *metricsGate) due(metrics xray.RuntimeMetrics, logs bool, now time.Ti
 
 // platformPath is the path generation of the running tunnel's helper, which watches the network.
 var platformPath = platformPathGeneration
+
+// platformSystemDNSState is why System DNS is unavailable on the running tunnel ("" when it is
+// available), as its helper last said (windows_system_dns.go); a test replaces it.
+var platformSystemDNSState = platformSystemDNS
+
+// systemDNSEvent tells the app why System DNS is unavailable ("" when it is available).
+func systemDNSEvent(reason string) any {
+	return map[string]any{"event": "systemDNS", "data": map[string]any{"unavailable": reason}}
+}
 
 // pathEvent reports the core's path generation: SocketPathChanged calls so far.
 func pathEvent(generation uint64) any {

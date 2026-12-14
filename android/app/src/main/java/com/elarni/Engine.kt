@@ -192,8 +192,40 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         readLink = { network -> connectivity.getLinkProperties(network)?.let { ResolverLink(it.dnsServers, it.isPrivateDnsActive, it.privateDnsServerName) } },
         apply = { servers -> LibXray.setDNS(app.socketController, servers) },
         clear = { LibXray.resetDNS() },
-        applySystem = { servers -> LibXray.setSystemDNS(app.socketController, servers) },
+        applySystem = ::bindSystemDns,
     )
+    private val systemDnsLock = Any()
+    private var systemDns: SystemDnsAsker<Network>? = null
+    /** Binds System DNS to [network]'s own resolver, or none; the last network's open questions are cancelled. Called by
+     *  [resolver] under its lock. */
+    private fun bindSystemDns(network: Network?) = synchronized(systemDnsLock) {
+        val next = network?.let { SystemDnsAsker(it, ::systemQuery, LibXray::systemDNSAnswer, LibXray::systemDNSFailed) }
+        try {
+            LibXray.setSystemDNSNetwork(next?.let { asker ->
+                object : libXray.SystemDNSNetwork {
+                    override fun ask(id: Long, query: ByteArray) = asker.ask(id, query)
+                    override fun cancel(id: Long) = asker.cancel(id)
+                }
+            })
+        } finally {
+            systemDns?.close()
+            systemDns = next
+        }
+    }
+    /** One System DNS question on [network], through Android's own resolver for it: the network's DNS servers, over TLS
+     *  with Private DNS (strict never falls back to plain text). This app is outside its own VPN whenever [network] is set
+     *  ([defaultPhysical]), so the network it names is the one asked. */
+    private fun systemQuery(network: Network, query: ByteArray, answer: (ByteArray) -> Unit, failed: () -> Unit): () -> Unit {
+        val signal = android.os.CancellationSignal()
+        // DnsResolver(Context, Looper) needs SDK extension S 22; getInstance() is there from API 29 (minSdk 30).
+        @Suppress("DEPRECATION")
+        android.net.DnsResolver.getInstance().rawQuery(network, query, android.net.DnsResolver.FLAG_EMPTY, Runnable::run, signal,
+            object : android.net.DnsResolver.Callback<ByteArray> {
+                override fun onAnswer(reply: ByteArray, rcode: Int) = answer(reply)
+                override fun onError(error: android.net.DnsResolver.DnsException) = failed()
+            })
+        return signal::cancel
+    }
     /** The strict Private DNS provider of the identified physical network the running core's resolver follows, which apps
      *  ask instead of the tunnel's DNS; null otherwise. Read by the repository's publish. */
     val privateDnsHost: String? get() = resolver.privateDnsHost
