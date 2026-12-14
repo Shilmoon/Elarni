@@ -6,7 +6,7 @@ Application IDs: `com.elarni` (release) and `com.elarni.debug`.
 
 ## Build
 
-Requirements: JDK 17, Android SDK platform 37 with build-tools 36.0.0, NDK
+Requirements: JDK 17, Android SDK platform 37.1 with build-tools 36.0.0, NDK
 28.2.13676358, and the Go and Rust versions pinned in the repository root. Set
 `JAVA_HOME` and `ANDROID_HOME`, then from the repository root:
 

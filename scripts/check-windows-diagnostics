@@ -5,9 +5,10 @@ import http.server
 import json
 import os
 from pathlib import Path
-import runpy
+import queue
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -20,8 +21,109 @@ record_check(ROOT)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--core', type=Path, required=True)
 args = parser.parse_args()
-benchmark = runpy.run_path(str(ROOT / 'scripts/benchmark-protocols'))
 secret = 'private_profile_payload_must_never_be_exported'
+
+
+class DiagnosticsError(Exception):
+    pass
+
+
+class Core:
+    def __init__(self, executable, request, env):
+        self.events = queue.Queue()
+        self.closed = False
+        self.process = subprocess.Popen([str(executable)], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        env=env, text=True, encoding='utf-8')
+        threading.Thread(target=self._read, daemon=True).start()
+        try:
+            self.process.stdin.write(json.dumps(request, separators=(',', ':')) + '\n')
+            self.process.stdin.flush()
+        except BaseException:
+            self.close()
+            raise
+
+    def _read(self):
+        try:
+            for line in self.process.stdout:
+                try:
+                    value = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if value.get('event') != 'metrics':
+                    self.events.put(value)
+        finally:
+            self.events.put(None)
+
+    def result(self, timeout=35):
+        try:
+            reply = self.events.get(timeout=timeout)
+        except queue.Empty:
+            raise DiagnosticsError('core_timeout') from None
+        if not reply or not reply.get('success'):
+            raise DiagnosticsError('core_request_failed')
+        return reply.get('data', {})
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+        self.process.stdout.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def free_port():
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        return listener.getsockname()[1]
+
+
+def recv_exact(conn, count):
+    result = b''
+    while len(result) < count:
+        chunk = conn.recv(count - len(result))
+        if not chunk:
+            raise DiagnosticsError('unexpected_eof')
+        result += chunk
+    return result
+
+
+def socks_connect(port, host, target_port, timeout):
+    conn = socket.create_connection(('127.0.0.1', port), timeout)
+    conn.settimeout(timeout)
+    try:
+        conn.sendall(b'\x05\x01\x00')
+        if recv_exact(conn, 2) != b'\x05\x00':
+            raise DiagnosticsError('socks_auth_failed')
+        name = host.encode('idna')
+        conn.sendall(b'\x05\x01\x00\x03' + bytes([len(name)]) + name + struct.pack('!H', target_port))
+        header = recv_exact(conn, 4)
+        if header[:3] != b'\x05\x00\x00':
+            raise DiagnosticsError('socks_rejected')
+        length = {1: 4, 4: 16}.get(header[3])
+        if header[3] == 3:
+            length = recv_exact(conn, 1)[0]
+        if length is None:
+            raise DiagnosticsError('socks_invalid_reply')
+        recv_exact(conn, length + 2)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 class Target(http.server.BaseHTTPRequestHandler):
@@ -42,16 +144,16 @@ with tempfile.TemporaryDirectory(prefix='elarni diagnostics ') as temporary:
     env = dict(os.environ, ELARNI_DIAGNOSTICS_DIR=str(root / 'logs'))
     target = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Target)
     threading.Thread(target=target.serve_forever, daemon=True).start()
-    port = benchmark['free_port']()
+    port = free_port()
     config = {'log': {'loglevel': 'none'}, 'inbounds': [
         {'tag': 'elarni-socks', 'listen': '127.0.0.1', 'port': port,
          'protocol': 'socks', 'settings': {'auth': 'noauth', 'udp': True}}],
         'outbounds': [{'tag': secret, 'protocol': 'freedom'}]}
     try:
-        with benchmark['Core'](core, {'apiVersion': 1, 'method': 'runXrayFromJson',
-                                      'payload': {'configJSON': json.dumps(config)}}, env) as process:
+        with Core(core, {'apiVersion': 1, 'method': 'runXrayFromJson',
+                         'payload': {'configJSON': json.dumps(config)}}, env) as process:
             process.result()
-            with benchmark['socks_connect'](port, '127.0.0.1', target.server_port, 5) as conn:
+            with socks_connect(port, '127.0.0.1', target.server_port, 5) as conn:
                 conn.sendall(b'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n')
                 received = b''
                 while chunk := conn.recv(4096):
@@ -61,10 +163,10 @@ with tempfile.TemporaryDirectory(prefix='elarni diagnostics ') as temporary:
             with socket.socket() as blocked:
                 blocked.bind(('127.0.0.1', 0))
                 try:
-                    with benchmark['socks_connect'](port, '127.0.0.1', blocked.getsockname()[1], 5) as conn:
+                    with socks_connect(port, '127.0.0.1', blocked.getsockname()[1], 5) as conn:
                         conn.sendall(b'GET / HTTP/1.0\r\n\r\n')
                         assert not conn.recv(1), 'non-listening destination unexpectedly served data'
-                except (OSError, benchmark['BenchmarkError']):
+                except (OSError, DiagnosticsError):
                     pass
     finally:
         target.shutdown()
