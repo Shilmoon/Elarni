@@ -1007,6 +1007,14 @@ class Repository(private val app: ElarniApplication) {
             // A subscription's review refreshes the catalog as it is when approved, so a change does not expire it (D-2).
             catalog = candidate; revision++; if (approval?.command?.isEmpty() != true) approval = null
             val routingChanged = canonicalRouting(before) != canonicalRouting(candidate)
+            if (runtimeChanged && !engine.providerSelector) {
+                coreActive?.let { (_, active) ->
+                    mutable.update { value -> value.copy(
+                        pings = forgetServers(value.pings, setOf(active, before.selected)),
+                        exits = forgetServers(value.exits, setOf(active, before.selected))) }
+                    coreActive = null
+                }
+            }
             val oldNodes = before.nodes.associateBy { it.string("id") }
             val newNodes = candidate.nodes.associateBy { it.string("id") }
             fun current(id: String, result: JSONObject): Boolean {

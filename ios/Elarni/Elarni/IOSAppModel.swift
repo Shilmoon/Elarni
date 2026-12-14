@@ -945,7 +945,26 @@ final class IOSAppModel {
        }) {
       // The hide and the plan must commit together, even if the app leaves the foreground before another tick.
       try await changingTunnel { [self] in
-        _ = try await store.deleteNodes(ids: ids) { try await updateRecoveryPlan(automatic: false) }
+        let saved = vpn.savedPlan
+        var attempted: Data?
+        var mutated = false
+        do {
+          _ = try await store.deleteNodes(ids: ids) {
+            if vpn.connected {
+              try await synchronize(automatic: false, onMutated: { mutated = true }, onPlanAttempted: { attempted = $0 })
+            } else {
+              try await updateRecoveryPlan(automatic: false)
+            }
+          }
+        } catch {
+          if mutated, let saved, let attempted, !IOSVPNController.keptPreviousPlan(error) {
+            try Task.checkCancellation()
+            noteRolledBackPlan(attempted, restored: saved)
+            try await vpn.replacePlan(saved, settings: settings, running: attempted)
+            try await vpn.persist(saved, settings: settings, allowOnDemand: commands.intent == .connected)
+          }
+          throw error
+        }
       }
     } else {
       _ = try store.deleteNodes(ids: ids)
@@ -2223,6 +2242,7 @@ final class IOSAppModel {
               vpn.provider["generation"] as? UInt64 == generation, vpn.provider["configurationDigest"] as? String == digest,
               vpn.provider["bridgeLost"] as? Bool != true,
               vpn.provider["resourceRecoveryRequired"] as? Bool != true, vpn.savedPlan == savedPlan,
+              (before["failover"] as? [String: Any])?["instance"] as? String == (vpn.provider["failover"] as? [String: Any])?["instance"] as? String,
               (before["failover"] as? [String: Any])?["switches"] as? Int == (vpn.provider["failover"] as? [String: Any])?["switches"] as? Int,
               AutomationPolicy.coreOn(vpn.provider["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
         try validate?()

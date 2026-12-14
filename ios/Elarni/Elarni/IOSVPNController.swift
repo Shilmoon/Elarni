@@ -145,7 +145,7 @@ final class IOSVPNController {
     status = manager?.connection.status ?? .disconnected
     connectedAt = manager?.connection.connectedDate
     if status == .connected { bridgeRestartFailed = false }
-    if !active { provider = [:] }
+    if !active { provider = [:]; stateReceived = stateRequest }
     let wasWidget = publishedWidget ?? ConnectionWidgetStatus.state([wasStatus]), widgetState = self.widgetState
     publishedWidget = widgetState
     ConnectionWidgetStatus.publish(state: widgetState)
@@ -341,23 +341,33 @@ final class IOSVPNController {
     try await manager.loadFromPreferences()
   }
 
+  @ObservationIgnored private var stateRequest = 0
+  @ObservationIgnored private var stateReceived = 0
+
   func refreshProvider() async throws {
     updateStatus()
     guard connected else { noTrafficSince = nil; return }
-    let previous = provider["failover"] as? [String: Any]
-    let wasExhausted = groupExhausted
-    do { provider = try await message(Data("state".utf8), timeout: 5) }
+    stateRequest += 1
+    let request = stateRequest
+    let reply: [String: Any]
+    do { reply = try await message(Data("state".utf8), timeout: 5) }
     catch {
-      // A missed reply is not a successful retry by the selector.
-      if !wasExhausted { provider = [:] }
-      noTrafficSince = nil
+      if request > stateReceived && !groupExhausted { provider = [:]; noTrafficSince = nil }
       throw error
     }
+    guard request > stateReceived, connected else { return }
+    stateReceived = request
+    let previous = provider["failover"] as? [String: Any]
+    let wasExhausted = groupExhausted
+    provider = reply
     noTrafficSince = noTraffic ? noTrafficSince ?? Date() : nil
-    if let current = provider["failover"] as? [String: Any], current["reserveGroup"] as? Bool == true,
-       let active = current["active"] as? String, let old = previous?["active"] as? String,
-       old != active || previous?["switches"] as? Int != current["switches"] as? Int {
-      onGroupMove?(old, active)
+    let current = provider["failover"] as? [String: Any]
+    if previous?["reserveGroup"] as? Bool == true || current?["reserveGroup"] as? Bool == true {
+      let old = previous?["active"] as? String, active = current?["active"] as? String
+      if old != active || previous?["instance"] as? String != current?["instance"] as? String ||
+          previous?["switches"] as? Int != current?["switches"] as? Int {
+        if let ref = old ?? active { onGroupMove?(ref, active ?? ref) }
+      }
     }
     if groupExhausted != wasExhausted { updateStatus() }
   }

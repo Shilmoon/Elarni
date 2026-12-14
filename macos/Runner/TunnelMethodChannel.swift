@@ -1726,6 +1726,7 @@ final class TunnelMethodChannel {
   @MainActor
   private func tunnelGroupHolds(_ deletedNodeIDs: Set<String>, store: SubscriptionStore) async throws -> Bool {
     let refs = Set(deletedNodeIDs.compactMap { try? store.outboundRef(nodeID: $0) })
+    guard !refs.isEmpty else { return false }
     let saved: Data?
     do {
       let selected = try await loadManager()

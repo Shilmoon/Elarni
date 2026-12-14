@@ -39,6 +39,7 @@ extension TunnelMethodChannel {
     guard let status = coreFailover, let store = try? subscriptionStore(),
           let active = (status["active"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }
     return ["activeNodeID": active, "switches": status["switches"] as? Int ?? 0,
+      "instance": status["instance"] as? String ?? "",
       "exhausted": status["exhausted"] as? Bool == true,
       "members": (status["members"] as? [[String: Any]] ?? []).compactMap { member -> [String: Any]? in
         guard let node = (member["server"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }

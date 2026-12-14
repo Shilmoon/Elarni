@@ -2956,6 +2956,16 @@ final class ElarniTests: XCTestCase {
     try await check(entry)
     XCTAssertEqual(calls, 3)
     XCTAssertNil(model.exits[entry.id], "a probe spanning two moves was accepted")
+    try await check(entry)
+    XCTAssertNotNil(model.exits[entry.id])
+    tunnel.session.failover?["instance"] = "restart"
+    try await model.vpn.refreshProvider()
+    XCTAssertNil(model.exits[entry.id])
+    try await check(entry)
+    XCTAssertNotNil(model.exits[entry.id])
+    tunnel.session.failover = nil
+    try await model.vpn.refreshProvider()
+    XCTAssertNil(model.exits[entry.id])
   }
 
   // A provider's reserve group that iOS Settings can still start from its saved profile loses a hidden server with
@@ -2983,6 +2993,15 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(hidden, "a rejected live replacement must undo the hide")
     XCTAssertTrue(model.nodes.contains { $0.id == reserve.id })
     XCTAssertEqual(tunnel.session.switches, 1)
+    tunnel.session.reply = "switched"
+    tunnel.session.running = IOSAppModel.planDigest(try XCTUnwrap(model.vpn.savedPlan))
+    let original = tunnel.session.running
+    tunnel.failNextSave = true
+    let hidLive = await model.perform(reportError: false) { try await model.deleteNode(reserve) }
+    XCTAssertFalse(hidLive)
+    XCTAssertEqual(tunnel.session.running, original)
+    XCTAssertEqual(tunnel.session.switches, 3)
+    XCTAssertTrue(model.nodes.contains { $0.id == reserve.id })
     tunnel.session.fixtureStatus = .disconnected
     model.vpn.updateStatus()
     try await model.select(reserve)

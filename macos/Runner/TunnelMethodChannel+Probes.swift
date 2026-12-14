@@ -138,6 +138,7 @@ extension TunnelMethodChannel {
                 after["bridgeLost"] as? Bool != true,
                 after["resourceRecoveryRequired"] as? Bool != true,
                 after["configurationDigest"] as? String == before["configurationDigest"] as? String,
+                runtime?["instance"] as? String == (after["failover"] as? [String: Any])?["instance"] as? String,
                 runtime?["switches"] as? Int == (after["failover"] as? [String: Any])?["switches"] as? Int,
                 AutomationPolicy.coreOn(after["failover"] as? [String: Any], server: reference) else {
             throw AutomationFailure.staleContext

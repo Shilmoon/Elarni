@@ -154,21 +154,20 @@ extension _HomeController on _ElarniHomeState {
       };
       if (!_sameJson(shown(value), shown(_automation))) {
         _set(() {
-          final old = previous['core'], next = value['core'];
-          if (old is Map && next is Map &&
-              (old['activeNodeID'] != next['activeNodeID'] ||
-                  old['switches'] != next['switches'])) {
+          final old = _probePath;
+          _automation = value;
+          final next = _probePath;
+          if (old != next) {
             _healthRun++;
             _health = 'unknown';
             _healthAt = null;
-            for (final id in [old['activeNodeID'], next['activeNodeID']]) {
+            for (final id in [old?.$1, next?.$1]) {
               _pingResults.remove(id);
               _pingUnavailable.remove(id);
               _exitResults.remove(id);
               _exitFailed.remove(id);
             }
           }
-          _automation = value;
         });
       }
       // A connect the window did not start (a saved connection, recovery)
@@ -993,9 +992,10 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  (Object?, Object?) get _probePath {
+  (Object?, Object?, Object?)? get _probePath {
     final core = _automation['core'];
-    return core is Map ? (core['activeNodeID'], core['switches']) : (null, null);
+    if (core is! Map) return null;
+    return (core['activeNodeID'], core['switches'], core['instance']);
   }
 
   /// Where a server reaches the internet, from Cloudflare's trace through it.
@@ -1036,8 +1036,11 @@ extension _HomeController on _ElarniHomeState {
           _exitFailed.add(node.id);
         }
       });
-    } on Object {
-      if (mounted && path == _probePath) _set(() => _exitFailed.add(node.id));
+    } on Object catch (error) {
+      if (error is PlatformException && error.code == 'cancelled') return;
+      if (mounted && path == _probePath) {
+        _set(() => _exitFailed.add(node.id));
+      }
     } finally {
       if (mounted) _set(() => _exitPending.remove(node.id));
     }

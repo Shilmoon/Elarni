@@ -361,6 +361,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
       // The core's own selector, when it has other servers to move to: its transfer checks stand in for
       // the provider's, and report a stall only once no server is left to move to.
+      let stops = backendLock.withLock { coreStops }
       let failover = await xray.failover()
       // The provider's last verdict is from before the selector had a server to move to again.
       let transferStalled = failover.map { $0.exhausted && (ownStalled || $0.stalled) } ?? ownStalled
@@ -400,7 +401,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       ]
       // Where the core stands among its servers; the app follows it (TunnelMethodChannel.followCore).
       // A group's spent selector is a failed connection to the apps (IOSVPNController.groupExhausted).
-      if let failover { response["failover"] = failover.map.merging(group ? ["reserveGroup": true] : [:]) { $1 } }
+      if let failover {
+        var status = failover.map
+        if group { status["reserveGroup"] = true }
+        status["instance"] = "\(instanceID):\(lifecycleState.generation ?? 0):\(stops)"
+        response["failover"] = status
+      }
       completionHandler?(try? JSONSerialization.data(withJSONObject: response))
     }
   }
