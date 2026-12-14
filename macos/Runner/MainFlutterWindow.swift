@@ -61,7 +61,7 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     super.awakeFromNib()
     // Start hidden in the menu bar: a start that may be the login item's waits for the launch event.
     startWaits = LoginStart.waits(chosen: LoginStart.chosen(in: .standard),
-      loginItem: SMAppService.mainApp.status, menuBarItem: statusItem?.button != nil)
+      loginItem: SMAppService.mainApp.status, menuBarItem: statusItem?.isVisible == true)
     if !startWaits { makeKeyAndOrderFront(nil) }
 #if DEBUG && ELARNI_DIAGNOSTICS
     // Wait until the main nib has finished installing the application menu.
@@ -282,6 +282,8 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
       // changes, and without one Dart takes the window as shown and polls rates for nobody.
       hidden: {
         engine?.binaryMessenger.send(onChannel: "flutter/lifecycle", message: Data("AppLifecycleState.hidden".utf8))
+        // A hidden start leaves the window closed, so it follows Hide from the Dock as a close does.
+        if UserDefaults.standard.bool(forKey: Self.hideDockWhenClosedKey) { NSApp.setActivationPolicy(.accessory) }
       },
       show: { makeKeyAndOrderFront(nil) })
   }

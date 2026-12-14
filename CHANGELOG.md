@@ -19,7 +19,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Added
 
 - macOS: Settings > General can hide Elarni from the Dock while its window is closed (it keeps running in the menu bar) and turn the menu bar icon off; a Command-drag out of the menu bar also removes the icon.
-- macOS: "Start hidden in the menu bar" under "Launch app at login" starts Elarni at login with only its menu bar item, as Windows and Linux start in the tray; the menu bar item, the Dock or opening Elarni again shows the window, and a start by the user always shows it.
+- macOS: "Start hidden in the menu bar" under "Launch app at login" starts Elarni at login with only its menu bar item, as Windows and Linux start in the tray (and out of the Dock with Hide from the Dock on); the menu bar item, the Dock or opening Elarni again shows the window, and a start by the user, or one with the menu bar icon off, always shows it.
 
 ### Fixed
 
