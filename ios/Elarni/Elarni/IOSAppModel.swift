@@ -240,6 +240,13 @@ final class IOSAppModel {
     if nodesCache.revision != catalogRevision { nodesCache = (catalogRevision, subscriptions.flatMap(\.nodes)) }
     return nodesCache.nodes
   }
+  var runningNode: ServerNode? {
+    guard vpn.providerReady, let status = vpn.provider["failover"] as? [String: Any],
+          status["reserveGroup"] as? Bool == true, let active = status["active"] as? String,
+          let id = try? store?.nodeID(secretRef: active) else { return selected }
+    return nodes.first { $0.id == id } ?? selected
+  }
+
   var selected: ServerNode? { nodes.first { $0.id == selectedID } }
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
@@ -259,6 +266,15 @@ final class IOSAppModel {
     bridgeRestarts = CoreRestartBudget(defaults: defaults, now: Date().timeIntervalSince1970)
     vpn.untrustedWiFiArmed = { [weak self] in self?.untrustedWiFiArmed ?? false }
     vpn.onStatusChange = { [weak self] in self?.handleVPNStatusChangeForLogs() }
+    vpn.onGroupMove = { [weak self] previous, active in
+      guard let self, let store = self.store else { return }
+      for ref in [previous, active] {
+        guard let id = try? store.nodeID(secretRef: ref) else { continue }
+        self.probes[id] = nil
+        self.exits[id] = nil
+        self.exitFailures.remove(id)
+      }
+    }
     vpn.onPersistedPlan = { [weak self] plan in
       self?.rolledBackPlanDigests.remove(Self.planDigest(plan))
     }
@@ -878,7 +894,7 @@ final class IOSAppModel {
         // The deletion rolled back its routing; the tunnel goes back with it, as after a refused publish.
         if synchronized, wasConnected, mutated, let previous {
           if !IOSVPNController.keptPreviousPlan(error) {
-            try await vpn.replacePlan(previous, settings: settings)
+            try await vpn.replacePlan(previous, settings: settings, running: attemptedPlan)
             try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
           }
         } else if synchronized, waiting, let previous { try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected) }
@@ -921,8 +937,12 @@ final class IOSAppModel {
   func deleteNodes(_ values: [ServerNode]) async throws {
     let ids = values.map(\.id)
     let store = try catalog()
-    if let group = vpn.savedPlan.flatMap({ try? JSONDecoder().decode(TunnelPlan.self, from: $0) })?.failover,
-       group.reserve != nil, try ids.contains(where: { try group.servers.contains(store.outboundRef(nodeID: $0)) }) {
+    if let plan = vpn.savedPlan.flatMap({ try? JSONDecoder().decode(TunnelPlan.self, from: $0) }),
+       let group = plan.failover, group.reserve != nil,
+       try values.filter({ $0.format != "telegram" }).contains(where: {
+         let ref = try store.outboundRef(nodeID: $0.id)
+         return plan.secretRef == ref || group.servers.contains(ref)
+       }) {
       // The hide and the plan must commit together, even if the app leaves the foreground before another tick.
       try await changingTunnel { [self] in
         _ = try await store.deleteNodes(ids: ids) { try await updateRecoveryPlan(automatic: false) }
@@ -989,7 +1009,7 @@ final class IOSAppModel {
           if (!waiting && !mutated) || IOSVPNController.keptPreviousPlan(error) { try store.finishRuntimeReconciliation() }
           else if let previous {
             do {
-              if !waiting { try await vpn.replacePlan(previous, settings: settings) }
+              if !waiting { try await vpn.replacePlan(previous, settings: settings, running: plan) }
               try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
               try store.finishRuntimeReconciliation()
             } catch { throw IOSAppError.switchRestoreFailed }
@@ -1170,7 +1190,7 @@ final class IOSAppModel {
           } else if !IOSVPNController.keptPreviousPlan(error) {
             var keptBlockingKillSwitch = false
             do {
-              try await vpn.replacePlan(previous, settings: settings, automatic: automatic, allowBridgeRestart: {
+              try await vpn.replacePlan(previous, settings: settings, running: attemptedPlan, automatic: automatic, allowBridgeRestart: {
                 !automatic || self.vpn.allowsAutomaticProviderRestart(settings: self.settings)
               })
             } catch IOSAppError.bridgeLost {
@@ -1307,7 +1327,7 @@ final class IOSAppModel {
           } else if !IOSVPNController.keptPreviousPlan(error) {
             var keptBlockingKillSwitch = false
             do {
-              try await vpn.replacePlan(previousPlan, settings: settings, automatic: automatic, allowBridgeRestart: {
+              try await vpn.replacePlan(previousPlan, settings: settings, running: attemptedPlan, automatic: automatic, allowBridgeRestart: {
                 !automatic || self.vpn.allowsAutomaticProviderRestart(settings: self.settings)
               })
             } catch IOSAppError.bridgeLost {
@@ -1650,7 +1670,7 @@ final class IOSAppModel {
         try Task.checkCancellation()
         if isConnected, let currentPlan {
           do {
-            try await vpn.replacePlan(currentPlan, settings: previous)
+            try await vpn.replacePlan(currentPlan, settings: previous, running: nextPlan)
             try await vpn.persist(currentPlan, settings: previous, allowOnDemand: commands.intent == .connected)
           } catch { throw IOSAppError.switchRestoreFailed }
         } else if isWaiting, let currentPlan {
@@ -1956,7 +1976,7 @@ final class IOSAppModel {
   func testServers(_ values: [ServerNode]) {
     guard probeTask == nil, !probeQuarantined else { return }
     let eligible = values.filter { $0.format != "telegram" }
-    if vpn.active && (["tcp", "icmp"].contains(preferences.probeMode) || eligible.contains { $0.id != selectedID }) {
+    if vpn.active && (["tcp", "icmp"].contains(preferences.probeMode) || eligible.contains { $0.id != runningNode?.id }) {
       notice = String(localized: "Disconnect before testing other servers, direct TCP, or ICMP. While connected, test the selected server to check the current VPN path.")
       return
     }
@@ -2033,7 +2053,7 @@ final class IOSAppModel {
   /// Where a server reaches the internet, from Cloudflare's trace through it.
   func checkExit(_ node: ServerNode) {
     guard probeTask == nil, !probeQuarantined, node.format != "telegram" else { return }
-    if vpn.active && node.id != selectedID {
+    if vpn.active && node.id != runningNode?.id {
       notice = String(localized: "Disconnect before testing other servers, direct TCP, or ICMP. While connected, test the selected server to check the current VPN path.")
       return
     }
@@ -2184,7 +2204,7 @@ final class IOSAppModel {
       }
     }
     if vpn.connected {
-      guard expectedPlan != nil || selectedID == node.id, let plan = expectedPlan ?? vpn.savedPlan else { throw IOSAppError.busy }
+      guard expectedPlan != nil || runningNode?.id == node.id, let plan = expectedPlan ?? vpn.savedPlan else { throw IOSAppError.busy }
       let savedPlan = vpn.savedPlan
       try await vpn.refreshProvider()
       let before = vpn.provider
@@ -2198,11 +2218,12 @@ final class IOSAppModel {
       let reference = try store.outboundRef(nodeID: node.id)
       guard AutomationPolicy.coreOn(before["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
       func contextHolds() throws {
-        guard vpn.connected, expectedPlan != nil || selectedID == node.id,
+        guard vpn.connected, expectedPlan != nil || runningNode?.id == node.id,
               vpn.provider["state"] as? String == "connected", vpn.provider["instanceID"] as? String == instance,
               vpn.provider["generation"] as? UInt64 == generation, vpn.provider["configurationDigest"] as? String == digest,
               vpn.provider["bridgeLost"] as? Bool != true,
               vpn.provider["resourceRecoveryRequired"] as? Bool != true, vpn.savedPlan == savedPlan,
+              (before["failover"] as? [String: Any])?["switches"] as? Int == (vpn.provider["failover"] as? [String: Any])?["switches"] as? Int,
               AutomationPolicy.coreOn(vpn.provider["failover"] as? [String: Any], server: reference) else { throw AutomationFailure.staleContext }
         try validate?()
       }
@@ -2513,7 +2534,7 @@ final class IOSAppModel {
           do {
             // Rollback restores previously committed safe state even when the automatic budget is full,
             // while never dropping kill-switch protection.
-            try await vpn.replacePlan(previous, settings: settings, automatic: true, allowBridgeRestart: {
+            try await vpn.replacePlan(previous, settings: settings, running: plan, automatic: true, allowBridgeRestart: {
               self.vpn.allowsAutomaticProviderRestart(settings: self.settings)
             })
           } catch IOSAppError.bridgeLost {

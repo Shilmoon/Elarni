@@ -506,7 +506,7 @@ struct HomeView: View {
               Text("Connected, but this server’s network cuts transfers off. Pages will not load; choose another server.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-            if let selected = model.selected {
+            if let selected = model.runningNode {
               Button { withAnimation(reduceMotion ? nil : .default) { scroll.scrollTo("servers", anchor: .top) } } label: {
                 Text(selected.name).font(.title2.bold()).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).foregroundStyle(AppPalette.text)
                   .frame(minHeight: 44)

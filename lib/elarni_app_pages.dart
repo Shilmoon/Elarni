@@ -91,8 +91,8 @@ extension _HomePages on _ElarniHomeState {
           : l10n.lastKnownState(_lastKnownState!.name);
     if (_state != TunnelState.connected || _groupExhausted) return '';
     final currentCheck =
-        _healthNodeId == _selectedNode?.id &&
-        _healthRevision == _selectedNode?.revision;
+        _healthNodeId == _runningNode?.id &&
+        _healthRevision == _runningNode?.revision;
     if (currentCheck && _health == 'checking') return l10n.checkingConnection;
     if (currentCheck && _health == 'unavailable')
       return l10n.connectionCheckUnavailable;
@@ -123,7 +123,7 @@ extension _HomePages on _ElarniHomeState {
           _automation['checksSupported'] == false)
         return l10n.automaticTrafficChecksUnavailable;
       if (const {'healthy', 'recovered', 'selected'}.contains(status) &&
-          _automation['healthNodeID'] == _selectedNode?.id &&
+          _automation['healthNodeID'] == _runningNode?.id &&
           _automation['healthAgeSeconds'] is num &&
           (_automation['healthAgeSeconds']! as num) < 90) {
         return l10n.latestAutomaticCheckPassed;
@@ -1202,6 +1202,15 @@ extension _HomePages on _ElarniHomeState {
     return null;
   }
 
+  SubscriptionNode? get _runningNode {
+    if (_state == TunnelState.connected) {
+      if (_automation['core'] case {'activeNodeID': final String id}) {
+        return _findNode(id) ?? _selectedNode;
+      }
+    }
+    return _selectedNode;
+  }
+
   SubscriptionNode? get _selectedNode {
     for (final node in _selectedSubscription?.nodes ?? <SubscriptionNode>[]) {
       if (node.id == _subscriptions.selectedNodeId) return node;
@@ -1652,9 +1661,9 @@ extension _HomePages on _ElarniHomeState {
           ],
           const SizedBox(height: 14),
           Text(
-            _selectedNode == null
+            _runningNode == null
                 ? l10n.chooseServer
-                : ServerLocation.displayNameOf(_selectedNode!),
+                : ServerLocation.displayNameOf(_runningNode!),
             key: const Key('selected-server-name'),
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.headlineLarge?.copyWith(

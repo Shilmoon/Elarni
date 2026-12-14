@@ -552,7 +552,7 @@ class Automation(saved: JSONObject) {
          *  the running tunnel ([CorePlan.nodes]). */
         fun coreState(reply: JSONObject, nodes: Map<String, String>): CoreState? {
             val status = reply.optJSONObject("status")?.takeIf { reply.optBoolean("running") } ?: return null
-            return nodes[status.string("active")]?.let { CoreState(it, selects = !status.optBoolean("exhausted"), resolve = status.optLong("resolve"),
+            return nodes[status.string("active")]?.let { CoreState(it, selects = !status.optBoolean("exhausted"), switches = status.optLong("switches"), resolve = status.optLong("resolve"),
                 restoreToken = status.string("restoreToken"),
                 missing = status.objects("members").filter { member -> member.string("state") == "missing" }.map { member -> member.string("tag") }.toSet()) }
         }
@@ -595,7 +595,7 @@ class CorePlan(val spec: JSONObject, val nodes: Map<String, String>)
 /** The running core's selector: the server it uses, whether it has one that answers, how many times it asked to look up the
  *  names of its [missing] servers again ([resolve]), and their outbounds. */
 data class CoreState(val active: String, val selects: Boolean, val resolve: Long = 0, val missing: Set<String> = emptySet(),
-                     val restoreToken: String = "")
+                     val restoreToken: String = "", val switches: Long = 0)
 
 /** Resolved recovery check targets ([Automation.planTargets]), with the second check's host when one will be sent. */
 data class PlannedTargets(val targets: List<JSONObject>, val secondHost: String? = null, val secondAutomatic: Boolean = false)

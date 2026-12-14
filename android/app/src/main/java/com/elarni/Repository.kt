@@ -695,7 +695,7 @@ class Repository(private val app: ElarniApplication) {
         return dead
     }
     /** The server a provider group's core used at the last tick ([forgetChecks] when it moves). */
-    private var coreActive: Pair<Map<String, String>, String>? = null
+    private var coreActive: Triple<Map<String, String>, String, Long>? = null
     /** The core's last ask to look up its missing servers' names again, and whether a restore runs ([Engine.restore]). */
     private var coreResolve: Pair<String, Long>? = null
     private val restoring = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1883,12 +1883,12 @@ class Repository(private val app: ElarniApplication) {
                     coreSelects = core.selects || group
                     // A provider's reserve group keeps its automatic entry selected: the core owns the choice among the group,
                     // and this app shows the server it uses and forgets what it checked through it of the one it left.
-                    if (group && coreActive?.let { (running, active) -> running === nodes && active == core.active } != true) {
-                        val left = coreActive?.takeIf { it.first === nodes }?.second
-                        coreActive = nodes to core.active
+                    if (group && coreActive?.let { (running, active, switches) -> running === nodes && active == core.active && switches == core.switches } != true) {
+                        val left = coreActive?.second ?: catalog.selected
+                        coreActive = Triple(nodes, core.active, core.switches)
                         engine.activeNode = core.active.takeIf { it != catalog.selected }
                         mutable.update { it.copy(activeNode = engine.activeNode) }
-                        if (left != null) forgetChecks(time, setOf(left, core.active)) else publish()
+                        forgetChecks(time, setOf(left, core.active, catalog.selected))
                     }
                     // The core asks again for the names of the group's servers that had no address: those that have one now take
                     // their outbounds back, off this tick, one restore at a time.

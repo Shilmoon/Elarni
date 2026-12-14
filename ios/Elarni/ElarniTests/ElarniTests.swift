@@ -2910,6 +2910,54 @@ final class ElarniTests: XCTestCase {
     try await model.delete(group)
   }
 
+  func testProviderMoveInvalidatesExitWithoutMovingSelection() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Move%20Entry\nsocks://127.0.0.1:1081#Move%20Reserve")
+    let entry = try XCTUnwrap(group.nodes.first), reserve = try XCTUnwrap(group.nodes.last)
+    try await model.select(entry)
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+      for source in model.subscriptions where source.id == group.id { try await model.delete(source) }
+    }
+    let tunnel = try await fixtureTunnel(model, on: entry)
+    let own = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan)).secretRef
+    let other = try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: reserve.id)).secretRef
+    func move(_ ref: String, _ count: Int) async throws {
+      tunnel.session.failover = ["active": ref, "switches": count, "exhausted": false, "reserveGroup": true]
+      try await model.vpn.refreshProvider()
+    }
+    try await move(own, 0)
+    var calls = 0
+    model.probeReplyOverride = { _ in
+      calls += 1
+      if calls == 3 { try await move(own, 4) }
+      return ["delay": 10, "exit": ["ip": "127.0.0.1", "country": "DE"]]
+    }
+    func check(_ node: ServerNode) async throws {
+      model.checkExit(node)
+      for _ in 0..<100 {
+        try await Task.sleep(for: .milliseconds(5))
+        if model.testingIDs.isEmpty && model.busyCount == 0 { return }
+      }
+      XCTFail("exit check did not finish")
+    }
+    try await check(entry)
+    XCTAssertNotNil(model.exits[entry.id])
+    try await move(other, 1)
+    XCTAssertEqual(model.selectedID, entry.id)
+    XCTAssertNil(model.exits[entry.id])
+    try await check(reserve)
+    XCTAssertNotNil(model.exits[reserve.id])
+    try await move(own, 2)
+    XCTAssertNil(model.exits[reserve.id])
+    try await check(entry)
+    XCTAssertEqual(calls, 3)
+    XCTAssertNil(model.exits[entry.id], "a probe spanning two moves was accepted")
+  }
+
   // A provider's reserve group that iOS Settings can still start from its saved profile loses a hidden server with
   // the hide, while the tunnel is down and On Demand does not wait: the saved plan is made again without it.
   func testHiddenServerLeavesAnIdleProviderGroupProfile() async throws {
@@ -2937,6 +2985,13 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(tunnel.session.switches, 1)
     tunnel.session.fixtureStatus = .disconnected
     model.vpn.updateStatus()
+    try await model.select(reserve)
+    tunnel.failNextSave = true
+    let hidAnchor = await model.perform(reportError: false) { try await model.deleteNode(entry) }
+    XCTAssertFalse(hidAnchor, "a failed save must undo hiding the saved entry")
+    XCTAssertTrue(model.nodes.contains { $0.id == entry.id })
+    try await model.select(entry)
+    tunnel.failNextSave = false
     try await model.deleteNode(reserve)
     await model.applyRecoveryPlan()
     let saved = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan))
@@ -2969,6 +3024,11 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(model.vpn.failed)
     XCTAssertEqual(model.vpn.stateLabel, String(localized: "Connection needs attention"))
     XCTAssertEqual(model.vpn.widgetState, .connecting)
+    tunnel.session.failStateQuery = true
+    do { try await model.vpn.refreshProvider(); XCTFail("the state read should fail") } catch {}
+    XCTAssertTrue(model.vpn.failed)
+    XCTAssertEqual(model.vpn.widgetState, .connecting)
+    tunnel.session.failStateQuery = false
     let before = (tunnel.session.starts, tunnel.session.stops, tunnel.session.switches)
     await model.recoverIfNeeded()
     XCTAssertTrue(before == (tunnel.session.starts, tunnel.session.stops, tunnel.session.switches), "the app restarted a group's core")

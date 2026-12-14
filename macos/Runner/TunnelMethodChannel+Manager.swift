@@ -424,7 +424,7 @@ extension TunnelMethodChannel {
             try await connect(automatic: false)
             try await waitForConnected()
           } else {
-            do { try await switchProvider(plan: previousPlan, selected: current) }
+            do { try await switchProvider(plan: previousPlan, selected: current, running: candidate) }
             catch RunnerTunnelError.bridgeLost { try await fullRestartProvider(current, plan: previousPlan) }
           }
           try Task.checkCancellation()

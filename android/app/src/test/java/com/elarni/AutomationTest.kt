@@ -1154,10 +1154,10 @@ class AutomationTest {
         val nodes = mapOf("proxy" to "own", "f-2" to "z")
         fun reply(active: String, exhausted: Boolean = false, running: Boolean = true) =
             obj("running" to running, "status" to obj("seq" to 4, "active" to active, "switches" to 1, "exhausted" to exhausted))
-        assertEquals(CoreState("z", selects = true), Automation.coreState(reply("f-2"), nodes))
-        assertEquals(CoreState("own", selects = true), Automation.coreState(reply("proxy"), nodes))
+        assertEquals(CoreState("z", selects = true, switches = 1), Automation.coreState(reply("f-2"), nodes))
+        assertEquals(CoreState("own", selects = true, switches = 1), Automation.coreState(reply("proxy"), nodes))
         // With no server left that answers the core stays where it is, and recovery is this app's again.
-        assertEquals(CoreState("z", selects = false), Automation.coreState(reply("f-2", exhausted = true), nodes))
+        assertEquals(CoreState("z", selects = false, switches = 1), Automation.coreState(reply("f-2", exhausted = true), nodes))
         assertNull("Another tunnel's outbound", Automation.coreState(reply("f-9"), nodes))
         assertNull(Automation.coreState(reply("f-2", running = false), nodes))
         assertNull(Automation.coreState(obj("running" to true), nodes))

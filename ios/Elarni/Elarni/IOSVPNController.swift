@@ -26,6 +26,7 @@ final class IOSVPNController {
   /// Whether Connect on untrusted Wi-Fi may install its rules now; the app model decides.
   @ObservationIgnored var untrustedWiFiArmed: () -> Bool = { false }
   /// Called when VPN status changes so the app model can flush or clear pending live updates.
+  @ObservationIgnored var onGroupMove: ((String, String) -> Void)?
   @ObservationIgnored var onStatusChange: (() -> Void)?
   /// Invoked after `persist()` saves a plan so the model can stop treating its digest as rolled back.
   @ObservationIgnored var onPersistedPlan: ((Data) -> Void)?
@@ -343,10 +344,21 @@ final class IOSVPNController {
   func refreshProvider() async throws {
     updateStatus()
     guard connected else { noTrafficSince = nil; return }
+    let previous = provider["failover"] as? [String: Any]
     let wasExhausted = groupExhausted
     do { provider = try await message(Data("state".utf8), timeout: 5) }
-    catch { provider = [:]; noTrafficSince = nil; if wasExhausted { updateStatus() }; throw error }
+    catch {
+      // A missed reply is not a successful retry by the selector.
+      if !wasExhausted { provider = [:] }
+      noTrafficSince = nil
+      throw error
+    }
     noTrafficSince = noTraffic ? noTrafficSince ?? Date() : nil
+    if let current = provider["failover"] as? [String: Any], current["reserveGroup"] as? Bool == true,
+       let active = current["active"] as? String, let old = previous?["active"] as? String,
+       old != active || previous?["switches"] as? Int != current["switches"] as? Int {
+      onGroupMove?(old, active)
+    }
     if groupExhausted != wasExhausted { updateStatus() }
   }
 
@@ -368,14 +380,14 @@ final class IOSVPNController {
       previous.runtimeSettings.matchesForLiveSwitch(candidate.runtimeSettings) && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
   }
 
-  func replacePlan(_ data: Data, settings: IOSTunnelSettings,
+  func replacePlan(_ data: Data, settings: IOSTunnelSettings, running: Data? = nil,
                    automatic: Bool = false,
                    allowBridgeRestart: () -> Bool = { true },
                    onMutated: () -> Void = {}) async throws {
-    if connected && !bridgeLost && Self.canSwitchLive(from: savedPlan, to: data) {
+    if connected && !bridgeLost && Self.canSwitchLive(from: running ?? savedPlan, to: data) {
       onMutated()
       do {
-        try await switchPlan(data)
+        try await switchPlan(data, running: running)
         return
       } catch IOSAppError.bridgeLost {
         // The packet bridge died before or during the live switch; fall through to a full restart
@@ -417,14 +429,14 @@ final class IOSVPNController {
     try await connect(data, settings: settings, preserveOnDemandOnFailure: automatic && settings.retainsProtection)
   }
 
-  func switchPlan(_ data: Data) async throws {
+  func switchPlan(_ data: Data, running: Data? = nil) async throws {
     let id = UUID().uuidString
     let digest = Data(SHA256.hash(data: data))
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "switch", "operationID": id,
       "envelope": ["payload": data.base64EncodedString(), "digest": digest.base64EncodedString()]])
     let response: [String: Any]
     // The provider bounds a switch (TunnelPlan.switchSeconds) and then says whether the old core still runs.
-    do { response = try await message(request, timeout: AutomationPolicy.switchSeconds(plan: data, retained: savedPlan) + 5) }
+    do { response = try await message(request, timeout: AutomationPolicy.switchSeconds(plan: data, retained: running ?? savedPlan) + 5) }
     catch {
       if let session = manager?.connection as? NETunnelProviderSession,
          let cancel = try? JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "cancelSwitch", "operationID": id]) {

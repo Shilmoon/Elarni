@@ -1724,13 +1724,18 @@ final class TunnelMethodChannel {
   /// Whether the tunnel's saved plan, or the one its provider runs unsaved, has a provider's reserve group that
   /// names one of `deletedNodeIDs`.
   @MainActor
-  private func tunnelGroupHolds(_ deletedNodeIDs: Set<String>, store: SubscriptionStore) async -> Bool {
+  private func tunnelGroupHolds(_ deletedNodeIDs: Set<String>, store: SubscriptionStore) async throws -> Bool {
     let refs = Set(deletedNodeIDs.compactMap { try? store.outboundRef(nodeID: $0) })
-    guard let selected = try? await loadManager() else { return false }
-    let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    let saved: Data?
+    do {
+      let selected = try await loadManager()
+      saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    } catch RunnerTunnelError.notPrepared { saved = nil }
     return [saved, corePlanUnsaved].compactMap { $0 }.contains {
-      let failover = (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["failover"] as? [String: Any]
-      return (failover?["reserve"] as? [String])?.isEmpty == false && !refs.isDisjoint(with: failover?["servers"] as? [String] ?? [])
+      let plan = try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+      guard let group = plan?["failover"] as? [String: Any],
+            (group["reserve"] as? [String])?.isEmpty == false else { return false }
+      return refs.contains(plan?["secretRef"] as? String ?? "") || !refs.isDisjoint(with: group["servers"] as? [String] ?? [])
     }
   }
 
@@ -1753,7 +1758,7 @@ final class TunnelMethodChannel {
     let affected = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
     // No recovery round offers a provider's reserve group its plan again (its recovery is off): the tunnel takes
     // the plan without a hidden member with the hide, or the hide is undone.
-    let grouped = await tunnelGroupHolds(deletedIDs, store: store)
+    let grouped = try await tunnelGroupHolds(deletedIDs, store: store)
     let snapshot: [String: Any]
     if affected.isEmpty && !grouped {
       snapshot = try store.deleteNodes(ids: ids)

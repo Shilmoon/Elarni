@@ -871,7 +871,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
         return "unchanged"
       }
-      backendLock.withLock {
+      // A full refresh can change a second address as well as a missing one.
+      // Keep that fallback bound to the same lookup, including while stopping the old core.
+      func requireLookupPath() throws {
+        if let toldPath, !backendLock.withLock({ pathTracker.token() == toldPath }) {
+          throw NativeAdapterError.notRunning
+        }
+      }
+      try backendLock.withLock {
+        if let toldPath, pathTracker.token() != toldPath { throw NativeAdapterError.notRunning }
         switchCommitted = generation
         coreStops &+= 1
       }
@@ -883,6 +891,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       try requireActive(generation)
       // Keep installed routes when only the core changes. If settings differ,
       // replace them completely and restore even after a partially failed apply.
+      try requireLookupPath()
       if settingsChanged {
         let settings = try TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: candidate.addresses, keepDiscovery: protocolConfiguration.includeAllNetworks)
         settingsAttempted = true
@@ -895,8 +904,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         throw ProviderDebugFaults.Failure.injected
       }
 #endif
-      let startPath = backendLock.withLock { pathTracker.token() }
+      try requireLookupPath()
+      let startPath = toldPath ?? backendLock.withLock { pathTracker.token() }
       try await xray.start(candidate, attempt: attempt)
+      try requireLookupPath()
       noteCorePath(startPath)
       try requireActive(generation)
       backendLock.withLock {
@@ -931,7 +942,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             throw ProviderDebugFaults.Failure.injected
           }
 #endif
-          let restorePath = backendLock.withLock { pathTracker.token() }
+          let restorePath = toldPath ?? backendLock.withLock { pathTracker.token() }
           try await xray.start(oldCore, attempt: attempt)
           noteCorePath(restorePath)
           try requireActive(generation)

@@ -152,8 +152,25 @@ extension _HomeController on _ElarniHomeState {
           _ => null,
         },
       };
-      if (!_sameJson(shown(value), shown(_automation)))
-        _set(() => _automation = value);
+      if (!_sameJson(shown(value), shown(_automation))) {
+        _set(() {
+          final old = previous['core'], next = value['core'];
+          if (old is Map && next is Map &&
+              (old['activeNodeID'] != next['activeNodeID'] ||
+                  old['switches'] != next['switches'])) {
+            _healthRun++;
+            _health = 'unknown';
+            _healthAt = null;
+            for (final id in [old['activeNodeID'], next['activeNodeID']]) {
+              _pingResults.remove(id);
+              _pingUnavailable.remove(id);
+              _exitResults.remove(id);
+              _exitFailed.remove(id);
+            }
+          }
+          _automation = value;
+        });
+      }
       // A connect the window did not start (a saved connection, recovery)
       // failed on a local port; only this status says which one and why.
       // Recovery retries it, so the window says so when the port or why
@@ -198,7 +215,7 @@ extension _HomeController on _ElarniHomeState {
   }
 
   Future<void> _checkConnection() async {
-    final node = _selectedNode;
+    final node = _runningNode;
     if (_busy ||
         node == null ||
         !_stateAvailable ||
@@ -225,8 +242,8 @@ extension _HomeController on _ElarniHomeState {
       );
       if (mounted &&
           run == _healthRun &&
-          _selectedNode?.id == node.id &&
-          _selectedNode?.revision == node.revision &&
+          _runningNode?.id == node.id &&
+          _runningNode?.revision == node.revision &&
           _stateAvailable &&
           _state == TunnelState.connected) {
         _set(() {
@@ -726,6 +743,7 @@ extension _HomeController on _ElarniHomeState {
     final node = _findNode(nodeId);
     if (node == null) throw PlatformException(code: 'stale_probe');
     final protocol = _pingProtocol;
+    final path = _probePath;
     final result = await widget.tunnelControl.pingNode(
       nodeId,
       protocol: _pingProtocol,
@@ -736,7 +754,8 @@ extension _HomeController on _ElarniHomeState {
       expectedStatus: _expectedStatus,
       expectedBody: _pingExpectedBody.text,
     );
-    if (_findNode(nodeId)?.revision != node.revision ||
+    if (path != _probePath ||
+        _findNode(nodeId)?.revision != node.revision ||
         result.nodeId != nodeId ||
         (result.configurationRevision != null &&
             result.configurationRevision != node.revision))
@@ -974,6 +993,11 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
+  (Object?, Object?) get _probePath {
+    final core = _automation['core'];
+    return core is Map ? (core['activeNodeID'], core['switches']) : (null, null);
+  }
+
   /// Where a server reaches the internet, from Cloudflare's trace through it.
   Future<void> _checkExit(SubscriptionNode node) async {
     if (_busy || _exitPending.contains(node.id)) return;
@@ -982,6 +1006,7 @@ extension _HomeController on _ElarniHomeState {
       _exitResults.remove(node.id);
       _exitFailed.remove(node.id);
     });
+    final path = _probePath;
     try {
       final result = await widget.tunnelControl.pingNode(
         node.id,
@@ -993,7 +1018,7 @@ extension _HomeController on _ElarniHomeState {
         expectedStatus: 200,
         trace: true,
       );
-      if (!mounted) return;
+      if (!mounted || path != _probePath) return;
       _set(() {
         if (result.status == 'success' &&
             result.exitCountry != null &&
@@ -1012,7 +1037,7 @@ extension _HomeController on _ElarniHomeState {
         }
       });
     } on Object {
-      if (mounted) _set(() => _exitFailed.add(node.id));
+      if (mounted && path == _probePath) _set(() => _exitFailed.add(node.id));
     } finally {
       if (mounted) _set(() => _exitPending.remove(node.id));
     }
