@@ -2256,18 +2256,20 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   /// Opens [profile]'s editor as a view of the Routing page; Cancel and Save
-  /// go back to the view it was opened from.
+  /// go back to the view it was opened from. Without a profile it is New
+  /// profile: a draft with the defaults Android and iOS start from, which
+  /// Save adds as one more profile and Cancel leaves unsaved.
   Future<void> _editStructuredRouting(
-    RoutingProfile profile, {
+    RoutingProfile? profile, {
     int initialSection = 0,
   }) async {
     if (!await _leaveRoutingView() || !mounted) return;
     _set(() {
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
-        id: profile.id,
-        name: profile.name,
-        json: profile.json,
+        id: profile?.id,
+        name: profile?.name ?? l10n.newRoutingProfile,
+        json: profile?.json ?? jsonEncode(_newRoutingProfile),
         section: initialSection,
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,
@@ -2294,11 +2296,43 @@ extension _HomeEditors on _ElarniHomeState {
         const [],
     draft: editing.draft,
     serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
-    onSave: (content) => _runRouting(
-      () => widget.tunnelControl.updateRoutingProfile(editing.id, content),
-    ),
+    onSave: (content) => switch (editing.id) {
+      final id? => _runRouting(
+        () => widget.tunnelControl.updateRoutingProfile(id, content),
+      ),
+      null => _createRouting(content),
+    },
     onClose: (_) => _set(() => _closeRoutingEditor(editing)),
   );
+
+  /// What a new profile starts with, as on Android and iOS.
+  static const _newRoutingProfile = {
+    'Name': 'My routing',
+    'GlobalProxy': 'true',
+    'RouteOrder': 'block-direct-proxy',
+    'DomainStrategy': 'AsIs',
+    'RemoteDNSType': 'DoU',
+    'RemoteDNSIP': '1.1.1.1',
+    'DomesticDNSType': 'DoU',
+    'DomesticDNSIP': '1.1.1.1',
+    'UseChunkFiles': 'true',
+    'FakeDNS': 'false',
+  };
+
+  /// New profile's Save: one more profile, which the Routing page then shows
+  /// with Use for the subscription it shows; nothing is assigned.
+  Future<bool> _createRouting(String content) async {
+    String? created;
+    final saved = await _runRouting(() async {
+      final value = await widget.tunnelControl.createRoutingProfile(content);
+      created = value.createdId;
+      return value;
+    });
+    if (saved && mounted && created != null) {
+      _set(() => _viewedRoutingProfile = created);
+    }
+    return saved;
+  }
 
   /// Shows what the editor [editing] was opened from: a Routing view, or
   /// Settings with Routing as it was.

@@ -689,6 +689,7 @@ extension _ProxyCommands on DesktopProxy {
       'updateTunnelSettings',
       'updateInboundCredentials',
       'importRouting',
+      'createRoutingProfile',
       'updateRoutingProfile',
       'duplicateRoutingProfile',
       'deleteRoutingProfile',
@@ -873,7 +874,7 @@ extension _ProxyCommands on DesktopProxy {
         }
       }
 
-      String? duplicatedId;
+      String? duplicatedId, createdId;
       switch (method) {
         case 'importClientProfiles':
           final input = await _native('normalizeClientInput', {
@@ -1154,6 +1155,11 @@ extension _ProxyCommands on DesktopProxy {
                 ? args['id']! as String
                 : null,
           );
+        case 'createRoutingProfile':
+          createdId = candidate.importRouting(
+            await _importContent('text', args['content']),
+            asNew: true,
+          );
         case 'duplicateRoutingProfile':
           final old = candidate.route(args['id']! as String);
           final profile = {
@@ -1255,6 +1261,10 @@ extension _ProxyCommands on DesktopProxy {
           ...candidate.routingSnapshot(),
           'duplicatedId': duplicatedId,
         },
+        'createRoutingProfile' => {
+          ...candidate.routingSnapshot(),
+          'createdId': createdId,
+        },
         _ => candidate.routingSnapshot(),
       };
     }, isSubscriptionRefresh: () => refreshedSubscription, automatic: automatic);
@@ -1308,6 +1318,7 @@ extension _ProxyCommands on DesktopProxy {
       return {
         ..._catalog!.routingSnapshot(),
         if (result['duplicatedId'] case final String id) 'duplicatedId': id,
+        if (result['createdId'] case final String id) 'createdId': id,
       };
     }
     return result;

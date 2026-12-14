@@ -2349,6 +2349,51 @@ void main() {
     expect(catalog.addSource('https://provider.example:8443/feed'), isNotEmpty);
   });
 
+  test('New profile adds one more profile under a free name and assigns none', () {
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => switch (operation) {
+        'decodeRouting' => {
+          'import': {
+            'action': payload['content'] == 'off' ? 'off' : 'add',
+            'activate': payload['content'] == 'onadd',
+            'profile': {'Name': 'My routing'},
+          },
+        },
+        'mergeManagedRouting' => {'routeModel': <String, Object?>{}},
+        _ => throw StateError(operation),
+      },
+    );
+    final first = catalog.importRouting('new', asNew: true)!;
+    final second = catalog.importRouting('new', asNew: true)!;
+    expect(first, isNot(second));
+    expect([for (final route in catalog.routes) route['name']], [
+      'My routing',
+      'My routing 2',
+    ]);
+    expect(catalog.route(second)['profile'], {'Name': 'My routing 2'});
+    expect(catalog.data['assignments'] ?? const {}, isEmpty);
+    // An import of the same name still replaces the profile it names.
+    expect(catalog.importRouting('again'), first);
+    expect(catalog.routes, hasLength(2));
+    // New profile never turns routing off or assigns a profile.
+    for (final content in ['off', 'onadd']) {
+      expect(
+        () => catalog.importRouting(content, asNew: true),
+        throwsA(
+          isA<PlatformException>().having(
+            (error) => error.code,
+            'code',
+            'invalid_profile',
+          ),
+        ),
+        reason: content,
+      );
+    }
+    expect(catalog.routes, hasLength(2));
+  });
+
   // D-9c: a provider's support, account or banner page may route by
   // fragment; a feed link may not.
   test('display links may have a fragment, feed links may not', () {

@@ -434,6 +434,21 @@ struct SubscriptionChecks {
       _ = try routes.importContent(draft("third.example"), selectedSubscriptionID: nil)
       try expect(blocked() == ["My routing": ["third.example"], "My routing 2": ["second.example"]],
         "a repeated import no longer replaced its profile")
+      // New profile's save (createRoutingProfile) adds one more profile and names it; it assigns nothing and
+      // refuses a link that would turn routing off or assign its profile.
+      let made = try routes.create(draft("fourth.example"))
+      let listed = (routes.snapshot()["profiles"] as! [[String: Any]]).first { $0["id"] as? String == made }
+      try expect(listed?["name"] as? String == "My routing 3" && blocked()["My routing 3"] == ["fourth.example"],
+        "create did not add and return its own profile")
+      try expect((routes.snapshot()["assignments"] as? [String: String] ?? [:]).isEmpty, "a new profile was assigned")
+      let encoded = Data(draft("fifth.example").utf8).base64EncodedString()
+      for refused in ["happ://routing/off", "happ://routing/onadd/" + encoded] {
+        do {
+          _ = try routes.create(refused)
+          throw Failure(message: "create accepted \(refused)")
+        } catch RoutingStoreError.invalidImport {}
+      }
+      try expect((routes.snapshot()["profiles"] as! [[String: Any]]).count == 3, "a refused create stored a profile")
     }
 
     try check("assigned routing deletion persists detachment and supports rollback") {

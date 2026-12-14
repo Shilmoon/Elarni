@@ -112,6 +112,7 @@ your user. Nothing listens on the network.
 | `updateTunnelSettings` | Full settings object from `tunnelSettings`; use the `settings` shortcut for partial updates. |
 | `updateInboundCredentials` | `username`, `password` |
 | `importRouting` | `content` (routing text) |
+| `createRoutingProfile` | `content` (a routing profile); always adds one more local profile, under a free name when another has its name, and assigns none. Returns the routing snapshot with `createdId`. |
 | `updateRoutingProfile` | `id`, `content` (routing text) |
 | `duplicateRoutingProfile`, `deleteRoutingProfile`, `resetRoutingProfile` | `id` |
 | `setRoutingProfileEnabled` | `id`, `enabled` (boolean) |

@@ -481,6 +481,19 @@ final class TunnelMethodChannel {
                 throw RoutingStoreError.invalidImport
               }
               result(try await self.importRoutingContent(content))
+            case "createRoutingProfile":
+              let arguments = try Self.arguments(call)
+              guard let content = arguments["content"] as? String else {
+                throw RoutingStoreError.invalidImport
+              }
+              let store = try self.subscriptionStore()
+              var created = ""
+              var snapshot = try await self.performRoutingMutation(store) {
+                created = try store.routing.create(content)
+                return store.routing.snapshot()
+              }
+              snapshot["createdId"] = created
+              result(snapshot)
             case "updateRoutingProfile":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String,

@@ -224,6 +224,17 @@ final class RoutingStore {
     do { try save() } catch { catalog = previous; throw error }
   }
 
+  /// New profile's save: one more local profile, under a free name when another has its name. It never replaces or
+  /// assigns a profile, so a link that turns routing off or assigns its profile is refused. Returns the new ID.
+  func create(_ content: String) throws -> String {
+    let decoded = try RoutingDomainDecoder.decode(content)
+    guard decoded.action != "off", !decoded.activate else { throw RoutingStoreError.invalidImport }
+    let known = Set(catalog.profiles.map(\.id))
+    _ = try importContent(content, selectedSubscriptionID: nil, asNew: true)
+    guard let id = catalog.profiles.map(\.id).first(where: { !known.contains($0) }) else { throw RoutingStoreError.invalidImport }
+    return id
+  }
+
   func stageProvider(_ content: String, subscriptionID: String) throws -> Data {
     let previous = catalog
     defer { catalog = previous }

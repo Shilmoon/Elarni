@@ -3154,7 +3154,20 @@ extension _HomePages on _ElarniHomeState {
                   l10n.routingProfile,
                   style: TextStyle(color: scheme.onSurfaceVariant),
                 );
-                final picker = ElarniSelect<String>(
+                // Nothing to choose yet: New profile makes the first one.
+                final picker = _routing.profiles.isEmpty
+                    ? Align(
+                        alignment: AlignmentDirectional.centerEnd,
+                        child: OutlinedButton.icon(
+                          key: ValueKey('subscription-new-routing:${group.id}'),
+                          onPressed: _busy
+                              ? null
+                              : () => unawaited(_editStructuredRouting(null)),
+                          icon: const Icon(CupertinoIcons.add, size: 16),
+                          label: Text(l10n.newRoutingProfile),
+                        ),
+                      )
+                    : ElarniSelect<String>(
                   key: ValueKey('subscription-routing:${group.id}'),
                   value: _routing.assignments[group.id] ?? '',
                   isExpanded: true,

@@ -4733,7 +4733,7 @@ abstract class AppLocalizations {
   /// No description provided for @routingEmptyHelp.
   ///
   /// In en, this message translates to:
-  /// **'Use Import to add a routing file, link, or QR code.'**
+  /// **'Create one with New profile, or use Import to add a routing file, link, or QR code.'**
   String get routingEmptyHelp;
 
   /// No description provided for @noRoutingProfiles.
@@ -7777,6 +7777,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'This is not a valid link. Use the https:// or http:// address your provider gave you.'**
   String get invalidSubscriptionUrl;
+
+  /// No description provided for @newRoutingProfile.
+  ///
+  /// In en, this message translates to:
+  /// **'New profile'**
+  String get newRoutingProfile;
 }
 
 class _AppLocalizationsDelegate

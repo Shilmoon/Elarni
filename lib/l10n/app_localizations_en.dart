@@ -2837,7 +2837,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get routingEmptyHelp =>
-      'Use Import to add a routing file, link, or QR code.';
+      'Create one with New profile, or use Import to add a routing file, link, or QR code.';
 
   @override
   String get noRoutingProfiles => 'No routing profiles';
@@ -4816,4 +4816,7 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get invalidSubscriptionUrl =>
       'This is not a valid link. Use the https:// or http:// address your provider gave you.';
+
+  @override
+  String get newRoutingProfile => 'New profile';
 }

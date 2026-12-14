@@ -470,6 +470,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
             val enabled = catalog.routes.filter { it.optBoolean("enabled", true) }
             SettingsGroup(tr(R.string.routing_profiles), if (enabled.isEmpty()) tr(R.string.no_enabled_routing_profiles_enable_a) else "") {
                 enabled.forEach { route -> SettingsTile(route.string("name"), tr(R.string.edit_dns)) { navigate("routeDNS", route.string("id")) } }
+                // A new profile opens on its DNS, which it has before it is used.
+                if (enabled.isEmpty()) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { navigate("routeDNS", "") }
             }
         }
         if (section == "General") SettingsGroup(tr(R.string.android_integration)) {

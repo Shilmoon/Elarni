@@ -325,7 +325,8 @@ typedef PingFailure = ({DateTime at, bool unreachable});
 /// The profile a Routing editor view shows: as it opened, the tab it opened
 /// on, the page and Routing view it goes back to, and whether it has changes.
 typedef _RoutingEditing = ({
-  String id,
+  // Null for New profile's draft, which nothing is stored for until Save.
+  String? id,
   String name,
   String json,
   int section,
@@ -1064,6 +1065,7 @@ class _ElarniHomeState extends State<ElarniHome> {
           unawaited(_profileAction(profile, action)),
       onEditProfile: (profile, {section = 0}) =>
           unawaited(_editStructuredRouting(profile, initialSection: section)),
+      onNewProfile: () => unawaited(_editStructuredRouting(null)),
       onAssign: (id) {
         if (routedGroup case final group?) {
           final off = _routing.profiles.any(
@@ -1795,7 +1797,14 @@ class _ElarniHomeState extends State<ElarniHome> {
                   : () => _editStructuredRouting(profile, initialSection: 1),
             ),
           if (!_routing.profiles.any((profile) => profile.enabled))
-            ListTile(subtitle: Text(l10n.noEnabledRoutingProfiles)),
+            action(
+              title: Text(l10n.noEnabledRoutingProfiles),
+              label: l10n.newRoutingProfile,
+              // A new profile opens on its DNS, which it has before it is used.
+              onPressed: _busy
+                  ? null
+                  : () => _editStructuredRouting(null, initialSection: 1),
+            ),
         ],
         ElarniSwitchTile(
           title: ElarniHelpLabel(

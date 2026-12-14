@@ -260,6 +260,11 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<NodeSelectionResult> selectNode(String id);
   Future<RoutingSnapshot> routingProfiles();
   Future<RoutingSnapshot> importRouting(String content);
+
+  /// New profile: saves [content] as one more local profile, under a free
+  /// name when another has its name, and never replaces or assigns one.
+  /// [RoutingSnapshot.createdId] names it.
+  Future<RoutingSnapshot> createRoutingProfile(String content);
   Future<RoutingSnapshot> updateRoutingProfile(String id, String content);
   Future<RoutingSnapshot> duplicateRoutingProfile(String id);
   Future<RoutingSnapshot> deleteRoutingProfile(String id);
@@ -737,6 +742,18 @@ final class NativeTunnelControl implements TunnelControl {
     }
     return RoutingSnapshot.fromMap(
       await _mapResult('importRouting', <String, Object?>{'content': content}),
+    );
+  }
+
+  @override
+  Future<RoutingSnapshot> createRoutingProfile(String content) async {
+    if (content.isEmpty || content.length > 4 * 1024 * 1024) {
+      throw const FormatException('Routing input is invalid.');
+    }
+    return RoutingSnapshot.fromMap(
+      await _mapResult('createRoutingProfile', <String, Object?>{
+        'content': content,
+      }),
     );
   }
 
@@ -2096,6 +2113,7 @@ final class RoutingSnapshot {
     required this.profiles,
     required this.assignments,
     this.duplicatedId,
+    this.createdId,
   });
 
   factory RoutingSnapshot.fromMap(Map<String, Object?> value) =>
@@ -2111,12 +2129,15 @@ final class RoutingSnapshot {
           value['assignments'] as Map? ?? const <String, String>{},
         ),
         duplicatedId: value['duplicatedId'] as String?,
+        createdId: value['createdId'] as String?,
       );
 
   final List<RoutingProfile> profiles;
   final Map<String, String> assignments;
   // Returned by duplicateRoutingProfile so the page opens the exact copy.
   final String? duplicatedId;
+  // Returned by createRoutingProfile: the profile New profile saved.
+  final String? createdId;
 }
 
 final class RoutingProfile {

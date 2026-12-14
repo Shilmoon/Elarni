@@ -227,6 +227,7 @@ struct ConnectionEditor: View {
   // What the draft started from: a save sends only what was changed here, so a setting saved on another page since stays.
   @State private var base: IOSTunnelSettings
   @State private var editingDNS: RoutingProfile?
+  @State private var creatingDNS = false
   @State private var advancedRoutesOpen = false
   init(kind: Kind, initial: IOSTunnelSettings, inline: Bool = false) { self.kind = kind; self.inline = inline; _value = State(initialValue: initial); _base = State(initialValue: initial) }
   enum SwitchSavePlan: Equatable {
@@ -403,7 +404,11 @@ struct ConnectionEditor: View {
         if value.profileDNSMode == "routing" {
           Section("Routing profiles") {
             ForEach(model.routingProfiles.filter(\.enabled)) { profile in AppActionRow("Edit DNS: \(profile.name)", systemImage: "slider.horizontal.3") { editingDNS = profile } }
-            if !model.routingProfiles.contains(where: \.enabled) { Text("No enabled routing profiles. Enable a profile in Routing.").foregroundStyle(AppPalette.secondary) }
+            if !model.routingProfiles.contains(where: \.enabled) {
+              Text("No enabled routing profiles. Enable a profile in Routing.").foregroundStyle(AppPalette.secondary)
+              // A new profile opens on its DNS, which it has before it is used.
+              AppActionRow("New profile", systemImage: "plus") { creatingDNS = true }
+            }
           }
         }
       } else if kind == .routes {
@@ -465,6 +470,7 @@ struct ConnectionEditor: View {
       base.inboundCredentialRef = ref; base.inboundAuthEnabled = value.inboundAuthEnabled
     }
     .sheet(item: $editingDNS) { profile in NavigationStack { RoutingEditor(profile: profile, initialSection: "dns", inSheet: true) } }
+    .sheet(isPresented: $creatingDNS) { NavigationStack { RoutingEditor(profile: nil, initialSection: "dns", inSheet: true) } }
   }
 }
 
