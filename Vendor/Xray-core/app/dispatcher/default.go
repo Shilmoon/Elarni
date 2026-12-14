@@ -645,9 +645,21 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 			return
 		}
 	} else if d.router != nil {
-		if route, err := d.router.PickRoute(routingLink); err == nil {
+		var route routing.Route
+		var err error
+		if resolver, ok := d.router.(interface {
+			PickRouteHandler(routing.Context) (routing.Route, outbound.Handler, error)
+		}); ok {
+			route, handler, err = resolver.PickRouteHandler(routingLink)
+		} else {
+			route, err = d.router.PickRoute(routingLink)
+			if err == nil {
+				handler = d.ohm.GetHandler(route.GetOutboundTag())
+			}
+		}
+		if err == nil {
 			outTag := route.GetOutboundTag()
-			if h := d.ohm.GetHandler(outTag); h != nil {
+			if handler != nil {
 				isPickRoute = 2
 				ruleTag = route.GetRuleTag()
 				if route.GetRuleTag() == "" {
@@ -655,7 +667,6 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				} else {
 					errors.LogInfo(ctx, "Hit route rule: [", route.GetRuleTag(), "] so taking detour [", outTag, "] for [", destination, "]")
 				}
-				handler = h
 			} else {
 				errors.LogWarning(ctx, "non existing outTag: ", outTag)
 				common.Close(link.Writer)

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'connection_diagnostics.dart' show wintunFailure;
+import 'desktop_automation.dart';
 import 'platform_services.dart';
 
 import 'tunnel_channel.dart';
@@ -1730,6 +1731,13 @@ final class DesktopCatalog {
     // A feed of messages alone leaves the subscription without servers.
     if (profiles.isEmpty && notices.isEmpty)
       throw desktopError('unsupported_profile');
+    // The entry of the subscription's group while it still runs selected: one
+    // a hidden or deleted member, or the user's own recovery, ended leaves
+    // the selection to the usual rules.
+    final group = DesktopAutomation.providerGroup(this);
+    final previousAnchor = group?.subscription == id
+        ? group!.primary.first
+        : null;
     // Hidden servers match like the rest, and stay hidden while the provider lists them.
     final merged = mergeNodes(
       imported,
@@ -1743,10 +1751,7 @@ final class DesktopCatalog {
       },
       refused: refused,
       explicitImport: explicitImport,
-      previousAnchor: switch (current['reserve']) {
-        {'primary': [final String anchor, ...]} => anchor,
-        _ => null,
-      },
+      previousAnchor: previousAnchor,
     );
     final usage = catalogMap(provider['usage'] ?? const {});
     final providerNotices = {...?(provider['notices'] as List?)};

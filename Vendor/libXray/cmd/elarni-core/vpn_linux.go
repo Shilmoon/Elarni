@@ -52,7 +52,19 @@ type vpnRequest struct {
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
 	// The servers the core changes between by itself (failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+	// A reload's: the failover status's restoreToken its missing servers were looked up under.
+	RestoreToken string `json:"restoreToken,omitempty"`
 }
+
+// linuxWorkerStartWait bounds a worker's start, and linuxWorkerPolicyStartWait one with a reserve
+// policy, which also waits for the selector's first verdict (xray.FailoverVerdictBudget) after
+// the core's 30 s start; both stay below linuxStartWait, which the broker waits for the supervisor.
+const (
+	linuxWorkerStartWait       = 40 * time.Second
+	linuxWorkerPolicyStartWait = 100 * time.Second
+	linuxStartWait             = 110 * time.Second
+)
+
 type linuxCommand struct {
 	// start, stop and reload come from the broker; pause goes only from the supervisor to its
 	// worker, whose firewall keeper then stops, before the supervisor removes the firewall.
@@ -472,7 +484,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 	linuxBroker.Unlock()
 	// The last tunnel's selector went with it.
 	relayFailover(nil)
-	reply, err := child.request(linuxCommand{Action: "start", Request: request, assets: assets}, 110*time.Second)
+	reply, err := child.request(linuxCommand{Action: "start", Request: request, assets: assets}, linuxStartWait)
 	if err != nil {
 		// A supervisor that answered failed only this tunnel and waits for the next connect.
 		if reply.Error != "" && platformRunning() {
@@ -1013,8 +1025,12 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 				} else {
 					starting = true
 					started := make(chan error, 1)
+					wait := linuxWorkerStartWait
+					if command.Request.Failover != nil && len(command.Request.Failover.Reserve) != 0 {
+						wait = linuxWorkerPolicyStartWait
+					}
 					go func(child *linuxChild, command linuxCommand) {
-						_, err := child.request(command, 40*time.Second)
+						_, err := child.request(command, wait)
 						started <- err
 					}(worker, command)
 					select {
@@ -1068,7 +1084,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 // reloadLinuxTunnel gives the running tunnel the next configuration's routing. Everything else the
 // tunnel was started with must be the same: its network, routes and limits stay as they are.
 func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) error {
-	strip := func(request *vpnRequest) { request.Config, request.ReuseSession = "", false }
+	strip := func(request *vpnRequest) { request.Config, request.ReuseSession, request.RestoreToken = "", false, "" }
 	if next.Network != running.Network || !sameSession(running.Request, next.Request, strip) {
 		return xray.ErrRestartNeeded
 	}
@@ -1076,7 +1092,7 @@ func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) error {
 	if err != nil {
 		return err
 	}
-	if err := xray.ReloadRouting(string(config)); err != nil {
+	if err := xray.ReloadRoutingRestoring(string(config), next.Request.RestoreToken); err != nil {
 		return err
 	}
 	running.Request.Config = next.Request.Config
@@ -1174,9 +1190,23 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
-	// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's do. A
-	// provider's reserve policy that finds no server that works fails the start.
-	if !startFailover(command.Request.Failover) {
+	// Marked sockets follow the kernel's physical route without re-binding, but pooled
+	// connections must learn that it moved, was lost meanwhile, or that the system slept, and
+	// verify themselves. The observer starts before the selector: a reserve policy's start waits
+	// for a first verdict, which a change meanwhile must void (xray/failover.go).
+	// A link that comes or goes changes routes; while a subscription is down the links are read every second.
+	var routeChanges atomic.Uint64
+	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
+	path, stopPath, working := observeThenStart(func() (*pathEvents, func()) {
+		return startPathObserver(pathSource[[2]linuxRoute]{read: physical, scope: linuxPathScope,
+			subscriptions: linuxPathSubscriptions(func() { routeChanges.Add(1) }), suspended: linuxSuspended}, defaultPathTiming, internet.SocketPathChanged)
+	}, func() bool {
+		// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's
+		// do. A provider's reserve policy that finds no server that works fails the start.
+		return startFailover(command.Request.Failover)
+	})
+	defer stopPath()
+	if !working {
 		return 1
 	}
 	// With a per-app gate the connections opened before the tunnel that the mover leaves outside it
@@ -1199,15 +1229,6 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		linuxFlushResolved()
 	}
 	log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
-	// Marked sockets follow the kernel's physical route without re-binding, but pooled
-	// connections must learn that it moved, was lost meanwhile, or that the system slept, and
-	// verify themselves.
-	// A link that comes or goes changes routes; while a subscription is down the links are read every second.
-	var routeChanges atomic.Uint64
-	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
-	path, stopPath := startPathObserver(pathSource[[2]linuxRoute]{read: physical, scope: linuxPathScope,
-		subscriptions: linuxPathSubscriptions(func() { routeChanges.Add(1) }), suspended: linuxSuspended}, defaultPathTiming, internet.SocketPathChanged)
-	defer stopPath()
 	var linksSeen uint64
 	var linksRead time.Time
 	var linksUnread bool

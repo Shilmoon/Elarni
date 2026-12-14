@@ -552,11 +552,42 @@ func TestInvokeRestoreFailover(t *testing.T) {
 	if err := xray.StartFailover(*decodeSpec(t, spec)); err != nil {
 		t.Fatal(err)
 	}
+	if call("restoreFailover", restore) {
+		t.Fatal("a restore without the status's token")
+	}
+	status, _ := xray.ReadFailover()
+	restore["restoreToken"] = status.RestoreToken
 	if !call("restoreFailover", restore) {
 		t.Fatal("the missing server was not restored")
 	}
 	if call("restoreFailover", restore) {
 		t.Fatal("a server was restored twice")
+	}
+}
+
+// A reserve policy none of whose servers has an open outbound does not start the core.
+func TestInvokeRunWithNoOpenReserveServerFails(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+	const config = `{"outbounds":[{"tag":"a","protocol":"blackhole","settings":{}},{"tag":"r","protocol":"blackhole","settings":{}}],` +
+		`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],` +
+		`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`
+	spec := map[string]any{"balancer": "elarni-failover", "members": []string{"a", "r"}, "reserve": []string{"r"},
+		"missing": []string{"a", "r"}, "targets": []map[string]any{{"url": "https://probe.test/204", "expectedStatus": 204}},
+		"transfers": []map[string]string{{"url": "https://probe.test/big"}}}
+	body, err := json.Marshal(map[string]any{"apiVersion": 1, "method": "runXrayFromJson",
+		"payload": map[string]any{"configJSON": config, "failover": spec}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(Invoke(string(body))), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Success || response.Error != "connection_failed" || xray.GetXrayState() {
+		t.Fatalf("run answered %+v, running %v", response, xray.GetXrayState())
 	}
 }
 

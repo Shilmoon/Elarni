@@ -483,7 +483,9 @@ final class DesktopAutomation {
   /// to, or nothing to tell a server that answers by. [reserve] are a
   /// provider group's reserve servers and [group] its other members: the core
   /// is told the reserve's outbounds, and checks the pages strictly, only
-  /// while the compiler took every member; else the reserve is left out. A
+  /// while the group is [whole] (no member's name is blocked or unusable on
+  /// every network) and the compiler took every member; else the reserve is
+  /// left out, never an ordinary backup. A
   /// whole group keeps the members whose names had no address, the selected
   /// one too, as "missing": the core starts on another and asks for them
   /// again (docs/PROVIDERS.md).
@@ -496,6 +498,7 @@ final class DesktopAutomation {
     required List<CatalogMap> transfers,
     Set<String> reserve = const {},
     List<String> group = const [],
+    bool whole = true,
   }) {
     if (compiled is! Map) return null;
     final balancer = compiled['balancer'], members = compiled['members'];
@@ -527,6 +530,7 @@ final class DesktopAutomation {
     }
     final servers = taken.values.toSet();
     final strict =
+        whole &&
         reserve.isNotEmpty &&
         [selected, ...group, ...reserve].every(servers.contains) &&
         taken.keys.any(open.contains);

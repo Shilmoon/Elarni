@@ -153,3 +153,10 @@ func TestLocalProxyStartsTheFailoverItIsGiven(t *testing.T) {
 		t.Fatal("no line says the failover did not start")
 	}
 }
+
+// A reload whose restored servers were looked up for another path or selector tells the app so.
+func TestReloadCodeOfAStaleRestore(t *testing.T) {
+	if code := reloadCode(xray.ErrRestoreStale); code != "vpn_reload_stale" {
+		t.Fatalf("code %q", code)
+	}
+}

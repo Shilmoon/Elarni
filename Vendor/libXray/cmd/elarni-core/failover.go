@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/xtls/libxray/xray"
@@ -27,13 +28,17 @@ func relayFailover(status *xray.FailoverStatus) {
 
 // startFailover starts the selector in the core this process runs. One the core cannot take costs
 // the tunnel nothing but the failover: a line says why, and the app, which then gets no status,
-// changes servers as it did before. It reports false when a provider's reserve policy found no
-// server that works as it started (xray.FailoverStartWorks): the tunnel does not start on none.
+// changes servers as it did before. It reports false when a provider's reserve policy has no
+// server whose outbound is open (xray.ErrFailoverNoServer), or found none that works as it started
+// (xray.FailoverStartWorks): the tunnel does not start on none.
 func startFailover(spec *xray.FailoverSpec) bool {
 	if spec == nil {
 		return true
 	}
-	if err := xray.StartFailover(*spec); err != nil {
+	if err := xray.StartFailover(*spec); errors.Is(err, xray.ErrFailoverNoServer) {
+		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "No server of the reserve policy has an address."})
+		return false
+	} else if err != nil {
 		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 			Content: "The core does not change servers by itself: " + err.Error()})
 		return true

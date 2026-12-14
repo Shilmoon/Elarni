@@ -53,6 +53,19 @@ type reserveCore struct {
 
 func newReserveCore(t *testing.T, closed ...string) *reserveCore {
 	t.Helper()
+	return newReserveCoreOn(t, "", closed...)
+}
+
+// newReserveCoreOn is newReserveCore whose tunnel starts on server start, as one a core before it
+// had moved to; "" for the first one.
+func newReserveCoreOn(t *testing.T, start string, closed ...string) *reserveCore {
+	t.Helper()
+	return newReserveCoreAs(t, start, "blackhole", closed...)
+}
+
+// newReserveCoreAs is newReserveCoreOn whose closed outbounds have protocol, a name of Xray's blackhole.
+func newReserveCoreAs(t *testing.T, start, protocol string, closed ...string) *reserveCore {
+	t.Helper()
 	trusted, pool := reserveCertificate(t)
 	previous := failoverRoots
 	failoverRoots = pool
@@ -65,11 +78,11 @@ func newReserveCore(t *testing.T, closed ...string) *reserveCore {
 	}
 	outbound := func(tag string, server *failoverServer) any {
 		if slices.Contains(closed, tag) {
-			return map[string]any{"tag": tag, "protocol": "blackhole", "settings": map[string]any{}}
+			return map[string]any{"tag": tag, "protocol": protocol, "settings": map[string]any{}}
 		}
 		return map[string]any{"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": server.address}}
 	}
-	raw, err := json.Marshal(map[string]any{
+	config := map[string]any{
 		"log":    map[string]any{"loglevel": "none"},
 		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{"downlinkOnly": 0}}},
 		"inbounds": []any{map[string]any{"tag": "in", "listen": "127.0.0.1", "port": c.port, "protocol": "socks",
@@ -78,7 +91,11 @@ func newReserveCore(t *testing.T, closed ...string) *reserveCore {
 		"routing": map[string]any{"domainStrategy": "AsIs",
 			"rules":     []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
 			"balancers": []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}}},
-	})
+	}
+	if start != "" {
+		config["elarniRuleSets"] = map[string]any{"sets": []any{}, "start": map[string]any{"balancer": "elarni-failover", "member": start}}
+	}
+	raw, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,8 +112,14 @@ func (c *reserveCore) outbound(tag string) map[string]any {
 	return map[string]any{"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": c.servers[tag].address}}
 }
 
-// restore gives the core the outbounds of servers whose names have an address now.
+// restore gives the core the outbounds of servers whose names have an address now, under the
+// selector's restore token now.
 func (c *reserveCore) restore(tags ...string) error {
+	status, _ := ReadFailover()
+	return c.restoreWith(status.RestoreToken, tags...)
+}
+
+func (c *reserveCore) restoreWith(token string, tags ...string) error {
 	var outbounds []json.RawMessage
 	for _, tag := range tags {
 		raw, err := json.Marshal(c.outbound(tag))
@@ -105,7 +128,7 @@ func (c *reserveCore) restore(tags ...string) error {
 		}
 		outbounds = append(outbounds, raw)
 	}
-	return RestoreFailover(outbounds)
+	return RestoreFailover(token, outbounds)
 }
 
 // reserveTimings are the test timings with the way back from a reserve in milliseconds.
@@ -493,10 +516,12 @@ func TestReserveRestoreIsChecked(t *testing.T) {
 	if err := c.restore("b"); err == nil {
 		t.Fatal("a server that has its address was restored")
 	}
-	if err := RestoreFailover([]json.RawMessage{json.RawMessage(`{"tag":"x","protocol":"freedom"}`)}); err == nil {
+	now, _ := ReadFailover()
+	token := now.RestoreToken
+	if err := RestoreFailover(token, []json.RawMessage{json.RawMessage(`{"tag":"x","protocol":"freedom"}`)}); err == nil {
 		t.Fatal("an unknown outbound was restored")
 	}
-	if err := RestoreFailover([]json.RawMessage{json.RawMessage(`{"tag":"a","protocol":"nonsense"}`)}); err == nil {
+	if err := RestoreFailover(token, []json.RawMessage{json.RawMessage(`{"tag":"a","protocol":"nonsense"}`)}); err == nil {
 		t.Fatal("an outbound that does not build was restored")
 	}
 	if status, _ := ReadFailover(); memberStates(status)["a"] != "missing" {
@@ -511,7 +536,7 @@ func TestReserveRestoreIsChecked(t *testing.T) {
 // Missing servers belong to a whole policy: not without one, not every ordinary and reserve one,
 // and only servers the policy names.
 func TestReserveMissingSpecIsChecked(t *testing.T) {
-	newReserveCore(t, "a", "b", "r", "s")
+	newReserveCore(t, "r", "s")
 	for name, change := range map[string]func(*FailoverSpec){
 		"no policy":    func(spec *FailoverSpec) { spec.Reserve = nil; spec.Missing = []string{"a"} },
 		"all missing":  func(spec *FailoverSpec) { spec.Missing = []string{"a", "b", "r", "s"} },
@@ -553,27 +578,19 @@ func TestReservePendingStartDoesNotWork(t *testing.T) {
 // server's outbound open. An outbound opened that is no missing server's needs a restart.
 func TestReserveReloadRestoresAMissingServer(t *testing.T) {
 	c := newReserveCore(t, "a", "s")
-	c.startMissing(reserveTimings(), "a")
-	reopen := func(tag string) string {
-		var config map[string]any
-		if err := json.Unmarshal([]byte(c.raw), &config); err != nil {
-			t.Fatal(err)
-		}
-		for i, item := range config["outbounds"].([]any) {
-			if item.(map[string]any)["tag"] == tag {
-				config["outbounds"].([]any)[i] = c.outbound(tag)
-			}
-		}
-		raw, err := json.Marshal(config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(raw)
+	// s is no server of this policy.
+	spec := missingSpec("a")
+	spec.Members, spec.Reserve = []string{"a", "b", "r"}, []string{"r"}
+	if err := startFailover(spec, reserveTimings()); err != nil {
+		t.Fatal(err)
 	}
+	waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
+	reopen := func(tag string) string { return c.reconfigured(func(map[string]any) {}, tag) }
 	if err := ReloadRouting(reopen("s")); !errors.Is(err, ErrRestartNeeded) {
 		t.Fatalf("an outbound that no missing server has was opened: %v", err)
 	}
-	if err := ReloadRouting(reopen("a")); err != nil {
+	now, _ := ReadFailover()
+	if err := ReloadRoutingRestoring(reopen("a"), now.RestoreToken); err != nil {
 		t.Fatal(err)
 	}
 	status := waitFailover(t, "after the reload", func(status FailoverStatus) bool { return memberStates(status)["a"] != "missing" })
@@ -584,4 +601,25 @@ func TestReserveReloadRestoresAMissingServer(t *testing.T) {
 	if err := ReloadRouting(reopen("a")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// reconfigured is the configuration the core started with, with the outbounds of servers tags
+// open and then change made to it.
+func (c *reserveCore) reconfigured(change func(map[string]any), tags ...string) string {
+	c.t.Helper()
+	var config map[string]any
+	if err := json.Unmarshal([]byte(c.raw), &config); err != nil {
+		c.t.Fatal(err)
+	}
+	for i, item := range config["outbounds"].([]any) {
+		if tag := item.(map[string]any)["tag"].(string); slices.Contains(tags, tag) {
+			config["outbounds"].([]any)[i] = c.outbound(tag)
+		}
+	}
+	change(config)
+	raw, err := json.Marshal(config)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return string(raw)
 }

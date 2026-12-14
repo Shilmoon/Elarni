@@ -798,3 +798,26 @@ func TestPreStartGuardOrderingAndFailureLifecycle(t *testing.T) {
 		}
 	})
 }
+
+// A reload that restores missing servers carries the failover status's restoreToken to the
+// tunnel, which takes it as the same session.
+func TestReloadCarriesTheRestoreToken(t *testing.T) {
+	request := vpnRequest{Config: testVPNConfig, Failover: testFailoverSpec("a", "b"), RestoreToken: "token"}
+	next := request.handshake("reload")
+	if next.RestoreToken != "token" {
+		t.Fatalf("handshake %+v", next)
+	}
+	running := vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Config: testVPNConfig, Failover: testFailoverSpec("a", "b")}}
+	if err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: next}, "elarni-test"); errors.Is(err, xray.ErrRestartNeeded) {
+		t.Fatalf("the token made another session: %v", err)
+	}
+}
+
+// A start with a reserve policy has room for the core's start and the selector's first verdict,
+// and the app's 120 s still holds the whole start.
+func TestPolicyStartWaitHoldsTheVerdict(t *testing.T) {
+	if vpnPolicyStartWait < 30*time.Second+xray.FailoverVerdictBudget()+5*time.Second ||
+		vpnStartWriteWait+vpnPolicyStartWait >= 120*time.Second {
+		t.Fatalf("start wait %s, verdict budget %s", vpnPolicyStartWait, xray.FailoverVerdictBudget())
+	}
+}

@@ -172,9 +172,11 @@ type RunXrayFromJSONRequest struct {
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
 }
 
-// RestoreFailoverRequest is the outbounds of missing servers (xray.RestoreFailover).
+// RestoreFailoverRequest is the outbounds of missing servers (xray.RestoreFailover), under the
+// restoreToken of the failover status the host's lookups were made for.
 type RestoreFailoverRequest struct {
-	Outbounds []json.RawMessage `json:"outbounds"`
+	RestoreToken string            `json:"restoreToken"`
+	Outbounds    []json.RawMessage `json:"outbounds"`
 }
 
 // ReadFailoverResponse is the selector of the running core; Running is false without one.

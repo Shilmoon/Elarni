@@ -32,11 +32,20 @@ extension _ProxyCatalog on DesktopProxy {
     if (was.isEmpty && now.isEmpty) return false;
     // The pages, and which servers are a provider's reserve: a refresh that
     // only moves a server between the tiers changes the core's request too.
-    List<Object?> pages(DesktopCatalog catalog) => [
-      for (final target in catalogList(_coreConfig(catalog)['targets']))
-        target['url'],
-      ...?(_coreConfig(catalog)['reserveNodeIDs'] as List?),
-    ];
+    // So does one that gives a member of the group another config: unlike a
+    // user's backup, the group is the provider's, which a refresh updates.
+    List<Object?> pages(DesktopCatalog catalog) {
+      final config = _coreConfig(catalog);
+      final reserve = config['reserveNodeIDs'] as List?;
+      return [
+        for (final target in catalogList(config['targets'])) target['url'],
+        ...?reserve,
+        if (reserve != null)
+          for (final id in config['nodeIDs'] as List? ?? const [])
+            catalog.node(id as String)['configurationRevision'] ?? id,
+      ];
+    }
+
     if (jsonEncode(pages(before)) != jsonEncode(pages(candidate))) return true;
     if (jsonEncode(was) == jsonEncode(now)) return false;
     // The compiler takes the first eight of the backups whose tunnel can
@@ -116,6 +125,8 @@ extension _ProxyCatalog on DesktopProxy {
   Future<_Prepared> _prepareTunnel(
     DesktopCatalog catalog, {
     bool reload = false,
+    void Function(void Function())? stageAddresses,
+    bool automatic = false,
   }) {
     final layout = reload ? _coreLayout : null;
     return _prepare(
@@ -123,18 +134,24 @@ extension _ProxyCatalog on DesktopProxy {
       catalog.node(layout?.server ?? catalog.selected!),
       reload: reload,
       backups: layout?.backups ?? _coreBackups(catalog),
+      stageAddresses: stageAddresses,
+      automatic: automatic,
     );
   }
 
   // reload prepares a configuration for the running tunnel to take as it is:
   // with the login and the server addresses the tunnel started with, since
   // another login or address would differ from it in more than routing rules.
+  // [stageAddresses] defers cache publication until a live restore succeeds.
+  // [automatic] is a start no user asked for.
   Future<_Prepared> _prepare(
     DesktopCatalog catalog,
     CatalogMap node, {
     bool reload = false,
     List<String> backups = const [],
     int? manualProbe,
+    void Function(void Function())? stageAddresses,
+    bool automatic = false,
   }) async {
     if (catalog.settings.xrayTunEnabled &&
         !catalog.settings.inboundAuthEnabled) {
@@ -186,6 +203,25 @@ extension _ProxyCatalog on DesktopProxy {
     }
 
     final resolved = <String, Object?>{}, unavailable = <String>[];
+    // The servers with an endpoint that cannot have an address on any
+    // network: its name blocked by the hosts it is found under, those hosts
+    // unreadable, or its own addresses none the settings take. Only a lookup
+    // that failed may answer on the next try.
+    final structural = <String>{};
+    // A provider group's members and reserve (docs/PROVIDERS.md).
+    final group = _coreConfig(catalog);
+    final members = [
+      for (final id in group['nodeIDs'] as List? ?? const [])
+        if (id is String) id,
+    ];
+    final reserve = {...?(group['reserveNodeIDs'] as List?)?.cast<String>()};
+    // A start of a group that no user asked for keeps a kept kill switch for
+    // its entry's name too, as for a backup's: the group starts on another
+    // member and asks for the entry again.
+    final keepGuard = automatic && reserve.isNotEmpty && backups.isNotEmpty;
+    final names = stageAddresses == null
+        ? null
+        : <String, List<InternetAddress>>{};
     // A start begins anew: only what this tunnel resolved may be given to its
     // reloads, never an address an earlier tunnel had for the host.
     final addresses = <String, String>{if (reload) ..._tunnelAddresses};
@@ -208,8 +244,10 @@ extension _ProxyCatalog on DesktopProxy {
     Future<void> resolve(CatalogMap endpoint) async {
       final owner = backup(endpoint), optional = owner != null;
       final path = endpoint['addressPath']! as String;
+      final server = owner ?? node['id']! as String;
       if (failedMappings.contains(path)) {
         unavailable.add(path);
+        structural.add(server);
         return;
       }
       // The endpoint as a whole, not only its host: its own address hints
@@ -228,8 +266,9 @@ extension _ProxyCatalog on DesktopProxy {
                 optional ? catalog.node(owner) : node,
               ),
               mapping: mappings[path],
-              optional: optional,
+              optional: optional || keepGuard,
               manualProbe: manualProbe,
+              names: names,
             )).first.address;
       } on Object catch (error) {
         // A declined clear of a crashed helper's kill switch is its own error.
@@ -240,6 +279,17 @@ extension _ProxyCatalog on DesktopProxy {
         if (manualProbe != null && _manualProbeGeneration != manualProbe)
           rethrow;
         unavailable.add(path);
+        final mapping = mappings[path];
+        if (mapping?['blocked'] == true ||
+            (mapping?['addresses'] as List? ??
+                    endpoint['addresses'] as List? ??
+                    const [])
+                .isNotEmpty ||
+            InternetAddress.tryParse(
+                  mapping?['alias'] as String? ?? endpoint['host']! as String,
+                ) !=
+                null)
+          structural.add(server);
       }
     }
 
@@ -257,6 +307,15 @@ extension _ProxyCatalog on DesktopProxy {
     } finally {
       await beside;
     }
+    // A provider group whose member cannot have an address is no group: its
+    // entry runs as any server does, and no reserve takes the traffic.
+    final whole = !members.any(structural.contains);
+    // A provider group's balancer stays while its first server's name has no
+    // address: the core starts on another member.
+    final kept = DesktopAutomation.preparedFailover(
+      compiled.failover,
+      whole ? reserve : const {},
+    );
     final CatalogMap prepared;
     try {
       prepared = await _domainOffCall('prepareConfig', {
@@ -268,11 +327,7 @@ extension _ProxyCatalog on DesktopProxy {
           for (final endpoint in physical)
             if (mappings.containsKey(endpoint['addressPath'])) endpoint['host'],
         }.toList(),
-        // A provider group's balancer stays while its first server's name
-        // has no address: the core starts on another member.
-        'failover': ?DesktopAutomation.preparedFailover(compiled.failover, {
-          ...?(_coreConfig(catalog)['reserveNodeIDs'] as List?)?.cast<String>(),
-        }),
+        'failover': ?kept,
       });
     } on PlatformException catch (error) {
       // Without the servers that did not resolve, nothing is left to connect
@@ -284,39 +339,59 @@ extension _ProxyCatalog on DesktopProxy {
     // resolve: that app has no network, the others connect as before.
     if (perAppOnlyEndpoint(config, unavailable))
       _listener?.call('per_app_target_unresolved');
-    if (catalog.settings.xrayTunEnabled) {
-      _tunnelAddresses = addresses;
-      _tunnelNames = {
-        for (final endpoint in physical)
-          if (mappings[endpoint['addressPath']]?['alias'] as String? ??
-                  endpoint['host']! as String
-              case final name)
-            if (_hostAddresses[name] case final found?)
-              name: [for (final address in found) address.address],
-      };
+    final plan = backups.isEmpty
+        ? null
+        : DesktopAutomation.corePlan(
+            prepared: catalogMap(prepared['config']),
+            compiled: compiled.failover,
+            selected: node['id']! as String,
+            backups: backups,
+            targets: catalogList(group['targets']),
+            transfers: _transferTargets,
+            reserve: reserve,
+            whole: whole,
+            group: [
+              for (final id in members)
+                if (id != node['id']) id,
+            ],
+          );
+    // The balancer kept for a group's selector leads nowhere without one
+    // while the entry is closed.
+    if (kept != null && plan?.spec['reserve'] == null) {
+      final anchor = (kept['members'] as List).firstOrNull;
+      final outbounds = catalogList(catalogMap(prepared['config'])['outbounds']);
+      if (anchor == null || !outbounds.any((outbound) =>
+          outbound['tag'] == anchor &&
+          !const {'blackhole', 'block'}.contains(
+            (outbound['protocol'] as String?)?.toLowerCase(),
+          ))) {
+        throw desktopError('connection_failed');
+      }
+    }
+    void publishAddresses() {
+      if (names != null) _hostAddresses.addAll(names);
+      if (catalog.settings.xrayTunEnabled) {
+        _tunnelAddresses = addresses;
+        _tunnelNames = {
+          for (final endpoint in physical)
+            if (mappings[endpoint['addressPath']]?['alias'] as String? ??
+                    endpoint['host']! as String
+                case final name)
+              if (_hostAddresses[name] case final found?)
+                name: [for (final address in found) address.address],
+        };
+      }
+    }
+    if (stageAddresses == null) {
+      publishAddresses();
+    } else {
+      stageAddresses(publishAddresses);
     }
     return (
       config: jsonEncode(prepared['config']),
       server: node['id']! as String,
       backups: backups,
-      failover: backups.isEmpty
-          ? null
-          : DesktopAutomation.corePlan(
-              prepared: catalogMap(prepared['config']),
-              compiled: compiled.failover,
-              selected: node['id']! as String,
-              backups: backups,
-              targets: catalogList(_coreConfig(catalog)['targets']),
-              transfers: _transferTargets,
-              reserve: {
-                ...?(_coreConfig(catalog)['reserveNodeIDs'] as List?)
-                    ?.cast<String>(),
-              },
-              group: [
-                for (final id in _coreConfig(catalog)['nodeIDs'] as List? ?? [])
-                  if (id is String && id != node['id']) id,
-              ],
-            ),
+      failover: plan,
     );
   }
 
@@ -755,7 +830,7 @@ extension _ProxyCatalog on DesktopProxy {
             }
             _Prepared? prepared;
             if (candidate.selected != null) {
-              prepared = await _prepareTunnel(candidate);
+              prepared = await _prepareTunnel(candidate, automatic: automatic);
               final validation = await _native('validateConfig', {
                 'configJSON': prepared.config,
                 ...DesktopProxy._runtimeAssets(candidate),
@@ -766,7 +841,7 @@ extension _ProxyCatalog on DesktopProxy {
             }
             if (!tunnel) await stop();
             if (candidate.selected != null)
-              await _start(candidate, generation, prepared: prepared);
+              await _start(candidate, generation, prepared: prepared, automatic: automatic);
             else {
               _state = 'disconnected';
             }
@@ -834,7 +909,7 @@ extension _ProxyCatalog on DesktopProxy {
               wasConnected &&
               generation == _generation &&
               !_disposed)
-            await _start(before, generation);
+            await _start(before, generation, automatic: automatic);
           if (runtimeChanged &&
               !wasConnected &&
               generation == _generation &&
