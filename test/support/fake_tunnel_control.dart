@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:elarni/routing_explain.dart' show DirectSource;
 import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/update_check.dart' show UpdateAsset;
 
@@ -101,6 +102,9 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     checkedRules.add(rules);
     return ruleChecks;
   }
+
+  @override
+  Future<List<DirectSource>?> directSources() async => null;
 
   @override
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id) async {

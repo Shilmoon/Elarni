@@ -252,6 +252,31 @@ struct RoutingEntriesData: Decodable, Equatable, Sendable {
   var examples: [String]?
 }
 
+/// Where the selected server's traffic goes Direct (`directSources`, native/elarni-domain/src/direct_sources.rs).
+struct DirectSource: Equatable, Sendable {
+  enum ID: String, Sendable { case rules, defaultRoute, dns, perApp, profileOwn }
+  enum Certainty: String, Decodable, Sendable { case certain, possible }
+  let id: ID
+  let certainty: Certainty
+}
+
+/// `directSources`, in the domain's order (empty: nothing goes Direct). Another schema or an unknown certainty fails
+/// it, so the answer is not known; a source this version does not know is left out.
+struct DirectSourcesData: Decodable, Sendable {
+  let sources: [DirectSource]
+  private struct Item: Decodable { let id: String; let certainty: DirectSource.Certainty }
+  private enum Keys: CodingKey { case schemaVersion, sources }
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: Keys.self)
+    guard try container.decode(Int.self, forKey: .schemaVersion) == 1 else {
+      throw DecodingError.dataCorruptedError(forKey: .schemaVersion, in: container, debugDescription: "unsupported schemaVersion")
+    }
+    sources = try container.decode([Item].self, forKey: .sources).compactMap { item in
+      DirectSource.ID(rawValue: item.id).map { DirectSource(id: $0, certainty: item.certainty) }
+    }
+  }
+}
+
 /// The full original geofiles of a profile; either may be missing, and its lists are then unread.
 struct RoutingFiles: Hashable, Sendable {
   var sites: String?
@@ -365,6 +390,11 @@ enum RoutingExplain {
   static func overview(profile: String, files: RoutingFiles, serverCarriesUdp: Bool) async throws -> RoutingOverviewData {
     try await perform("routingOverview", ["profile": profile, "files": files.payload, "serverCarriesUdp": serverCarriesUdp],
       as: RoutingOverviewData.self)
+  }
+
+  /// `directSources` of a compile payload with its `files`; fails when the domain refuses the compile.
+  static func directSources(_ payload: [String: Any]) async throws -> DirectSourcesData {
+    try await perform("directSources", payload, as: DirectSourcesData.self)
   }
 
   static func lists(files: RoutingFiles) async throws -> RoutingListsData {

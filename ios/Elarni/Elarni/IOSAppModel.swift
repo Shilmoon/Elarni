@@ -1439,6 +1439,18 @@ final class IOSAppModel {
 
   func compile(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
                        probe: Bool = false, settings: IOSTunnelSettings? = nil) throws -> [String: Any] {
+    let request = try compilePayload(config, routes: routes, preference: preference, port: port, probe: probe, settings: settings)
+    let result = try RoutingDomainDecoder.request(request.operation, payload: request.payload)
+    guard let json = result["configUtf8"] as? String,
+          let compiled = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { throw IOSAppError.nativeFailure }
+    let rules = (compiled["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+    guard !rules.contains(where: { ($0["process"] as? [String])?.isEmpty == false }) else { throw IOSAppError.unsupportedProcessRouting }
+    return compiled
+  }
+
+  /// The compile operation and payload `compile` sends; `directSources` takes the same payload.
+  func compilePayload(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
+                      probe: Bool = false, settings: IOSTunnelSettings? = nil) throws -> (operation: String, payload: [String: Any]) {
     let effectiveSettings = settings ?? self.settings
     let profile = config["outbounds"] != nil
     var runtime = effectiveSettings.compilerRuntime
@@ -1450,13 +1462,29 @@ final class IOSAppModel {
     if let routes { payload["routes"] = routes }
     else if !profile { payload["routes"] = ["rules": [], "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"] }
     if profile, let effective { payload["preferredIp"] = effective }
-    let result = try RoutingDomainDecoder.request(profile ? "compileProfile" : "compileOutbound", payload: payload)
-    guard let json = result["configUtf8"] as? String,
-          let compiled = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { throw IOSAppError.nativeFailure }
-    let rules = (compiled["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-    guard !rules.contains(where: { ($0["process"] as? [String])?.isEmpty == false }) else { throw IOSAppError.unsupportedProcessRouting }
-    return compiled
+    return (profile ? "compileProfile" : "compileOutbound", payload)
   }
+
+  /// What the selected server sends Direct under the saved settings (or `settings`) and the routing of its
+  /// subscription, as the domain's `directSources` tells it; nil when that is not known. Nothing is downloaded: a
+  /// list not on disk is `possible`. The last answer is kept by the request's digest; nil is not kept.
+  func directSources(settings: IOSTunnelSettings? = nil) async -> [DirectSource]? {
+    guard let nodeID = selectedID, let store = try? catalog(), let source = try? store.subscriptionID(nodeID: nodeID),
+          var payload = try? compilePayload(store.outbound(nodeID: nodeID), routes: store.routing.previewRoutes(subscriptionID: source),
+            preference: store.ipPreference(nodeID: nodeID), port: (settings ?? self.settings).socksPort, settings: settings).payload
+    else { return nil }
+    payload["files"] = store.routing.geoFiles(subscriptionID: source)
+    guard let body = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return nil }
+    let key = Data(SHA256.hash(data: body))
+    if let kept = directSourcesAnswer, kept.key == key { return kept.sources }
+    directSourcesRequests += 1
+    guard let answer = try? await RoutingExplain.directSources(payload) else { return nil }
+    directSourcesAnswer = (key, answer.sources)
+    return answer.sources
+  }
+  @ObservationIgnored private var directSourcesAnswer: (key: Data, sources: [DirectSource])?
+  /// Requests that reached the domain, for tests.
+  @ObservationIgnored private(set) var directSourcesRequests = 0
 
   /// The joined Wi-Fi network's name, or nil without one. iOS tells it to an app that holds the Access Wi-Fi Information
   /// entitlement and has a VPN configuration installed, which is Elarni once it has connected.
