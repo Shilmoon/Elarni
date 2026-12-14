@@ -520,7 +520,7 @@ struct HomeView: View {
           }
           if model.busy { ProgressView().accessibilityLabel("Operation in progress") }
           // As on Android: stops tests and downloads, never the connection.
-          if model.busy && model.vpn.connected { Button("Cancel") { model.cancelOperations() }.buttonStyle(.plain).frame(minHeight: 44) }
+          if model.busy && model.vpn.connected { Button("Cancel") { model.cancelOperations() }.buttonStyle(.plain).foregroundStyle(appTint(model.preferences.accent)).frame(minHeight: 44) }
         }.frame(maxWidth: .infinity)
           .listRowBackground(Color.clear)
     }
@@ -558,7 +558,7 @@ struct HomeView: View {
               Image(systemName: "waveform.path.ecg").frame(width: 44, height: 44)
             }.buttonStyle(.plain).accessibilityLabel("Test visible servers").disabled(model.busy || shown.isEmpty)
           }.accessibilityElement(children: .contain).accessibilityLabel("Servers")
-          if !model.testingIDs.isEmpty { Button("Cancel tests", role: .cancel) { model.cancelTests() }.buttonStyle(.plain).frame(minHeight: 44) }
+          if !model.testingIDs.isEmpty { Button("Cancel tests", role: .cancel) { model.cancelTests() }.buttonStyle(.plain).foregroundStyle(appTint(model.preferences.accent)).frame(minHeight: 44) }
           if let last = lastSuccessful, last.id != model.selectedID {
             Button("Use last successful server") { model.launch { try await model.select(last) } }
               .buttonStyle(.plain).foregroundStyle(appTint(model.preferences.accent)).frame(minHeight: 44)

@@ -480,6 +480,15 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(viewing.waitForExistence(timeout: 5), "the strip does not say the subscription runs another profile")
     app.buttons["routing.use"].tap()
     XCTAssertTrue(viewing.waitForNonExistence(timeout: 10))
+    // The bar's icons draw in Import's color, not the accent.
+    let refresh = app.buttons["routing.refresh"]
+    expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: refresh)
+    waitForExpectations(timeout: 10)
+    let screen = app.screenshot().image
+    let ink = [app.buttons["import"], refresh, app.buttons["routing.actions"]].map { darkestPixel(in: $0.frame, of: screen) }
+    for color in ink.dropFirst() {
+      XCTAssertLessThan(zip(color, ink[0]).map { abs($0 - $1) }.max() ?? 0, 6, "toolbar ink differs: \(ink)")
+    }
     let network = element("routing.step.network"), rules = element("routing.step.rules"), other = element("routing.step.other")
     XCTAssertTrue(element("routing.chip.domain:ru").waitForExistence(timeout: 10), "the rules show no chips")
     // Steps in order, then DNS.
@@ -1443,4 +1452,23 @@ private extension XCTestCase {
     field.typeText(text)
     XCTAssertEqual(field.value as? String, text)
   }
+}
+
+/// The darkest pixel inside `frame` (points) of a screenshot as 0-255 RGB: an icon's or label's ink on a light bar.
+func darkestPixel(in frame: CGRect, of image: UIImage) -> [Int] {
+  guard let source = image.cgImage else { return [255, 255, 255] }
+  let scale = CGFloat(source.width) / image.size.width
+  let rect = CGRect(x: frame.minX * scale, y: frame.minY * scale, width: frame.width * scale, height: frame.height * scale).integral
+  guard let crop = source.cropping(to: rect),
+        let context = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8, bytesPerRow: crop.width * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+  else { return [255, 255, 255] }
+  context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+  guard let data = context.data?.assumingMemoryBound(to: UInt8.self) else { return [255, 255, 255] }
+  var best = [255, 255, 255]
+  for index in stride(from: 0, to: crop.width * crop.height * 4, by: 4) {
+    let pixel = [Int(data[index]), Int(data[index + 1]), Int(data[index + 2])]
+    if pixel.reduce(0, +) < best.reduce(0, +) { best = pixel }
+  }
+  return best
 }

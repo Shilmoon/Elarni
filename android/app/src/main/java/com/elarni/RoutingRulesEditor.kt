@@ -142,7 +142,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 if (title != null) Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 if (hint != null) Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (help != null) IconButton({ helpOpen = !helpOpen }) { RouteIcon("info", tr(R.string.help_for, title.orEmpty()), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) }
+            if (help != null) IconButton({ helpOpen = !helpOpen }, colors = actionIconColors()) { RouteIcon("info", tr(R.string.help_for, title.orEmpty()), iconSize = 20.dp) }
             trailing?.invoke()
         }
         if (help != null && helpOpen) Subtle(help)
@@ -163,7 +163,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 }
                 Switch(checked, null, enabled = enabled, colors = accentSwitchColors())
             }
-            if (help != null) IconButton({ helpOpen = !helpOpen }) { RouteIcon("info", tr(R.string.help_for, title), MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) }
+            if (help != null) IconButton({ helpOpen = !helpOpen }, colors = actionIconColors()) { RouteIcon("info", tr(R.string.help_for, title), iconSize = 20.dp) }
         }
         if (help != null && helpOpen) Subtle(help)
     }
@@ -441,7 +441,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                     Text(if (rules.isEmpty()) tr(R.string.routing_no_rules) else trPlural(R.plurals.profile_rule_count, rules.size, rules.size), Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Box {
-                        IconButton({ menu = true }, Modifier.testTag("routing-editor-menu:${action.name.lowercase()}"), enabled = !busy) { RouteIcon("more", tr(R.string.actions_for, actionName(action))) }
+                        IconButton({ menu = true }, Modifier.testTag("routing-editor-menu:${action.name.lowercase()}"), enabled = !busy, colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, actionName(action))) }
                         AppMenu(menu, { menu = false }) {
                             DropdownMenuItem({ Text(tr(R.string.move_group_up)) }, { menu = false; update(draft.shift(action, -1)) }, enabled = order.first() != action)
                             DropdownMenuItem({ Text(tr(R.string.move_group_down)) }, { menu = false; update(draft.shift(action, 1)) }, enabled = order.last() != action)
@@ -464,7 +464,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                         "routing-editor-more:${action.name.lowercase()}") { showAll = showAll + action.name }
                 }
                 TextButton({ add(action) }, Modifier.testTag("routing-editor-add:${action.name.lowercase()}"), enabled = !busy) {
-                    RouteIcon("add", color = MaterialTheme.colorScheme.primary, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_rule))
+                    RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_rule))
                 }
             }
         }
@@ -508,7 +508,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         TextField(query, { query = it }, Modifier.fillMaxWidth().testTag("routing-editor-check"), singleLine = true,
             placeholder = { Text(tr(R.string.check_a_site), maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }) { RouteIcon("close", tr(R.string.clear_check), scheme.onSurfaceVariant, 20.dp) } }},
+            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ query = "" }, colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_check), iconSize = 20.dp) } }},
             shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Search, autoCorrectEnabled = false),
             colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
                 focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
@@ -734,8 +734,8 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                             val view = labels["sites" to site]
                             InputChip(true, { update(draft.dnsSites(sites - site)) }, { Text(view?.let(::ruleName) ?: site, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 Modifier.testTag("routing-dns-site:$site"), enabled = !busy,
-                                trailingIcon = { RouteIcon("close", tr(R.string.remove_name, view?.let { ruleLabelText(it.label) } ?: site), scheme.onSurfaceVariant, 16.dp) },
-                                colors = InputChipDefaults.inputChipColors(selectedContainerColor = scheme.surfaceContainerHigh))
+                                trailingIcon = { RouteIcon("close", tr(R.string.remove_name, view?.let { ruleLabelText(it.label) } ?: site), iconSize = 16.dp) },
+                                colors = InputChipDefaults.inputChipColors(selectedContainerColor = scheme.surfaceContainerHigh, selectedTrailingIconColor = scheme.onSurfaceVariant))
                         }
                     }
                     fun addSites() {
@@ -762,13 +762,13 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                         OutlinedTextField(address, { row(host to it) }, Modifier.fillMaxWidth().testTag("routing-host-address:$index"), label = { Text(tr(R.string.ipv4_or_ipv6_address)) }, singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
                     }
-                    IconButton({ update(draft.hosts(draft.hosts.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-host-remove:$index"), enabled = !busy) {
-                        RouteIcon("close", tr(R.string.remove_host), scheme.onSurfaceVariant, 18.dp)
+                    IconButton({ update(draft.hosts(draft.hosts.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-host-remove:$index"), enabled = !busy, colors = actionIconColors()) {
+                        RouteIcon("close", tr(R.string.remove_host), iconSize = 18.dp)
                     }
                 }
             }
             TextButton({ update(draft.hosts(draft.hosts + ("" to ""))) }, Modifier.testTag("routing-host-add"), enabled = !busy) {
-                RouteIcon("add", color = scheme.primary, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_dns_host))
+                RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_dns_host))
             }
         }
         EditorSection {
@@ -823,14 +823,14 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(if (url.isEmpty()) tr(R.string.routing_downloaded_list) else listName(url), Modifier.weight(1f),
                             style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        IconButton({ update(draft.shiftSource(index, -1)) }, Modifier.testTag("routing-source-up:$index"), enabled = canUp) {
-                            RouteIcon("collapse", tr(R.string.move_group_up), scheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else Palette.DISABLED_OPACITY), 18.dp)
+                        IconButton({ update(draft.shiftSource(index, -1)) }, Modifier.testTag("routing-source-up:$index"), enabled = canUp, colors = actionIconColors()) {
+                            RouteIcon("collapse", tr(R.string.move_group_up), iconSize = 18.dp)
                         }
-                        IconButton({ update(draft.shiftSource(index, 1)) }, Modifier.testTag("routing-source-down:$index"), enabled = canDown) {
-                            RouteIcon("expand", tr(R.string.move_group_down), scheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else Palette.DISABLED_OPACITY), 18.dp)
+                        IconButton({ update(draft.shiftSource(index, 1)) }, Modifier.testTag("routing-source-down:$index"), enabled = canDown, colors = actionIconColors()) {
+                            RouteIcon("expand", tr(R.string.move_group_down), iconSize = 18.dp)
                         }
-                        IconButton({ update(draft.sources(sources.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-source-remove:$index"), enabled = !busy) {
-                            RouteIcon("close", tr(R.string.remove_list), scheme.onSurfaceVariant, 18.dp)
+                        IconButton({ update(draft.sources(sources.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-source-remove:$index"), enabled = !busy, colors = actionIconColors()) {
+                            RouteIcon("close", tr(R.string.remove_list), iconSize = 18.dp)
                         }
                     }
                     EditorField(tr(R.string.list_url), source.string("url"), "routing-source-url:$index") { change("url", it) }
@@ -842,7 +842,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 }
             }
             TextButton({ draft.addSource("", "block")?.let(update) }, Modifier.testTag("routing-source-add"), enabled = !busy && sources.size < RoutingDraft.MAX_SOURCES) {
-                RouteIcon("add", color = scheme.primary, iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_list))
+                RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_list))
             }
         }
     }

@@ -988,7 +988,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                         _hosts.remove(row);
                         _removed.addAll([row.host, row.address]);
                       }),
-                      icon: Icon(CupertinoIcons.xmark, color: scheme.outline),
+                      icon: const Icon(CupertinoIcons.xmark),
                     ),
                   ],
                 ),
@@ -1198,10 +1198,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                             _sources.remove(row);
                             _removed.add(row.url);
                           }),
-                          icon: Icon(
-                            CupertinoIcons.xmark,
-                            color: Theme.of(context).colorScheme.outline,
-                          ),
+                          icon: const Icon(CupertinoIcons.xmark),
                         ),
                       ],
                     ),

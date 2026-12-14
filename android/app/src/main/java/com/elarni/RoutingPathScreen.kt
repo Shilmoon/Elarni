@@ -262,18 +262,18 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
     val shown = state.shown
     if (shown == null) {
-        if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
-            RouteIcon("add", color = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
-        } else IconButton({ navigate("route", "") }, enabled = !busy) {
-            RouteIcon("add", tr(R.string.new_profile), MaterialTheme.colorScheme.primary)
+        if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp), colors = actionTextColors()) {
+            RouteIcon("add"); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
+        } else IconButton({ navigate("route", "") }, enabled = !busy, colors = actionIconColors()) {
+            RouteIcon("add", tr(R.string.new_profile))
         }
         return
     }
     val id = shown.string("id")
     var open by remember { mutableStateOf(false) }
-    IconButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy) { RouteIcon("refresh", tr(R.string.refresh_routing_data), MaterialTheme.colorScheme.primary) }
+    IconButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("refresh", tr(R.string.refresh_routing_data)) }
     Box {
-        IconButton({ open = true }, Modifier.testTag("routing-actions")) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
+        IconButton({ open = true }, Modifier.testTag("routing-actions"), colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
         AppMenu(open, { open = false }) {
             @Composable fun Item(label: String, color: Color = Color.Unspecified, action: () -> Unit) =
                 DropdownMenuItem({ Text(label, color = if (busy) Color.Unspecified else color) }, { open = false; action() }, enabled = !busy)
@@ -552,7 +552,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         TextField(query, change, Modifier.fillMaxWidth().testTag("routing-check").semantics { contentDescription = hint }, singleLine = true,
             placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
-            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ change("") }, Modifier.testTag("routing-check-clear")) { RouteIcon("close", tr(R.string.clear_check), scheme.onSurfaceVariant, 20.dp) } }},
+            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ change("") }, Modifier.testTag("routing-check-clear"), colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_check), iconSize = 20.dp) } }},
             shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
                 focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
@@ -710,7 +710,7 @@ private fun problemOf(route: JSONObject) = when {
             }
         }
         TextButton(create, Modifier.padding(top = 10.dp).heightIn(min = 48.dp)) {
-            RouteIcon("add", color = scheme.primary); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
+            RouteIcon("add"); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
         }
     }
 }
