@@ -211,15 +211,21 @@ func profileEndpoints(config json.RawMessage) (endpoints []string, ok bool) {
 				}
 			}
 		case slices.Contains([]string{"vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic"}, outbound.Protocol):
+			// Xray reads different server fields by protocol. Never let a second
+			// representation hide the endpoint that the outbound really dials.
+			vnext, _ := settings["vnext"].([]any)
+			servers, _ := settings["servers"].([]any)
 			if _, flat := settings["address"].(string); flat {
-				if !addServer(settings) {
+				if len(vnext) != 0 || len(servers) != 0 || !addServer(settings) {
 					return nil, false
 				}
 				break
 			}
-			servers, _ := settings["vnext"].([]any)
-			if servers == nil {
-				servers, _ = settings["servers"].([]any)
+			if len(vnext) != 0 {
+				if len(servers) != 0 {
+					return nil, false
+				}
+				servers = vnext
 			}
 			if len(servers) == 0 {
 				return nil, false

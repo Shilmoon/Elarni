@@ -745,8 +745,7 @@ fn reserve_group(
                 (seen.insert(index)
                     && formats[position] == "xrayProfile"
                     && !nodes[position].hidden
-                    && crate::rule_sets::can_stand_in(config)
-                    && compiles(config))
+                    && crate::rule_sets::can_stand_in(config))
                 .then_some(position)
             })
             .collect()

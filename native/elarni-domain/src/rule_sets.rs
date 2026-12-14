@@ -133,13 +133,20 @@ pub(crate) fn can_stand_in(server: &Value) -> bool {
     {
         return false;
     }
-    let chooses = chooses_among_servers(
-        &chosen,
-        chosen["outbounds"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice),
-    );
-    !chooses && standing_outbound(&mut chosen).is_some()
+    if standing_outbound(&mut chosen).is_none() {
+        return false;
+    }
+    // Only the compiler knows the effective tags of unnamed outbounds.
+    crate::profile::compile_tunnel(
+        server_profile(server),
+        None,
+        1080,
+        crate::model::PacketBackend::NativeTun2Proxy,
+        1500,
+        &crate::model::RuntimeOptions::default(),
+        None,
+    )
+    .is_ok_and(|tunnel| tunnel.led && profile_endpoints(&tunnel.config).is_ok())
 }
 
 impl Combined {

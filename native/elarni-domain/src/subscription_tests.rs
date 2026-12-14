@@ -561,7 +561,12 @@ fn a_reserve_member_that_cannot_join_failover_refuses_the_policy() {
         {"tag": "proxy", "protocol": "trojan", "settings": {"servers": [{"address": "d1.example", "port": 443, "password": "p"}]},
             "streamSettings": {"sockopt": {"dialerProxy": "hop"}}},
         {"tag": "hop", "protocol": "trojan", "settings": {"servers": [{"address": "d2.example", "port": 443, "password": "p"}]}}]});
-    for (place, config) in [(2, chooser), (4, chained)] {
+    let mut implicit = chooser.clone();
+    for outbound in implicit["outbounds"].as_array_mut().unwrap() {
+        outbound.as_object_mut().unwrap().remove("tag");
+    }
+    implicit["routing"]["rules"][0]["outboundTag"] = json!("provider-1");
+    for (place, config) in [(2, chooser), (2, implicit), (4, chained)] {
         let mut imported = reserve_imported(5);
         imported[place]["config"] = config;
         let (status, reply) = call(

@@ -372,3 +372,21 @@ func TestReservePolicyComesOnlyFromAFinalHTTPSFeed(t *testing.T) {
 		t.Fatalf("the feed gave %q", headers["elarni-reserve"])
 	}
 }
+
+func TestProviderReserveRejectsConflictingServerShapes(t *testing.T) {
+	policy := encodeReserve(t, map[string]any{"v": 1, "primary": []string{"A"}, "reserve": []string{"R"}})
+	for _, protocol := range []string{"trojan", "shadowsocks", "socks", "http"} {
+		t.Run(protocol, func(t *testing.T) {
+			server := `{"address":"127.0.0.1","port":443,"password":"p","method":"aes-128-gcm"}`
+			feed := `[{"remarks":"A","outbounds":[{"protocol":"` + protocol + `","settings":{"servers":[` + server + `]}}]},` +
+				`{"remarks":"R","outbounds":[{"protocol":"` + protocol + `","settings":{"servers":[` + server + `],"vnext":[{"address":"127.0.0.2","port":443}]}}]}]`
+			imported, err := ImportClientProfiles(feed)
+			if err != nil || len(imported.Profiles) != 2 {
+				t.Fatalf("import: %v, %v", imported, err)
+			}
+			if ReadProviderReply(map[string]string{"elarni-reserve": policy}, imported).Reserve != nil {
+				t.Fatal("two representations enabled reserve")
+			}
+		})
+	}
+}
