@@ -83,19 +83,18 @@ cd Vendor/libXray && go test -run='^$' -fuzz='^FuzzImportClientProfiles$' -fuzzt
 ELARNI_FUZZ_ITERATIONS=200000 cargo test -p elarni-domain fuzz_ -- --nocapture
 ```
 
-The other Go targets are `FuzzClientLink`, `FuzzSubscriptionMigration` and
-`FuzzSubscriptionFetchOptions`. Keep the input Go writes to `testdata/fuzz/` for a
-failure as a regression seed; a Rust failure prints its input.
+The other Go targets are `FuzzClientLink`, `FuzzSubscriptionMigration`,
+`FuzzSubscriptionFetchOptions` and `FuzzProviderReply`. Keep the input Go writes
+to `testdata/fuzz/` for a failure as a regression seed; a Rust failure prints its
+input.
 
-Helper tools have loopback self-tests: `scripts/check-macos-harness` (the macOS
-acceptance fixture) and `scripts/check-protocol-benchmark` (the live-server
-`scripts/benchmark-protocols`, with Chromium).
+The macOS acceptance fixture has a loopback self-test: `scripts/check-macos-harness`.
 
 ## Server cores
 
 `python scripts/check-server-cores` downloads the newest Xray-core, 3x-ui and
 Remnawave cores, verifies their checksums and checks that imported clients carry
-TCP and UDP through each. Run it on every OS before a release.
+TCP and UDP through each. Development checks runs it on Linux, Windows and macOS.
 
 ## TUIC fixture
 
@@ -139,5 +138,3 @@ rules of either platform change.
   fixture (`--list` shows the cases, `--build-only` only compiles).
 - Android: `scripts/check-android`, see [android/README.md](../android/README.md).
 - iOS: `scripts/check-ios <simulator-udid>`, see [ios/README.md](../ios/README.md).
-- Sleep and idle cost: with Elarni connected, `python scripts/measure-wake`
-  (close and open the lid) and `python scripts/measure-idle`.
