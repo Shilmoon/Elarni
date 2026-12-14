@@ -212,6 +212,12 @@ struct AutomationPolicy {
           let reserve = (object["failover"] as? [String: Any])?["reserve"] as? [Any], !reserve.isEmpty else { return 15 }
     return 90
   }
+  /// How long the provider takes at most to switch to `plan` from `retained`, the plan that runs, which a failed
+  /// switch starts again (TunnelPlan.switchSeconds): both starts when either is a reserve group's.
+  static func switchSeconds(plan: Data?, retained: Data?) -> Double {
+    let next = startSeconds(plan: plan), back = startSeconds(plan: retained)
+    return next == 15 && back == 15 ? 15 : next + (retained == nil ? 0 : back)
+  }
   /// Whether a probe of `timeout` and `samples` still fits before `deadline` at `now`.
   static func probeFits(now: Double, deadline: Double?, timeout: Int, samples: Int) -> Bool {
     deadline.map { now + probeSeconds(timeout: timeout, samples: samples) < $0 } ?? true

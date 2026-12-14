@@ -2650,12 +2650,23 @@ final class IOSAppModel {
   func applyRecoveryPlan(automatic: Bool = true) async {
     let now = ProcessInfo.processInfo.systemUptime
     guard recoveryPlanStale, !applyingRecoveryPlan, loaded, !busy, vpn.connected || !vpn.active, now >= recoveryPlanRetryAt else { return }
-    // A tunnel that is down and not waiting is started with a plan made then.
-    guard vpn.connected || onDemandWaiting else { recoveryPlanStale = false; recoveryEdited = false; return }
+    // A tunnel that is down and not waiting is started with a plan made then. A provider's reserve group the system
+    // may still start from its saved profile (iOS Settings) is saved again, so a server hidden since never runs.
+    let idle = !vpn.connected && !onDemandWaiting
+    guard !idle || vpn.savedPlan.flatMap({ try? JSONDecoder().decode(TunnelPlan.self, from: $0) })?.failover?.reserve != nil else {
+      recoveryPlanStale = false; recoveryEdited = false; return
+    }
     applyingRecoveryPlan = true
     defer { applyingRecoveryPlan = false }
     let change = recoveryPlanChange
-    if await perform(automatic: automatic, reportError: false, { try await self.changingTunnel { [self] in try await synchronize(automatic: automatic) } }) {
+    if await perform(automatic: automatic, reportError: false, { try await self.changingTunnel { [self] in
+      guard idle else { return try await synchronize(automatic: automatic) }
+      guard !vpn.active else { throw IOSAppError.busy }
+      // A plan that cannot be made leaves no profile to start the group from.
+      if let node = try catalog().selectedNodeID(), let plan = try? await makePlan(nodeID: node) {
+        if !TunnelPlan.sameEffectivePlan(vpn.savedPlan, plan) { try await vpn.persist(plan, settings: settings, allowOnDemand: false) }
+      } else { try await vpn.clearSavedPlan() }
+    } }) {
       if recoveryPlanChange == change { recoveryPlanStale = false; recoveryEdited = false }
     } else {
       recoveryPlanRetryAt = now + 60

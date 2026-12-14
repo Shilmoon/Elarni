@@ -101,6 +101,10 @@ extension TunnelMethodChannel {
               let instance = before["instanceID"] as? String, !instance.isEmpty else {
           throw AutomationFailure.providerFailure
         }
+        // A core on another of its servers (a provider's reserve, or a move not followed yet) carries the check there.
+        guard AutomationPolicy.coreOn(before["failover"] as? [String: Any], server: reference) else {
+          throw RunnerTunnelError.disconnectToTest
+        }
         diagnostic.outcomes[.providerBridge] = .passed
         // A Runner-owned SOCKS probe is itself captured by full-tunnel policy.
         // Use ordinary application packets to verify the selected active path.
@@ -127,7 +131,8 @@ extension TunnelMethodChannel {
                 after["state"] as? String == "connected",
                 after["bridgeLost"] as? Bool != true,
                 after["resourceRecoveryRequired"] as? Bool != true,
-                after["configurationDigest"] as? String == before["configurationDigest"] as? String else {
+                after["configurationDigest"] as? String == before["configurationDigest"] as? String,
+                AutomationPolicy.coreOn(after["failover"] as? [String: Any], server: reference) else {
             throw AutomationFailure.staleContext
           }
           diagnostic.outcomes[.providerBridge] = .passed

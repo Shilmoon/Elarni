@@ -208,7 +208,7 @@ extension TunnelMethodChannel {
       do { try await self.persistPlan(plan) }
       catch {
         do {
-          try await self.switchProvider(plan: saved, selected: selected, automatic: automatic, rollback: true)
+          try await self.switchProvider(plan: saved, selected: selected, automatic: automatic, rollback: true, running: plan)
           self.corePlanUnsaved = nil
         } catch { self.corePlanUnsaved = plan }
         throw error

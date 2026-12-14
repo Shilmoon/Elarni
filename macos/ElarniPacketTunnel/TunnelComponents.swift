@@ -770,6 +770,9 @@ struct ProviderPathTracker {
   /// Captures the current path right before starting a core or telling it `socketPathChanged()`.
   func token() -> Token { Token(signature: latest?.signature, version: version) }
 
+  /// Whether the path is still `token`'s and the core was told of it: what was looked up on it may reach the core.
+  func holds(_ token: Token) -> Bool { !moved && self.token() == token }
+
   /// Records that the core now knows `token`; leaves `moved` set if another change arrived since.
   mutating func noteCore(_ token: Token) {
     corePath = token.signature

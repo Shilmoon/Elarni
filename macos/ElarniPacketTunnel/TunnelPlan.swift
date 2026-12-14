@@ -26,6 +26,13 @@ struct TunnelPlan: Codable, Sendable {
   /// (AutomationPolicy.startSeconds).
   var startSeconds: Int { failover?.reserve?.isEmpty == false ? 90 : 15 }
 
+  /// How long the provider gives a switch to this plan from `running`, which a failed switch starts again: both
+  /// starts when either waits for a group's verdict, else this plan's own (AutomationPolicy.switchSeconds).
+  func switchSeconds(from running: TunnelPlan?) -> Int {
+    let back = running?.startSeconds ?? 15
+    return startSeconds == 15 && back == 15 ? 15 : startSeconds + (running == nil ? 0 : back)
+  }
+
   var effectiveBackend: TunnelBackend { backend ?? .nativeTun2Proxy }
   var runtimeSettings: TunnelRuntimeSettings { settings ?? .defaults }
   var effectivePreferredIP: String {

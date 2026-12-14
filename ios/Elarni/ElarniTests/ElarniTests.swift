@@ -2910,6 +2910,72 @@ final class ElarniTests: XCTestCase {
     try await model.delete(group)
   }
 
+  // A provider's reserve group that iOS Settings can still start from its saved profile loses a hidden server with
+  // the hide, while the tunnel is down and On Demand does not wait: the saved plan is made again without it.
+  func testHiddenServerLeavesAnIdleProviderGroupProfile() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Idle%20Entry\nsocks://127.0.0.1:1081#Idle%20Reserve")
+    let entry = try XCTUnwrap(group.nodes.first), reserve = try XCTUnwrap(group.nodes.last)
+    try await model.select(entry)
+    addTeardownBlock { @MainActor in
+      model.vpn.manager = nil
+      for source in model.subscriptions where source.id == group.id { try await model.delete(source) }
+    }
+    let reserveRef = try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: reserve.id)).secretRef
+    var grouped = try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: entry.id))
+    grouped.failover = TunnelFailover(servers: [reserveRef], targets: ["https://www.gstatic.com/generate_204"])
+    grouped.failover?.reserve = [reserveRef]
+    let tunnel = FixtureTunnel(plan: try JSONEncoder().encode(grouped))
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    try model.deleteNode(reserve)
+    await model.applyRecoveryPlan()
+    let saved = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan))
+    XCTAssertEqual(saved.secretRef, grouped.secretRef)
+    XCTAssertNil(saved.failover, "the saved profile kept a hidden reserve")
+    XCTAssertFalse(tunnel.isOnDemandEnabled)
+    XCTAssertEqual(tunnel.session.starts, 0)
+  }
+
+  // A provider's reserve group whose core found no server that answers is a failed connection in the app and the
+  // widget, while its core runs on and keeps looking: the app restarts nothing, and the failure clears once the
+  // core has a server again. An ordinary core's spent selector stays the app's own recovery's, as before.
+  func testExhaustedProviderGroupShowsAFailedConnection() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    restoreSavedState(of: model)
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#Spent%20Entry")
+    let entry = try XCTUnwrap(group.nodes.first)
+    try await model.select(entry)
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+      for source in model.subscriptions where source.id == group.id { try await model.delete(source) }
+    }
+    let tunnel = try await fixtureTunnel(model, on: entry)
+    let own = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan)).secretRef
+    tunnel.session.liveness = "noTraffic"
+    tunnel.session.failover = ["active": own, "switches": 2, "exhausted": true, "reserveGroup": true]
+    try await model.vpn.refreshProvider()
+    XCTAssertTrue(model.vpn.failed)
+    XCTAssertEqual(model.vpn.stateLabel, String(localized: "Connection needs attention"))
+    XCTAssertEqual(model.vpn.widgetState, .connecting)
+    let before = (tunnel.session.starts, tunnel.session.stops, tunnel.session.switches)
+    await model.recoverIfNeeded()
+    XCTAssertTrue(before == (tunnel.session.starts, tunnel.session.stops, tunnel.session.switches), "the app restarted a group's core")
+    tunnel.session.failover = ["active": own, "switches": 2, "exhausted": true]
+    try await model.vpn.refreshProvider()
+    XCTAssertFalse(model.vpn.failed, "an ordinary core's spent selector showed as failed")
+    tunnel.session.liveness = nil
+    tunnel.session.failover = ["active": own, "switches": 3, "exhausted": false, "reserveGroup": true]
+    try await model.vpn.refreshProvider()
+    XCTAssertFalse(model.vpn.failed)
+    XCTAssertEqual(model.vpn.stateLabel, String(localized: "Connected"))
+    XCTAssertEqual(model.vpn.widgetState, .connected)
+  }
+
   // Under a routing profile with rules the app cannot check a server itself: its check would follow the rules.
   // The extension's core can, since its probes go through the server they check. So the plan still names the
   // backups and the selection follows the core, while a round of recovery keeps the connection unchecked

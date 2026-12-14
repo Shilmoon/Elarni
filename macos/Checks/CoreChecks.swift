@@ -757,6 +757,16 @@ struct CoreChecks {
       try expect(AutomationPolicy.startSeconds(plan: try JSONEncoder().encode(grouped)) == 90 &&
         AutomationPolicy.startSeconds(plan: try JSONEncoder().encode(valid)) == 15 && AutomationPolicy.startSeconds(plan: nil) == 15 &&
         AutomationPolicy.startSeconds(plan: Data("{".utf8)) == 15, "the app's wait for a start")
+      // A failed switch starts the plan that ran again: with a group on either side the bound holds both starts,
+      // between ordinary plans it stays as it was. The app waits as long as the provider.
+      let bounds = [(valid, grouped, 105), (grouped, valid, 105), (grouped, grouped, 180), (valid, valid, 15)]
+      for (next, running, seconds) in bounds {
+        try expect(next.switchSeconds(from: running) == seconds &&
+          AutomationPolicy.switchSeconds(plan: try JSONEncoder().encode(next), retained: try JSONEncoder().encode(running)) == Double(seconds),
+          "a switch's bound: \(next.switchSeconds(from: running)) for \(seconds)")
+      }
+      try expect(grouped.switchSeconds(from: nil) == 90 && AutomationPolicy.switchSeconds(plan: nil, retained: nil) == 15,
+        "a switch with no plan that ran")
       // A refresh that only moves a server between the tiers is another plan for the running tunnel (the iPhone's
       // synchronize, the Mac's applyRefreshPlan).
       func tiers(_ reserve: [String]) throws -> Data {
@@ -1885,6 +1895,25 @@ struct CoreChecks {
       try expect(ProviderPathCheck.settle <= .seconds(1), "a new network waits \(ProviderPathCheck.settle) for the core")
       // After sleep, Wi-Fi may still be reconnecting while NWPath holds the pre-sleep signature.
       try expect(ProviderPathCheck.wakeSettle >= .seconds(6), "wake settle shortened to \(ProviderPathCheck.wakeSettle)")
+    }
+    try check("a reserve group's restored members commit only on the path the core was told of") {
+      var tracker = ProviderPathTracker()
+      tracker.pathChanged(signature: "wifi-a", satisfied: true, running: true)
+      tracker.pathChanged(signature: "cell-b", satisfied: true, running: true)
+      let told = tracker.token()
+      tracker.noteCore(told)
+      try expect(tracker.holds(told), "the path the core was told of did not hold")
+      // Network C while B's lookups run, and back to B: neither is the network the core was told of.
+      tracker.pathChanged(signature: "wifi-c", satisfied: true, running: true)
+      try expect(!tracker.holds(told), "B's lookups committed on C")
+      tracker.pathChanged(signature: "cell-b", satisfied: true, running: true)
+      try expect(!tracker.holds(told), "B's lookups committed after C and back")
+      var woke = ProviderPathTracker()
+      woke.pathChanged(signature: "wifi-a", satisfied: true, running: true)
+      let before = woke.token()
+      woke.noteCore(before)
+      woke.markMoved()
+      try expect(!woke.holds(before), "lookups committed across a wake's move")
     }
     try check("path tracker keeps later moves across a refresh and does not back off while a refresh runs") {
       var tracker = ProviderPathTracker()

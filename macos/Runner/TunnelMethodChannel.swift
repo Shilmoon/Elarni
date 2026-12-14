@@ -1259,7 +1259,9 @@ final class TunnelMethodChannel {
       // main thread at every poll; once per node, revision, session and running plan is enough.
       let revision = (try? store.configurationRevision(nodeID: node)) ?? ""
       let digest = object["configurationDigest"] as? String ?? ""
-      let session = "\(node) \(revision) \(instance):\(generation) \(digest)"
+      // A core on another of its servers (a provider's reserve) carries no session of the selected one.
+      let active = (object["failover"] as? [String: Any])?["active"] as? String ?? ""
+      let session = "\(node) \(revision) \(instance):\(generation) \(digest) \(active)"
       if session != recordedSession {
         recordedSessionMatched = false
         do {
@@ -1267,7 +1269,7 @@ final class TunnelMethodChannel {
           let plan = try makePlan(secretRef: store.outboundRef(nodeID: node), routingRevision: routing)
           let matched = !digest.isEmpty && digest == Self.planDigest(plan)
           recordedSessionMatched = matched
-          if matched {
+          if matched, try active.isEmpty || active == store.outboundRef(nodeID: node) {
             try store.recordSuccess(nodeID: node, revision: revision, session: "\(instance):\(generation)")
           }
           recordedSession = session
@@ -1717,6 +1719,19 @@ final class TunnelMethodChannel {
     }
   }
 
+  /// Whether the tunnel's saved plan, or the one its provider runs unsaved, has a provider's reserve group that
+  /// names one of `deletedNodeIDs`.
+  @MainActor
+  private func tunnelGroupHolds(_ deletedNodeIDs: Set<String>, store: SubscriptionStore) async -> Bool {
+    let refs = Set(deletedNodeIDs.compactMap { try? store.outboundRef(nodeID: $0) })
+    guard let selected = try? await loadManager() else { return false }
+    let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    return [saved, corePlanUnsaved].compactMap { $0 }.contains {
+      let failover = (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["failover"] as? [String: Any]
+      return (failover?["reserve"] as? [String])?.isEmpty == false && !refs.isDisjoint(with: failover?["servers"] as? [String] ?? [])
+    }
+  }
+
   @MainActor
   private func reconcileDeleteCorePlan(store: SubscriptionStore, requirePerAppTargetSync: Bool) async throws {
     do { try await reconcileCorePlan(requirePerAppTargetSync: requirePerAppTargetSync) }
@@ -1734,18 +1749,21 @@ final class TunnelMethodChannel {
     let store = try subscriptionStore(), deletedIDs = Set(ids), previousSettings = settingsStore.current
     let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedIDs)
     let affected = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
+    // No recovery round offers a provider's reserve group its plan again (its recovery is off): the tunnel takes
+    // the plan without a hidden member with the hide, or the hide is undone.
+    let grouped = await tunnelGroupHolds(deletedIDs, store: store)
     let snapshot: [String: Any]
-    if affected.isEmpty {
+    if affected.isEmpty && !grouped {
       snapshot = try store.deleteNodes(ids: ids)
       await reconcileCorePlanLater()
       return snapshot
     }
-    let requiresSync = try await runningPlanUsesPerAppTargets(affected, deletedNodeIDs: deletedIDs, store: store)
+    let requiresSync = try await grouped ? true : runningPlanUsesPerAppTargets(affected, deletedNodeIDs: deletedIDs, store: store)
     let previousStale = corePlanStale
     var savedSettings = false
     do {
       snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected) {
-        try self.settingsStore.save(rewrittenSettings); savedSettings = true
+        if !affected.isEmpty { try self.settingsStore.save(rewrittenSettings); savedSettings = true }
         try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresSync)
       }
     } catch {

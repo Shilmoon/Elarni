@@ -3658,6 +3658,49 @@ struct NativeControlChecks {
           try group(session.switched) == (try ref(nl), [try ref(auto), try ref(mobile)], [try ref(mobile)]), savedPlan() == session.switched else {
       throw Failure(message: "a member's new configuration did not reach the running tunnel: \(try group(session.switched))")
     }
+    // On the reserve, what goes through the tunnel is the reserve's: no check or session counts for the entry.
+    session.runningPlan = savedPlan()
+    session.failover = ["active": try ref(mobile), "switches": 1, "exhausted": false, "members": [[String: Any]]()]
+    func succeeded() -> Double? {
+      (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+        .first { $0["id"] as? String == nl }?["lastSuccessAt"] as? Double
+    }
+    // A new session of the provider, on the reserve.
+    session.generation += 1
+    let earlier = succeeded()
+    _ = try await messenger.call("state")
+    guard succeeded() == earlier else { throw Failure(message: "the reserve's session counted as the entry's success") }
+    do {
+      _ = try await messenger.call("pingNode", arguments: ["nodeId": nl, "protocol": "activeProxy", "method": "GET",
+        "mode": "default", "timeout": 5, "url": "https://127.0.0.1:9/generate_204"])
+      throw Failure(message: "the entry's check went through the reserve")
+    } catch let failure as Failure where failure.message == "pingNode: disconnect_to_test" {}
+    session.failover?["active"] = try ref(nl)
+    _ = try await messenger.call("state")
+    guard let later = succeeded(), later > earlier ?? 0 else {
+      throw Failure(message: "the entry's own session was not counted once the core was back")
+    }
+    session.failover = nil
+    // A hidden member leaves the running group, or it is not hidden: no recovery round offers the plan again for a
+    // group. A tunnel that refuses the plan without it keeps the server shown and the plan as it was.
+    let grouped = savedPlan()
+    session.switchCode = "rejected"
+    do {
+      _ = try await messenger.call("deleteNode", arguments: ["nodeId": mobile])
+      throw Failure(message: "a reserve was hidden though the running tunnel kept it")
+    } catch let failure as Failure where failure.message.hasPrefix("deleteNode: ") {}
+    guard store.providerGroup(nodeID: nl)?.reserve == [mobile], savedPlan() == grouped, !controller.corePlanStale else {
+      throw Failure(message: "a refused plan left the hide or a stale plan: \(String(describing: store.providerGroup(nodeID: nl)))")
+    }
+    // A tunnel that is down starts from its saved plan, which loses the hidden server with the hide.
+    session.switchCode = "switched"
+    session.fixtureStatus = .disconnected
+    let switches = session.switches
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": mobile])
+    guard store.providerGroup(nodeID: nl) == nil, session.switches == switches,
+          try group(savedPlan()) == (try ref(nl), [], []) else {
+      throw Failure(message: "a hidden reserve stayed in the saved plan: \(try group(savedPlan()))")
+    }
     print("PASS a running provider group takes a policy-only refresh, a new automatic entry and a member's new configuration")
   }
 

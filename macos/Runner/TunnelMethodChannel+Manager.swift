@@ -459,9 +459,10 @@ extension TunnelMethodChannel {
     let plan = try makePlan(secretRef: secretRef, routingRevision: revision)
     try await persistPlan(plan)
   }
+  /// `running`: the plan the provider runs when the system has not saved it.
   @MainActor
   func switchProvider(plan: Data, selected: NETunnelProviderManager, refreshOnly: Bool = false,
-                      debugFault: Data? = nil, automatic: Bool = false, rollback: Bool = false,
+                      debugFault: Data? = nil, automatic: Bool = false, rollback: Bool = false, running: Data? = nil,
                       onMutated: () -> Void = {}) async throws {
     try Task.checkCancellation()
     let candidate = try JSONSerialization.jsonObject(with: plan) as? [String: Any]
@@ -534,8 +535,10 @@ extension TunnelMethodChannel {
     onMutated()
     do {
       responseData = try await withTaskCancellationHandler {
-        // The provider bounds a switch (TunnelPlan.startSeconds) and then says whether the old core still runs.
-        try await sendProviderMessage(request, session: session, timeout: AutomationPolicy.startSeconds(plan: plan) + 5)
+        // The provider bounds a switch with the plan that runs (TunnelPlan.switchSeconds) and then says whether the
+        // old core still runs.
+        try await sendProviderMessage(request, session: session,
+          timeout: AutomationPolicy.switchSeconds(plan: plan, retained: running ?? corePlanUnsaved ?? saved) + 5)
       } onCancel: {
         Task { @MainActor in try? session.sendProviderMessage(cancellation) { _ in } }
       }

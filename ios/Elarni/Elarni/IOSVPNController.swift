@@ -29,6 +29,7 @@ final class IOSVPNController {
   @ObservationIgnored var onStatusChange: (() -> Void)?
   /// Invoked after `persist()` saves a plan so the model can stop treating its digest as rolled back.
   @ObservationIgnored var onPersistedPlan: ((Data) -> Void)?
+  @ObservationIgnored private var publishedWidget: ConnectionWidgetStatus.State?
   /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
   @ObservationIgnored var loadPreferences: (() async throws -> [NETunnelProviderManager])?
   private static func isActive(_ status: NEVPNStatus) -> Bool {
@@ -44,11 +45,20 @@ final class IOSVPNController {
   var noTraffic: Bool { providerReady && provider["liveness"] as? String == "noTraffic" }
   /// Small probes pass, but two transfer checks in a row stalled: the server's network cuts transfers off.
   var stalled: Bool { providerReady && provider["liveness"] as? String == "stalled" }
-  /// The provider holds routes but carries no traffic until it is restarted, or a bridge restart left it down.
+  /// The provider holds routes but carries no traffic until it is restarted, or a bridge restart left it down, or a
+  /// provider's reserve group has no server that answers.
   var failed: Bool {
     (active && CoreRestartBudget.coreFailed(provider))
-      || (!active && bridgeRestartFailed)
+      || (!active && bridgeRestartFailed) || groupExhausted
   }
+  /// A provider's reserve group whose core found no server that answers: a failed connection, while its core runs on
+  /// and keeps looking. Recovery is the core's alone (the app's own is off for a group), and clears this once it has one.
+  var groupExhausted: Bool {
+    guard providerReady, let failover = provider["failover"] as? [String: Any] else { return false }
+    return failover["reserveGroup"] as? Bool == true && failover["exhausted"] as? Bool == true
+  }
+  /// What the widget and Control Center show (ConnectionWidgetStatus).
+  var widgetState: ConnectionWidgetStatus.State { ConnectionWidgetStatus.state([status], groupExhausted: groupExhausted) }
   /// The provider's packet bridge stopped on its own; only a full provider restart recovers it.
   var bridgeLost: Bool { active && CoreRestartBudget.bridgeLost(provider) }
   /// Whether stopping and starting the provider automatically is safe: under failure protection (Include all
@@ -135,12 +145,13 @@ final class IOSVPNController {
     connectedAt = manager?.connection.connectedDate
     if status == .connected { bridgeRestartFailed = false }
     if !active { provider = [:] }
-    let widgetState = ConnectionWidgetStatus.state([status])
+    let wasWidget = publishedWidget ?? ConnectionWidgetStatus.state([wasStatus]), widgetState = self.widgetState
+    publishedWidget = widgetState
     ConnectionWidgetStatus.publish(state: widgetState)
     // Control Center shows the toggle's last value until the app reloads it.
     if active != wasActive { ControlCenter.shared.reloadControls(ofKind: ConnectionControlIntent.kind) }
     // The widget also tells connecting from connected.
-    if widgetState != ConnectionWidgetStatus.state([wasStatus]) {
+    if widgetState != wasWidget {
       WidgetCenter.shared.reloadTimelines(ofKind: ConnectionWidgetStatus.kind)
     }
     if status != wasStatus { onStatusChange?() }
@@ -332,9 +343,11 @@ final class IOSVPNController {
   func refreshProvider() async throws {
     updateStatus()
     guard connected else { noTrafficSince = nil; return }
+    let wasExhausted = groupExhausted
     do { provider = try await message(Data("state".utf8), timeout: 5) }
-    catch { provider = [:]; noTrafficSince = nil; throw error }
+    catch { provider = [:]; noTrafficSince = nil; if wasExhausted { updateStatus() }; throw error }
     noTrafficSince = noTraffic ? noTrafficSince ?? Date() : nil
+    if groupExhausted != wasExhausted { updateStatus() }
   }
 
   /// The running extension's log after a line number; it also applies the level the app last chose.
@@ -410,8 +423,8 @@ final class IOSVPNController {
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "switch", "operationID": id,
       "envelope": ["payload": data.base64EncodedString(), "digest": digest.base64EncodedString()]])
     let response: [String: Any]
-    // The provider bounds a switch (TunnelPlan.startSeconds) and then says whether the old core still runs.
-    do { response = try await message(request, timeout: AutomationPolicy.startSeconds(plan: data) + 5) }
+    // The provider bounds a switch (TunnelPlan.switchSeconds) and then says whether the old core still runs.
+    do { response = try await message(request, timeout: AutomationPolicy.switchSeconds(plan: data, retained: savedPlan) + 5) }
     catch {
       if let session = manager?.connection as? NETunnelProviderSession,
          let cancel = try? JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "cancelSwitch", "operationID": id]) {
