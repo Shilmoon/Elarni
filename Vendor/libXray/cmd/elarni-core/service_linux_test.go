@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -97,27 +98,50 @@ func linuxSocketPair(t *testing.T) (*os.File, *os.File) {
 }
 
 // The account a connection comes from is its principal: only a listed one reaches the supervisor,
-// and a refused one gets an answer before anything it sent is read.
+// and a refused one gets an answer before anything it sent is read. The units on disk are what an
+// administrator approved: a broker whose arguments or socket no longer match them refuses too.
 func TestLinuxServiceBrokerAdmitsOnlyListedAccounts(t *testing.T) {
 	uid := os.Getuid()
+	host, _ := linuxServiceFixtureHost(t)
+	listed := linuxService{serviceHelperFixture, []int{4242, uid}}
 	for _, test := range []struct {
 		name    string
 		list    string
 		trusted bool
+		units   linuxService
+		socket  string
 		admit   bool
 	}{
-		{"listed", "4242," + strconv.Itoa(uid), true, uid != 0}, // root is never a listed account
-		{"unlisted", strconv.Itoa(uid + 1), true, false},
-		{"from an untrusted executable", strconv.Itoa(uid), false, false},
-		{"with a malformed list", strconv.Itoa(uid) + ",x", true, false},
+		{"listed", "4242," + strconv.Itoa(uid), true, listed, linuxServiceSocketText, uid != 0}, // root is never a listed account
+		{"unlisted", strconv.Itoa(uid + 1), true, linuxService{serviceHelperFixture, []int{uid + 1}}, linuxServiceSocketText, false},
+		{"from an untrusted executable", strconv.Itoa(uid), false, linuxService{serviceHelperFixture, []int{uid}}, linuxServiceSocketText, false},
+		{"with a malformed list", strconv.Itoa(uid) + ",x", true, linuxService{serviceHelperFixture, []int{uid}}, linuxServiceSocketText, false},
+		{"with a changed socket unit", "4242," + strconv.Itoa(uid), true, listed,
+			strings.Replace(linuxServiceSocketText, "MaxConnections=16\n", "MaxConnections=17\n", 1), false},
+		{"without a socket unit", "4242," + strconv.Itoa(uid), true, listed, "", false},
+		{"with stale arguments", strconv.Itoa(uid), true, listed, linuxServiceSocketText, false},
+		{"with arguments the unit no longer has", "4242," + strconv.Itoa(uid), true,
+			linuxService{serviceHelperFixture, []int{4242}}, linuxServiceSocketText, false},
+		{"for another helper", "4242," + strconv.Itoa(uid), true, linuxService{debCore, listed.users}, linuxServiceSocketText, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			socketUnit := filepath.Join(host.units, linuxServiceSocketUnit)
+			_ = os.Remove(socketUnit)
+			if test.socket != "" {
+				if err := os.WriteFile(socketUnit, []byte(test.socket), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(host.units, linuxServiceUnit), []byte(test.units.serviceUnit()), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			server, client := linuxSocketPair(t)
 			if _, err := client.Write([]byte("pending")); err != nil {
 				t.Fatal(err)
 			}
 			owner := -1
-			code := linuxServiceBroker(context.Background(), server, server, test.list, test.trusted,
+			current := func(users []int) bool { return host.current(serviceHelperFixture, users) }
+			code := linuxServiceBroker(context.Background(), server, server, test.list, test.trusted, current,
 				func(_ context.Context, input io.Reader, output io.Writer, uid int) int {
 					owner = uid
 					if input != io.Reader(server) || output != io.Writer(server) {
@@ -152,7 +176,7 @@ func TestLinuxServiceBrokerAdmitsOnlyListedAccounts(t *testing.T) {
 	defer writer.Close()
 	var output bytes.Buffer
 	entered := false
-	if code := linuxServiceBroker(context.Background(), input, &output, strconv.Itoa(uid), true,
+	if code := linuxServiceBroker(context.Background(), input, &output, strconv.Itoa(uid), true, func([]int) bool { return true },
 		func(context.Context, io.Reader, io.Writer, int) int { entered = true; return 0 }); code != 1 || entered || output.Len() != 0 {
 		t.Fatalf("a pipe got exit %d, supervisor %v, output %q", code, entered, output.String())
 	}
@@ -206,16 +230,20 @@ func listenLinuxService(t *testing.T, answer serviceAnswer) (string, *atomic.Int
 	return path, accepted
 }
 
-// The service is taken only when its unit admits this account with this build's helper and
-// it says hello; everything else leaves the pkexec path as it was.
+// The service is taken only when its units are Elarni's, admit this account with this build's
+// helper and it says hello; everything else leaves the pkexec path as it was.
 func TestLinuxServiceClientTakesTheServiceOnlyWhenItFits(t *testing.T) {
 	units := t.TempDir()
 	unit := filepath.Join(units, linuxServiceUnit)
+	socketUnit := filepath.Join(units, linuxServiceSocketUnit)
 	write := func(service linuxService) {
 		t.Helper()
 		if err := os.WriteFile(unit, []byte(service.serviceUnit()), 0o644); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(socketUnit, []byte(linuxServiceSocketText), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	for _, test := range []struct {
 		name     string
@@ -243,11 +271,12 @@ func TestLinuxServiceClientTakesTheServiceOnlyWhenItFits(t *testing.T) {
 			}
 			socket, accepted := listenLinuxService(t, test.answer)
 			client := linuxServiceClient{
-				unit:    unit,
-				socket:  socket,
-				helper:  func() string { return test.helper },
-				trusted: func(helper string) bool { return test.trusted && helper == serviceHelperFixture },
-				wait:    200 * time.Millisecond,
+				unit:       unit,
+				socketUnit: socketUnit,
+				socket:     socket,
+				helper:     func() string { return test.helper },
+				trusted:    func(helper string) bool { return test.trusted && helper == serviceHelperFixture },
+				wait:       200 * time.Millisecond,
 			}
 			started := time.Now()
 			connection := client.connect(1000)
@@ -263,11 +292,33 @@ func TestLinuxServiceClientTakesTheServiceOnlyWhenItFits(t *testing.T) {
 		})
 	}
 	write(linuxService{serviceHelperFixture, []int{1000}})
-	client := linuxServiceClient{unit: unit, socket: filepath.Join(units, "missing"), helper: func() string { return serviceHelperFixture },
+	client := linuxServiceClient{unit: unit, socketUnit: socketUnit, socket: filepath.Join(units, "missing"), helper: func() string { return serviceHelperFixture },
 		trusted: func(string) bool { return true }, wait: 200 * time.Millisecond}
 	if connection := client.connect(1000); connection != nil {
 		connection.Close()
 		t.Fatal("a missing socket was taken")
+	}
+	// The socket unit is part of what an administrator approved: a changed one is not dialed.
+	for name, text := range map[string]string{
+		"without the socket unit":      "",
+		"with a changed socket unit":   strings.Replace(linuxServiceSocketText, "MaxConnections=16\n", "MaxConnections=17\n", 1),
+		"with a socket unit line more": linuxServiceSocketText + "ExecStartPre=/bin/true\n",
+	} {
+		_ = os.Remove(socketUnit)
+		if text != "" {
+			if err := os.WriteFile(socketUnit, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		socket, accepted := listenLinuxService(t, serviceHello)
+		client.socket = socket
+		connection := client.connect(1000)
+		if connection != nil {
+			connection.Close()
+		}
+		if connection != nil || accepted.Load() != 0 {
+			t.Fatalf("%s: took the service: %v, connections %d", name, connection != nil, accepted.Load())
+		}
 	}
 }
 
@@ -322,15 +373,21 @@ func TestLinuxServiceChildCarriesRequestsAndEvents(t *testing.T) {
 
 func linuxServiceFixtureHost(t *testing.T) (linuxServiceHost, func() []string) {
 	t.Helper()
+	var mutex sync.Mutex
 	var calls []string
 	return linuxServiceHost{
 		units: t.TempDir(),
+		lock:  filepath.Join(t.TempDir(), "lock"),
 		systemctl: func(arguments ...string) error {
+			mutex.Lock()
+			defer mutex.Unlock()
 			calls = append(calls, strings.Join(arguments, " "))
 			return nil
 		},
 		trusted: func(string) bool { return true },
 	}, func() []string {
+		mutex.Lock()
+		defer mutex.Unlock()
 		taken := calls
 		calls = nil
 		return taken
@@ -548,5 +605,192 @@ func TestLinuxServiceSupervisorKeepsItsNetwork(t *testing.T) {
 	}
 	if !linuxSupervisorRunning() {
 		t.Error("no supervisor found while a service supervisor runs")
+	}
+}
+
+// Root processes change the units one at a time: a change or a helper update that starts while
+// another holds the lock reads and writes nothing until it is released.
+func TestLinuxServiceChangesWaitForTheLock(t *testing.T) {
+	newer := linuxHelperRoot + "/fedcba9876543210/elarni-core"
+	for _, test := range []struct {
+		name   string
+		run    func(linuxServiceHost) error
+		helper string
+		users  []int
+		calls  []string
+	}{
+		{"add", func(host linuxServiceHost) error { return host.change(true, 1001, serviceHelperFixture) },
+			serviceHelperFixture, []int{1000, 1001}, []string{"daemon-reload", "enable --now " + linuxServiceSocketUnit}},
+		{"remove", func(host linuxServiceHost) error { return host.change(false, 1000, serviceHelperFixture) },
+			"", nil, []string{"disable --now " + linuxServiceSocketUnit, "daemon-reload"}},
+		{"repoint", func(host linuxServiceHost) error { return host.repoint(newer) },
+			newer, []int{1000}, []string{"daemon-reload"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			host, calls := linuxServiceFixtureHost(t)
+			if err := host.change(true, 1000, serviceHelperFixture); err != nil {
+				t.Fatal(err)
+			}
+			calls()
+			held, err := os.OpenFile(host.lock, os.O_RDWR|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Close()
+			if err := unix.Flock(int(held.Fd()), unix.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- test.run(host) }()
+			select {
+			case err := <-done:
+				t.Fatalf("finished while another root process held the lock: %v", err)
+			case <-time.After(300 * time.Millisecond):
+			}
+			if _, service := readLinuxServiceUnits(t, host); service == nil || service.helper != serviceHelperFixture ||
+				fmt.Sprint(service.users) != "[1000]" || len(calls()) != 0 {
+				t.Fatalf("the units changed under the lock: %+v", service)
+			}
+			held.Close()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("still waiting after the lock was released")
+			}
+			_, service := readLinuxServiceUnits(t, host)
+			if test.helper == "" && service != nil || test.helper != "" && (service == nil || service.helper != test.helper ||
+				fmt.Sprint(service.users) != fmt.Sprint(test.users)) {
+				t.Fatalf("unit %+v, want %s %v", service, test.helper, test.users)
+			}
+			if got := calls(); fmt.Sprint(got) != fmt.Sprint(test.calls) {
+				t.Fatalf("systemctl %q, want %q", got, test.calls)
+			}
+		})
+	}
+}
+
+// Two listed accounts turning the setting off at once both end up unlisted: neither writes back a
+// list it read before the other's removal.
+func TestLinuxServiceConcurrentRemovalsUnlistBoth(t *testing.T) {
+	for round := range 50 {
+		host, _ := linuxServiceFixtureHost(t)
+		for _, uid := range []int{1000, 1001} {
+			if err := host.change(true, uid, serviceHelperFixture); err != nil {
+				t.Fatal(err)
+			}
+		}
+		host.systemctl = func(...string) error { time.Sleep(time.Millisecond); return nil }
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		for _, uid := range []int{1000, 1001} {
+			go func() { <-start; results <- host.change(false, uid, serviceHelperFixture) }()
+		}
+		close(start)
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		entries, err := os.ReadDir(host.units)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			service, _ := host.read()
+			t.Fatalf("round %d: %d unit files left, listing %v", round, len(entries), service.users)
+		}
+	}
+}
+
+// Turning the setting on asks once: through this build's root-owned helper when it has one, and
+// otherwise through the installer, which installs the helper as root behind the same prompt.
+func TestLinuxServiceSettingAsksOnce(t *testing.T) {
+	executable := filepath.Join(t.TempDir(), "elarni-core")
+	if err := os.WriteFile(executable, []byte("portable core fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := fileDigest(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(helperDirectory(linuxHelperRoot, digest), "elarni-core")
+	var elevations [][]string
+	installed := false
+	original := linuxElevate
+	t.Cleanup(func() { linuxElevate = original })
+	linuxElevate = func(_ string, arguments ...string) error {
+		elevations = append(elevations, arguments)
+		// Whatever pkexec ran as root installed this build's helper.
+		installed = true
+		return nil
+	}
+	helperTrusted := func(path string) bool { return installed && path == helper }
+	for _, test := range []struct {
+		name      string
+		installed bool
+		program   string
+	}{
+		{"from a fresh portable build", false, executable},
+		{"with the helper installed", true, helper},
+	} {
+		elevations, installed = nil, test.installed
+		if err := elevateLinuxVPNService(executable, "add", helperTrusted); err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		if want := [][]string{{test.program, "--vpn-service", "add"}}; fmt.Sprint(elevations) != fmt.Sprint(want) {
+			t.Fatalf("%s: elevations %q, want %q", test.name, elevations, want)
+		}
+	}
+}
+
+// Connect takes the VPN service when it admits this build, and asks pkexec otherwise. Installing
+// the helper on the pkexec path may point the service at this build: it is then taken, not a
+// second prompt for the supervisor.
+func TestLinuxSupervisorChoiceTakesTheServiceAfterAnInstall(t *testing.T) {
+	_, client := linuxSocketPair(t)
+	file, err := net.FileConn(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	connection := file.(*net.UnixConn)
+	const executable = "/home/user/elarni/elarni-core"
+	for _, test := range []struct {
+		name            string
+		before, after   bool // the service admits this build before, and after, the helper install
+		service         bool
+		dials, installs int
+	}{
+		{"listed", true, true, true, 1, 0},
+		{"listed by the install", false, true, true, 2, 1},
+		{"not listed", false, false, false, 2, 1},
+	} {
+		dials, installs := 0, 0
+		connect := func(path string) *net.UnixConn {
+			dials++
+			if path != executable || !test.before && (installs == 0 || !test.after) {
+				return nil
+			}
+			return connection
+		}
+		install := func(path string) (string, error) {
+			installs++
+			return serviceHelperFixture, nil
+		}
+		service, command, err := chooseLinuxSupervisor(executable, connect, install)
+		if err != nil || (service != nil) != test.service || (command != nil) == test.service || dials != test.dials || installs != test.installs {
+			t.Fatalf("%s: service %v, command %v (%v), dials %d, installs %d", test.name, service != nil, command, err, dials, installs)
+		}
+		if command != nil && fmt.Sprint(command.Args[1:]) != fmt.Sprint([]string{serviceHelperFixture, "--linux-supervisor"}) {
+			t.Fatalf("%s: pkexec runs %q", test.name, command.Args)
+		}
+	}
+	failed := func(string) (string, error) { return "", fmt.Errorf("elevation_denied") }
+	if service, command, err := chooseLinuxSupervisor(executable, func(string) *net.UnixConn { return nil }, failed); err == nil ||
+		err.Error() != "elevation_denied" || service != nil || command != nil {
+		t.Fatalf("a refused install gave service %v, command %v, %v", service != nil, command, err)
 	}
 }

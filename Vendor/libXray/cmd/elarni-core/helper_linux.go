@@ -54,18 +54,12 @@ func linuxHelper(executable string) (string, error) {
 	}
 	helper := filepath.Join(helperDirectory(linuxHelperRoot, digest), "elarni-core")
 	if !linuxHelperTrusted(helper) {
-		installer := executable
-		if linuxFUSE(executable) {
-			// A running AppImage is a FUSE mount that root cannot open, so pkexec
-			// gets a copy of the same bytes from the user's cache instead.
-			staged, err := stageLinuxInstaller(executable, digest)
-			if err != nil {
-				return "", errors.New("native_unavailable")
-			}
-			defer os.RemoveAll(filepath.Dir(staged))
-			installer = staged
+		installer, cleanup, err := linuxInstaller(executable, digest)
+		if err != nil {
+			return "", errors.New("native_unavailable")
 		}
-		err := exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), installer, "--install-helper").Run()
+		defer cleanup()
+		err = linuxElevate(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), installer, "--install-helper")
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
 			return "", errors.New("elevation_denied")
@@ -75,6 +69,25 @@ func linuxHelper(executable string) (string, error) {
 		}
 	}
 	return helper, nil
+}
+
+// linuxElevate runs an elevation command (pkexec); tests count them.
+var linuxElevate = func(name string, arguments ...string) error {
+	return exec.Command(name, arguments...).Run()
+}
+
+// linuxInstaller returns what pkexec runs to install this build's helper: executable, or a copy
+// of a running AppImage, which is a FUSE mount that root cannot open, from the user's cache with
+// the same bytes. cleanup removes the copy.
+func linuxInstaller(executable, digest string) (installer string, cleanup func(), err error) {
+	if !linuxFUSE(executable) {
+		return executable, func() {}, nil
+	}
+	staged, err := stageLinuxInstaller(executable, digest)
+	if err != nil {
+		return "", nil, err
+	}
+	return staged, func() { _ = os.RemoveAll(filepath.Dir(staged)) }, nil
 }
 
 // linuxFUSE reports whether path is on a FUSE file system (FUSE_SUPER_MAGIC).
@@ -114,18 +127,18 @@ func stageLinuxInstaller(executable, digest string) (string, error) {
 }
 
 // installLinuxHelper runs as root and copies the image pkexec approved, not
-// whatever its user-writable path holds now.
-func installLinuxHelper() error {
+// whatever its user-writable path holds now. It returns the installed copy.
+func installLinuxHelper() (string, error) {
 	syscall.Umask(0o022)
 	digest, err := fileDigest("/proc/self/exe")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := os.MkdirAll(linuxHelperRoot, 0o755); err != nil {
-		return err
+		return "", err
 	}
 	if !linuxTrusted(linuxHelperRoot) {
-		return errors.New("helper_root_untrusted")
+		return "", errors.New("helper_root_untrusted")
 	}
 	files := []helperFile{{name: "elarni-core", source: "/proc/self/exe", digest: digest}}
 	if shadowquicSHA256 != "" {
@@ -133,15 +146,16 @@ func installLinuxHelper() error {
 		// may be able to write; the copy is kept only when it is the one built with this core.
 		executable, err := os.Executable()
 		if err != nil {
-			return err
+			return "", err
 		}
 		files = append(files, helperFile{name: shadowquicProgram, source: filepath.Join(filepath.Dir(executable), shadowquicProgram), digest: shadowquicSHA256})
 	}
 	if err := installHelper(linuxHelperRoot, digest, files); err != nil {
-		return err
+		return "", err
 	}
+	helper := filepath.Join(helperDirectory(linuxHelperRoot, digest), "elarni-core")
 	// The install removed the last build's copy: a VPN service unit follows this one, so an
 	// update keeps its accounts connecting without a prompt. The helper is installed either way.
-	_ = linuxServiceSystem.repoint(filepath.Join(helperDirectory(linuxHelperRoot, digest), "elarni-core"))
-	return nil
+	_ = linuxServiceSystem.repoint(helper)
+	return helper, nil
 }

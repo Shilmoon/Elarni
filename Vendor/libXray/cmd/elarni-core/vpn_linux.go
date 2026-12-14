@@ -369,6 +369,23 @@ func runVPN(payload json.RawMessage) (any, error) {
 	return startVPN(payload)
 }
 
+// chooseLinuxSupervisor returns a connection to the supervisor the VPN service starts when an
+// administrator let this account use it, otherwise the pkexec command for this build's helper.
+func chooseLinuxSupervisor(executable string, connect func(executable string) *net.UnixConn, helper func(executable string) (string, error)) (*net.UnixConn, *exec.Cmd, error) {
+	if service := connect(executable); service != nil {
+		return service, nil, nil
+	}
+	path, err := helper(executable)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The install may have pointed the service at this build's helper.
+	if service := connect(executable); service != nil {
+		return service, nil, nil
+	}
+	return nil, exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), path, "--linux-supervisor"), nil
+}
+
 func startVPN(payload json.RawMessage) (any, error) {
 	var request vpnRequest
 	if decodeLinuxJSON(payload, &request) != nil {
@@ -396,17 +413,12 @@ func startVPN(payload json.RawMessage) (any, error) {
 			return nil, errors.New("native_unavailable")
 		}
 		command = exec.Command(executable, "--linux-supervisor")
-		// An administrator may have let this account start the supervisor through the VPN service.
 		if os.Geteuid() != 0 {
-			service = linuxServiceConnection(executable)
-		}
-		if os.Geteuid() != 0 && service == nil {
 			// Installing the helper waits for authentication; keep the broker unlocked.
-			helper, err := linuxHelper(executable)
+			service, command, err = chooseLinuxSupervisor(executable, linuxServiceConnection, linuxHelper)
 			if err != nil {
 				return nil, err
 			}
-			command = exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), helper, "--linux-supervisor")
 		}
 	}
 	events := func(reply linuxReply) {
@@ -634,11 +646,12 @@ func platformMain() (bool, int) {
 		keepLinuxServiceSocket()
 		executable, err := os.Executable()
 		trusted := err == nil && linuxTrusted(executable)
+		current := func(users []int) bool { return err == nil && linuxServiceSystem.current(executable, users) }
 		output := os.Stdout
 		os.Stdout = os.Stderr
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 		defer cancel()
-		return true, linuxServiceBroker(ctx, os.Stdin, output, os.Args[2], trusted, linuxSupervisor)
+		return true, linuxServiceBroker(ctx, os.Stdin, output, os.Args[2], trusted, current, linuxSupervisor)
 	}
 	if len(os.Args) != 2 {
 		return false, 0
@@ -656,7 +669,7 @@ func platformMain() (bool, int) {
 		return true, 0
 	}
 	if mode == "--install-helper" {
-		if installLinuxHelper() != nil {
+		if _, err := installLinuxHelper(); err != nil {
 			return true, 1
 		}
 		return true, 0

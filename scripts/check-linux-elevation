@@ -18,7 +18,10 @@ ROOT=Path(__file__).resolve().parent.parent
 vpn=runpy.run_path(str(ROOT/'scripts/check-linux-vpn'))
 run=vpn['run']
 Core=vpn['Core']
-# What the core's VPN service unit holds (service_linux.go); the client takes only this exact text.
+# What the core's VPN service units hold (service_linux.go); the client and the broker take only
+# this exact text.
+SOCKET_UNIT=('[Unit]\nDescription=Elarni VPN helper socket\n\n[Socket]\nListenStream=/run/elarni-vpn.sock\n'
+    'SocketMode=0666\nAccept=yes\nMaxConnections=16\n\n[Install]\nWantedBy=sockets.target\n')
 SERVICE_UNIT=('[Unit]\nDescription=Elarni VPN helper\nCollectMode=inactive-or-failed\n\n[Service]\n'
     'ExecStart={helper} --linux-broker {users}\nStandardInput=socket\nStandardOutput=socket\n'
     'StandardError=null\nKillMode=mixed\n')
@@ -159,14 +162,17 @@ def isolated(core, user, protocol='vless', appimage=None):
         run('mount','--bind',str(units),'/etc/systemd/system')
         unit=units/'elarni-vpn@.service'
         unit.write_text(SERVICE_UNIT.format(helper=helper,users=account.pw_uid))
+        socket_unit=units/'elarni-vpn.socket'
+        socket_unit.write_text(SOCKET_UNIT)
         listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
         listener.bind('/run/elarni-vpn.sock');os.chmod('/run/elarni-vpn.sock',0o666);listener.listen(16)
-        accepted,services=[],[]
+        # stale: the ExecStart line systemd still starts brokers with after the unit file changed.
+        accepted,services,stale=[],[],[]
         def accept():
             while True:
                 try:connection,_=listener.accept()
                 except OSError:return
-                line=next(line for line in unit.read_text().splitlines() if line.startswith('ExecStart='))
+                line=stale[0] if stale else next(line for line in unit.read_text().splitlines() if line.startswith('ExecStart='))
                 accepted.append(line)
                 with connection:
                     service=subprocess.Popen(line.removeprefix('ExecStart=').split(),stdin=connection,
@@ -196,6 +202,26 @@ def isolated(core, user, protocol='vless', appimage=None):
             reply=owner.replies.get(timeout=15)
             assert reply.get('success') is False and reply.get('error')=='elevation_denied',reply
             assert len(accepted)==1,'An unlisted account dialed the service'
+            owner.close();vpn['wait_clean']()
+            # A socket unit other than the one Elarni writes is not dialed.
+            unit.write_text(SERVICE_UNIT.format(helper=helper,users=account.pw_uid))
+            socket_unit.write_text(SOCKET_UNIT.replace('MaxConnections=16\n','MaxConnections=17\n'))
+            owner=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(owner)
+            owner.send('runVPN',request)
+            reply=owner.replies.get(timeout=15)
+            assert reply.get('success') is False and reply.get('error')=='elevation_denied',reply
+            assert len(accepted)==1,'A changed socket unit was dialed'
+            owner.close();vpn['wait_clean']()
+            # A broker started with accounts the unit file no longer holds refuses before the hello.
+            socket_unit.write_text(SOCKET_UNIT)
+            stale.append('ExecStart='+helper+' --linux-broker '+str(account.pw_uid)+','+str(account.pw_uid+1))
+            owner=Core(client,user=account.pw_uid,group=account.pw_gid,env=env);owners.append(owner)
+            owner.send('runVPN',request)
+            reply=owner.replies.get(timeout=15)
+            assert reply.get('success') is False and reply.get('error')=='elevation_denied',reply
+            assert len(accepted)==2,'The stale broker was not dialed: '+str(accepted)
+            try:assert services[1].wait(timeout=10)==1,'The stale broker did not refuse'
+            except subprocess.TimeoutExpired:raise AssertionError('The stale broker kept its connection')
             owner.close();vpn['wait_clean']()
             authority.kill();authority.wait(timeout=5)
         finally:

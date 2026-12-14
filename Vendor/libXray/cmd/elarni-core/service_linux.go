@@ -29,6 +29,7 @@ const (
 	linuxServiceUnits      = "/etc/systemd/system"
 	linuxServiceSocketPath = "/run/elarni-vpn.sock"
 	linuxServiceSocketUnit = "elarni-vpn.socket"
+	linuxServiceLock       = "/run/elarni-vpn.lock"
 	linuxServiceUnit       = "elarni-vpn@.service"
 	linuxServiceMaxUsers   = 32
 )
@@ -119,12 +120,14 @@ func validLinuxServiceHelper(path string) bool {
 // linuxServiceHost is where the units live and how systemd is told; tests replace it.
 type linuxServiceHost struct {
 	units     string
+	lock      string // serializes the changes of root processes
 	systemctl func(arguments ...string) error
 	trusted   func(helper string) bool
 }
 
 var linuxServiceSystem = linuxServiceHost{
 	units: linuxServiceUnits,
+	lock:  linuxServiceLock,
 	systemctl: func(arguments ...string) error {
 		tool := linuxTool("systemctl")
 		if tool == "" {
@@ -147,17 +150,50 @@ func (host linuxServiceHost) read() (linuxService, bool) {
 }
 
 func readLinuxService(path string) (linuxService, bool) {
-	file, err := os.Open(path)
+	text, err := readLinuxUnit(path)
 	if err != nil {
 		return linuxService{}, false
+	}
+	service, err := parseLinuxService(text)
+	return service, err == nil
+}
+
+// readLinuxUnit returns up to 16 KiB of a unit file, more than any unit Elarni writes.
+func readLinuxUnit(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
 	}
 	defer file.Close()
 	text, err := io.ReadAll(io.LimitReader(file, 16*1024))
+	return string(text), err
+}
+
+// current reports whether the units on disk are the ones a broker started from helper for users
+// runs under: systemd may still start brokers from a definition the files no longer hold.
+func (host linuxServiceHost) current(helper string, users []int) bool {
+	socket, err := readLinuxUnit(filepath.Join(host.units, linuxServiceSocketUnit))
+	service, found := host.read()
+	return err == nil && socket == linuxServiceSocketText && found && service.helper == helper && slices.Equal(service.users, users)
+}
+
+// acquire waits for the other root processes changing the units; closing the file lets them go on.
+func (host linuxServiceHost) acquire() (*os.File, error) {
+	file, err := os.OpenFile(host.lock, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
-		return linuxService{}, false
+		return nil, err
 	}
-	service, err := parseLinuxService(string(text))
-	return service, err == nil
+	for {
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
 }
 
 // write replaces a unit file in one step, readable by all and writable only by its owner (root).
@@ -180,6 +216,11 @@ func (host linuxServiceHost) write(name, text string) error {
 // change lists or unlists uid. Adding points the unit at helper, the caller's own executable;
 // removing keeps the helper the unit had, and removes the service with its last account.
 func (host linuxServiceHost) change(add bool, uid int, helper string) error {
+	lock, err := host.acquire()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if uid <= 0 || uint64(uid) >= math.MaxUint32 {
 		return errors.New("vpn_service_failed")
 	}
@@ -225,6 +266,11 @@ func (host linuxServiceHost) change(add bool, uid int, helper string) error {
 
 // repoint moves an existing unit to helper, a newly installed build, for the same accounts.
 func (host linuxServiceHost) repoint(helper string) error {
+	lock, err := host.acquire()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	service, found := host.read()
 	if !found || service.helper == helper {
 		return nil
@@ -249,13 +295,19 @@ func changeLinuxVPNService(change string) error {
 	if err != nil {
 		return err
 	}
+	// A portable build's installer, approved by the same prompt: the unit names the helper it installs.
+	if !linuxTrusted(executable) {
+		if executable, err = installLinuxHelper(); err != nil {
+			return err
+		}
+	}
 	return linuxServiceSystem.change(change == "add", uid, executable)
 }
 
 // linuxServiceBroker is the root process systemd starts for one connection (input, and output to
 // the same socket). It serves the connection's account when the unit lists it, as the supervisor
 // pkexec would start for it; any other account gets one refusal and nothing it sent is read.
-func linuxServiceBroker(ctx context.Context, input *os.File, output io.Writer, list string, trusted bool, supervise func(context.Context, io.Reader, io.Writer, int) int) int {
+func linuxServiceBroker(ctx context.Context, input *os.File, output io.Writer, list string, trusted bool, current func(users []int) bool, supervise func(context.Context, io.Reader, io.Writer, int) int) int {
 	raw, err := input.SyscallConn()
 	var peer *unix.Ucred
 	peerErr := errors.New("vpn_service_denied")
@@ -267,7 +319,8 @@ func linuxServiceBroker(ctx context.Context, input *os.File, output io.Writer, l
 		return 1
 	}
 	users, err := parseLinuxServiceUsers(list)
-	if err != nil || !trusted || peer.Uid == 0 || !slices.Contains(users, int(peer.Uid)) {
+	// The units on disk must still be the ones this broker was started from.
+	if err != nil || !trusted || peer.Uid == 0 || !slices.Contains(users, int(peer.Uid)) || !current(users) {
 		_ = linuxWriteFrame(output, linuxReply{Error: "vpn_service_denied"})
 		return 1
 	}
@@ -291,18 +344,19 @@ func keepLinuxServiceSocket() {
 
 // linuxServiceClient chooses between the VPN service and the pkexec path; tests replace its parts.
 type linuxServiceClient struct {
-	unit, socket string
-	helper       func() string // this build's root-owned helper, "" when it has none
-	trusted      func(helper string) bool
-	wait         time.Duration
+	unit, socketUnit, socket string
+	helper                   func() string // this build's root-owned helper, "" when it has none
+	trusted                  func(helper string) bool
+	wait                     time.Duration
 }
 
 // linuxServiceConnection returns a connection to a root supervisor when the service admits this
 // account with this build's helper, or nil: the app then asks pkexec as before.
 func linuxServiceConnection(executable string) *net.UnixConn {
 	return linuxServiceClient{
-		unit:   filepath.Join(linuxServiceUnits, linuxServiceUnit),
-		socket: linuxServiceSocketPath,
+		unit:       filepath.Join(linuxServiceUnits, linuxServiceUnit),
+		socketUnit: filepath.Join(linuxServiceUnits, linuxServiceSocketUnit),
+		socket:     linuxServiceSocketPath,
 		helper: func() string {
 			if linuxTrusted(executable) {
 				return executable
@@ -324,6 +378,9 @@ func (client linuxServiceClient) connect(uid int) *net.UnixConn {
 		return nil
 	}
 	if helper := client.helper(); helper == "" || helper != service.helper || !client.trusted(helper) {
+		return nil
+	}
+	if socket, err := readLinuxUnit(client.socketUnit); err != nil || socket != linuxServiceSocketText {
 		return nil
 	}
 	deadline := time.Now().Add(client.wait)
@@ -370,21 +427,42 @@ func setVPNService(payload json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, errors.New("native_unavailable")
 	}
-	helper, err := linuxHelper(executable)
-	if err != nil {
-		return nil, err
-	}
 	change := "remove"
 	if request.Enabled {
 		change = "add"
 	}
-	err = exec.Command(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), helper, "--vpn-service", change).Run()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
-		return nil, errors.New("elevation_denied")
-	}
-	if err != nil {
-		return nil, errors.New("vpn_service_failed")
+	if err := elevateLinuxVPNService(executable, change, linuxHelperTrusted); err != nil {
+		return nil, err
 	}
 	return vpnServiceStatus(), nil
+}
+
+// elevateLinuxVPNService runs the root side of setVPNService behind one prompt: as this build's
+// root-owned helper, or as its installer, which installs the helper first.
+func elevateLinuxVPNService(executable, change string, helperTrusted func(string) bool) error {
+	program := executable
+	if !linuxTrusted(executable) {
+		digest, err := fileDigest(executable)
+		if err != nil {
+			return errors.New("native_unavailable")
+		}
+		program = filepath.Join(helperDirectory(linuxHelperRoot, digest), "elarni-core")
+		if !helperTrusted(program) {
+			installer, cleanup, err := linuxInstaller(executable, digest)
+			if err != nil {
+				return errors.New("native_unavailable")
+			}
+			defer cleanup()
+			program = installer
+		}
+	}
+	err := linuxElevate(linuxTool("pkexec", "/usr/bin", "/run/wrappers/bin"), program, "--vpn-service", change)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127) {
+		return errors.New("elevation_denied")
+	}
+	if err != nil {
+		return errors.New("vpn_service_failed")
+	}
+	return nil
 }
