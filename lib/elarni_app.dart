@@ -969,13 +969,19 @@ class _ElarniHomeState extends State<ElarniHome> {
         for (final node in group.nodes)
           if (node.isVPN) (node.id, node.name, group.name, node.protocol),
     ];
-    Widget perAppRouting() => PerAppRoutingEditor(
+    Widget perAppRouting({
+      required Widget Function(Widget editor, Widget? saveBar) pinnedLayout,
+      required EdgeInsetsGeometry pinnedBarPadding,
+    }) => PerAppRoutingEditor(
       settings: perAppSettings,
       windows: widget.windows,
       linux: widget.linux,
       servers: perAppServers,
       enabled: !_busy,
       settingsLoaded: _settingsLoaded,
+      connected: _state == TunnelState.connected,
+      pinnedLayout: pinnedLayout,
+      pinnedBarPadding: pinnedBarPadding,
       draft: _perAppDraft,
       checkRules: widget.tunnelControl.checkProcessRules,
       readConnections: widget.tunnelControl.readConnections,
@@ -2273,62 +2279,88 @@ class _ElarniHomeState extends State<ElarniHome> {
       Widget? action,
       String? caption,
       ScrollController? controller,
+      // Pinned under the list across the pane, on screen at any scroll offset.
+      Widget? bottom,
     }) => Material(
       color: Theme.of(context).colorScheme.surfaceContainerLow,
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 920),
-          child: ListView(
-            key: ValueKey(key),
-            controller: controller,
-            padding: EdgeInsets.all(narrowPage ? 16 : 24),
-            children: [
-              if (title != null)
-              Row(
-                // The action sits by the title, not by the caption under it.
-                crossAxisAlignment: caption == null
-                    ? CrossAxisAlignment.center
-                    : CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(title, style: elarniTitleStyle(context)),
-                        if (caption != null)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 2),
-                            child: Text(
-                              caption,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurfaceVariant,
-                              ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: elarniPageMaxWidth),
+                child: ListView(
+                  key: ValueKey(key),
+                  controller: controller,
+                  padding: EdgeInsets.all(narrowPage ? 16 : 24),
+                  children: [
+                    if (title != null)
+                      Row(
+                        // The action sits by the title, not by the caption under it.
+                        crossAxisAlignment: caption == null
+                            ? CrossAxisAlignment.center
+                            : CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(title, style: elarniTitleStyle(context)),
+                                if (caption != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 2),
+                                    child: Text(
+                                      caption,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: Theme.of(
+                                          context,
+                                        ).colorScheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             ),
                           ),
-                      ],
-                    ),
-                  ),
-                  ?action,
-                ],
+                          ?action,
+                        ],
+                      ),
+                    if (title != null)
+                      SizedBox(height: caption == null ? 20 : 16),
+                    for (final child in children)
+                      if (child is Card)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: child,
+                        )
+                      else
+                        child,
+                  ],
+                ),
               ),
-              if (title != null) SizedBox(height: caption == null ? 20 : 16),
-              for (final child in children)
-                if (child is Card)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: child,
-                  )
-                else
-                  child,
-            ],
+            ),
           ),
-        ),
+          ?bottom,
+        ],
       ),
     );
+    // The per-app view pins its save bar under the list; the other Routing
+    // views have none.
+    Widget routingPage(
+      bool narrowPage,
+      Widget Function(Widget? perApp, Widget? saveBar) page,
+    ) => _routingTab == 1
+        ? perAppRouting(
+            pinnedLayout: page,
+            // Lined up with the editor: the list's padding and the pane's.
+            pinnedBarPadding: EdgeInsets.symmetric(
+              horizontal: narrowPage ? 16 : 44,
+              vertical: 10,
+            ),
+          )
+        : page(null, null);
     return ElarniShell(
       page: _page,
       onNavigate: (page) => unawaited(_navigate(page)),
@@ -2421,130 +2453,136 @@ class _ElarniHomeState extends State<ElarniHome> {
                           ),
                         ),
                       ),
-                    DesktopPage.routing => pageList(
-                      'routing-list',
-                      _routingTab == null ? l10n.routing : null,
-                      [
-                        if (_routingTab == null)
-                          Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              narrowPage ? 0 : 20,
-                              4,
-                              narrowPage ? 0 : 20,
-                              0,
-                            ),
-                            child: routingOverview(),
-                          )
-                        else if (!(_routingTab == 1 && _perAppSubView))
-                          Align(
-                            alignment: AlignmentDirectional.centerStart,
-                            child: Padding(
-                              padding: EdgeInsetsDirectional.only(
-                                start: narrowPage ? 0 : 12,
+                    DesktopPage.routing => routingPage(
+                      narrowPage,
+                      (perApp, saveBar) => pageList(
+                        'routing-list',
+                        _routingTab == null ? l10n.routing : null,
+                        [
+                          if (_routingTab == null)
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                narrowPage ? 0 : 20,
+                                4,
+                                narrowPage ? 0 : 20,
+                                0,
                               ),
-                              child: TextButton.icon(
-                                key: const Key('routing-back'),
-                                onPressed: () =>
-                                    unawaited(_openRoutingTab(null)),
-                                icon: const Icon(
-                                  CupertinoIcons.chevron_left,
-                                  size: 16,
+                              child: routingOverview(),
+                            )
+                          else if (!(_routingTab == 1 && _perAppSubView))
+                            Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Padding(
+                                padding: EdgeInsetsDirectional.only(
+                                  start: narrowPage ? 0 : 12,
                                 ),
-                                label: Text(l10n.backToRouting),
+                                child: TextButton.icon(
+                                  key: const Key('routing-back'),
+                                  onPressed: () =>
+                                      unawaited(_openRoutingTab(null)),
+                                  icon: const Icon(
+                                    CupertinoIcons.chevron_left,
+                                    size: 16,
+                                  ),
+                                  label: Text(l10n.backToRouting),
+                                ),
                               ),
                             ),
-                          ),
-                        if (_routingTab == 2)
-                          Padding(
-                            padding: EdgeInsets.fromLTRB(
-                              narrowPage ? 0 : 20,
-                              8,
-                              narrowPage ? 0 : 20,
-                              0,
-                            ),
-                            child: networkRoutes(),
-                          )
-                        else if (_routingTab == 1)
-                          Padding(
-                            // The back link above comes and goes; the key
-                            // keeps the editor's state across that.
-                            key: const ValueKey('per-app-editor-pane'),
-                            padding: EdgeInsets.fromLTRB(
-                              narrowPage ? 0 : 20,
-                              _perAppSubView ? 0 : 8,
-                              narrowPage ? 0 : 20,
-                              0,
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                // Defaults shown before a load name no mode.
-                                if (!_perAppSubView &&
-                                    _settingsLoaded &&
-                                    !_settings.xrayTunEnabled) ...[
-                                  Builder(
-                                    builder: (context) {
-                                      final warnTone = statusToneColors(
-                                        context,
-                                        StatusTone.warning,
-                                      );
-                                      return Container(
-                                        width: double.infinity,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 10,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: warnTone.$2,
-                                          borderRadius: BorderRadius.circular(
-                                            10,
+                          if (_routingTab == 2)
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                narrowPage ? 0 : 20,
+                                8,
+                                narrowPage ? 0 : 20,
+                                0,
+                              ),
+                              child: networkRoutes(),
+                            )
+                          else if (_routingTab == 1)
+                            Padding(
+                              // The back link above comes and goes; the key
+                              // keeps the editor's state across that.
+                              key: const ValueKey('per-app-editor-pane'),
+                              padding: EdgeInsets.fromLTRB(
+                                narrowPage ? 0 : 20,
+                                _perAppSubView ? 0 : 8,
+                                narrowPage ? 0 : 20,
+                                0,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  // Defaults shown before a load name no mode.
+                                  if (!_perAppSubView &&
+                                      _settingsLoaded &&
+                                      !_settings.xrayTunEnabled) ...[
+                                    Builder(
+                                      builder: (context) {
+                                        final warnTone = statusToneColors(
+                                          context,
+                                          StatusTone.warning,
+                                        );
+                                        return Container(
+                                          width: double.infinity,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 10,
                                           ),
-                                        ),
-                                        child: Text(
-                                          // macOS has no connection mode, only the
-                                          // Xray TUN switch.
-                                          widget.desktopCore
-                                              ? l10n.perAppNeedsVpnMode(
-                                                  l10n.systemWideVpn,
-                                                )
-                                              : l10n.perAppNeedsXrayTun,
-                                          key: const Key(
-                                            'per-app-needs-vpn-mode',
+                                          decoration: BoxDecoration(
+                                            color: warnTone.$2,
+                                            borderRadius: BorderRadius.circular(
+                                              10,
+                                            ),
                                           ),
-                                          style: TextStyle(
-                                            color: warnTone.$1,
-                                            fontSize: 13,
+                                          child: Text(
+                                            // macOS has no connection mode, only the
+                                            // Xray TUN switch.
+                                            widget.desktopCore
+                                                ? l10n.perAppNeedsVpnMode(
+                                                    l10n.systemWideVpn,
+                                                  )
+                                                : l10n.perAppNeedsXrayTun,
+                                            key: const Key(
+                                              'per-app-needs-vpn-mode',
+                                            ),
+                                            style: TextStyle(
+                                              color: warnTone.$1,
+                                              fontSize: 13,
+                                            ),
                                           ),
-                                        ),
-                                      );
-                                    },
-                                  ),
-                                  const SizedBox(height: 16),
+                                        );
+                                      },
+                                    ),
+                                    const SizedBox(height: 16),
+                                  ],
+                                  ?perApp,
                                 ],
-                                perAppRouting(),
-                              ],
+                              ),
                             ),
-                          ),
-                      ],
-                      narrowPage: narrowPage,
-                      controller: _routingScroll,
-                      // The path lists the profiles, as Subscriptions does.
-                      caption:
-                          _routingTab == null && _routing.profiles.isNotEmpty
-                          ? l10n.routingProfilesCount(
-                              _routing.profiles.length,
-                              _routing.profiles
-                                  .where((profile) => profile.enabled)
-                                  .length,
-                            )
-                          : null,
-                      action: _routingTab == null
-                          ? IconButton(
-                              tooltip: l10n.refreshProfiles,
-                              onPressed: _busy ? null : _refreshRouting,
-                              icon: const Icon(CupertinoIcons.arrow_clockwise),
-                            )
-                          : null,
+                        ],
+                        narrowPage: narrowPage,
+                        controller: _routingScroll,
+                        // The path lists the profiles, as Subscriptions does.
+                        caption:
+                            _routingTab == null && _routing.profiles.isNotEmpty
+                            ? l10n.routingProfilesCount(
+                                _routing.profiles.length,
+                                _routing.profiles
+                                    .where((profile) => profile.enabled)
+                                    .length,
+                              )
+                            : null,
+                        action: _routingTab == null
+                            ? IconButton(
+                                tooltip: l10n.refreshProfiles,
+                                onPressed: _busy ? null : _refreshRouting,
+                                icon: const Icon(
+                                  CupertinoIcons.arrow_clockwise,
+                                ),
+                              )
+                            : null,
+                        bottom: saveBar,
+                      ),
                     ),
                     DesktopPage.subscriptions => pageList(
                       'subscriptions-list',

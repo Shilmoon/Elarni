@@ -169,7 +169,10 @@ ThemeData elarniTheme({
       backgroundColor: surface,
       surfaceTintColor: Colors.transparent,
       titleTextStyle: titleLarge,
-      constraints: const BoxConstraints(minWidth: 280, maxWidth: 480),
+      constraints: const BoxConstraints(
+        minWidth: 280,
+        maxWidth: elarniDialogMaxWidth,
+      ),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
     menuTheme: MenuThemeData(
@@ -257,6 +260,12 @@ const elarniMonoStyle = TextStyle(
 /// Vertical gap between a field or selector label and its control.
 const double elarniFieldLabelGap = 4;
 
+/// The widest a desktop page's list grows, centred in a wider pane.
+const double elarniPageMaxWidth = 920;
+
+/// The widest a dialog grows for its text.
+const double elarniDialogMaxWidth = 480;
+
 /// Shared label text style above desktop fields and selectors: 13, onSurfaceVariant.
 TextStyle elarniFieldLabelStyle(BuildContext context) => TextStyle(
   fontSize: 13,
@@ -340,6 +349,7 @@ class ElarniSelect<T> extends StatefulWidget {
     this.hint,
     this.selectedChild,
     this.isExpanded = false,
+    this.borderColor,
     super.key,
   });
 
@@ -355,6 +365,10 @@ class ElarniSelect<T> extends StatefulWidget {
   /// Shown in the closed control in place of the chosen item's child.
   final Widget? selectedChild;
   final bool isExpanded;
+
+  /// The closed control's border in place of the outline colour, such as
+  /// for a value that is not saved yet.
+  final Color? borderColor;
 
   @override
   State<ElarniSelect<T>> createState() => _ElarniSelectState<T>();
@@ -531,7 +545,7 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
                   textStyle: textStyle,
                   foregroundColor: scheme.onSurface,
                   backgroundColor: scheme.surfaceContainerLow,
-                  side: BorderSide(color: scheme.outline),
+                  side: BorderSide(color: widget.borderColor ?? scheme.outline),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(8),
                   ),

@@ -595,7 +595,62 @@
   "executableRule": "Executable rule",
   "appBundleIncludesHelpers": "App bundle · includes helpers",
   "noAppsSelected": "No apps selected. Add apps to create a routing rule.",
-  "selectedApps": "Selected apps",
+  "selectedAppsCount": "Selected apps · {count}",
+  "@selectedAppsCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "perAppUnsaved": "Not saved:",
+  "perAppNotSavedTag": "Not saved",
+  "perAppInList": "In list",
+  "perAppWillBeRemoved": "Will be removed on save",
+  "perAppRestore": "Restore",
+  "perAppDiscardAll": "Discard all",
+  "perAppSavedMark": "✓ Saved",
+  "perAppSummaryMode": "mode: {mode}",
+  "@perAppSummaryMode": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppSummaryTarget": "target of {apps}",
+  "@perAppSummaryTarget": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppSummaryRule": "rule of {apps}",
+  "@perAppSummaryRule": {
+    "placeholders": {
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "perAppSummaryMore": "{names} and {count} more",
+  "@perAppSummaryMore": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "perAppSummaryList": "app list",
+  "perAppSaveReconnectsApps": "Saving reconnects the apps whose route changes. Other apps keep their connections.",
+  "perAppSaveRestarts": "Saving restarts the connection for a few seconds; open connections drop.",
+  "perAppLeaveTitle": "Save changes?",
+  "perAppLeaveStay": "Stay",
+  "perAppLeaveDiscard": "Don't save",
   "perAppOnlySelected": "Only selected",
   "perAppBypassSelected": "Bypass selected",
   "perAppRouting": "Per-app routing",

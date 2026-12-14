@@ -2726,8 +2726,8 @@ void main() {
         );
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await reveal(tester, find.text('Done'));
-        await tester.tap(find.text('Done'));
+        await reveal(tester, find.text('Back to apps'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         final target = find.byKey(const Key('per-app-target:curl'));
         await reveal(tester, target);
@@ -2998,8 +2998,8 @@ void main() {
         );
         await tester.tap(find.text('Update draft'));
         await tester.pumpAndSettle();
-        await reveal(tester, find.text('Done'));
-        await tester.tap(find.text('Done'));
+        await reveal(tester, find.text('Back to apps'));
+        await tester.tap(find.text('Back to apps'));
         await tester.pumpAndSettle();
         await reveal(tester, find.text('Save changes'));
         final readsBefore = reads;
@@ -3978,8 +3978,8 @@ void main() {
     // Other settings still say it over the page.
     control.onUpdate = (_) async =>
         throw PlatformException(code: 'busy', message: 'native text');
-    await reveal(tester, find.widgetWithText(TextButton, 'Cancel'));
-    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await reveal(tester, find.widgetWithText(TextButton, 'Discard all'));
+    await tester.tap(find.widgetWithText(TextButton, 'Discard all'));
     await tester.pumpAndSettle();
     await openSettings(tester);
     await selectCategory(tester, SettingsCategory.advanced);
@@ -4918,6 +4918,207 @@ void main() {
     expect(center('settings').dy, greaterThan(800));
   });
 
+  testWidgets('the per-app save bar stays under a list taller than the window', (
+    tester,
+  ) async {
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..phase = 'connected'
+      ..settings = TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [for (var i = 0; i < 40; i++) 'app$i.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await openPerAppRouting(tester);
+    final bar = find.byKey(const Key('per-app-save-bar'));
+    expect(bar, findsNothing);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Only selected'));
+    await tester.pumpAndSettle();
+    final list = find.byKey(const ValueKey('routing-list'));
+    final scrollable = find
+        .descendant(of: list, matching: find.byType(Scrollable))
+        .first;
+    expect(
+      tester.state<ScrollableState>(scrollable).position.maxScrollExtent,
+      greaterThan(900),
+    );
+    // On screen under the list, at either end of it.
+    final pinned = tester.getRect(bar);
+    expect(pinned.top, greaterThanOrEqualTo(tester.getRect(list).bottom));
+    expect(pinned.bottom, lessThanOrEqualTo(900));
+    await tester.drag(list, const Offset(0, -3000));
+    await tester.pumpAndSettle();
+    expect(
+      tester.state<ScrollableState>(scrollable).position.pixels,
+      greaterThan(900),
+    );
+    expect(tester.getRect(bar), pinned);
+    // Connected in VPN mode on Windows, saving reconnects only some apps.
+    expect(
+      find.text(
+        'Saving reconnects the apps whose route changes. Other apps keep '
+        'their connections.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const Key('per-app-save')));
+    await tester.pumpAndSettle();
+    expect(control.settings.perAppMode, 'proxyOnly');
+    expect(bar, findsNothing);
+    expect(find.byKey(const Key('per-app-saved')), findsOneWidget);
+  });
+
+  testWidgets('long unsaved app names leave the save bar and the leave '
+      'question their buttons in a narrow window', (tester) async {
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(xrayTunEnabled: true);
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(400, 1400));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(MenuItemButton, 'Bypass selected'));
+    await tester.pumpAndSettle();
+    final names = [for (var i = 1; i <= 3; i++) '${'a' * 990}$i.exe'];
+    for (final label in [
+      'Add apps',
+      'Profile & executable tools',
+      'Edit executable rules',
+    ]) {
+      await tester.ensureVisible(find.text(label));
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    await tester.enterText(
+      fieldLabeled('Executable names or full paths'),
+      names.join('\n'),
+    );
+    for (final label in ['Update draft', 'Back to apps']) {
+      await tester.ensureVisible(find.text(label));
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    await tester.binding.setSurfaceSize(const Size(400, 700));
+    await tester.pumpAndSettle();
+    final screen = Offset.zero & const Size(400, 700);
+    void onScreen(List<String> keys) {
+      for (final key in keys) {
+        final button = find.byKey(Key(key));
+        expect(button.hitTestable(), findsOneWidget, reason: key);
+        expect(screen.contains(tester.getRect(button).bottomRight), isTrue);
+      }
+    }
+
+    // The full summary is in a tooltip and the semantics, the bar shows less.
+    final summary = find.byKey(const Key('per-app-unsaved-summary'));
+    final full = tester.widget<Text>(summary).textSpan!.toPlainText();
+    expect(full, contains(names.last));
+    expect(
+      tester
+          .widget<Tooltip>(
+            find.ancestor(of: summary, matching: find.byType(Tooltip)),
+          )
+          .message,
+      full,
+    );
+    final semantics = tester.ensureSemantics();
+    expect(tester.getSemantics(summary).label, contains(names.last));
+    semantics.dispose();
+    onScreen(['per-app-revert', 'per-app-save']);
+    await tester.tap(find.byKey(const Key('nav-home')));
+    await tester.pumpAndSettle();
+    onScreen([
+      'per-app-leave-stay',
+      'per-app-leave-discard',
+      'per-app-leave-save',
+    ]);
+    // The question's summary scrolls to its end rather than being cut off.
+    final asked = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(Scrollable),
+    );
+    expect(asked, findsOneWidget);
+    expect(
+      tester.state<ScrollableState>(asked).position.maxScrollExtent,
+      greaterThan(0),
+    );
+    await tester.tap(find.byKey(const Key('per-app-leave-stay')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('per-app-revert')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
+  });
+
+  // An edit in the per-app list of a 1280×800 window, in [locale].
+  Future<void> editPerAppWide(WidgetTester tester, String locale) async {
+    tester.platformDispatcher.localesTestValue = [Locale(locale)];
+    addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+    addTearDown(() => appLocale = const Locale('en'));
+    desktopPreferences(tester);
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['app.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byKey(const Key('per-app-routing-mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(MenuItemButton).last);
+    await tester.pumpAndSettle();
+  }
+
+  for (final locale in ['en', 'ru']) {
+    testWidgets('the leave question keeps its buttons in one row ($locale)', (
+      tester,
+    ) async {
+      await editPerAppWide(tester, locale);
+      await tester.tap(find.byKey(const Key('nav-home')));
+      await tester.pumpAndSettle();
+      final [stay, discard, save] = [
+        for (final key in ['stay', 'discard', 'save'])
+          tester.getRect(find.byKey(Key('per-app-leave-$key'))),
+      ];
+      expect(discard.center.dy, closeTo(stay.center.dy, 0.01));
+      expect(save.center.dy, closeTo(stay.center.dy, 0.01));
+      expect(stay.right, lessThan(discard.left));
+      expect(discard.right, lessThan(save.left));
+    });
+  }
+
+  testWidgets('the pinned per-app save bar runs across the pane', (
+    tester,
+  ) async {
+    await editPerAppWide(tester, 'en');
+    final bar = tester.getRect(find.byKey(const Key('per-app-save-bar')));
+    final pane = tester.getRect(
+      find
+          .ancestor(
+            of: find.byKey(const ValueKey('routing-list')),
+            matching: find.byType(Material),
+          )
+          .first,
+    );
+    expect(pane.right, 1280);
+    expect(bar.left, closeTo(pane.left, 0.01));
+    expect(bar.right, closeTo(pane.right, 0.01));
+    // Its text and buttons stay in the list's column.
+    final column = tester.getRect(find.byKey(const Key('per-app-routing-mode')));
+    expect(column.width, lessThan(pane.width - 100));
+    final summary = find.byKey(const Key('per-app-unsaved-summary'));
+    expect(tester.getRect(summary).left, closeTo(column.left, 0.01));
+    final saveButton = find.byKey(const Key('per-app-save'));
+    expect(tester.getRect(saveButton).right, closeTo(column.right, 0.01));
+  });
+
   testWidgets('a narrow window gives the per-app editor the page width', (
     tester,
   ) async {
@@ -4940,6 +5141,42 @@ void main() {
         reason: '$width',
       );
     }
+  });
+
+  // The tag beside the name once took the row, leaving the name a letter a line.
+  testWidgets('a narrow picker keeps a tagged app name on one line', (
+    tester,
+  ) async {
+    const desktop = MethodChannel('com.elarni/desktop');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(desktop, (call) async {
+      if (call.method != 'routingApplications') return null;
+      return [
+        {'name': 'Discord', 'process': 'discord.exe'},
+        {'name': 'Steam', 'process': 'steam.exe'},
+      ];
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(desktop, null));
+    final control = FakeTunnelControl()
+      ..settings = const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['discord.exe'],
+      );
+    await pumpApp(tester, control, windows: true);
+    await tester.binding.setSurfaceSize(const Size(400, 900));
+    await tester.pumpAndSettle();
+    await openPerAppRouting(tester);
+    await tester.tap(find.byTooltip('Remove Discord'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add apps'));
+    await tester.pumpAndSettle();
+    expect(find.text('Will be removed on save'), findsOneWidget);
+    final rows = find.byType(CheckboxListTile);
+    double nameHeight(String app) => tester
+        .getSize(find.descendant(of: rows, matching: find.text(app)))
+        .height;
+    expect(nameHeight('Discord'), nameHeight('Steam'));
   });
 
   // "No matching servers" offered a Clear search that did nothing.

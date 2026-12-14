@@ -2412,6 +2412,54 @@ extension _HomeEditors on _ElarniHomeState {
       ) ==
       true;
 
+  /// Asks whether to save the per-app edits that [summary] names before the
+  /// page closes: true saves them, false drops them, null stays.
+  Future<bool?> _askSavePerApp(String summary) => showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      // Wider than the theme lets it where its three buttons need it and the
+      // window has room; the summary still wraps at the theme's width.
+      constraints: const BoxConstraints(minWidth: 280),
+      title: Text(l10n.perAppLeaveTitle),
+      // Long app names can make it longer than the window.
+      content: summary.isEmpty
+          ? null
+          : ConstrainedBox(
+              // Less the dialog's content padding.
+              constraints: const BoxConstraints(
+                maxWidth: elarniDialogMaxWidth - 48,
+              ),
+              child: SingleChildScrollView(child: Text(summary)),
+            ),
+      actionsAlignment: MainAxisAlignment.spaceBetween,
+      actions: <Widget>[
+        TextButton(
+          key: const Key('per-app-leave-stay'),
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.perAppLeaveStay),
+        ),
+        // A Wrap would leave its spacing out of the width the dialog takes,
+        // and the buttons would no longer fit one row.
+        OverflowBar(
+          spacing: 8,
+          overflowAlignment: OverflowBarAlignment.end,
+          children: [
+            OutlinedButton(
+              key: const Key('per-app-leave-discard'),
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(l10n.perAppLeaveDiscard),
+            ),
+            FilledButton(
+              key: const Key('per-app-leave-save'),
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(l10n.save),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
+
   Future<void> _showRoutingDetails(String id) async {
     String? refreshError;
     await showDialog<void>(

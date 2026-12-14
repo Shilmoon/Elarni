@@ -706,14 +706,23 @@ class PerAppRoutingDraft {
       (view == _AppView.rules || view == _AppView.paste) &&
       input != inputOpened;
 
+  // The rule each rule replaced in Details stands for, by the rule now: the
+  // save bar says the rule of that app changed, not that one app went and
+  // another came.
+  final _replaced = <String, String>{};
+
   void reset(TunnelSettings saved) {
     _noteTargets(_saved, saved);
     _saved = saved;
+    _replaced.clear();
     settings = saved.copyWith(
       perAppProcesses: List.of(saved.perAppProcesses),
       perAppTargets: Map.of(saved.perAppTargets),
     );
   }
+
+  /// Drops the edits: the form shows the saved settings again.
+  void discard() => reset(_saved);
 
   void rebase(TunnelSettings saved) {
     if (identical(_saved, saved)) return;
@@ -729,8 +738,17 @@ class PerAppRoutingDraft {
       !mapEquals(settings.perAppTargets, _saved.perAppTargets);
 
   /// Set by the editor while it is on screen: saves the draft as "Save
-  /// changes" does and tells whether it was saved. Leaving the page calls it.
+  /// changes" does and tells whether it was saved. Leaving the page asks
+  /// first, then calls it.
   Future<bool> Function()? save;
+
+  /// The save running now, which tells whether it saved; leaving the page
+  /// waits for it instead of asking.
+  Future<bool>? saving;
+
+  /// Set by the editor while it is on screen: what the save bar says the
+  /// edits change, which leaving the page asks about.
+  String Function()? summary;
 
   /// Set by the editor while it is on screen: returns from a sub-view to the
   /// main selected-apps view without clearing the validation error.
@@ -772,6 +790,9 @@ class PerAppRoutingEditor extends StatefulWidget {
     this.linux = false,
     this.enabled = true,
     this.settingsLoaded = true,
+    this.connected = false,
+    this.pinnedLayout,
+    this.pinnedBarPadding = PerAppSaveBar.defaultPadding,
     this.onShowNetworkRoutes,
     this.onSubView,
     this.draft,
@@ -790,6 +811,18 @@ class PerAppRoutingEditor extends StatefulWidget {
   /// Whether [settings] were read; before that they are defaults, which say
   /// nothing of the connection mode.
   final bool settingsLoaded;
+
+  /// Whether the tunnel is up, so that a save applies to it at once; the
+  /// save bar then says what saving costs.
+  final bool connected;
+
+  /// Puts the editor on a page that pins [saveBar], while there is one,
+  /// under its scrolling list, so it stays on screen at any scroll offset.
+  /// Without it the bar follows the editor's own content.
+  final Widget Function(Widget editor, Widget? saveBar)? pinnedLayout;
+
+  /// The pinned save bar's padding, which lines its text up with the list.
+  final EdgeInsetsGeometry pinnedBarPadding;
 
   /// The servers an app can be sent through, as (ID, name, subscription
   /// name, protocol).
@@ -893,6 +926,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   Set<String>? _presetChosen;
   // The app list's chosen group; a search can show another one.
   _AppGroup _group = _AppGroup.apps;
+  // Saved from this editor, with no edit since: the heading says so.
+  bool _justSaved = false;
   bool get toolsExpanded => draft.toolsExpanded;
   set toolsExpanded(bool value) => draft.toolsExpanded = value;
 
@@ -928,6 +963,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     search.addListener(() => draft.search = search.text);
     input.addListener(() => draft.input = input.text);
     draft.save = _save;
+    draft.summary = _summaryText;
     draft.returnToSelected = _returnToSelected;
     _detailsChanged();
     _loadApps();
@@ -968,6 +1004,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   @override
   void dispose() {
     if (draft.save == _save) draft.save = null;
+    if (draft.summary == _summaryText) draft.summary = null;
     if (draft.returnToSelected == _returnToSelected) {
       draft.returnToSelected = null;
     }
@@ -1321,6 +1358,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         next.removeAt(index);
       } else {
         next[index] = rule;
+        draft._replaced[rule] = draft._replaced.remove(replaced) ?? replaced;
       }
       final target = targets[replaced];
       targets = {
@@ -2163,7 +2201,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     return covered == BigInt.one << size;
   }
 
-  Widget _targetSelect(String process, {double? width = 240}) {
+  Widget _targetSelect(
+    String process, {
+    double? width = 240,
+    bool unsaved = false,
+  }) {
     final current = targets[process] ?? _modeTarget;
     final base = [
       'direct',
@@ -2184,6 +2226,10 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         key: Key('per-app-target:$process'),
         value: current,
         isExpanded: true,
+        borderColor: unsaved
+            ? statusToneColors(context, StatusTone.warning).$1
+            : null,
+        selectedChild: unsaved ? _unsavedValue(_targetLabel(current)) : null,
         headings: {
           if (serverValues.isNotEmpty) base.length + 1: l10n.servers,
         },
@@ -2203,11 +2249,16 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                     ? await _proxyTarget(targets[process])
                     : value;
                 if (target == null || !mounted) return;
+                // The saved target again stays as it was saved, though it
+                // names the mode's own.
+                final saved =
+                    draft._saved.perAppTargets[_changes().kept[process]];
                 setState(
                   () => targets = {
                     for (final MapEntry(:key, :value) in targets.entries)
                       if (key != process) key: value,
-                    if (target != _modeTarget) process: target,
+                    if (target != _modeTarget || target == saved)
+                      process: target,
                   },
                 );
               }
@@ -2229,18 +2280,210 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
   /// The name this editor shows for [rule]'s app.
   String _appName(String rule) => _app(rule).name;
 
-  Future<bool> _save() => _operation(() async {
-    final error = profile.validationErrorFor(
-      draft.settings,
-      name: _appName,
-      edited: true,
-    );
-    if (error != null) {
-      _returnToSelected();
-      throw FormatException(error);
+  /// Saves the draft; a save from Add apps goes back to the list, whose
+  /// heading then says it was saved.
+  Future<bool> _save() async {
+    final from = view;
+    final saving = draft.saving = _operation(() async {
+      final error = profile.validationErrorFor(
+        draft.settings,
+        name: _appName,
+        edited: true,
+      );
+      if (error != null) {
+        _returnToSelected();
+        throw FormatException(error);
+      }
+      await widget.onSave(draft.applyTo(widget.settings));
+    });
+    final saved = await saving;
+    if (identical(draft.saving, saving)) draft.saving = null;
+    if (saved && mounted) {
+      setState(() => _justSaved = true);
+      if (from == _AppView.picker) _returnToSelected();
     }
-    await widget.onSave(draft.applyTo(widget.settings));
+    return saved;
+  }
+
+  /// Drops the edits, as the save bar's "Discard all" does.
+  void _discard() => setState(() {
+    draft.reset(widget.settings);
+    notice = null;
+    widget.onCancel?.call();
   });
+
+  /// Puts [rule], saved and taken off the list, back with its saved target,
+  /// where the saved list has it: before the saved rules after it and the
+  /// rules the draft adds.
+  void _restore(String rule) {
+    if (selections.contains(rule)) return;
+    final saved = draft._saved.perAppProcesses;
+    final at = saved.indexOf(rule);
+    final kept = _changes().kept;
+    final next = List.of(selections);
+    final index = next.indexWhere((listed) {
+      final place = saved.indexOf(kept[listed] ?? listed);
+      return place > at || place < 0;
+    });
+    next.insert(index < 0 ? next.length : index, rule);
+    selections = next;
+    targets = {
+      ...targets,
+      if (draft._saved.perAppTargets[rule] case final target?) rule: target,
+    };
+  }
+
+  /// The saved rules and the draft's paired up: the same rule first, then
+  /// the rule it replaced in Details, then one for the same app. Draft rules
+  /// left over are added, saved ones left over are taken off.
+  ({Map<String, String> kept, List<String> added, List<String> removed})
+  _changes() {
+    final left = List.of(draft._saved.perAppProcesses);
+    final kept = <String, String>{};
+    for (final rule in selections) {
+      if (left.remove(rule)) kept[rule] = rule;
+    }
+    for (final rule in selections) {
+      final origin = draft._replaced[rule];
+      if (!kept.containsKey(rule) && origin != null && left.remove(origin)) {
+        kept[rule] = origin;
+      }
+    }
+    final added = <String>[];
+    final apps = {for (final saved in left) saved: identity(innerRule(saved))};
+    for (final rule in selections) {
+      if (kept.containsKey(rule)) continue;
+      final same = identity(innerRule(rule));
+      final match = left.where((saved) => apps[saved] == same).firstOrNull;
+      if (match == null) {
+        added.add(rule);
+      } else {
+        left.remove(match);
+        kept[rule] = match;
+      }
+    }
+    return (kept: kept, added: added, removed: left);
+  }
+
+  String _modeName(String mode) => switch (mode) {
+    'bypass' => l10n.perAppBypassSelected,
+    'proxyOnly' => l10n.perAppOnlySelected,
+    _ => l10n.off,
+  };
+
+  /// What saving the draft changes, in a line: the mode, the apps added and
+  /// taken off, and the apps whose target or rule changed.
+  String _summaryText() {
+    final saved = draft._saved;
+    final (:kept, :added, :removed) = _changes();
+    List<String> sorted(Iterable<String> rules) =>
+        rules.map(_appName).toList()
+          ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    String names(List<String> items) => items.length <= 3
+        ? items.join(', ')
+        : l10n.perAppSummaryMore(items.take(3).join(', '), items.length - 3);
+    final targetOf = sorted([
+      for (final MapEntry(key: rule, value: was) in kept.entries)
+        if (targets[rule] != saved.perAppTargets[was]) rule,
+    ]);
+    final ruleOf = sorted([
+      for (final MapEntry(key: rule, value: was) in kept.entries)
+        if (rule != was) rule,
+    ]);
+    final parts = [
+      if (mode != saved.perAppMode) l10n.perAppSummaryMode(_modeName(mode)),
+      if (added.isNotEmpty)
+        names([for (final name in sorted(added)) '+ $name']),
+      if (removed.isNotEmpty)
+        names([for (final name in sorted(removed)) '− $name']),
+      if (targetOf.isNotEmpty) l10n.perAppSummaryTarget(names(targetOf)),
+      if (ruleOf.isNotEmpty) l10n.perAppSummaryRule(names(ruleOf)),
+    ];
+    // Only the order of the list, or a target of no listed app, differs.
+    return parts.isEmpty ? l10n.perAppSummaryList : parts.join(' · ');
+  }
+
+  /// What saving costs the running tunnel: on Windows and Linux in VPN mode
+  /// only the apps whose route changes reconnect; elsewhere the connection
+  /// restarts.
+  String? get _saveCost => !widget.connected
+      ? null
+      : (widget.windows || widget.linux) && widget.settings.xrayTunEnabled
+      ? l10n.perAppSaveReconnectsApps
+      : l10n.perAppSaveRestarts;
+
+  /// The views the save bar shows in; the text views keep their own buttons.
+  bool get _barShown =>
+      draft.dirty &&
+      (view == _AppView.selected ||
+          view == _AppView.picker ||
+          view == _AppView.connections);
+
+  Widget _saveBar({required bool pinned}) => PerAppSaveBar(
+    summary: _summaryText(),
+    cost: _saveCost,
+    enabled: enabled,
+    pinned: pinned,
+    padding: pinned ? widget.pinnedBarPadding : PerAppSaveBar.defaultPadding,
+    onDiscard: _discard,
+    onSave: _save,
+  );
+
+  /// A short warning-toned or muted label after an app's name.
+  Widget _tag(String text, {bool warning = true}) {
+    final scheme = Theme.of(context).colorScheme;
+    final (color, background) = statusToneColors(context, StatusTone.warning);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+      decoration: BoxDecoration(
+        color: warning ? background : scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: warning ? color : scheme.onSurfaceVariant,
+        ),
+      ),
+    );
+  }
+
+  /// An app's name with [tag] after it; a tag that does not fit goes under it.
+  Widget _tagged(Widget name, Widget? tag) => tag == null
+      ? name
+      : Wrap(
+          spacing: 7,
+          runSpacing: 2,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [name, tag],
+        );
+
+  /// The faint background of a row the draft adds.
+  Color _unsavedRow(BuildContext context) => statusToneColors(
+    context,
+    StatusTone.warning,
+  ).$2.withValues(alpha: 0.45);
+
+  /// The leading dot of a select whose value is not saved, which says so.
+  Widget _unsavedValue(String label) => Row(
+    children: [
+      Semantics(
+        label: l10n.perAppNotSavedTag,
+        child: Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            color: statusToneColors(context, StatusTone.warning).$1,
+            shape: BoxShape.circle,
+          ),
+        ),
+      ),
+      const SizedBox(width: 6),
+      Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
+    ],
+  );
 
   Widget _icon(_RoutingApp app) {
     // A plain rounded square read as a checkbox beside each rule.
@@ -2346,11 +2589,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     );
   }
 
-  Widget _footer(List<Widget> children, {bool divider = true}) => Padding(
+  Widget _footer(List<Widget> children) => Padding(
     padding: const EdgeInsets.only(top: 16),
     child: Column(
       children: [
-        if (divider) const Divider(height: 1),
+        const Divider(height: 1),
         const SizedBox(height: 16),
         Align(
           alignment: Alignment.centerRight,
@@ -2506,13 +2749,55 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   Widget _selected() {
     _ensureChecks();
-    final selectedApps =
-        [for (final process in selections) (process, _app(process))]..sort(
-          (a, b) => a.$2.name.toLowerCase().compareTo(b.$2.name.toLowerCase()),
-        );
-    final heading = Text(
-      l10n.selectedApps,
-      style: elarniSectionStyle(context),
+    final saved = draft._saved;
+    final (:kept, :added, :removed) = _changes();
+    int byName((String, _RoutingApp, bool) a, (String, _RoutingApp, bool) b) =>
+        a.$2.name.toLowerCase().compareTo(b.$2.name.toLowerCase());
+    // The apps the draft adds first, then the rest, each by name; an app
+    // taken off stays in its place until a save.
+    final selectedApps = [
+      ...[for (final process in added) (process, _app(process), false)]
+        ..sort(byName),
+      ...[
+        for (final process in kept.keys) (process, _app(process), false),
+        for (final process in removed) (process, _app(process), true),
+      ]..sort(byName),
+    ];
+    final (goodColor, goodBackground) = statusToneColors(
+      context,
+      StatusTone.good,
+    );
+    final heading = Row(
+      children: [
+        Flexible(
+          child: Text(
+            l10n.selectedAppsCount(selections.length),
+            style: elarniSectionStyle(context),
+          ),
+        ),
+        if (_justSaved) ...[
+          const SizedBox(width: 10),
+          Semantics(
+            liveRegion: true,
+            child: Container(
+              key: const Key('per-app-saved'),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+              decoration: BoxDecoration(
+                color: goodBackground,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                l10n.perAppSavedMark,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: goodColor,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
     );
     final connections = widget.readConnections == null
         ? null
@@ -2533,7 +2818,32 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           : null,
       child: Text(l10n.addApps),
     );
+    Widget removedRow(String process, _RoutingApp app) => ListTile(
+      key: Key('per-app-removed:$process'),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+      leading: Opacity(opacity: 0.5, child: _icon(app)),
+      title: Text(
+        app.name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          decoration: TextDecoration.lineThrough,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
+      subtitle: Text(l10n.perAppWillBeRemoved),
+      trailing: TextButton(
+        key: Key('per-app-restore:$process'),
+        onPressed: enabled ? () => setState(() => _restore(process)) : null,
+        child: Text(l10n.perAppRestore),
+      ),
+    );
     Widget appRow(String process, _RoutingApp app, {required bool narrow}) {
+      final was = kept[process];
+      // An app the draft adds, or whose rule Details changed, is not saved.
+      final tag = was == process ? null : _tag(l10n.perAppNotSavedTag);
+      final targetUnsaved =
+          was != null && targets[process] != saved.perAppTargets[was];
       final details = TextButton(
         onPressed: enabled ? () => _details(app) : null,
         child: Text(l10n.details),
@@ -2557,12 +2867,13 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             vertical: 4,
           ),
           leading: _icon(app),
-          title: Text(app.name),
+          title: _tagged(Text(app.name), tag),
           subtitle: _ruleStatus(app),
           trailing: Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              if (mode != 'off') _targetSelect(process),
+              if (mode != 'off')
+                _targetSelect(process, unsaved: targetUnsaved),
               details,
               remove,
             ],
@@ -2588,14 +2899,17 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Tooltip(
-                              message: app.name,
-                              child: Text(
-                                app.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyLarge,
+                            _tagged(
+                              Tooltip(
+                                message: app.name,
+                                child: Text(
+                                  app.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodyLarge,
+                                ),
                               ),
+                              tag,
                             ),
                             DefaultTextStyle.merge(
                               style: theme.listTileTheme.subtitleTextStyle,
@@ -2610,7 +2924,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   ),
                   if (mode != 'off') ...[
                     const SizedBox(height: 8),
-                    _targetSelect(process, width: null),
+                    _targetSelect(
+                      process,
+                      width: null,
+                      unsaved: targetUnsaved,
+                    ),
                   ],
                 ],
               ),
@@ -2648,6 +2966,12 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 key: const Key('per-app-routing-mode'),
                 value: mode,
                 isExpanded: true,
+                borderColor: mode == saved.perAppMode
+                    ? null
+                    : statusToneColors(context, StatusTone.warning).$1,
+                selectedChild: mode == saved.perAppMode
+                    ? null
+                    : _unsavedValue(_modeName(mode)),
                 items: [
                   DropdownMenuItem(value: 'off', child: Text(l10n.off)),
                   DropdownMenuItem(
@@ -2712,7 +3036,7 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
               ),
             _appListNotice(),
             const SizedBox(height: 12),
-            if (selectedApps.isEmpty)
+            if (selections.isEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 24),
                 child: Text(
@@ -2722,17 +3046,25 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   ),
                 ),
               ),
-            for (final (process, app) in selectedApps)
+            for (final (process, app, gone) in selectedApps)
               Opacity(
                 opacity: mode == 'off' ? 0.55 : 1,
-                child: Column(
-                  children: [
-                    appRow(process, app, narrow: narrow),
-                    const Divider(height: 1),
-                  ],
+                child: Container(
+                  color: added.contains(process)
+                      ? _unsavedRow(context)
+                      : null,
+                  child: Column(
+                    children: [
+                      if (gone)
+                        removedRow(process, app)
+                      else
+                        appRow(process, app, narrow: narrow),
+                      const Divider(height: 1),
+                    ],
+                  ),
                 ),
               ),
-            if (selectedApps.isNotEmpty && mode != 'off')
+            if (selections.isNotEmpty && mode != 'off')
               ListTile(
                 key: const Key('per-app-other-apps'),
                 contentPadding: const EdgeInsets.symmetric(
@@ -2788,22 +3120,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                 ],
               ),
             ],
-            _footer([
-              TextButton(
-                onPressed: enabled && draft.dirty
-                    ? () => setState(() {
-                        draft.reset(widget.settings);
-                        notice = null;
-                        widget.onCancel?.call();
-                      })
-                    : null,
-                child: Text(l10n.cancel),
-              ),
-              FilledButton(
-                onPressed: enabled && draft.dirty ? _save : null,
-                child: Text(l10n.saveChanges),
-              ),
-            ], divider: false),
           ],
         );
       },
@@ -2816,9 +3132,15 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
     // One row for an app: the list's entry and a saved rule for it, also one
     // with the programs it starts or of another version, are that app.
     String row(String rule) => identity(innerRule(rule));
+    final (:added, :removed, kept: _) = _changes();
     final catalog = <_RoutingApp>[];
     final rows = <String, int>{};
-    for (final app in [...apps, ...selections.map(_app)]) {
+    // A saved app taken off stays, though the host does not list it.
+    for (final app in [
+      ...apps,
+      ...selections.map(_app),
+      ...removed.map(_app),
+    ]) {
       final at = rows[row(app.process)];
       if (at == null) {
         rows[row(app.process)] = catalog.length;
@@ -2855,6 +3177,8 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
         ? matches.where((app) => _groupOf(app) == shown).toList()
         : matches;
     final selected = selections.map(row).toSet();
+    final addedRows = added.map(row).toSet();
+    final removedRows = removed.map(row).toSet();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2929,12 +3253,25 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
                   itemBuilder: (context, index) {
                     final app = visible[index];
                     final kind = _kind(app.process);
+                    final checked = selected.contains(row(app.process));
+                    final unsaved =
+                        checked && addedRows.contains(row(app.process));
                     return CheckboxListTile(
                       secondary: _icon(app),
-                      title: Text(app.name),
+                      title: _tagged(
+                        Text(app.name),
+                        unsaved
+                            ? _tag(l10n.perAppNotSavedTag)
+                            : checked
+                            ? _tag(l10n.perAppInList, warning: false)
+                            : removedRows.contains(row(app.process))
+                            ? _tag(l10n.perAppWillBeRemoved)
+                            : null,
+                      ),
                       subtitle: kind == null ? null : Text(kind),
+                      tileColor: unsaved ? _unsavedRow(context) : null,
                       controlAffinity: ListTileControlAffinity.trailing,
-                      value: selected.contains(row(app.process)),
+                      value: checked,
                       onChanged: enabled
                           ? (checked) => setState(() {
                               selections.removeWhere(
@@ -3011,10 +3348,6 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             onPressed: enabled ? _chooseFile : null,
             icon: const Icon(CupertinoIcons.folder, size: 18),
             label: Text(l10n.chooseAppFile),
-          ),
-          FilledButton(
-            onPressed: enabled ? () => _show(_AppView.selected) : null,
-            child: Text(l10n.done),
           ),
         ]),
       ],
@@ -3229,7 +3562,11 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
 
   @override
   Widget build(BuildContext context) {
-    return FocusTraversalGroup(
+    // The heading says a save was made until the next edit.
+    if (draft.dirty) _justSaved = false;
+    final layout = widget.pinnedLayout;
+    final bar = _barShown ? _saveBar(pinned: layout != null) : null;
+    final editor = FocusTraversalGroup(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -3239,10 +3576,172 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
             _AppView.connections => _connectionsView(),
             _ => _tool(),
           },
+          // Without a page to pin it, where Cancel and Save were.
+          if (layout == null && bar != null)
+            Padding(padding: const EdgeInsets.only(top: 16), child: bar),
           // The selected-apps view shows it next to Add apps.
           if (view != _AppView.selected) _appListNotice(),
           _notice(),
         ],
+      ),
+    );
+    return layout == null ? editor : layout(editor, bar);
+  }
+}
+
+/// The edits Per-app routing holds and has not saved: what they change, what
+/// saving costs the running tunnel, and the buttons that save or drop them.
+class PerAppSaveBar extends StatelessWidget {
+  const PerAppSaveBar({
+    super.key,
+    required this.summary,
+    required this.enabled,
+    required this.onDiscard,
+    required this.onSave,
+    this.cost,
+    this.pinned = false,
+    this.padding = defaultPadding,
+  });
+
+  static const defaultPadding = EdgeInsets.symmetric(
+    horizontal: 16,
+    vertical: 10,
+  );
+
+  /// The changes, as "+ Name · − Name · target of Name".
+  final String summary;
+
+  /// What saving costs the running tunnel; null while it is not up.
+  final String? cost;
+
+  /// False while a save runs: neither button acts then.
+  final bool enabled;
+  final VoidCallback onDiscard;
+  final Future<bool> Function() onSave;
+
+  /// Under a scrolling list, over which it casts a shadow.
+  final bool pinned;
+  final EdgeInsetsGeometry padding;
+
+  // Pinned under a page's list, it runs across the pane while its text and
+  // buttons stay in the list's column.
+  @override
+  Widget build(BuildContext context) => !pinned
+      ? _bar(context, padding)
+      : LayoutBuilder(
+          builder: (context, constraints) => _bar(
+            context,
+            padding.add(
+              EdgeInsets.symmetric(
+                horizontal: math.max(
+                  0,
+                  (constraints.maxWidth - elarniPageMaxWidth) / 2,
+                ),
+              ),
+            ),
+          ),
+        );
+
+  Widget _bar(BuildContext context, EdgeInsetsGeometry padding) {
+    final scheme = Theme.of(context).colorScheme;
+    final warning = statusToneColors(context, StatusTone.warning).$1;
+    // At most three lines, so the buttons stay on screen; the full text is
+    // in the tooltip and, as of any text, the semantics.
+    final text = Tooltip(
+      message: '${l10n.perAppUnsaved} $summary',
+      excludeFromSemantics: true,
+      child: Text.rich(
+        key: const Key('per-app-unsaved-summary'),
+        TextSpan(
+          children: [
+            TextSpan(
+              text: l10n.perAppUnsaved,
+              style: TextStyle(color: warning, fontWeight: FontWeight.w700),
+            ),
+            TextSpan(text: ' $summary'),
+          ],
+        ),
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 13),
+      ),
+    );
+    final costLine = cost == null
+        ? null
+        : Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              cost!,
+              key: const Key('per-app-save-cost'),
+              style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+            ),
+          );
+    final buttons = [
+      TextButton(
+        key: const Key('per-app-revert'),
+        onPressed: enabled ? onDiscard : null,
+        child: Text(l10n.perAppDiscardAll),
+      ),
+      FilledButton(
+        key: const Key('per-app-save'),
+        onPressed: enabled ? onSave : null,
+        child: Text(l10n.saveChanges),
+      ),
+    ];
+    return Container(
+      key: const Key('per-app-save-bar'),
+      width: double.infinity,
+      padding: padding,
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        border: Border(top: BorderSide(color: scheme.outlineVariant)),
+        boxShadow: [
+          if (pinned)
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.14),
+              blurRadius: 14,
+              offset: const Offset(0, -6),
+            ),
+        ],
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // As the list's rows: the buttons wrap under the text.
+          final narrow =
+              constraints.maxWidth < 620 ||
+              MediaQuery.textScalerOf(context).scale(1) >= 1.5;
+          if (narrow) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                text,
+                ?costLine,
+                const SizedBox(height: 8),
+                Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: Wrap(spacing: 8, runSpacing: 8, children: buttons),
+                ),
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Expanded(child: text),
+                  const SizedBox(width: 10),
+                  buttons[0],
+                  const SizedBox(width: 8),
+                  buttons[1],
+                ],
+              ),
+              ?costLine,
+            ],
+          );
+        },
       ),
     );
   }
