@@ -15,7 +15,6 @@ import 'elarni_widgets.dart';
 import 'per_app_presets.dart';
 import 'tunnel_channel.dart';
 import 'strings.dart';
-import 'elarni_palette.dart';
 
 /// The rule inside "children:<rule>", which also takes the programs that its
 /// program starts; else the rule itself.

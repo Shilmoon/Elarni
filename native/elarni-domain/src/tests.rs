@@ -2269,10 +2269,14 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
         with(json!({"DnsHosts": {"GeoSite:cn": "192.0.2.1"}})),
         with(json!({"DirectSites": ["domain:example.cn"]})),
         // Ordered lookups: no downloaded DNS list or geodata site in a resolver either.
-        with(json!({"DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "192.0.2.53"},
-            {"Type": "DoU", "IP": "192.0.2.54", "Domains": [], "Lists": ["corp"]}]}})),
-        with(json!({"DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "192.0.2.53"},
-            {"Type": "DoU", "IP": "192.0.2.54", "Domains": ["geosite:cn"]}]}})),
+        with(
+            json!({"DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "192.0.2.53"},
+            {"Type": "DoU", "IP": "192.0.2.54", "Domains": [], "Lists": ["corp"]}]}}),
+        ),
+        with(
+            json!({"DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "192.0.2.53"},
+            {"Type": "DoU", "IP": "192.0.2.54", "Domains": ["geosite:cn"]}]}}),
+        ),
         json!(["RemoteDNSIP"]),
     ] {
         let (status, response) = check(invalid.clone());
