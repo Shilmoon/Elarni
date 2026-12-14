@@ -1,0 +1,54 @@
+package com.elarni
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class NativeTest {
+    private fun failure(method: String, raw: String): String {
+        try { Native.decode(method, raw); fail("Expected AppFailure for $raw") }
+        catch (error: AppFailure) { return error.code }
+        throw AssertionError("Unreachable")
+    }
+
+    @Test fun assetErrorCodesPassThrough() {
+        for (code in listOf("invalid_assets", "assets_unavailable", "input_too_large", "invalid_geodata", "missing_geodata", "fetch_cancelled")) {
+            val raw = obj("success" to false, "data" to null, "error" to code).toString()
+            assertEquals(code, failure("prepareRoutingAssets", raw))
+        }
+    }
+
+    @Test fun canceledMapsToProbeOrFetchCancellation() {
+        val raw = obj("success" to false, "data" to null, "error" to "canceled").toString()
+        assertEquals("probe_cancelled", failure("ping", raw))
+        assertEquals("fetch_cancelled", failure("prepareRoutingAssets", raw))
+        assertEquals("fetch_cancelled", failure("fetchResource", raw))
+    }
+
+    @Test fun missingGeodataFormatsMissingCodes() {
+        val withCodes = obj("success" to false, "data" to obj("missing" to JSONArray(listOf("geoip:ru", "geosite:proxied"))), "error" to "missing_geodata").toString()
+        assertEquals("missing_geodata:geoip:ru,geosite:proxied", failure("prepareRoutingAssets", withCodes))
+        val emptyCodes = obj("success" to false, "data" to obj("missing" to JSONArray()), "error" to "missing_geodata").toString()
+        assertEquals("missing_geodata", failure("prepareRoutingAssets", emptyCodes))
+    }
+
+    @Test fun resourceReviewTurnsWarningAndFileIntoReview() {
+        val catalog = Catalog(JSONObject())
+        val sources = mapOf("geoip" to "https://fixture.invalid/geoip.dat", "geosite" to "https://fixture.invalid/geosite.dat")
+        val warning = obj("riskCodes" to JSONArray(listOf("loopback_address")), "chain" to JSONArray(listOf("sha256:abc")), "destinations" to JSONArray(listOf("http://127.0.0.1")))
+        assertNull(Native.resourceReview(obj("assetRevision" to "a".repeat(64)), catalog, "r1", sources))
+        val review = Native.resourceReview(obj("warning" to warning, "file" to "geosite"), catalog, "r1", sources)!!
+        assertSame(catalog, review.catalog)
+        assertEquals("r1", review.routeID)
+        assertEquals("https://fixture.invalid/geosite.dat", review.url)
+        assertEquals("geofile", review.kind)
+        assertEquals(warning.toString(), review.warning.toString())
+        try {
+            Native.resourceReview(obj("warning" to warning, "file" to "unknown"), catalog, "r1", sources)
+            fail("Expected invalid_assets for unknown file")
+        } catch (error: AppFailure) {
+            assertEquals("invalid_assets", error.code)
+        }
+    }
+}

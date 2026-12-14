@@ -474,7 +474,11 @@ class Repository(private val app: ElarniApplication) {
         catalog.routes.any { !it.isNull("nextManagedRefreshAt") || !it.isNull("nextGeoRefreshAt") } ||
         // The job also looks for a release to install by itself.
         !BuildConfig.ELARNI_RECORDING && catalog.settings.optBoolean("autoUpdate") && catalog.settings.string("updateFeedURL").isNotEmpty()
-    private fun retireAssets() = assets.retire(catalog.routes.flatMap { listOf(it.string("assetRevision"), it.string("originalAssetRevision")) }.toSet())
+    // Retiring superseded asset directories is best-effort: a busy or locked directory stays for the next sweep
+    // rather than failing startup (open) or rolling back a committed save (apply).
+    private fun retireAssets() {
+        runCatching { assets.retire(catalog.routes.flatMap { listOf(it.string("assetRevision"), it.string("originalAssetRevision")) }.toSet()) }
+    }
     suspend fun awaitReady() = ready.await()
     private fun check(generation: Long) { if (generation != epoch.get()) throw AppFailure("cancelled") }
     private fun code(error: Exception) = (error as? AppFailure)?.code ?: "operation_failed"

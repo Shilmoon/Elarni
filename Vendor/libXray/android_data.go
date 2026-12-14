@@ -4,7 +4,6 @@ package libXray
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"image"
 	_ "image/gif"
@@ -61,28 +60,6 @@ func decodeAndroidQR(decoded image.Image) (string, error) {
 		return "", errors.New("invalid_qr_image")
 	}
 	return result.GetText(), nil
-}
-
-// ReduceAndroidGeoFile writes the reduced copy of the downloaded geofile at source to the new
-// file target, one record at a time (see geo.ReduceFile). The result names missing required
-// codes instead of failing, so the caller can show them; other failures are their error codes.
-func ReduceAndroidGeoFile(name, source, target, selectorsJSON, optionalJSON string, reduce bool) (string, error) {
-	var selectors, optional []string
-	if len(selectorsJSON)+len(optionalJSON) > 4*1024*1024 || json.Unmarshal([]byte(selectorsJSON), &selectors) != nil ||
-		json.Unmarshal([]byte(optionalJSON), &optional) != nil || len(selectors)+len(optional) > 65536 {
-		return "", errors.New("invalid_assets")
-	}
-	status, skipped, err := geo.ReduceFile(name, source, target, selectors, optional, reduce)
-	var missing geo.MissingError
-	if errors.As(err, &missing) {
-		encoded, err := json.Marshal(map[string]any{"missing": missing})
-		return string(encoded), err
-	}
-	if err != nil {
-		return "", err
-	}
-	encoded, err := json.Marshal(map[string]any{"status": status, "skipped": skipped})
-	return string(encoded), err
 }
 
 var androidAssets struct {
