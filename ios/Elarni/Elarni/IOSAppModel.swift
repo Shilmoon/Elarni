@@ -1637,6 +1637,15 @@ final class IOSAppModel {
     }
   }
 
+  /// Saves the settings as they are when this save's turn in the command queue comes, with `change` applied, and
+  /// returns them. Built from an earlier copy, a save that waited behind another would put that one's fields back.
+  @discardableResult
+  func saveSettings(changing change: (inout IOSTunnelSettings) -> Void) async throws -> IOSTunnelSettings {
+    var next = settings; change(&next)
+    try await saveSettings(next)
+    return next
+  }
+
   func updateCredentials(username: String, password: String) async throws {
     let store = try catalog()
     let ref = try store.storeInboundCredentials(username: username, password: password)

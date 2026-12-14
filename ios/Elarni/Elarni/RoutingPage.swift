@@ -410,8 +410,7 @@ struct RoutingView: View {
     VStack(alignment: .leading, spacing: 6) {
       Text(text).font(.subheadline).fixedSize(horizontal: false, vertical: true)
       Button {
-        var next = model.settings; next.killSwitch = .standard
-        model.launch { try await model.saveSettings(next) }
+        model.launch { try await model.saveSettings { $0.killSwitch = .standard } }
       } label: { Text("Switch to Standard").underline() }
       .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
       .disabled(model.busy).accessibilityIdentifier("routing.switchToStandard")
