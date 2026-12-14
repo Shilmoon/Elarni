@@ -1471,6 +1471,7 @@ func RestoreFailover(token string, outbounds []json.RawMessage) error {
 	}
 	defer f.path.Unlock()
 	swap.commit()
+	swap.closeReplaced()
 	for _, item := range all {
 		runningConfig = withOutbound(runningConfig, item.tag, raws[item.tag])
 	}
@@ -1519,12 +1520,15 @@ var createRestoredOutbound = func(server *core.Instance, config *core.OutboundHa
 	return core.CreateObject(server, config)
 }
 
-// restoreSwap is a restore staged by stageRestore: the restored servers' outbounds, built and not in
-// the core yet, which commit puts in the place of their closed ones and discard closes.
+// restoreSwap is outbounds staged for the core: built and not in it yet, the restored servers'
+// (stageRestore) and those a reload adds, which commit puts in place in one step, in the place of
+// the closed ones they restore, and discard closes.
 type restoreSwap struct {
-	manager outbound.Manager
+	manager *proxyman.Manager
 	done    []failoverRestored
-	staged  []*proxyman.Handler
+	staged  []outbound.Handler
+	// The closed outbounds commit took out, which closeReplaced closes.
+	replaced []outbound.Handler
 }
 
 func (s *restoreSwap) discard() {
@@ -1534,29 +1538,43 @@ func (s *restoreSwap) discard() {
 	s.done, s.staged = nil, nil
 }
 
-// commit swaps each closed outbound for its restored one; neither step fails for a tag the core
-// has, which coreServerMu keeps. Holds coreServerMu.
+// replaceOutbounds puts handlers in place in one step of the core's outbound manager; tests watch it.
+var replaceOutbounds = func(manager *proxyman.Manager, handlers []outbound.Handler) ([]outbound.Handler, error) {
+	return manager.ReplaceHandlers(handlers)
+}
+
+// commit puts every staged outbound in place in one step: a connection routed meanwhile finds all
+// of them or none. It does not fail for the core's own handlers, which have tags and start at
+// once. Holds coreServerMu.
 func (s *restoreSwap) commit() {
-	ctx := context.Background()
-	for _, handler := range s.staged {
-		old := s.manager.GetHandler(handler.Tag())
-		_ = s.manager.RemoveHandler(ctx, handler.Tag())
-		_ = s.manager.AddHandler(ctx, handler)
-		if old != nil {
-			_ = common.Close(old)
-		}
+	s.replaced, _ = replaceOutbounds(s.manager, s.staged)
+}
+
+// closeReplaced closes the outbounds commit took out, once they are out of the core.
+func (s *restoreSwap) closeReplaced() {
+	for _, old := range s.replaced {
+		_ = common.Close(old)
 	}
+	s.replaced = nil
+}
+
+// stageOutbounds is an empty restoreSwap of the running core. Holds coreServerMu.
+func stageOutbounds() (*restoreSwap, error) {
+	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(*proxyman.Manager)
+	if !managed {
+		return nil, errors.New("failover_unsupported")
+	}
+	return &restoreSwap{manager: manager}, nil
 }
 
 // stageRestore builds the outbound of each server it restores, none of them in the core, so that
 // nothing is routed through one before the whole restore is committed: all of them, or, when one
 // does not build or is closed itself, none. Holds coreServerMu.
 func stageRestore(all []restoring) (*restoreSwap, error) {
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !managed {
-		return nil, errors.New("failover_unsupported")
+	swap, err := stageOutbounds()
+	if err != nil {
+		return nil, err
 	}
-	swap := &restoreSwap{manager: manager}
 	for _, item := range all {
 		built, err := createRestoredOutbound(coreServer, item.config)
 		handler, watched := built.(*proxyman.Handler)

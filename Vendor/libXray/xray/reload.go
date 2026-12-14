@@ -383,63 +383,70 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 			_ = common.Close(handler)
 		}
 	}
-	var added []string
-	undo := func() {
-		for _, tag := range added {
-			remove(tag)
+	// The outbounds the reload adds and the missing servers' it restores are built first, none of
+	// them in the core, and go in place together, in one step, once the rules are built and before
+	// any is in use, on the path the restores' lookups were made on, which does not change until
+	// the selector has them: rules that fail, a path that changed, or one that does not build leave
+	// the core as it was.
+	var swap *restoreSwap
+	if restoreTo != nil {
+		swap, err = stageRestore(reopened)
+	} else {
+		swap, err = stageOutbounds()
+	}
+	if err != nil {
+		if restoreTo != nil {
+			return err
 		}
+		return ErrRestartNeeded
 	}
 	for _, tag := range change.added {
 		for _, handler := range config.Outbound {
 			if handler.Tag != tag {
 				continue
 			}
-			// Noted first: one that fails to start is registered all the same.
-			added = append(added, tag)
-			if err := core.AddOutboundHandler(coreServer, handler); err != nil {
-				undo()
+			built, err := core.CreateObject(coreServer, handler)
+			added, isHandler := built.(outbound.Handler)
+			if err == nil && !isHandler {
+				err = errors.New("not an outbound handler")
+			}
+			if err != nil {
+				if built != nil {
+					_ = common.Close(built)
+				}
+				swap.discard()
 				return fmt.Errorf("xray_reload_failed: %w", err)
 			}
+			swap.staged = append(swap.staged, added)
 		}
 	}
-	// The missing servers' outbounds are built first and take the place of their closed ones only
-	// once the rules are in place, on the path their lookups were made on, which does not change
-	// until the selector has them: rules that fail, or a path that changed, leave them closed.
-	var swap *restoreSwap
-	if restoreTo != nil {
-		if swap, err = stageRestore(reopened); err != nil {
-			undo()
-			return err
-		}
-		if !restoreTo.restoring(restoreToken) {
-			swap.discard()
-			undo()
-			return ErrRestoreStale
-		}
+	if restoreTo != nil && !restoreTo.restoring(restoreToken) {
+		swap.discard()
+		return ErrRestoreStale
 	}
 	// Rules first, outbounds last: no rule may name an outbound that is gone. With rule sets, all
-	// of them or none. The restored outbounds take their places once every rule is built and before
-	// any is in use, and the rules' own-proxy guard sees them. Reloading builds geodata matchers from
-	// the process asset reader/env, so it must serialize with WithAssetScope (e.g. concurrent
-	// profileHostMappings or probe startups).
+	// of them or none. The outbounds the rules newly name take their places once every rule is built
+	// and before any is in use, and the rules' own-proxy guard sees them. Reloading builds geodata
+	// matchers from the process asset reader/env, so it must serialize with WithAssetScope (e.g.
+	// concurrent profileHostMappings or probe startups).
 	var publish func()
-	if swap != nil {
+	if len(swap.staged) != 0 {
 		publish = swap.commit
 	}
 	err = WithAssetScope(nil, func() error { return routes.ReloadPublishing(rules, sets, publish) })
 	if err != nil {
-		if swap != nil {
-			swap.discard()
+		swap.discard()
+		if restoreTo != nil {
 			restoreTo.path.Unlock()
 		}
-		undo()
 		return fmt.Errorf("xray_reload_failed: %w", err)
 	}
+	swap.closeReplaced()
 	for _, tag := range change.removed {
 		remove(tag)
 	}
 	runningConfig = configJSON
-	if swap != nil {
+	if restoreTo != nil {
 		restoreTo.restoredAll(swap.done)
 		restoreTo.path.Unlock()
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -601,4 +602,110 @@ func TestReserveStartOutlastsASilentTransferPage(t *testing.T) {
 	if status.Active != "r" || status.Exhausted {
 		t.Fatalf("after the start: %+v", status)
 	}
+}
+
+// A reload that adds an outbound and restores missing servers shows none of them while it stages
+// them: one whose restore fails leaves the outbound it adds out of the core too.
+func TestReserveRestoringReloadShowsNothingWhileItStages(t *testing.T) {
+	c := newReserveCore(t, "a", "b")
+	status := c.startMissing(reserveTimings(), "a", "b")
+	coreServerMu.Lock()
+	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	coreServerMu.Unlock()
+	previous := createRestoredOutbound
+	t.Cleanup(func() { createRestoredOutbound = previous })
+	createRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) (any, error) {
+		if manager.GetHandler("extra") != nil {
+			t.Error("the outbound the reload adds is in the core while its restores are staged")
+		}
+		if config.Tag == "b" {
+			return nil, errors.New("refused")
+		}
+		return previous(server, config)
+	}
+	next := c.reconfigured(func(config map[string]any) {
+		config["outbounds"] = append(config["outbounds"].([]any), map[string]any{"tag": "extra", "protocol": "freedom",
+			"settings": map[string]any{"redirect": c.side.address}})
+	}, "a", "b")
+	if err := ReloadRoutingRestoring(next, status.RestoreToken); err == nil {
+		t.Fatal("a reload whose restore failed succeeded")
+	}
+	if manager.GetHandler("extra") != nil {
+		t.Fatal("a reload that failed left the outbound it adds")
+	}
+	c.checkStillMissing("a", "b")
+}
+
+// A restore puts its servers' outbounds, and a reload the outbounds it adds with them, in place in
+// one step of the outbound manager (ReplaceHandlers), once a reload's rules are built and before
+// they are in use: no connection finds one of them restored while another is still closed.
+func TestReserveRestorePublishesItsOutboundsInOneStep(t *testing.T) {
+	var batches [][]string
+	previous := replaceOutbounds
+	t.Cleanup(func() { replaceOutbounds = previous })
+	var check func()
+	replaceOutbounds = func(manager *proxyman.Manager, handlers []outbound.Handler) ([]outbound.Handler, error) {
+		var tags []string
+		for _, handler := range handlers {
+			tags = append(tags, handler.Tag())
+		}
+		slices.Sort(tags)
+		batches = append(batches, tags)
+		if check != nil {
+			check()
+		}
+		return previous(manager, handlers)
+	}
+	t.Run("restore", func(t *testing.T) {
+		batches = nil
+		c := newReserveCore(t, "a", "b")
+		c.startMissing(reserveTimings(), "a", "b")
+		if err := c.restore("a", "b"); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.EqualFunc(batches, [][]string{{"a", "b"}}, slices.Equal) {
+			t.Fatalf("published: %v", batches)
+		}
+	})
+	t.Run("reload", func(t *testing.T) {
+		batches = nil
+		c := newReserveCore(t, "a", "b")
+		status := c.startMissing(reserveTimings(), "a", "b")
+		coreServerMu.Lock()
+		server := coreServer
+		coreServerMu.Unlock()
+		manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+		routes := server.GetFeature(routing.RouterType()).(routing.Router)
+		check = func() {
+			for _, tag := range []string{"a", "b"} {
+				handler, _ := manager.GetHandler(tag).(*proxyman.Handler)
+				if _, closed := handler.GetOutbound().(*blackhole.Handler); !closed {
+					t.Errorf("server [%s] was restored before the step", tag)
+				}
+			}
+			if manager.GetHandler("extra") != nil {
+				t.Error("the added outbound is in the core before the step")
+			}
+			if slices.ContainsFunc(routes.ListRule(), func(route routing.Route) bool { return route.GetRuleTag() == "extra" }) {
+				t.Error("the reload's rules are in use before their outbounds")
+			}
+		}
+		t.Cleanup(func() { check = nil })
+		next := c.reconfigured(func(config map[string]any) {
+			config["outbounds"] = append(config["outbounds"].([]any), map[string]any{"tag": "extra", "protocol": "freedom",
+				"settings": map[string]any{"redirect": c.side.address}})
+			routing := config["routing"].(map[string]any)
+			routing["rules"] = append([]any{map[string]any{"type": "field", "domain": []string{"full:extra.test"},
+				"outboundTag": "extra", "ruleTag": "extra"}}, routing["rules"].([]any)...)
+		}, "a", "b")
+		if err := ReloadRoutingRestoring(next, status.RestoreToken); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.EqualFunc(batches, [][]string{{"a", "b", "extra"}}, slices.Equal) {
+			t.Fatalf("published: %v", batches)
+		}
+		if answer := c.fetch("extra.test", "/", 5*time.Second); answer != "side" {
+			t.Fatalf("through the added outbound: %q", answer)
+		}
+	})
 }
