@@ -195,6 +195,7 @@ struct GettingStarted: View {
       step(2, "Add it here.")
       VStack(alignment: .leading, spacing: 8) {
         Button("Enter subscription URL", systemImage: "link", action: actions.url)
+        Button("New server", systemImage: "plus", action: actions.server)
         Button("Paste from clipboard", systemImage: "doc.on.clipboard", action: actions.paste)
         Button("Scan QR code", systemImage: "qrcode.viewfinder", action: actions.scan)
         Button("Open file", systemImage: "doc", action: actions.file)

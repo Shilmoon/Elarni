@@ -1776,6 +1776,27 @@ class AndroidUIE2E {
             assertEquals(1, snapshot().sources.size)
         }
     }
+    // New server adds the one server typed into its form through the import a pasted link takes, with nothing downloaded.
+    // A field the core refuses stays named with the draft, also in an activity recreated as after a rotation.
+    @Test fun newServerAddsOneTypedServer() {
+        click("New server")
+        ui.onNodeWithTag("new-server-add").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Required").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("new-server-name").performTextInput("Typed server")
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithText("Required").assertExists()
+        ui.onNodeWithTag("new-server-name").assert(hasText("Typed server"))
+        ui.onNodeWithTag("new-server-host").performTextInput("127.0.0.1")
+        ui.onNodeWithText("Required").assertDoesNotExist()
+        ui.onNodeWithTag("new-server-port").performTextInput("8443")
+        ui.onNodeWithTag("new-server-id").performTextInput("00000000-0000-4000-8000-000000000001")
+        ui.onNodeWithTag("new-server-add").performClick()
+        ui.waitUntil(10_000) { ui.onAllNodesWithTag("new-server-add").fetchSemanticsNodes().isEmpty() }
+        val source = snapshot().sources.single()
+        assertFalse(source.has("url"))
+        assertEquals(listOf("Typed server"), snapshot().nodes.map { it.string("name") })
+        assertNull(ui.activity.interaction.newServer)
+    }
     @Test fun providerRoutingNoteSitsInsideItsAssignment() {
         HTTPFixture().use { feed ->
             val profile = obj("Name" to "Provider routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8")

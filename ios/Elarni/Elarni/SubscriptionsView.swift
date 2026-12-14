@@ -3,11 +3,14 @@ import SwiftUI
 struct SubscriptionsView: View {
   @Environment(IOSAppModel.self) private var model
   var enterURL: () -> Void = {}
+  var newServer: () -> Void = {}
   var body: some View {
     AppList {
       if model.subscriptions.isEmpty {
         AppEmptyState(title: "No subscriptions", systemImage: "rectangle.stack", message: "Import a provider link or local server configuration.")
         Button("Enter subscription URL", systemImage: "link", action: enterURL).buttonStyle(.bordered)
+          .frame(maxWidth: .infinity).disabled(!model.loaded || model.busy)
+        Button("New server", systemImage: "plus", action: newServer).buttonStyle(.bordered)
           .frame(maxWidth: .infinity).disabled(!model.loaded || model.busy)
       }
       ForEach(ordered) { source in

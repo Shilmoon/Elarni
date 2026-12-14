@@ -3877,7 +3877,7 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get serverName => 'Server name';
+  String get serverName => 'Name';
 
   @override
   String get diagnosticsSection => 'Diagnostics';
@@ -4819,4 +4819,91 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get newRoutingProfile => 'New profile';
+
+  @override
+  String get newServer => 'New server';
+
+  @override
+  String get newServerHelp =>
+      'Type the details of a server you run or your provider gave you. Nothing is downloaded.';
+
+  @override
+  String get serverFormFields => 'Fields';
+
+  @override
+  String get serverFormAdvanced => 'Advanced';
+
+  @override
+  String get serverProtocol => 'Protocol';
+
+  @override
+  String get serverHost => 'Address';
+
+  @override
+  String get serverPort => 'Port';
+
+  @override
+  String get serverUsername => 'User name';
+
+  @override
+  String get serverPassword => 'Password';
+
+  @override
+  String get serverUuid => 'UUID';
+
+  @override
+  String get serverFlow => 'Flow';
+
+  @override
+  String get serverTransport => 'Transport';
+
+  @override
+  String get serverPath => 'Path';
+
+  @override
+  String get serverHostHeader => 'Host header';
+
+  @override
+  String get serverServiceName => 'Service name';
+
+  @override
+  String get serverSecurity => 'Security';
+
+  @override
+  String get serverSni => 'Server name (SNI)';
+
+  @override
+  String get serverFingerprint => 'Fingerprint';
+
+  @override
+  String get serverPublicKey => 'Public key';
+
+  @override
+  String get serverShortId => 'Short ID';
+
+  @override
+  String get serverCipher => 'Cipher';
+
+  @override
+  String get serverNone => 'None';
+
+  @override
+  String get serverConfigLabel => 'Server link or Xray configuration';
+
+  @override
+  String get serverFieldRequired => 'Required';
+
+  @override
+  String get serverFieldInvalid => 'Check this value';
+
+  @override
+  String get serverPortInvalid => 'Use a port from 1 to 65535';
+
+  @override
+  String get serverNotUsable =>
+      'These settings do not make a server Elarni can use.';
+
+  @override
+  String get serverConfigInvalid =>
+      'Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL.';
 }

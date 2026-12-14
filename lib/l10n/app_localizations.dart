@@ -6353,7 +6353,7 @@ abstract class AppLocalizations {
   /// No description provided for @serverName.
   ///
   /// In en, this message translates to:
-  /// **'Server name'**
+  /// **'Name'**
   String get serverName;
 
   /// No description provided for @diagnosticsSection.
@@ -7783,6 +7783,174 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'New profile'**
   String get newRoutingProfile;
+
+  /// No description provided for @newServer.
+  ///
+  /// In en, this message translates to:
+  /// **'New server'**
+  String get newServer;
+
+  /// No description provided for @newServerHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Type the details of a server you run or your provider gave you. Nothing is downloaded.'**
+  String get newServerHelp;
+
+  /// No description provided for @serverFormFields.
+  ///
+  /// In en, this message translates to:
+  /// **'Fields'**
+  String get serverFormFields;
+
+  /// No description provided for @serverFormAdvanced.
+  ///
+  /// In en, this message translates to:
+  /// **'Advanced'**
+  String get serverFormAdvanced;
+
+  /// No description provided for @serverProtocol.
+  ///
+  /// In en, this message translates to:
+  /// **'Protocol'**
+  String get serverProtocol;
+
+  /// No description provided for @serverHost.
+  ///
+  /// In en, this message translates to:
+  /// **'Address'**
+  String get serverHost;
+
+  /// No description provided for @serverPort.
+  ///
+  /// In en, this message translates to:
+  /// **'Port'**
+  String get serverPort;
+
+  /// No description provided for @serverUsername.
+  ///
+  /// In en, this message translates to:
+  /// **'User name'**
+  String get serverUsername;
+
+  /// No description provided for @serverPassword.
+  ///
+  /// In en, this message translates to:
+  /// **'Password'**
+  String get serverPassword;
+
+  /// No description provided for @serverUuid.
+  ///
+  /// In en, this message translates to:
+  /// **'UUID'**
+  String get serverUuid;
+
+  /// No description provided for @serverFlow.
+  ///
+  /// In en, this message translates to:
+  /// **'Flow'**
+  String get serverFlow;
+
+  /// No description provided for @serverTransport.
+  ///
+  /// In en, this message translates to:
+  /// **'Transport'**
+  String get serverTransport;
+
+  /// No description provided for @serverPath.
+  ///
+  /// In en, this message translates to:
+  /// **'Path'**
+  String get serverPath;
+
+  /// No description provided for @serverHostHeader.
+  ///
+  /// In en, this message translates to:
+  /// **'Host header'**
+  String get serverHostHeader;
+
+  /// No description provided for @serverServiceName.
+  ///
+  /// In en, this message translates to:
+  /// **'Service name'**
+  String get serverServiceName;
+
+  /// No description provided for @serverSecurity.
+  ///
+  /// In en, this message translates to:
+  /// **'Security'**
+  String get serverSecurity;
+
+  /// No description provided for @serverSni.
+  ///
+  /// In en, this message translates to:
+  /// **'Server name (SNI)'**
+  String get serverSni;
+
+  /// No description provided for @serverFingerprint.
+  ///
+  /// In en, this message translates to:
+  /// **'Fingerprint'**
+  String get serverFingerprint;
+
+  /// No description provided for @serverPublicKey.
+  ///
+  /// In en, this message translates to:
+  /// **'Public key'**
+  String get serverPublicKey;
+
+  /// No description provided for @serverShortId.
+  ///
+  /// In en, this message translates to:
+  /// **'Short ID'**
+  String get serverShortId;
+
+  /// No description provided for @serverCipher.
+  ///
+  /// In en, this message translates to:
+  /// **'Cipher'**
+  String get serverCipher;
+
+  /// No description provided for @serverNone.
+  ///
+  /// In en, this message translates to:
+  /// **'None'**
+  String get serverNone;
+
+  /// No description provided for @serverConfigLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Server link or Xray configuration'**
+  String get serverConfigLabel;
+
+  /// No description provided for @serverFieldRequired.
+  ///
+  /// In en, this message translates to:
+  /// **'Required'**
+  String get serverFieldRequired;
+
+  /// No description provided for @serverFieldInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Check this value'**
+  String get serverFieldInvalid;
+
+  /// No description provided for @serverPortInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Use a port from 1 to 65535'**
+  String get serverPortInvalid;
+
+  /// No description provided for @serverNotUsable.
+  ///
+  /// In en, this message translates to:
+  /// **'These settings do not make a server Elarni can use.'**
+  String get serverNotUsable;
+
+  /// No description provided for @serverConfigInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL.'**
+  String get serverConfigInvalid;
 }
 
 class _AppLocalizationsDelegate

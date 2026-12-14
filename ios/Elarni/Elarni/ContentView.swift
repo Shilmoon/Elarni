@@ -8,6 +8,7 @@ struct ContentView: View {
   @State private var scannedText: String?
   @State private var file = false
   @State private var enteringURL = false
+  @State private var creatingServer = false
   @State private var readingClipboard = false
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   var body: some View {
@@ -26,8 +27,8 @@ struct ContentView: View {
   private var tabView: some View {
     @Bindable var model = model
     return TabView(selection: $model.selectedTab) {
-      NavigationStack { HomeView(importActions: ImportActions(url: { enteringURL = true }, paste: importClipboard, scan: { camera = true }, file: { file = true })).toolbar { importToolbar; brandToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Home", systemImage: "house") }.tag(0)
-      NavigationStack { SubscriptionsView(enterURL: { enteringURL = true }).toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Subscriptions", systemImage: "tray.full") }.tag(2)
+      NavigationStack { HomeView(importActions: ImportActions(url: { enteringURL = true }, server: { creatingServer = true }, paste: importClipboard, scan: { camera = true }, file: { file = true })).toolbar { importToolbar; brandToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Home", systemImage: "house") }.tag(0)
+      NavigationStack { SubscriptionsView(enterURL: { enteringURL = true }, newServer: { creatingServer = true }).toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Subscriptions", systemImage: "tray.full") }.tag(2)
       NavigationStack { RoutingView().toolbar { importToolbar } }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Routing", systemImage: "arrow.triangle.branch") }.tag(3)
       NavigationStack { SettingsView() }.toolbarVisibility(rail ? .hidden : .automatic, for: .tabBar).tabItem { Label("Settings", systemImage: "gearshape") }.tag(4)
     }
@@ -58,6 +59,7 @@ struct ContentView: View {
       if let scannedText { self.scannedText = nil; importText(scannedText) }
     }) { QRScannerView { scannedText = $0; camera = false } }
     .sheet(isPresented: $enteringURL) { SubscriptionURLSheet() }
+    .sheet(isPresented: $creatingServer) { NewServerSheet() }
     .fileImporter(isPresented: $file, allowedContentTypes: [.text, .json, .data]) { result in
       do { importText(try IOSImport.readText(result.get())) } catch { model.show(error) }
     }
@@ -66,6 +68,7 @@ struct ContentView: View {
     ToolbarItem(placement: .topBarTrailing) {
       Menu {
         Button("Enter subscription URL", systemImage: "link") { enteringURL = true }
+        Button("New server", systemImage: "plus") { creatingServer = true }
         Button("Paste from clipboard", systemImage: "doc.on.clipboard", action: importClipboard)
         Button("Open file", systemImage: "doc") { file = true }
         Button("Scan QR code", systemImage: "qrcode.viewfinder") { camera = true }
@@ -182,9 +185,209 @@ private struct TabRail: View {
   }
 }
 
+/// New server: a server typed field by field, or under Advanced as one link or Xray configuration. The core makes its
+/// link and the import a pasted link takes adds it; nothing is downloaded. A refusal keeps the draft with the reason,
+/// and typed secrets go when the sheet closes.
+private struct NewServerSheet: View {
+  @Environment(IOSAppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+  private static let ciphers = ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+                                "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"]
+  @State private var advanced = false
+  @State private var config = ""
+  @State private var name = ""
+  @State private var proto = "vless"
+  @State private var host = ""
+  @State private var port = ""
+  @State private var username = ""
+  @State private var password = ""
+  @State private var uuid = ""
+  @State private var method = ciphers[0]
+  @State private var flow = ""
+  @State private var transport = "tcp"
+  @State private var path = ""
+  @State private var hostHeader = ""
+  @State private var serviceName = ""
+  @State private var security = "tls"
+  @State private var sni = ""
+  @State private var fingerprint = ""
+  @State private var publicKey = ""
+  @State private var shortID = ""
+  @State private var problem: String?
+  @State private var pending = false
+
+  private var securities: [String] {
+    switch proto {
+    case "vless": ["none", "tls", "reality"]
+    case "vmess": ["none", "tls"]
+    case "trojan": ["tls"]
+    default: []
+    }
+  }
+  private var credentials: Bool { ["socks", "http", "https"].contains(proto) }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          Picker("Mode", selection: $advanced) {
+            Text("Fields").tag(false)
+            Text("Advanced").tag(true)
+          }.pickerStyle(.segmented).accessibilityIdentifier("newServer.mode")
+        } footer: { Text("Type the details of a server you run or your provider gave you. Nothing is downloaded.") }
+        // At the top, in view after Add: the form's last rows are off screen.
+        if let problem {
+          Section { Text(problem).foregroundStyle(.red).accessibilityIdentifier("newServer.error") }
+        }
+        if advanced {
+          Section {
+            TextEditor(text: $config).frame(minHeight: 140).font(.body.monospaced())
+              .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("newServer.config")
+          } header: { Text("Server link or Xray configuration") }
+        } else {
+          Section {
+            field("Name", $name, id: "name")
+            Picker("Protocol", selection: $proto) {
+              ForEach([("vless", "VLESS"), ("vmess", "VMess"), ("trojan", "Trojan"), ("shadowsocks", "Shadowsocks"),
+                       ("socks", "SOCKS5"), ("http", "HTTP"), ("https", "HTTPS")], id: \.0) { Text(verbatim: $0.1).tag($0.0) }
+            }.accessibilityIdentifier("newServer.protocol")
+            field("Address", $host, id: "host").keyboardType(.URL)
+            field("Port", $port, id: "port").keyboardType(.numberPad)
+          }
+          Section {
+            if credentials {
+              field("User name", $username, id: "username")
+              secret("Password", $password, id: "password")
+            }
+            if proto == "shadowsocks" {
+              Picker("Cipher", selection: $method) { ForEach(Self.ciphers, id: \.self) { Text(verbatim: $0).tag($0) } }
+            }
+            if ["trojan", "shadowsocks"].contains(proto) { secret("Password", $password, id: "password") }
+            if ["vless", "vmess"].contains(proto) { secret("UUID", $uuid, id: "id") }
+            if proto == "vless" {
+              Picker("Flow", selection: $flow) { Text("None").tag(""); Text(verbatim: "xtls-rprx-vision").tag("xtls-rprx-vision") }
+            }
+          }
+          if !securities.isEmpty {
+            Section {
+              Picker("Transport", selection: $transport) {
+                Text(verbatim: "TCP").tag("tcp"); Text(verbatim: "WebSocket").tag("ws"); Text(verbatim: "gRPC").tag("grpc")
+              }
+              if transport == "ws" {
+                field("Path", $path, id: "path")
+                field("Host header", $hostHeader, id: "hostHeader")
+              }
+              if transport == "grpc" { field("Service name", $serviceName, id: "serviceName") }
+              Picker("Security", selection: $security) {
+                ForEach(securities, id: \.self) { value in
+                  switch value {
+                  case "tls": Text(verbatim: "TLS").tag(value)
+                  case "reality": Text(verbatim: "REALITY").tag(value)
+                  default: Text("None").tag(value)
+                  }
+                }
+              }
+              if security != "none" {
+                field("Server name (SNI)", $sni, id: "sni")
+                field("Fingerprint", $fingerprint, id: "fingerprint")
+              }
+              if security == "reality" {
+                secret("Public key", $publicKey, id: "publicKey")
+                field("Short ID", $shortID, id: "shortId")
+              }
+            }
+          }
+        }
+      }
+      .onChange(of: proto) { if !securities.contains(security) { security = securities.first ?? "none" } }
+      .navigationTitle("New server").navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { clear(); dismiss() }.disabled(pending) }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Add", action: add).disabled(pending).accessibilityIdentifier("newServer.add")
+        }
+      }
+    }
+    .interactiveDismissDisabled(pending)
+    .onDisappear(perform: clear)
+  }
+
+  private func field(_ label: LocalizedStringKey, _ text: Binding<String>, id: String) -> some View {
+    TextField(label, text: text).textInputAutocapitalization(.never).autocorrectionDisabled()
+      .disabled(pending).onChange(of: text.wrappedValue) { problem = nil }.accessibilityIdentifier("newServer.\(id)")
+  }
+  private func secret(_ label: LocalizedStringKey, _ text: Binding<String>, id: String) -> some View {
+    SecureField(label, text: text).textInputAutocapitalization(.never).autocorrectionDisabled()
+      .disabled(pending).onChange(of: text.wrappedValue) { problem = nil }.accessibilityIdentifier("newServer.\(id)")
+  }
+
+  /// The form as the core reads it: only the fields of the chosen protocol.
+  private var fields: [String: Any] {
+    let trim = { (value: String) in value.trimmingCharacters(in: .whitespacesAndNewlines) }
+    // An unreadable port is 0, which the core names as the field to fix.
+    var fields: [String: Any] = ["protocol": proto, "name": trim(name), "host": trim(host), "port": Int(trim(port)) ?? 0]
+    if credentials { fields["username"] = username; fields["password"] = password }
+    if ["trojan", "shadowsocks"].contains(proto) { fields["password"] = password }
+    if proto == "shadowsocks" { fields["method"] = method }
+    if ["vless", "vmess"].contains(proto) { fields["id"] = trim(uuid) }
+    if proto == "vless", !flow.isEmpty { fields["flow"] = flow }
+    if !securities.isEmpty {
+      fields["transport"] = transport
+      if transport == "ws" { fields["path"] = trim(path); fields["hostHeader"] = trim(hostHeader) }
+      if transport == "grpc" { fields["serviceName"] = trim(serviceName) }
+      fields["security"] = security
+      if security != "none" { fields["sni"] = trim(sni); fields["fingerprint"] = trim(fingerprint) }
+      if security == "reality" { fields["publicKey"] = trim(publicKey); fields["shortId"] = trim(shortID) }
+    }
+    return fields
+  }
+
+  /// What the core named for the user to fix.
+  private func describe(field: String) -> String {
+    let labels: [String: String.LocalizationValue] = ["name": "Name", "host": "Address", "port": "Port", "username": "User name",
+      "password": "Password", "id": "UUID", "method": "Cipher", "flow": "Flow", "transport": "Transport", "path": "Path",
+      "serviceName": "Service name", "security": "Security", "sni": "Server name (SNI)", "publicKey": "Public key",
+      "shortId": "Short ID", "protocol": "Protocol"]
+    switch field {
+    case "config": return String(localized: "Enter one server link or one Xray configuration with one server. A subscription link goes in Enter subscription URL.")
+    case "port": return String(localized: "Use a port from 1 to 65535")
+    case let field where labels[field] != nil:
+      let value = fields[field] as? String ?? ""
+      let reason = value.isEmpty ? String(localized: "Required") : String(localized: "Check this value")
+      return String(localized: labels[field]!) + ": " + reason
+    default: return String(localized: "These settings do not make a server Elarni can use.")
+    }
+  }
+
+  private func add() {
+    guard !pending else { return }
+    pending = true
+    problem = nil
+    let request = advanced ? (fields: nil as [String: Any]?, text: config as String?) : (fields: fields, text: nil)
+    Task {
+      // As every import, under the command owner; a refusal shows here rather than as an alert.
+      _ = await model.perform(reportError: false) {
+        do {
+          let composed = try model.composeServer(fields: request.fields, text: request.text)
+          guard let text = composed.text else { problem = describe(field: composed.field ?? "server"); return }
+          try await model.importInput(text)
+          clear()
+          dismiss()
+        } catch {
+          problem = model.describe(error)
+        }
+      }
+      pending = false
+    }
+  }
+
+  private func clear() { password = ""; uuid = ""; publicKey = ""; config = "" }
+}
+
 /// Import's sources, which an empty Home offers as its second step.
 struct ImportActions {
   var url: () -> Void = {}
+  var server: () -> Void = {}
   var paste: () -> Void = {}
   var scan: () -> Void = {}
   var file: () -> Void = {}

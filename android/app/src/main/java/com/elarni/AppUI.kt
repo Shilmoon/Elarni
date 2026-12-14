@@ -78,6 +78,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -245,6 +247,7 @@ private val LocalReselect = compositionLocalOf { 0 }
         }
         AppMenu(open, { open = false }) {
             DropdownMenuItem({ Text(tr(R.string.enter_subscription_url)) }, { open = false; activity.interaction.openSubscriptionURL() })
+            DropdownMenuItem({ Text(tr(R.string.new_server)) }, { open = false; activity.interaction.openNewServer() })
             DropdownMenuItem({ Text(tr(R.string.import_from_clipboard)) }, { open = false; activity.paste() })
             DropdownMenuItem({ Text(tr(R.string.open_file)) }, { open = false; activity.pick("import") })
             DropdownMenuItem({ Text(tr(R.string.scan_qr_code)) }, { open = false; scan() })
@@ -280,6 +283,131 @@ private val LocalReselect = compositionLocalOf { 0 }
         },
         confirmButton = { TextButton(::submit, enabled = !pending) { Text(tr(R.string.add_action)) } },
         dismissButton = { TextButton({ interaction.subscriptionURL = null }, enabled = !pending) { Text(tr(R.string.cancel)) } })
+}
+
+private val newServerCiphers = listOf("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305")
+private fun newServerSecurities(protocol: String) = when (protocol) {
+    "vless" -> listOf("none", "tls", "reality"); "vmess" -> listOf("none", "tls"); "trojan" -> listOf("tls"); else -> emptyList()
+}
+
+/** New server's form as the core reads it: only the fields of the chosen protocol. */
+internal fun newServerFields(draft: Map<String, String>): JSONObject {
+    fun value(key: String) = draft[key].orEmpty()
+    fun trimmed(key: String) = value(key).trim()
+    val protocol = value("protocol")
+    val security = value("security")
+    // An unreadable port is 0, which the core names as the field to fix.
+    val fields = obj("protocol" to protocol, "name" to trimmed("name"), "host" to trimmed("host"), "port" to (trimmed("port").toIntOrNull() ?: 0))
+    if (protocol in listOf("socks", "http", "https")) fields.put("username", value("username")).put("password", value("password"))
+    if (protocol in listOf("trojan", "shadowsocks")) fields.put("password", value("password"))
+    if (protocol == "shadowsocks") fields.put("method", value("method"))
+    if (protocol in listOf("vless", "vmess")) fields.put("id", trimmed("id"))
+    if (protocol == "vless" && value("flow").isNotEmpty()) fields.put("flow", value("flow"))
+    if (newServerSecurities(protocol).isNotEmpty()) {
+        fields.put("transport", value("transport")).put("security", security)
+        if (value("transport") == "ws") fields.put("path", trimmed("path")).put("hostHeader", trimmed("hostHeader"))
+        if (value("transport") == "grpc") fields.put("serviceName", trimmed("serviceName"))
+        if (security != "none") fields.put("sni", trimmed("sni")).put("fingerprint", trimmed("fingerprint"))
+        if (security == "reality") fields.put("publicKey", trimmed("publicKey")).put("shortId", trimmed("shortId"))
+    }
+    return fields
+}
+
+/** New server: a server typed field by field, or under Advanced as one link or Xray configuration. The core makes its link
+ *  ("composeServer") and the import a pasted link takes adds it; nothing is downloaded. A refusal keeps the draft with the
+ *  field to fix or the reason. */
+@Composable private fun NewServerDialog(activity: MainActivity) {
+    val interaction = activity.interaction
+    val draft = interaction.newServer ?: return
+    val pending = interaction.newServerPending
+    val protocol = draft["protocol"].orEmpty()
+    val advanced = draft["mode"] == "advanced"
+    val securities = newServerSecurities(protocol)
+    fun change(key: String, value: String) {
+        var next = draft + (key to value)
+        if (key == "protocol" && draft["security"] !in newServerSecurities(value)) next = next + ("security" to (newServerSecurities(value).firstOrNull() ?: "none"))
+        interaction.newServer = next
+        if (interaction.newServerField == key || interaction.newServerField == "server") interaction.newServerField = null
+        interaction.newServerMessage = null
+    }
+    fun error(key: String): String? = when {
+        interaction.newServerField != key -> null
+        key == "config" -> tr(R.string.server_config_invalid)
+        key == "port" -> tr(R.string.server_port_invalid)
+        draft[key].isNullOrBlank() -> tr(R.string.server_field_required)
+        else -> tr(R.string.server_field_invalid)
+    }
+    fun submit() {
+        if (interaction.newServerPending) return
+        interaction.newServerPending = true; interaction.newServerField = null; interaction.newServerMessage = null
+        val payload = if (advanced) obj("text" to draft["config"].orEmpty()) else obj("fields" to newServerFields(draft))
+        // On the repository's scope, which outlives a recreated activity, as the import it starts does.
+        activity.repository.scope.launch {
+            val composed = runCatching { Native.call("composeServer", payload) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                val text = composed?.string("text").orEmpty()
+                if (text.isEmpty()) {
+                    interaction.newServerPending = false
+                    interaction.newServerField = composed?.string("field")?.ifEmpty { null } ?: "server"
+                    return@withContext
+                }
+                activity.run("import", obj("text" to text), failed = { failure ->
+                    interaction.newServerPending = false
+                    interaction.newServerMessage = errorMessage(failure?.code ?: "operation_failed")
+                }) { interaction.newServerPending = false; interaction.newServer = null }
+            }
+        }
+    }
+    @Composable fun input(key: String, label: Int, secret: Boolean = false, type: KeyboardType = KeyboardType.Text, lines: Int = 1) =
+        OutlinedTextField(draft[key].orEmpty(), { change(key, it) }, Modifier.fillMaxWidth().testTag("new-server-$key"),
+            enabled = !pending, singleLine = lines == 1, minLines = lines, label = { Text(tr(label)) },
+            isError = error(key) != null, supportingText = error(key)?.let { { Text(it) } },
+            visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
+                keyboardType = if (secret) KeyboardType.Password else type))
+    @Composable fun choice(key: String, label: Int, choices: List<String>, labels: List<String> = choices) {
+        ChoiceField(tr(label), draft[key].orEmpty(), choices, labels, enabled = !pending) { change(key, it) }
+        error(key)?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+    }
+    AlertDialog(onDismissRequest = { if (!pending) interaction.newServer = null }, title = { Text(tr(R.string.new_server)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(tr(R.string.new_server_help), style = MaterialTheme.typography.bodyMedium)
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    listOf("fields" to R.string.server_form_fields, "advanced" to R.string.server_form_advanced).forEachIndexed { index, (mode, label) ->
+                        SegmentedButton(advanced == (mode == "advanced"), { change("mode", mode); interaction.newServerField = null },
+                            SegmentedButtonDefaults.itemShape(index, 2), enabled = !pending) { Text(tr(label)) }
+                    }
+                }
+                if (advanced) input("config", R.string.server_config_label, lines = 6)
+                else {
+                    input("name", R.string.server_name)
+                    choice("protocol", R.string.server_protocol, listOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "https"),
+                        listOf("VLESS", "VMess", "Trojan", "Shadowsocks", "SOCKS5", "HTTP", "HTTPS"))
+                    input("host", R.string.server_address, type = KeyboardType.Uri)
+                    input("port", R.string.server_port, type = KeyboardType.Number)
+                    if (protocol in listOf("socks", "http", "https")) { input("username", R.string.server_username); input("password", R.string.server_password, secret = true) }
+                    if (protocol == "shadowsocks") choice("method", R.string.server_cipher, newServerCiphers)
+                    if (protocol in listOf("trojan", "shadowsocks")) input("password", R.string.server_password, secret = true)
+                    if (protocol in listOf("vless", "vmess")) input("id", R.string.server_uuid, secret = true)
+                    if (protocol == "vless") choice("flow", R.string.server_flow, listOf("", "xtls-rprx-vision"), listOf(tr(R.string.server_none), "xtls-rprx-vision"))
+                    if (securities.isNotEmpty()) {
+                        choice("transport", R.string.server_transport, listOf("tcp", "ws", "grpc"), listOf("TCP", "WebSocket", "gRPC"))
+                        if (draft["transport"] == "ws") { input("path", R.string.server_path); input("hostHeader", R.string.server_host_header) }
+                        if (draft["transport"] == "grpc") input("serviceName", R.string.server_service_name)
+                        choice("security", R.string.server_security, securities,
+                            securities.map { when (it) { "tls" -> "TLS"; "reality" -> "REALITY"; else -> tr(R.string.server_none) } })
+                        if (draft["security"] != "none") { input("sni", R.string.server_sni); input("fingerprint", R.string.server_fingerprint) }
+                        if (draft["security"] == "reality") { input("publicKey", R.string.server_public_key, secret = true); input("shortId", R.string.server_short_id) }
+                    }
+                }
+                val message = interaction.newServerMessage ?: tr(R.string.server_not_usable).takeIf { interaction.newServerField == "server" }
+                message?.let { Text(it, Modifier.testTag("new-server-error"), color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = { TextButton(::submit, Modifier.testTag("new-server-add"), enabled = !pending) { Text(tr(R.string.add_action)) } },
+        dismissButton = { TextButton({ interaction.newServer = null }, enabled = !pending) { Text(tr(R.string.cancel)) } })
 }
 
 @Composable private fun QRImportScreen(activity: MainActivity, busy: Boolean) {
@@ -609,6 +737,7 @@ private val LocalReselect = compositionLocalOf { 0 }
                 colors = if (value.destructive) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()) { Text(value.button) } },
             dismissButton = { TextButton({ confirmation = null }) { Text(tr(R.string.cancel)) } }) }
         SubscriptionURLDialog(activity)
+        NewServerDialog(activity)
         activity.interaction.linkImport?.let { link -> AlertDialog(onDismissRequest = { activity.interaction.linkImport = null }, title = { Text(tr(R.string.import_this_link)) }, text = { Text(tr(R.string.a_link_wants_to_add_profiles)) },
             confirmButton = { TextButton({ activity.interaction.linkImport = null; activity.interaction.incoming = link }) { Text(tr(R.string.import_action)) } }, dismissButton = { TextButton({ activity.interaction.linkImport = null }) { Text(tr(R.string.cancel)) } }) }
         if (activity.interaction.linkConnect) AlertDialog(onDismissRequest = { activity.interaction.linkConnect = false }, title = { Text(tr(R.string.connect_elarni)) }, text = { Text(tr(R.string.a_link_asks_elarni_to_connect)) },
@@ -885,6 +1014,7 @@ fun updatedAgo(seconds: Double): String = when {
                     OnboardingStep(2, tr(R.string.add_it_here)) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton({ activity.interaction.openSubscriptionURL() }, enabled = !state.busy) { Text(tr(R.string.enter_subscription_url)) }
+                            OutlinedButton({ activity.interaction.openNewServer() }, enabled = !state.busy) { Text(tr(R.string.new_server)) }
                             OutlinedButton({ activity.paste() }, enabled = !state.busy) { Text(tr(R.string.import_from_clipboard)) }
                             OutlinedButton({ navigate("scanQR", "") }, enabled = !state.busy) { Text(tr(R.string.scan_qr_code)) }
                             OutlinedButton({ activity.pick("import") }, enabled = !state.busy) { Text(tr(R.string.open_file)) }
@@ -1139,6 +1269,7 @@ internal fun protocolParts(node: JSONObject): List<String> {
             Text(tr(R.string.import_a_provider_link_or_local), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton({ activity.interaction.openSubscriptionURL() }, enabled = !busy) { Text(tr(R.string.enter_subscription_url)) }
+                OutlinedButton({ activity.interaction.openNewServer() }, enabled = !busy) { Text(tr(R.string.new_server)) }
                 OutlinedButton({ activity.paste() }, enabled = !busy) { Text(tr(R.string.import_from_clipboard)) }
                 OutlinedButton({ navigate("scanQR", "") }, enabled = !busy) { Text(tr(R.string.scan_qr_code)) }
                 OutlinedButton({ activity.pick("import") }, enabled = !busy) { Text(tr(R.string.open_file)) }

@@ -17,6 +17,7 @@ import 'routing_overview.dart' show ProfileAction, RoutingOverview;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
+import 'new_server_dialog.dart';
 import 'server_locations.dart';
 import 'connection_support.dart';
 import 'connection_recovery.dart';
@@ -2538,6 +2539,18 @@ class _ElarniHomeState extends State<ElarniHome> {
                                   : () => _importProfiles('url'),
                               icon: const Icon(CupertinoIcons.link, size: 18),
                               label: Text(l10n.enterSubscriptionUrl),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: OutlinedButton.icon(
+                              key: const Key('subscriptions-new-server'),
+                              onPressed: _busy
+                                  ? null
+                                  : () => _importProfiles('server'),
+                              icon: const Icon(CupertinoIcons.add, size: 18),
+                              label: Text(l10n.newServer),
                             ),
                           ),
                         ],
