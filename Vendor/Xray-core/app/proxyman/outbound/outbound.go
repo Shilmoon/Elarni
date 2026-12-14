@@ -157,9 +157,9 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 
 // ReplaceHandlers puts handlers in place in one step (Elarni): each takes the place of the handler
 // of its tag, or is added where there is none, and starts as AddHandler's do. A connection routed
-// meanwhile finds the handlers before or all of these. It returns the handlers replaced, which the
+// meanwhile finds the handlers before or all of these. It returns the handlers removed or replaced, which the
 // caller closes; with a handler without a tag nothing changes.
-func (m *Manager) ReplaceHandlers(handlers []outbound.Handler) (replaced []outbound.Handler, err error) {
+func (m *Manager) ReplaceHandlers(handlers []outbound.Handler, removed ...string) (replaced []outbound.Handler, err error) {
 	for _, handler := range handlers {
 		if handler.Tag() == "" {
 			return nil, errors.New("a replaced outbound has no tag")
@@ -169,7 +169,15 @@ func (m *Manager) ReplaceHandlers(handlers []outbound.Handler) (replaced []outbo
 	defer m.access.Unlock()
 
 	m.tagsCache.Store(&sync.Map{})
-
+	for _, tag := range removed {
+		if old, found := m.taggedHandler[tag]; found {
+			replaced = append(replaced, old)
+			delete(m.taggedHandler, tag)
+			if m.defaultHandler == old {
+				m.defaultHandler = nil
+			}
+		}
+	}
 	for _, handler := range handlers {
 		if old, found := m.taggedHandler[handler.Tag()]; found {
 			replaced = append(replaced, old)

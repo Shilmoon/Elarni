@@ -2,7 +2,6 @@ package xray
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -369,19 +368,8 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		}
 	}
 	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
-	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if rules == nil || !ok || !managed {
+	if rules == nil || !ok {
 		return ErrRestartNeeded
-	}
-	// remove takes an outbound out of the core and ends what it holds open by itself: a pooled or
-	// multiplexed transport, a WireGuard or TUIC session. Those would otherwise run on, unused,
-	// until the tunnel stops.
-	remove := func(tag string) {
-		handler := manager.GetHandler(tag)
-		_ = manager.RemoveHandler(context.Background(), tag)
-		if handler != nil {
-			_ = common.Close(handler)
-		}
 	}
 	// The outbounds the reload adds and the missing servers' it restores are built first, none of
 	// them in the core, and go in place together, in one step, once the rules are built and before
@@ -424,13 +412,12 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		swap.discard()
 		return ErrRestoreStale
 	}
-	// Rules first, outbounds last: no rule may name an outbound that is gone. With rule sets, all
-	// of them or none. The outbounds the rules newly name take their places once every rule is built
-	// and before any is in use, and the rules' own-proxy guard sees them. Reloading builds geodata
+	// Additions, restorations and removals must all precede the own-proxy guard rebuild. Reloading builds geodata
 	// matchers from the process asset reader/env, so it must serialize with WithAssetScope (e.g.
 	// concurrent profileHostMappings or probe startups).
+	swap.removed = change.removed
 	var publish func()
-	if len(swap.staged) != 0 {
+	if len(swap.staged) != 0 || len(swap.removed) != 0 {
 		publish = swap.commit
 	}
 	err = WithAssetScope(nil, func() error { return routes.ReloadPublishing(rules, sets, publish) })
@@ -442,9 +429,6 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		return fmt.Errorf("xray_reload_failed: %w", err)
 	}
 	swap.closeReplaced()
-	for _, tag := range change.removed {
-		remove(tag)
-	}
 	runningConfig = configJSON
 	if restoreTo != nil {
 		restoreTo.restoredAll(swap.done)

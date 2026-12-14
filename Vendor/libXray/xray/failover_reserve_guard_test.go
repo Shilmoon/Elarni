@@ -561,6 +561,9 @@ func TestReserveFallbackTakesOnlyALiveOrdinaryServer(t *testing.T) {
 		if status, _ := ReadFailover(); status.Active != "b" {
 			t.Fatalf("after the start: %+v", status)
 		}
+		if status, _ := ReadFailover(); slices.ContainsFunc(status.Members, func(m FailoverMember) bool { return m.Tag == "a" }) {
+			t.Fatal("structurally closed ordinary member remained a candidate")
+		}
 		if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
 			t.Fatalf("through the core: %q", answer)
 		}
@@ -645,7 +648,7 @@ func TestReserveRestorePublishesItsOutboundsInOneStep(t *testing.T) {
 	previous := replaceOutbounds
 	t.Cleanup(func() { replaceOutbounds = previous })
 	var check func()
-	replaceOutbounds = func(manager *proxyman.Manager, handlers []outbound.Handler) ([]outbound.Handler, error) {
+	replaceOutbounds = func(manager *proxyman.Manager, handlers []outbound.Handler, removed ...string) ([]outbound.Handler, error) {
 		var tags []string
 		for _, handler := range handlers {
 			tags = append(tags, handler.Tag())
@@ -655,7 +658,7 @@ func TestReserveRestorePublishesItsOutboundsInOneStep(t *testing.T) {
 		if check != nil {
 			check()
 		}
-		return previous(manager, handlers)
+		return previous(manager, handlers, removed...)
 	}
 	t.Run("restore", func(t *testing.T) {
 		batches = nil
@@ -787,4 +790,52 @@ func TestReservePromptPathLossWaitsForTheNetworkChange(t *testing.T) {
 	}
 	internet.SocketPathChanged()
 	waitFailover(t, "the check on the new path", func(now FailoverStatus) bool { return now.Checks > status.Checks })
+}
+
+// A directed connection must not use a reopened handler under a rule that was removed
+// in the very same reload. Pause immediately after the manager publishes the handlers.
+func TestReserveReloadDispatchUsesOneConfiguration(t *testing.T) {
+	c := newReserveCore(t, "a")
+	rule := func(target string) map[string]any {
+		return map[string]any{"type": "field", "domain": []string{"full:during.test"}, "outboundTag": target}
+	}
+	c.raw = c.reconfigured(func(config map[string]any) {
+		routing := config["routing"].(map[string]any)
+		routing["rules"] = append([]any{rule("a")}, routing["rules"].([]any)...)
+	})
+	if err := StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunXrayFromJSON(c.raw); err != nil {
+		t.Fatal(err)
+	}
+	status := c.startMissing(reserveTimings(), "a")
+	next := c.reconfigured(func(config map[string]any) {
+		config["routing"].(map[string]any)["rules"].([]any)[0] = rule("direct")
+	}, "a")
+	original := replaceOutbounds
+	defer func() { replaceOutbounds = original }()
+	answer := make(chan string, 1)
+	replaceOutbounds = func(m *proxyman.Manager, h []outbound.Handler, removed ...string) ([]outbound.Handler, error) {
+		old, err := original(m, h, removed...)
+		go func() { answer <- c.fetch("during.test", "/", 3*time.Second) }()
+		select {
+		case got := <-answer:
+			t.Errorf("connection used a partially published reload: %s", got)
+			answer <- got
+		case <-time.After(150 * time.Millisecond):
+		}
+		return old, err
+	}
+	if err := ReloadRoutingRestoring(next, status.RestoreToken); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-answer:
+		if got != "side" {
+			t.Fatalf("route after commit: %q", got)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("the connection did not resume")
+	}
 }

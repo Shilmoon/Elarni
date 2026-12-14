@@ -456,6 +456,11 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	if len(f.members) < 2 {
 		return errors.New("failover_invalid")
 	}
+	if len(spec.Reserve) != 0 && !f.policy {
+		// Closed outbounds cannot be restored without a policy. Even a blackhole
+		// may answer a loose probe, so never try one in a later round.
+		f.members = slices.DeleteFunc(f.members, func(member *failoverMember) bool { return closed[member.tag] })
+	}
 	// A core that started on another server than the first (rule_sets.go) is taken as it is, while
 	// nothing has moved it since: the tunnel is on that server, and the first one is where a core
 	// before this one left it. Anything else the balancer holds is what an earlier selector of
@@ -1598,6 +1603,7 @@ var createRestoredOutbound = func(server *core.Instance, config *core.OutboundHa
 // (stageRestore) and those a reload adds, which commit puts in place in one step, in the place of
 // the closed ones they restore, and discard closes.
 type restoreSwap struct {
+	removed []string
 	manager *proxyman.Manager
 	done    []failoverRestored
 	staged  []outbound.Handler
@@ -1613,15 +1619,15 @@ func (s *restoreSwap) discard() {
 }
 
 // replaceOutbounds puts handlers in place in one step of the core's outbound manager; tests watch it.
-var replaceOutbounds = func(manager *proxyman.Manager, handlers []outbound.Handler) ([]outbound.Handler, error) {
-	return manager.ReplaceHandlers(handlers)
+var replaceOutbounds = func(manager *proxyman.Manager, handlers []outbound.Handler, removed ...string) ([]outbound.Handler, error) {
+	return manager.ReplaceHandlers(handlers, removed...)
 }
 
 // commit puts every staged outbound in place in one step: a connection routed meanwhile finds all
 // of them or none. It does not fail for the core's own handlers, which have tags and start at
 // once. Holds coreServerMu.
 func (s *restoreSwap) commit() {
-	s.replaced, _ = replaceOutbounds(s.manager, s.staged)
+	s.replaced, _ = replaceOutbounds(s.manager, s.staged, s.removed...)
 }
 
 // closeReplaced closes the outbounds commit took out, once they are out of the core.
