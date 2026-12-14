@@ -44,21 +44,28 @@ func newWindowsSystemDNS(protected []netip.Prefix) *windowsSystemDNS {
 }
 
 // physicalServerResolver asks P's servers over the worker's sockets, bound to P; the guard lets
-// them out.
-func physicalServerResolver(index uint32, servers []netip.Addr) (features_dns.SystemResolver, func(), error) {
+// them out. check is asked before each socket is used.
+func physicalServerResolver(index uint32, servers []netip.Addr, check func() error) (features_dns.SystemResolver, func(), error) {
 	list := make([]string, len(servers))
 	for i, server := range servers {
 		list[i] = netip.AddrPortFrom(server, 53).String()
 	}
-	return libdns.NewServerSystemResolver(strings.Join(list, ","), physicalServerControl(index))
+	return libdns.NewServerSystemResolver(strings.Join(list, ","), physicalServerControl(index, check))
 }
 
 // physicalServerControl binds a socket to one of P's servers to P, the interface index, whatever
 // route another adapter has to the server: the question leaves only by the network whose DNS
 // settings were read. A socket that cannot be bound there is not used. A loopback server (a local
 // resolver Windows sends P's DNS to) is asked unbound, as physicalNetwork.bind leaves it.
-func physicalServerControl(index uint32) func(network, address string, conn syscall.RawConn) error {
+//
+// check comes first and a socket it fails is not used: IP_UNICAST_IF takes an index that names no
+// adapter any more, or another one, and the question would leave by some other network. The facts
+// check reads again name P's adapter (up, by its GUID) and Windows' DNS settings for it.
+func physicalServerControl(index uint32, check func() error) func(network, address string, conn syscall.RawConn) error {
 	return func(_, address string, conn syscall.RawConn) error {
+		if err := check(); err != nil {
+			return err
+		}
 		target, err := netip.ParseAddrPort(address)
 		if err != nil {
 			return err
@@ -105,6 +112,9 @@ func readWindowsDNSFacts(protected []netip.Prefix) windowsDNSFacts {
 	}
 	guid, servers, err := physicalDNSServers(facts.index)
 	facts.servers = servers
+	if guid != nil {
+		facts.adapter = guid.String()
+	}
 	unread := err != nil
 	var known bool
 	if facts.policy, known = readPolicy(); !known {
@@ -146,7 +156,8 @@ func physicalDNSServers(index uint32) (*windows.GUID, []netip.Addr, error) {
 		return nil, nil, err
 	}
 	for _, adapter := range adapters {
-		if adapter.IfIndex != index && adapter.IPv6IfIndex != index {
+		// An adapter that is not up carries nothing: its index is as good as gone.
+		if adapter.IfIndex != index && adapter.IPv6IfIndex != index || adapter.OperStatus != winipcfg.IfOperStatusUp {
 			continue
 		}
 		guid, err := windows.GUIDFromString(adapter.AdapterName())

@@ -51,6 +51,7 @@ var (
 // windowsDNSFacts is what the worker read of P and of Windows' DNS settings.
 type windowsDNSFacts struct {
 	index   uint32       // P, the physical interface of the default route; 0 when there is none
+	adapter string       // P's lasting name (its GUID): an index may come to name another adapter
 	servers []netip.Addr // P's own DNS servers
 	// unread is set when a setting could not be read or had a value this code does not know: the
 	// settings then count as encrypted.
@@ -134,7 +135,7 @@ func (f windowsDNSFacts) serversProtected() bool {
 // adapter with the same servers) or another setting gets a resolver of its own, without the answers
 // the previous one keeps.
 func (f windowsDNSFacts) signature() string {
-	return fmt.Sprintf("%d|%v|%v|%d|%v|%v|%v|%q|%v|%v|%d", f.index, f.servers, f.unread, f.policy, f.encryptedServers,
+	return fmt.Sprintf("%d|%q|%v|%v|%d|%v|%v|%v|%q|%v|%v|%d", f.index, f.adapter, f.servers, f.unread, f.policy, f.encryptedServers,
 		f.interfaceEncryption, f.discovery, f.rules, f.native, f.protected, f.path)
 }
 
@@ -162,9 +163,10 @@ func nameRuleCovers(rules []string, domain string) bool {
 // first, one for Windows' own resolver when they are older than ttl, and a change registers a new
 // resolver, so the core drops what the replaced one still answers.
 type windowsSystemDNS struct {
-	read     func() windowsDNSFacts
-	native   func(ctx context.Context, query []byte, index uint32) ([]byte, error)
-	servers  func(index uint32, servers []netip.Addr) (resolver features_dns.SystemResolver, closeResolver func(), err error)
+	read   func() windowsDNSFacts
+	native func(ctx context.Context, query []byte, index uint32) ([]byte, error)
+	// servers asks P's servers over sockets bound to P; check is asked before each socket is used.
+	servers  func(index uint32, servers []netip.Addr, check func() error) (resolver features_dns.SystemResolver, closeResolver func(), err error)
 	register func(features_dns.SystemResolver) (remove func())
 	now      func() time.Time
 	ttl      time.Duration
@@ -206,7 +208,7 @@ func (s *windowsSystemDNS) replaceLocked(facts windowsDNSFacts) {
 	s.readAt = s.now()
 	next := &windowsDNSConfig{owner: s, facts: facts, signature: facts.signature()}
 	if facts.plaintext() && facts.index != 0 {
-		resolver, closeResolver, err := s.servers(facts.index, facts.servers)
+		resolver, closeResolver, err := s.servers(facts.index, facts.servers, next.stillRead)
 		if err == nil {
 			next.servers, next.closeServers = resolver, closeResolver
 		}
@@ -216,6 +218,17 @@ func (s *windowsSystemDNS) replaceLocked(facts windowsDNSFacts) {
 		s.current.close()
 	}
 	s.current = next
+}
+
+// stillRead fails unless the facts read now are those this resolver was registered for. It is asked
+// before each plaintext socket: a question opens more than one (the next server, TCP for an answer
+// cut short), and none goes out once encryption was turned on or P became another network. The
+// resolver itself is replaced by the next question.
+func (c *windowsDNSConfig) stillRead() error {
+	if c.owner.read().signature() != c.signature {
+		return errSystemDNSChanged
+	}
+	return nil
 }
 
 func (c *windowsDNSConfig) close() {

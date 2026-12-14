@@ -140,10 +140,14 @@ type fakeWindowsDNS struct {
 	nativeAsked atomic.Int32
 	serverAsked atomic.Int32
 	serverIndex uint32 // the interface the last server resolver was opened on
-	opened      int
-	closed      int
-	registered  []features_dns.SystemResolver
-	removed     int
+	// The sockets a question for the servers opened, and what happens after its first (a silent
+	// first server, an answer cut short): the question then opens one more.
+	sockets       atomic.Int32
+	betweenSocket func()
+	opened        int
+	closed        int
+	registered    []features_dns.SystemResolver
+	removed       int
 }
 
 func (w *fakeWindowsDNS) systemDNS() *windowsSystemDNS {
@@ -164,13 +168,25 @@ func (w *fakeWindowsDNS) systemDNS() *windowsSystemDNS {
 			}
 			return answerFor(query, [4]byte{198, 51, 100, 13}), nil
 		},
-		servers: func(index uint32, servers []netip.Addr) (features_dns.SystemResolver, func(), error) {
+		servers: func(index uint32, servers []netip.Addr, check func() error) (features_dns.SystemResolver, func(), error) {
 			w.mu.Lock()
 			w.opened++
 			w.serverIndex = index
 			w.mu.Unlock()
 			return exchangeFunc(func(_ context.Context, query []byte) ([]byte, error) {
+					// Each socket is prepared by the control, which asks check first.
+					if err := check(); err != nil {
+						return nil, err
+					}
+					w.sockets.Add(1)
 					w.serverAsked.Add(1)
+					if w.betweenSocket != nil {
+						w.betweenSocket()
+						if err := check(); err != nil {
+							return nil, err
+						}
+						w.sockets.Add(1)
+					}
 					return answerFor(query, [4]byte{198, 51, 100, 11}), nil
 				}), func() {
 					w.mu.Lock()
@@ -398,6 +414,30 @@ func TestWindowsSystemDNSFollowsChangedSettings(t *testing.T) {
 	}
 }
 
+// One question for the servers may open more than one socket: the next server when the first is
+// silent, TCP for an answer cut short. Each is opened only while the settings read then are those
+// the resolver was registered for: encryption turned on, or P's index now naming another adapter,
+// after the first socket sends nothing more in plaintext.
+func TestWindowsSystemDNSReadsTheSettingsBeforeEachPlaintextSocket(t *testing.T) {
+	for name, change := range map[string]func(*windowsDNSFacts){
+		"encryption turned on":            func(f *windowsDNSFacts) { f.encryptedServers = []netip.Addr{lanServer} },
+		"the index names another adapter": func(f *windowsDNSFacts) { f.adapter = "{another}" },
+		"the adapter went away":           func(f *windowsDNSFacts) { f.unread = true },
+	} {
+		w := &fakeWindowsDNS{facts: plainFacts()}
+		stop := w.systemDNS().start()
+		first := w.current(t)
+		w.betweenSocket = func() { w.set(change, 0) }
+		if _, err := exchangeWindows(t, first, "nas.home.arpa."); !errors.Is(err, errSystemDNSChanged) {
+			t.Errorf("%s: the question went on with %v", name, err)
+		}
+		if got := w.sockets.Load(); got != 1 {
+			t.Errorf("%s: %d sockets opened, want only the one before the change", name, got)
+		}
+		stop()
+	}
+}
+
 func TestWindowsSystemDNSFollowsTheNetwork(t *testing.T) {
 	w := &fakeWindowsDNS{facts: plainFacts()}
 	s := w.systemDNS()
@@ -443,6 +483,7 @@ func TestEveryWindowsDNSSettingIsInTheSignature(t *testing.T) {
 	base := plainFacts().signature()
 	for name, edit := range map[string]func(*windowsDNSFacts){
 		"interface":            func(f *windowsDNSFacts) { f.index = 9 },
+		"adapter":              func(f *windowsDNSFacts) { f.adapter = "{another}" },
 		"servers":              func(f *windowsDNSFacts) { f.servers = []netip.Addr{netip.MustParseAddr("192.0.2.54")} },
 		"unread":               func(f *windowsDNSFacts) { f.unread = true },
 		"policy":               func(f *windowsDNSFacts) { f.policy = 2 },

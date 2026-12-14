@@ -150,7 +150,7 @@ func TestPhysicalServerSocketsStayOnTheNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := physicalServerControl(p)("udp", server, raw); err != nil {
+		if err := physicalServerControl(p, func() error { return nil })("udp", server, raw); err != nil {
 			t.Fatalf("%s: %v", server, err)
 		}
 		bound, ok := boundInterface(raw, false)
@@ -158,6 +158,44 @@ func TestPhysicalServerSocketsStayOnTheNetwork(t *testing.T) {
 		if !ok || bound != p {
 			t.Errorf("a question to %s leaves by interface %d, not P (%d)", server, bound, p)
 		}
+	}
+}
+
+// A socket is used only while the facts are still those read: once P's adapter is gone, down or
+// replaced (its index would then name no network, or another), the socket is refused unbound.
+func TestAPhysicalServerSocketIsRefusedOnceTheFactsChanged(t *testing.T) {
+	conn, err := net.ListenPacket("udp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	raw, err := conn.(*net.UDPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := physicalServerControl(1, func() error { return errSystemDNSChanged })
+	for _, server := range []string{"192.0.2.7:53", "127.0.0.1:53"} {
+		if err := control("udp", server, raw); !errors.Is(err, errSystemDNSChanged) {
+			t.Errorf("%s: the socket was prepared: %v", server, err)
+		}
+	}
+	if bound, ok := boundInterface(raw, false); ok && bound != 0 {
+		t.Errorf("the refused socket was bound to interface %d", bound)
+	}
+}
+
+// The facts name P's adapter by its GUID, and an index that names no adapter that is up is not
+// read: both change the signature a plaintext socket is checked against.
+func TestWindowsDNSFactsNameTheAdapterThatIsUp(t *testing.T) {
+	facts := readWindowsDNSFacts(nil)
+	if facts.index == 0 {
+		t.Skip("no physical default route")
+	}
+	if facts.adapter == "" {
+		t.Errorf("the facts of interface %d name no adapter", facts.index)
+	}
+	if guid, servers, err := physicalDNSServers(0x7ffffff0); err == nil {
+		t.Errorf("an index no adapter has was read: %v %v", guid, servers)
 	}
 }
 
