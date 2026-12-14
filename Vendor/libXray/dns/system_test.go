@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync/atomic"
 	"syscall"
@@ -112,6 +113,64 @@ func TestAServerResolverAsksAgainOverTCPForAnAnswerCutShort(t *testing.T) {
 	}
 	if network.count("tcp git.ok.test.", dnsmessage.TypeA) != 1 {
 		t.Fatal("the question was not asked over TCP")
+	}
+}
+
+// A server resolver never answers a query with a reply made for another of the name and type
+// (other EDNS options, the DO bit): each wire query reaches the server, one after the other and at once.
+func TestAServerResolverAnswersEachWireQueryItself(t *testing.T) {
+	server, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	var asked atomic.Int32
+	go func() { // TXT "dnssec" to a query with the DO bit, "plain" to one without
+		buffer := make([]byte, 1500)
+		for {
+			n, from, err := server.ReadFrom(buffer)
+			var msg dnsmessage.Message
+			if err != nil || msg.Unpack(buffer[:n]) != nil {
+				return
+			}
+			asked.Add(1)
+			text := map[bool]string{false: "plain", true: "dnssec"}[msg.Additionals[0].Header.DNSSECAllowed()]
+			msg.Response, msg.Additionals = true, nil
+			msg.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: msg.Questions[0].Name, Type: dnsmessage.TypeTXT,
+				Class: dnsmessage.ClassINET, TTL: 60}, Body: &dnsmessage.TXTResource{TXT: []string{text}}}}
+			reply, _ := msg.Pack()
+			_, _ = server.WriteTo(reply, from)
+		}
+	}()
+	resolver := serverResolver(t, server.LocalAddr().String(), nil)
+	ask := func(name string, dnssec bool) string {
+		var opt dnsmessage.ResourceHeader
+		_ = opt.SetEDNS0(1232, dnsmessage.RCodeSuccess, dnssec)
+		query, _ := (&dnsmessage.Message{Header: dnsmessage.Header{ID: 7},
+			Questions:   []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
+			Additionals: []dnsmessage.Resource{{Header: opt, Body: &dnsmessage.OPTResource{}}}}).Pack()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var msg dnsmessage.Message
+		if reply, err := resolver.Exchange(ctx, query); err != nil || msg.Unpack(reply) != nil || len(msg.Answers) != 1 {
+			return fmt.Sprint("error ", err)
+		}
+		return msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[0]
+	}
+	if plain, dnssec := ask("txt.ok.test.", false), ask("txt.ok.test.", true); plain != "plain" || dnssec != "dnssec" {
+		t.Fatalf("one after the other: %s, %s", plain, dnssec)
+	}
+	results := make(chan string, 2)
+	for _, dnssec := range []bool{false, true} {
+		go func() { results <- fmt.Sprint(dnssec, " ", ask("at-once.ok.test.", dnssec)) }()
+	}
+	for range 2 {
+		if got := <-results; got != "false plain" && got != "true dnssec" {
+			t.Fatalf("at once: %s", got)
+		}
+	}
+	if asked.Load() != 4 {
+		t.Fatalf("the server was asked %d times", asked.Load())
 	}
 }
 

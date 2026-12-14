@@ -82,6 +82,8 @@ func (e configExchange) Exchange(ctx context.Context, query []byte) ([]byte, err
 	if !ok {
 		return nil, errUnparsedQuery
 	}
+	// A forwarded query's EDNS options and flags shape its reply: the cache keeps it for that query.
+	key.wire = string(query[2:])
 	reply, err := e.config.exchange(ctx, false, systemCacheAddress, query, key, id)
 	if err == nil && truncatedReply(reply) {
 		reply, err = e.config.exchange(ctx, true, "", query, key, id)
