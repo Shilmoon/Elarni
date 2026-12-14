@@ -1,0 +1,847 @@
+//! `directSources`: each answer is checked against the config the same payload compiles to.
+
+use serde_json::{Value, json};
+
+use crate::direct_sources::{Certainty, Source, Sources, classified};
+use crate::ffi::{
+    ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK,
+    ELARNI_STATUS_RESPONSE_TOO_LARGE, ElarniBuffer, ElarniStatus, elarni_buffer_free,
+    elarni_handle_free, elarni_handle_new, elarni_request,
+};
+use crate::geodata_tests::{TempDir, networks_file};
+use crate::profile_tests::node;
+
+fn call(operation: &str, payload: &Value) -> (ElarniStatus, Value) {
+    let request =
+        json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
+    let mut output = ElarniBuffer::default();
+    // The handle, the request bytes and the output buffer live for the call.
+    unsafe {
+        let handle = elarni_handle_new();
+        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
+        // A response too large to answer comes without a buffer.
+        let response = match output.data.is_null() {
+            true => Value::Null,
+            false => {
+                serde_json::from_slice(std::slice::from_raw_parts(output.data, output.len)).unwrap()
+            }
+        };
+        elarni_buffer_free(output);
+        elarni_handle_free(handle);
+        (status, response)
+    }
+}
+
+/// The compile operation [payload] is for: compileProfile with a "profile", else compileOutbound.
+fn operation(payload: &Value) -> &'static str {
+    match payload.get("profile") {
+        Some(_) => "compileProfile",
+        None => "compileOutbound",
+    }
+}
+
+/// The config [payload] compiles to, without its "files".
+fn compiled(payload: &Value) -> Value {
+    let mut payload = payload.clone();
+    payload.as_object_mut().unwrap().remove("files");
+    let (status, response) = call(operation(&payload), &payload);
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap()
+}
+
+/// That the sources of [payload] are [expected] ("rules:certain dns:possible"), and that every
+/// rule of its config that may send Direct is classified.
+fn check(payload: &Value, expected: &str) {
+    let (status, response) = call("directSources", payload);
+    assert_eq!(status, ELARNI_STATUS_OK, "{response}");
+    let profile = payload.get("profile").is_some();
+    for (rule, source) in classified(&compiled(payload), "elarni-", profile) {
+        assert!(source.is_some(), "unclassified Direct rule {rule}");
+    }
+    let expected: Vec<Value> = expected
+        .split_whitespace()
+        .map(|pair| {
+            let (id, certainty) = pair.split_once(':').unwrap();
+            json!({"id": id, "certainty": certainty})
+        })
+        .collect();
+    assert_eq!(
+        response,
+        json!({"schemaVersion": 1, "sources": expected}),
+        "{payload}"
+    );
+}
+
+/// The first resolver pinned to the server, the second a DoH server by name, which the server
+/// resolves and reaches (compile_owned_config): no DNS goes Direct unless a test says so.
+fn routes(rules: Value, fallback: &str) -> Value {
+    json!({"rules": rules, "dnsServers": ["1.1.1.1"], "fallbackAction": fallback,
+        "dnsPolicy": {"remote": {"address": "1.1.1.1"},
+            "domestic": {"address": "https://dns.example/dns-query"}}})
+}
+
+fn direct(domains: &[&str], ips: &[&str]) -> Value {
+    json!({"action": "direct", "domains": domains, "ips": ips})
+}
+
+fn outbound(server: Value, routes: Value, runtime: Value) -> Value {
+    json!({"outbound": server, "routes": routes, "socksPort": 10808,
+        "packetBackend": "xrayTun", "runtime": runtime})
+}
+
+fn vless() -> Value {
+    node("proxy", "edge.example.com")
+}
+
+/// Whether a rule of [config] has every field of [wanted].
+fn has_rule(config: &Value, wanted: Value) -> bool {
+    config["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|rule| {
+            let wanted = wanted.as_object().unwrap();
+            wanted.iter().all(|(key, value)| &rule[key] == value)
+        })
+}
+
+#[test]
+fn outbound_rules_and_fallback_say_whether_they_send_direct() {
+    let none = outbound(vless(), routes(json!([]), "proxy"), json!({}));
+    assert!(!has_rule(
+        &compiled(&none),
+        json!({"outboundTag": "elarni-direct"})
+    ));
+    check(&none, "");
+
+    let ru = json!([direct(&["domain:example.ru"], &[])]);
+    let rule = outbound(vless(), routes(ru.clone(), "proxy"), json!({}));
+    let wanted = json!({"outboundTag": "elarni-direct", "domain": ["domain:example.ru"]});
+    assert!(has_rule(&compiled(&rule), wanted));
+    check(&rule, "rules:certain");
+
+    let fallback = outbound(vless(), routes(json!([]), "direct"), json!({}));
+    let wanted = json!({"outboundTag": "elarni-direct", "fallback": true});
+    assert!(has_rule(&compiled(&fallback), wanted));
+    check(&fallback, "defaultRoute:certain");
+
+    let both = outbound(vless(), routes(ru, "direct"), json!({}));
+    check(&both, "rules:certain defaultRoute:certain");
+}
+
+#[test]
+fn resolvers_pinned_to_the_server_stay_off_direct_others_follow_the_fallback() {
+    // The remote resolver is pinned, the named DoH resolver goes through its bootstrap outbound,
+    // which the server dials: neither is Direct though the fallback is.
+    let pinned = outbound(vless(), routes(json!([]), "direct"), json!({}));
+    let config = compiled(&pinned);
+    let pin = json!({"inboundTag": ["elarni-dns-client"], "ip": ["1.1.1.1"],
+        "outboundTag": "elarni-proxy"});
+    assert!(has_rule(&config, pin));
+    let outbounds = config["outbounds"].as_array().unwrap();
+    let bootstrap = outbounds
+        .iter()
+        .find(|outbound| outbound["tag"] == "elarni-dns-bootstrap-1")
+        .unwrap();
+    assert_eq!(bootstrap["protocol"], "freedom");
+    let dialer = &bootstrap["streamSettings"]["sockopt"]["dialerProxy"];
+    assert_eq!(dialer, "elarni-proxy");
+    check(&pinned, "defaultRoute:certain");
+
+    let mut named = routes(json!([]), "direct");
+    named["dnsPolicy"]["remote"]["address"] = json!("https://doh.example/dns-query");
+    check(&outbound(vless(), named, json!({})), "defaultRoute:certain");
+
+    // Resolvers without a DNS policy are not pinned: their queries take the fallback.
+    let plain = json!({"rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "direct"});
+    let plain = outbound(vless(), plain, json!({}));
+    let any_pin = json!({"inboundTag": ["elarni-dns-client"]});
+    assert!(!has_rule(&compiled(&plain), any_pin));
+    check(&plain, "defaultRoute:certain dns:certain");
+}
+
+/// The domestic resolver at [domestic] under one Direct rule for [ips], with what no rule takes
+/// going to the server.
+fn domestic(domestic: &str, ips: &[&str], runtime: Value) -> Value {
+    let mut routes = routes(json!([direct(&[], ips)]), "proxy");
+    routes["dnsPolicy"]["domestic"]["address"] = json!(domestic);
+    outbound(vless(), routes, runtime)
+}
+
+#[test]
+fn a_resolver_a_direct_rule_takes_by_its_address_is_dns_as_far_as_its_list_is_read() {
+    let by_network = domestic("203.0.113.53", &["203.0.113.0/24"], json!({}));
+    let wanted = json!({"outboundTag": "elarni-direct", "ip": ["203.0.113.0/24"]});
+    assert!(has_rule(&compiled(&by_network), wanted));
+    check(&by_network, "rules:certain dns:certain");
+
+    // An unread list may hold the address, and what the rule takes is all in it.
+    let by_list = domestic("203.0.113.53", &["geoip:ru"], json!({}));
+    check(&by_list, "rules:possible dns:possible");
+
+    // An unread list of an earlier rule may take the query before the Direct fallback does.
+    let to_server = json!([{"action": "proxy", "domains": [], "ips": ["geoip:ru"]}]);
+    let mut before = routes(to_server, "direct");
+    before["dnsPolicy"]["domestic"]["address"] = json!("203.0.113.53");
+    check(
+        &outbound(vless(), before, json!({})),
+        "defaultRoute:certain dns:possible",
+    );
+
+    // The fixture's geoip:ru holds 203.0.113.0/24 and not 192.0.2.53.
+    let directory = TempDir::new("direct-sources");
+    let files = json!({"networks": directory.write("geoip.dat", &networks_file())});
+    let mut read = by_list;
+    read["files"] = files.clone();
+    check(&read, "rules:certain dns:certain");
+    let mut outside = domestic("192.0.2.53", &["geoip:ru"], json!({}));
+    outside["files"] = files;
+    check(&outside, "rules:certain");
+}
+
+#[test]
+fn the_answer_follows_the_resolvers_the_config_runs() {
+    // Without the routing profile's DNS the tunnel asks 1.1.1.1, which goes to the server.
+    let runtime = json!({"useDnsFromJson": false});
+    let default_dns = domestic("203.0.113.53", &["203.0.113.0/24"], runtime);
+    assert_eq!(compiled(&default_dns)["dns"]["servers"], json!(["1.1.1.1"]));
+    check(&default_dns, "rules:certain");
+
+    // An HTTP proxy carries no UDP, so the remote resolver is not pinned and its queries take
+    // the fallback.
+    let http =
+        json!({"protocol": "http", "settings": {"address": "proxy.example.com", "port": 8080}});
+    let http = outbound(http, routes(json!([]), "direct"), json!({}));
+    let pin = json!({"inboundTag": ["elarni-dns-client"], "ip": ["1.1.1.1"]});
+    assert!(!has_rule(&compiled(&http), pin));
+    check(&http, "defaultRoute:certain dns:certain");
+}
+
+fn per_app(runtime: Value) -> Value {
+    outbound(vless(), routes(json!([]), "proxy"), runtime)
+}
+
+#[test]
+fn per_app_routing_is_direct_for_the_modes_default_and_direct_targets() {
+    let proxy_only =
+        per_app(json!({"perAppMode": "proxyOnly", "perAppProcesses": ["com.example.app"]}));
+    let other = json!({"ruleTag": "elarni-per-app-other", "outboundTag": "elarni-direct"});
+    assert!(has_rule(&compiled(&proxy_only), other));
+    check(&proxy_only, "perApp:certain");
+
+    // No routing profile assigned: no rules, and the rest goes to the server.
+    let bypass = per_app(json!({"perAppMode": "bypass", "perAppProcesses": ["com.example.app"]}));
+    let listed = json!({"process": ["com.example.app"], "outboundTag": "elarni-direct"});
+    assert!(has_rule(&compiled(&bypass), listed));
+    check(&bypass, "perApp:certain");
+
+    let targeted = per_app(
+        json!({"perAppMode": "bypass", "perAppProcesses": ["a", "b"],
+        "perAppTargets": [{"process": "a", "target": "direct"}, {"process": "b", "target": "routing"}]}),
+    );
+    check(&targeted, "perApp:certain");
+
+    let trojan = json!({"protocol": "trojan", "settings": {"address": "trojan.example.com",
+        "port": 443, "password": "fixture-secret"}});
+    let elsewhere = per_app(
+        json!({"perAppMode": "bypass", "perAppProcesses": ["a", "b", "c", "d"],
+        "perAppTargets": [
+            {"process": "a", "target": "server", "server": trojan},
+            {"process": "b", "target": "proxy", "proxy": "socks://127.0.0.1:1080"},
+            {"process": "c", "target": "block"},
+            {"process": "d", "target": "routing"}]}),
+    );
+    let direct = json!({"outboundTag": "elarni-direct"});
+    assert!(!has_rule(&compiled(&elsewhere), direct));
+    check(&elsewhere, "");
+}
+
+fn freedom(tag: &str) -> Value {
+    json!({"tag": tag, "protocol": "freedom", "settings": {}})
+}
+
+fn profile(profile: Value, routes: Option<Value>) -> Value {
+    let mut payload = json!({"profile": profile, "socksPort": 10808});
+    if let Some(routes) = routes {
+        payload["routes"] = routes;
+    }
+    payload
+}
+
+#[test]
+fn a_profiles_first_outbound_rules_and_balancers_are_its_own() {
+    let first_direct = json!({"outbounds": [freedom("direct"), node("proxy", "edge.example.com")],
+        "routing": {"rules": [{"domain": ["domain:example.com"], "outboundTag": "proxy"}]}});
+    // What no rule takes goes to the first outbound, the resolver 1.1.1.1 too.
+    let alone = profile(first_direct.clone(), None);
+    let fallback = json!({"outboundTag": "direct", "fallback": true});
+    assert!(has_rule(&compiled(&alone), fallback));
+    check(
+        &alone,
+        "defaultRoute:certain dns:certain profileOwn:certain",
+    );
+    // With a routing profile what no rule takes goes to the server, that is the profile's own
+    // rules, which send it to the first outbound; the resolvers are pinned to its server.
+    let routed = profile(first_direct, Some(routes(json!([]), "proxy")));
+    check(&routed, "profileOwn:certain");
+
+    let one_rule = json!({"outbounds": [node("proxy", "edge.example.com"), freedom("direct")],
+        "routing": {"rules": [{"domain": ["domain:example.cn"], "outboundTag": "direct"}]}});
+    check(&profile(one_rule, None), "profileOwn:certain");
+
+    let balancer = json!({"outbounds": [node("proxy", "edge.example.com"), freedom("direct")],
+        "routing": {"balancers": [{"tag": "auto", "selector": ["proxy", "direct"]}],
+            "rules": [{"domain": ["domain:example.cn"], "balancerTag": "auto"}]}});
+    check(&profile(balancer, None), "profileOwn:possible");
+
+    // A freedom only dialled through and one no rule names send nothing Direct.
+    let mut chained = node("proxy", "edge.example.com");
+    chained["streamSettings"]["sockopt"] = json!({"dialerProxy": "fragment"});
+    let helpers = json!({"outbounds": [chained, {"tag": "fragment", "protocol": "freedom",
+        "settings": {"fragment": {"packets": "tlshello", "length": "100-200"}}}, freedom("spare")]});
+    for routes in [None, Some(routes(json!([]), "proxy"))] {
+        check(&profile(helpers.clone(), routes), "");
+    }
+}
+
+#[test]
+fn a_routing_profiles_dns_overrides_a_profiles_direct_resolver() {
+    let own_dns = json!({"outbounds": [node("proxy", "edge.example.com"), freedom("direct")],
+        "dns": {"servers": ["203.0.113.53"]},
+        "routing": {"rules": [{"ip": ["203.0.113.0/24"], "outboundTag": "direct"}]}});
+    let inherited = profile(own_dns.clone(), None);
+    let servers = &compiled(&inherited)["dns"]["servers"];
+    assert_eq!(servers, &json!(["203.0.113.53"]));
+    check(&inherited, "dns:certain profileOwn:certain");
+
+    let overridden = profile(own_dns, Some(routes(json!([]), "proxy")));
+    let first = &compiled(&overridden)["dns"]["servers"][0]["address"];
+    assert_eq!(first, "1.1.1.1");
+    check(&overridden, "profileOwn:certain");
+
+    // DoH queries take TCP to the server; the lookups the DNS outbound forwards to port 53 of the
+    // same address may take UDP, which the profile sends Direct.
+    let udp_direct = json!({"outbounds": [node("proxy", "edge.example.com"), freedom("direct")],
+        "dns": {"servers": ["https://9.9.9.9/dns-query"]},
+        "routing": {"rules": [{"network": "udp", "outboundTag": "direct"}]}});
+    let config = compiled(&profile(udp_direct.clone(), None));
+    let forward = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["protocol"] == "dns");
+    assert_eq!(forward.unwrap()["settings"]["address"], "9.9.9.9");
+    check(&profile(udp_direct, None), "dns:certain profileOwn:certain");
+}
+
+#[test]
+fn a_failover_candidates_own_rules_may_send_direct() {
+    let selected = json!({"outbounds": [node("proxy", "a.example.com")]});
+    let mut payload = profile(selected, Some(routes(json!([]), "proxy")));
+    let its = routes(json!([direct(&["domain:example.ru"], &[])]), "proxy");
+    payload["runtime"] = json!({"failoverCandidates": [
+        {"server": node("b", "b.example.com"), "routes": its}]});
+    let config = compiled(&payload);
+    assert!(!has_rule(&config, json!({"outboundTag": "elarni-direct"})));
+    let set = config["elarniRuleSets"]["sets"][0]["routing"]["rules"].as_array();
+    let to_direct = |rule: &&Value| {
+        rule["outboundTag"] == "elarni-direct" && rule["domain"] == json!(["domain:example.ru"])
+    };
+    assert!(set.unwrap().iter().any(|rule| to_direct(&rule)));
+    // Its rules apply only once the core moves to its server.
+    check(&payload, "rules:possible");
+}
+
+#[test]
+fn ids_come_once_in_a_fixed_order_and_certain_wins() {
+    let mut found = Sources::default();
+    found.add(Source::ProfileOwn, Certainty::Possible);
+    found.add(Source::Dns, Certainty::Possible);
+    found.add(Source::Dns, Certainty::Certain);
+    found.add(Source::Dns, Certainty::Possible);
+    found.add(Source::Rules, Certainty::Certain);
+    let expected = json!([{"id": "rules", "certainty": "certain"},
+        {"id": "dns", "certainty": "certain"}, {"id": "profileOwn", "certainty": "possible"}]);
+    assert_eq!(found.json(), expected);
+
+    // Every id at once: the provider's first outbound is Direct and the routing profile has no
+    // fallback, so what no rule takes and the resolver both go there.
+    let every = json!({
+        "profile": {"outbounds": [freedom("direct"), node("proxy", "edge.example.com")],
+            "routing": {"rules": [{"domain": ["domain:example.cn"], "outboundTag": "direct"}]}},
+        "routes": {"rules": [direct(&["domain:example.ru"], &[])], "dnsServers": ["1.1.1.1"]},
+        "socksPort": 10808, "packetBackend": "xrayTun",
+        "runtime": {"perAppMode": "proxyOnly", "perAppProcesses": ["com.example.app"]}});
+    check(
+        &every,
+        "rules:certain defaultRoute:certain dns:certain perApp:certain profileOwn:certain",
+    );
+
+    // An unread list may take the resolver; the network rule after it surely does.
+    let mut both = domestic("203.0.113.53", &["geoip:ru"], json!({}));
+    let rules = both["routes"]["rules"].as_array_mut().unwrap();
+    rules.push(direct(&[], &["203.0.113.0/24"]));
+    check(&both, "rules:certain dns:certain");
+}
+
+#[test]
+fn what_a_compile_refuses_is_refused_alike() {
+    let good = outbound(vless(), routes(json!([]), "proxy"), json!({}));
+    let mut unknown = good.clone();
+    unknown["bogus"] = json!(true);
+    let mut bad_protocol = good.clone();
+    bad_protocol["outbound"]["protocol"] = json!("freedom");
+    // A per-app mode without apps is refused, so it sends nothing anywhere.
+    let no_apps = per_app(json!({"perAppMode": "bypass"}));
+    let bad_profile = profile(json!({"outbounds": []}), None);
+    let mut both_kinds = profile(json!({"outbounds": [vless()]}), None);
+    both_kinds["outbound"] = vless();
+    for payload in [
+        unknown,
+        bad_protocol,
+        no_apps,
+        bad_profile,
+        both_kinds,
+        json!("text"),
+    ] {
+        let answer = call("directSources", &payload);
+        assert_ne!(answer.0, ELARNI_STATUS_OK, "{payload}");
+        assert_eq!(answer, call(operation(&payload), &payload), "{payload}");
+        if payload.is_object() {
+            let mut with_files = payload.clone();
+            with_files["files"] = json!({});
+            assert_eq!(call("directSources", &with_files), answer, "{payload}");
+        }
+    }
+    let no_apps = call("directSources", &per_app(json!({"perAppMode": "bypass"})));
+    assert_eq!(no_apps.0, ELARNI_STATUS_COMPILE_ERROR);
+    let mut bad_files = good;
+    bad_files["files"] = json!({"geoip": "/x"});
+    let answer = call("directSources", &bad_files);
+    assert_eq!(answer.0, ELARNI_STATUS_INVALID_ARGUMENT);
+}
+
+#[test]
+fn every_direct_rule_the_compiler_writes_has_one_source() {
+    let trojan = json!({"protocol": "trojan", "settings": {"address": "trojan.example.com",
+        "port": 443, "password": "fixture-secret"}});
+    let runtime = json!({"perAppMode": "bypass", "perAppProcesses": ["a", "b", "c"],
+        "perAppTargets": [{"process": "a", "target": "direct"},
+            {"process": "b", "target": "server", "server": trojan}]});
+    let route_rules = json!([direct(&["domain:example.ru", "geosite:cn"], &["203.0.113.0/24"]),
+        {"action": "proxy", "domains": ["domain:example.com"], "ips": []}]);
+    let provider = json!({"outbounds": [freedom("direct"), node("proxy", "edge.example.com")],
+        "routing": {"balancers": [{"tag": "auto", "selector": ["proxy", "direct"]}],
+            "rules": [{"domain": ["domain:example.cn"], "outboundTag": "direct"},
+                {"ip": ["198.51.100.0/24"], "balancerTag": "auto"}]}});
+    let mut seen = Vec::new();
+    for fallback in ["direct", "proxy"] {
+        let routes = routes(route_rules.clone(), fallback);
+        let mut with_profile = profile(provider.clone(), Some(routes.clone()));
+        with_profile["packetBackend"] = json!("xrayTun");
+        with_profile["runtime"] = runtime.clone();
+        let from_outbound = outbound(vless(), routes, runtime.clone());
+        for (payload, is_profile) in [(from_outbound, false), (with_profile, true)] {
+            for (rule, source) in classified(&compiled(&payload), "elarni-", is_profile) {
+                seen.push(source.unwrap_or_else(|| panic!("unclassified Direct rule {rule}")));
+            }
+        }
+    }
+    for source in [
+        Source::Rules,
+        Source::DefaultRoute,
+        Source::PerApp,
+        Source::ProfileOwn,
+    ] {
+        assert!(seen.contains(&source), "{source:?} not exercised");
+    }
+}
+
+/// The sources of a hand-written config, as a provider's profile could compile to.
+fn sources(config: &Value) -> Value {
+    let files = crate::routing_explain::GeoFiles::default();
+    let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
+    crate::direct_sources::direct_sources(config, "elarni-", true, &lists)
+}
+
+#[test]
+fn loopbacks_that_lead_back_to_themselves_end_the_walk() {
+    // Each of the balancer's loopbacks re-enters the rule that picks among them: followed
+    // without memory, a resolver's query would be walked 20^16 times.
+    let looped = |count: usize| {
+        let outbounds: Vec<Value> = (0..count)
+            .map(|index| {
+                json!({"tag": format!("loop-{index}"), "protocol": "loopback",
+                    "settings": {"inboundTag": format!("in-{index}")}})
+            })
+            .chain([freedom("direct")])
+            .collect();
+        json!({"inbounds": [{"tag": "in-0"}], "outbounds": outbounds,
+            "dns": {"servers": ["203.0.113.53"]},
+            "routing": {"balancers": [{"tag": "all", "selector": ["loop-"]}],
+                "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "all"}]}})
+    };
+    // Nothing on the way is Direct, and the whole of it is seen.
+    assert_eq!(sources(&looped(20)), json!([]));
+    // More than a walk follows: what it did not see may be Direct.
+    assert_eq!(
+        sources(&looped(200)),
+        json!([{"id": "dns", "certainty": "possible"},
+            {"id": "profileOwn", "certainty": "possible"}])
+    );
+}
+
+#[test]
+fn a_long_chain_of_dialers_is_read_once() {
+    // Each freedom dials through the next in four ways: asked again for each, the last of a
+    // chain of 40 would be read 4^16 times, and a chain longer than 16 would not be Direct.
+    let chain = |last: Value| {
+        let mut outbounds: Vec<Value> = (0..40)
+            .map(|index| {
+                let next = json!({"dialerProxy": format!("hop-{}", index + 1)});
+                let tls = json!({"echSockopt": next});
+                json!({"tag": format!("hop-{index}"), "protocol": "freedom",
+                    "streamSettings": {"network": "xhttp", "sockopt": next, "tlsSettings": tls,
+                        "xhttpSettings": {"downloadSettings": {"sockopt": next,
+                            "tlsSettings": tls}}}})
+            })
+            .collect();
+        outbounds.push(last);
+        json!({"inbounds": [{"tag": "in"}], "outbounds": outbounds,
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp",
+                "outboundTag": "hop-0"}]}})
+    };
+    assert_eq!(
+        crate::profile::outbound_dependencies(&chain(freedom("hop-40"))["outbounds"][0]).len(),
+        4
+    );
+    assert_eq!(
+        sources(&chain(freedom("hop-40"))),
+        json!([{"id": "profileOwn", "certainty": "certain"}])
+    );
+    // Through a server at the end of the chain none of it dials from the device.
+    assert_eq!(
+        sources(&chain(node("hop-40", "edge.example.com"))),
+        json!([])
+    );
+    // Nor does a chain whose end dials back into it.
+    let back = json!({"tag": "hop-40", "protocol": "freedom",
+        "streamSettings": {"sockopt": {"dialerProxy": "hop-0"}}});
+    assert_eq!(sources(&chain(back)), json!([]));
+}
+
+/// That the sources of hand-written [config] are [expected] ("dns:certain profileOwn:possible").
+fn sees(config: &Value, expected: &str) {
+    let pair = |pair: &str| {
+        let (id, certainty) = pair.split_once(':').unwrap();
+        json!({"id": id, "certainty": certainty})
+    };
+    let listed: Vec<Value> = expected.split_whitespace().map(pair).collect();
+    assert_eq!(sources(config), json!(listed), "{config}");
+}
+
+/// A hand-written config with one listener, [outbounds], [rules] and resolvers [servers].
+fn hand(outbounds: Value, rules: Value, servers: Value) -> Value {
+    json!({"inbounds": [{"tag": "in"}], "outbounds": outbounds, "dns": {"servers": servers},
+        "routing": {"rules": rules}})
+}
+
+#[test]
+fn null_and_empty_conditions_are_left_out_as_the_core_leaves_them() {
+    // Per-app routing writes "inboundTag": null on the rules it does not tie to a listener.
+    let per_app = json!({"perAppMode": "bypass", "perAppProcesses": ["a"],
+        "perAppTargets": [{"process": "a", "target": "routing"}]});
+    let plain = json!({"rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "direct"});
+    let fallback = outbound(vless(), plain, per_app.clone());
+    let untied = json!({"fallback": true, "inboundTag": null, "outboundTag": "elarni-direct"});
+    assert!(has_rule(&compiled(&fallback), untied));
+    check(&fallback, "defaultRoute:certain dns:certain");
+    let ru = routes(json!([direct(&["domain:example.ru"], &[])]), "proxy");
+    check(&outbound(vless(), ru, per_app), "rules:certain");
+
+    // A provider's empty lists: the Direct rule takes the resolver's queries to port 53.
+    let outbounds = json!([node("proxy", "edge.example.com"), freedom("direct")]);
+    let fields = "inboundTag network ip domain protocol process attrs".split(' ');
+    let empty = fields.map(|field| (field, json!([])));
+    for (field, empty) in empty.chain([("inboundTag", Value::Null), ("attrs", json!({}))]) {
+        let mut rule = json!({"port": "53", "outboundTag": "direct"});
+        rule[field] = empty;
+        let config = hand(outbounds.clone(), json!([rule]), json!(["203.0.113.53"]));
+        sees(&config, "dns:certain profileOwn:certain");
+    }
+}
+
+#[test]
+fn rule_fields_are_read_as_the_core_reads_them() {
+    // Networks are split only in one string, and not trimmed: UDP is left to the first outbound.
+    let first_direct = json!([freedom("direct"), node("proxy", "edge.example.com")]);
+    for network in [json!("tcp, udp"), json!(["tcp,udp"])] {
+        let rules = json!([{"network": network, "outboundTag": "proxy"}]);
+        let config = hand(first_direct.clone(), rules, json!([]));
+        sees(&config, "defaultRoute:certain profileOwn:certain");
+    }
+
+    // Sites are split in one string; "domains" stands in for "domain", empty or not.
+    let doh = json!(["https://dns.example/dns-query"]);
+    let outbounds = json!([node("proxy", "edge.example.com"), freedom("direct")]);
+    for mut rule in [
+        json!({"domain": "domain:a.example,domain:dns.example"}),
+        json!({"domain": ["domain:a.example"], "domains": ["domain:dns.example"]}),
+        json!({"domain": ["domain:a.example"], "domains": [], "network": "tcp"}),
+    ] {
+        rule["outboundTag"] = json!("direct");
+        let config = hand(outbounds.clone(), json!([rule]), doh.clone());
+        sees(&config, "dns:certain profileOwn:certain");
+    }
+
+    // The core keeps a site's spaces, so " dns.example" takes no name; not read alike, it may.
+    let rules = json!([{"domain": [" dns.example"], "outboundTag": "proxy"}]);
+    let config = hand(first_direct.clone(), rules, doh);
+    let all = "defaultRoute:certain dns:possible profileOwn:certain";
+    sees(&config, all);
+    // A field this does not read may take every connection.
+    let rules = json!([{"localOS": ["darwin"], "outboundTag": "proxy"}]);
+    let config = hand(first_direct, rules, json!([]));
+    sees(&config, "defaultRoute:possible profileOwn:possible");
+}
+
+#[test]
+fn a_freedom_dials_through_its_socket_dialer() {
+    let proxy = node("proxy", "edge.example.com");
+    let to = |tag: &str| json!({"inboundTag": ["in"], "network": "tcp,udp", "outboundTag": tag});
+    // TLS settings without TLS are not read: the socket is dialled from the device.
+    let ech = json!({"tag": "out", "protocol": "freedom", "streamSettings": {"security": "none",
+        "tlsSettings": {"echSockopt": {"dialerProxy": "proxy"}}}});
+    let config = hand(json!([proxy, ech]), json!([to("out")]), json!([]));
+    sees(&config, "profileOwn:certain");
+    // Through a server, with another dialer from the device: possibly Direct.
+    let mixed = json!({"tag": "out", "protocol": "freedom", "streamSettings": {"security": "tls",
+        "sockopt": {"dialerProxy": "proxy"}, "tlsSettings": {"echSockopt": {"dialerProxy": "direct"}}}});
+    let config = hand(
+        json!([proxy, mixed, freedom("direct")]),
+        json!([to("out")]),
+        json!([]),
+    );
+    sees(&config, "profileOwn:possible");
+
+    // A loopback dialer re-enters the router, here to a rule that sends it Direct.
+    let looped = json!({"tag": "out", "protocol": "freedom",
+        "streamSettings": {"sockopt": {"dialerProxy": "hop"}}});
+    let hop = json!({"tag": "hop", "protocol": "loopback", "settings": {"inboundTag": "hop-in"}});
+    let rules = json!([to("out"),
+        {"inboundTag": ["hop-in"], "network": "tcp,udp", "outboundTag": "direct"}]);
+    let config = hand(
+        json!([proxy, looped, hop, freedom("direct")]),
+        rules,
+        json!([]),
+    );
+    sees(&config, "profileOwn:certain");
+
+    // A loopback without an inbound tag re-enters with an empty one, which only rules not tied to
+    // a listener take.
+    let bare = json!({"tag": "loop", "protocol": "loopback", "settings": {}});
+    let rules = json!([to("loop"), {"network": "tcp,udp", "outboundTag": "direct"}]);
+    let config = hand(json!([proxy, bare, freedom("direct")]), rules, json!([]));
+    sees(&config, "profileOwn:certain");
+}
+
+#[test]
+fn a_balancer_that_can_fail_leaves_it_to_the_first_outbound() {
+    let balanced = |balancer: Value, expected: &str| {
+        let outbounds = json!([freedom("direct"), node("proxy", "edge.example.com")]);
+        let rules = json!([{"network": "tcp,udp", "balancerTag": "auto"}]);
+        let mut config = hand(outbounds, rules, json!([]));
+        config["routing"]["balancers"] = json!([balancer]);
+        sees(&config, expected);
+    };
+    // Without a fallback, a strategy that picks by observations picks nothing until there are
+    // some, and the core takes the first outbound.
+    for strategy in ["leastPing", "leastLoad"] {
+        let mut balancer =
+            json!({"tag": "auto", "selector": ["proxy"], "strategy": {"type": strategy}});
+        balanced(balancer.clone(), "profileOwn:possible");
+        balancer["fallbackTag"] = json!("proxy");
+        balanced(balancer, "");
+    }
+    balanced(json!({"tag": "auto", "selector": ["proxy"]}), "");
+    // One that selects no outbound always fails.
+    balanced(
+        json!({"tag": "auto", "selector": ["none"]}),
+        "profileOwn:certain",
+    );
+    // With an observatory any strategy picks nothing once every selected outbound is found dead
+    // (strategy_random.go, balancing.go RoundRobinStrategy).
+    for key in ["observatory", "burstObservatory"] {
+        let outbounds = json!([freedom("direct"), node("proxy", "edge.example.com")]);
+        let rules = json!([{"network": "tcp,udp", "balancerTag": "auto"}]);
+        let mut config = hand(outbounds, rules, json!([]));
+        config["routing"]["balancers"] = json!([{"tag": "auto", "selector": ["proxy"]}]);
+        config[key] = json!({"subjectSelector": ["proxy"]});
+        sees(&config, "profileOwn:possible");
+    }
+
+    // The walk ends before the last of 65 loopbacks, which alone reaches the first outbound:
+    // whatever it could still have found may be Direct.
+    let tags: Vec<String> = (0..65).map(|index| format!("loop-{index:02}")).collect();
+    let loopback = |tag: &String| json!({"tag": tag, "protocol": "loopback", "settings": {"inboundTag": format!("{tag}-in")}});
+    let mut outbounds = vec![
+        freedom("direct"),
+        json!({"tag": "block", "protocol": "blackhole"}),
+    ];
+    outbounds.extend(tags.iter().map(loopback));
+    let blocked: Vec<String> = tags[..64].iter().map(|tag| format!("{tag}-in")).collect();
+    let rules = json!([{"inboundTag": ["in"], "network": "tcp,udp", "balancerTag": "all"},
+        {"inboundTag": blocked, "network": "tcp,udp", "outboundTag": "block"}]);
+    let mut config = hand(json!(outbounds), rules, json!([]));
+    config["routing"]["balancers"] = json!([{"tag": "all", "selector": ["loop-"]}]);
+    sees(&config, "defaultRoute:possible profileOwn:possible");
+}
+
+#[test]
+fn a_backup_servers_dns_outbound_asks_its_own_resolver() {
+    let backup = json!({"outbounds": [node("proxy", "b.example.com"), freedom("direct")],
+        "dns": {"servers": ["https://9.9.9.9/dns-query"]},
+        "routing": {"rules": [{"ip": ["9.9.9.9"], "port": 53, "outboundTag": "direct"}]}});
+    check(
+        &profile(backup.clone(), None),
+        "dns:certain profileOwn:certain",
+    );
+    let mut payload = profile(json!({"outbounds": [node("proxy", "a.example.com")]}), None);
+    payload["runtime"] = json!({"failoverCandidates": [{"server": backup}]});
+    let set = &compiled(&payload)["elarniRuleSets"]["sets"][0];
+    assert_eq!(set["dnsOutbounds"]["elarni-dns"]["address"], "9.9.9.9");
+    check(&payload, "dns:possible profileOwn:possible");
+}
+
+#[test]
+fn a_resolver_for_some_names_is_asked_over_tcp_too() {
+    // The DNS outbound sends a TCP query for example.cn to 9.9.9.9 over TCP.
+    let scoped = json!({"outbounds": [node("proxy", "a.example.com"), freedom("direct")],
+        "dns": {"servers": ["1.1.1.1", {"address": "9.9.9.9", "domains": ["domain:example.cn"]}]},
+        "routing": {"rules": [{"network": "tcp", "ip": ["9.9.9.9"], "outboundTag": "direct"}]}});
+    check(&profile(scoped, None), "dns:possible profileOwn:certain");
+}
+
+#[test]
+fn a_direct_rule_after_one_that_takes_the_same_is_never_reached() {
+    let same = json!([{"action": "proxy", "domains": ["domain:example.ru"], "ips": []},
+        direct(&["domain:example.ru"], &[])]);
+    check(&outbound(vless(), routes(same, "proxy"), json!({})), "");
+}
+
+#[test]
+fn a_compile_too_large_to_answer_is_refused_alike() {
+    let note = "x".repeat(12 * 1024 * 1024);
+    let spare = json!({"tag": "spare", "protocol": "freedom", "settings": {"note": note}});
+    let payload = profile(json!({"outbounds": [vless(), spare]}), None);
+    let refused = (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
+    assert_eq!(call("compileProfile", &payload), refused);
+    assert_eq!(call("directSources", &payload), refused);
+}
+
+/// A DNS outbound that sends on to 1.1.1.1, with [dialer] as its socket dialer.
+fn dns_out(tag: &str, dialer: Option<&str>) -> Value {
+    let mut outbound = json!({"tag": tag, "protocol": "dns", "settings": {"address": "1.1.1.1"}});
+    if let Some(dialer) = dialer {
+        outbound["streamSettings"] = json!({"sockopt": {"dialerProxy": dialer}});
+    }
+    outbound
+}
+
+fn loopback(tag: &str, inbound: &str) -> Value {
+    json!({"tag": tag, "protocol": "loopback", "settings": {"inboundTag": inbound}})
+}
+
+#[test]
+fn a_dns_outbound_sends_a_resolvers_names_on_by_its_own_dialer() {
+    let proxy = node("proxy", "edge.example.com");
+    let outbounds = json!([
+        proxy,
+        dns_out("dns-out", Some("hop")),
+        loopback("hop", "hop-in"),
+        freedom("direct")
+    ]);
+    let to = |network: &str| {
+        json!({"inboundTag": ["hop-in"], "network": network,
+        "ip": ["9.9.9.9"], "outboundTag": "direct"})
+    };
+    // To the resolver's address on the network the query came by, from the dialer's listener;
+    // over TCP alone to a tcp:// one. The key is read in any case, as Xray reads it.
+    let own = json!({"address": "9.9.9.9", "domains": ["domain:example.cn"]});
+    let cased = json!({"address": "9.9.9.9", "Domains": ["domain:example.cn"]});
+    let tcp = json!({"address": "tcp://9.9.9.9", "domains": ["domain:example.cn"]});
+    for (server, network, expected) in [
+        (&own, "udp", "dns:possible"),
+        (&own, "tcp", "dns:possible"),
+        (&cased, "udp", "dns:possible"),
+        (&tcp, "tcp", "dns:possible"),
+        (&tcp, "udp", ""),
+    ] {
+        let servers = json!(["1.1.1.1", server]);
+        sees(
+            &hand(outbounds.clone(), json!([to(network)]), servers),
+            expected,
+        );
+    }
+    // What is sent on to a tcp:// one with port 0 goes to port 53 (plainEndpoint).
+    let zero = json!({"address": "tcp://9.9.9.9:0", "domains": ["domain:example.cn"]});
+    let mut rule = to("tcp");
+    rule["port"] = json!(53);
+    let servers = json!(["1.1.1.1", zero]);
+    sees(
+        &hand(outbounds.clone(), json!([rule]), servers),
+        "dns:possible",
+    );
+    // A resolver written as its address alone has no names of its own.
+    let config = hand(outbounds, json!([to("udp")]), json!(["1.1.1.1", "9.9.9.9"]));
+    sees(&config, "");
+}
+
+#[test]
+fn a_dns_outbound_that_dials_from_the_device_may_send_direct() {
+    let proxy = node("proxy", "edge.example.com");
+    let with = |dialer: Option<&str>, expected: &str| {
+        let outbounds = json!([proxy, dns_out("dns-out", dialer), freedom("direct")]);
+        sees(&hand(outbounds, json!([]), json!(["1.1.1.1"])), expected);
+    };
+    with(None, "dns:possible");
+    with(Some("direct"), "dns:possible");
+    with(Some("proxy"), "");
+}
+
+#[test]
+fn resolver_queries_are_followed_once_each_and_only_so_many() {
+    // 1,000 DNS outbounds, dialling through [hops] loopbacks with a listener each.
+    let outbounds = |hops: usize| {
+        let mut outbounds = vec![node("proxy", "edge.example.com")];
+        for index in 0..1000 {
+            let hop = format!("hop-{}", index % hops);
+            outbounds.push(dns_out(&format!("dns-{index}"), Some(&hop)));
+        }
+        outbounds.extend(
+            (0..hops).map(|index| loopback(&format!("hop-{index}"), &format!("in-{index}"))),
+        );
+        json!(outbounds)
+    };
+    let servers = |count: usize| -> Vec<Value> {
+        (0..count)
+            .map(|index| {
+                json!({"address": format!("10.1.{}.{}", index / 250, index % 250),
+                "domains": ["domain:example.cn"]})
+            })
+            .collect()
+    };
+    // 2,000 resolvers with names of their own, sent on from 20 listeners over UDP and TCP: 80,000
+    // different queries, and each resolver's own. Past 256 the rest may go anywhere.
+    let config = hand(outbounds(20), json!([]), json!(servers(2000)));
+    assert_eq!(
+        crate::direct_sources::asked(&config, "elarni-", true),
+        [257]
+    );
+    sees(&config, "dns:possible");
+    // The same query of many outbounds is one: 3 resolvers, each asked over UDP and sent on over
+    // both, and what the outbounds send on to 1.1.1.1 over both.
+    let config = hand(outbounds(1), json!([]), json!(servers(3)));
+    assert_eq!(crate::direct_sources::asked(&config, "elarni-", true), [11]);
+    sees(&config, "");
+}

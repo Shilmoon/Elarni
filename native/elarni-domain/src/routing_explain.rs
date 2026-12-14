@@ -252,7 +252,7 @@ pub struct RuleCheck {
 }
 
 /// A checked site or address, as a connection names it.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Target {
     Name(String),
@@ -430,7 +430,7 @@ fn dotless(value: &str) -> Option<Regex> {
 
 /// Whether site [rule] matches [name] (as [check_target] writes it), as Xray parses a routing
 /// domain rule; None when the check cannot see its contents.
-fn site_matches(rule: &str, name: &str, entries: Lookup) -> Option<bool> {
+pub(crate) fn site_matches(rule: &str, name: &str, entries: Lookup) -> Option<bool> {
     let (kind, value) = site_rule(rule);
     match kind {
         SiteKind::Geosite => {
@@ -676,6 +676,18 @@ impl IpRule {
         let unknown = takes.iter().flatten().any(Option::is_none);
         (if unknown { None } else { Some(false) }, None)
     }
+}
+
+/// Whether the network rules of one routing rule take [address]; None when a list the check
+/// cannot see decides.
+pub(crate) fn network_rules_take(
+    rules: &[String],
+    address: IpAddr,
+    entries: Lookup,
+) -> Option<bool> {
+    IpRule::new(rules, entries)
+        .matches(Addr::unmapped(address))
+        .0
 }
 
 fn found(
