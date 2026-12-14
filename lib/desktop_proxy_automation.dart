@@ -239,7 +239,10 @@ extension _ProxyAutomation on DesktopProxy {
     if (_state == 'connected')
       if (_coreStatus case final status?)
         if (DesktopAutomation.coreStatus(status, _coreNodes) case final core?)
-          'core': {...core, 'instance': _connectedAt?.microsecondsSinceEpoch},
+          'core': {
+            ...core,
+            if (_coreGroup) 'instance': _connectedAt?.microsecondsSinceEpoch,
+          },
     // Why the running tunnel's System DNS cannot ask the network, which the
     // DNS editor and the routing overview say.
     if (_state == 'connected')
