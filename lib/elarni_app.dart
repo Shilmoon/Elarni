@@ -12,7 +12,13 @@ import 'tunnel_channel.dart';
 import 'routing_editor.dart';
 import 'desktop_integration.dart';
 import 'per_app_routing.dart';
-import 'routing_explain.dart' show GeoFilePaths, RoutingExplainClient;
+import 'routing_explain.dart'
+    show
+        DirectCertainty,
+        DirectSource,
+        DirectSourceId,
+        GeoFilePaths,
+        RoutingExplainClient;
 import 'routing_overview.dart'
     show ProfileAction, RoutingOverview, customDnsSummary;
 import 'update_check.dart' show isHttpsURL;
@@ -301,6 +307,24 @@ class _ElarniAppState extends State<ElarniApp> {
   }
 }
 
+/// Names the places [sources] go Direct from, in their order.
+String directSourceNames(List<DirectSource> sources) => [
+  for (final source in sources)
+    switch ((
+      switch (source.id) {
+        DirectSourceId.rules => l10n.directSourceRules,
+        DirectSourceId.defaultRoute => l10n.directSourceDefaultRoute,
+        DirectSourceId.dns => 'DNS',
+        DirectSourceId.perApp => l10n.directSourcePerApp,
+        DirectSourceId.profileOwn => l10n.directSourceProfileOwn,
+      },
+      source.certainty,
+    )) {
+      (final name, DirectCertainty.possible) => l10n.directSourcePossibly(name),
+      (final name, DirectCertainty.certain) => name,
+    },
+].join(', ');
+
 /// Words a [TunnelSettings.routeEnforcementError] code.
 String routeEnforcementText(String code) => switch (code) {
   'includeAllNetworks' => l10n.routeEnforcementWithIncludeAll,
@@ -323,6 +347,10 @@ bool probeFresh(PingResult result, String? revision, DateTime now) {
 /// A server test that failed without a result: when it ended, and whether it
 /// failed to reach the server.
 typedef PingFailure = ({DateTime at, bool unreachable});
+
+/// What a macOS `directSources` answer depends on: the saved settings, the
+/// selected server with its subscription, and the routing profiles.
+typedef _DirectInputs = (TunnelSettings, SubscriptionSnapshot, RoutingSnapshot);
 
 /// The profile a Routing editor view shows: as it opened, the tab it opened
 /// on, the page and Routing view it goes back to, and whether it has changes.
@@ -454,6 +482,12 @@ class _ElarniHomeState extends State<ElarniHome> {
   TunnelSettings _settings = const TunnelSettings();
   // Saving sends the whole object, so defaults shown before a load must not.
   bool _settingsLoaded = false;
+  // macOS under Strict: where the selected server's traffic goes Direct (null
+  // when not known), what was last asked, and what the answer is for.
+  List<DirectSource>? _directSources;
+  _DirectInputs? _directSourcesAsked, _directSourcesFor;
+  int _directSourcesRun = 0;
+  bool _strictNoticeOpen = false;
   bool _importing = false;
   PerAppRoutingDraft? _perAppDraft;
   // The settings and paused mode [_perAppSettings] was built from, and it.
@@ -686,6 +720,8 @@ class _ElarniHomeState extends State<ElarniHome> {
     // disconnected macOS window polls every 5 s as a fallback. The backend
     // pushes status changes as they happen.
     _localStateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      // A Strict notice that could not be shown is offered again.
+      if (mounted) _offerStrictNotice();
       if (mounted && !_busy && timer.tick % 60 == 0) {
         unawaited(widget.desktop.remindExpiring(_subscriptions));
       }
@@ -764,6 +800,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     setState(update);
     _troubleshootRefresh?.call(() {});
     _sendTrayStatus();
+    _followDirectSources();
   }
 
   // The tray's label and its Connect and Disconnect items follow each change,
@@ -1051,6 +1088,7 @@ class _ElarniHomeState extends State<ElarniHome> {
     final shownProfile = viewedProfile ?? assignedProfile;
     Widget routingOverview() => RoutingOverview(
       key: const Key('routing-overview'),
+      notice: _strictDirectWarning(),
       explain: _explainClient,
       files: shownProfile == null
           ? GeoFilePaths.none
@@ -1552,35 +1590,66 @@ class _ElarniHomeState extends State<ElarniHome> {
           ),
           if (_systemError != null) errorNotice(_systemError!),
         ],
-        // macOS has no guard of its own: the switch is Include all networks.
-        ElarniSwitchTile(
-          title: ElarniHelpLabel(
-            l10n.killSwitch,
-            help: widget.desktopCore
-                ? l10n.killSwitchDesktopHelp
-                : l10n.killSwitchMacHelp,
+        if (widget.desktopCore)
+          ElarniSwitchTile(
+            title: ElarniHelpLabel(
+              l10n.killSwitch,
+              help: l10n.killSwitchDesktopHelp,
+            ),
+            value: _settings.blockWithoutVPN,
+            onChanged:
+                _busy ||
+                    !_settings.xrayTunEnabled &&
+                        !_settings.systemProxy &&
+                        !_settings.blockWithoutVPN
+                ? null
+                : (value) {
+                    final next = _settings.copyWith(blockWithoutVPN: value);
+                    if (next.routeEnforcementError case final error?) {
+                      _set(() => _message = routeEnforcementText(error));
+                    } else {
+                      _saveSettings(next);
+                    }
+                  },
+          )
+        else ...[
+          // macOS has no guard of its own: Strict is Include all networks.
+          ElarniSelectTile(
+            title: ElarniHelpLabel(
+              l10n.killSwitch,
+              help: switch (_settings.killSwitchLevel) {
+                KillSwitchLevel.off => l10n.killSwitchOffHelp,
+                KillSwitchLevel.standard => l10n.killSwitchStandardHelp,
+                KillSwitchLevel.strict => l10n.killSwitchMacHelp,
+              },
+            ),
+            subtitle: Text(switch (_settings.killSwitchLevel) {
+              KillSwitchLevel.off => l10n.killSwitchOffLine,
+              KillSwitchLevel.standard => l10n.killSwitchStandardLine,
+              KillSwitchLevel.strict => l10n.killSwitchStrictLine,
+            }),
+            trailing: SegmentSwitch<KillSwitchLevel>(
+              keyPrefix: 'kill-switch-level',
+              segments: [
+                (value: KillSwitchLevel.off, label: l10n.killSwitchOff),
+                (
+                  value: KillSwitchLevel.standard,
+                  label: l10n.killSwitchStandard,
+                ),
+                (value: KillSwitchLevel.strict, label: l10n.killSwitchStrict),
+              ],
+              selected: _settings.killSwitchLevel,
+              disabled: _busy ? KillSwitchLevel.values.toSet() : const {},
+              onSelected: _saveKillSwitchLevel,
+            ),
           ),
-          value: widget.desktopCore
-              ? _settings.blockWithoutVPN
-              : _settings.includeAllNetworks,
-          onChanged:
-              _busy ||
-                  widget.desktopCore &&
-                      !_settings.xrayTunEnabled &&
-                      !_settings.systemProxy &&
-                      !_settings.blockWithoutVPN
-              ? null
-              : (value) {
-                  final next = widget.desktopCore
-                      ? _settings.copyWith(blockWithoutVPN: value)
-                      : _settings.copyWith(includeAllNetworks: value);
-                  if (next.routeEnforcementError case final error?) {
-                    _set(() => _message = routeEnforcementText(error));
-                  } else {
-                    _saveSettings(next);
-                  }
-                },
-        ),
+          // Lined up with the row's label and its control.
+          if (_strictDirectWarning() case final warning?)
+            Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 24, 6),
+              child: warning,
+            ),
+        ],
         section(l10n.serverAddressing),
         ElarniSelectTile(
           title: ElarniHelpLabel(

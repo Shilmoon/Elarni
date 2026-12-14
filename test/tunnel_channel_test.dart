@@ -150,6 +150,51 @@ void main() {
     expect(chosen.copyWith(muxEnabled: true).tlsFingerprint, 'firefox');
   });
 
+  // macOS: the kill switch level is two stored fields written as one choice.
+  test('the kill switch level reads, writes and round-trips both fields', () {
+    expect(TunnelSettings.fromMap({}).protectOnFailure, isFalse);
+    expect(TunnelSettings.fromMap({}).killSwitchLevel, KillSwitchLevel.off);
+    for (final (level, includeAll, protect) in [
+      (KillSwitchLevel.off, false, false),
+      (KillSwitchLevel.standard, false, true),
+      (KillSwitchLevel.strict, true, true),
+    ]) {
+      for (final from in KillSwitchLevel.values) {
+        final chosen = const TunnelSettings()
+            .withKillSwitchLevel(from)
+            .withKillSwitchLevel(level);
+        expect((chosen.includeAllNetworks, chosen.protectOnFailure), (
+          includeAll,
+          protect,
+        ), reason: '$from -> $level');
+        expect(chosen.killSwitchLevel, level);
+        expect(chosen.toMap()['protectOnFailure'], protect);
+        final read = TunnelSettings.fromMap(chosen.toMap());
+        expect((read.includeAllNetworks, read.protectOnFailure), (
+          includeAll,
+          protect,
+        ));
+      }
+    }
+    // A record from before the levels, or one an older version saved, stays
+    // Strict whatever protectOnFailure says.
+    for (final protect in [null, false, true]) {
+      expect(
+        TunnelSettings.fromMap({
+          'includeAllNetworks': true,
+          'protectOnFailure': ?protect,
+        }).killSwitchLevel,
+        KillSwitchLevel.strict,
+      );
+    }
+    expect(
+      const TunnelSettings(
+        protectOnFailure: true,
+      ).copyWith(muxEnabled: true).killSwitchLevel,
+      KillSwitchLevel.standard,
+    );
+  });
+
   test(
     'connection recording: the switch is off by default and round-trips',
     () {

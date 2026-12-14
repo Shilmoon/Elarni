@@ -545,7 +545,7 @@ abstract class AppLocalizations {
   /// No description provided for @issueUnsupportedPolicyRemedy.
   ///
   /// In en, this message translates to:
-  /// **'On macOS, checks require a full tunnel, no route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.'**
+  /// **'On macOS, checks require the kill switch set to Strict, a full tunnel without route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.'**
   String get issueUnsupportedPolicyRemedy;
 
   /// No description provided for @issueUnsupportedPolicy.
@@ -3659,7 +3659,7 @@ abstract class AppLocalizations {
   /// No description provided for @killSwitchMacHelp.
   ///
   /// In en, this message translates to:
-  /// **'macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel.'**
+  /// **'macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel. Direct rules and directly dialled DNS do not work: macOS blocks them.'**
   String get killSwitchMacHelp;
 
   /// No description provided for @killSwitchDesktopHelp.
@@ -3673,6 +3673,108 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Kill switch'**
   String get killSwitch;
+
+  /// No description provided for @killSwitchOff.
+  ///
+  /// In en, this message translates to:
+  /// **'Off'**
+  String get killSwitchOff;
+
+  /// No description provided for @killSwitchStandard.
+  ///
+  /// In en, this message translates to:
+  /// **'Standard'**
+  String get killSwitchStandard;
+
+  /// No description provided for @killSwitchStrict.
+  ///
+  /// In en, this message translates to:
+  /// **'Strict'**
+  String get killSwitchStrict;
+
+  /// No description provided for @killSwitchOffLine.
+  ///
+  /// In en, this message translates to:
+  /// **'If the VPN fails, traffic goes outside the tunnel.'**
+  String get killSwitchOffLine;
+
+  /// No description provided for @killSwitchStandardLine.
+  ///
+  /// In en, this message translates to:
+  /// **'If the VPN fails, traffic the tunnel\'s routes cover is blocked. Direct rules work.'**
+  String get killSwitchStandardLine;
+
+  /// No description provided for @killSwitchStrictLine.
+  ///
+  /// In en, this message translates to:
+  /// **'The system sends every connection into the tunnel. Route exclusions do not apply.'**
+  String get killSwitchStrictLine;
+
+  /// No description provided for @killSwitchOffHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'After a failure Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile.'**
+  String get killSwitchOffHelp;
+
+  /// No description provided for @killSwitchStandardHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel\'s routes (your route exclusions, the VPN server\'s own address, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.'**
+  String get killSwitchStandardHelp;
+
+  /// No description provided for @strictDirectWarningTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'In Strict mode macOS blocks Direct connections'**
+  String get strictDirectWarningTitle;
+
+  /// No description provided for @strictDirectWarningBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Going Direct now: {sources}. Standard removes the system-level block and keeps Direct working.'**
+  String strictDirectWarningBody(String sources);
+
+  /// No description provided for @directSourceRules.
+  ///
+  /// In en, this message translates to:
+  /// **'routing rules'**
+  String get directSourceRules;
+
+  /// No description provided for @directSourceDefaultRoute.
+  ///
+  /// In en, this message translates to:
+  /// **'the default route'**
+  String get directSourceDefaultRoute;
+
+  /// No description provided for @directSourcePerApp.
+  ///
+  /// In en, this message translates to:
+  /// **'per-app rules'**
+  String get directSourcePerApp;
+
+  /// No description provided for @directSourceProfileOwn.
+  ///
+  /// In en, this message translates to:
+  /// **'the provider profile\'s own rules'**
+  String get directSourceProfileOwn;
+
+  /// No description provided for @directSourcePossibly.
+  ///
+  /// In en, this message translates to:
+  /// **'{source} (possibly)'**
+  String directSourcePossibly(String source);
+
+  /// No description provided for @switchToStandard.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch to Standard'**
+  String get switchToStandard;
+
+  /// No description provided for @trafficInRoutesBlockedUntilReconnect.
+  ///
+  /// In en, this message translates to:
+  /// **'Traffic the tunnel\'s routes cover is blocked until you reconnect'**
+  String get trafficInRoutesBlockedUntilReconnect;
 
   /// No description provided for @connectWithoutAdminApprovalHelp.
   ///

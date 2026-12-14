@@ -103,8 +103,14 @@ class FakeTunnelControl with FakeRoutingExplain implements TunnelControl {
     return ruleChecks;
   }
 
+  /// What directSources answers: null when it is not known.
+  List<DirectSource>? directSourceReply;
+  int directSourceCalls = 0;
   @override
-  Future<List<DirectSource>?> directSources() async => null;
+  Future<List<DirectSource>?> directSources() async {
+    directSourceCalls++;
+    return directSourceReply;
+  }
 
   @override
   Future<SubscriptionSnapshot> resetSubscriptionDeviceID(String id) async {

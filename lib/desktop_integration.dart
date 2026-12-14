@@ -59,6 +59,9 @@ final class DesktopIntegration extends ChangeNotifier {
   /// The first close that hid the window to the tray said Elarni keeps running.
   bool trayHintShown = false;
 
+  /// macOS: the app said once that Strict blocks what goes Direct.
+  bool strictDirectNoticeShown = false;
+
   /// macOS: whether the menu bar shows Elarni's icon, and whether closing the
   /// window also takes Elarni out of the Dock. The host keeps both, as a
   /// Cmd-drag out of the menu bar removes the icon; null where it has neither.
@@ -274,6 +277,7 @@ final class DesktopIntegration extends ChangeNotifier {
       lastExpiryReminderDay = value['lastExpiryReminderDay'] as int? ?? 0;
       loginWarningDismissed = value['loginWarningDismissed'] == true;
       trayHintShown = value['trayHintShown'] == true;
+      strictDirectNoticeShown = value['strictDirectNoticeShown'] == true;
       updateFeedURL = nextFeed;
       dismissedUpdate = _normalizeDismissedUpdate(nextDismissed);
       // Test settings an older or another version left unreadable keep their
@@ -400,6 +404,7 @@ final class DesktopIntegration extends ChangeNotifier {
     String? updateAttempted,
     String? pausedPerAppMode,
     bool? trayHintShown,
+    bool? strictDirectNoticeShown,
     String? dismissedUpdate,
     bool? updateDiscardPending,
   }) async {
@@ -411,6 +416,7 @@ final class DesktopIntegration extends ChangeNotifier {
         updateAttempted: updateAttempted,
         pausedPerAppMode: pausedPerAppMode,
         trayHintShown: trayHintShown,
+        strictDirectNoticeShown: strictDirectNoticeShown,
         dismissedUpdate: dismissedUpdate,
         updateDiscardPending: updateDiscardPending,
       );
@@ -425,6 +431,13 @@ final class DesktopIntegration extends ChangeNotifier {
   Future<bool> rememberPerAppMode(String mode) async =>
       mode == pausedPerAppMode || await _store(pausedPerAppMode: mode);
 
+  /// Remembers that the Strict notice was shown; this run keeps the receipt
+  /// even when it cannot be saved.
+  Future<bool> rememberStrictDirectNotice() {
+    strictDirectNoticeShown = true;
+    return _store(strictDirectNoticeShown: true);
+  }
+
   Future<void> update({
     ThemeMode? theme,
     String? accent,
@@ -437,6 +450,7 @@ final class DesktopIntegration extends ChangeNotifier {
     int? lastExpiryReminderDay,
     bool? loginWarningDismissed,
     bool? trayHintShown,
+    bool? strictDirectNoticeShown,
     String? updateFeedURL,
     String? dismissedUpdate,
     String? pingProtocol,
@@ -493,6 +507,8 @@ final class DesktopIntegration extends ChangeNotifier {
         'loginWarningDismissed':
             loginWarningDismissed ?? this.loginWarningDismissed,
         'trayHintShown': trayHintShown ?? this.trayHintShown,
+        'strictDirectNoticeShown':
+            strictDirectNoticeShown ?? this.strictDirectNoticeShown,
         'updateFeedURL': updateFeedURL ?? this.updateFeedURL,
         'dismissedUpdate': nextDismissed,
         'pingProtocol': pingProtocol ?? this.pingProtocol,
@@ -527,6 +543,8 @@ final class DesktopIntegration extends ChangeNotifier {
       this.loginWarningDismissed =
           loginWarningDismissed ?? this.loginWarningDismissed;
       this.trayHintShown = trayHintShown ?? this.trayHintShown;
+      this.strictDirectNoticeShown =
+          strictDirectNoticeShown ?? this.strictDirectNoticeShown;
       this.dismissedUpdate = nextDismissed;
       this.pingProtocol = pingProtocol ?? this.pingProtocol;
       this.pingMethod = pingMethod ?? this.pingMethod;

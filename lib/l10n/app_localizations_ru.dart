@@ -282,7 +282,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get issueUnsupportedPolicyRemedy =>
-      'В macOS проверкам нужен полный туннель без исключений маршрутов и своих правил, а Xray TUN должен быть выключен. Настройки маршрутизации сохранены.';
+      'В macOS проверкам нужен «Kill switch» в режиме «Строгий», полный туннель без исключений маршрутов и своих правил, а Xray TUN должен быть выключен. Настройки маршрутизации сохранены.';
 
   @override
   String get issueUnsupportedPolicy =>
@@ -2262,7 +2262,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get killSwitchMacHelp =>
-      'macOS держит трафик внутри туннеля, в том числе во время переподключения. Исключения маршрутов не действуют, а устройства в локальной сети (принтеры, AirPlay, общие папки) могут не находиться или быть недоступны. Начиная с macOS 13.3 сама macOS оставляет вне туннеля push-уведомления и iMessage.';
+      'macOS держит трафик внутри туннеля, в том числе во время переподключения. Исключения маршрутов не действуют, а устройства в локальной сети (принтеры, AirPlay, общие папки) могут не находиться или быть недоступны. Начиная с macOS 13.3 сама macOS оставляет вне туннеля push-уведомления и iMessage. Правила «Напрямую» и DNS, к которому обращаются напрямую, не работают: macOS их блокирует.';
 
   @override
   String get killSwitchDesktopHelp =>
@@ -2270,6 +2270,67 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get killSwitch => 'Kill switch';
+
+  @override
+  String get killSwitchOff => 'Выкл';
+
+  @override
+  String get killSwitchStandard => 'Стандартный';
+
+  @override
+  String get killSwitchStrict => 'Строгий';
+
+  @override
+  String get killSwitchOffLine => 'При сбое VPN трафик идёт мимо туннеля.';
+
+  @override
+  String get killSwitchStandardLine =>
+      'При сбое трафик по маршрутам туннеля блокируется. Правила «Напрямую» работают.';
+
+  @override
+  String get killSwitchStrictLine =>
+      'Система направляет в туннель все соединения. Исключения маршрутов не действуют.';
+
+  @override
+  String get killSwitchOffHelp =>
+      'После сбоя Elarni может остановить и перезапустить туннель; в это время трафик может уходить мимо него.';
+
+  @override
+  String get killSwitchStandardHelp =>
+      'Если туннель даёт сбой, его маршруты остаются на месте, а Elarni не останавливает его сам, поэтому трафик по этим маршрутам блокируется, а не уходит мимо туннеля, и система снова запускает туннель, если он пропал. Правила «Напрямую» продолжают работать. Не защищено: трафик вне маршрутов туннеля (ваши исключения маршрутов, адрес самого VPN-сервера, приложения, привязанные к сетевому интерфейсу); переподключение, которое вы начинаете сами (смена сервера, изменение настроек, «Переподключить»); время до первого запуска туннеля, после неудачного запуска или при включённом «Отключаться в режиме сна».';
+
+  @override
+  String get strictDirectWarningTitle =>
+      'В строгом режиме macOS блокирует соединения «Напрямую»';
+
+  @override
+  String strictDirectWarningBody(String sources) {
+    return 'Сейчас напрямую идут: $sources. Стандартный режим снимает системную блокировку, а правила «Напрямую» продолжают работать.';
+  }
+
+  @override
+  String get directSourceRules => 'правила маршрутизации';
+
+  @override
+  String get directSourceDefaultRoute => 'маршрут по умолчанию';
+
+  @override
+  String get directSourcePerApp => 'правила для приложений';
+
+  @override
+  String get directSourceProfileOwn => 'собственные правила профиля провайдера';
+
+  @override
+  String directSourcePossibly(String source) {
+    return '$source (возможно)';
+  }
+
+  @override
+  String get switchToStandard => 'Перейти на «Стандартный»';
+
+  @override
+  String get trafficInRoutesBlockedUntilReconnect =>
+      'Трафик по маршрутам туннеля заблокирован до переподключения';
 
   @override
   String get connectWithoutAdminApprovalHelp =>

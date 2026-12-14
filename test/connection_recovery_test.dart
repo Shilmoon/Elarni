@@ -667,6 +667,11 @@ void main() {
       find.textContaining('Automatic traffic checks do not support'),
       findsOneWidget,
     );
+    // On macOS recovery needs Include all networks: the Strict level.
+    expect(
+      find.textContaining('the kill switch set to Strict'),
+      findsOneWidget,
+    );
     expect(_widget<ListTile>(tester, 'recovery-add-backup').enabled, isFalse);
     final saveBtn = find.widgetWithText(FilledButton, 'Save');
     expect(tester.widget<FilledButton>(saveBtn).onPressed, isNull);

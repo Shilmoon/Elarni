@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
+import 'package:elarni/routing_explain.dart'
+    show DirectCertainty, DirectSource, DirectSourceId;
 import 'package:elarni/strings.dart' show appLocale;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
@@ -18,6 +20,17 @@ const reservedPort10890 =
     'Windows refused local port 10890: it is in a reserved port range '
     '(Hyper-V, WSL and Docker reserve them) or another program holds it for '
     'itself. Choose another port in Settings › Connection, under Local proxy.';
+
+/// Answers `directSources` only once [answer] completes.
+class _LateDirectSources extends FakeTunnelControl {
+  final answer = Completer<void>();
+
+  @override
+  Future<List<DirectSource>?> directSources() async {
+    await answer.future;
+    return const [DirectSource(DirectSourceId.rules, DirectCertainty.certain)];
+  }
+}
 
 Future<void> pumpApp(
   WidgetTester tester,
@@ -3127,9 +3140,10 @@ void main() {
       for (var frame = 0; frame < 5; frame++) {
         await tester.pump(const Duration(milliseconds: 20));
       }
-      await tester.ensureVisible(find.text('Kill switch'));
+      // On macOS the kill switch is Include all networks at its Strict level.
+      await tester.ensureVisible(find.byKey(const Key('kill-switch-level:strict')));
       await tester.pump();
-      await tester.tap(find.text('Kill switch'));
+      await tester.tap(find.byKey(const Key('kill-switch-level:strict')));
       for (var frame = 0; frame < 5; frame++) {
         await tester.pump(const Duration(milliseconds: 20));
       }
@@ -3145,6 +3159,328 @@ void main() {
       expect(find.byKey(const Key('per-app-save-bar')), findsNothing);
     },
   );
+
+  group('macOS kill switch levels', () {
+    const offLine = 'If the VPN fails, traffic goes outside the tunnel.';
+    const standardLine =
+        "If the VPN fails, traffic the tunnel's routes cover is blocked. "
+        'Direct rules work.';
+    const strictLine =
+        'The system sends every connection into the tunnel. '
+        'Route exclusions do not apply.';
+    const warningTitle = 'In Strict mode macOS blocks Direct connections';
+    const sources = [
+      DirectSource(DirectSourceId.rules, DirectCertainty.certain),
+      DirectSource(DirectSourceId.dns, DirectCertainty.possible),
+    ];
+    const strict = TunnelSettings(includeAllNetworks: true);
+    Finder level(KillSwitchLevel value) =>
+        find.byKey(Key('kill-switch-level:${value.name}'));
+    String help(WidgetTester tester) => tester
+        .widget<ElarniHelpLabel>(
+          find.byWidgetPredicate(
+            (widget) => widget is ElarniHelpLabel && widget.title == 'Kill switch',
+          ),
+        )
+        .help;
+    Future<void> openKillSwitch(WidgetTester tester) async {
+      await openSettings(tester);
+      await selectCategory(tester, SettingsCategory.connection);
+      await reveal(tester, find.text('Kill switch'));
+    }
+
+    (bool, bool) saved(FakeTunnelControl control) => (
+      control.settings.includeAllNetworks,
+      control.settings.protectOnFailure,
+    );
+
+    testWidgets('three levels; each saves both fields and says what it does', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl();
+      await pumpApp(tester, control);
+      await openKillSwitch(tester);
+      for (final value in KillSwitchLevel.values) {
+        expect(level(value), findsOneWidget);
+      }
+      expect(find.text(offLine), findsOneWidget);
+      for (final (value, fields, line, said) in [
+        (
+          KillSwitchLevel.standard,
+          (false, true),
+          standardLine,
+          'If the tunnel fails, its routes stay in place',
+        ),
+        (
+          KillSwitchLevel.strict,
+          (true, true),
+          strictLine,
+          'Direct rules and directly dialled DNS do not work: macOS blocks them.',
+        ),
+        (
+          KillSwitchLevel.off,
+          (false, false),
+          offLine,
+          'After a failure Elarni may stop and restart the tunnel',
+        ),
+      ]) {
+        await tester.tap(level(value));
+        await tester.pumpAndSettle();
+        expect(saved(control), fields, reason: value.name);
+        expect(find.text(line), findsOneWidget);
+        expect(help(tester), contains(said));
+      }
+      expect(help(tester), isNot(contains('Direct rules work')));
+    });
+
+    for (final linux in [false, true])
+      testWidgets(
+        '${linux ? 'Linux' : 'Windows'} keeps its kill switch one switch',
+        (tester) async {
+          final control = FakeTunnelControl()
+            ..settings = const TunnelSettings(xrayTunEnabled: true)
+            ..directSourceReply = sources;
+          await pumpApp(tester, control, windows: !linux, linux: linux);
+          await openKillSwitch(tester);
+          expect(level(KillSwitchLevel.standard), findsNothing);
+          expect(
+            find.descendant(
+              of: find.widgetWithText(ElarniSwitchTile, 'Kill switch'),
+              matching: find.byType(ElarniSwitch),
+            ),
+            findsOneWidget,
+          );
+          expect(control.directSourceCalls, 0);
+        },
+      );
+
+    testWidgets('Strict with Direct sources names them and offers Standard', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()
+        ..settings = strict
+        ..directSourceReply = sources;
+      await pumpApp(tester, control);
+      await openKillSwitch(tester);
+      expect(find.text(warningTitle), findsOneWidget);
+      expect(
+        find.text(
+          'Going Direct now: routing rules, DNS (possibly). Standard removes '
+          'the system-level block and keeps Direct working.',
+        ),
+        findsOneWidget,
+      );
+      await reveal(tester, find.text('Switch to Standard'));
+      await tester.tap(find.text('Switch to Standard'));
+      await tester.pumpAndSettle();
+      expect(saved(control), (false, true));
+      expect(find.text(warningTitle), findsNothing);
+      expect(find.text(standardLine), findsOneWidget);
+    });
+
+    testWidgets('each Direct source has its name, in the order it came', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()
+        ..settings = strict
+        ..directSourceReply = const [
+          DirectSource(DirectSourceId.profileOwn, DirectCertainty.certain),
+          DirectSource(DirectSourceId.perApp, DirectCertainty.possible),
+          DirectSource(DirectSourceId.defaultRoute, DirectCertainty.certain),
+        ];
+      await pumpApp(tester, control);
+      await openKillSwitch(tester);
+      expect(
+        find.textContaining(
+          "Going Direct now: the provider profile's own rules, per-app rules "
+          '(possibly), the default route.',
+        ),
+        findsOneWidget,
+      );
+    });
+
+    for (final (name, settings, reply) in [
+      ('Standard', const TunnelSettings(protectOnFailure: true), sources),
+      ('Off', const TunnelSettings(), sources),
+      ('an answer not known', strict, null),
+      ('nothing Direct', strict, const <DirectSource>[]),
+    ])
+      testWidgets('no warning with $name', (tester) async {
+        final stored = desktopPreferences(tester);
+        final control = FakeTunnelControl()
+          ..settings = settings
+          ..directSourceReply = reply;
+        await pumpApp(tester, control);
+        expect(find.byType(AlertDialog), findsNothing);
+        expect(stored()['strictDirectNoticeShown'], isNot(true));
+        await openKillSwitch(tester);
+        expect(find.text(warningTitle), findsNothing);
+        await openRoutingOverview(tester);
+        expect(find.text(warningTitle), findsNothing);
+      });
+
+    testWidgets('the routing overview warns while Strict goes Direct', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()
+        ..settings = strict
+        ..directSourceReply = sources;
+      await pumpApp(tester, control);
+      await openRoutingOverview(tester);
+      final overview = find.byKey(const Key('routing-overview'));
+      expect(
+        find.descendant(of: overview, matching: find.text(warningTitle)),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.descendant(
+          of: overview,
+          matching: find.text('Switch to Standard'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(saved(control), (false, true));
+      expect(find.text(warningTitle), findsNothing);
+    });
+
+    testWidgets('the answer is asked again on a change, never polled', (
+      tester,
+    ) async {
+      final control = FakeTunnelControl()..settings = strict;
+      await pumpApp(tester, control);
+      await openKillSwitch(tester);
+      final asked = control.directSourceCalls;
+      expect(asked, 1);
+      expect(find.text(warningTitle), findsNothing);
+      // Periodic reads that change nothing ask nothing.
+      await tester.pump(const Duration(seconds: 11));
+      await tester.pumpAndSettle();
+      expect(control.directSourceCalls, asked);
+      // A saved setting asks again.
+      control.directSourceReply = sources;
+      await reveal(tester, find.text('HTTP inbound'));
+      await tester.tap(find.text('HTTP inbound'));
+      await tester.pumpAndSettle();
+      expect(control.directSourceCalls, asked + 1);
+      await reveal(tester, find.text(warningTitle));
+      expect(find.text(warningTitle), findsOneWidget);
+      // So does another selected server.
+      control.directSourceReply = const [];
+      control.snapshot = SubscriptionSnapshot(
+        selectedNodeId: 'b',
+        subscriptions: fixtureSubscriptions.subscriptions,
+      );
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(control.directSourceCalls, asked + 2);
+      expect(find.text(warningTitle), findsNothing);
+    });
+
+    testWidgets('Strict going Direct is said once, and not again', (
+      tester,
+    ) async {
+      final stored = desktopPreferences(tester);
+      FakeTunnelControl strictDirect() => FakeTunnelControl()
+        ..settings = strict
+        ..directSourceReply = sources;
+      final control = strictDirect();
+      await pumpApp(tester, control);
+      final dialog = find.byType(AlertDialog);
+      expect(
+        find.descendant(of: dialog, matching: find.text(warningTitle)),
+        findsOneWidget,
+      );
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+      await tester.tap(find.descendant(of: dialog, matching: find.text('Not now')));
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+      expect(saved(control), (true, false));
+      // Asked again after a saved setting: not said again.
+      await openKillSwitch(tester);
+      await reveal(tester, find.text('HTTP inbound'));
+      await tester.tap(find.text('HTTP inbound'));
+      await tester.pumpAndSettle();
+      expect(control.directSourceCalls, 2);
+      expect(dialog, findsNothing);
+      // Nor at the next launch.
+      await tester.pumpWidget(const SizedBox());
+      await pumpApp(tester, strictDirect());
+      expect(dialog, findsNothing);
+    });
+
+    testWidgets('the notice waits for a known answer and offers Standard', (
+      tester,
+    ) async {
+      final stored = desktopPreferences(tester);
+      final control = FakeTunnelControl()..settings = strict;
+      await pumpApp(tester, control);
+      final dialog = find.byType(AlertDialog);
+      expect(dialog, findsNothing);
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+      // Known at the next launch: said then.
+      control.directSourceReply = sources;
+      await tester.pumpWidget(const SizedBox());
+      await pumpApp(tester, control);
+      expect(dialog, findsOneWidget);
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+      await tester.tap(
+        find.descendant(of: dialog, matching: find.text('Switch to Standard')),
+      );
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+      expect(saved(control), (false, true));
+    });
+
+    testWidgets('the notice waits for a hidden window', (tester) async {
+      final stored = desktopPreferences(tester);
+      final notice = find.widgetWithText(AlertDialog, warningTitle);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
+      final control = _LateDirectSources()..settings = strict;
+      await pumpApp(tester, control);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      control.answer.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(notice, findsOneWidget);
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+    });
+
+    testWidgets('the notice waits for another dialog to close', (tester) async {
+      final stored = desktopPreferences(tester);
+      final notice = find.widgetWithText(AlertDialog, warningTitle);
+      final control = _LateDirectSources()..settings = strict;
+      await pumpApp(tester, control);
+      final home = tester.element(find.byType(ElarniHome));
+      unawaited(
+        showDialog<void>(
+          context: home,
+          builder: (_) => const AlertDialog(title: Text('Another')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      control.answer.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(notice, findsNothing);
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+      // It closes with no change to the page.
+      Navigator.of(home).pop();
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(notice, findsOneWidget);
+      expect(stored()['strictDirectNoticeShown'], isTrue);
+    });
+  });
 
   testWidgets('trusted Wi-Fi networks are edited one name per line', (
     tester,

@@ -1288,6 +1288,12 @@ final class PingResult {
   final String? exitIP, exitCountry;
 }
 
+/// The macOS kill switch. Off: the app may stop and restart the tunnel after a
+/// failure. Standard: after a failure the tunnel's routes stay and the app
+/// never stops it by itself. Strict: also Include all networks, the system
+/// sending every connection into the tunnel.
+enum KillSwitchLevel { off, standard, strict }
+
 final class TunnelSettings {
   const TunnelSettings({
     this.schemaVersion = 1,
@@ -1313,6 +1319,7 @@ final class TunnelSettings {
     this.subscriptionAutoUpdateHours = 4,
     this.enforceRoutes = false,
     this.includeAllNetworks = false,
+    this.protectOnFailure = false,
     this.blockWithoutVPN = false,
     this.disconnectOnSleep = false,
     this.useDNSFromJSON = true,
@@ -1369,6 +1376,7 @@ final class TunnelSettings {
         value['subscriptionAutoUpdateHours'] as int? ?? 4,
     enforceRoutes: value['enforceRoutes'] as bool? ?? false,
     includeAllNetworks: value['includeAllNetworks'] as bool? ?? false,
+    protectOnFailure: value['protectOnFailure'] as bool? ?? false,
     blockWithoutVPN: value['blockWithoutVPN'] as bool? ?? false,
     disconnectOnSleep: value['disconnectOnSleep'] as bool? ?? false,
     useDNSFromJSON: value['useDNSFromJSON'] as bool? ?? true,
@@ -1467,6 +1475,25 @@ final class TunnelSettings {
   final int subscriptionAutoUpdateHours;
   final bool enforceRoutes;
   final bool includeAllNetworks;
+
+  /// macOS: after a failure the tunnel's routes stay and the app does not
+  /// stop it by itself. Only Windows and Linux ignore it.
+  final bool protectOnFailure;
+
+  /// The macOS kill switch, derived: Strict is [includeAllNetworks] whatever
+  /// [protectOnFailure] says, so a record an older version saved stays Strict.
+  KillSwitchLevel get killSwitchLevel => includeAllNetworks
+      ? KillSwitchLevel.strict
+      : protectOnFailure
+      ? KillSwitchLevel.standard
+      : KillSwitchLevel.off;
+
+  /// These settings with [level] chosen, both fields as one choice.
+  TunnelSettings withKillSwitchLevel(KillSwitchLevel level) => copyWith(
+    includeAllNetworks: level == KillSwitchLevel.strict,
+    protectOnFailure: level != KillSwitchLevel.off,
+  );
+
   // Windows and Linux keep their tunnel guard after an unexpected exit.
   final bool blockWithoutVPN;
   final bool disconnectOnSleep;
@@ -1634,6 +1661,7 @@ final class TunnelSettings {
     'subscriptionAutoUpdateHours': subscriptionAutoUpdateHours,
     'enforceRoutes': enforceRoutes,
     'includeAllNetworks': includeAllNetworks,
+    'protectOnFailure': protectOnFailure,
     'blockWithoutVPN': blockWithoutVPN,
     'disconnectOnSleep': disconnectOnSleep,
     'useDNSFromJSON': useDNSFromJSON,
@@ -1679,6 +1707,7 @@ final class TunnelSettings {
     int? subscriptionAutoUpdateHours,
     bool? enforceRoutes,
     bool? includeAllNetworks,
+    bool? protectOnFailure,
     bool? blockWithoutVPN,
     bool? disconnectOnSleep,
     bool? useDNSFromJSON,
@@ -1726,6 +1755,7 @@ final class TunnelSettings {
         subscriptionAutoUpdateHours ?? this.subscriptionAutoUpdateHours,
     enforceRoutes: enforceRoutes ?? this.enforceRoutes,
     includeAllNetworks: includeAllNetworks ?? this.includeAllNetworks,
+    protectOnFailure: protectOnFailure ?? this.protectOnFailure,
     blockWithoutVPN: blockWithoutVPN ?? this.blockWithoutVPN,
     disconnectOnSleep: disconnectOnSleep ?? this.disconnectOnSleep,
     useDNSFromJSON: useDNSFromJSON ?? this.useDNSFromJSON,

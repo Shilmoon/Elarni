@@ -88,7 +88,7 @@
   "issueMissingCredentials": "The server credentials are unavailable.",
   "issueRecoveryExhaustedRemedy": "Retry the selected server or review the backups you allowed.",
   "issueRecoveryExhausted": "Automatic recovery could not find working access.",
-  "issueUnsupportedPolicyRemedy": "On macOS, checks require a full tunnel, no route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.",
+  "issueUnsupportedPolicyRemedy": "On macOS, checks require the kill switch set to Strict, a full tunnel without route exclusions or custom rules, and Xray TUN off. Your routing settings were preserved.",
   "issueUnsupportedPolicy": "Automatic traffic checks do not support this routing setup.",
   "issueConnectionFailedRemedy": "Retry this server and check its configuration or subscription.",
   "issueConnectionFailed": "The selected server could not establish working access.",
@@ -1176,9 +1176,40 @@
   "defaultIpTypeHelp": "Used by servers without an override.",
   "defaultIpType": "Default IP type",
   "serverAddressing": "Server addressing",
-  "killSwitchMacHelp": "macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel.",
+  "killSwitchMacHelp": "macOS keeps traffic inside the tunnel, including while it reconnects. Route exclusions do not apply, and devices on your local network (printers, AirPlay, file shares) may not be found or reached. From macOS 13.3, macOS itself leaves push notifications and iMessage outside the tunnel. Direct rules and directly dialled DNS do not work: macOS blocks them.",
   "killSwitchDesktopHelp": "If the VPN stops unexpectedly, nothing leaves this device outside it until you reconnect or use Repair VPN setup. Disconnecting lifts the block. In System proxy mode the system proxy stays on Elarni instead: apps that follow it get no connection until you reconnect or disconnect, and apps that ignore it are not covered. Not available with Local proxy only; cannot be combined with Enforce tunnel routes.",
   "killSwitch": "Kill switch",
+  "killSwitchOff": "Off",
+  "killSwitchStandard": "Standard",
+  "killSwitchStrict": "Strict",
+  "killSwitchOffLine": "If the VPN fails, traffic goes outside the tunnel.",
+  "killSwitchStandardLine": "If the VPN fails, traffic the tunnel's routes cover is blocked. Direct rules work.",
+  "killSwitchStrictLine": "The system sends every connection into the tunnel. Route exclusions do not apply.",
+  "killSwitchOffHelp": "After a failure Elarni may stop and restart the tunnel; traffic can leave outside it meanwhile.",
+  "killSwitchStandardHelp": "If the tunnel fails, its routes stay in place and Elarni does not stop it by itself, so traffic those routes cover is blocked instead of leaving outside the tunnel, and the system starts the tunnel again if it is gone. Direct rules keep working. Not covered: traffic outside the tunnel's routes (your route exclusions, the VPN server's own address, apps bound to a network interface); a reconnect you start yourself (switching servers, changing settings, Reconnect); the time before the tunnel first starts, after a failed start, or with Disconnect on sleep on.",
+  "strictDirectWarningTitle": "In Strict mode macOS blocks Direct connections",
+  "strictDirectWarningBody": "Going Direct now: {sources}. Standard removes the system-level block and keeps Direct working.",
+  "@strictDirectWarningBody": {
+    "placeholders": {
+      "sources": {
+        "type": "String"
+      }
+    }
+  },
+  "directSourceRules": "routing rules",
+  "directSourceDefaultRoute": "the default route",
+  "directSourcePerApp": "per-app rules",
+  "directSourceProfileOwn": "the provider profile's own rules",
+  "directSourcePossibly": "{source} (possibly)",
+  "@directSourcePossibly": {
+    "placeholders": {
+      "source": {
+        "type": "String"
+      }
+    }
+  },
+  "switchToStandard": "Switch to Standard",
+  "trafficInRoutesBlockedUntilReconnect": "Traffic the tunnel's routes cover is blocked until you reconnect",
   "connectWithoutAdminApprovalHelp": "The Elarni VPN service starts the VPN helper for this Windows account, so connecting asks for no approval. Turning this on or off asks for approval once.",
   "connectWithoutAdminApproval": "Connect without administrator approval",
   "accentColor": "Accent color",
