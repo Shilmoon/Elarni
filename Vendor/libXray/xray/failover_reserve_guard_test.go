@@ -546,3 +546,40 @@ func TestReserveWayBackTakesEachServersPagesInTurn(t *testing.T) {
 		})
 	}
 }
+
+// A policy that does not run leaves a reserve the core started on for an ordinary server that takes
+// connections: not one whose outbound is closed, nor one the core has no outbound for, and the
+// traffic goes there.
+func TestReserveFallbackTakesOnlyALiveOrdinaryServer(t *testing.T) {
+	t.Run("closed first server", func(t *testing.T) {
+		c := newReserveCoreAs(t, "r", "Block", "a")
+		if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := ReadFailover(); status.Active != "b" {
+			t.Fatalf("after the start: %+v", status)
+		}
+		if answer := c.fetch("site.test", "/", 5*time.Second); answer != "b" {
+			t.Fatalf("through the core: %q", answer)
+		}
+	})
+	t.Run("first server without an outbound", func(t *testing.T) {
+		c := newReserveCoreOn(t, "r")
+		spec := reserveSpec()
+		spec.Members = []string{"x", "a", "r", "s"}
+		if err := startFailover(spec, reserveTimings()); err == nil || errors.Is(err, ErrFailoverNoServer) {
+			t.Fatalf("start: %v", err)
+		}
+		if answer := c.fetch("site.test", "/", 5*time.Second); answer != "a" {
+			t.Fatalf("through the core: %q", answer)
+		}
+	})
+	t.Run("no live ordinary server", func(t *testing.T) {
+		newReserveCoreOn(t, "r", "a")
+		spec := reserveSpec()
+		spec.Members = []string{"x", "a", "r", "s"}
+		if err := startFailover(spec, reserveTimings()); !errors.Is(err, ErrFailoverNoServer) {
+			t.Fatalf("start: %v", err)
+		}
+	})
+}

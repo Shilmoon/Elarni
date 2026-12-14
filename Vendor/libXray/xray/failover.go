@@ -353,7 +353,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	// A reserve policy that does not run leaves no metered reserve in use.
 	defer func() {
 		if err != nil && len(spec.Reserve) != 0 && !errors.Is(err, ErrFailoverNoServer) {
-			err = leaveReserve(routes, spec, err)
+			err = leaveReserve(routes, manager, spec, err)
 		}
 	}()
 	if _, err := routes.GetOverrideTarget(spec.Balancer); err != nil || len(spec.Members) < 2 || len(spec.Members) > failoverMembers ||
@@ -452,19 +452,26 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	// this core left, and the selector begins with the first server.
 	// A policy whose first server has no address begins with its first ordinary server that has
 	// one, or with its first reserve server when no ordinary one has: the start checks it strictly.
+	// Under a reserve policy, on or off, a server whose outbound is closed takes no traffic.
+	takes := func(known *failoverMember) bool {
+		return !known.missing && (len(spec.Reserve) == 0 || !closed[known.tag])
+	}
 	if seq, set, balancer, member := routes.Selected(); coreRuleSets != nil && seq != 0 && seq == coreRuleSets.startSeq &&
 		balancer == spec.Balancer {
 		// A reserve does not outrank the policy's ordinary servers.
 		f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool {
-			return known.tag == member && known.set == set && !known.missing && !(f.policy && known.reserve)
+			return known.tag == member && known.set == set && takes(known) && !(f.policy && known.reserve)
 		})
 	} else {
 		f.active = -1
 	}
 	if f.active < 0 {
-		f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool { return !known.missing && !known.reserve })
+		f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool { return takes(known) && !known.reserve })
 		if f.active < 0 {
-			f.active = slices.IndexFunc(f.members, func(known *failoverMember) bool { return !known.missing })
+			f.active = slices.IndexFunc(f.members, takes)
+		}
+		if f.active < 0 {
+			return ErrFailoverNoServer
 		}
 		if _, err := routes.Select(spec.Balancer, f.members[f.active].tag, f.members[f.active].set); err != nil {
 			return errors.New("failover_invalid")
@@ -563,15 +570,21 @@ func (f *failover) settled() bool {
 }
 
 // leaveReserve is what a reserve policy's start that does not run (refused) leaves: a core that
-// started on a reserve (rule_sets.go) moves to the first ordinary server whose outbound is open, and
-// with none it fails, as a start without any server does (ErrFailoverNoServer). Holds coreServerMu.
-func leaveReserve(routes *router.Router, spec FailoverSpec, refused error) error {
+// started on a reserve (rule_sets.go) moves to the first ordinary server whose outbound the core
+// has and is open, and with none it fails, as a start without any server does
+// (ErrFailoverNoServer). Holds coreServerMu.
+func leaveReserve(routes *router.Router, manager outbound.Manager, spec FailoverSpec, refused error) error {
 	if _, _, balancer, member := routes.Selected(); balancer != spec.Balancer || !slices.Contains(spec.Reserve, member) {
 		return refused
 	}
 	closed := closedOutbounds(runningConfig)
 	for _, tag := range spec.Members {
-		if slices.Contains(spec.Reserve, tag) || closed[tag] {
+		// The router takes any tag: the dispatcher drops what goes to one the core has no outbound for.
+		handler, held := manager.GetHandler(tag).(*proxyman.Handler)
+		if slices.Contains(spec.Reserve, tag) || closed[tag] || !held {
+			continue
+		}
+		if _, blackholed := handler.GetOutbound().(*blackhole.Handler); blackholed {
 			continue
 		}
 		if set, held := coreRuleSets.setOf(tag); held {
