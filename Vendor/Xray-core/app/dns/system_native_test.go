@@ -242,6 +242,50 @@ func TestSystemExchangeAsksTheSameQuestionOnce(t *testing.T) {
 	}
 }
 
+// A caller that goes away (its connection closed) while it asks for others does not fail them: one
+// still within its time asks the network itself and gets its answer.
+func TestSystemExchangeOfACancelledCallerDoesNotFailTheOthers(t *testing.T) {
+	var calls atomic.Int32
+	network := onNetwork(t, func(ctx context.Context, query []byte) ([]byte, error) {
+		if calls.Add(1) == 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return txtAnswer(query, "v=lan"), nil
+	})
+	d, _ := systemDNS(t, []string{"*.internal.lan"}, nil)
+	d.system.timeout = 5 * time.Second
+	first, cancel := context.WithCancel(context.Background())
+	firstDone := make(chan bool, 1)
+	go func() {
+		_, ok := d.SystemExchange(first, "git.internal.lan.", forwardedQuery("git.internal.lan.", dnsmessage.TypeTXT, 1))
+		firstDone <- ok
+	}()
+	for len(network.questions()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	secondDone := make(chan []byte, 1)
+	go func() {
+		reply, _ := d.SystemExchange(context.Background(), "git.internal.lan.", forwardedQuery("git.internal.lan.", dnsmessage.TypeTXT, 2))
+		secondDone <- reply
+	}()
+	time.Sleep(50 * time.Millisecond) // the second waits for the first's exchange
+	cancel()
+	if <-firstDone {
+		t.Fatal("the cancelled caller was answered")
+	}
+	reply := <-secondDone
+	if reply == nil {
+		t.Fatal("the cancelled caller failed the one waiting for it")
+	}
+	if id, text := txtOf(t, reply); id != 2 || text != "v=lan" {
+		t.Fatalf("got %d %q", id, text)
+	}
+	if got := network.questions(); len(got) != 2 {
+		t.Fatalf("the network was asked %v", got)
+	}
+}
+
 // Rows 10 and 11 for the forwarded types: a platform resolver that sends the question back through
 // the tunnel asks the network once and goes on after the step's time; it does not multiply.
 func TestSystemExchangeAskedForItselfGoesOnAfterItsTime(t *testing.T) {

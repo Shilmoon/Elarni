@@ -63,6 +63,8 @@ type systemCall struct {
 	ok   bool
 	// A forwarded call's query and the network's reply to it.
 	query, reply []byte
+	// The forwarded call ended because its caller went away, not at its time: the others ask again.
+	cancelled bool
 }
 
 func newSystemLookup(config *Config_SystemLookup) (*systemLookup, error) {
@@ -412,7 +414,9 @@ func (s *systemLookup) addresses(ctx context.Context, network systemNetwork, dom
 // forwarded asks the network's resolver query, a forwarded question for domain of qType, or waits
 // for the same question asked already: one exchange per question at a time, as for addresses. A
 // query that differs from the one being asked in anything but its ID takes no reply made for
-// another; it asks after that exchange ended, within its own time.
+// another, and none from an exchange its caller cancelled; it asks after that exchange ended,
+// within its own time. One that ended at its time fails those waiting for it too, so a question
+// that comes back through the tunnel still ends.
 func (s *systemLookup) forwarded(ctx context.Context, network systemNetwork, query []byte, domain string, qType dnsmessage.Type) ([]byte, bool) {
 	key := systemKey{path: network.path, generation: network.generation, name: systemName(domain), qType: qType, forwarded: true}
 	for {
@@ -424,6 +428,7 @@ func (s *systemLookup) forwarded(ctx context.Context, network systemNetwork, que
 			s.calls[key] = call
 			s.mu.Unlock()
 			call.reply, _, _, call.ok = network.exchange(ctx, query, domain, qType)
+			call.cancelled = !call.ok && ctx.Err() == context.Canceled
 			s.mu.Lock()
 			delete(s.calls, key)
 			s.mu.Unlock()
@@ -438,7 +443,7 @@ func (s *systemLookup) forwarded(ctx context.Context, network systemNetwork, que
 		case <-ctx.Done():
 			return nil, false
 		}
-		if sameQuery(call.query, query) {
+		if !call.cancelled && sameQuery(call.query, query) {
 			return call.reply, call.ok
 		}
 	}
