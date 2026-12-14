@@ -2654,6 +2654,16 @@
         }
       }
     },
+    "Create" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Создать"
+          }
+        }
+      }
+    },
     "Create encrypted backup" : {
       "localizations" : {
         "ru" : {

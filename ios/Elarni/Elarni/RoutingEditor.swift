@@ -643,17 +643,9 @@ struct RoutingEditor: View {
     if custom { return saveCustomDNS() }
     model.launch {
       let text = try prettyJSON(draft.validated())
-      let known = Set(model.routingProfiles.map(\.id))
-      try await model.editRouting { store in
-        if let profile { _ = try store.update(id: profile.id, content: text) }
-        else { _ = try store.importContent(text, selectedSubscriptionID: model.selected?.subscriptionID, asNew: true) }
-      }
+      if let profile { try await model.editRouting { _ = try $0.update(id: profile.id, content: text) } }
+      else { try await model.addRoutingProfile(text) }
       baseline = draft.composed()
-      // The Routing tab shows a profile just made.
-      if profile == nil {
-        model.reload()
-        if let id = model.routingProfiles.map(\.id).first(where: { !known.contains($0) }) { model.routingViewedID = id }
-      }
       // A page under a sheet does not go back: the change list closes first.
       if showChanges { showChanges = false; try? await Task.sleep(for: .milliseconds(450)) }
       dismiss()

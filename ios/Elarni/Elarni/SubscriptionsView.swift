@@ -527,7 +527,7 @@ struct RoutingAssignment: View {
       Text(local ? String(localized: "App default") : String(localized: "Provider defaults")).tag("")
       ForEach(model.routingProfiles) { Text($0.name).tag($0.id) }
     }.disabled(model.busy || model.routingProfiles.isEmpty)
-      .sheet(isPresented: $creating) { NavigationStack { RoutingEditor(profile: nil, inSheet: true) } }
+      .newRoutingProfileAlert(isPresented: $creating)
     // Nothing to choose yet: New profile makes the first one, which the picker then offers.
     if model.routingProfiles.isEmpty {
       Button("New profile", systemImage: "plus") { creating = true }.disabled(model.busy)

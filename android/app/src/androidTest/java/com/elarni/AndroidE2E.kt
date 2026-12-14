@@ -668,7 +668,7 @@ class AndroidE2E {
         }
     }
     @Test fun e_newRoutingProfileKeepsTheOneThatHasItsName() {
-        // "New profile" opens every draft as "My routing", with the name field on another tab.
+        // "New profile" offers every profile the name "My routing".
         fun profile(blocked: String) = obj("Name" to "My routing", "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
             "BlockSites" to JSONArray(listOf(blocked)))
         call("saveRouting", obj("id" to "", "text" to profile("first.example").toString()))

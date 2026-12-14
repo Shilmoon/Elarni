@@ -3172,7 +3172,7 @@ extension _HomePages on _ElarniHomeState {
                           key: ValueKey('subscription-new-routing:${group.id}'),
                           onPressed: _busy
                               ? null
-                              : () => unawaited(_editStructuredRouting(null)),
+                              : () => unawaited(_nameNewRoutingProfile()),
                           icon: const Icon(CupertinoIcons.add, size: 16),
                           label: Text(l10n.newRoutingProfile),
                         ),

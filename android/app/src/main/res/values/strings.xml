@@ -141,6 +141,7 @@
     <string name="shared_components">Shared components</string>
     <string name="android_components">Android components</string>
     <string name="cancel">Cancel</string>
+    <string name="create">Create</string>
     <string name="reset">Reset</string>
     <string name="automatic_recovery_will_stop_your_saved">Automatic recovery will stop. Your saved catalog stays on this device.</string>
     <string name="reset_connection_2">Reset connection?</string>

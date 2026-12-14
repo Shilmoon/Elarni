@@ -1121,7 +1121,8 @@ class _ElarniHomeState extends State<ElarniHome> {
           unawaited(_profileAction(profile, action)),
       onEditProfile: (profile, {section = 0}) =>
           unawaited(_editStructuredRouting(profile, initialSection: section)),
-      onNewProfile: () => unawaited(_editStructuredRouting(null)),
+      onNewProfile: ({edit = false}) =>
+          unawaited(_nameNewRoutingProfile(edit: edit)),
       onCustomDns: () => unawaited(_editCustomDns()),
       onAssign: (id) {
         if (routedGroup case final group?) {

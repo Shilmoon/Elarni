@@ -18,7 +18,9 @@ struct RoutingView: View {
   @State private var resetting = false
   @State private var share: SharedText?
   @State private var showHosts = false
-  /// Set by New profile and Duplicate: the profile they add is the one to look at.
+  /// New profile's name is being asked.
+  @State private var creating = false
+  /// Set by Duplicate: the profile it adds is the one to look at.
   @State private var expectingNew = false
   /// While the saved kill switch is Strict, the warning that what goes Direct is dropped.
   @State private var strictWarning: String?
@@ -114,13 +116,12 @@ struct RoutingView: View {
     .task(id: model.routingProfiles.map(\.json)) { await cache.loadCounts(model.routingProfiles.map(\.json)) }
     .task(id: CheckKey(text: trimmed, profile: overviewState == .invalid ? nil : active?.json, files: active?.explainFiles ?? RoutingFiles(),
                        routes: networkRoutes, overview: rules)) { await runCheck() }
-    // A profile made or copied here is the one to look at; an import picks its own (IOSAppModel.importInput).
+    // A profile copied here is the one to look at; a new one and an import pick their own (IOSAppModel).
     .onChange(of: model.routingProfiles.map(\.id)) { old, new in
       let added = Set(new).subtracting(old)
       if expectingNew, added.count == 1 { model.routingViewedID = added.first; expectingNew = false }
     }
-    // A new profile is saved before its editor closes; one left unsaved adds nothing.
-    .onChange(of: editing == nil) { _, closed in if closed { expectingNew = false } }
+    .newRoutingProfileAlert(isPresented: $creating)
   }
 
   // MARK: The check
@@ -238,7 +239,7 @@ struct RoutingView: View {
   @ViewBuilder private var emptyState: some View {
     VStack(spacing: 4) {
       AppEmptyState(title: "Your routing, your choice", systemImage: "arrow.triangle.branch", message: "Create rules for direct, proxy, and blocked traffic, or import a provider’s routing profile.")
-      Button("New profile", systemImage: "square.and.pencil") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }
+      Button("New profile", systemImage: "square.and.pencil") { creating = true }
         .buttonStyle(.bordered).disabled(model.busy).padding(.bottom, 16)
     }
     .frame(maxWidth: .infinity)
@@ -288,7 +289,7 @@ struct RoutingView: View {
         }
       }
       Divider()
-      Button("New profile", systemImage: "plus") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }.disabled(model.busy)
+      Button("New profile", systemImage: "plus") { creating = true }.disabled(model.busy)
     } label: {
       HStack(spacing: 8) {
         if let shown {
@@ -711,7 +712,7 @@ struct RoutingView: View {
             model.launch { try await model.editRouting { _ = try $0.duplicate(id: shown.id) } }
           }
         }
-        Button("New profile", systemImage: "plus") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }
+        Button("New profile", systemImage: "plus") { creating = true }
         if let shown {
           if let subscription, shown.id == assignedID {
             Divider()
@@ -733,7 +734,32 @@ struct RoutingView: View {
   }
 }
 
-/// The rules editor the Routing tab pushes: a profile, or a new one, opened on a tab.
+/// New profile: asks only for its name. Create adds a profile of the editor's defaults under it, which the Routing tab
+/// then shows; nothing is assigned, and the page it was asked on stays.
+private struct NewRoutingProfileAlert: ViewModifier {
+  @Environment(IOSAppModel.self) private var model
+  @Binding var isPresented: Bool
+  @State private var name = ""
+
+  func body(content: Content) -> some View {
+    content
+      .onChange(of: isPresented) { _, shown in if shown { name = RoutingDraft(nil).string("Name") } }
+      // The domain takes a name of at most 128 bytes.
+      .onChange(of: name) { old, new in if new.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count > 128 { name = old } }
+      .alert("New profile", isPresented: $isPresented) {
+        TextField("Profile name", text: $name)
+        Button("Create") { let name = name; model.launch { try await model.createRoutingProfile(named: name) } }
+          .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        Button("Cancel", role: .cancel) {}
+      }
+  }
+}
+
+extension View {
+  func newRoutingProfileAlert(isPresented: Binding<Bool>) -> some View { modifier(NewRoutingProfileAlert(isPresented: isPresented)) }
+}
+
+/// The rules editor the Routing tab pushes: a profile opened on a tab.
 struct RoutingEditorTarget: Identifiable, Hashable {
   let profileID: String?
   let section: String

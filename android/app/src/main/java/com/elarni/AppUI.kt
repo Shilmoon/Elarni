@@ -1375,8 +1375,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
-@Composable private fun RoutingAssignment(catalog: Catalog, sourceID: String, busy: Boolean, activity: MainActivity, title: String = tr(R.string.routing_profile),
-    navigate: ((String, String) -> Unit)? = null) {
+@Composable private fun RoutingAssignment(catalog: Catalog, sourceID: String, busy: Boolean, activity: MainActivity, title: String = tr(R.string.routing_profile)) {
+    var creating by rememberSaveable { mutableStateOf(false) }
     val provided = catalog.routes.any { it.string("id") == catalog.assignments.string(sourceID) && it.string("providerSubscriptionId") == sourceID }
     // Inside the tile: below it, the group's rounded clip cut the note's end.
     SettingsChoice(title, catalog.assignments.string(sourceID), listOf("") + catalog.routes.map { it.string("id") },
@@ -1386,7 +1386,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         activity.run("assignRouting", obj("id" to sourceID, "routeId" to it))
     }
     // Nothing to choose yet: New profile makes the first one, which the choice then offers.
-    if (catalog.routes.isEmpty() && navigate != null) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { navigate("route", "") }
+    if (catalog.routes.isEmpty()) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { creating = true }
+    if (creating) NewRoutingProfileDialog(activity, busy, { creating = false })
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1463,7 +1464,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             links.forEach { (title, url) -> FilledTonalButton({ activity.openURL(url) }, Modifier.heightIn(min = 48.dp)) { Text(title) } }
         }
-        SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity, navigate = navigate) }
+        SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity) }
         SettingsGroup {
             if (remote) {
                 ActionTile(tr(R.string.refresh_2), "refresh", enabled = !busy) { activity.run("refresh", obj("id" to id)) }
