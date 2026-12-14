@@ -418,14 +418,15 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		}
 	}
 	// Rules first, outbounds last: no rule may name an outbound that is gone. With rule sets, all
-	// of them or none. Reloading builds geodata matchers from the process asset reader/env, so it
-	// must serialize with WithAssetScope (e.g. concurrent profileHostMappings or probe startups).
-	err = WithAssetScope(nil, func() error {
-		if sets != nil {
-			return routes.ReloadRuleSets(rules, sets)
-		}
-		return routes.ReloadRules(rules, false)
-	})
+	// of them or none. The restored outbounds take their places once every rule is built and before
+	// any is in use, and the rules' own-proxy guard sees them. Reloading builds geodata matchers from
+	// the process asset reader/env, so it must serialize with WithAssetScope (e.g. concurrent
+	// profileHostMappings or probe startups).
+	var publish func()
+	if swap != nil {
+		publish = swap.commit
+	}
+	err = WithAssetScope(nil, func() error { return routes.ReloadPublishing(rules, sets, publish) })
 	if err != nil {
 		if swap != nil {
 			swap.discard()
@@ -433,9 +434,6 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		}
 		undo()
 		return fmt.Errorf("xray_reload_failed: %w", err)
-	}
-	if swap != nil {
-		swap.commit()
 	}
 	for _, tag := range change.removed {
 		remove(tag)

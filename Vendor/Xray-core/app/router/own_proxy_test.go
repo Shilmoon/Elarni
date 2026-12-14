@@ -729,3 +729,41 @@ func TestProcessRuleIsSkippedInEveryPass(t *testing.T) {
 		})
 	}
 }
+
+// A reload that puts a loopback proxy in place of a closed outbound as it publishes its rules guards
+// those rules against the program that serves the proxy, not against the closed outbound before it;
+// a reload whose rules do not build publishes nothing.
+func TestReloadPublishingGuardsAgainstThePublishedOutbounds(t *testing.T) {
+	ownersByPort(t)
+	parentsOf(t)
+	handlers := ownProxyHandlers()
+	handlers["local-proxy"] = testHandler{tag: "local-proxy"}
+	servers := newTestServers()
+	r := new(Router)
+	common.Must(r.Init(context.Background(), &Config{}, &countingDNS{}, handlers, nil))
+	r.ownProxies.serves = servers.serves
+	r.ownProxies.now = (&testClock{now: time.Unix(1_700_000_000, 0)}).Now
+	t.Cleanup(func() {
+		r.Close()
+		r.ownProxies.refreshes.Wait()
+	})
+	broken := perAppRules(toTag("local-proxy"))
+	broken.Rule = append(broken.Rule, &RoutingRule{Networks: allNetworks, TargetTag: toBalancer("nowhere")})
+	published := 0
+	publish := func() {
+		published++
+		handlers["local-proxy"] = testHandler{tag: "local-proxy", server: localProxy, loopback: true}
+	}
+	if err := r.ReloadPublishing(broken, nil, publish); err == nil || published != 0 {
+		t.Fatalf("a reload whose rules do not build: %v, published %d times", err, published)
+	}
+	if err := r.ReloadPublishing(perAppRules(toTag("local-proxy")), nil, publish); err != nil || published != 1 {
+		t.Fatalf("reload: %v, published %d times", err, published)
+	}
+	if tag := routeTag(t, r, connectionFrom(fromProxy, nil)); tag != "unlisted" {
+		t.Errorf("the proxy's own connection went to %s", tag)
+	}
+	if tag := routeTag(t, r, connectionFrom(fromCurl, nil)); tag != "local-proxy" {
+		t.Errorf("another listed program went to %s", tag)
+	}
+}

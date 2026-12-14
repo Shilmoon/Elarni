@@ -163,6 +163,42 @@ var reloadRulesCopied func()
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.reloadRules(config, shouldAppend, nil)
+}
+
+// ReloadPublishing gives the router the rules of base, as ReloadRules does, or with sets those of
+// every rule set too, as ReloadRuleSets does, and runs publish once all of them are built and none
+// is in use yet (Elarni): publish puts in place the outbounds the new rules name. The new process
+// rules are then guarded against the outbounds publish left (own_proxy.go). A reload that fails
+// runs nothing.
+func (r *Router) ReloadPublishing(base *Config, sets map[string]*Config, publish func()) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if sets != nil {
+		return r.reloadRuleSets(base, sets, publish)
+	}
+	return r.reloadRules(base, false, publish)
+}
+
+// published runs publish, when set, and guards the process rules of the rule lists, which are
+// in use by none, against the outbounds it left. Holds r.mu.
+func (r *Router) published(publish func(), lists ...[]*Rule) {
+	if publish == nil {
+		return
+	}
+	publish()
+	if r.ownProxies == nil {
+		return
+	}
+	for _, rules := range lists {
+		for _, rule := range rules {
+			r.ownProxies.guard(rule)
+		}
+	}
+}
+
+// reloadRules is ReloadRules, with publish (ReloadPublishing). Holds r.mu.
+func (r *Router) reloadRules(config *Config, shouldAppend bool, publish func()) error {
 	// Elarni: a rule added to one of several rule sets would be missing from the others.
 	if shouldAppend && len(r.sets) != 0 {
 		return errors.New("rules are not added to one of several rule sets")
@@ -173,6 +209,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	if err != nil {
 		return err
 	}
+	r.published(publish, newRules[len(newRules)-len(config.Rule):])
 
 	r.balancers.Store(&newBalancers)
 	r.rules.Store(&newRules)

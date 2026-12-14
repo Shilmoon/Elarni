@@ -272,6 +272,11 @@ func (r *Router) Selected() (seq uint64, set, balancer, member string) {
 func (r *Router) ReloadRuleSets(base *Config, sets map[string]*Config) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.reloadRuleSets(base, sets, nil)
+}
+
+// reloadRuleSets is ReloadRuleSets, with publish (ReloadPublishing). Holds r.mu.
+func (r *Router) reloadRuleSets(base *Config, sets map[string]*Config, publish func()) error {
 	if len(sets) != len(r.sets) {
 		return errors.New("a reload names every rule set")
 	}
@@ -321,6 +326,11 @@ func (r *Router) ReloadRuleSets(base *Config, sets map[string]*Config) error {
 			}
 		}
 	}
+	lists := make([][]*Rule, 0, len(all))
+	for _, built := range all {
+		lists = append(lists, built.rules)
+	}
+	r.published(publish, lists...)
 	for _, built := range all {
 		if built.set == nil {
 			r.balancers.Store(&built.balancers)
