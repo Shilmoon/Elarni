@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Controlled HTTP/TCP/UDP responder for disposable macOS acceptance. No proxying."""
 import argparse
+import collections
 import http.server
 import ipaddress
 import json
@@ -10,6 +11,10 @@ import socketserver
 import threading
 import uuid
 from urllib.parse import parse_qs, urlsplit
+
+# Which peers sent each UDP nonce, bounded, so a one-way datagram is checked at the receiver.
+ARRIVALS = collections.OrderedDict()
+ARRIVALS_LOCK = threading.Lock()
 
 
 def observation(nonce, address, connection):
@@ -22,6 +27,18 @@ def observation(nonce, address, connection):
                         "connection": connection}, separators=(",", ":")) + "\n").encode()
 
 
+def arrivals(nonce):
+    """Answers `seen <nonce>` with the peers that sent that nonce by UDP, possibly none."""
+    try:
+        nonce = nonce.decode("ascii").strip()
+        uuid.UUID(nonce)
+    except (ValueError, UnicodeError):
+        return None
+    with ARRIVALS_LOCK:
+        peers = list(ARRIVALS.get(nonce, []))
+    return (json.dumps({"nonce": nonce, "peers": peers}, separators=(",", ":")) + "\n").encode()
+
+
 class TCPHandler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(120)
@@ -31,7 +48,8 @@ class TCPHandler(socketserver.StreamRequestHandler):
                 nonce = self.rfile.readline(128)
                 if not nonce or not nonce.endswith(b"\n"):
                     return
-                data = observation(nonce, self.client_address[0], identity)
+                data = (arrivals(nonce[5:]) if nonce.startswith(b"seen ")
+                        else observation(nonce, self.client_address[0], identity))
                 if data is None:
                     return
                 self.wfile.write(data)
@@ -47,6 +65,13 @@ class UDPHandler(socketserver.BaseRequestHandler):
             return
         data = observation(nonce, self.client_address[0], str(uuid.uuid4()))
         if data is not None:
+            peer = str(ipaddress.ip_address(self.client_address[0]))
+            with ARRIVALS_LOCK:
+                peers = ARRIVALS.setdefault(nonce.decode("ascii").strip(), [])
+                if peer not in peers and len(peers) < 8:
+                    peers.append(peer)
+                while len(ARRIVALS) > 4096:
+                    ARRIVALS.popitem(last=False)
             transport.sendto(data, self.client_address)
 
 
