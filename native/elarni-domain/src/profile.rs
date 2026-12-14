@@ -2484,6 +2484,11 @@ pub fn prepare_config_with_failover(
                 });
             }
         }
+        // The core restores a missing group member in place. Its routing and DNS
+        // must already be installed when its outbound comes back.
+        if let Some((_, members)) = failover {
+            failed.retain(|tag| !members.contains(tag));
+        }
         cleanup_failed_rule_sets(&mut config, &failed);
         // Do not report a usable tunnel when its only client path is closed. A
         // client counts only if routing reaches it: a rule, a balancer or the default.
