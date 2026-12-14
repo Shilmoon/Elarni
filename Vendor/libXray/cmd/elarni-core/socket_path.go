@@ -256,6 +256,14 @@ func startPathObserver[T comparable](source pathSource[T], timing pathTiming, mo
 	}
 }
 
+// observeThenStart starts a path observer, then start, which may wait for a reserve policy's first
+// verdict: a change of the path meanwhile reaches it. The caller stops the observer, whether or
+// not start worked.
+func observeThenStart[T any](observe func() (T, func()), start func() bool) (observed T, stop func(), started bool) {
+	observed, stop = observe()
+	return observed, stop, start()
+}
+
 // resumeClock tells a resume from sleep: the time the system spent suspended
 // grew between two checks. Wall clock steps do not count.
 type resumeClock struct {

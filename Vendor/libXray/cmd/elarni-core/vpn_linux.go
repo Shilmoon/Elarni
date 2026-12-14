@@ -1190,9 +1190,23 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case <-time.After(30 * time.Second):
 		return 1
 	}
-	// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's do. A
-	// provider's reserve policy that finds no server that works fails the start.
-	if !startFailover(command.Request.Failover) {
+	// Marked sockets follow the kernel's physical route without re-binding, but pooled
+	// connections must learn that it moved, was lost meanwhile, or that the system slept, and
+	// verify themselves. The observer starts before the selector: a reserve policy's start waits
+	// for a first verdict, which a change meanwhile must void (xray/failover.go).
+	// A link that comes or goes changes routes; while a subscription is down the links are read every second.
+	var routeChanges atomic.Uint64
+	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
+	path, stopPath, working := observeThenStart(func() (*pathEvents, func()) {
+		return startPathObserver(pathSource[[2]linuxRoute]{read: physical, scope: linuxPathScope,
+			subscriptions: linuxPathSubscriptions(func() { routeChanges.Add(1) }), suspended: linuxSuspended}, defaultPathTiming, internet.SocketPathChanged)
+	}, func() bool {
+		// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's
+		// do. A provider's reserve policy that finds no server that works fails the start.
+		return startFailover(command.Request.Failover)
+	})
+	defer stopPath()
+	if !working {
 		return 1
 	}
 	// With a per-app gate the connections opened before the tunnel that the mover leaves outside it
@@ -1215,15 +1229,6 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		linuxFlushResolved()
 	}
 	log.Record(&log.GeneralMessage{Severity: log.Severity_Info, Content: linuxDNSLine(dns)})
-	// Marked sockets follow the kernel's physical route without re-binding, but pooled
-	// connections must learn that it moved, was lost meanwhile, or that the system slept, and
-	// verify themselves.
-	// A link that comes or goes changes routes; while a subscription is down the links are read every second.
-	var routeChanges atomic.Uint64
-	physical := func() [2]linuxRoute { return linuxPhysicalPath(network.Mark) }
-	path, stopPath := startPathObserver(pathSource[[2]linuxRoute]{read: physical, scope: linuxPathScope,
-		subscriptions: linuxPathSubscriptions(func() { routeChanges.Add(1) }), suspended: linuxSuspended}, defaultPathTiming, internet.SocketPathChanged)
-	defer stopPath()
 	var linksSeen uint64
 	var linksRead time.Time
 	var linksUnread bool

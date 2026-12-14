@@ -19,6 +19,7 @@ import (
 
 	"github.com/xtls/libxray/xray"
 	xerrors "github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 func TestNativeFailureRetainsTypedProbeDiagnostics(t *testing.T) {
@@ -820,6 +821,73 @@ func TestProxyCoreHearsAPathChangeUntilItStops(t *testing.T) {
 	}
 	if !stopped.Load() {
 		t.Fatal("the path observer outlived the core")
+	}
+}
+
+// The live proxy core hears a network change while its start still waits, as a reserve policy's
+// start waits for its first verdict: the verdict of the path before counts for nothing.
+func TestProxyCoreHearsAPathChangeDuringItsStart(t *testing.T) {
+	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
+	previous := proxyPathWatch
+	proxyPathWatch = func(moved func()) func() {
+		return observePath(pathSource[testRoute]{read: path.read, subscriptions: []pathSubscribe{path.subscription}}, testPathTiming, moved)
+	}
+	defer func() { proxyPathWatch = previous }()
+	input, parent := io.Pipe()
+	output, child := io.Pipe()
+	defer input.Close()
+	defer parent.Close()
+	defer output.Close()
+	defer child.Close()
+	done := make(chan int, 1)
+	go func() {
+		done <- serve(input, child, func(string) response {
+			// The start waits for a verdict while the network changes.
+			before := internet.PathGeneration()
+			for deadline := time.Now().Add(3 * time.Second); !path.subscribed(); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					return response{text: `{"success":false,"error":"unwatched"}`}
+				}
+			}
+			path.set(testRoute{2, "192.0.2.254", "192.0.2.10"})
+			path.event(false)
+			for deadline := time.Now().Add(3 * time.Second); internet.PathGeneration() == before; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					return response{text: `{"success":false,"error":"unheard"}`}
+				}
+			}
+			return response{text: `{"success":true}`, run: true}
+		}, func() error { return nil }, func() bool { return true }, nil)
+	}()
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"runXrayFromJson","payload":{}}`+"\n")
+	if line, err := bufio.NewReader(output).ReadString('\n'); err != nil || line != "{\"success\":true}\n" {
+		t.Fatal("the start did not hear the network change", line, err)
+	}
+	_ = parent.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the core survived its owner")
+	}
+}
+
+// A tunnel's path observer runs before the selector starts, and is handed back to stop either way.
+func TestObserveThenStartObservesFirst(t *testing.T) {
+	for _, works := range []bool{true, false} {
+		var observing, stopped bool
+		observed, stop, started := observeThenStart(func() (int, func()) {
+			observing = true
+			return 7, func() { stopped = true }
+		}, func() bool {
+			if !observing {
+				t.Error("the selector started before the path observer")
+			}
+			return works
+		})
+		stop()
+		if observed != 7 || started != works || !stopped {
+			t.Fatalf("observed %d, started %v, stopped %v", observed, started, stopped)
+		}
 	}
 }
 

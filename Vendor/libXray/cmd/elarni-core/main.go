@@ -252,6 +252,12 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	case <-closed:
 		return 0
 	}
+	// Elarni: the live proxy core hears network changes itself, from before its start until it stops
+	// (with the VPN, its helper does): a reserve policy's start waits in the request for a first
+	// verdict, which a change meanwhile must void (xray/failover.go).
+	if proxyPathWatch != nil && request.Method == string(libxray.LibXrayMethodRunXrayFromJson) {
+		defer proxyPathWatch(internet.SocketPathChanged)()
+	}
 	results := make(chan response, 1)
 	go func() { results <- invoke(raw) }()
 	var result response
@@ -279,9 +285,8 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	if !result.run {
 		return 0
 	}
-	// Elarni: the live proxy core hears network changes itself, until it stops (with the VPN, its
-	// helper does). The app hears each path generation, first the one it starts on, so a check
-	// measured on an older path counts for nothing.
+	// The app hears each path generation of the live proxy core, first the one it is on now, so a
+	// check measured on an older path counts for nothing.
 	var pathChanged chan struct{}
 	if proxyPathWatch != nil {
 		pathChanged = make(chan struct{}, 1)
@@ -292,7 +297,6 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			default:
 			}
 		})()
-		defer proxyPathWatch(internet.SocketPathChanged)()
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
