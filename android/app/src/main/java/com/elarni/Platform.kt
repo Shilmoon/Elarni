@@ -670,7 +670,7 @@ class ElarniTileService : TileService() {
         registerLockReceiver()
         watch = app.repository.scope.launch {
             app.repository.awaitReady()
-            val inputs = app.repository.state.map { TileInput(it.connection, it.trafficState, Catalog(it.catalog).selectedName) }
+            val inputs = app.repository.state.map { TileInput(it.connection, it.trafficState, it.currentServerName, it.retryingGroup) }
             tileDisplayFlow(inputs, lockedFlow).collect { display ->
                 qsTile?.let {
                     it.state = if (display.active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
@@ -711,7 +711,7 @@ class ElarniTileService : TileService() {
             // A tap can start a cold process before the catalog has loaded.
             repository.awaitReady()
             val state = repository.state.value
-            if (state.connection in activeStates) { repository.requestStop(); return@launch }
+            if (state.controlConnection in activeStates) { repository.requestStop(); return@launch }
             // System VPN needs VPN consent; Local-Proxy mode connects in-place without VPN consent.
             if (connectsWithoutApp(this@ElarniTileService, Catalog(state.catalog))) {
                 runConnectReporting({ repository.requestConnect() }, repository::report)
@@ -725,7 +725,7 @@ class ElarniTileService : TileService() {
             }
         }
     }
-    internal data class TileInput(val connection: String, val liveness: String?, val server: String?)
+    internal data class TileInput(val connection: String, val liveness: String?, val server: String?, val retryingGroup: Boolean = false)
     internal data class TileDisplay(val active: Boolean, val label: String, val connection: String, val liveness: String?)
     companion object {
         internal const val GENERIC_LABEL = "Elarni"
@@ -735,7 +735,7 @@ class ElarniTileService : TileService() {
             if (running && !locked && !server.isNullOrEmpty()) server else GENERIC_LABEL
         internal fun tileDisplayFlow(states: Flow<TileInput>, locked: Flow<Boolean>): Flow<TileDisplay> =
             combine(states.distinctUntilChanged(), locked.distinctUntilChanged()) { input, isLocked ->
-                val running = input.connection in activeStates
+                val running = input.retryingGroup || input.connection in activeStates
                 TileDisplay(
                     active = running,
                     label = tileLabel(running = running, locked = isLocked, server = input.server),

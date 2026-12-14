@@ -80,6 +80,7 @@ data class AppState(
     val noTrafficSince: Long? = null,
     /** The server a provider group's running core uses while it is not the selected one ([Engine.activeNode]). */
     val activeNode: String? = null,
+    val retryingGroup: Boolean = false,
     /** Two transfer checks in a row stalled: small probes pass, but the server's network cuts transfers off. */
     val stalled: Boolean = false,
     /** The speed while connected, from the last two readings of the counters; null before the second. */
@@ -93,6 +94,11 @@ data class AppState(
 ) {
     /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]. */
     val trafficState get() = if (liveness != "noTraffic" && stalled) "stalled" else liveness
+    /** An exhausted selector still holds the session. Toggles must stop it while the displayed verdict stays failed. */
+    val controlConnection get() = if (retryingGroup) "connecting" else connection
+    val currentServerName get() = Catalog(catalog).let { source ->
+        activeNode?.let { source.nodeOrNull(it)?.string("name") } ?: source.selectedName
+    }
     /** A subscription update is running, between its commands too. */
     val refreshing get() = updates > 0
     val busy get() = working || refreshing
@@ -337,7 +343,9 @@ class Repository(private val app: ElarniApplication) {
             connection: String,
             trafficState: String?,
             privateDnsHost: String?,
-        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost).joinToString("\u0000")
+            activeNode: String? = null,
+            retryingGroup: Boolean = false,
+        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost, activeNode, retryingGroup).joinToString("\u0000")
 
         /** Runs a routing profile's managed domain list refresh (when [hasManaged] and not yet completed) followed by geofile
          *  refresh. Returns a [RoutingRefreshPause] if either step requires approval so resuming continues cleanly. */
@@ -532,7 +540,7 @@ class Repository(private val app: ElarniApplication) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
         // catalog, recompose the UI or repost the tile and notification.
         val signature = publishSignature(loading, edits, approval?.warning, automation.status, automation.whitelist,
-            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost)
+            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost, mutable.value.activeNode, mutable.value.retryingGroup)
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
@@ -568,7 +576,8 @@ class Repository(private val app: ElarniApplication) {
             mutable.update {
                 val base = if (keepsUnresolvedNotice(value)) it else clearedPerAppTargetUnresolved(it)
                 base.copy(connection = value, liveness = base.liveness.takeIf { kept }, noTrafficSince = base.noTrafficSince.takeIf { kept }, rate = base.rate.takeIf { kept },
-                    stalled = base.stalled && kept, activeNode = base.activeNode.takeIf { value == "connected" || value == "failed" })
+                    stalled = base.stalled && kept, activeNode = engine.activeNode.takeIf { engine.running && (value == "connected" || value == "failed") },
+                    retryingGroup = value == "failed" && engine.running && engine.providerSelector)
             }
         }
         publish()

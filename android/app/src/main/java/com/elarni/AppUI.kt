@@ -759,7 +759,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 
 // Compact, so the server list starts on the first screen; Troubleshooting and recovery live in Settings.
 @Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, freshness: @Composable () -> Unit = {}) {
-    val active = state.connection in listOf("connected", "connecting", "paused", "disconnecting")
+    val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     val selected = catalog.nodes.firstOrNull { it.string("id") == catalog.selected }
     Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         freshness()
@@ -1785,7 +1785,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
 
 @Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "") {
     var confirm by rememberSaveable { mutableStateOf(false) }
-    ActionTile(tr(R.string.reset_connection), "reset", summary, enabled = resetConnectionAllowed(state.connection, state.busy), destructive = true) { confirm = true }
+    ActionTile(tr(R.string.reset_connection), "reset", summary, enabled = resetConnectionAllowed(state.controlConnection, state.busy), destructive = true) { confirm = true }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(tr(R.string.reset_connection_2)) },
         text = { Text(tr(R.string.automatic_recovery_will_stop_your_saved)) },
         confirmButton = { TextButton({ confirm = false; activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } },
@@ -1794,7 +1794,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
 }
 
 @Composable private fun BackupSupportScreen(state: AppState, activity: MainActivity, navigate: (String, String) -> Unit) {
-    val active = state.connection in listOf("connected", "connecting", "paused", "disconnecting")
+    val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     SettingsColumn {
         SettingsGroup(tr(R.string.encrypted_backup), tr(R.string.backups_contain_subscriptions_servers_and_routing)) {
             SettingsTile(tr(R.string.create_encrypted_backup), enabled = !state.busy) { navigate("backup", "") }

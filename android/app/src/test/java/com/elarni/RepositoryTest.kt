@@ -548,6 +548,17 @@ class RepositoryTest {
         assertNull("Only the core's own states", Repository.coreConnection("connecting", selects = false))
     }
 
+    @Test fun anExhaustedLiveGroupCanStillBeStoppedWithoutMaskingFailure() {
+        val failed = AppState(catalog = JSONObject(), connection = "failed")
+        val retrying = failed.copy(retryingGroup = true)
+        assertEquals("failed", retrying.connection)
+        assertEquals(ACTION_DISCONNECT, resolveControlAction(ACTION_TOGGLE, retrying.controlConnection))
+        assertEquals(ViewLinkAction.DISCONNECT, classifyViewLink("elarni://toggle", retrying.controlConnection))
+        assertFalse(resetConnectionAllowed(retrying.controlConnection, busy = false))
+        assertEquals(ACTION_CONNECT, resolveControlAction(ACTION_TOGGLE, failed.controlConnection))
+        assertTrue(resetConnectionAllowed(failed.controlConnection, busy = false))
+    }
+
     // The group's liveness asks the app's built-in pages: a page the user saved with recovery off is not one of them.
     @Test fun aProviderGroupChecksOnlyTheBuiltInPages() {
         val own = obj("id" to "own", "url" to "https://own.example/")
