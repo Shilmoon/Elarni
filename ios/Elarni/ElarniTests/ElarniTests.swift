@@ -4681,6 +4681,31 @@ final class ElarniTests: XCTestCase {
     for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
   }
 
+  // Home's button and a pull share one pass over the subscriptions: a second one while it runs starts nothing.
+  func testRefreshAllRunsOnePassAtATime() async throws {
+    let feed = try await serveFeed()
+    defer { feed.stop() }
+    let model = IOSAppModel()
+    await model.start()
+    let existing = Set(model.subscriptions.map(\.id))
+    defer { model.approval = nil }
+    try await model.importInput("http://127.0.0.1:\(feed.port)/flaky")
+    for _ in 0..<2 {
+      guard let warning = model.approval else { break }
+      try await model.refresh(warning.subscriptionID, challenge: warning.challenge)
+    }
+    model.reload()
+    XCTAssertTrue(model.subscriptions.contains { !existing.contains($0.id) && !$0.local })
+    let first = Task { await model.refreshAll() }
+    while !model.refreshingAll { await Task.yield() }
+    await model.refreshAll()
+    XCTAssertTrue(model.refreshingAll, "a second pass ran to its end while the first was running")
+    await first.value
+    XCTAssertFalse(model.refreshingAll)
+    model.reload()
+    for source in model.subscriptions where !existing.contains(source.id) { try await model.delete(source) }
+  }
+
   // A failed refresh names its provider and the cause, so provider outages are not reported as app bugs.
   func testFailedRefreshNamesTheProvider() async throws {
     let feed = try await serveFeed()

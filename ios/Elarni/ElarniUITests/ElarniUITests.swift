@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import Network
 
 final class ElarniUITests: XCTestCase {
   @MainActor
@@ -165,6 +166,43 @@ final class ElarniUITests: XCTestCase {
     importClipboard(app, text: "socks://127.0.0.1:1080#Recovered")
     XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 10))
     XCTAssertEqual(app.buttons["selectedServer"].label, "Recovered")
+  }
+
+  // Home's toolbar refreshes every subscription with a link, beside Import; the user's own servers have none to refresh.
+  @MainActor
+  func testHomeToolbarRefreshesEverySubscription() throws {
+    let feed = try FeedFixture(body: "socks://127.0.0.1:1080#Feed%20First\n")
+    defer { feed.stop() }
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    importClipboard(app, text: "socks://127.0.0.1:1081#Own%20server")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 10))
+    let refresh = app.buttons["refreshAllSubscriptions"]
+    XCTAssertFalse(refresh.exists, "a list of the user's own servers offers a refresh")
+    importClipboard(app, text: "http://127.0.0.1:\(feed.port)/feed")
+    let approval = app.alerts["Subscription approval"]
+    while approval.waitForExistence(timeout: 5) {
+      approval.buttons["Continue"].tap()
+      XCTAssertTrue(approval.waitForNonExistence(timeout: 5))
+    }
+    XCTAssertTrue(app.buttons["server.Feed First"].waitForExistence(timeout: 10))
+    XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+    XCTAssertEqual(refresh.label, "Refresh all subscriptions")
+    XCTAssertLessThan(refresh.frame.maxX, app.buttons["import"].frame.minX)
+    // The import's own work ends before the button takes a tap.
+    wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: refresh)], timeout: 10)
+    let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "home-refresh-all"; shot.lifetime = .keepAlways; add(shot)
+    let downloads = feed.requests
+    feed.body = "socks://127.0.0.1:1080#Feed%20First\nsocks://127.0.0.1:1082#Feed%20Second\n"
+    refresh.tap()
+    // The list is lazy and the new server is last, below the screen.
+    let second = app.buttons["server.Feed Second"]
+    let deadline = Date().addingTimeInterval(15)
+    while !second.exists && Date() < deadline { app.swipeUp() }
+    XCTAssertTrue(second.exists, "the button did not refresh the subscription (downloads \(feed.requests - downloads))")
+    XCTAssertEqual(feed.requests, downloads + 1)
+    XCTAssertFalse(approval.exists, "an approved subscription asked again")
   }
 
   // A pasted or file import that left servers out says so on its own page, as a subscription does.
@@ -1471,4 +1509,44 @@ func darkestPixel(in frame: CGRect, of image: UIImage) -> [Int] {
     if pixel.reduce(0, +) < best.reduce(0, +) { best = pixel }
   }
   return best
+}
+
+/// A subscription feed on loopback for the app under test; its body can change between downloads.
+final class FeedFixture: @unchecked Sendable {
+  private let listener: NWListener
+  private let queue = DispatchQueue(label: "ui-feed-fixture")
+  private let lock = NSLock()
+  private var current: String
+  private var served = 0
+  var body: String {
+    get { lock.withLock { current } }
+    set { lock.withLock { current = newValue } }
+  }
+  var requests: Int { lock.withLock { served } }
+  var port: UInt16 { listener.port?.rawValue ?? 0 }
+
+  init(body: String) throws {
+    current = body
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    listener = try NWListener(using: parameters)
+    listener.newConnectionHandler = { [self] peer in
+      peer.start(queue: queue)
+      peer.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, _, _ in
+        guard data != nil else { peer.cancel(); return }
+        let payload = lock.withLock { served += 1; return Data(current.utf8) }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: \(payload.count)\r\n\r\n"
+        peer.send(content: Data(head.utf8) + payload, completion: .contentProcessed { _ in peer.cancel() })
+      }
+    }
+    let ready = DispatchSemaphore(value: 0)
+    listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+    listener.start(queue: queue)
+    guard ready.wait(timeout: .now() + 5) == .success else {
+      listener.cancel()
+      throw NSError(domain: "FeedFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "the feed did not start listening"])
+    }
+  }
+
+  func stop() { listener.cancel() }
 }

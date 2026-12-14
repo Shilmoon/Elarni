@@ -846,6 +846,7 @@
     <string name="updating_subscriptions">Updating subscriptions…</string>
     <string name="pull_down_to_update">Pull down to update</string>
     <string name="update_subscriptions">Update subscriptions</string>
+    <string name="refresh_all_subscriptions">Refresh all subscriptions</string>
     <plurals name="updated_minutes_ago">
         <item quantity="one">Updated %d min ago</item>
         <item quantity="other">Updated %d min ago</item>

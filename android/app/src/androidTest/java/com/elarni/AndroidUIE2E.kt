@@ -2066,6 +2066,39 @@ class AndroidUIE2E {
             }
         }
     }
+    // Home's top bar has a button for every subscription with a link, beside Import, as on the iPhone; a list of
+    // the user's own servers has nothing to refresh.
+    @Test fun homeTopBarButtonRefreshesEverySubscription() {
+        val button = hasTestTag("refresh-all-subscriptions")
+        call("import", obj("text" to "socks://127.0.0.1:18103#Own%20server"))
+        ui.onNode(hasText("Home") and hasClickAction()).performClick()
+        ui.waitForIdle()
+        ui.onNode(button).assertDoesNotExist()
+        HTTPFixture().use { first -> HTTPFixture().use { second ->
+            first.body = "socks://127.0.0.1:18100#Germany%20Demo"
+            second.body = "socks://127.0.0.1:18101#Sweden%20Demo"
+            for (feed in listOf(first, second)) call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
+            ui.waitUntil(5000) { ui.onAllNodes(button).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNode(button).assert(hasContentDescription("Refresh all subscriptions")).assertIsEnabled()
+            capture("home-refresh-all")
+            first.body += "\nsocks://127.0.0.1:18102#Germany%20Tapped"
+            second.body += "\nsocks://127.0.0.1:18104#Sweden%20Tapped"
+            // A held download keeps the update up while the test looks at the button.
+            first.stall = 2000
+            ui.onNode(button).performClick()
+            ui.waitUntil(5000) { ui.onAllNodes(button and isNotEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            ui.waitUntil(15_000) { snapshot().nodes.map { it.string("name") }.containsAll(listOf("Germany Tapped", "Sweden Tapped")) }
+            ui.waitUntil(5000) { !repo.state.value.busy }
+            ui.onNode(button).assertIsEnabled()
+            // Two presses in one frame, before the button turns off, start one pass: one download per subscription.
+            val ids = snapshot().sources.filter { it.has("url") }.map { it.string("id") }
+            val before = first.requests.get() to second.requests.get()
+            first.stall = 1000
+            ui.runOnUiThread { repeat(2) { ui.activity.refreshAll(ids) } }
+            ui.waitUntil(15_000) { !repo.state.value.busy }
+            assertEquals(before.first + 1 to before.second + 1, first.requests.get() to second.requests.get())
+        } }
+    }
     // A strip with Cancel used to come up at the bottom over the last servers, once for each subscription, while the
     // spinner at the top showed the same update. The update line at the top of Home and Subscriptions carries the
     // progress and the Cancel, Cancel ends the whole update, and a page without the line keeps the strip.

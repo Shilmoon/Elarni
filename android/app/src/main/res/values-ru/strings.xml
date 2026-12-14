@@ -886,6 +886,7 @@
     <string name="updating_subscriptions">Обновляем подписки…</string>
     <string name="pull_down_to_update">Потяните вниз, чтобы обновить</string>
     <string name="update_subscriptions">Обновить подписки</string>
+    <string name="refresh_all_subscriptions">Обновить все подписки</string>
     <plurals name="updated_minutes_ago">
         <item quantity="one">Обновлено %d мин назад</item>
         <item quantity="few">Обновлено %d мин назад</item>

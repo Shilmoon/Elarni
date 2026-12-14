@@ -1415,6 +1415,77 @@ void main() {
   );
 
   testWidgets(
+    'Home refreshes all subscriptions from the Servers header, one at a time',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final control = GatedRefreshControl()..snapshot = countryFixture();
+      await tester.pumpWidget(ElarniApp(tunnelControl: control));
+      await tester.pumpAndSettle();
+      // Home is the first page.
+      final button = find.byKey(const Key('home-refresh-all-subscriptions'));
+      expect(button, findsOneWidget);
+      expect(find.byTooltip('Refresh all subscriptions'), findsOneWidget);
+      // It sits beside the sort and location menus, in their color (the sort
+      // menu needs the desktop preferences, which a test has none of).
+      Color? iconColor(Finder control) => tester
+          .widget<RichText>(
+            find.descendant(of: control, matching: find.byType(RichText)),
+          )
+          .text
+          .style
+          ?.color;
+      final menuColor = iconColor(find.byKey(const Key('server-location')));
+      expect(menuColor, isNotNull);
+      expect(iconColor(button), menuColor);
+      await tester.tap(button);
+      await tester.pump();
+      expect(control.gates, hasLength(1));
+      expect(tester.widget<IconButton>(button).onPressed, isNull);
+      // Turned off, it dims as the other icon buttons do, once the color
+      // change has played.
+      await tester.pump(kThemeChangeDuration);
+      final scheme = Theme.of(tester.element(button)).colorScheme;
+      expect(iconColor(button), scheme.onSurface.withValues(alpha: 0.38));
+      control.gates.single.complete();
+      await tester.pump();
+      await tester.pump();
+      // Pressed again between two subscriptions: no second pass starts.
+      await tester.tap(button, warnIfMissed: false);
+      await tester.pump();
+      expect(control.refreshes, ['daily']);
+      expect(control.gates, hasLength(2));
+      expect(tester.widget<IconButton>(button).onPressed, isNull);
+      control.gates.last.complete();
+      await tester.pumpAndSettle();
+      expect(control.refreshes, ['daily', 'travel']);
+      expect(tester.widget<IconButton>(button).onPressed, isNotNull);
+      await tester.pumpWidget(const SizedBox());
+
+      // Subscriptions without a link have nothing to refresh.
+      final local = NoticeControl()
+        ..snapshot = SubscriptionSnapshot(
+          selectedNodeId: 'de',
+          subscriptions: [
+            SubscriptionGroup(
+              id: 'local',
+              name: 'My servers',
+              status: 'ready',
+              isLocal: true,
+              nodes: [server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true)],
+            ),
+          ],
+        );
+      await tester.pumpWidget(ElarniApp(tunnelControl: local));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('server-location')), findsOneWidget);
+      expect(button, findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
     'a chosen location narrows Home until it is removed or its servers are gone',
     (tester) async {
       // Tall enough to build every open group at once.
