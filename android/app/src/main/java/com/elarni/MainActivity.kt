@@ -270,12 +270,14 @@ class MainActivity : ComponentActivity() {
                     done(result)
                 }
             }
-            catch (_: Exception) {
+            catch (error: Exception) {
                 // Keep continuation flags only while an approval warning remains active.
                 withContext(Dispatchers.Main) {
                     if (command !in listOf("approveSource", "approveResource") || repository.state.value.approval == null) {
                         interaction.reviewingEditor = false; interaction.leaveAfterSave = null; interaction.importing = false
                     }
+                    // A subscription the import added whose first download failed opens with its error, Refresh and Download options.
+                    (error as? AppFailure)?.source?.let { interaction.leave = "open source $it" }
                     failed()
                 }
             }

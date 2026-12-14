@@ -1537,7 +1537,12 @@ final class DesktopCatalog {
   }
 
   String addSource(String url) {
-    if (safeURL(url) == null) throw desktopError('invalid_url');
+    // The feed download refuses a port outside 1-65535: such a link is never
+    // kept to retry.
+    if (safeURL(url) == null ||
+        Uri.parse(url).port < 1 ||
+        Uri.parse(url).port > 65535)
+      throw desktopError('invalid_url');
     final normalized = Uri.parse(url);
     final duplicate = sources
         .where(

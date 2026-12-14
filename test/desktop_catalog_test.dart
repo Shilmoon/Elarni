@@ -2323,6 +2323,32 @@ void main() {
     },
   );
 
+  test('a subscription link with a port the download refuses adds nothing', () {
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => throw StateError(method),
+      (operation, payload) => throw StateError(operation),
+    );
+    for (final bad in [
+      'https://provider.example:0/feed',
+      'https://provider.example:65536/feed',
+    ]) {
+      expect(
+        () => catalog.addSource(bad),
+        throwsA(
+          isA<PlatformException>().having(
+            (error) => error.code,
+            'code',
+            'invalid_url',
+          ),
+        ),
+        reason: bad,
+      );
+    }
+    expect(catalog.sources, isEmpty);
+    expect(catalog.addSource('https://provider.example:8443/feed'), isNotEmpty);
+  });
+
   // D-9c: a provider's support, account or banner page may route by
   // fragment; a feed link may not.
   test('display links may have a fragment, feed links may not', () {

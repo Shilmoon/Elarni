@@ -669,6 +669,70 @@ class AndroidE2E {
             assertEquals("Happ", applied(id))
         }
     }
+    // A new subscription whose first download fails stays with its link and the failure, so Download options and Refresh reach
+    // it; nothing the download or its review brought stays. Re-entering the link or Refresh updates that one record. A rejected,
+    // expired or cancelled import stores nothing, and the selection stays throughout.
+    @Test fun e_failedFirstDownloadKeepsTheSubscriptionToRetry() {
+        HTTPFixture().use { feed ->
+            call("import", obj("text" to link("Kept selection", 18090)))
+            val selected = snapshot().selected
+            fun remote() = snapshot().sources.filter { it.has("url") }
+            feed.status = 503
+            // Rejected, then too late to approve: nothing is stored.
+            val rejected = call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")
+            call("reject")
+            assertEquals("approval_expired", expectFailure { call("approveSource", obj("token" to rejected)) })
+            assertTrue(remote().isEmpty())
+            // Cancelled while the approved first download runs: nothing is stored either.
+            feed.stall = 10_000
+            val cancelled = call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")
+            val requests = feed.requests.get()
+            val approving = Executors.newSingleThreadExecutor().submit<String> {
+                try { call("approveSource", obj("token" to cancelled)); "completed" } catch (error: AppFailure) { error.code }
+            }
+            ui.waitUntil(10_000) { feed.requests.get() > requests }
+            repo.cancel()
+            assertEquals("cancelled", approving.get(15, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(remote().isEmpty())
+            feed.stall = 0
+            // Approved, the first download fails: the subscription stays with its link and the failure alone, and the failure names it.
+            val token = call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")
+            assertEquals("provider_error", expectFailure { call("approveSource", obj("token" to token)) })
+            val kept = remote().single(); val id = kept.getString("id")
+            assertEquals(listOf("failed", "provider_error", feed.url), listOf(kept.string("status"), kept.string("refreshError"), kept.string("url")))
+            assertTrue(kept.objects("nodes").isEmpty())
+            assertFalse(kept.has("approvedChain")); assertFalse(kept.has("riskCodes"))
+            assertEquals(id, repo.state.value.eventSource)
+            assertEquals(selected, snapshot().selected)
+            assertEquals(now() + 60, kept.getDouble("nextRefreshAt"), 30.0)
+            // Stored: a restart reads it.
+            assertEquals(feed.url, Catalog(EncryptedStore(ui.activity).load()!!.getJSONObject("committed")).source(id).string("url"))
+            // Its download options save, and a failed retry stays on the same record.
+            call("sourceOptions", obj("id" to id, "options" to obj("userAgent" to "Synthetic agent"), "fallbackHosts" to JSONArray()))
+            assertEquals("provider_error", expectFailure { approvingAll(call("refresh", obj("id" to id))) })
+            assertEquals(listOf(id), remote().map { it.string("id") })
+            assertEquals("Synthetic agent", snapshot().source(id).mapObject("fetchOptions").string("userAgent"))
+            // Refresh, then the same link entered again, update that one record.
+            feed.status = 200; feed.body = link("Provider one", 18081)
+            approvingAll(call("refresh", obj("id" to id)))
+            assertEquals(listOf("Provider one"), remote().single().objects("nodes").map { it.string("name") })
+            feed.body = link("Provider two", 18082)
+            approvingAll(call("import", obj("text" to " ${feed.url} ")))
+            assertEquals(listOf(id), remote().map { it.string("id") })
+            assertEquals(listOf("Provider two"), snapshot().source(id).objects("nodes").map { it.string("name") })
+            assertEquals(selected, snapshot().selected)
+            // A link whose name never resolves fails before any review, and stays the same way.
+            call("deleteSource", obj("id" to id))
+            assertEquals("dns_failed", expectFailure { call("import", obj("text" to "https://first-download.invalid/feed")) })
+            val unresolved = remote().single()
+            assertEquals(listOf("failed", "dns_failed"), listOf(unresolved.string("status"), unresolved.string("refreshError")))
+            assertEquals(unresolved.string("id"), repo.state.value.eventSource)
+            // Text that is no subscription link adds nothing.
+            val before = snapshot().sources.map { it.string("id") }
+            expectFailure { call("import", obj("text" to "https:// first-download.invalid/feed")) }
+            assertEquals(before, snapshot().sources.map { it.string("id") })
+        }
+    }
     @Test fun e_scheduledRefreshThatCannotApplyBacksOff() {
         HTTPFixture().use { feed ->
             feed.body = link("Provider one")
