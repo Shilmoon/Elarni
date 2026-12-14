@@ -222,10 +222,15 @@ func (s *windowsSystemDNS) replaceLocked(facts windowsDNSFacts) {
 
 // stillRead fails unless the facts read now are those this resolver was registered for. It is asked
 // before each plaintext socket: a question opens more than one (the next server, TCP for an answer
-// cut short), and none goes out once encryption was turned on or P became another network. The
-// resolver itself is replaced by the next question.
+// cut short), and none goes out once encryption was turned on or P became another network. A change
+// replaces the resolver here and now, which ends what the replaced one still asks: an answer an
+// earlier socket would yet bring is not given.
 func (c *windowsDNSConfig) stillRead() error {
-	if c.owner.read().signature() != c.signature {
+	s := c.owner
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refreshLocked(0)
+	if s.stopped || s.current != c {
 		return errSystemDNSChanged
 	}
 	return nil

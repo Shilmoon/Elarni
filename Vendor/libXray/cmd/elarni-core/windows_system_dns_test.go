@@ -173,6 +173,7 @@ func (w *fakeWindowsDNS) systemDNS() *windowsSystemDNS {
 			w.opened++
 			w.serverIndex = index
 			w.mu.Unlock()
+			var closed atomic.Bool
 			return exchangeFunc(func(_ context.Context, query []byte) ([]byte, error) {
 					// Each socket is prepared by the control, which asks check first.
 					if err := check(); err != nil {
@@ -182,13 +183,18 @@ func (w *fakeWindowsDNS) systemDNS() *windowsSystemDNS {
 					w.serverAsked.Add(1)
 					if w.betweenSocket != nil {
 						w.betweenSocket()
-						if err := check(); err != nil {
-							return nil, err
+						if check() == nil {
+							w.sockets.Add(1)
 						}
-						w.sockets.Add(1)
+						// The first socket's answer comes late, after the second was refused: as
+						// the real resolver, only one closed meanwhile no longer gives it.
+						if closed.Load() {
+							return nil, errors.New("the resolver was closed")
+						}
 					}
 					return answerFor(query, [4]byte{198, 51, 100, 11}), nil
 				}), func() {
+					closed.Store(true)
 					w.mu.Lock()
 					w.closed++
 					w.mu.Unlock()
@@ -417,7 +423,8 @@ func TestWindowsSystemDNSFollowsChangedSettings(t *testing.T) {
 // One question for the servers may open more than one socket: the next server when the first is
 // silent, TCP for an answer cut short. Each is opened only while the settings read then are those
 // the resolver was registered for: encryption turned on, or P's index now naming another adapter,
-// after the first socket sends nothing more in plaintext.
+// after the first socket sends nothing more in plaintext. The refused socket replaces the resolver
+// at once, so the first socket's answer, coming late, is not given either.
 func TestWindowsSystemDNSReadsTheSettingsBeforeEachPlaintextSocket(t *testing.T) {
 	for name, change := range map[string]func(*windowsDNSFacts){
 		"encryption turned on":            func(f *windowsDNSFacts) { f.encryptedServers = []netip.Addr{lanServer} },
@@ -428,11 +435,14 @@ func TestWindowsSystemDNSReadsTheSettingsBeforeEachPlaintextSocket(t *testing.T)
 		stop := w.systemDNS().start()
 		first := w.current(t)
 		w.betweenSocket = func() { w.set(change, 0) }
-		if _, err := exchangeWindows(t, first, "nas.home.arpa."); !errors.Is(err, errSystemDNSChanged) {
-			t.Errorf("%s: the question went on with %v", name, err)
+		if reply, err := exchangeWindows(t, first, "nas.home.arpa."); err == nil {
+			t.Errorf("%s: the question was answered after the change: %v", name, reply)
 		}
 		if got := w.sockets.Load(); got != 1 {
 			t.Errorf("%s: %d sockets opened, want only the one before the change", name, got)
+		}
+		if w.current(t) == first || w.closed != 1 {
+			t.Errorf("%s: the refused socket left the resolver in place (server resolvers closed: %d)", name, w.closed)
 		}
 		stop()
 	}
