@@ -673,7 +673,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                     .testTag("routing-add-list:${item.rule}").heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f)) {
-                        Text(name, color = if (group == null) scheme.onSurface else scheme.onSurface.copy(alpha = 0.38f))
+                        Text(name, color = if (group == null) scheme.onSurface else scheme.onSurface.copy(alpha = Palette.DISABLED_OPACITY))
                         Text(listOfNotNull(item.rule.takeIf { name.lowercase() != item.code }, size, group?.let { tr(R.string.in_group, actionName(it)) }).joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
                     }
@@ -824,10 +824,10 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                         Text(if (url.isEmpty()) tr(R.string.routing_downloaded_list) else listName(url), Modifier.weight(1f),
                             style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         IconButton({ update(draft.shiftSource(index, -1)) }, Modifier.testTag("routing-source-up:$index"), enabled = canUp) {
-                            RouteIcon("collapse", tr(R.string.move_group_up), scheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else 0.38f), 18.dp)
+                            RouteIcon("collapse", tr(R.string.move_group_up), scheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else Palette.DISABLED_OPACITY), 18.dp)
                         }
                         IconButton({ update(draft.shiftSource(index, 1)) }, Modifier.testTag("routing-source-down:$index"), enabled = canDown) {
-                            RouteIcon("expand", tr(R.string.move_group_down), scheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else 0.38f), 18.dp)
+                            RouteIcon("expand", tr(R.string.move_group_down), scheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else Palette.DISABLED_OPACITY), 18.dp)
                         }
                         IconButton({ update(draft.sources(sources.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-source-remove:$index"), enabled = !busy) {
                             RouteIcon("close", tr(R.string.remove_list), scheme.onSurfaceVariant, 18.dp)

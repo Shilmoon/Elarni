@@ -38,7 +38,7 @@ Future<void> _mount(WidgetTester tester, FakeTunnelControl control) async {
 }
 
 ThemeData _lightTheme() =>
-    elarniTheme(brightness: Brightness.light, accent: Colors.blue, windows: true);
+    elarniTheme(brightness: Brightness.light, accent: ElarniPalette.accents['blue']!, windows: true);
 
 void main() {
   testWidgets(

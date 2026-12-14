@@ -150,35 +150,24 @@ import kotlinx.coroutines.withContext
 
 internal data class AccentColors(val tint: Color, val fill: Color)
 
-internal fun accentColors(name: String, dark: Boolean): AccentColors = if (dark) when (name) {
-    "evergreen" -> AccentColors(Color(0xFF7FDCB2), Color(0xFF2F7A5E))
-    "teal" -> AccentColors(Color(0xFF5FD6C6), Color(0xFF00796B))
-    "purple" -> AccentColors(Color(0xFFA79CFF), Color(0xFF5546E8))
-    "orange" -> AccentColors(Color(0xFFF0A94A), Color(0xFFA65F00))
-    else -> AccentColors(Color(0xFF6FB0FF), Color(0xFF006EF0))
-} else when (name) {
-    "evergreen" -> AccentColors(Color(0xFF284D42), Color(0xFF284D42))
-    "teal" -> AccentColors(Color(0xFF006B60), Color(0xFF006B60))
-    "purple" -> AccentColors(Color(0xFF65429E), Color(0xFF65429E))
-    "orange" -> AccentColors(Color(0xFF944600), Color(0xFF944600))
-    else -> AccentColors(Color(0xFF205BB5), Color(0xFF205BB5))
+// design/palette.json; an unknown name gets blue, the last accent.
+private fun paletteAccent(name: String) = Palette.accents[name] ?: Palette.accents.values.last()
+
+internal fun accentColors(name: String, dark: Boolean): AccentColors = paletteAccent(name).let {
+    if (dark) AccentColors(it.darkTint, it.darkFill) else AccentColors(it.light, it.light)
 }
 
-// The accent on the light theme's dark bars (snackbar, routing changes). It keeps the values the light theme had
-// before the dark accents were retuned, so the light theme looks as it did.
-internal fun lightInversePrimary(name: String): Color = when (name) {
-    "evergreen" -> Color(0xFF89A69A)
-    "teal" -> Color(0xFF68DBCB)
-    "purple" -> Color(0xFFD2BCFF)
-    "orange" -> Color(0xFFFFB685)
-    else -> Color(0xFFA8C7FF)
-}
+// The accent on the light theme's dark bars (snackbar, routing changes).
+internal fun lightInversePrimary(name: String): Color = paletteAccent(name).inverse
 
-internal val LocalAccentFill = staticCompositionLocalOf { Color(0xFF284D42) }
+internal val LocalAccentFill = staticCompositionLocalOf { paletteAccent("evergreen").light }
 internal val LocalDarkTheme = staticCompositionLocalOf { false }
 
-@Composable internal fun accentButtonColors() = ButtonDefaults.buttonColors(containerColor = LocalAccentFill.current, contentColor = Color.White)
-@Composable internal fun accentSwitchColors() = SwitchDefaults.colors(checkedTrackColor = LocalAccentFill.current, checkedThumbColor = Color.White)
+/** The palette color for the app's theme, which can differ from the system's. */
+internal val PaletteColor.current: Color @Composable @ReadOnlyComposable get() = of(LocalDarkTheme.current)
+
+@Composable internal fun accentButtonColors() = ButtonDefaults.buttonColors(containerColor = LocalAccentFill.current, contentColor = Palette.onAccent.current)
+@Composable internal fun accentSwitchColors() = SwitchDefaults.colors(checkedTrackColor = LocalAccentFill.current, checkedThumbColor = Palette.onAccent.current)
 
 @Composable internal fun AppMenu(expanded: Boolean, onDismissRequest: () -> Unit, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     if (LocalDarkTheme.current) DropdownMenu(expanded, onDismissRequest, modifier, containerColor = MaterialTheme.colorScheme.surfaceBright, shadowElevation = 8.dp,
@@ -190,30 +179,27 @@ internal val LocalDarkTheme = staticCompositionLocalOf { false }
     val dark = when (settings.string("theme", "system")) { "dark" -> true; "light" -> false; else -> isSystemInDarkTheme() }
     val accentName = settings.string("accent", "evergreen")
     val (accent, fill) = accentColors(accentName, dark)
-    val surface = if (dark) Color(0xFF202124) else Color.White
-    val foreground = if (dark) Color(0xFFF3F4F7) else Color(0xFF111827)
+    val surface = Palette.page.of(dark)
+    val foreground = Palette.text.of(dark)
+    val onTint = Palette.onTint.of(dark)
     val container = lerp(surface, accent, if (dark) 0.23f else 0.14f)
     val scheme = (if (dark) darkColorScheme() else lightColorScheme()).copy(
-        primary = accent, onPrimary = if (dark) Color(0xFF10151D) else Color.White,
+        primary = accent, onPrimary = onTint,
         primaryContainer = container, onPrimaryContainer = foreground,
-        secondary = accent, onSecondary = if (dark) Color(0xFF10151D) else Color.White,
+        secondary = accent, onSecondary = onTint,
         secondaryContainer = container, onSecondaryContainer = foreground,
         tertiary = accent, tertiaryContainer = container, onTertiaryContainer = foreground,
         surface = surface, onSurface = foreground, background = surface, onBackground = foreground,
-        inverseSurface = if (dark) Color(0xFFE8EAF0) else Color(0xFF303238),
-        inverseOnSurface = if (dark) Color(0xFF111827) else Color(0xFFF3F4F7),
+        inverseSurface = Palette.inverse.of(dark), inverseOnSurface = Palette.onInverse.of(dark),
         inversePrimary = if (dark) accentColors(accentName, false).tint else lightInversePrimary(accentName),
-        surfaceDim = if (dark) Color(0xFF191A1D) else Color(0xFFE8EAF0),
-        surfaceBright = if (dark) Color(0xFF3B3E45) else Color.White,
-        surfaceContainerLowest = if (dark) Color(0xFF191A1D) else Color.White,
-        surfaceVariant = if (dark) Color(0xFF34373E) else Color(0xFFE8EAF0),
-        onSurfaceVariant = if (dark) Color(0xFFAEB3BF) else Color(0xFF626A7C),
-        surfaceContainer = if (dark) Color(0xFF292B30) else Color(0xFFF1F2F5),
-        surfaceContainerLow = if (dark) Color(0xFF25272C) else Color(0xFFF6F7F9),
-        surfaceContainerHigh = if (dark) Color(0xFF303238) else Color(0xFFEFF0F4),
-        surfaceContainerHighest = if (dark) Color(0xFF34373E) else Color(0xFFE8EAF0),
-        surfaceTint = accent, outline = if (dark) Color(0xFF89909D) else Color(0xFF747B89),
-        outlineVariant = if (dark) Color(0xFF3B3E45) else Color(0xFFDFE2E9),
+        surfaceDim = Palette.dim.of(dark), surfaceBright = Palette.bright.of(dark),
+        surfaceContainerLowest = Palette.lowest.of(dark), surfaceVariant = Palette.field.of(dark),
+        onSurfaceVariant = Palette.secondary.of(dark), surfaceContainer = Palette.container.of(dark),
+        surfaceContainerLow = Palette.raised.of(dark), surfaceContainerHigh = Palette.tile.of(dark),
+        surfaceContainerHighest = Palette.field.of(dark),
+        surfaceTint = accent, outline = Palette.outline.of(dark), outlineVariant = Palette.border.of(dark),
+        error = Palette.danger.of(dark), onError = Palette.dangerBackground.of(dark),
+        errorContainer = Palette.dangerBackground.of(dark), onErrorContainer = Palette.danger.of(dark),
     )
     SideEffect {
         // Follow the app's explicit theme even when Android uses the other one.
@@ -815,7 +801,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
         val noTraffic = state.connection == "connected" && state.liveness == "noTraffic"
         // Small probes pass, but the server's network cuts longer transfers off.
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
-        val warning = if (MaterialTheme.colorScheme.surface == Color(0xFF202124)) Color(0xFFFDE047) else Color(0xFF854D0E)
+        val warning = Palette.warning.current
         ConnectionArtwork(state.connection == "connected", state.connection == "failed", if (noTraffic || stalled) warning else null)
         Text(when (state.connection) { "connected" -> if (noTraffic) tr(R.string.connected_no_traffic) else if (stalled) tr(R.string.connected_transfers_cut_off) else tr(R.string.connected); "connecting" -> tr(R.string.connecting); "paused" -> tr(R.string.paused); "failed" -> tr(R.string.connection_failed); "disconnecting" -> tr(R.string.disconnecting); else -> tr(R.string.disconnected) }, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             // TalkBack hears each change; the artwork above stays decorative, as on iPhone and desktop.
@@ -844,9 +830,8 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 
 // An amber notice above the connection control, as on desktop Home.
 @Composable private fun HomeNotice(title: String, body: String, vararg actions: Pair<String, () -> Unit>) {
-    val dark = MaterialTheme.colorScheme.surface == Color(0xFF202124)
-    val ink = if (dark) Color(0xFFFDE047) else Color(0xFF854D0E)
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(if (dark) Color(0xFF453810) else Color(0xFFFEF9C3))
+    val ink = Palette.warning.current
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Palette.warningBackground.current)
         .semantics { liveRegion = LiveRegionMode.Polite }.padding(start = 16.dp, end = 8.dp, top = 12.dp)) {
         Text(title, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.titleSmall, color = ink)
         Text(body, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium, color = ink)
@@ -859,7 +844,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
     val reveal by animateFloatAsState(if (connected && !failed && warning == null) 1f else 0f, tween(400, easing = LinearEasing), label = "Connection reveal")
     // iOS fades the whole symbol to 70%; an opaque blend keeps the hub and mast from darkening where they overlap.
     val ink by animateColorAsState(if (failed) MaterialTheme.colorScheme.error else warning ?: lerp(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurfaceVariant, 0.7f), tween(400, easing = LinearEasing), label = "Connection failure")
-    val success = Color(0xFF24B83E)
+    val success = Palette.connected.current
     val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
     Canvas(Modifier.size(74.dp * scale, 64.dp * scale)) {
         // The iPhone's antenna.radiowaves.left.and.right at 61 pt, measured in units of its outer wave radius.
@@ -1220,7 +1205,7 @@ private data class HomeList(val sources: List<JSONObject>, val countries: List<S
             val named = locations.fromName(node.string("name"))
             if (named != null && named.code != "EU" && actual != null && actual.code != named.code)
                 Text(tr(R.string.s_name_says_but_its_exit, locations.displayName(node.string("name")), named.name, actual.name), style = MaterialTheme.typography.bodySmall,
-                    color = if (MaterialTheme.colorScheme.surface == Color(0xFF202124)) Color(0xFFFDE047) else Color(0xFF854D0E))
+                    color = Palette.warning.current)
         }
         else -> Text(tr(R.string.exit_check_failed), style = MaterialTheme.typography.bodySmall, color = muted)
     }
@@ -1250,11 +1235,10 @@ internal fun protocolParts(node: JSONObject): List<String> {
 }
 
 @Composable private fun LatencyBadge(milliseconds: Long, modifier: Modifier = Modifier, label: String = "$milliseconds milliseconds") {
-    val dark = MaterialTheme.colorScheme.surface == Color(0xFF202124)
     val (foreground, background) = when {
-        milliseconds < 100 -> if (dark) Color(0xFF86EFAC) to Color(0xFF173B29) else Color(0xFF166534) to Color(0xFFDCFCE7)
-        milliseconds < 300 -> if (dark) Color(0xFFFDE047) to Color(0xFF453810) else Color(0xFF854D0E) to Color(0xFFFEF9C3)
-        else -> if (dark) Color(0xFFFCA5A5) to Color(0xFF492326) else Color(0xFF991B1B) to Color(0xFFFEE2E2)
+        milliseconds < 100 -> Palette.good.current to Palette.goodBackground.current
+        milliseconds < 300 -> Palette.warning.current to Palette.warningBackground.current
+        else -> Palette.danger.current to Palette.dangerBackground.current
     }
     Surface(modifier.semantics { contentDescription = label }, color = background, shape = androidx.compose.foundation.shape.RoundedCornerShape(6.dp)) {
         Text(tr(R.string.ms_value, milliseconds), Modifier.padding(horizontal = 5.dp, vertical = 2.dp), color = foreground, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
@@ -1307,7 +1291,7 @@ internal fun protocolParts(node: JSONObject): List<String> {
 
 // A working provider shows no status; only one that needs attention does.
 @Composable private fun sourceAttention(source: JSONObject): Pair<String, Color>? = when (source.string("status")) {
-    "needsApproval" -> tr(R.string.needs_your_approval) to if (MaterialTheme.colorScheme.surface == Color(0xFF202124)) Color(0xFFFDE047) else Color(0xFF854D0E)
+    "needsApproval" -> tr(R.string.needs_your_approval) to Palette.warning.current
     "failed" -> (if (source.isNull("refreshError")) tr(R.string.last_update_failed) else refreshLabel(source.getString("refreshError"))) to MaterialTheme.colorScheme.error
     else -> null
 }

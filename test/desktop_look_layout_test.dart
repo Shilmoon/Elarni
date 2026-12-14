@@ -187,7 +187,7 @@ void main() {
     ];
     await tester.pumpWidget(
       MaterialApp(
-        theme: elarniTheme(brightness: Brightness.light, accent: Colors.blue, windows: true),
+        theme: elarniTheme(brightness: Brightness.light, accent: ElarniPalette.accents['blue']!, windows: true),
         home: Scaffold(
           body: SingleChildScrollView(
             child: PerAppRoutingEditor(

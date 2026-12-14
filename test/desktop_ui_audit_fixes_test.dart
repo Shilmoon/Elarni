@@ -28,7 +28,7 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final theme = elarniTheme(
       brightness: Brightness.light,
-      accent: const Color(0xFF284D42),
+      accent: ElarniPalette.accents['evergreen']!,
       windows: true,
     );
     final resolvedDisabled = theme.iconButtonTheme.style!.iconColor!.resolve({
@@ -37,7 +37,14 @@ void main() {
     final resolvedEnabled = theme.iconButtonTheme.style!.iconColor!.resolve(
       const <WidgetState>{},
     )!;
-    expect(resolvedDisabled.a, lessThan(0.5));
+    // The palette's disabled role: text at its disabled opacity, as theme.disabledColor.
+    expect(
+      resolvedDisabled,
+      theme.colorScheme.onSurface.withValues(
+        alpha: ElarniPalette.disabledOpacity,
+      ),
+    );
+    expect(theme.disabledColor, resolvedDisabled);
     expect(resolvedEnabled.a, 1.0);
 
     await tester.pumpWidget(

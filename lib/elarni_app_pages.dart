@@ -932,7 +932,9 @@ extension _HomePages on _ElarniHomeState {
       child: Stack(
         children: [
           ModalBarrier(
-            color: Colors.black.withValues(alpha: dark ? .38 : .18),
+            color: ElarniPalette.shadow
+                .of(Theme.of(context).brightness)
+                .withValues(alpha: dark ? .38 : .18),
             semanticsLabel: l10n.close,
             onDismiss: _closeSubscriptionDetails,
           ),
@@ -956,9 +958,9 @@ extension _HomePages on _ElarniHomeState {
                     decoration: BoxDecoration(
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.black.withValues(
-                            alpha: dark ? .35 : .12,
-                          ),
+                          color: ElarniPalette.shadow
+                              .of(Theme.of(context).brightness)
+                              .withValues(alpha: dark ? .35 : .12),
                           blurRadius: 24,
                         ),
                       ],
@@ -1607,7 +1609,9 @@ extension _HomePages on _ElarniHomeState {
               child: Icon(
                 CupertinoIcons.antenna_radiowaves_left_right,
                 size: iconSize,
-                color: const Color(0xff24b83e),
+                color: ElarniPalette.connected.of(
+                  Theme.of(context).brightness,
+                ),
               ),
             ),
           ),

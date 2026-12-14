@@ -48,7 +48,7 @@ final class _LineSink implements IOSink {
 void main() {
   ThemeData lightTheme() => elarniTheme(
     brightness: Brightness.light,
-    accent: const Color(0xff284d42),
+    accent: ElarniPalette.accents['evergreen']!,
     windows: true,
   );
 

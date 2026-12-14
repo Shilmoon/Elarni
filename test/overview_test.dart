@@ -125,7 +125,7 @@ void main() {
                 MaterialApp(
                   theme: elarniTheme(
                     brightness: brightness,
-                    accent: const Color(0xff006ef0),
+                    accent: ElarniPalette.accents['blue']!,
                     windows: windows,
                     linux: linux,
                   ),

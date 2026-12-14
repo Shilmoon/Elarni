@@ -47,7 +47,7 @@ struct RoutingChipSheet: View {
           }
           .pickerStyle(.segmented).accessibilityIdentifier("routing.chipSheet.group")
           Button(role: .destructive) { remove(); dismiss() } label: { Text(String(localized: "routing.remove", defaultValue: "Remove")) }
-            .foregroundStyle(.red)
+            .foregroundStyle(AppPalette.danger)
             .accessibilityIdentifier("routing.chipSheet.remove")
         }
         .padding(20)
@@ -129,7 +129,7 @@ struct RoutingAddSheet: View {
             .lineLimit(1...4).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
             .onSubmit { Task { await addTyped() } }
             .accessibilityIdentifier("routing.add.field")
-          if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+          if let error { Text(error).font(.footnote).foregroundStyle(AppPalette.danger) }
           else if !typed.isEmpty, let meaning {
             VStack(alignment: .leading, spacing: 6) {
               Text(RoutingWords.meaning(meaning)).font(.subheadline).accessibilityIdentifier("routing.add.explain")
@@ -277,7 +277,7 @@ struct RoutingChangesSheet: View {
         ForEach(changes) { change in
           HStack(spacing: 10) {
             Text("\(change.sign) \(change.text)")
-              .foregroundStyle(change.sign == "+" ? appTint(model.preferences.accent) : change.sign == "−" ? Color.red : AppPalette.text)
+              .foregroundStyle(change.sign == "+" ? appTint(model.preferences.accent) : change.sign == "−" ? AppPalette.danger : AppPalette.text)
               .frame(maxWidth: .infinity, alignment: .leading)
             Button { undo(change) } label: { Image(systemName: "arrow.uturn.backward") }
               .buttonStyle(.borderless).accessibilityLabel(Text("Undo")).accessibilityIdentifier("routing.change.\(change.id).undo")
@@ -287,7 +287,7 @@ struct RoutingChangesSheet: View {
       }
       .navigationTitle(Text("\(changes.count) changes")).navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Discard", role: .destructive) { discard(); dismiss() }.foregroundStyle(.red).accessibilityIdentifier("routing.changes.discard") }
+        ToolbarItem(placement: .cancellationAction) { Button("Discard", role: .destructive) { discard(); dismiss() }.foregroundStyle(AppPalette.danger).accessibilityIdentifier("routing.changes.discard") }
         ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.changes.save") }
       }
       // The last change undone leaves nothing to show.

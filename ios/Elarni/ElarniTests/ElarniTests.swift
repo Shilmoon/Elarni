@@ -5775,7 +5775,7 @@ final class ElarniTests: XCTestCase {
       return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
     }
     let brand: [String: UInt32] = [
-      "evergreen": 0x284d42, "teal": 0x006b60, "purple": 0x5546e8, "orange": 0x8c5000, "blue": 0x006ef0
+      "evergreen": 0x284d42, "teal": 0x006b60, "purple": 0x5546e8, "orange": 0x8c5000, "blue": 0x205bb5
     ]
     XCTAssertEqual(Set(AppPalette.accentNames), Set(brand.keys))
     XCTAssertEqual(hex(AppPalette.onAccent, light), 0xffffff)
@@ -5804,6 +5804,12 @@ final class ElarniTests: XCTestCase {
                          luminance(UIColor(AppPalette.inset).resolvedColor(with: dark)))
     XCTAssertGreaterThan(luminance(UIColor(AppPalette.surface).resolvedColor(with: light)),
                          luminance(UIColor(AppPalette.inset).resolvedColor(with: light)))
+    // The Favorite swipe fill comes from the warning roles and carries white text in both themes.
+    XCTAssertEqual(hex(AppPalette.favoriteFill, light), hex(AppPalette.warning, light))
+    XCTAssertEqual(hex(AppPalette.favoriteFill, dark), hex(AppPalette.warningBackground, dark))
+    for traits in [light, dark] {
+      XCTAssertGreaterThanOrEqual(contrast(white, UIColor(AppPalette.favoriteFill).resolvedColor(with: traits)), 4.5)
+    }
   }
 
   func testOnlyADeniedCameraOffersSettings() {

@@ -50,7 +50,7 @@ enum IOSImport {
       space: CGColorSpaceCreateDeviceRGB(),
       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     ) else { return nil }
-    context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    context.setFillColor(UIColor(AppPalette.paper).cgColor)
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     context.interpolationQuality = .none
     context.draw(image, in: CGRect(x: margin, y: margin, width: image.width, height: image.height))
@@ -173,7 +173,7 @@ struct ShareView: View {
         Section {
           if let image = qr {
             Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
-              .padding(16).background(.white).clipShape(.rect(cornerRadius: 12))
+              .padding(16).background(AppPalette.paper).clipShape(.rect(cornerRadius: 12))
               .accessibilityLabel("QR code for \(item.title)")
           } else if qrLoaded { Text("This configuration is too large for a single QR code. Copy it or save it to Files.").foregroundStyle(AppPalette.secondary) }
         } footer: { Text("This export may contain private server credentials. Share it only with people you trust.") }
@@ -183,7 +183,7 @@ struct ShareView: View {
           if let qr {
             // Scanners need a light margin around the code.
             let image = Image(uiImage: UIGraphicsImageRenderer(size: CGSize(width: qr.size.width + 64, height: qr.size.height + 64)).image { context in
-              UIColor.white.setFill(); context.fill(context.format.bounds); qr.draw(at: CGPoint(x: 32, y: 32))
+              UIColor(AppPalette.paper).setFill(); context.fill(context.format.bounds); qr.draw(at: CGPoint(x: 32, y: 32))
             })
             ShareLink(item: image, preview: SharePreview(item.title, image: image)) { Label("Share QR code", systemImage: "qrcode") }.appActionTint()
           }
@@ -291,7 +291,7 @@ private final class ScannerController: UIViewController, AVCaptureMetadataOutput
   private var stopped = false // Main thread, including permission callbacks.
   private var delivered = false
   override func viewDidLoad() {
-    super.viewDidLoad(); view.backgroundColor = .black
+    super.viewDidLoad(); view.backgroundColor = UIColor(AppPalette.shadow)
     AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
       DispatchQueue.main.async {
         guard let self, !self.stopped else { return }

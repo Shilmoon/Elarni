@@ -108,7 +108,8 @@ def select(paths):
             hits |= {'go', 'rust', 'flutter', 'swift'}
         elif path == 'scripts/check-windows':
             hits.add('windows')
-        elif path.startswith('scripts/'):
+        elif path.startswith(('scripts/', 'design/')):
+            # scripts/palette_test.py checks the files generated from design/palette.json.
             hits.add('scripts')
         # CI runs the desktop flow off macOS and the Swift checks only on macOS.
         hits -= {'windows'} if sys.platform == 'darwin' else {'swift', 'ios'}

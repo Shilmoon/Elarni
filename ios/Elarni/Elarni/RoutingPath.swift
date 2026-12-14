@@ -46,15 +46,14 @@ struct FlowLayout: Layout {
 enum RoutingColors {
   static func tag(_ action: RuleAction) -> (background: Color, foreground: Color) {
     switch action {
-    case .block: (AppPalette.adaptive(0xfde2e1, 0x4a2322), AppPalette.adaptive(0xb42318, 0xfca5a5))
-    case .direct: (AppPalette.adaptive(0xdbeafe, 0x1e2f4f), AppPalette.adaptive(0x1d4ed8, 0x93c5fd))
-    case .proxy: (AppPalette.adaptive(0xd3f5e4, 0x173b29), AppPalette.adaptive(0x067647, 0x86efac))
+    case .block: (AppPalette.dangerBackground, AppPalette.danger)
+    case .direct: (AppPalette.infoBackground, AppPalette.info)
+    case .proxy: (AppPalette.goodBackground, AppPalette.good)
     }
   }
-  /// A warning that is not an error, as the desktop's cautionColors.
-  static let caution = (background: AppPalette.adaptive(0xfff0c2, 0x4a3a12), foreground: AppPalette.adaptive(0x6b4e00, 0xffd88a))
-  /// A failure, as the desktop's failureColors.
-  static let failure = (background: AppPalette.adaptive(0xfee2e2, 0x492326), foreground: AppPalette.adaptive(0x991b1b, 0xfca5a5))
+  /// A warning that is not an error.
+  static let caution = (background: AppPalette.warningBackground, foreground: AppPalette.warning)
+  static let failure = (background: AppPalette.dangerBackground, foreground: AppPalette.danger)
 }
 
 /// Where a group, or everything else, sends a connection: a word in its colours with an icon, so the colour is

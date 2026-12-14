@@ -71,7 +71,7 @@ import org.json.JSONObject
 // A settings row with the value and its menu on the trailing edge, like the iPhone's menu pickers.
 @Composable fun ChoiceField(title: String, selected: String, choices: List<String>, labels: List<String> = choices, enabled: Boolean = true, change: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = Palette.DISABLED_OPACITY)
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(enabled = enabled, role = Role.DropdownList) { open = true },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = if (enabled) MaterialTheme.colorScheme.onSurface else tint)
@@ -102,19 +102,23 @@ import org.json.JSONObject
 @Composable fun SettingsTile(title: String, summary: String = "", icon: String = "", enabled: Boolean = true, titleColor: Color = MaterialTheme.colorScheme.onSurface,
     iconColor: Color = MaterialTheme.colorScheme.onSurfaceVariant, modifier: Modifier = Modifier, shape: Shape = RoundedCornerShape(4.dp),
     leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null) {
-    val alpha = if (enabled) 1f else 0.38f
+    val alpha = if (enabled) 1f else Palette.DISABLED_OPACITY
+    val text = MaterialTheme.colorScheme.onSurface
     Row(Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .then(modifier).then(if (onClick != null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick) else Modifier)
         .heightIn(min = 56.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (leading != null) leading() else if (icon.isNotEmpty()) RouteIcon(icon, color = iconColor.copy(alpha = alpha))
+        if (leading != null) leading() else if (icon.isNotEmpty()) RouteIcon(icon, color = tileInk(iconColor, enabled, text))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor.copy(alpha = alpha))
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = tileInk(titleColor, enabled, text))
             if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
             below?.invoke()
         }
         trailing?.invoke()
     }
 }
+/** A tile's own color while it works; a disabled one, an accent or destructive tile too, takes the text color at the
+ * palette's disabled opacity, as on the desktop and iPhone. */
+internal fun tileInk(color: Color, enabled: Boolean, text: Color): Color = if (enabled) color else text.copy(alpha = Palette.DISABLED_OPACITY)
 @Composable fun ActionTile(title: String, icon: String, summary: String = "", enabled: Boolean = true, destructive: Boolean = false,
     modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null, below: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
     val tint = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
@@ -856,8 +860,8 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                             val dark = LocalDarkTheme.current
                             Text(tr(R.string.these_apps_connect_directly_but_they),
                                 Modifier.fillMaxWidth().testTag("per-app-russian-note").clip(RoundedCornerShape(12.dp))
-                                    .background(if (dark) Color(0xFF453810) else Color(0xFFFEF9C3)).padding(12.dp),
-                                color = if (dark) Color(0xFFFDE047) else Color(0xFF854D0E), style = MaterialTheme.typography.bodyMedium)
+                                    .background(Palette.warningBackground.of(dark)).padding(12.dp),
+                                color = Palette.warning.of(dark), style = MaterialTheme.typography.bodyMedium)
                         }
                         Button({
                             val russianChipSelected = offeredPresets.firstOrNull { it.first == "russian" }?.third?.all { it in pendingSet } == true
@@ -924,7 +928,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     var menuOpen by remember { mutableStateOf(false) }
     val top = if (index == 0) 18.dp else 0.dp
     val bottom = if (index == count - 1) 18.dp else 0.dp
-    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = Palette.DISABLED_OPACITY)
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(top, top, bottom, bottom)).background(MaterialTheme.colorScheme.surfaceContainer)) {
         if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.outlineVariant)
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag(tag).clickable(enabled = enabled, role = if (showPicker) Role.DropdownList else Role.Button) { menuOpen = true }
@@ -1368,10 +1372,10 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
                                     val canUp = position > 0
                                     val canDown = position < backups.lastIndex
                                     IconButton({ val items = backups.toMutableList(); items[position] = items[position - 1]; items[position - 1] = id; setBackups(items) }, enabled = canUp) {
-                                        RouteIcon("collapse", tr(R.string.move_group_up), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else 0.38f), 20.dp)
+                                        RouteIcon("collapse", tr(R.string.move_group_up), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canUp) 1f else Palette.DISABLED_OPACITY), 20.dp)
                                     }
                                     IconButton({ val items = backups.toMutableList(); items[position] = items[position + 1]; items[position + 1] = id; setBackups(items) }, enabled = canDown) {
-                                        RouteIcon("expand", tr(R.string.move_group_down), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else 0.38f), 20.dp)
+                                        RouteIcon("expand", tr(R.string.move_group_down), MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (canDown) 1f else Palette.DISABLED_OPACITY), 20.dp)
                                     }
                                 }
                                 IconButton({ setBackups(backups - id) }) {

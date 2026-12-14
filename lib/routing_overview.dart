@@ -2530,32 +2530,33 @@ class RuleOutcome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final brightness = Theme.of(context).brightness;
+    // The same three colors on every accent and platform.
     final (label, icon, background, foreground) = switch (action) {
       RuleAction.block => (
         actionName(action),
         CupertinoIcons.nosign,
-        scheme.errorContainer,
-        scheme.onErrorContainer,
+        ElarniPalette.dangerBackground,
+        ElarniPalette.danger,
       ),
       RuleAction.direct => (
         actionName(action),
         CupertinoIcons.arrow_right,
-        scheme.tertiaryContainer,
-        scheme.onTertiaryContainer,
+        ElarniPalette.infoBackground,
+        ElarniPalette.info,
       ),
       RuleAction.proxy => (
         actionName(action),
         CupertinoIcons.lock,
-        scheme.primaryContainer,
-        scheme.onPrimaryContainer,
+        ElarniPalette.goodBackground,
+        ElarniPalette.good,
       ),
     };
     return _Tag(
       label: label,
       icon: compact ? null : icon,
-      background: background,
-      foreground: foreground,
+      background: background.of(brightness),
+      foreground: foreground.of(brightness),
       compact: compact,
     );
   }

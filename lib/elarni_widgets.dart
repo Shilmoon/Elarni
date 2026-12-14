@@ -2,38 +2,44 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'elarni_palette.dart';
 import 'tunnel_channel.dart';
 import 'strings.dart';
 
+export 'elarni_palette.dart';
+
 ThemeData elarniTheme({
   required Brightness brightness,
-  required Color accent,
+  required PaletteAccent accent,
   required bool windows,
   bool linux = false,
 }) {
   final dark = brightness == Brightness.dark;
-  final surface = dark ? const Color(0xff202124) : Colors.white;
-  final secondary = dark ? const Color(0xffaeb3bf) : const Color(0xff626a7c);
-  final border = dark ? const Color(0xff3b3e45) : const Color(0xffdfe2e9);
+  final surface = ElarniPalette.page.of(brightness);
+  final secondary = ElarniPalette.secondary.of(brightness);
+  final border = ElarniPalette.border.of(brightness);
   final scheme =
       ColorScheme.fromSeed(
-        seedColor: accent,
+        seedColor: accent.light,
         brightness: brightness,
         surface: surface,
       ).copyWith(
-        primary: dark ? Color.lerp(accent, Colors.white, .45)! : accent,
-        onPrimary: dark ? const Color(0xff10151d) : Colors.white,
-        onSurface: dark ? const Color(0xfff3f4f7) : const Color(0xff111827),
+        primary: accent.tint(brightness),
+        onPrimary: ElarniPalette.onTint.of(brightness),
+        onSurface: ElarniPalette.text.of(brightness),
         onSurfaceVariant: secondary,
         outline: border,
         outlineVariant: border,
-        surfaceContainerLow: dark
-            ? const Color(0xff25272c)
-            : const Color(0xfff6f7f9),
-        surfaceContainerHighest: dark
-            ? const Color(0xff34373e)
-            : const Color(0xffe8eaf0),
+        surfaceContainerLow: ElarniPalette.raised.of(brightness),
+        surfaceContainerHighest: ElarniPalette.field.of(brightness),
+        error: ElarniPalette.danger.of(brightness),
+        onError: ElarniPalette.dangerBackground.of(brightness),
+        errorContainer: ElarniPalette.dangerBackground.of(brightness),
+        onErrorContainer: ElarniPalette.danger.of(brightness),
       );
+  final disabled = scheme.onSurface.withValues(
+    alpha: ElarniPalette.disabledOpacity,
+  );
   final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(8));
   OutlineInputBorder fieldBorder(Color color, [double width = 1]) =>
       OutlineInputBorder(
@@ -54,6 +60,7 @@ ThemeData elarniTheme({
         : '.AppleSystemUIFont',
     colorScheme: scheme,
     scaffoldBackgroundColor: surface,
+    disabledColor: disabled,
     visualDensity: VisualDensity.standard,
   );
   final titleLarge = base.textTheme.titleLarge?.copyWith(
@@ -124,14 +131,14 @@ ThemeData elarniTheme({
     iconButtonTheme: IconButtonThemeData(
       style: IconButton.styleFrom(
         foregroundColor: scheme.onSurfaceVariant,
-        disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.38),
+        disabledForegroundColor: disabled,
         minimumSize: const Size(40, 40),
         iconSize: 21,
         shape: shape,
       ).copyWith(
         iconColor: WidgetStateProperty.resolveWith(
           (states) => states.contains(WidgetState.disabled)
-              ? scheme.onSurface.withValues(alpha: 0.38)
+              ? disabled
               : scheme.onSurfaceVariant,
         ),
       ),
@@ -148,7 +155,7 @@ ThemeData elarniTheme({
       border: fieldBorder(border),
       enabledBorder: fieldBorder(border),
       disabledBorder: fieldBorder(border),
-      focusedBorder: fieldBorder(accent, 2),
+      focusedBorder: fieldBorder(scheme.primary, 2),
       errorBorder: fieldBorder(scheme.error),
       focusedErrorBorder: fieldBorder(scheme.error, 2),
     ),
@@ -196,7 +203,7 @@ ThemeData elarniTheme({
       ),
     ),
     progressIndicatorTheme: ProgressIndicatorThemeData(
-      color: dark ? const Color(0xff70c4bd) : const Color(0xff58aaa5),
+      color: scheme.primary,
       linearTrackColor: scheme.surfaceContainerHighest,
       borderRadius: BorderRadius.circular(8),
     ),
@@ -209,7 +216,9 @@ ThemeData elarniTheme({
         border: Border.all(color: scheme.outlineVariant),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? .35 : .12),
+            color: ElarniPalette.shadow
+                .of(brightness)
+                .withValues(alpha: dark ? .35 : .12),
             blurRadius: 12,
             offset: const Offset(0, 4),
           ),
@@ -448,7 +457,9 @@ class _ElarniSelectState<T> extends State<ElarniSelect<T>> {
             surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
             elevation: const WidgetStatePropertyAll(2),
             shadowColor: WidgetStatePropertyAll(
-              Colors.black.withValues(alpha: .3),
+              ElarniPalette.shadow
+                  .of(Theme.of(context).brightness)
+                  .withValues(alpha: .3),
             ),
             side: WidgetStatePropertyAll(BorderSide(color: scheme.outline)),
             shape: WidgetStatePropertyAll(
@@ -1716,21 +1727,13 @@ enum StatusTone { good, warning, bad }
 /// The text and background colours of a state shown in colour: the latency
 /// badge's green, amber and red.
 (Color, Color) statusToneColors(BuildContext context, StatusTone tone) {
-  final dark = Theme.of(context).brightness == Brightness.dark;
-  return switch (tone) {
-    StatusTone.good =>
-      dark
-          ? (const Color(0xff86efac), const Color(0xff173b29))
-          : (const Color(0xff166534), const Color(0xffdcfce7)),
-    StatusTone.warning =>
-      dark
-          ? (const Color(0xfffde047), const Color(0xff453810))
-          : (const Color(0xff854d0e), const Color(0xfffef9c3)),
-    StatusTone.bad =>
-      dark
-          ? (const Color(0xfffca5a5), const Color(0xff492326))
-          : (const Color(0xff991b1b), const Color(0xfffee2e2)),
+  final brightness = Theme.of(context).brightness;
+  final (foreground, background) = switch (tone) {
+    StatusTone.good => (ElarniPalette.good, ElarniPalette.goodBackground),
+    StatusTone.warning => (ElarniPalette.warning, ElarniPalette.warningBackground),
+    StatusTone.bad => (ElarniPalette.danger, ElarniPalette.dangerBackground),
   };
+  return (foreground.of(brightness), background.of(brightness));
 }
 
 /// A state in a few words, with a dot in its colour.
