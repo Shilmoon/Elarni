@@ -33,6 +33,8 @@ type ProviderReply struct {
 	Routing []string `json:"routing"`
 	// Notices are codes the app words: unsupported_directives, system_resolver_dns.
 	Notices []string `json:"notices"`
+	// Reserve is the provider's reserve policy resolved against the feed's servers (provider_reserve.go).
+	Reserve *ProviderReserve `json:"reserve,omitempty"`
 }
 
 // ProviderUsage is the Subscription-Userinfo header: bytes, and expire in Unix seconds.
@@ -78,6 +80,7 @@ func ReadProviderReply(headers map[string]string, imported *ClientImport) *Provi
 		imported = &ClientImport{}
 	}
 	reply.HideURL = reply.HideURL || imported.HideURL
+	reply.Reserve = resolveReserve(headers["elarni-reserve"], imported.Profiles)
 	routing := []string{}
 	if headers["routing"] != "" {
 		routing = append(routing, headers["routing"])

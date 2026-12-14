@@ -835,6 +835,10 @@ func fetchResourceAttempt(ctx context.Context, request SubscriptionFetchRequest,
 				headers[strings.ToLower(key)] = value
 			}
 		}
+		// A reserve policy given twice has no one meaning, and the body does not stand in for it.
+		if values := response.Header.Values("Elarni-Reserve"); len(values) == 1 && len(values[0]) <= maxReserveEncoded {
+			headers["elarni-reserve"] = values[0]
+		}
 		var bodyText string
 		var content any
 		if binaryBody {
@@ -885,6 +889,8 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 		text = strings.TrimPrefix(decoded, "\ufeff")
 	}
 	var filled []string
+	// A reserve policy counts only when one line gives it (provider_reserve.go).
+	reserves, reserve := 0, ""
 	for line := range strings.SplitSeq(text, "\n") {
 		comment, ok := strings.CutPrefix(strings.TrimRight(line, " \t\r"), "#")
 		if !ok {
@@ -895,6 +901,10 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 			continue
 		}
 		key := strings.ToLower(strings.TrimRight(rawKey, " \t"))
+		if key == "elarni-reserve" {
+			reserves, reserve = reserves+1, strings.TrimSpace(rawValue)
+			continue
+		}
 		switch key {
 		case "profile-title", "profile-update-interval", "subscription-userinfo", "support-url", "announce":
 		default:
@@ -910,6 +920,10 @@ func applySubscriptionBodyMetadata(headers map[string]string, response http.Head
 				filled = append(filled, key)
 			}
 		}
+	}
+	if _, supplied := response["Elarni-Reserve"]; !supplied && reserves == 1 && reserve != "" && len(reserve) <= maxReserveEncoded {
+		headers["elarni-reserve"] = reserve
+		filled = append(filled, "elarni-reserve")
 	}
 	slices.Sort(filled)
 	return filled

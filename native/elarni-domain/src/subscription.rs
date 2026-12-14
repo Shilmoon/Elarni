@@ -272,6 +272,16 @@ pub struct Automation {
     pub eligible_elsewhere: Vec<String>,
 }
 
+/// A provider's reserve policy (docs/PROVIDERS.md): the ordinary servers of its automatic entry,
+/// the first being that entry, and the metered reserve ones. A request names positions in
+/// `imported`; a reply names positions among the servers the app kept.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReserveGroup {
+    pub primary: Vec<usize>,
+    pub reserve: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MergeRequest {
@@ -287,6 +297,12 @@ pub struct MergeRequest {
     #[serde(default)]
     pub explicit_import: bool,
     pub now: f64,
+    /// The feed's reserve policy, as the provider reply resolved it.
+    #[serde(default)]
+    pub reserve: Option<ReserveGroup>,
+    /// The stored ID of the automatic entry of this subscription's last policy.
+    #[serde(default)]
+    pub previous_anchor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -323,6 +339,9 @@ pub struct MergeReply {
     pub nodes: Vec<MergedNode>,
     pub selection: Selection,
     pub skipped: Skipped,
+    /// The reserve policy over the kept servers; absent when the feed has none that holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<ReserveGroup>,
 }
 
 /// Apple stored a bare outbound without a format, or as "xrayOutbound"; it is an Xray profile.
@@ -673,12 +692,95 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         });
     }
 
-    let selection = select_after_merge(&request, &formats, &nodes);
+    let reserve = request.reserve.as_ref().and_then(|group| {
+        // Positions among the kept servers: a refused one has none.
+        let mut kept = vec![None; request.imported.len()];
+        let mut next = 0;
+        for (index, node) in request.imported.iter().enumerate() {
+            if !node.refused {
+                kept[index] = Some(next);
+                next += 1;
+            }
+        }
+        reserve_group(group, &kept, &formats, &nodes)
+    });
+    let mut selection = select_after_merge(&request, &formats, &nodes);
+    if let Some(anchor) = reserve
+        .as_ref()
+        .and_then(|group| group.primary.first().copied())
+    {
+        follow_anchor(&request, &nodes, anchor, &mut selection);
+    }
     Ok(MergeReply {
         nodes,
         selection,
         skipped,
+        reserve,
     })
+}
+
+/// The group over kept positions: 1 to 3 primaries and 1 to 2 reserves, each once, every one a
+/// kept, shown Xray profile; else none, and the subscription has no reserve policy.
+fn reserve_group(
+    group: &ReserveGroup,
+    kept: &[Option<usize>],
+    formats: &[&str],
+    nodes: &[MergedNode],
+) -> Option<ReserveGroup> {
+    if !(1..=3).contains(&group.primary.len()) || !(1..=2).contains(&group.reserve.len()) {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut map = |indexes: &[usize]| -> Option<Vec<usize>> {
+        indexes
+            .iter()
+            .map(|&index| {
+                let position = (*kept.get(index)?)?;
+                (seen.insert(index)
+                    && formats[position] == "xrayProfile"
+                    && !nodes[position].hidden)
+                    .then_some(position)
+            })
+            .collect()
+    };
+    Some(ReserveGroup {
+        primary: map(&group.primary)?,
+        reserve: map(&group.reserve)?,
+    })
+}
+
+/// A selection on the last policy's automatic entry is the provider's automatic choice: it
+/// follows the entry this feed names, unless the user's own recovery list decides. A removed
+/// entry hands over to the new one first; one that stays a server is no longer selected, so that
+/// it does not become a manual, maybe metered, connection.
+fn follow_anchor(
+    request: &MergeRequest,
+    nodes: &[MergedNode],
+    anchor: usize,
+    selection: &mut Selection,
+) {
+    let (Some(selected), Some(previous)) = (
+        request.selected.as_deref(),
+        request.previous_anchor.as_deref(),
+    ) else {
+        return;
+    };
+    if selected != previous
+        || request.automation.enabled
+        || nodes[anchor].previous_id.as_deref() == Some(selected)
+    {
+        return;
+    }
+    let first = Candidate::Here { position: anchor };
+    if selection.action == "replace" {
+        selection.candidates.retain(|candidate| candidate != &first);
+        selection.candidates.insert(0, first);
+    } else if selection.action == "keep" {
+        *selection = Selection {
+            action: "anchor",
+            candidates: vec![first],
+        };
+    }
 }
 
 /// An unpaired fetched server for [`pair_by_stable_identity`].

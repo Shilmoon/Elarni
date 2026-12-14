@@ -441,3 +441,109 @@ fn times_read_back_exactly() {
         &missed[..missed.len().min(3)]
     );
 }
+
+fn reserve_server(index: usize) -> Value {
+    json!({"outbounds": [{"protocol": "trojan", "settings": {"servers": [{"address": format!("r{index}.example"), "port": 443, "password": "p"}]}}]})
+}
+
+fn reserve_imported(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|index| json!({"format": "xrayProfile", "config": reserve_server(index), "name": format!("S{index}")}))
+        .collect()
+}
+
+fn reserve_previous(count: usize) -> Vec<Value> {
+    (0..count)
+        .map(|index| json!({"id": format!("id{index}"), "format": "xrayProfile", "config": reserve_server(index), "name": format!("S{index}")}))
+        .collect()
+}
+
+/// A provider's reserve policy names feed positions; the merge answers them as positions of the
+/// servers the app kept, and drops the whole group when one of them is refused or hidden.
+#[test]
+fn a_reserve_policy_follows_the_kept_servers() {
+    let (status, reply) = call(
+        "subscriptionMerge",
+        json!({"imported": reserve_imported(5), "now": 1.0,
+            "reserve": {"primary": [1, 3], "reserve": [4]}}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["reserve"], json!({"primary": [1, 3], "reserve": [4]}));
+    // A refused server before the group moves its positions.
+    let mut imported = reserve_imported(5);
+    imported[0]["refused"] = json!(true);
+    let (_, reply) = call(
+        "subscriptionMerge",
+        json!({"imported": imported, "now": 1.0, "reserve": {"primary": [1, 3], "reserve": [4]}}),
+    );
+    assert_eq!(reply["reserve"], json!({"primary": [0, 2], "reserve": [3]}));
+    // A refused member ends the group, and a feed without a policy leaves none.
+    let mut imported = reserve_imported(5);
+    imported[4]["refused"] = json!(true);
+    for payload in [
+        json!({"imported": imported, "now": 1.0, "reserve": {"primary": [1], "reserve": [4]}}),
+        json!({"imported": reserve_imported(5), "now": 1.0}),
+        json!({"imported": reserve_imported(5), "now": 1.0, "reserve": {"primary": [1], "reserve": [9]}}),
+        json!({"imported": reserve_imported(5), "now": 1.0, "reserve": {"primary": [1], "reserve": [1]}}),
+        json!({"imported": reserve_imported(5), "now": 1.0, "reserve": {"primary": [], "reserve": [1]}}),
+        json!({"imported": reserve_imported(5), "now": 1.0, "reserve": {"primary": [0, 1, 2, 3], "reserve": [4]}}),
+    ] {
+        let (status, reply) = call("subscriptionMerge", payload);
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        assert!(reply.get("reserve").is_none(), "{reply}");
+    }
+    // A server the user hid cannot be part of the group.
+    let mut previous = reserve_previous(5);
+    previous[4]["hidden"] = json!(true);
+    let (_, reply) = call(
+        "subscriptionMerge",
+        json!({"previous": previous, "imported": reserve_imported(5), "now": 1.0,
+            "reserve": {"primary": [1], "reserve": [4]}}),
+    );
+    assert!(reply.get("reserve").is_none(), "{reply}");
+    // A Telegram proxy cannot carry the tunnel.
+    let mut imported = reserve_imported(5);
+    imported[4] = json!({"format": "telegram", "config": {"url": "tg://proxy?server=t.example"}, "name": "T"});
+    let (_, reply) = call(
+        "subscriptionMerge",
+        json!({"imported": imported, "now": 1.0, "reserve": {"primary": [1], "reserve": [4]}}),
+    );
+    assert!(reply.get("reserve").is_none(), "{reply}");
+}
+
+/// A selected automatic entry follows the provider's new entry; any other selection stays.
+#[test]
+fn a_selected_anchor_follows_the_new_anchor() {
+    let payload = |selected: &str, enabled: bool, reserve: Value| {
+        json!({"previous": reserve_previous(5), "imported": reserve_imported(5), "now": 1.0,
+            "selected": selected, "previousAnchor": "id0", "reserve": reserve,
+            "automation": {"enabled": enabled, "nodeIDs": ["id0", "id2"]}})
+    };
+    let moved = json!({"primary": [2, 0], "reserve": [4]});
+    let (status, reply) = call("subscriptionMerge", payload("id0", false, moved.clone()));
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(
+        reply["selection"],
+        json!({"action": "anchor", "candidates": [{"position": 2}]})
+    );
+    // The same anchor, a manual selection, the user's own recovery or a policy that is gone keep it.
+    for (selected, enabled, reserve) in [
+        ("id0", false, json!({"primary": [0, 2], "reserve": [4]})),
+        ("id1", false, moved.clone()),
+        ("id0", true, moved.clone()),
+        ("id0", false, Value::Null),
+    ] {
+        let (_, reply) = call("subscriptionMerge", payload(selected, enabled, reserve));
+        assert_eq!(reply["selection"]["action"], "keep", "{reply}");
+    }
+    // The old anchor is gone: the group's new anchor comes first in the usual handover.
+    let mut imported = reserve_imported(5);
+    imported.remove(0);
+    let (_, reply) = call(
+        "subscriptionMerge",
+        json!({"previous": reserve_previous(5), "imported": imported, "now": 1.0,
+            "selected": "id0", "previousAnchor": "id0", "reserve": {"primary": [2], "reserve": [3]}}),
+    );
+    assert_eq!(reply["selection"]["action"], "replace", "{reply}");
+    assert_eq!(reply["selection"]["candidates"][0], json!({"position": 2}));
+}
