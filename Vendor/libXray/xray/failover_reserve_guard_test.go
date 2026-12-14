@@ -373,8 +373,9 @@ func TestReserveNetworkChangeWaitsForACommit(t *testing.T) {
 	if status.Active != "a" {
 		t.Fatalf("after the start: %+v", status)
 	}
-	// The change comes after the verdict: the server in use is checked again on the new path.
-	waitFailover(t, "the check on the new path", func(now FailoverStatus) bool { return now.Checks > status.Checks })
+	// The change comes after the verdict, which took one check: the server in use is checked again on
+	// the new path, which may be done before the start's status is read.
+	waitFailover(t, "the check on the new path", func(now FailoverStatus) bool { return now.Checks > 1 })
 }
 
 // A network change while a reload restores a missing server and builds its rules waits for the
@@ -708,4 +709,82 @@ func TestReserveRestorePublishesItsOutboundsInOneStep(t *testing.T) {
 			t.Fatalf("through the added outbound: %q", answer)
 		}
 	})
+}
+
+// A loss of the path that a watcher reports at once (FailoverPathLost), before its debounced network
+// change, voids what was checked on the path before: a start verdict, and a restore looked up there.
+func TestReservePromptPathLossVoidsTheOldPath(t *testing.T) {
+	t.Run("verdict", func(t *testing.T) {
+		c := newReserveCore(t)
+		c.a.delay.Store(int64(150 * time.Millisecond))
+		c.a.answers.Store(1)
+		if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(5 * time.Second); c.a.accepted.Load() == 0 && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+		FailoverPathLost()
+		if status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending }); status.Active != "b" {
+			t.Fatalf("a verdict of the old path: %+v", status)
+		}
+	})
+	t.Run("restore", func(t *testing.T) {
+		c := newReserveCore(t, "a")
+		status := c.startMissing(reserveTimings(), "a")
+		FailoverPathLost()
+		if err := c.restoreWith(status.RestoreToken, "a"); !errors.Is(err, ErrRestoreStale) {
+			t.Fatalf("a restore looked up before the loss: %v", err)
+		}
+		c.checkStillMissing("a")
+	})
+}
+
+// A network change whose path generation the core advanced before the selector heard of it voids a
+// verdict committed meanwhile.
+func TestReserveStartDropsAVerdictOnceThePathGenerationMoved(t *testing.T) {
+	c := newReserveCore(t)
+	c.a.delay.Store(int64(150 * time.Millisecond))
+	c.a.answers.Store(1)
+	previous := socketPathGeneration
+	var moved atomic.Bool
+	socketPathGeneration = func() uint64 {
+		if moved.Load() {
+			return previous() + 1
+		}
+		return previous()
+	}
+	t.Cleanup(func() {
+		StopFailover()
+		socketPathGeneration = previous
+	})
+	if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); c.a.accepted.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	moved.Store(true)
+	if status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending }); status.Active != "b" {
+		t.Fatalf("a verdict of the old path: %+v", status)
+	}
+}
+
+// After a loss of the path reported at once, the selector checks nothing until the network change
+// the watcher makes once the path settled: a probe on a path that is still settling says nothing.
+func TestReservePromptPathLossWaitsForTheNetworkChange(t *testing.T) {
+	newReserveCore(t)
+	timings := reserveTimings()
+	timings.moveWait = time.Hour
+	if err := startFailover(reserveSpec(), timings); err != nil {
+		t.Fatal(err)
+	}
+	status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
+	FailoverPathLost()
+	time.Sleep(200 * time.Millisecond)
+	if now, _ := ReadFailover(); now.Checks != status.Checks {
+		t.Fatalf("checked while the path settled: %+v", now)
+	}
+	internet.SocketPathChanged()
+	waitFailover(t, "the check on the new path", func(now FailoverStatus) bool { return now.Checks > status.Checks })
 }

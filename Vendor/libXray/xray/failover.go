@@ -170,6 +170,10 @@ type failoverTimings struct {
 	// (the last repeats), and the wait before the second check that confirms a first that passed.
 	returns []time.Duration
 	confirm time.Duration
+	// After a loss of the path a watcher reported at once (FailoverPathLost), how long the selector
+	// waits for the network change it leads to before it checks the path again: the watcher reads
+	// the path once it settled.
+	moveWait time.Duration
 }
 
 // A reserve policy's group: its ordinary and its reserve servers at most (docs/PROVIDERS.md).
@@ -205,6 +209,7 @@ var defaultFailoverTimings = failoverTimings{
 	transfer:        nodep.DefaultTransferLimits,
 	returns:         []time.Duration{30 * time.Second, time.Minute, 3 * time.Minute},
 	confirm:         5 * time.Second,
+	moveWait:        3 * time.Second,
 }
 
 // failoverRoots are the certificates a strict probe's pages verify against; nil for the system's.
@@ -251,6 +256,10 @@ type failover struct {
 	// The host saw the network change or the device wake; generation counts those changes.
 	changed    atomic.Bool
 	generation atomic.Uint64
+	// The path losses (failoverLosses) and the core's path generation (socketPathGeneration) the
+	// selector took up, and since when, in Unix nanoseconds, a loss waits for its network change.
+	losses, socketGeneration atomic.Uint64
+	lostAt                   atomic.Int64
 	// path holds a network change back while what was checked on the path before it is committed:
 	// the loop's moves and verdicts, and restores. A change comes before such a commit, which then
 	// commits nothing, or after it. Taken after coreServerMu, before the router's and f.mu.
@@ -396,6 +405,8 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	f := &failover{spec: spec, timings: timings, server: coreServer, routes: routes, open: open, done: make(chan struct{}),
 		turn: make(chan struct{}), backFirst: -1, backs: make(chan failoverBack, 1),
 		restored: make(chan failoverRestored, failoverMembers), missingTags: missing, instance: hex.EncodeToString(identity)}
+	f.losses.Store(failoverLosses.Load())
+	f.socketGeneration.Store(socketPathGeneration())
 	// A missing server's outbound is closed, and only a missing server's is: any other closed one
 	// is a server the policy cannot count on, and an open one named missing one it cannot restore.
 	closed := closedOutbounds(runningConfig)
@@ -488,7 +499,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	f.publish()
 	ctx, cancel := context.WithCancel(context.Background())
 	// The host tells the core's sockets of a network change or a wake, on every platform.
-	forget := internet.OnSocketPathChange(f.pathChanged)
+	forget := internet.OnSocketPathChange(f.pathMoved)
 	// A lookup that fails while the server in use is failing is made again once the traffic moved.
 	lookups := proxydns.OnFailedLookup(f.lookupRetry)
 	f.cancel = func() {
@@ -547,8 +558,54 @@ func FailoverNetworkChanged() {
 func (f *failover) pathChanged() {
 	f.path.Lock()
 	defer f.path.Unlock()
+	f.observe()
+	f.lostAt.Store(0)
 	f.generation.Add(1)
 	f.changed.Store(true)
+}
+
+// pathMoved is internet.SocketPathChanged's news: the core's path generation moved.
+func (f *failover) pathMoved() {
+	f.path.Lock()
+	defer f.path.Unlock()
+	f.observe()
+}
+
+// failoverLosses counts the losses of the network path that watchers reported at once.
+var failoverLosses atomic.Uint64
+
+// FailoverPathLost tells the selector at once that a watcher saw the network path lose a default
+// route or an address, before its network change comes, which the watcher makes once the path
+// settled: what was checked on the path before speaks for nothing from now on, and the selector
+// checks again after that change, or moveWait after the loss.
+func FailoverPathLost() { failoverLosses.Add(1) }
+
+// socketPathGeneration is the core's path generation; tests move it.
+var socketPathGeneration = internet.PathGeneration
+
+// observe takes up a loss of the path reported since (FailoverPathLost) and a move of the core's
+// path generation, which comes before its listeners hear of it (internet.SocketPathChanged): either
+// is a network change. Holds f.path.
+func (f *failover) observe() {
+	losses, generation := failoverLosses.Load(), socketPathGeneration()
+	lost := f.losses.Swap(losses) != losses
+	moved := f.socketGeneration.Swap(generation) != generation
+	switch {
+	case moved:
+		f.lostAt.Store(0)
+	case lost:
+		f.lostAt.Store(time.Now().UnixNano())
+	default:
+		return
+	}
+	f.generation.Add(1)
+	f.changed.Store(true)
+}
+
+// awaitsMove reports whether a loss of the path waits for the network change it leads to.
+func (f *failover) awaitsMove(now time.Time) bool {
+	lost := f.lostAt.Load()
+	return lost != 0 && now.Sub(time.Unix(0, lost)) < f.timings.moveWait
 }
 
 // failoverCommitting, when set, runs as a commit holds the path, after its check; tests change
@@ -559,6 +616,7 @@ var failoverCommitting func()
 // one up: false, holding nothing, when one came meanwhile. The caller unlocks f.path.
 func (f *failover) settled() bool {
 	f.path.Lock()
+	f.observe()
 	if f.changed.Load() {
 		f.path.Unlock()
 		return false
@@ -1200,6 +1258,15 @@ func (f *failover) run(ctx context.Context) {
 		}
 		now := time.Now()
 		member := f.members[f.active]
+		// A commit under way takes up what changed itself.
+		if f.path.TryLock() {
+			f.observe()
+			f.path.Unlock()
+		}
+		// Nothing is checked on a path that is settling after a loss.
+		if f.changed.Load() && f.awaitsMove(now) {
+			continue
+		}
 		if f.changed.Swap(false) {
 			for _, other := range f.members {
 				other.recovered()
@@ -1483,6 +1550,7 @@ func RestoreFailover(token string, outbounds []json.RawMessage) error {
 // when the path is another one now. The caller unlocks f.path.
 func (f *failover) restoring(token string) bool {
 	f.path.Lock()
+	f.observe()
 	if f.token() != token {
 		f.path.Unlock()
 		return false

@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/xtls/libxray/xray"
 )
 
 // pathChange is what one notification said: whether it took a default route or an address away,
@@ -71,12 +73,18 @@ type pathEvents struct {
 	scope atomic.Pointer[pathScope]
 }
 
+// pathLost tells the live core's selector at once of a loss of the path in scope, which the
+// watcher's settled read and move follow (xray.FailoverPathLost): what it checked on the path before
+// counts for nothing from then on. It only counts, as a notification callback may.
+var pathLost = xray.FailoverPathLost
+
 func newPathEvents() *pathEvents { return &pathEvents{wake: make(chan struct{}, 1)} }
 
 func (e *pathEvents) record(change pathChange) {
 	e.changes.Add(1)
 	if e.scope.Load().lost(change) {
 		e.lost.Store(true)
+		pathLost()
 	}
 	select {
 	case e.wake <- struct{}{}:
