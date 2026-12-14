@@ -1,7 +1,8 @@
 //! Geofiles (geosite.dat, geoip.dat) as Xray reads them: the lists a file holds, their sizes and
 //! a few entries to show, and a list's entries to check a name or an address against.
 //!
-//! Ported from the desktop app's `lib/geodata.dart`, which stays the behavioural specification.
+//! Ported from the desktop app's former `lib/geodata.dart`; this module is now the behavioural
+//! specification.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
