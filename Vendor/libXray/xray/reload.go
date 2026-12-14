@@ -402,17 +402,17 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 			}
 		}
 	}
-	// The missing servers' outbounds before the rules, which may name them; a restore or rules
-	// that fail leave the closed outbounds as they were.
+	// The missing servers' outbounds are built first and take the place of their closed ones only
+	// once the rules are in place, on the path their lookups were made on, which does not change
+	// until the selector has them: rules that fail, or a path that changed, leave them closed.
 	var swap *restoreSwap
 	if restoreTo != nil {
-		if swap, err = restoreOutbounds(reopened); err != nil {
+		if swap, err = stageRestore(reopened); err != nil {
 			undo()
 			return err
 		}
-		// The path may have changed while the outbounds were put in place.
-		if restoreTo.token() != restoreToken {
-			swap.undo()
+		if !restoreTo.restoring(restoreToken) {
+			swap.discard()
 			undo()
 			return ErrRestoreStale
 		}
@@ -428,18 +428,22 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	})
 	if err != nil {
 		if swap != nil {
-			swap.undo()
+			swap.discard()
+			restoreTo.path.Unlock()
 		}
 		undo()
 		return fmt.Errorf("xray_reload_failed: %w", err)
+	}
+	if swap != nil {
+		swap.commit()
 	}
 	for _, tag := range change.removed {
 		remove(tag)
 	}
 	runningConfig = configJSON
 	if swap != nil {
-		swap.keep()
 		restoreTo.restoredAll(swap.done)
+		restoreTo.path.Unlock()
 	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)

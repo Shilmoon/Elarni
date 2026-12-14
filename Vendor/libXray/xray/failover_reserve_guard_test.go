@@ -1,14 +1,19 @@
 package xray
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/proxy/blackhole"
@@ -61,20 +66,51 @@ func TestReserveStartQualifiesAReserveOnlyWithATransfer(t *testing.T) {
 	}
 }
 
-// An outbound closed for another reason than a name without an address is a server the policy
-// cannot count on: the policy is off, and its reserve is neither asked nor spent.
+// An outbound closed for another reason than a name without an address, by any name Xray gives a
+// blackhole, is a server the policy cannot count on: the policy is off, and its reserve is neither
+// asked nor spent.
 func TestReserveClosedServerTurnsThePolicyOff(t *testing.T) {
-	c := newReserveCore(t, "b")
-	c.quiet("a")
-	status := c.start(reserveTimings())
-	if slices.ContainsFunc(status.Members, func(member FailoverMember) bool { return member.Reserve || member.Tag == "r" }) {
-		t.Fatalf("the reserve stays: %+v", status)
+	for _, protocol := range []string{"blackhole", "block", "Block", "BLACKHOLE"} {
+		t.Run(protocol, func(t *testing.T) {
+			c := newReserveCoreAs(t, "", protocol, "b")
+			c.quiet("a")
+			status := c.start(reserveTimings())
+			if slices.ContainsFunc(status.Members, func(member FailoverMember) bool { return member.Reserve || member.Tag == "r" }) {
+				t.Fatalf("the reserve stays: %+v", status)
+			}
+			go c.fetch("site.test", "/", time.Second)
+			time.Sleep(time.Second)
+			if c.r.accepted.Load()+c.s.accepted.Load() != 0 {
+				t.Fatalf("the reserve was asked: r %d, s %d", c.r.accepted.Load(), c.s.accepted.Load())
+			}
+		})
 	}
-	go c.fetch("site.test", "/", time.Second)
-	time.Sleep(time.Second)
-	if c.r.accepted.Load()+c.s.accepted.Load() != 0 {
-		t.Fatalf("the reserve was asked: r %d, s %d", c.r.accepted.Load(), c.s.accepted.Load())
-	}
+}
+
+// A policy that does not run for a server closed for another reason leaves no reserve in use: a
+// core that started on one moves to the ordinary server, even the only one, and the traffic goes
+// there; with no ordinary server open the start fails.
+func TestReserveFallbackLeavesAReserveTheCoreStartedOn(t *testing.T) {
+	spec := FailoverSpec{Balancer: "elarni-failover", Members: []string{"a", "r", "s"}, Reserve: []string{"r", "s"},
+		Targets: reserveSpec().Targets, Transfers: reserveSpec().Transfers}
+	t.Run("one ordinary server", func(t *testing.T) {
+		c := newReserveCoreOn(t, "r", "s")
+		if err := startFailover(spec, reserveTimings()); err == nil || errors.Is(err, ErrFailoverNoServer) {
+			t.Fatalf("start: %v", err)
+		}
+		if answer := c.fetch("site.test", "/", 5*time.Second); answer != "a" {
+			t.Fatalf("through the core: %q", answer)
+		}
+		if c.r.accepted.Load() != 0 {
+			t.Fatalf("the reserve was asked %d times", c.r.accepted.Load())
+		}
+	})
+	t.Run("no ordinary server", func(t *testing.T) {
+		newReserveCoreOn(t, "r", "a", "s")
+		if err := startFailover(spec, reserveTimings()); !errors.Is(err, ErrFailoverNoServer) {
+			t.Fatalf("start: %v", err)
+		}
+	})
 }
 
 // A server named missing whose outbound is open is not replaced.
@@ -107,23 +143,28 @@ func TestReserveWithNoOpenServerDoesNotStart(t *testing.T) {
 
 // A replacement that is closed itself restores nothing, directly or by a reload.
 func TestReserveDoesNotRestoreAClosedOutbound(t *testing.T) {
-	c := newReserveCore(t, "a")
-	status := c.startMissing(reserveTimings(), "a")
-	closed := json.RawMessage(`{"tag":"a","protocol":"blackhole","settings":{"response":{"type":"http"}}}`)
-	if err := RestoreFailover(status.RestoreToken, []json.RawMessage{closed}); err == nil {
-		t.Fatal("a closed outbound was restored")
-	}
-	next := c.reconfigured(func(config map[string]any) {
-		var outbound map[string]any
-		_ = json.Unmarshal(closed, &outbound)
-		config["outbounds"].([]any)[0] = outbound
-	})
-	if err := ReloadRoutingRestoring(next, status.RestoreToken); err == nil {
-		t.Fatal("a reload restored a closed outbound")
-	}
-	time.Sleep(100 * time.Millisecond)
-	if now, _ := ReadFailover(); memberStates(now)["a"] != "missing" {
-		t.Fatalf("after the closed replacements: %+v", now)
+	for _, protocol := range []string{"blackhole", "block", "Block", "BlackHole"} {
+		t.Run(protocol, func(t *testing.T) {
+			// The server is missing under another of the blackhole's names.
+			c := newReserveCoreAs(t, "", "BLOCK", "a")
+			status := c.startMissing(reserveTimings(), "a")
+			closed := json.RawMessage(`{"tag":"a","protocol":"` + protocol + `","settings":{"response":{"type":"http"}}}`)
+			if err := RestoreFailover(status.RestoreToken, []json.RawMessage{closed}); err == nil {
+				t.Fatal("a closed outbound was restored")
+			}
+			next := c.reconfigured(func(config map[string]any) {
+				var outbound map[string]any
+				_ = json.Unmarshal(closed, &outbound)
+				config["outbounds"].([]any)[0] = outbound
+			})
+			if err := ReloadRoutingRestoring(next, status.RestoreToken); err == nil {
+				t.Fatal("a reload restored a closed outbound")
+			}
+			time.Sleep(100 * time.Millisecond)
+			if now, _ := ReadFailover(); memberStates(now)["a"] != "missing" {
+				t.Fatalf("after the closed replacements: %+v", now)
+			}
+		})
 	}
 }
 
@@ -250,27 +291,125 @@ func TestReserveRestoreTokenBindsTheSelectorAndThePath(t *testing.T) {
 	})
 }
 
-// A restore that fails part of the way changes nothing: the servers it put in place before stay
-// missing, closed, and in what the next reload compares with.
+// A restore that fails part of the way changes nothing: no connection goes through a server it
+// built before, and those stay missing, closed, and in what the next reload compares with.
 func TestReserveRestoreIsAllOrNothing(t *testing.T) {
 	c := newReserveCore(t, "a", "b")
 	c.startMissing(reserveTimings(), "a", "b")
-	previous := addRestoredOutbound
-	addRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) error {
-		if config.Tag == "b" {
-			return errors.New("refused")
+	coreServerMu.Lock()
+	server := coreServer
+	coreServerMu.Unlock()
+	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	previous := createRestoredOutbound
+	createRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) (any, error) {
+		if config.Tag != "b" {
+			return previous(server, config)
 		}
-		return previous(server, config)
+		// While the second one is being built, the first one routes nothing.
+		handler, _ := manager.GetHandler("a").(*proxyman.Handler)
+		if _, closed := handler.GetOutbound().(*blackhole.Handler); !closed {
+			t.Error("the first restored outbound is in use before the restore is")
+		}
+		dialThrough(server, "a")
+		if c.a.accepted.Load() != 0 {
+			t.Error("a connection went through the first restored outbound before the restore did")
+		}
+		return nil, errors.New("refused")
 	}
-	t.Cleanup(func() { addRestoredOutbound = previous })
+	t.Cleanup(func() { createRestoredOutbound = previous })
 	if err := c.restore("a", "b"); err == nil {
 		t.Fatal("a restore that failed part of the way succeeded")
 	}
 	c.checkStillMissing("a", "b")
-	addRestoredOutbound = previous
+	createRestoredOutbound = previous
 	if err := c.restore("a", "b"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// dialThrough opens a connection through the outbound tag, asks it for a page and waits a little
+// for its server.
+func dialThrough(server *core.Instance, tag string) {
+	ctx := session.SetForcedOutboundTagToContext(context.Background(), tag)
+	connection, err := core.Dial(ctx, server, xnet.TCPDestination(xnet.DomainAddress("site.test"), 80))
+	if err != nil {
+		return
+	}
+	defer connection.Close()
+	_, _ = fmt.Fprintf(connection, "GET / HTTP/1.1\r\nHost: site.test\r\n\r\n")
+	time.Sleep(300 * time.Millisecond)
+}
+
+// A network change that comes while the selector commits a verdict waits for it: what was checked
+// on the path before is committed before the change, never after.
+func TestReserveNetworkChangeWaitsForACommit(t *testing.T) {
+	c := newReserveCore(t)
+	var once sync.Once
+	changed := make(chan struct{})
+	var passed atomic.Bool
+	failoverCommitting = func() {
+		once.Do(func() {
+			go func() {
+				internet.SocketPathChanged()
+				close(changed)
+			}()
+			select {
+			case <-changed:
+				passed.Store(true)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+	t.Cleanup(func() {
+		StopFailover()
+		failoverCommitting = nil
+	})
+	status := c.start(reserveTimings())
+	<-changed
+	if passed.Load() {
+		t.Fatal("a network change went past a commit")
+	}
+	if status.Active != "a" {
+		t.Fatalf("after the start: %+v", status)
+	}
+	// The change comes after the verdict: the server in use is checked again on the new path.
+	waitFailover(t, "the check on the new path", func(now FailoverStatus) bool { return now.Checks > status.Checks })
+}
+
+// A network change while a reload restores a missing server and builds its rules waits for the
+// reload: the restore is committed with the path its lookups were made on, or not at all.
+func TestReserveNetworkChangeWaitsForARestoringReload(t *testing.T) {
+	c := newReserveCore(t, "a")
+	status := c.startMissing(reserveTimings(), "a")
+	var once sync.Once
+	changed := make(chan struct{})
+	var passed atomic.Bool
+	failoverCommitting = func() {
+		once.Do(func() {
+			go func() {
+				internet.SocketPathChanged()
+				close(changed)
+			}()
+			select {
+			case <-changed:
+				passed.Store(true)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+	t.Cleanup(func() {
+		StopFailover()
+		failoverCommitting = nil
+	})
+	// The first commit the hook sees is the reload's.
+	if err := ReloadRoutingRestoring(c.reconfigured(func(map[string]any) {}, "a"), status.RestoreToken); err != nil {
+		t.Fatal(err)
+	}
+	<-changed
+	if passed.Load() {
+		t.Fatal("a network change went past the reload's commit")
+	}
+	waitFailover(t, "the restore", func(now FailoverStatus) bool { return memberStates(now)["a"] != "missing" })
 }
 
 // A reload whose rules do not build restores nothing either.
@@ -314,8 +453,9 @@ func (c *reserveCore) checkStillMissing(tags ...string) {
 	}
 }
 
-// Each check of a reserve policy's start and of its way back downloads once, whatever the number
-// of transfer pages: the start's round fits the hosts' start deadlines.
+// A check of a reserve policy's start asks each transfer page at most once, within the time of one
+// download, and a check of its way back downloads once: the start's round fits the hosts' start
+// deadlines.
 func TestReserveChecksDownloadOncePerAttempt(t *testing.T) {
 	spec := reserveSpec()
 	spec.Transfers = append(spec.Transfers, FailoverTarget{URL: "https://probe.test/big?again"})
@@ -328,7 +468,7 @@ func TestReserveChecksDownloadOncePerAttempt(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
-		if r, s := c.r.downloads.Load(), c.s.downloads.Load(); r != 1 || s != 1 {
+		if r, s := c.r.downloads.Load(), c.s.downloads.Load(); r != 2 || s != 2 {
 			t.Fatalf("downloads: r %d, s %d", r, s)
 		}
 	})
@@ -355,5 +495,54 @@ func TestReserveChecksDownloadOncePerAttempt(t *testing.T) {
 func TestReserveStartRoundFitsTheVerdictBudget(t *testing.T) {
 	if bound := failoverStartBound(defaultFailoverTimings); bound > failoverVerdictBudget {
 		t.Fatalf("a start round takes up to %s, the budget is %s", bound, failoverVerdictBudget)
+	}
+}
+
+// A reserve whose first transfer page is down for it qualifies on its other one at the start.
+func TestReserveStartAsksTheOtherTransferPage(t *testing.T) {
+	spec := reserveSpec()
+	spec.Transfers = append(spec.Transfers, FailoverTarget{URL: "https://probe.test/big?again"})
+	c := newReserveCore(t)
+	c.quiet("a", "b", "s")
+	first := ""
+	c.r.lost.Store(&first)
+	if err := startFailover(spec, reserveTimings()); err != nil {
+		t.Fatal(err)
+	}
+	status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending })
+	if status.Active != "r" || status.Exhausted {
+		t.Fatalf("after the start: %+v", status)
+	}
+}
+
+// Each ordinary server's checks of the way back take the transfer pages in turn: with one page down
+// everywhere, or down for the server that answers again, and the other ordinary server failing its
+// transfers, the traffic still goes back.
+func TestReserveWayBackTakesEachServersPagesInTurn(t *testing.T) {
+	again := "again"
+	first := ""
+	for name, down := range map[string]map[string]*string{
+		"second page down":                 {"a": &again, "b": &again, "r": &again, "s": &again},
+		"first page down for the way back": {"a": &first},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := reserveSpec()
+			spec.Transfers = append(spec.Transfers, FailoverTarget{URL: "https://probe.test/big?again"})
+			c := newReserveCore(t)
+			for tag, page := range down {
+				c.servers[tag].lost.Store(page)
+			}
+			c.quiet("a", "b")
+			if err := startFailover(spec, reserveTimings()); err != nil {
+				t.Fatal(err)
+			}
+			if status := waitFailover(t, "the first verdict", func(status FailoverStatus) bool { return !status.Pending }); status.Active != "r" {
+				t.Fatalf("after the start: %+v", status)
+			}
+			c.b.unavailable.Store(true)
+			c.a.silent.Store(false)
+			c.b.silent.Store(false)
+			waitFailover(t, "the way back", func(status FailoverStatus) bool { return status.Active == "a" })
+		})
 	}
 }

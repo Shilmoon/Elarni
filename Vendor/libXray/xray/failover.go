@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/proxy/blackhole"
 	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -233,6 +235,8 @@ type failoverMember struct {
 	reserve bool
 	// Its outbound is closed until the host restores it (FailoverSpec.Missing).
 	missing bool
+	// Under a reserve policy its checks download its transfer pages in turn: the next one first.
+	download int
 }
 
 type failover struct {
@@ -247,6 +251,10 @@ type failover struct {
 	// The host saw the network change or the device wake; generation counts those changes.
 	changed    atomic.Bool
 	generation atomic.Uint64
+	// path holds a network change back while what was checked on the path before it is committed:
+	// the loop's moves and verdicts, and restores. A change comes before such a commit, which then
+	// commits nothing, or after it. Taken after coreServerMu, before the router's and f.mu.
+	path sync.Mutex
 	// instance tells this selector from any other, in this process or another one.
 	instance string
 
@@ -300,8 +308,6 @@ type failover struct {
 	backDone   sync.WaitGroup
 	backs      chan failoverBack
 	backLeft   time.Time
-	// Under a reserve policy each check downloads one transfer page, the next one each time.
-	download int
 	// The missing servers: when the host is next asked to look them up, at which step of the
 	// waits, and how many times it was asked; and the outbounds RestoreFailover put in place.
 	resolveAt   time.Time
@@ -329,7 +335,7 @@ func StartFailover(spec FailoverSpec) error {
 	return startFailover(spec, defaultFailoverTimings)
 }
 
-func startFailover(spec FailoverSpec, timings failoverTimings) error {
+func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer == nil || !coreServer.IsHealthy() {
@@ -344,6 +350,12 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 	if !routed || !managed || !dispatched {
 		return errors.New("failover_unsupported")
 	}
+	// A reserve policy that does not run leaves no metered reserve in use.
+	defer func() {
+		if err != nil && len(spec.Reserve) != 0 && !errors.Is(err, ErrFailoverNoServer) {
+			err = leaveReserve(routes, spec, err)
+		}
+	}()
 	if _, err := routes.GetOverrideTarget(spec.Balancer); err != nil || len(spec.Members) < 2 || len(spec.Members) > failoverMembers ||
 		len(spec.Targets) == 0 || len(spec.Targets) > failoverPages || len(spec.Transfers) > failoverPages {
 		return errors.New("failover_invalid")
@@ -526,8 +538,49 @@ func FailoverNetworkChanged() {
 }
 
 func (f *failover) pathChanged() {
+	f.path.Lock()
+	defer f.path.Unlock()
 	f.generation.Add(1)
 	f.changed.Store(true)
+}
+
+// failoverCommitting, when set, runs as a commit holds the path, after its check; tests change
+// the path in it.
+var failoverCommitting func()
+
+// settled holds a network change back for a commit of what the loop checked since it last took
+// one up: false, holding nothing, when one came meanwhile. The caller unlocks f.path.
+func (f *failover) settled() bool {
+	f.path.Lock()
+	if f.changed.Load() {
+		f.path.Unlock()
+		return false
+	}
+	if failoverCommitting != nil {
+		failoverCommitting()
+	}
+	return true
+}
+
+// leaveReserve is what a reserve policy's start that does not run (refused) leaves: a core that
+// started on a reserve (rule_sets.go) moves to the first ordinary server whose outbound is open, and
+// with none it fails, as a start without any server does (ErrFailoverNoServer). Holds coreServerMu.
+func leaveReserve(routes *router.Router, spec FailoverSpec, refused error) error {
+	if _, _, balancer, member := routes.Selected(); balancer != spec.Balancer || !slices.Contains(spec.Reserve, member) {
+		return refused
+	}
+	closed := closedOutbounds(runningConfig)
+	for _, tag := range spec.Members {
+		if slices.Contains(spec.Reserve, tag) || closed[tag] {
+			continue
+		}
+		if set, held := coreRuleSets.setOf(tag); held {
+			if _, err := routes.Select(spec.Balancer, tag, set); err == nil {
+				return refused
+			}
+		}
+	}
+	return ErrFailoverNoServer
 }
 
 // token is the restore token of the path the selector is on now.
@@ -545,8 +598,9 @@ func FailoverVerdictBudget() time.Duration { return failoverVerdictBudget }
 
 // failoverStartBound is the longest a policy's start round takes: the first server's strict probe,
 // then each other one (failoverPrimaries and failoverReserves at most) probed strictly and, when
-// it passed, one download. A first server that is a reserve, which only a start without any
-// ordinary server's address has, leaves one reserve to ask after it, so it takes less.
+// it passed, the time of one download, in which it may ask another page too (qualifies). A first
+// server that is a reserve, which only a start without any ordinary server's address has, leaves
+// one reserve to ask after it, so it takes less.
 func failoverStartBound(timings failoverTimings) time.Duration {
 	download := timings.probe + timings.transfer.Total
 	return timings.probe + (failoverPrimaries+failoverReserves-1)*(timings.probe+download)
@@ -771,15 +825,28 @@ func (f *failover) ask(parent context.Context, tag, set string, strict bool) boo
 	return passed || !strict && heard.Load()
 }
 
-// downloads are the transfer pages one check of a member downloads: all of them, or under a reserve
-// policy, whose checks must fit the hosts' deadlines, one, the next one each time. The loop's own.
-func (f *failover) downloads() []FailoverTarget {
+// downloads are the transfer pages a check of member asks, in order: all of them, or under a reserve
+// policy the member's next one first, a page further for each check of that member: a page that is
+// down for one server misses none of them for good. The loop's own.
+func (f *failover) downloads(member *failoverMember) []FailoverTarget {
 	if !f.policy || len(f.spec.Transfers) == 0 {
 		return f.spec.Transfers
 	}
-	next := f.download % len(f.spec.Transfers)
-	f.download++
-	return f.spec.Transfers[next : next+1]
+	next := member.download % len(f.spec.Transfers)
+	member.download++
+	return append(slices.Clone(f.spec.Transfers[next:]), f.spec.Transfers[:next]...)
+}
+
+// qualifies is the transfer check of a move: under a reserve policy, whose start must fit the
+// hosts' deadlines (failoverStartBound), the member's next page and, when that says nothing, the
+// others, all within the time of one download.
+func (f *failover) qualifies(ctx context.Context, member *failoverMember) string {
+	if !f.policy {
+		return f.transfer(ctx, member.tag, member.set, f.spec.Transfers)
+	}
+	within, cancel := context.WithTimeout(ctx, f.timings.probe+f.timings.transfer.Total)
+	defer cancel()
+	return f.transfer(within, member.tag, member.set, f.downloads(member))
 }
 
 // transfer downloads through a member, one target after another: ok when one passed, stalled
@@ -986,7 +1053,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 			continue
 		}
 		if len(f.spec.Transfers) != 0 {
-			switch verdict := f.transfer(ctx, member.tag, member.set, f.downloads()); {
+			switch verdict := f.qualifies(ctx, member); {
 			case verdict == nodep.TransferStalled:
 				member.fail("stalled", time.Time{})
 				member.carried = false
@@ -1000,10 +1067,11 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		// The move is the server, its rules and its DNS in one step, made when the checks that
 		// allowed it still speak for the network the device is on; one that cannot be made
 		// changes nothing.
-		if ctx.Err() != nil || f.changed.Load() {
+		if ctx.Err() != nil || !f.settled() {
 			return
 		}
 		if _, err := f.routes.Select(f.spec.Balancer, member.tag, member.set); err != nil {
+			f.path.Unlock()
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
 				"Failover: server [%s] could not be selected (%v); skipping it.", member.tag, err)})
 			member.fail("select", time.Time{})
@@ -1022,6 +1090,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		f.transferred, f.transferAt = f.since, f.since.Add(f.timings.transferEvery)
 		f.stalls, f.due, f.suspected, f.doubts = 0, false, false, 0
 		f.publish()
+		f.path.Unlock()
 		f.reap(f.since)
 		// After the reap: what a lookup left on the failed server is closed before it is made again,
 		// and it must not wait for a query that the core's DNS client sent through that server.
@@ -1033,7 +1102,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		f.mu.Unlock()
 		return
 	}
-	if f.changed.Load() {
+	if !f.settled() {
 		return
 	}
 	if !f.exhausted {
@@ -1061,6 +1130,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 	}
 	f.rounds++
 	f.publish()
+	f.path.Unlock()
 	// No move is coming that a failed lookup could wait for.
 	f.doubt(false)
 }
@@ -1116,8 +1186,8 @@ func (f *failover) run(ctx context.Context) {
 			// A reserve qualifies with a transfer that passed too, and a check made on the path
 			// before a network change qualifies nothing.
 			f.qualifying, f.unchecked = false, false
-			passed := f.check(ctx, true) && (!member.reserve || f.transfer(ctx, member.tag, member.set, f.downloads()) == nodep.TransferOK)
-			if f.changed.Load() {
+			passed := f.check(ctx, true) && (!member.reserve || f.qualifies(ctx, member) == nodep.TransferOK)
+			if !f.settled() {
 				f.qualifying = true
 				continue
 			}
@@ -1127,8 +1197,10 @@ func (f *failover) run(ctx context.Context) {
 					f.enterReserve(now)
 				}
 				f.publish()
+				f.path.Unlock()
 				continue
 			}
+			f.path.Unlock()
 			f.round(ctx, "probe", now)
 			// A round the network changed under has no verdict: the next tick asks again.
 			f.qualifying = f.pending
@@ -1148,16 +1220,17 @@ func (f *failover) run(ctx context.Context) {
 				recovered = f.transferCheck(ctx) == nodep.TransferOK
 			}
 			// A check made on the path before a network change speaks for nothing.
-			if f.policy && f.changed.Load() {
-				continue
-			}
 			if recovered {
+				if !f.settled() {
+					continue
+				}
 				member.recovered()
 				f.exhausted, f.rounds, f.failures, f.stalls = false, 0, 0, 0
 				if member.reserve {
 					f.enterReserve(now)
 				}
 				f.publish()
+				f.path.Unlock()
 				continue
 			}
 			f.round(ctx, reason, member.doubted)
@@ -1348,21 +1421,37 @@ func RestoreFailover(token string, outbounds []json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	swap, err := restoreOutbounds(all)
+	swap, err := stageRestore(all)
 	if err != nil {
 		return err
 	}
-	// The path may have changed while the outbounds were put in place.
-	if f.token() != token {
-		swap.undo()
+	// The outbounds go in place only on the path the lookups were made on, and the path does not
+	// change until the selector has them.
+	if !f.restoring(token) {
+		swap.discard()
 		return ErrRestoreStale
 	}
+	defer f.path.Unlock()
+	swap.commit()
 	for _, item := range all {
 		runningConfig = withOutbound(runningConfig, item.tag, raws[item.tag])
 	}
-	swap.keep()
 	f.restoredAll(swap.done)
 	return nil
+}
+
+// restoring holds a network change back for a restore made under token: false, holding nothing,
+// when the path is another one now. The caller unlocks f.path.
+func (f *failover) restoring(token string) bool {
+	f.path.Lock()
+	if f.token() != token {
+		f.path.Unlock()
+		return false
+	}
+	if failoverCommitting != nil {
+		failoverCommitting()
+	}
+	return true
 }
 
 // restorable is the selector the outbounds are restored to, when each is a missing server's, leads
@@ -1387,70 +1476,66 @@ func restorable(all []restoring, token string) (*failover, error) {
 	return f, nil
 }
 
-// addRestoredOutbound adds a restored outbound to the core; tests make it fail.
-var addRestoredOutbound = core.AddOutboundHandler
+// createRestoredOutbound builds a restored outbound, not yet in the core; tests make it fail.
+var createRestoredOutbound = func(server *core.Instance, config *core.OutboundHandlerConfig) (any, error) {
+	return core.CreateObject(server, config)
+}
 
-// restoreSwap is what restoreOutbounds put in place: the restored servers, and the closed
-// outbounds they took the place of, which undo puts back and keep closes.
+// restoreSwap is a restore staged by stageRestore: the restored servers' outbounds, built and not in
+// the core yet, which commit puts in the place of their closed ones and discard closes.
 type restoreSwap struct {
 	manager outbound.Manager
 	done    []failoverRestored
-	old     []outbound.Handler
+	staged  []*proxyman.Handler
 }
 
-func (s *restoreSwap) undo() {
-	for i := len(s.done) - 1; i >= 0; i-- {
-		tag := s.done[i].tag
-		restored := s.manager.GetHandler(tag)
-		_ = s.manager.RemoveHandler(context.Background(), tag)
-		if restored != nil {
-			_ = common.Close(restored)
-		}
-		if s.old[i] != nil {
-			_ = s.manager.AddHandler(context.Background(), s.old[i])
-		}
+func (s *restoreSwap) discard() {
+	for _, handler := range s.staged {
+		_ = common.Close(handler)
 	}
-	s.done, s.old = nil, nil
+	s.done, s.staged = nil, nil
 }
 
-func (s *restoreSwap) keep() {
-	for _, old := range s.old {
+// commit swaps each closed outbound for its restored one; neither step fails for a tag the core
+// has, which coreServerMu keeps. Holds coreServerMu.
+func (s *restoreSwap) commit() {
+	ctx := context.Background()
+	for _, handler := range s.staged {
+		old := s.manager.GetHandler(handler.Tag())
+		_ = s.manager.RemoveHandler(ctx, handler.Tag())
+		_ = s.manager.AddHandler(ctx, handler)
 		if old != nil {
 			_ = common.Close(old)
 		}
 	}
 }
 
-// restoreOutbounds puts each outbound in the place of its closed one: all of them, or, when one
-// cannot take it, none. Holds coreServerMu.
-func restoreOutbounds(all []restoring) (*restoreSwap, error) {
+// stageRestore builds the outbound of each server it restores, none of them in the core, so that
+// nothing is routed through one before the whole restore is committed: all of them, or, when one
+// does not build or is closed itself, none. Holds coreServerMu.
+func stageRestore(all []restoring) (*restoreSwap, error) {
 	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	if !managed {
 		return nil, errors.New("failover_unsupported")
 	}
 	swap := &restoreSwap{manager: manager}
 	for _, item := range all {
-		old := manager.GetHandler(item.tag)
-		if err := manager.RemoveHandler(context.Background(), item.tag); err != nil {
-			swap.undo()
-			return nil, fmt.Errorf("xray_reload_failed: %w", err)
-		}
-		err := addRestoredOutbound(coreServer, item.config)
-		handler, watched := manager.GetHandler(item.tag).(*proxyman.Handler)
+		built, err := createRestoredOutbound(coreServer, item.config)
+		handler, watched := built.(*proxyman.Handler)
 		if err != nil || !watched {
-			// This one's closed outbound goes back, and so do those of the ones before it.
-			if added := manager.GetHandler(item.tag); added != nil {
-				_ = manager.RemoveHandler(context.Background(), item.tag)
-				_ = common.Close(added)
+			if built != nil {
+				_ = common.Close(built)
 			}
-			if old != nil {
-				_ = manager.AddHandler(context.Background(), old)
-			}
-			swap.undo()
+			swap.discard()
 			return nil, fmt.Errorf("xray_reload_failed: %v", err)
 		}
+		swap.staged = append(swap.staged, handler)
 		swap.done = append(swap.done, failoverRestored{tag: item.tag, health: handler.Health()})
-		swap.old = append(swap.old, old)
+		// A blackhole by any of its names takes no connection: nothing is restored to one.
+		if _, closed := handler.GetOutbound().(*blackhole.Handler); closed {
+			swap.discard()
+			return nil, errors.New("failover_invalid")
+		}
 	}
 	return swap, nil
 }
@@ -1467,12 +1552,19 @@ func (f *failover) restoredAll(done []failoverRestored) {
 	}
 }
 
-// closedOutbound reports whether an outbound is closed: a blackhole takes no connection anywhere.
+// closedProtocol reports whether an outbound's protocol is closed: a blackhole, by either of the
+// names Xray gives it, in any case (infra/conf/xray.go), takes no connection anywhere.
+func closedProtocol(protocol string) bool {
+	protocol = strings.ToLower(protocol)
+	return protocol == "blackhole" || protocol == "block"
+}
+
+// closedOutbound reports whether an outbound is closed.
 func closedOutbound(raw json.RawMessage) bool {
 	var named struct {
 		Protocol string `json:"protocol"`
 	}
-	return json.Unmarshal(raw, &named) != nil || named.Protocol == "blackhole"
+	return json.Unmarshal(raw, &named) != nil || closedProtocol(named.Protocol)
 }
 
 // closedOutbounds are the tags of the closed outbounds of a configuration.
@@ -1486,7 +1578,7 @@ func closedOutbounds(configJSON string) map[string]bool {
 	closed := map[string]bool{}
 	if json.Unmarshal([]byte(configJSON), &config) == nil {
 		for _, item := range config.Outbounds {
-			if item.Protocol == "blackhole" {
+			if closedProtocol(item.Protocol) {
 				closed[item.Tag] = true
 			}
 		}
@@ -1624,7 +1716,8 @@ func (f *failover) goBack(ctx context.Context, now time.Time) {
 	tag, set, transfer := member.tag, member.set, f.backFirst >= 0
 	var downloads []FailoverTarget
 	if transfer {
-		downloads = f.downloads()
+		// One download for each check of the way back.
+		downloads = f.downloads(member)[:1]
 	}
 	f.backSerial++
 	back := failoverBack{serial: f.backSerial, generation: f.generation.Load(), epoch: f.epoch, candidate: candidate}
@@ -1659,8 +1752,11 @@ func (f *failover) cameBack(back failoverBack) {
 	}
 	f.stopBack()
 	now := time.Now()
-	if back.generation != f.generation.Load() || f.changed.Load() || back.epoch != f.epoch || !f.policy ||
-		!f.members[f.active].reserve || f.exhausted {
+	if !f.settled() {
+		return
+	}
+	defer f.path.Unlock()
+	if back.generation != f.generation.Load() || back.epoch != f.epoch || !f.policy || !f.members[f.active].reserve || f.exhausted {
 		return
 	}
 	failed := func() {

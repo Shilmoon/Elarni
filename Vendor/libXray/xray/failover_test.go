@@ -62,6 +62,9 @@ type failoverServer struct {
 	delay atomic.Int64
 	// downloads counts the "/big" requests it was asked.
 	downloads atomic.Int64
+	// lost, when set, is the query of the one "/big" page it answers with a 503, as a page that is
+	// down for this server.
+	lost atomic.Pointer[string]
 
 	// accepted counts the connections it took, and left those of them that began with a TLS hello
 	// and were closed from the other end.
@@ -218,7 +221,7 @@ func (s *failoverServer) answer(connection net.Conn) {
 	body := s.name
 	if request.URL.Path == "/big" {
 		s.downloads.Add(1)
-		if s.unavailable.Load() {
+		if lost := s.lost.Load(); s.unavailable.Load() || lost != nil && *lost == request.URL.RawQuery {
 			send("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			_ = connection.Close()
 			return

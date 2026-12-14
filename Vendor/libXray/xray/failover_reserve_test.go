@@ -60,6 +60,12 @@ func newReserveCore(t *testing.T, closed ...string) *reserveCore {
 // had moved to; "" for the first one.
 func newReserveCoreOn(t *testing.T, start string, closed ...string) *reserveCore {
 	t.Helper()
+	return newReserveCoreAs(t, start, "blackhole", closed...)
+}
+
+// newReserveCoreAs is newReserveCoreOn whose closed outbounds have protocol, a name of Xray's blackhole.
+func newReserveCoreAs(t *testing.T, start, protocol string, closed ...string) *reserveCore {
+	t.Helper()
 	trusted, pool := reserveCertificate(t)
 	previous := failoverRoots
 	failoverRoots = pool
@@ -72,7 +78,7 @@ func newReserveCoreOn(t *testing.T, start string, closed ...string) *reserveCore
 	}
 	outbound := func(tag string, server *failoverServer) any {
 		if slices.Contains(closed, tag) {
-			return map[string]any{"tag": tag, "protocol": "blackhole", "settings": map[string]any{}}
+			return map[string]any{"tag": tag, "protocol": protocol, "settings": map[string]any{}}
 		}
 		return map[string]any{"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": server.address}}
 	}
