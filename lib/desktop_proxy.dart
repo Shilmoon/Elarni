@@ -152,6 +152,7 @@ final class DesktopProxy {
   // The revision of each of those servers' configs the core runs. A refresh
   // may give a backup another one, which the tunnel does not take.
   Map<String, Object?> _coreRevisions = const {};
+  Map<String, Set<String>> _coreProbeLanes = const {};
   // What the running core was started with, the session its helper compares
   // a reload with, whether it runs a provider's reserve group (its selector
   // then owns the choice among the group, docs/PROVIDERS.md), and the core's

@@ -548,6 +548,11 @@ extension _ProxyRuntime on DesktopProxy {
     _coreLayout = failover == null
         ? null
         : (server: ready!.server, backups: ready.backups);
+    // A refresh may retain the running tunnel after a per-app target disappears.
+    _coreProbeLanes = {
+      if (_coreGroup)
+        for (final id in _coreNodes.values) id: catalog.probeLanes(catalog.node(id)),
+    };
     _coreRevisions = {
       for (final id in _coreNodes.values)
         id: catalog.node(id)['configurationRevision'] ?? id,
@@ -639,7 +644,7 @@ extension _ProxyRuntime on DesktopProxy {
             jsonEncode(_runtimeSettings(before.settings)))
       return false;
     try {
-      final ready = await _prepareTunnel(candidate, reload: true);
+      final ready = await _prepareTunnel(candidate, reload: true, automatic: true);
       _checkGeneration(generation);
       if (_process != launch || _state != 'connected') return false;
       await _native(

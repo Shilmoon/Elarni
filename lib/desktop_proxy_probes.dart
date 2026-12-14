@@ -66,8 +66,15 @@ extension _ProxyProbes on DesktopProxy {
         ? _coreNodes[_coreStatus?['active']] ?? catalog.selected
         : catalog.selected;
     final id = protocol == 'activeProxy' ? running : args['nodeId'];
-    if (id is! String || catalog.node(id)['format'] != 'xrayProfile')
+    if (id is! String) throw desktopError('invalid_profile');
+    final active =
+        _state == 'connected' &&
+        id == running &&
+        {'proxy', 'activeProxy'}.contains(protocol);
+    final retained = active && _coreGroup ? _coreRevisions[id] : null;
+    if (retained == null && catalog.node(id)['format'] != 'xrayProfile') {
       throw desktopError('invalid_profile');
+    }
     final timeout = args['timeout']! as int;
     // A transfer check (N9-01) instead of a latency probe: its answer is a
     // verdict, whatever the bytes did.
@@ -82,11 +89,9 @@ extension _ProxyProbes on DesktopProxy {
             mode: args['mode'] as String? ?? 'default',
           )
         : Duration(seconds: timeout);
-    final active =
-        _state == 'connected' &&
-        id == running &&
-        {'proxy', 'activeProxy'}.contains(protocol);
     final moves = _coreMoves;
+    bool obsolete() => moves != _coreMoves &&
+        (active || _coreNodes[_coreStatus?['active']] == id);
     void fits() {
       if (deadline != null && _now + limit.inMilliseconds / 1000 > deadline)
         throw desktopError('deadline');
@@ -99,7 +104,9 @@ extension _ProxyProbes on DesktopProxy {
       // the next (40 ms let two handshakes 46 ms apart through on loaded CI).
       // Starts toward one SNI or server, the selected one's checks included,
       // are 500 ms apart.
-      final lanes = catalog.probeLanes(catalog.node(id));
+      final lanes = retained != null
+          ? _coreProbeLanes[id] ?? const <String>{}
+          : catalog.probeLanes(catalog.node(id));
       for (;;) {
         _checkGeneration(generation);
         final now = _clock.elapsedMilliseconds;
@@ -283,13 +290,13 @@ extension _ProxyProbes on DesktopProxy {
       }
       _checkGeneration(generation, manualProbe);
       // Through a tunnel whose core moved meanwhile: of no one member.
-      if ((active || _coreGroup && id == catalog.selected) && moves != _coreMoves) {
+      if (obsolete()) {
         throw desktopError('cancelled');
       }
       return {
         'nodeId': id,
         'configurationRevision':
-            catalog.node(id)['configurationRevision'] ?? id,
+            retained ?? catalog.node(id)['configurationRevision'] ?? id,
         'protocol': protocol,
         'status': 'success',
         'latencyMs': latency,
@@ -306,7 +313,7 @@ extension _ProxyProbes on DesktopProxy {
         rethrow;
       }
       _checkGeneration(generation, manualProbe);
-      if (active && moves != _coreMoves) throw desktopError('cancelled');
+      if (obsolete()) throw desktopError('cancelled');
       const code = 'ping_failed';
       throw PlatformException(
         code: code,

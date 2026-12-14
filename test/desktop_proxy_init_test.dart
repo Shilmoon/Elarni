@@ -111,7 +111,7 @@ final class _ReserveGroup {
   Future<String?> Function()? ping;
   CatalogMap? tracePayload;
   Future<void>? reloadReply;
-  bool perApp = false;
+  bool perApp = false, third = false;
   // The members compileTunnel took (null: both), and the core's first status,
   // sent with its start's reply.
   List<CatalogMap>? members;
@@ -185,7 +185,7 @@ final class _ReserveGroup {
           'name': 'Sub A',
           'reserve': {
             'primary': ['node-a'],
-            'reserve': ['node-b'],
+            'reserve': ['node-b', if (third) 'node-c'],
           },
           'status': 'ready',
           'format': 'source',
@@ -193,6 +193,7 @@ final class _ReserveGroup {
             for (final (id, host, port) in [
               ('node-a', 'edge-a.example', 1080),
               ('node-b', '127.0.0.1', 1081),
+              if (third) ('node-c', '127.0.0.1', 1082),
             ])
               {
                 'id': id,
@@ -215,6 +216,11 @@ final class _ReserveGroup {
           ...(server('127.0.0.1', 1081)['outbounds']! as List).single as Map,
           'tag': 'elarni-failover-b',
         },
+        if (third)
+          {
+            ...(server('127.0.0.1', 1082)['outbounds']! as List).single as Map,
+            'tag': 'elarni-failover-c',
+          },
         if (perApp)
           {
             ...(server('app.example', 1082)['outbounds']! as List).single as Map,
@@ -267,6 +273,8 @@ final class _ReserveGroup {
       platformIO: (_, _) async => {},
       domainIO: (operation, payload) async {
         switch (operation) {
+          case 'compileProfile':
+            return {'configUtf8': jsonEncode(server('edge-a.example', 1080))};
           case 'compileTunnel':
             return {
               'configUtf8': jsonEncode(compiled),
@@ -277,6 +285,7 @@ final class _ReserveGroup {
                     [
                       {'tag': 'proxy'},
                       {'tag': 'elarni-failover-b', 'candidate': 0},
+                      if (third) {'tag': 'elarni-failover-c', 'candidate': 1},
                     ],
               },
             };
@@ -2370,6 +2379,39 @@ void main() {
       expect(entry(ordinary)['lastSuccessRevision'], 'cfg-node-a');
     },
   );
+
+  test('a move from B to C leaves an independent probe of A intact', () async {
+    final group = _ReserveGroup()
+      ..third = true
+      ..mapping = {'addresses': ['192.0.2.10']};
+    await group.open();
+    await group.proxy.request('connect');
+    void move(int seq, String tag) => group.emit('failover', {
+      'active': tag, 'seq': seq, 'switches': seq, 'members': [],
+    });
+    move(1, 'elarni-failover-b');
+    await pumpEventQueue();
+    final pending = Completer<String?>();
+    var calls = 0;
+    group.ping = () { calls++; return pending.future; };
+    Future<Object?> check(String id) async {
+      try {
+        final response = await group.proxy.control.pingNode(
+          id, protocol: 'proxy', method: 'GET', mode: 'default',
+          timeout: 5, url: 'https://127.0.0.1:9/204',
+        );
+        return response.nodeId;
+      } on PlatformException catch (error) {
+        return error.code;
+      }
+    }
+    final entry = check('node-a'), next = check('node-c');
+    await group.until(() => calls >= 2);
+    move(2, 'elarni-failover-c');
+    await pumpEventQueue();
+    pending.complete(jsonEncode({'success': true, 'data': {'delay': 1}}));
+    expect(await Future.wait([entry, next]), ['node-a', 'cancelled']);
+  });
 
   test('a live reserve owns both the packet path and the exit check', () async {
     final group = _ReserveGroup()

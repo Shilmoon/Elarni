@@ -64,7 +64,7 @@ extension _ProxyAutomation on DesktopProxy {
             proxy: _tunnelFetchProxy(),
           );
           return candidate.routingSnapshot();
-        });
+        }, automatic: true);
       } else {
         await _invoke('refreshRoutingGeofiles', {
           'id': geo!['id'],
@@ -358,14 +358,13 @@ extension _ProxyAutomation on DesktopProxy {
     };
     // The core's latest ask, on the path, selector and core it asked on.
     bool asking() =>
-        _coreReady == ready &&
         _process == launch &&
         _pathEpoch == path &&
         _coreResolve == status['resolve'] &&
         (_coreStatus?['restoreToken'] == null ||
             _coreStatus?['restoreToken'] == token) &&
         _state == 'connected';
-    bool current() => asking() && _operation == null;
+    bool current() => asking() && _coreReady == ready && _operation == null;
     if (token is! String ||
         token.isEmpty ||
         missing.isEmpty ||
@@ -381,6 +380,7 @@ extension _ProxyAutomation on DesktopProxy {
       final fresh = await _prepareTunnel(
         catalog,
         reload: true,
+        automatic: true,
         stageAddresses: (publish) => publishAddresses = publish,
       );
       if (!current()) throw desktopError('cancelled');
@@ -448,7 +448,9 @@ extension _ProxyAutomation on DesktopProxy {
       );
     } on Object {
       // An operation that began meanwhile goes first; the ask waits for it.
-      if (asking() && _operation != null) _restoreAsked ??= status;
+      if (asking() && (_operation != null || _coreReady != ready)) {
+        _restoreAsked ??= status;
+      }
     }
   }
 
