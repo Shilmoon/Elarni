@@ -428,6 +428,11 @@ struct ConnectionEditor: View {
     }
     return (merge(kind: kind, saved: model.settings, draft: sent, base: from, typed: typed), queued?.skipped)
   }
+  /// What the saves behind are compared with once a save that went without the skipped changes is through: the
+  /// skipped one's base with what this save changed, so a field it saved and that is picked back is a change.
+  static func moved(_ skipped: IOSTunnelSettings?, kind: Kind, sent: IOSTunnelSettings, from: IOSTunnelSettings, typed: Bool) -> IOSTunnelSettings? {
+    skipped.map { merge(kind: kind, saved: $0, draft: sent, base: from, typed: typed) }
+  }
   private var valid: Bool { (try? merged(typed: true).validate()) != nil }
   private func save(leaving: Bool) {
     Self.save(model, kind: kind, value: $value, base: $base, queued: $queued, leaving: leaving) { if !inline && !leaving { dismiss() } }
@@ -442,7 +447,8 @@ struct ConnectionEditor: View {
     model.launchShown({
       let (next, left) = turn(model, kind: kind, sent: sent, from: from, typed: true, queued: queued.wrappedValue)
       try await model.saveSettings(next)
-      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued, skipped: left)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued,
+            skipped: moved(left, kind: kind, sent: sent, from: from, typed: true))
       done()
     }, failed: {
       let reverted = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
@@ -486,7 +492,8 @@ struct ConnectionEditor: View {
       // with): its changes stay in the draft, and the next save of the page carries them.
       guard (try? next.validate()) != nil else { QueuedSaves.end(queued, skipped: left ?? from); return }
       try await model.saveSettings(next)
-      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued, skipped: left)
+      saved(next, kind: kind, sent: sent, value: value, base: base, queued: queued,
+            skipped: moved(left, kind: kind, sent: sent, from: from, typed: full))
     }, failed: {
       value.wrappedValue = QueuedSaves.refuse(queued, base: base.wrappedValue, draft: value.wrappedValue) { revertSwitches($0, sent: $1, base: $2, kind: kind) }
     })

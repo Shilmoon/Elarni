@@ -4124,6 +4124,24 @@ final class ElarniTests: XCTestCase {
     }
   }
 
+  // A save that went without a skipped one moves on what the skipped one is compared with: Off saved that way and
+  // Standard picked back before leaving saves Standard, not Off.
+  func testALevelPickedBackAfterASaveThatWentWithoutASkippedOneIsSaved() async throws {
+    let (model, tunnel, cleanup) = try await makeSaveFixture(.standard); defer { cleanup() }
+    tunnel.pauseSave = true
+    model.launchShown { try await model.saveSettings { $0.includedRoutes = ["10.0.0.0/8"] } }
+    while tunnel.pendingSave == nil { await Task.yield() }
+    let page = Page(model.settings)
+    let save = { ConnectionEditor.saveSwitches(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding) }
+    page.value.enforceRoutes = true; save(); page.value.killSwitch = .off; save()
+    page.value.includedRoutes = ["172.16.0.0/12"]; page.value.killSwitch = .standard
+    ConnectionEditor.save(model, kind: .routes, value: page.valueBinding, base: page.baseBinding, queued: page.queuedBinding, leaving: true)
+    tunnel.resumeSave(error: IOSAppError.providerUnavailable); await settled(model)
+    XCTAssertEqual(model.settings.killSwitch, .standard)
+    XCTAssertTrue(model.settings.enforceRoutes)
+    XCTAssertEqual(model.settings.includedRoutes, ["172.16.0.0/12"])
+  }
+
   // A page opened while a level was on its way shows it. The level refused, the page's own switch save shows what
   // is saved in the fields it did not change.
   func testASwitchSaveShowsWhatIsSavedInWhatThePageDidNotChange() async throws {
