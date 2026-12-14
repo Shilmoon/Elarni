@@ -18,6 +18,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'elarni_app_test.dart'
     show closeSettings, openRecovery, openTroubleshoot;
 import 'support/fake_tunnel_control.dart';
+import 'support/subscriptions_page.dart' show serverMenu, showSubscription;
 
 Future<void> start(
   WidgetTester tester,
@@ -142,6 +143,51 @@ Future<void> _addBackupsInDialog(WidgetTester t, List<String> ids) async {
 }
 
 void main() {
+  testWidgets('retry discards the previous group exit without a stop event', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()..phase = 'connected';
+    control.automation['core'] = {'activeNodeID': 'b', 'switches': 1};
+    control.onPing = (id) async => PingResult(
+      nodeId: id,
+      status: 'success',
+      latencyMs: 40,
+      timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
+      exitIP: '203.0.113.7',
+      exitCountry: 'DE',
+    );
+    await start(tester, control, true);
+    Future<void> servers() async {
+      await tester.tap(find.byKey(const Key('nav-subscriptions')));
+      await tester.pumpAndSettle();
+      await showSubscription(tester, 'Fixture');
+    }
+
+    await servers();
+    await serverMenu(tester, 'b', 'Check exit');
+    final previous = find.textContaining('203.0.113.7');
+    expect(previous, findsOneWidget);
+    await closeSettings(tester);
+    await openTroubleshoot(tester);
+    final selection = Completer<NodeSelectionResult>();
+    control.onSelect = () => selection.future;
+    await tester.tap(find.text('Retry selected server'));
+    await tester.pump();
+    expect(control.selectedIDs, ['a']);
+    expect(control.disconnectCalls, 1);
+    selection.complete(
+      NodeSelectionResult(state: control.phase, subscriptions: control.snapshot),
+    );
+    await tester.pumpAndSettle();
+    expect(control.connectCalls, 1);
+    await tester.tap(find.text('Close'));
+    await tester.pumpAndSettle();
+    await servers();
+    expect(find.byKey(const ValueKey('node:b')), findsOneWidget);
+    expect(previous, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   test('diagnostics preserve Linux platform identity', () {
     final report = connectionDiagnostics(
       platform: 'linux',

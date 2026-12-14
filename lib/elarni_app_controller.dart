@@ -2246,6 +2246,7 @@ extension _HomeController on _ElarniHomeState {
         if (stopped != 'disconnected') {
           throw PlatformException(code: 'disconnect_timed_out');
         }
+        _set(() => _noteTunnelState(TunnelState.disconnected));
       }
       if (retrySelected && selectedId != null) {
         final selected = await widget.tunnelControl.selectNode(selectedId);
