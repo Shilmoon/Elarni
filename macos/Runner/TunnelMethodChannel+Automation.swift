@@ -114,7 +114,7 @@ extension TunnelMethodChannel {
       let selected = try await loadManager()
       try await setOnDemand(selected,
         enabled: commands.intent == .connected && settingsStore.current.onDemandEnabled && !configuration.enabled,
-        retainingProtection: commands.intent == .connected && settingsStore.current.includeAllNetworks,
+        retainingProtection: commands.intent == .connected && settingsStore.current.retainsProtection,
         untrustedWiFi: untrustedWiFiArmed)
       automationPaused = false
     } catch RunnerTunnelError.notPrepared {
@@ -675,11 +675,11 @@ extension TunnelMethodChannel {
           try? await self.setOnDemand(
             current,
             enabled: self.settingsStore.current.onDemandEnabled && !self.automationConfiguration.enabled,
-            retainingProtection: self.settingsStore.current.includeAllNetworks,
+            retainingProtection: self.settingsStore.current.retainsProtection,
             untrustedWiFi: self.untrustedWiFiArmed
           )
           if current.connection.status == .disconnected {
-            try? await self.connect()
+            try? await self.connect(automatic: true)
             try? await self.waitForConnected()
           }
         }
@@ -1042,7 +1042,7 @@ extension TunnelMethodChannel {
     }
     defer { deadlineTask?.cancel() }
     try await setOnDemand(selected, enabled: false,
-      retainingProtection: commands.intent == .connected && settingsStore.current.includeAllNetworks)
+      retainingProtection: commands.intent == .connected && settingsStore.current.retainsProtection)
     guard ![.connecting, .disconnecting].contains(selected.connection.status) else {
       automation.scheduleHealth(now: self.automationNow(), jitter: 0)
       return
@@ -1053,7 +1053,7 @@ extension TunnelMethodChannel {
       do {
         try await prepareSelectedConnection()
         try requireAutomationContext(context, allowOffline: restartingOffline)
-        try await connect()
+        try await connect(automatic: true)
         try await waitForConnected()
         try requireAutomationContext(context, allowOffline: restartingOffline)
       } catch RunnerTunnelError.invalidState {
@@ -1383,7 +1383,7 @@ extension TunnelMethodChannel {
         // with the same protection settings; never relax routes to pre-probe it.
         try await persistPlan(candidate.plan)
         try requireAutomationContext(candidate)
-        try await connect()
+        try await connect(automatic: automatic)
         try await waitForConnected()
       } else {
         do {
@@ -1454,7 +1454,7 @@ extension TunnelMethodChannel {
           try await persistPlan(previous.plan)
         } else if currentManager.connection.status == .disconnected {
           try await persistPlan(previous.plan)
-          try await connect()
+          try await connect(automatic: automatic)
           try await waitForConnected()
         } else {
           do {

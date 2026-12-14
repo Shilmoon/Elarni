@@ -405,6 +405,11 @@ struct NativeControlChecks {
     await record("reassertingSettingsCheck") { try await reassertingSettingsCheck(defaults: defaults) }
     await record("settlingSettingsCheck") { try await settlingSettingsCheck(defaults: defaults) }
     await record("settlingOnDemandCheck") { try await settlingOnDemandCheck(defaults: defaults) }
+    await record("protectionLevelSettingsCheck") { try await protectionLevelSettingsCheck(defaults: defaults) }
+    await record("protectionLevelPolicyOnlyCheck") { try await protectionLevelPolicyOnlyCheck(defaults: defaults) }
+    await record("protectionLevelStandardGuardsCheck") { try await protectionLevelStandardGuardsCheck(defaults: defaults) }
+    await record("protectionLevelAutomaticReconnectCheck") { try await protectionLevelAutomaticReconnectCheck(defaults: defaults) }
+    await record("protectionLevelRecoveryMatrixCheck") { try await protectionLevelRecoveryMatrixCheck(defaults: defaults) }
     await record("perAppTargetStoreErrorCheck") { try await perAppTargetStoreErrorCheck(defaults: defaults) }
     await record("perAppTargetSelectionRefreshCheck") { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
     await record("probePolicyRefreshHandoverCheck") { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
@@ -5795,6 +5800,35 @@ struct NativeControlChecks {
     guard armed(), manager.fixtureSession.fixtureStatus == .disconnected else {
       throw Failure(message: "turning the rule off and on after a Stop did not arm it again")
     }
+    // Under failure protection the takeover installs the unconditional Connect rule. A save the system refuses
+    // leaves the connection to be taken over again, so the next reconciliation installs it.
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["protectOnFailure": true])
+    guard armed() else { throw Failure(message: "protectOnFailure changed the armed untrusted Wi-Fi rule while stopped") }
+    let wifiRules = manager.onDemandRules
+    manager.fixtureSession.fixtureStatus = .connected
+    // Two reads overlap one save the system then refuses: the second sees the rule on the cached manager before
+    // the system confirms it, and must not take the connection over on it.
+    manager.pauseSave = true
+    let saving = Task { try await messenger.call("state") }
+    while manager.pendingSave == nil { await Task.yield() }
+    _ = try await messenger.call("state")
+    manager.resumeSave(NSError(domain: NEVPNErrorDomain, code: 5))
+    _ = try? await saving.value
+    manager.onDemandRules = wifiRules; manager.isOnDemandEnabled = true
+    guard TunnelCommandCoordinator(defaults: defaults).intent != .connected else {
+      throw Failure(message: "a read that overlapped a refused takeover save took the connection over without its Connect rule")
+    }
+    manager.failNextSave = true
+    _ = try? await messenger.call("state")
+    // The system kept the rules it had.
+    manager.onDemandRules = wifiRules; manager.isOnDemandEnabled = true
+    let retried = try await messenger.call("state")
+    guard retried["connectionIntent"] as? String == "connected", connectRuleOnly(manager) else {
+      throw Failure(message: "a takeover whose first save was refused kept the Wi-Fi rule under protectOnFailure: intent \(retried["connectionIntent"] ?? "none"), rules \(manager.onDemandRules?.map(\.action.rawValue) ?? [])")
+    }
+    _ = try await messenger.call("disconnect")
+    _ = try await messenger.call("state")
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["protectOnFailure": false])
     _ = try await messenger.call("updateTunnelSettings", arguments: ["connectOnUntrustedWiFi": false])
     guard !manager.isOnDemandEnabled else { throw Failure(message: "turning the rule off left On Demand on") }
     print("PASS Connect on untrusted Wi-Fi arms On Demand while stopped, takes over its connection and pauses after a Stop")
@@ -5943,6 +5977,402 @@ struct NativeControlChecks {
     }
     print("PASS refused automatic node switch keeps the previous plan connected with nothing left to reconcile")
   }
+
+  // Failure protection levels: Off; Standard, protectOnFailure alone; Strict, Include all networks.
+  static func protectionSettings(_ level: String) throws -> Data {
+    try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "onDemandEnabled": false,
+      "includeAllNetworks": level == "strict", "protectOnFailure": level == "standard"])
+  }
+
+  // The one unconditional Connect rule protection keeps while the app wants to be connected.
+  static func connectRuleOnly(_ manager: NETunnelProviderManager) -> Bool {
+    guard manager.isOnDemandEnabled, let rules = manager.onDemandRules, rules.count == 1 else { return false }
+    return rules[0].action == .connect && rules[0].interfaceTypeMatch == .any && rules[0].ssidMatch == nil
+  }
+
+  // Standard is protectOnFailure alone, Strict is Include all networks whatever protectOnFailure says. Neither the
+  // plan nor the installed profile depends on it, what an older build saved loads as Off, and an update that leaves
+  // the key out keeps the stored value.
+  static func protectionLevelSettingsCheck(defaults: UserDefaults) async throws {
+    let kept = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(kept, forKey: "ElarniTunnelSettingsV1") }
+    guard !AppTunnelSettings.defaults.protectOnFailure, !AppTunnelSettings.defaults.retainsProtection else {
+      throw Failure(message: "a new install starts with failure protection")
+    }
+    func load(_ values: [String: Any]) throws -> AppTunnelSettings {
+      defaults.set(try JSONSerialization.data(withJSONObject: values), forKey: "ElarniTunnelSettingsV1")
+      return TunnelSettingsStore(defaults: defaults).current
+    }
+    func profile(_ settings: AppTunnelSettings) -> [Bool] {
+      let installed = NETunnelProviderProtocol()
+      settings.apply(to: installed)
+      return [installed.includeAllNetworks, installed.enforceRoutes, installed.disconnectOnSleep]
+    }
+    func plan(_ settings: AppTunnelSettings) throws -> Data {
+      try JSONSerialization.data(withJSONObject: settings.connectionPlanMap, options: [.sortedKeys])
+    }
+    let strict = try [nil, false, true].map { (value: Bool?) -> AppTunnelSettings in
+      var values: [String: Any] = ["includeAllNetworks": true]
+      if let value { values["protectOnFailure"] = value }
+      return try load(values)
+    }
+    guard strict.allSatisfy({ $0.includeAllNetworks && $0.retainsProtection }),
+          strict.map(\.protectOnFailure) == [false, false, true], Set(strict.map(profile)).count == 1,
+          profile(strict[0])[0], Set(try strict.map(plan)).count == 1 else {
+      throw Failure(message: "a legacy Strict record with protectOnFailure absent, false or true did not stay Strict " +
+        "with one installed profile and plan")
+    }
+    let standard = try load(["protectOnFailure": true]), off = try load([:])
+    guard standard.retainsProtection, !standard.includeAllNetworks, !profile(standard)[0],
+          !off.protectOnFailure, !off.retainsProtection, standard.connectionPlanMap["protectOnFailure"] == nil,
+          try plan(standard) == plan(off), standard.channelMap["protectOnFailure"] as? Bool == true else {
+      throw Failure(message: "Standard is not protectOnFailure alone, or its plan or profile depends on it")
+    }
+    // An older build drops the key it does not know and saves without it: the next read is Off, not a failure.
+    var oldWrite = try JSONSerialization.jsonObject(with: JSONEncoder().encode(standard)) as! [String: Any]
+    oldWrite.removeValue(forKey: "protectOnFailure")
+    let downgraded = try load(oldWrite)
+    guard !downgraded.protectOnFailure, !downgraded.retainsProtection else {
+      throw Failure(message: "settings an older build saved over Standard did not load as Off")
+    }
+    guard try AppTunnelSettings(arguments: ["muxEnabled": true], base: standard).protectOnFailure,
+          try !AppTunnelSettings(arguments: ["protectOnFailure": false], base: standard).protectOnFailure,
+          try AppTunnelSettings(arguments: ["protectOnFailure": true], base: off).protectOnFailure else {
+      throw Failure(message: "a settings update without protectOnFailure did not keep the stored value, or one with it did not set it")
+    }
+    print("PASS Strict stays Strict whatever protectOnFailure says; Standard changes no plan or profile; an older " +
+      "build's save reads as Off; an update without the key keeps it")
+  }
+
+  // Off <-> Standard is a policy-only change: while the tunnel is connected, reconnecting or still connecting, with
+  // the user's On Demand off, it neither stops nor starts the provider and leaves its plan and digest as they were;
+  // only the unconditional Connect rule comes and goes. A preference save that fails puts the previous rule back.
+  static func protectionLevelPolicyOnlyCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-protection-policy-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    let (store, selected, _) = try await twoSubscriptions(directory)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    var failures: [String] = []
+    for status in [NEVPNStatus.connected, .reasserting, .connecting] {
+      let name = status == .connected ? "connected" : status == .reasserting ? "reconnecting" : "connecting"
+      defaults.set(try protectionSettings("off"), forKey: "ElarniTunnelSettingsV1")
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      let session = manager.fixtureSession
+      session.fixtureStatus = status
+      session.startable = true
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      defer { withExtendedLifetime(controller) {} }
+      let reference = try store.outboundRef(nodeID: selected.node)
+      var standard = controller.settingsStore.current
+      standard.protectOnFailure = true
+      let plan = try controller.makePlan(secretRef: reference)
+      guard try controller.makePlan(secretRef: reference, settings: standard) == plan else {
+        failures.append("the plan depends on protectOnFailure")
+        break
+      }
+      let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
+      configuration.providerConfiguration = ["planPayload": plan, "planDigest": Data(SHA256.hash(data: plan))]
+      let installed = configuration.providerConfiguration! as NSDictionary
+      func untouched() -> Bool {
+        session.stops == 0 && session.starts == 0 && session.switches == 0 && session.fixtureStatus == status &&
+          (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration as NSDictionary? == installed
+      }
+      // (protectOnFailure asked for, whether the preference save fails, the level that must result)
+      for (value, failing, expected) in [(true, false, true), (false, false, false), (true, true, false),
+                                         (true, false, true), (false, true, true)] {
+        let step = "\(failing ? "a failed save of " : "")\(value ? "Off -> Standard" : "Standard -> Off") while \(name)"
+        manager.failNextSave = failing
+        var problem: String?
+        do {
+          let reply = try await messenger.call("updateTunnelSettings", arguments: ["protectOnFailure": value])
+          if failing { problem = "accepted although the preference save failed" }
+          else if reply["protectOnFailure"] as? Bool != value { problem = "replied \(reply["protectOnFailure"] ?? "nothing")" }
+        } catch let failure as Failure {
+          if !failing { problem = failure.message }
+        }
+        let rule = expected ? connectRuleOnly(manager) : !manager.isOnDemandEnabled && (manager.onDemandRules ?? []).isEmpty
+        if problem == nil, storedSettings(defaults).protectOnFailure != expected ||
+            controller.settingsStore.current.protectOnFailure != expected || !rule || !untouched() {
+          problem = "left \(session.stops) stops, \(session.starts) starts, \(session.switches) switches, status " +
+            "\(session.fixtureStatus.rawValue), On Demand \(manager.isOnDemandEnabled) " +
+            "\(manager.onDemandRules?.map(\.action.rawValue) ?? []), stored \(storedSettings(defaults).protectOnFailure), " +
+            "plan \(untouched() ? "kept" : "changed")"
+        }
+        if let problem {
+          failures.append("\(step): \(problem)")
+          break
+        }
+      }
+    }
+    guard failures.isEmpty else { throw Failure(message: failures.joined(separator: "; ")) }
+    print("PASS Off <-> Standard while connected, reconnecting or connecting changes only the Connect rule, keeps the " +
+      "plan and digest, and a failed preference save restores the previous rule")
+  }
+
+  // Standard installed, so the system's Include all networks is off: the ICMP test still refuses to stop the
+  // tunnel, the Direct TCP test runs (only Strict sends the app's own sockets into the tunnel), and a lost bridge,
+  // an automatic refresh, a non-live automatic switch and an interrupted publication's reconciliation keep the
+  // provider and its Connect rule.
+  static func protectionLevelStandardGuardsCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-protection-guards-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer {
+      for (key, value) in kept { defaults.set(value, forKey: key) }
+      defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
+    }
+    defaults.removeObject(forKey: CoreRestartBudget.bridgeRestartsKey)
+    let (store, selected, other) = try await twoSubscriptions(directory)
+    // A listening socket completes the TCP test's handshake without accept().
+    let listener = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(listener) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var length = socklen_t(address.sin_len)
+    let listening = withUnsafeMutablePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        bind(listener, $0, length) == 0 && listen(listener, 4) == 0 && getsockname(listener, $0, &length) == 0
+      }
+    }
+    guard listener >= 0, listening else { throw Failure(message: "TCP test fixture listener") }
+    let tcpSubscription = try await store.registerProfiles("socks://127.0.0.1:\(UInt16(bigEndian: address.sin_port))#Direct")
+    _ = try await store.refresh(id: tcpSubscription)
+    guard let tcpNode = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == tcpSubscription })?["nodes"] as? [[String: Any]])?
+      .first(where: { $0["name"] as? String == "Direct" })?["id"] as? String else {
+      throw Failure(message: "TCP test fixture import")
+    }
+    defaults.set(try protectionSettings("standard"), forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.startable = true
+    var failLoad = false
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: {
+        if failLoad { throw NSError(domain: NEVPNErrorDomain, code: 1) }
+        return [manager]
+      })
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+    var clock = 100.0
+    controller.automationNow = { clock }
+    controller.automationSleep = { clock += $0 }
+    let running = try controller.makePlan(secretRef: try store.outboundRef(nodeID: selected.node))
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
+    manager.isOnDemandEnabled = true
+    manager.onDemandRules = [NEOnDemandRuleConnect()]
+    func healthy() { session.fixtureStatus = .connected; session.providerState = "connected"; session.bridgeLost = false }
+    func providerKept(_ what: String, _ status: NEVPNStatus) throws {
+      guard session.stops == 0, session.starts == 0, session.fixtureStatus == status, connectRuleOnly(manager),
+            controller.commands.intent == .connected else {
+        throw Failure(message: "\(what) under Standard stopped the provider or dropped its Connect rule: " +
+          "\(session.stops) stops, \(session.starts) starts, status \(session.fixtureStatus.rawValue), On Demand " +
+          "\(manager.isOnDemandEnabled), intent \(controller.commands.intent?.rawValue ?? "none")")
+      }
+    }
+    healthy()
+    guard (manager.protocolConfiguration as! NETunnelProviderProtocol).includeAllNetworks == false else {
+      throw Failure(message: "the Standard fixture installed Include all networks")
+    }
+    // 1. ICMP stops the tunnel to test, which Standard refuses; the Direct TCP test runs.
+    do {
+      _ = try await messenger.call("pingNode", arguments: ["nodeId": selected.node, "protocol": "icmp",
+        "method": "GET", "mode": "default", "timeout": 5, "url": ""])
+      throw Failure(message: "the ICMP test ran on a connected Standard tunnel")
+    } catch let failure as Failure where failure.message == "pingNode: disconnect_to_test" {}
+    try providerKept("the ICMP test", .connected)
+    let tcp = try await messenger.call("pingNode", arguments: ["nodeId": tcpNode, "protocol": "tcp",
+      "method": "GET", "mode": "default", "timeout": 5, "url": ""])
+    guard tcp["status"] as? String == "success" else { throw Failure(message: "the Direct TCP test failed under Standard") }
+    try providerKept("the Direct TCP test", .connected)
+    // 2. A lost bridge stays failed: no automatic full restart.
+    session.fixtureStatus = .reasserting
+    session.providerState = "protectedFailure"
+    session.bridgeLost = true
+    guard try await messenger.call("state")["state"] as? String == "failed" else {
+      throw Failure(message: "a lost bridge under Standard did not report failed")
+    }
+    while controller.bridgeRestartWork != nil { await Task.yield() }
+    try providerKept("a lost bridge", .reasserting)
+    // 3. An automatic refresh whose live switch loses the bridge, and a non-live automatic switch.
+    healthy()
+    let otherPlan = try controller.makePlan(secretRef: try store.outboundRef(nodeID: other.node))
+    session.switchBridgeLost = true
+    do {
+      try await controller.applyRefreshPlan(otherPlan, previous: running, selected: manager, health: nil, automatic: true)
+      throw Failure(message: "an automatic refresh that lost the bridge succeeded under Standard")
+    } catch RunnerTunnelError.bridgeLost {}
+    try providerKept("an automatic refresh that lost the bridge", .reasserting)
+    healthy()
+    var nonLive = try JSONSerialization.jsonObject(with: otherPlan) as! [String: Any]
+    nonLive["mtu"] = 1400
+    do {
+      try await controller.switchProvider(plan: try JSONSerialization.data(withJSONObject: nonLive), selected: manager,
+                                          automatic: true)
+      throw Failure(message: "a non-live automatic switch ran under Standard")
+    } catch RunnerTunnelError.protectedRestartForbidden {}
+    try providerKept("a non-live automatic switch", .connected)
+    // 4. An interrupted publication's reconciliation leaves the tunnel to the user's Stop or Connect, also when the
+    // profile cannot be read.
+    try store.beginSelectionPublication()
+    try store.rollbackPublication(recoveringAfterInterruption: true)
+    try await controller.reconcileInterruptedIfNeeded(stopping: false, allowProtectedTeardown: false)
+    try providerKept("reconciling an interrupted publication", .connected)
+    guard store.runtimeReconciliationRequired else {
+      throw Failure(message: "reconciliation under Standard was dropped without the user")
+    }
+    controller.manager = nil
+    failLoad = true
+    var unreadable = false
+    do { try await controller.reconcileInterruptedIfNeeded(stopping: false, allowProtectedTeardown: false) }
+    catch { unreadable = true }
+    failLoad = false
+    guard unreadable, controller.commands.intent == .connected,
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected else {
+      throw Failure(message: "reconciling with an unreadable profile under Standard gave up the connected intent")
+    }
+    try store.finishRuntimeReconciliation()
+    print("PASS Standard without the system's Include all networks: ICMP refuses, Direct TCP runs, and a lost bridge, " +
+      "an automatic refresh or switch and an interrupted publication keep the provider and its Connect rule")
+  }
+
+  // An automatic reconnect finds the tunnel down and installs its plan with the Connect rule; On Demand starts the
+  // provider meanwhile and its core fails behind the routes. Under Standard and Strict the reconnect leaves that
+  // provider failed (a live core restart may still be tried, a full restart may not); the user's Connect in the
+  // same race still stops and starts it.
+  static func protectionLevelAutomaticReconnectCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-protection-race-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    // Each case starts without the last one's recovery episode and bridge restart budget.
+    let episodeKeys = ["ElarniRecoveryEpisodeV1", CoreRestartBudget.bridgeRestartsKey]
+    let kept = (["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1", TunnelMethodChannel.automationKey] + episodeKeys)
+      .map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    var failures: [String] = []
+    for (level, automatic, bridgeLost) in [("standard", true, true), ("standard", true, false), ("strict", true, true),
+                                           ("strict", true, false), ("standard", false, true), ("strict", false, true)] {
+      let name = "\(automatic ? "automatic" : "user's") reconnect under \(level) with a \(bridgeLost ? "lost bridge" : "stopped core")"
+      defaults.set(try protectionSettings(level), forKey: "ElarniTunnelSettingsV1")
+      for key in [TunnelMethodChannel.automationKey] + episodeKeys { defaults.removeObject(forKey: key) }
+      let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent(UUID().uuidString))
+      let reference = try store.outboundRef(nodeID: selected.node)
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      let session = manager.fixtureSession
+      session.fixtureStatus = .disconnected
+      session.startable = true
+      // A live restart of a stopped core fails too; the provider keeps its routes.
+      session.switchCode = "rejected"
+      var race = false
+      manager.onSave = {
+        guard race else { return }
+        race = false
+        session.fixtureStatus = .reasserting
+        session.providerState = "protectedFailure"
+        session.bridgeLost = bridgeLost
+      }
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      defer { withExtendedLifetime(controller) {} }
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration =
+        ["planPayload": try controller.makePlan(secretRef: reference)]
+      var reply = "no error"
+      if automatic {
+        controller.automationNow = { 1_000 }
+        // Short polls return at once; the round's episode deadline waits until the round cancels it.
+        controller.automationSleep = { seconds in if seconds >= 1 { try await Task.sleep(for: .seconds(seconds)) } }
+        _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
+          "policy": "fixed", "subscriptionID": selected.subscription, "nodeIDs": [selected.node],
+          "targets": [["id": "fixture", "url": "https://fixture.invalid/", "expectedStatus": 204, "expectedBody": ""]]])
+        _ = controller.automation.pathChanged("fixture", available: true, now: 940)
+        _ = controller.automation.scheduleRetry(now: 940, jitter: 0)
+        race = true
+        do { try await controller.runAutomationCycle() } catch { reply = "\(error)" }
+      } else {
+        race = true
+        _ = try await messenger.call("connect")
+      }
+      let outcome = "\(reply), \(session.stops) stops, \(session.starts) starts, \(session.switches) switches, status " +
+        "\(session.fixtureStatus.rawValue), On Demand \(manager.isOnDemandEnabled) \(manager.onDemandRules?.map(\.action.rawValue) ?? [])"
+      if race {
+        failures.append("\(name): the reconnect saved nothing, so On Demand never raced it")
+      } else if automatic, reply != "\(AutomationFailure.providerFailure)" || session.stops != 0 || session.starts != 0 ||
+                  session.switches != (bridgeLost ? 0 : 1) || session.fixtureStatus != .reasserting ||
+                  !connectRuleOnly(manager) || controller.commands.intent != .connected {
+        failures.append("\(name) did not leave the failed provider, its routes and its Connect rule: \(outcome)")
+      } else if !automatic, session.stops != 1 || session.starts != 1 || session.fixtureStatus != .connected ||
+                  !connectRuleOnly(manager) {
+        failures.append("\(name) did not stop and start the failed provider: \(outcome)")
+      }
+    }
+    guard failures.isEmpty else { throw Failure(message: failures.joined(separator: "; ")) }
+    print("PASS under Standard and Strict an automatic reconnect that On Demand races into a failed provider leaves " +
+      "it failed with its routes and Connect rule; the user's Connect restarts it")
+  }
+
+  // The recovery matrix under Standard, as under Off: with recovery off a stopped core restarts live on the native
+  // backend; with recovery on, or on Xray's own TUN, the tunnel stays failed behind its routes with its Connect rule
+  // until the user reconnects. Recovery's moves between servers stay Strict's alone and are not tried here.
+  static func protectionLevelRecoveryMatrixCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-protection-matrix-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kept = ["ElarniTunnelSettingsV1", "ElarniConnectionIntentV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer { for (key, value) in kept { defaults.set(value, forKey: key) } }
+    let (store, selected, _) = try await twoSubscriptions(directory)
+    defaults.set(try protectionSettings("standard"), forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.startable = true
+    manager.isOnDemandEnabled = true
+    manager.onDemandRules = [NEOnDemandRuleConnect()]
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let plan = try controller.makePlan(secretRef: try store.outboundRef(nodeID: selected.node))
+    let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
+    configuration.providerConfiguration = ["planPayload": plan]
+    func state() async throws -> String { try await messenger.call("state")["state"] as? String ?? "" }
+    func stop() { session.fixtureStatus = .reasserting; session.providerState = "protectedFailure" }
+    func held(_ what: String) async throws {
+      guard try await state() == "failed", controller.coreRestartWork == nil, session.switches == 1, session.stops == 0,
+            session.starts == 0, session.fixtureStatus == .reasserting, connectRuleOnly(manager) else {
+        throw Failure(message: "a stopped core \(what) under Standard did not stay failed behind its routes and Connect " +
+          "rule: \(session.switches) switches, \(session.stops) stops, \(session.starts) starts")
+      }
+    }
+    stop()
+    guard try await state() == "failed" else { throw Failure(message: "a stopped core under Standard did not report failed") }
+    while session.switches < 1 || controller.coreRestartWork != nil { await Task.yield() }
+    guard try await state() == "connected", session.stops == 0, session.starts == 0, connectRuleOnly(manager) else {
+      throw Failure(message: "a stopped core under Standard with recovery off did not restart live")
+    }
+    controller.automationConfiguration.enabled = true
+    stop()
+    try await held("with recovery on")
+    controller.automationConfiguration.enabled = false
+    var xray = try JSONSerialization.jsonObject(with: plan) as! [String: Any]
+    xray["backend"] = "xrayTun"
+    configuration.providerConfiguration = ["planPayload": try JSONSerialization.data(withJSONObject: xray)]
+    try await held("on Xray's TUN")
+    _ = try await messenger.call("connect")
+    guard session.stops == 1, session.starts == 1, try await state() == "connected", connectRuleOnly(manager) else {
+      throw Failure(message: "the user's Connect did not restart a failed Standard tunnel on Xray's TUN: " +
+        "\(session.stops) stops, \(session.starts) starts")
+    }
+    print("PASS under Standard a stopped core restarts live only on the native backend with recovery off; " +
+      "otherwise it stays failed with its routes and Connect rule until the user reconnects")
+  }
 }
 
 final class SwitchManager: NETunnelProviderManager {
@@ -5968,14 +6398,17 @@ final class SwitchManager: NETunnelProviderManager {
     if let stored { protocolConfiguration = stored }
     return [self]
   }
+  // Runs after each save the system accepts, as the system acts on what was saved (an On Demand start).
+  var onSave: (() -> Void)?
   override func saveToPreferences(completionHandler: ((Error?) -> Void)? = nil) {
     if failNextSave { failNextSave = false; completionHandler?(NSError(domain: NEVPNErrorDomain, code: 5)); return }
     if let error = saveError { saveError = nil; completionHandler?(error); return }
     stored = protocolConfiguration
+    onSave?()
     if pauseSave { pendingSave = completionHandler; pauseSave = false }
     else { completionHandler?(nil) }
   }
-  func resumeSave() { let callback = pendingSave; pendingSave = nil; callback?(nil) }
+  func resumeSave(_ error: Error? = nil) { let callback = pendingSave; pendingSave = nil; callback?(error) }
   override func loadFromPreferences(completionHandler: @escaping (Error?) -> Void) { completionHandler(nil) }
   var removed: (() -> Void)?
   var removeError: Error?

@@ -11,6 +11,8 @@ import ServiceManagement
 final class TunnelMethodChannel {
   let channel: FlutterMethodChannel
   var manager: NETunnelProviderManager?
+  /// On Demand writes the system has not confirmed yet (setOnDemand); the cached manager already shows their rules.
+  var onDemandWrites = 0
   /// True after `loadAllOwnedManagers()` confirmed no Elarni VPN profile exists, avoiding repeated
   /// preferences reads during idle polls until configuration changes or a local mutation runs.
   var managerMissing = false
@@ -741,7 +743,7 @@ final class TunnelMethodChannel {
                   do {
                     try self.commands.persist(.connected)
                     try await self.prepareSelectedConnection()
-                    try await self.connect()
+                    try await self.connect(automatic: false)
                   } catch { try? self.commands.persist(.disconnected) }
                 }
                 throw error
@@ -773,12 +775,13 @@ final class TunnelMethodChannel {
                 }
                 let fault = ProviderDebugFaults.Request(id: id, action: .startupFailure,
                   expiresAt: ProcessInfo.processInfo.systemUptime + 30, instanceID: nil, generation: nil)
-                try await self.connect(options: ["elarniDebugFault": try JSONEncoder().encode(fault) as NSData])
+                try await self.connect(options: ["elarniDebugFault": try JSONEncoder().encode(fault) as NSData],
+                                       automatic: false)
               } else {
-                try await self.connect()
+                try await self.connect(automatic: false)
               }
 #else
-              try await self.connect()
+              try await self.connect(automatic: false)
 #endif
               result(["state": "connecting"])
 #if DEBUG
@@ -1071,7 +1074,7 @@ final class TunnelMethodChannel {
       } else {
         try await self.reconcileDisconnectedIntent()
         try await self.prepareSelectedConnection()
-        try await self.connect()
+        try await self.connect(automatic: false)
       }
     }
   }
@@ -1649,7 +1652,7 @@ final class TunnelMethodChannel {
     do { selected = try await loadManager() }
     catch RunnerTunnelError.notPrepared { selected = nil }
     catch {
-      if allowProtectedTeardown || !settingsStore.current.includeAllNetworks {
+      if allowProtectedTeardown || !settingsStore.current.retainsProtection {
         if commands.intent != .disconnected { try? commands.persist(.disconnected) }
       }
       throw error
@@ -1916,7 +1919,7 @@ final class TunnelMethodChannel {
             let current = try await loadManager()
             if current.connection.status == .disconnected {
               try await persistPlan(previousPlan)
-              try await connect()
+              try await connect(automatic: automatic)
               try await waitForConnected()
             } else {
               do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true) }
@@ -1931,7 +1934,7 @@ final class TunnelMethodChannel {
             }
           }
           try await persistPlan(previousPlan)
-          if stopped { try await connect(); try await waitForConnected() }
+          if stopped { try await connect(automatic: automatic); try await waitForConnected() }
           try store.finishRuntimeReconciliation()
         } else if !active, selected != nil, let previousPlan {
           try await persistPlan(previousPlan)
@@ -2067,7 +2070,7 @@ final class TunnelMethodChannel {
           let current = try await loadManager()
           if current.connection.status == .disconnected {
             try await persistPlan(previous)
-            try await connect()
+            try await connect(automatic: automatic)
             try await waitForConnected()
           } else {
             do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true) }
@@ -2340,7 +2343,7 @@ enum RunnerTunnelError: Error {
   case perAppProxyOwnPort([String])
   case invalidState
   case bridgeLost
-  /// Automatic non-live provider restart refused because kill switch (`includeAllNetworks`) is enabled.
+  /// Automatic non-live provider restart refused under failure protection (`retainsProtection`).
   case protectedRestartForbidden
   case notPrepared
   case nodeSwitchFailedRestored

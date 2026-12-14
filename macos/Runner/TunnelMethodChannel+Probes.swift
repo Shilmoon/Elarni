@@ -347,7 +347,7 @@ extension TunnelMethodChannel {
       }.value
       try Task.checkCancellation()
       if reconnect {
-        try await connect()
+        try await connect(automatic: true)
         try await waitForConnected()
       }
       return delay
@@ -355,7 +355,7 @@ extension TunnelMethodChannel {
       try Task.checkCancellation()
       guard reconnect else { throw RunnerTunnelError.pingFailure }
       do {
-        try await connect()
+        try await connect(automatic: true)
         try await waitForConnected()
       } catch {
         try Task.checkCancellation()

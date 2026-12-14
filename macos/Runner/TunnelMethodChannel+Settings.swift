@@ -34,8 +34,9 @@ extension TunnelMethodChannel {
     connectionSettings.trustedWiFiNetworks = previous.trustedWiFiNetworks
     connectionSettings.subscriptionAutoUpdateHours = previous.subscriptionAutoUpdateHours
     connectionSettings.logLevel = previous.logLevel
-    // A change of On Demand or trusted networks alone leaves the plan and the listeners to a tunnel that runs,
-    // starts or stops: a starting core may already hold its port, and may be reading the plan.
+    connectionSettings.protectOnFailure = previous.protectOnFailure
+    // A change of On Demand, trusted networks or protectOnFailure alone leaves the plan and the listeners to a
+    // tunnel that runs, starts or stops: a starting core may already hold its port, and may be reading the plan.
     let policyOnly = (active || settling) && connectionSettings == previous
     // The provider reads its plan only when it starts, so a reconnecting tunnel restarts as a connected one does.
     let reconnect = active && !policyOnly
@@ -88,7 +89,7 @@ extension TunnelMethodChannel {
       }
       try await applyOnDemand(settings.onDemandEnabled, updatePlan: !policyOnly && !synchronized)
       if reconnect {
-        try await connect()
+        try await connect(automatic: false)
         // A tunnel that was reconnecting is waited for too: a new plan that fails to start restores the old settings.
         try await waitForConnected()
       }
@@ -103,7 +104,7 @@ extension TunnelMethodChannel {
       }
       try? await applyOnDemand(previous.onDemandEnabled, updatePlan: !policyOnly && !restored)
       if reconnect {
-        try? await connect()
+        try? await connect(automatic: false)
         try? await waitForConnected()
       }
       throw error
@@ -234,7 +235,7 @@ extension TunnelMethodChannel {
     }
     try await setOnDemand(manager,
       enabled: enabled && commands.intent == .connected && !automationConfiguration.enabled,
-      retainingProtection: commands.intent == .connected && settingsStore.current.includeAllNetworks,
+      retainingProtection: commands.intent == .connected && settingsStore.current.retainsProtection,
       configurationChanged: configurationChanged, untrustedWiFi: untrustedWiFiArmed)
   }
 }
@@ -273,6 +274,9 @@ struct AppTunnelSettings: Codable, Equatable {
   var subscriptionAutoUpdateHours = 4
   var enforceRoutes = false
   var includeAllNetworks = false
+  /// A failed tunnel keeps its routes and its On Demand Connect rule, and the app never stops it by itself,
+  /// without Include all networks. Not part of the plan: turning it on or off changes only On Demand.
+  var protectOnFailure = false
   var disconnectOnSleep = false
   var useDNSFromJSON = true
   var resolveServer = false
@@ -295,6 +299,10 @@ struct AppTunnelSettings: Codable, Equatable {
   var excludedRoutes: [String] = []
 
   init() {}
+
+  /// Failure protection at either level: Include all networks (strict) or protectOnFailure (standard). What needs
+  /// the OS to force every socket into the tunnel reads includeAllNetworks alone.
+  var retainsProtection: Bool { includeAllNetworks || protectOnFailure }
 
   init(arguments: [String: Any], base: Self? = nil) throws {
     self.init()
@@ -539,6 +547,7 @@ struct AppTunnelSettings: Codable, Equatable {
     // On Demand rules, not the provider, carry the Wi-Fi rule.
     map.removeValue(forKey: "connectOnUntrustedWiFi")
     map.removeValue(forKey: "trustedWiFiNetworks")
+    map.removeValue(forKey: "protectOnFailure")
     // The channel adds them with each server's keychain entry.
     map.removeValue(forKey: "perAppTargets")
     // A Custom DNS draft changes the tunnel only while it is chosen.
